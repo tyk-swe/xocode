@@ -42,7 +42,7 @@ type newThreadDefaults struct {
 }
 
 type newThreadModal struct {
-	theme Theme
+	theme *Theme
 
 	projects  []domain.Project
 	providers []provider.ProbeResult
@@ -65,7 +65,7 @@ type newThreadModal struct {
 	baseRefInput textinput.Model
 }
 
-func newNewThreadModal(theme Theme) newThreadModal {
+func newNewThreadModal(theme *Theme) newThreadModal {
 	ti := textinput.New()
 	ti.Placeholder = "Optional thread title..."
 	ti.Prompt = ""
@@ -764,7 +764,7 @@ type rollbackModalResult struct {
 }
 
 type rollbackModal struct {
-	theme              Theme
+	theme              *Theme
 	threadID           domain.ThreadID
 	checkpoint         domain.Checkpoint
 	canRollback        bool

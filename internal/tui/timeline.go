@@ -41,7 +41,7 @@ type timelineAction struct {
 }
 
 type runtimeRequestWidget struct {
-	theme     Theme
+	theme     *Theme
 	requestID domain.RuntimeRequestID
 	request   *domain.RuntimeRequest
 
@@ -58,7 +58,7 @@ type runtimeRequestWidget struct {
 	editingCustom bool
 }
 
-func newRuntimeRequestWidget(theme Theme) runtimeRequestWidget {
+func newRuntimeRequestWidget(theme *Theme) runtimeRequestWidget {
 	fi := textinput.New()
 	fi.Placeholder = "Optional feedback for the agent..."
 	fi.Prompt = "Feedback: "
@@ -570,7 +570,7 @@ type timelineEntry struct {
 }
 
 type timelineModel struct {
-	theme          Theme
+	theme          *Theme
 	width          int
 	height         int
 	focused        bool
@@ -588,7 +588,7 @@ type timelineModel struct {
 	actionablePlanMD string
 }
 
-func newTimelineModel(theme Theme) timelineModel {
+func newTimelineModel(theme *Theme) timelineModel {
 	vp := viewport.New(viewport.WithWidth(60), viewport.WithHeight(20))
 	vp.MouseWheelEnabled = true
 

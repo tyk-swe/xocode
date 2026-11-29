@@ -84,7 +84,7 @@ func (s *subState) channel() <-chan Event {
 type Model struct {
 	backend       Backend
 	ctx           context.Context
-	theme         Theme
+	theme         *Theme
 	sub           *subState
 	defaultConfig config.Config
 
@@ -164,9 +164,6 @@ func NewModel(backend Backend, opts ...Option) Model {
 		}
 	}
 	theme := DefaultTheme()
-	if cfg.hasTheme {
-		theme = cfg.theme
-	}
 
 	defCfg := config.DefaultConfig("")
 	if backend != nil {

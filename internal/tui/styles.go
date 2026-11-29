@@ -98,7 +98,7 @@ type Theme struct {
 	MdTableCell   lipgloss.Style
 }
 
-func DefaultTheme() Theme {
+func DefaultTheme() *Theme {
 	p := ui.Dark()
 	bg := p.Screen
 	surface := p.Panel
@@ -148,7 +148,7 @@ func DefaultTheme() Theme {
 		Background(surfaceAlt).
 		Foreground(textMuted)
 
-	return Theme{
+	return &Theme{
 		Palette:    p,
 		Bg:         bg,
 		SurfaceAlt: surfaceAlt,
@@ -341,7 +341,7 @@ func DefaultTheme() Theme {
 	}
 }
 
-func (t Theme) RenderWorkflowStatus(status domain.WorkflowRunStatus) string {
+func (t *Theme) RenderWorkflowStatus(status domain.WorkflowRunStatus) string {
 	switch status {
 	case domain.WorkflowRunRunning:
 		return t.PillWorking.Render("running")
@@ -360,7 +360,7 @@ func (t Theme) RenderWorkflowStatus(status domain.WorkflowRunStatus) string {
 	}
 }
 
-func (t Theme) RenderSubagentStatus(status domain.SubagentStatus) string {
+func (t *Theme) RenderSubagentStatus(status domain.SubagentStatus) string {
 	switch status {
 	case domain.SubagentStatusRunning, domain.SubagentStatusPending:
 		return t.PillWorking.Render(string(status))
@@ -377,7 +377,7 @@ func (t Theme) RenderSubagentStatus(status domain.SubagentStatus) string {
 	}
 }
 
-func (t Theme) RenderUnifiedDiff(patch string, maxWidth int) string {
+func (t *Theme) RenderUnifiedDiff(patch string, maxWidth int) string {
 	if strings.TrimSpace(patch) == "" {
 		return t.Muted.Render("(no diff content)")
 	}

@@ -23,11 +23,11 @@ func renderMarkdown(text string, maxWidth int) string {
 	return renderMarkdownWithTheme(text, maxWidth, DefaultTheme())
 }
 
-func renderMarkdownWithTheme(text string, maxWidth int, theme Theme) string {
+func renderMarkdownWithTheme(text string, maxWidth int, theme *Theme) string {
 	return renderMarkdownBlocks(text, maxWidth, theme, nil)
 }
 
-func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *lipgloss.Style) string {
+func renderMarkdownBlocks(text string, maxWidth int, theme *Theme, proseStyle *lipgloss.Style) string {
 	if maxWidth <= 0 || strings.TrimSpace(text) == "" {
 		return ""
 	}
@@ -433,7 +433,7 @@ func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
 	return strings.TrimSpace(rest[count:]) == ""
 }
 
-func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, theme Theme) []string {
+func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, theme *Theme) []string {
 	out := make([]string, 0, len(codeLines)+2)
 	if maxWidth < 4 {
 		for _, cl := range codeLines {
@@ -530,7 +530,7 @@ func parseHeading(line string) (int, string, bool) {
 	return level, content, true
 }
 
-func renderHeading(level int, content string, maxWidth int, theme Theme) []string {
+func renderHeading(level int, content string, maxWidth int, theme *Theme) []string {
 	style := theme.MdH3
 	switch level {
 	case 1:
@@ -565,7 +565,7 @@ func stripBlockquotePrefix(line string) string {
 	return rest
 }
 
-func renderBlockquote(quoteLines []string, maxWidth int, theme Theme) []string {
+func renderBlockquote(quoteLines []string, maxWidth int, theme *Theme) []string {
 	if maxWidth <= 2 {
 		return wrapStyledLines(theme.MdBlockquote.Render(strings.Join(quoteLines, " ")), maxWidth)
 	}
@@ -634,7 +634,7 @@ func parseListItem(line string) (parsedListItem, bool) {
 	return parsedListItem{}, false
 }
 
-func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *lipgloss.Style) []string {
+func renderListItem(item parsedListItem, maxWidth int, theme *Theme, proseStyle *lipgloss.Style) []string {
 	indent := item.indent
 	indentW := visualWidth(indent)
 
@@ -696,7 +696,7 @@ func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *
 	return out
 }
 
-func renderParagraphLine(line string, maxWidth int, theme Theme, proseStyle *lipgloss.Style) []string {
+func renderParagraphLine(line string, maxWidth int, theme *Theme, proseStyle *lipgloss.Style) []string {
 	indent, body := splitLeadingIndent(line, 2)
 	indentW := visualWidth(indent)
 	if indentW >= maxWidth {
@@ -788,7 +788,7 @@ func splitTableRow(line string) []string {
 	return cells
 }
 
-func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int, theme Theme) []string {
+func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int, theme *Theme) []string {
 	cols := max(len(header), len(aligns))
 	for _, r := range rows {
 		if len(r) > cols {
@@ -908,7 +908,7 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 	return out
 }
 
-func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, theme Theme) []string {
+func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, theme *Theme) []string {
 	out := make([]string, 0, len(rows)*max(len(header), 1))
 	headerStyle := theme.MdTableHeader
 	for ri, row := range rows {
@@ -948,7 +948,7 @@ func alignTableCell(s string, width int, align tableAlign) string {
 	}
 }
 
-func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) string {
+func renderInlineMarkdown(s string, theme *Theme, baseStyle *lipgloss.Style) string {
 	if s == "" {
 		return ""
 	}
@@ -1193,7 +1193,7 @@ func isWordBoundaryAfter(s string, idx int) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
-func styleBareFilePaths(text string, theme Theme, baseStyle *lipgloss.Style) string {
+func styleBareFilePaths(text string, theme *Theme, baseStyle *lipgloss.Style) string {
 	renderPlain := func(seg string) string {
 		if seg == "" {
 			return ""
