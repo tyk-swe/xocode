@@ -5,8 +5,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+func deterministicPrefixedID(prefix string, cmdID domain.CommandID, threadID domain.ThreadID, slot string) string {
+	seed := fmt.Sprintf("%s|%s|%s|%s", prefix, cmdID, threadID, slot)
+	return prefix + "_" + strings.ReplaceAll(uuid.NewSHA1(uuid.NameSpaceOID, []byte(seed)).String(), "-", "")
+}
+
+func newDeterministicEvent(
+	cmdID domain.CommandID,
+	slot string,
+	evType domain.EventType,
+	threadID domain.ThreadID,
+	payload any,
+	now time.Time,
+) (domain.DomainEvent, error) {
+	ev, err := domain.NewDomainEvent(evType, threadID, payload, now)
+	if err != nil {
+		return domain.DomainEvent{}, err
+	}
+	ev.ID = domain.EventID(deterministicPrefixedID("evt", cmdID, threadID, slot))
+	return ev, nil
+}
 
 type CommandDecision struct {
 	Events     []domain.DomainEvent
@@ -48,7 +71,7 @@ func (CommandPolicy) DecideQueuedRunCancel(
 
 	var events []domain.DomainEvent
 	runID := cancelled.ID
-	evRun, err := domain.NewDomainEvent(domain.EventRunUpdated, proj.Thread.ID, cancelled, now)
+	evRun, err := newDeterministicEvent(cmd.CommandID, "run.updated", domain.EventRunUpdated, proj.Thread.ID, cancelled, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -65,7 +88,7 @@ func (CommandPolicy) DecideQueuedRunCancel(
 		updatedItem := it
 		updatedItem.Status = domain.TurnItemStatusCancelled
 		updatedItem.UpdatedAt = now
-		evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
+		evItem, err := newDeterministicEvent(cmd.CommandID, "item.updated", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
 		if err != nil {
 			return CommandDecision{}, err
 		}
@@ -134,7 +157,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		updatedRun := *target
 		updatedRun.ModelSelection = *cmd.ModelSelection
 		updatedRun.ProviderInstanceID = cmd.ModelSelection.InstanceID
-		evRun, err := domain.NewDomainEvent(domain.EventRunUpdated, proj.Thread.ID, updatedRun, now)
+		evRun, err := newDeterministicEvent(cmd.CommandID, "run.updated", domain.EventRunUpdated, proj.Thread.ID, updatedRun, now)
 		if err != nil {
 			return CommandDecision{}, err
 		}
@@ -152,7 +175,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	}
 	updatedMsg.UpdatedAt = now
 
-	evMsg, err := domain.NewDomainEvent(domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
+	evMsg, err := newDeterministicEvent(cmd.CommandID, "message.updated", domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -172,7 +195,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 			updatedItem.Attachments = cmd.Attachments
 		}
 		updatedItem.UpdatedAt = now
-		evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
+		evItem, err := newDeterministicEvent(cmd.CommandID, "item.updated", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
 		if err != nil {
 			return CommandDecision{}, err
 		}
@@ -287,7 +310,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	retired.QueuePosition = nil
 	retired.QueueHeld = false
 	retired.CompletedAt = &now
-	evRun, err := domain.NewDomainEvent(domain.EventRunUpdated, proj.Thread.ID, retired, now)
+	evRun, err := newDeterministicEvent(cmd.CommandID, "run.retired", domain.EventRunUpdated, proj.Thread.ID, retired, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -300,7 +323,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	updatedMsg := *msg
 	updatedMsg.RunID = &targetID
 	updatedMsg.UpdatedAt = now
-	evMsg, err := domain.NewDomainEvent(domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
+	evMsg, err := newDeterministicEvent(cmd.CommandID, "message.updated", domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -326,7 +349,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	if !foundItem {
 		mid := updatedMsg.ID
 		steerItem = domain.TurnItem{
-			ID:             domain.NewTurnItemID(),
+			ID:             domain.TurnItemID(deterministicPrefixedID("itm", cmd.CommandID, proj.Thread.ID, "steer.item")),
 			Type:           domain.TurnItemUserMessage,
 			ThreadID:       proj.Thread.ID,
 			RunID:          &targetID,
@@ -340,7 +363,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 			UpdatedAt:      now,
 		}
 	}
-	evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: steerItem}, now)
+	evItem, err := newDeterministicEvent(cmd.CommandID, "item.steer", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: steerItem}, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -358,7 +381,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	}
 	effects := []domain.PendingOutboxEffect{
 		{
-			ID:        domain.NewEffectID(),
+			ID:        domain.EffectID(deterministicPrefixedID("eff", cmd.CommandID, proj.Thread.ID, "steer")),
 			CommandID: cmd.CommandID,
 			ThreadID:  proj.Thread.ID,
 			Request: domain.OutboxEffectRequest{
@@ -393,8 +416,8 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		}
 	}
 
-	attemptID := domain.NewRunAttemptID()
-	rootNodeID := domain.NewNodeID()
+	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, next.Thread.ID, "attempt"))
+	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
 	started := queued
 	started.Status = domain.RunStatusStarting
@@ -437,8 +460,8 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 
 	var events []domain.DomainEvent
 	runID := started.ID
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, next.Thread.ID, payload, now)
+	add := func(slot string, t domain.EventType, payload any) error {
+		ev, err := newDeterministicEvent(cmdID, slot, t, next.Thread.ID, payload, now)
 		if err != nil {
 			return err
 		}
@@ -451,13 +474,13 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		return nil
 	}
 
-	if err := add(domain.EventRunUpdated, started); err != nil {
+	if err := add("run.started", domain.EventRunUpdated, started); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := add(domain.EventRunAttemptCreated, attempt); err != nil {
+	if err := add("attempt.created", domain.EventRunAttemptCreated, attempt); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := add(domain.EventNodeUpdated, node); err != nil {
+	if err := add("node.created", domain.EventNodeUpdated, node); err != nil {
 		return CommandDecision{}, err
 	}
 
@@ -468,7 +491,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		updatedItem := it
 		updatedItem.Status = domain.TurnItemStatusCompleted
 		updatedItem.UpdatedAt = now
-		if err := add(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updatedItem}); err != nil {
+		if err := add("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updatedItem}); err != nil {
 			return CommandDecision{}, err
 		}
 		break
@@ -477,7 +500,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	mid := started.UserMessageID
 	effects := []domain.PendingOutboxEffect{
 		{
-			ID:        domain.NewEffectID(),
+			ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, next.Thread.ID, "start")),
 			CommandID: cmdID,
 			ThreadID:  next.Thread.ID,
 			Request: domain.OutboxEffectRequest{
@@ -513,7 +536,7 @@ func (CommandPolicy) DecideThreadPinSet(
 		ts := now
 		payload.PinnedAt = &ts
 	}
-	ev, err := domain.NewDomainEvent(domain.EventThreadPinnedUpdated, proj.Thread.ID, payload, now)
+	ev, err := newDeterministicEvent(cmd.CommandID, "thread.pinned", domain.EventThreadPinnedUpdated, proj.Thread.ID, payload, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -544,7 +567,7 @@ func (CommandPolicy) DecideThreadSettleSet(
 		ts := now
 		payload.SettledAt = &ts
 	}
-	ev, err := domain.NewDomainEvent(domain.EventThreadSettledUpdated, proj.Thread.ID, payload, now)
+	ev, err := newDeterministicEvent(cmd.CommandID, "thread.settled", domain.EventThreadSettledUpdated, proj.Thread.ID, payload, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -570,7 +593,7 @@ func (CommandPolicy) DecideThreadReadMark(
 	}
 
 	next := CloneProjection(proj)
-	ev, err := domain.NewDomainEvent(domain.EventThreadReadMarked, proj.Thread.ID, ThreadReadMarkedPayload{ReadAt: now}, now)
+	ev, err := newDeterministicEvent(cmd.CommandID, "thread.read", domain.EventThreadReadMarked, proj.Thread.ID, ThreadReadMarkedPayload{ReadAt: now}, now)
 	if err != nil {
 		return CommandDecision{}, err
 	}

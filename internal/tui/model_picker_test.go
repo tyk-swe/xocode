@@ -828,3 +828,53 @@ func TestModelPickerTranslatesFastModeForCodexServiceTier(t *testing.T) {
 		t.Fatalf("expected fastMode=true translated to serviceTier=priority when opening Codex picker, got %+v", res.Options)
 	}
 }
+
+func TestModelPickerResolvesAliasAndPreservesCustomOptions(t *testing.T) {
+	provs := syntheticPickerProviders()
+
+	// Opening with a catalog alias ("nova" -> "cx-nova") must resolve to the catalog entry
+	// instead of creating a bare custom row that strips saved effort/speed options.
+	p := newModelPickerModel(DefaultTheme())
+	p.Open(
+		provs,
+		"synth-codex",
+		domain.ModelSelection{
+			InstanceID: "synth-codex",
+			Model:      "nova",
+			Options:    map[string]any{"effort": "high", "fastMode": true},
+		},
+		domain.RuntimeModeApprovalRequired,
+		pickerFocusPermissions,
+	)
+	if p.SelectedModel() != "cx-nova" {
+		t.Fatalf("expected alias 'nova' resolved to canonical 'cx-nova', got %q", p.SelectedModel())
+	}
+	_, res, closed := applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	if !closed || res == nil {
+		t.Fatalf("expected confirm for resolved alias")
+	}
+	if res.Model != "cx-nova" || res.Options["effort"] != "high" || res.Options["serviceTier"] != "priority" {
+		t.Fatalf("expected alias selection to preserve effort=high and serviceTier=priority, got model=%q opts=%+v", res.Model, res.Options)
+	}
+
+	// Opening with an unknown custom model slug must still preserve saved options on unrelated changes.
+	p2 := newModelPickerModel(DefaultTheme())
+	p2.Open(
+		provs,
+		"synth-codex",
+		domain.ModelSelection{
+			InstanceID: "synth-codex",
+			Model:      "custom/private-model",
+			Options:    map[string]any{"effort": "high", "fastMode": true},
+		},
+		domain.RuntimeModeApprovalRequired,
+		pickerFocusPermissions,
+	)
+	_, res2, closed2 := applyKeys(p2, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	if !closed2 || res2 == nil {
+		t.Fatalf("expected confirm for custom model")
+	}
+	if res2.Model != "custom/private-model" || res2.Options["effort"] != "high" || res2.Options["fastMode"] != true {
+		t.Fatalf("expected custom model options preserved on unrelated permission change, got model=%q opts=%+v", res2.Model, res2.Options)
+	}
+}

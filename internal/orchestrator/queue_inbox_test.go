@@ -389,6 +389,75 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 	}
 }
 
+func TestDecideCommandPolicyDeterministicIDs(t *testing.T) {
+	now := time.Date(2026, 11, 29, 5, 0, 0, 0, time.UTC)
+	tid := domain.ThreadID("thr_det_1")
+	queuedRunID := domain.RunID("run_det_q1")
+	msgID := domain.MessageID("msg_det_1")
+	cmdID := domain.CommandID("cmd_det_promote_1")
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProviderInstanceID: "mock",
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+		},
+		Runs: []domain.Run{
+			{
+				ID:                 queuedRunID,
+				ThreadID:           tid,
+				Ordinal:            1,
+				ProviderInstanceID: "mock",
+				UserMessageID:      msgID,
+				Status:             domain.RunStatusQueued,
+				RequestedAt:        now,
+			},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: msgID, ThreadID: tid, RunID: &queuedRunID, Role: domain.MessageRoleUser, Text: "promote deterministically"},
+		},
+	}
+
+	cmd := domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  tid,
+			Type:      domain.CmdQueuedRunPromoteToSteer,
+		},
+		QueuedRunID: queuedRunID,
+	}
+
+	d1, err := CommandPolicy{}.DecideQueuedRunPromoteToSteer(proj, cmd, mock.DefaultCapabilities(), now)
+	if err != nil {
+		t.Fatalf("DecideQueuedRunPromoteToSteer #1: %v", err)
+	}
+	d2, err := CommandPolicy{}.DecideQueuedRunPromoteToSteer(proj, cmd, mock.DefaultCapabilities(), now)
+	if err != nil {
+		t.Fatalf("DecideQueuedRunPromoteToSteer #2: %v", err)
+	}
+
+	if len(d1.Events) != len(d2.Events) || len(d1.Effects) != len(d2.Effects) {
+		t.Fatalf("event/effect counts diverged: (%d,%d) vs (%d,%d)", len(d1.Events), len(d1.Effects), len(d2.Events), len(d2.Effects))
+	}
+	for i := range d1.Events {
+		if d1.Events[i].ID != d2.Events[i].ID {
+			t.Fatalf("event[%d] ID nondeterministic: %q vs %q", i, d1.Events[i].ID, d2.Events[i].ID)
+		}
+	}
+	for i := range d1.Effects {
+		if d1.Effects[i].ID != d2.Effects[i].ID {
+			t.Fatalf("effect[%d] ID nondeterministic: %q vs %q", i, d1.Effects[i].ID, d2.Effects[i].ID)
+		}
+	}
+	if len(d1.Projection.Attempts) != 1 || len(d2.Projection.Attempts) != 1 || d1.Projection.Attempts[0].ID != d2.Projection.Attempts[0].ID {
+		t.Fatalf("attempt ID nondeterministic: %+v vs %+v", d1.Projection.Attempts, d2.Projection.Attempts)
+	}
+	if len(d1.Projection.Nodes) != 1 || len(d2.Projection.Nodes) != 1 || d1.Projection.Nodes[0].ID != d2.Projection.Nodes[0].ID {
+		t.Fatalf("node ID nondeterministic: %+v vs %+v", d1.Projection.Nodes, d2.Projection.Nodes)
+	}
+}
+
 func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

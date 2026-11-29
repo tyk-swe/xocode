@@ -194,10 +194,10 @@ func (m *modelPickerModel) Open(
 
 	if prov, ok := m.SelectedProvider(); ok {
 		if m.initialSelection.Model != "" && prov.InstanceID == m.initialProvider {
-			for _, mod := range prov.Models {
-				if strings.EqualFold(mod.ID, m.initialSelection.Model) && mod.IsLegacy {
+			if canonical, found := resolveCatalogModelMatch(prov.Models, m.initialSelection.Model); found {
+				m.initialSelection.Model = canonical.ID
+				if canonical.IsLegacy {
 					m.showLegacy = true
-					break
 				}
 			}
 		}
@@ -1128,9 +1128,37 @@ func (m modelPickerModel) applySpeedSegment(seg speedSegment) modelPickerModel {
 	return m
 }
 
+func resolveCatalogModelMatch(models []provider.ModelInfo, slug string) (provider.ModelInfo, bool) {
+	trimmed := strings.TrimSpace(slug)
+	if trimmed == "" {
+		return provider.ModelInfo{}, false
+	}
+	for _, mod := range models {
+		if strings.EqualFold(strings.TrimSpace(mod.ID), trimmed) {
+			return mod, true
+		}
+	}
+	for _, mod := range models {
+		for _, alias := range mod.Aliases {
+			if strings.EqualFold(strings.TrimSpace(alias), trimmed) {
+				return mod, true
+			}
+		}
+	}
+	return provider.ModelInfo{}, false
+}
+
 func (m modelPickerModel) buildResultOptions() map[string]any {
 	mod, ok := m.selectedModelInfo()
-	if !ok || len(mod.Options) == 0 {
+	if !ok {
+		return nil
+	}
+	if len(mod.Options) == 0 {
+		if prov, hasProv := m.SelectedProvider(); hasProv &&
+			prov.InstanceID == m.initialProvider &&
+			strings.EqualFold(mod.ID, m.initialSelection.Model) {
+			return cloneOptionMap(m.initialSelection.Options)
+		}
 		return nil
 	}
 	out := make(map[string]any, len(mod.Options))
