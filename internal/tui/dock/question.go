@@ -170,6 +170,9 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 			change.cursor = cycle(change.cursor, 1, rowCount(q.current()))
 			return q.with(change), Result{Handled: true}
 		case "space":
+			if !armed {
+				return q, Result{Handled: true}
+			}
 			return q.choose(change.cursor)
 		}
 		number, err := strconv.Atoi(name)

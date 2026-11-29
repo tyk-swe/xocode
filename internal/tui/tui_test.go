@@ -1487,6 +1487,7 @@ func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 		domain.UserInputQuestion{ID: "extras", Question: "Which extras?", Required: true, MultiSelect: true, AllowCustomAnswer: true, Options: []domain.UserInputQuestionOption{{Label: "Metrics"}, {Label: "Tracing"}}},
 	)
 	m = sendKey(t, m, typed('2'))
+	m = sendKey(t, m, press(tea.KeySpace))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Which backend?", "Field 1 of 2"}, []string{"Which extras?"})
 
