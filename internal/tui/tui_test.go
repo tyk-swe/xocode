@@ -1698,6 +1698,15 @@ func TestUndoRevertsOnlyTheLastTurn(t *testing.T) {
 	if m.composer.Value() != "Now add the sidebar" {
 		t.Fatalf("expected the reverted prompt in the composer, got %q", m.composer.Value())
 	}
+
+	fail := func(p *domain.ThreadProjection) {
+		p.Thread.RollbackFailure = &domain.RollbackFailure{RequestID: "cmd_revert", Message: "provider refused"}
+	}
+	m = showThread(t, fb, m, fail)
+	assertScreen(t, m, []string{"Revert failed: provider refused"}, nil)
+	updated, _ := m.Update(toastDismissMsg{id: m.toastID})
+	m = showThread(t, fb, updated.(Model), fail)
+	assertScreen(t, m, nil, []string{"Revert failed"})
 }
 
 func resize(m Model, width, height int) Model {

@@ -466,6 +466,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	pCopy := proj
+	var failedRevert tea.Cmd
+	if failure := proj.Thread.RollbackFailure; failure != nil && !threadChanged {
+		if known := m.activeProj.Thread.RollbackFailure; known == nil || known.RequestID != failure.RequestID {
+			failedRevert = m.setToast(toastError, "Revert failed: "+failure.Message)
+		}
+	}
 	if m.activeThreadID != proj.Thread.ID {
 		m.diff, m.commits = nil, nil
 	}
@@ -483,7 +489,7 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 		m.editingQueuedRunID = ""
 		m.composer = m.composer.SeedHistory(extractUserPrompts(&pCopy))
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot()}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert}
 	m.recalculateLayout()
 
 	m, diffCmd := m.refreshDiff()

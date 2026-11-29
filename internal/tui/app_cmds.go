@@ -411,12 +411,7 @@ func (m Model) rollbackCheckpointCmd(input RollbackCheckpointInput) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.RollbackCheckpoint(ctx, input)
-		notice := "Reverted conversation (files kept)"
-		if input.RestoreFiles {
-			notice = "Coordinated rollback (conversation + files) requested"
-		}
-		return actionResultMsg{notice: notice, err: err, reload: true}
+		return actionResultMsg{err: backend.RollbackCheckpoint(ctx, input), reload: true}
 	}
 }
 
