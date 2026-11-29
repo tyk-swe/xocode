@@ -165,6 +165,7 @@ func newFakeBackend() *fakeBackend {
 				ID:       "itm_1",
 				Type:     domain.TurnItemUserMessage,
 				ThreadID: "thr_1",
+				RunID:    &run1ID,
 				Ordinal:  1,
 				Status:   domain.TurnItemStatusCompleted,
 				Text:     "Build the Bubble Tea TUI layout.",
@@ -1628,7 +1629,7 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	openTurn()
 	assertScreen(t, m, []string{"Revert to this checkpoint?", "Revert and keep changes", "Revert files too"}, []string{"worktree only"})
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_2" || fb.rollbackInputs[0].RestoreFiles {
+	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_1" || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("expected the default rollback to keep files, got %+v", fb.rollbackInputs)
 	}
 	assertScreen(t, m, []string{"Build the Bubble Tea TUI layout."}, []string{"Revert to this checkpoint?"})
@@ -1655,6 +1656,29 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 2 {
 		t.Fatalf("rollback must be blocked when provider lacks conversation rollback capability")
+	}
+}
+
+func TestUndoRevertsOnlyTheLastTurn(t *testing.T) {
+	fb := newFakeBackend()
+	second := domain.RunID("run_2")
+	thread := fb.threads["thr_1"]
+	thread.Runs = append(thread.Runs, domain.Run{ID: second, ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusCompleted})
+	thread.TurnItems = append(thread.TurnItems, domain.TurnItem{ID: "itm_5", Type: domain.TurnItemUserMessage, ThreadID: "thr_1", RunID: &second, Ordinal: 5, Text: "Now add the sidebar"})
+	thread.Checkpoints = append(thread.Checkpoints, domain.Checkpoint{ID: "chk_3", ThreadID: "thr_1", ScopeID: "scp_1", RunID: &second, OrdinalWithinScope: 2, Status: domain.CheckpointStatusReady})
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	m = typeText(t, m, "/undo")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Removes 1 turn from the conversation", "Prompt: Now add the sidebar"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_2" {
+		t.Fatalf("expected a rollback to the checkpoint before the last turn, got %+v", fb.rollbackInputs)
+	}
+	if m.composer.Value() != "Now add the sidebar" {
+		t.Fatalf("expected the reverted prompt in the composer, got %q", m.composer.Value())
 	}
 }
 

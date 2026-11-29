@@ -193,7 +193,7 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openDiffSources()
 	case "r":
 		if cp, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
-			return m.openRollback(cp)
+			return m.revertTurn(checkpointOrdinal(cp))
 		}
 		return m, nil
 	}
@@ -255,7 +255,9 @@ func (m Model) diffSourceItems() []dialog.Item[intent] {
 			hint = fmt.Sprintf("+%d -%d", totals.Additions, totals.Deletions)
 		}
 		entry := item("Turns", m.diffTitle(source), hint, source)
-		entry.Description = firstLinePreview(findPromptForCheckpoint(m.activeProj, cp), dialog.Medium/2)
+		if cp.RunID != nil {
+			entry.Description = firstLinePreview(promptOfRun(m.activeProj, *cp.RunID), dialog.Medium/2)
+		}
 		items = append(items, entry)
 	}
 	for _, commit := range m.commits {

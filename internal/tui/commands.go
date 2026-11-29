@@ -288,15 +288,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeThreadID == "" || m.activeProj == nil || len(m.activeProj.Checkpoints) == 0 {
 			return m, m.setToast(toastError, "No checkpoints available to roll back")
 		}
-		target := m.activeProj.Checkpoints[len(m.activeProj.Checkpoints)-1]
 		if len(sc.Args) > 0 {
 			cp, ok := m.resolveCheckpointArg(sc.Args[0])
 			if !ok {
 				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
 			}
-			target = cp
+			return m.openRollback(cp)
 		}
-		return m.openRollback(target)
+		turns := keptRuns(m.activeProj)
+		if len(turns) == 0 {
+			return m, m.setToast(toastError, "No turns to revert")
+		}
+		return m.revertTurn(turns[len(turns)-1].Ordinal)
 
 	case keymap.TranscriptExpand:
 		if m.timeline.ToggleExpandTools() {

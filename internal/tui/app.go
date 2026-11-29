@@ -1037,34 +1037,6 @@ func extractUserPrompts(p *domain.ThreadProjection) []string {
 	return prompts
 }
 
-func findPromptForCheckpoint(p *domain.ThreadProjection, cp domain.Checkpoint) string {
-	if p == nil {
-		return ""
-	}
-	if cp.RunID != nil {
-		for _, it := range p.TurnItems {
-			if it.Type == domain.TurnItemUserMessage && it.RunID != nil && *it.RunID == *cp.RunID && strings.TrimSpace(it.Text) != "" {
-				return it.Text
-			}
-		}
-		for _, r := range p.Runs {
-			if r.ID == *cp.RunID {
-				for _, m := range p.Messages {
-					if m.ID == r.UserMessageID && strings.TrimSpace(m.Text) != "" {
-						return m.Text
-					}
-				}
-			}
-		}
-	}
-	for i := len(p.TurnItems) - 1; i >= 0; i-- {
-		if p.TurnItems[i].Type == domain.TurnItemUserMessage && strings.TrimSpace(p.TurnItems[i].Text) != "" {
-			return p.TurnItems[i].Text
-		}
-	}
-	return ""
-}
-
 func (m *Model) upsertWorkflow(workflow WorkflowOverview) {
 	if workflow.Run.ProjectID != m.activeProjectID() {
 		return
