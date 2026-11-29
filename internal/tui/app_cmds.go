@@ -352,12 +352,12 @@ func applyFastSlashOption(opts map[string]any, fast bool) {
 	opts["fastMode"] = fast
 }
 
-func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
+func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, notice string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		err := backend.SetModelSelection(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Model set to %s", sel.Model), err: err, reload: true}
+		return actionResultMsg{notice: notice, err: err, reload: true}
 	}
 }
 

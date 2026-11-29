@@ -1,7 +1,10 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -30,6 +34,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return len(m.queuedRuns()) > 0
 	case keymap.RequestFocus:
 		return m.timeline.PendingRequest() != nil
+	case keymap.InputAlternate:
+		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
 		return m.draftMode
 	case keymap.InboxUndo:
@@ -42,7 +48,8 @@ func (m Model) enabled(id keymap.ID) bool {
 
 func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
 	command, ok := keymap.ForKey(scope, key)
-	if !ok || !m.enabled(command.ID) || key == "?" && !m.canOpenHelpWithQuestionMark() {
+	movesCursor := (key == "home" || key == "end") && m.composer.Value() != ""
+	if !ok || !m.enabled(command.ID) || movesCursor || key == "?" && !m.canOpenHelpWithQuestionMark() {
 		return "", false
 	}
 	return command.ID, true
@@ -65,10 +72,7 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
-		hint := command.Usage()
-		if len(command.Keys) > 0 {
-			hint = command.Keys[0]
-		}
+		hint := cmp.Or(command.Shortcut(), command.Usage())
 		items = append(items, dialog.Item[intent]{
 			Category:  command.Category,
 			Title:     command.Title,
@@ -204,7 +208,11 @@ func helpBody(palette ui.Palette) func(width int) []string {
 				if command.Category != category {
 					continue
 				}
-				left, right := strings.Join(command.Keys[:min(len(command.Keys), 2)], ", "), command.Title
+				keys := command.Keys[:min(len(command.Keys), 2)]
+				if command.Leader != "" {
+					keys = []string{keymap.LeaderKey + " " + command.Leader}
+				}
+				left, right := strings.Join(keys, ", "), command.Title
 				switch {
 				case left == "":
 					left = command.Usage()
@@ -247,13 +255,6 @@ var paneHelp = []struct {
 func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	switch id {
 	case keymap.AppQuit:
-		m.Close()
-		return m, tea.Quit
-
-	case keymap.AppInterrupt:
-		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-			return m, m.interruptActiveRunCmd("Interrupted by user (Ctrl+C)")
-		}
 		m.Close()
 		return m, tea.Quit
 
@@ -305,6 +306,25 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 	case keymap.EffortOpen:
 		return m.setEffort(sc.Args)
+
+	case keymap.EffortCycle:
+		return m.cycleEffort()
+
+	case keymap.ScrollPageUp:
+		m.timeline.PageUp()
+		return m, nil
+
+	case keymap.ScrollPageDown:
+		m.timeline.PageDown()
+		return m, nil
+
+	case keymap.ScrollTop:
+		m.timeline.ScrollToTop()
+		return m, nil
+
+	case keymap.ScrollBottom:
+		m.timeline.ScrollToBottom()
+		return m, nil
 
 	case keymap.SpeedSet:
 		return m.setFastMode(sc.Args)
@@ -500,14 +520,14 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 	case keymap.InputAlternate:
 		text := strings.TrimSpace(m.composer.Value())
-		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil && text != "" {
-			mode := m.alternateFollowUpMode()
-			m.composer.RecordPrompt(text)
-			m.composer.Reset()
-			m.recalculateLayout()
-			return m.dispatchUserMessage(text, mode)
+		if text == "" || !m.activeRunInProgress() {
+			return m, nil
 		}
-		return m.run(keymap.InputNewline, sc)
+		mode := m.alternateFollowUpMode()
+		m.composer.RecordPrompt(text)
+		m.composer.Reset()
+		m.recalculateLayout()
+		return m.dispatchUserMessage(text, mode)
 	}
 	return m, nil
 }
@@ -516,54 +536,78 @@ func (m Model) setEffort(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
 		return m.openModelPicker(pickerFocusEffort)
 	}
-	eff := strings.ToLower(strings.TrimSpace(args[0]))
-	if m.draftMode || m.activeProj == nil {
-		if m.draft.Options == nil {
-			m.draft.Options = make(map[string]any)
+	effort := strings.ToLower(strings.TrimSpace(args[0]))
+	return m.updateModelOptions("Reasoning effort: "+effort, func(options map[string]any) {
+		applyEffortSlashOption(options, effort)
+	})
+}
+
+func (m Model) cycleEffort() (Model, tea.Cmd) {
+	providerID, selection, _, _ := m.currentSelectionSnapshot()
+	option, ok := m.reasoningOption(providerID, selection.Model)
+	if !ok {
+		return m, m.setToast(toastInfo, cmp.Or(selection.Model, "This model")+" has no reasoning effort setting")
+	}
+	current, ok := lookupOptionString(selection.Options, option)
+	if !ok {
+		current = defaultChoiceID(option.Choices)
+	}
+	at := slices.IndexFunc(option.Choices, func(choice provider.ModelOptionChoice) bool {
+		return strings.EqualFold(choice.ID, current)
+	})
+	next := option.Choices[(at+1)%len(option.Choices)].ID
+	return m.updateModelOptions("Reasoning effort: "+next, func(options map[string]any) {
+		delete(options, "effort")
+		delete(options, "reasoningEffort")
+		options[option.ID] = next
+	})
+}
+
+func (m Model) reasoningOption(providerID domain.ProviderInstanceID, modelID string) (provider.ModelOptionDescriptor, bool) {
+	instance := m.findProvider(providerID)
+	if instance == nil {
+		return provider.ModelOptionDescriptor{}, false
+	}
+	for _, model := range instance.Models {
+		if !modelMatchesExactly(model, modelID) {
+			continue
 		}
-		applyEffortSlashOption(m.draft.Options, eff)
-		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, m.draft.RuntimeMode)
-		m.recalculateLayout()
-		return m, m.setToast(toastSuccess, "Draft reasoning effort: "+eff)
+		for _, option := range model.Options {
+			if isReasoningOption(option) && option.Kind == provider.ModelOptionSelect && len(option.Choices) > 0 {
+				return option, true
+			}
+		}
 	}
-	sel := m.activeProj.Thread.ModelSelection
-	sel.Options = cloneOptionMap(sel.Options)
-	if sel.Options == nil {
-		sel.Options = make(map[string]any)
-	}
-	applyEffortSlashOption(sel.Options, eff)
-	m.rememberSessionSelection(m.activeProj.Thread.ProviderInstanceID, sel.Model, sel.Options, m.activeProj.Thread.RuntimeMode)
-	return m, m.setModelSelectionCmd(m.activeThreadID, sel)
+	return provider.ModelOptionDescriptor{}, false
 }
 
 func (m Model) setFastMode(args []string) (Model, tea.Cmd) {
-	var nextFast bool
-	switch {
-	case len(args) > 0:
+	_, selection, _, _ := m.currentSelectionSnapshot()
+	fast := !isFastModeEnabled(selection.Options)
+	if len(args) > 0 {
 		arg := strings.ToLower(args[0])
-		nextFast = arg == "on" || arg == "true" || arg == "1" || arg == "fast"
-	case m.draftMode || m.activeProj == nil:
-		nextFast = !isFastModeEnabled(m.draft.Options)
-	default:
-		nextFast = !isFastModeEnabled(m.activeProj.Thread.ModelSelection.Options)
+		fast = arg == "on" || arg == "true" || arg == "1" || arg == "fast"
 	}
+	return m.updateModelOptions("Fast mode: "+yesNo(fast), func(options map[string]any) {
+		applyFastSlashOption(options, fast)
+	})
+}
+
+func (m Model) updateModelOptions(notice string, change func(map[string]any)) (Model, tea.Cmd) {
+	_, selection, _, _ := m.currentSelectionSnapshot()
+	options := make(map[string]any, len(selection.Options)+1)
+	maps.Copy(options, selection.Options)
+	change(options)
+	selection.Options = options
 	if m.draftMode || m.activeProj == nil {
-		if m.draft.Options == nil {
-			m.draft.Options = make(map[string]any)
-		}
-		applyFastSlashOption(m.draft.Options, nextFast)
-		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, m.draft.RuntimeMode)
+		m.draft.Options = options
+		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, options, m.draft.RuntimeMode)
 		m.recalculateLayout()
-		return m, m.setToast(toastSuccess, "Draft fast mode: "+yesNo(nextFast))
+		return m, m.setToast(toastSuccess, notice)
 	}
-	sel := m.activeProj.Thread.ModelSelection
-	sel.Options = cloneOptionMap(sel.Options)
-	if sel.Options == nil {
-		sel.Options = make(map[string]any)
-	}
-	applyFastSlashOption(sel.Options, nextFast)
-	m.rememberSessionSelection(m.activeProj.Thread.ProviderInstanceID, sel.Model, sel.Options, m.activeProj.Thread.RuntimeMode)
-	return m, m.setModelSelectionCmd(m.activeThreadID, sel)
+	thread := m.activeProj.Thread
+	m.rememberSessionSelection(thread.ProviderInstanceID, selection.Model, options, thread.RuntimeMode)
+	return m, m.setModelSelectionCmd(m.activeThreadID, selection, notice)
 }
 
 func (m Model) setMode(args []string) (Model, tea.Cmd) {

@@ -19,7 +19,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
-	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 type FocusPane int
@@ -149,6 +148,9 @@ type Model struct {
 	deleteModal deleteConfirmModal
 	modelPicker modelPickerModel
 	dialogs     []dialog.Dialog[intent]
+	chord       chord
+	chordID     int
+	after       func(time.Duration, tea.Msg) tea.Cmd
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -190,6 +192,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		newModal:          newNewThreadModal(theme),
 		renameModal:       newRenameThreadModal(theme),
 		modelPicker:       newModelPickerModel(theme),
+		after:             afterDelay,
 	}
 	m.resetDraftState()
 	m.recalculateLayout()
@@ -260,6 +263,12 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case chordExpiredMsg:
+		if msg.id == m.chordID {
+			m.chord = chordNone
+		}
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
 		return m, nil
@@ -716,78 +725,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	key := msg.String()
-	if command, ok := keymap.ForKey(keymap.Global, key); ok && command.ID == keymap.AppQuit {
-		return m.run(command.ID, SlashCommand{})
-	}
-	if len(m.dialogs) > 0 {
-		return m.updateDialog(msg)
-	}
-	if m.overlay != OverlayNone {
-		return m.handleOverlayKey(msg)
-	}
-	if m.showSidebar && key != "ctrl+b" && key != "ctrl+n" && key != "ctrl+c" && key != "?" {
-		return m.handleSidebarKey(msg)
-	}
-	if id, ok := m.binding(keymap.Global, key); ok {
-		return m.run(id, SlashCommand{})
-	}
-	if m.focus == FocusComposer {
-		if id, ok := m.binding(keymap.Composer, key); ok {
-			return m.run(id, SlashCommand{})
-		}
-	}
-
-	if key == "tab" || key == "shift+tab" {
-		if key == "tab" && m.focus == FocusComposer && m.composer.HasPopup() {
-			m.composer.CompletePopup(false)
-			m.recalculateLayout()
-			return m, nil
-		}
-		if m.focus == FocusRuntimeRequest && m.timeline.requestWidget.HasPending() {
-			req := m.timeline.requestWidget.request
-			if req != nil && req.Kind == domain.RequestKindUserInput && len(req.Questions) > 1 {
-				act, cmd := m.timeline.requestWidget.Update(msg)
-				return m.applyRequestAction(act, cmd)
-			}
-		}
-		delta := 1
-		if key == "shift+tab" {
-			delta = -1
-		}
-		return m, m.cycleFocus(delta)
-	}
-
-	switch m.focus {
-	case FocusComposer:
-		return m.handleComposerKey(msg)
-	case FocusRuntimeRequest:
-		act, cmd := m.timeline.requestWidget.Update(msg)
-		return m.applyRequestAction(act, cmd)
-	case FocusSidebar:
-		return m.handleSidebarKey(msg)
-	case FocusTimeline:
-		return m.handleTimelineKey(msg)
-	case FocusInspector:
-		return m.handleInspectorKey(msg)
-	}
-	return m, nil
-}
-
-func (m Model) canOpenHelpWithQuestionMark() bool {
-	switch m.focus {
-	case FocusTimeline, FocusInspector:
-		return true
-	case FocusSidebar:
-		return !m.sidebar.filtering
-	case FocusComposer:
-		return strings.TrimSpace(m.composer.Value()) == ""
-	default:
-		return false
-	}
-}
-
 func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.overlay {
 	case OverlayNewThread:
@@ -939,21 +876,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.dispatchUserMessage(text, "")
 
 	case "esc":
-		if m.editingQueuedRunID != "" {
-			m.editingQueuedRunID = ""
-			m.composer.Reset()
-			m.recalculateLayout()
-			return m, m.setToast(toastInfo, "Cancelled editing queued message")
-		}
-		if strings.TrimSpace(m.composer.Value()) != "" {
-			m.composer.Reset()
-			m.recalculateLayout()
-			return m, nil
-		}
-		if m.activeThreadID != "" {
-			return m, m.setFocus(FocusTimeline)
-		}
-		return m, nil
+		return m.handleComposerEscape()
 	}
 
 	return m.updateComposer(msg)
@@ -2145,17 +2068,10 @@ func (m Model) renderFooterBar(width int) string {
 	case FocusTimeline:
 		legend = "j/k/n/p select · Enter toggle/diff · 1-3 plan actions · g/G top/bottom · e tools · i composer · ? help"
 	default:
-		inbox := "Ctrl+B inbox"
-		count := 0
-		for _, thread := range m.threads {
-			if thread.ID != m.activeThreadID && thread.PendingRuntimeRequest != nil {
-				count++
-			}
-		}
-		if count > 0 {
-			inbox += fmt.Sprintf(" (%d)", count)
-		}
-		legend = inbox + "   Ctrl+K commands   Ctrl+O model   ? help"
+		legend = m.keyLegend()
+	}
+	if m.chord == chordLeader {
+		legend = m.keyLegend()
 	}
 	right := ""
 	if project := m.findProject(m.activeProjectID()); project != nil && width >= visualWidth(legend)+visualWidth(project.Title)+5 {

@@ -476,7 +476,7 @@ func (w runtimeRequestWidget) viewApproval(innerW int, focused bool) string {
 
 	hint := "←/→/1-9 select · Enter confirm · f feedback · d deny · Esc dismiss"
 	if !focused {
-		hint = "Ctrl+A to focus approval · or type in composer to decline with feedback"
+		hint = "Tab to focus approval · or type in composer to decline with feedback"
 	}
 	lines = append(lines, w.theme.Subtle.Render(truncateString(hint, innerW)))
 
@@ -545,7 +545,7 @@ func (w runtimeRequestWidget) viewQuestion(innerW int, focused bool) string {
 		hint = "1-9 pick & advance · ↑/↓ choose · Tab next Q · c custom · Enter submit"
 	}
 	if !focused {
-		hint = "Press Ctrl+A or Tab to answer question"
+		hint = "Press Tab to answer question"
 	}
 	lines = append(lines, w.theme.Subtle.Render(truncateString(hint, innerW)))
 
@@ -815,6 +815,14 @@ func (t *timelineModel) UpdateViewport(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
+func (t *timelineModel) PageUp() { t.viewport.PageUp() }
+
+func (t *timelineModel) PageDown() { t.viewport.PageDown() }
+
+func (t *timelineModel) ScrollToTop() { t.viewport.GotoTop() }
+
+func (t *timelineModel) ScrollToBottom() { t.viewport.GotoBottom() }
+
 func (t *timelineModel) resizeViewport() {
 	t.viewport.SetWidth(t.width)
 	t.viewport.SetHeight(t.height)
@@ -1063,7 +1071,7 @@ func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry,
 	}
 
 	if len(blocks) == 0 {
-		return t.renderCenteredHint("Send a message to start the conversation.", "Thread ready · Ctrl+O model · Shift+Tab plan · Ctrl+D diff", contentW), entries, actionablePlanMD
+		return t.renderCenteredHint("Send a message to start the conversation.", "Thread ready · ctrl+x m model · shift+tab plan · ctrl+x d diff", contentW), entries, actionablePlanMD
 	}
 	return strings.Join(blocks, "\n\n"), entries, actionablePlanMD
 }
@@ -1203,7 +1211,7 @@ func (t timelineModel) renderWorkGroup(group []domain.TurnItem, width int, isSel
 		rowStyle = t.theme.DiffDel.Bold(true)
 	}
 
-	hint := "Ctrl+E"
+	hint := "ctrl+x e"
 	if isSelected {
 		hint = "Enter to toggle"
 		rowStyle = t.theme.OptionActive

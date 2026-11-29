@@ -35,6 +35,9 @@ func ParseSlashCommand(input string) (SlashCommand, bool) {
 	if len(fields) == 0 {
 		return SlashCommand{Name: "", Raw: trimmed}, true
 	}
+	if strings.Contains(fields[0], "/") {
+		return SlashCommand{}, false
+	}
 	name := strings.ToLower(fields[0])
 	rawArgs := strings.TrimSpace(strings.TrimPrefix(body, fields[0]))
 	return SlashCommand{
@@ -584,9 +587,9 @@ func (c composerModel) buildLeftPills(ctx composerRenderCtx) ([]string, composer
 	}
 
 	if ctx.PendingApproval {
-		appendPart(c.theme.PillApproval.Render("Approval · Ctrl+A"))
+		appendPart(c.theme.PillApproval.Render("Approval · Tab"))
 	} else if ctx.PendingInput {
-		appendPart(c.theme.PillInput.Render("Input · Ctrl+A"))
+		appendPart(c.theme.PillInput.Render("Input · Tab"))
 	}
 
 	return leftParts, spans
@@ -649,10 +652,10 @@ func (c composerModel) renderRightAction(ctx composerRenderCtx) string {
 		canSteer := ctx.Caps == nil || ctx.Caps.Turns.SupportsActiveSteering
 		defaultSteer := ctx.DefaultFollowUp != config.FollowUpBehaviorQueue && canSteer
 		if defaultSteer {
-			return c.theme.ComposerPillActive.Render("↵ Steer") + " " + c.theme.Subtle.Render("Alt+↵ Queue")
+			return c.theme.ComposerPillActive.Render("↵ Steer") + " " + c.theme.Subtle.Render("ctrl+x ↵ Queue")
 		}
 		if canSteer {
-			return c.theme.ComposerPillActive.Render("↵ Queue") + " " + c.theme.Subtle.Render("Alt+↵ Steer")
+			return c.theme.ComposerPillActive.Render("↵ Queue") + " " + c.theme.Subtle.Render("ctrl+x ↵ Steer")
 		}
 		return c.theme.ComposerPillActive.Render("↵ Queue")
 	case hasText:
