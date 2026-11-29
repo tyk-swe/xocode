@@ -79,7 +79,7 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, nil
 	}
-	m.diff = &diffScreen{source: source, view: diffview.New(m.theme.Palette), revision: diffRevision(m.activeProj, source)}
+	m.diff = &diffScreen{source: source, view: diffview.New(m.palette), revision: diffRevision(m.activeProj, source)}
 	m.recalculateLayout()
 	return m, m.loadDiffCmd(source)
 }
@@ -303,7 +303,7 @@ func pluralize(count int, noun string) string {
 
 func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	screen := *m.diff
-	palette := m.theme.Palette
+	palette := m.palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	strong := lipgloss.NewStyle().Foreground(palette.Text).Bold(true)
 	files, added, removed := screen.view.Totals()
@@ -336,8 +336,8 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 }
 
 func (m Model) diffHints(width int) string {
-	keys := lipgloss.NewStyle().Foreground(m.theme.Palette.Text)
-	labels := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	keys := lipgloss.NewStyle().Foreground(m.palette.Text)
+	labels := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	hints := [][2]string{{"esc", "back"}, {"d", "source"}}
 	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 		hints = append(hints, [2]string{"r", "roll back"})

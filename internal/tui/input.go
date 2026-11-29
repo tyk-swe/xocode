@@ -137,7 +137,7 @@ func (m Model) statusParts(width int) (string, string) {
 }
 
 func (m Model) statusLeft(room int) string {
-	palette := m.theme.Palette
+	palette := m.palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	fit := func(line string) string { return ansi.Truncate(line, room, "…") }
 	switch {
@@ -157,7 +157,7 @@ func (m Model) statusLeft(room int) string {
 }
 
 func (m Model) statusRight() []string {
-	palette := m.theme.Palette
+	palette := m.palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	warning := lipgloss.NewStyle().Foreground(palette.Warning)
 	var hints []string
@@ -189,9 +189,9 @@ func (m Model) followUpHint() string {
 	if canSteer && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
 		verb, other = other, verb
 	}
-	hint := keyHint(m.theme.Palette, "↵", verb)
+	hint := keyHint(m.palette, "↵", verb)
 	if canSteer {
-		hint += "  " + keyHint(m.theme.Palette, keymap.LeaderKey+" ↵", other)
+		hint += "  " + keyHint(m.palette, keymap.LeaderKey+" ↵", other)
 	}
 	return hint
 }
@@ -219,9 +219,9 @@ func (m Model) interactionMode() domain.InteractionMode {
 
 func (m Model) modeColor(mode domain.InteractionMode) color.Color {
 	if mode == domain.InteractionModePlan {
-		return m.theme.Palette.Plan
+		return m.palette.Plan
 	}
-	return m.theme.Palette.Build
+	return m.palette.Build
 }
 
 func (m Model) animating() bool {
@@ -269,7 +269,7 @@ func (m Model) queuedRuns() []queuedRun {
 }
 
 func (m Model) queuedRow(width int, queued []queuedRun) string {
-	return composer.QueuedRow(m.theme.Palette, width, len(queued), oneLine(queued[0].text), m.modeColor(m.interactionMode()))
+	return composer.QueuedRow(m.palette, width, len(queued), oneLine(queued[0].text), m.modeColor(m.interactionMode()))
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {

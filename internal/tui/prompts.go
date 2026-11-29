@@ -82,13 +82,13 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			if shown, ok := m.prompt.(dock.Question); ok && shown.Key() == key {
 				return shown.Refresh(request), nil
 			}
-			return dock.NewQuestion(m.theme.Palette, request)
+			return dock.NewQuestion(m.palette, request)
 		}
 		item := requestItem(m.activeProj, request.ToolItemID)
 		if shown, ok := m.prompt.(dock.Permission); ok && shown.Key() == key {
 			return shown.Refresh(request, item), nil
 		}
-		return dock.NewPermission(m.theme.Palette, request, item), nil
+		return dock.NewPermission(m.palette, request, item), nil
 	}
 	key, _, ok := m.readyPlan()
 	if !ok || m.hiddenPlans[key] || !m.composer.Empty() {
@@ -97,7 +97,7 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 	if shown, ok := m.prompt.(dock.Plan); ok && shown.Key() == key {
 		return shown, nil
 	}
-	return dock.NewPlan(m.theme.Palette, key), nil
+	return dock.NewPlan(m.palette, key), nil
 }
 
 func (m Model) syncPrompt() (Model, tea.Cmd) {

@@ -93,9 +93,6 @@ type (
 		reload bool
 		lost   restore
 	}
-	toastDismissMsg struct {
-		id int
-	}
 	subscribedMsg struct {
 		ch    <-chan Event
 		unsub func()
@@ -222,17 +219,7 @@ func (m Model) sendMessageCmd(input SendMessageInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SendMessage(ctx, input)
-		notice := ""
-		if err == nil {
-			switch input.DispatchMode {
-			case domain.DispatchQueueAfterActive:
-				notice = "Message queued"
-			case domain.DispatchSteerActive:
-				notice = "Steer sent to active run"
-			}
-		}
-		return actionResultMsg{notice: notice, err: err, lost: lost}
+		return actionResultMsg{err: backend.SendMessage(ctx, input), lost: lost}
 	}
 }
 
@@ -294,8 +281,7 @@ func (m Model) setRuntimeModeCmd(threadID domain.ThreadID, mode domain.RuntimeMo
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SetRuntimeMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Permissions set to %s", permissionSpecForMode(mode).label), err: err, reload: true}
+		return actionResultMsg{err: backend.SetRuntimeMode(ctx, threadID, mode), reload: true}
 	}
 }
 
@@ -303,8 +289,7 @@ func (m Model) setInteractionModeCmd(threadID domain.ThreadID, mode domain.Inter
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SetInteractionMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Interaction mode set to %s", mode), err: err, reload: true}
+		return actionResultMsg{err: backend.SetInteractionMode(ctx, threadID, mode), reload: true}
 	}
 }
 
@@ -392,8 +377,7 @@ func (m Model) respondRuntimeRequestCmd(input RespondRuntimeRequestInput) tea.Cm
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.RespondRuntimeRequest(ctx, input)
-		return actionResultMsg{notice: "Response submitted", err: err, reload: true}
+		return actionResultMsg{err: backend.RespondRuntimeRequest(ctx, input), reload: true}
 	}
 }
 
@@ -401,8 +385,7 @@ func (m Model) dismissRuntimeRequestCmd(threadID domain.ThreadID, reqID domain.R
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.DismissRuntimeRequest(ctx, threadID, reqID)
-		return actionResultMsg{notice: "Request dismissed", err: err, reload: true}
+		return actionResultMsg{err: backend.DismissRuntimeRequest(ctx, threadID, reqID), reload: true}
 	}
 }
 

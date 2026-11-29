@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -3243,5 +3245,76 @@ func TestOpenDialogStartsADraftInTheChosenProject(t *testing.T) {
 	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
 		t.Fatalf("expected the new thread in the chosen project, got %+v", fb.createdInputs)
+	}
+}
+
+func TestToastsFloatAtTheTopRightAndExpire(t *testing.T) {
+	m := bootModel(t, newFakeBackend(), 100, 30)
+	defer m.Close()
+	var scheduled []tea.Msg
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		scheduled = append(scheduled, msg)
+		return nil
+	}
+	before := strings.Split(screen(m), "\n")
+
+	next, _ := m.Update(actionResultMsg{err: errors.New("send failed: provider offline\x1b[2J, " + strings.Repeat("retry later ", 12))})
+	m = next.(Model)
+	lines := strings.Split(screen(m), "\n")
+	assertStrictFrameBounds(t, "toast", screen(m), 100, 30)
+	row := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "send failed") })
+	if row < 0 || row > 3 {
+		t.Fatalf("expected the error near the top:\n%s", screen(m))
+	}
+	column := ansi.StringWidth(lines[row][:strings.Index(lines[row], "send failed")])
+	if column < 30 || !strings.HasSuffix(strings.TrimRight(lines[row], " "), "┃") {
+		t.Fatalf("expected a bordered toast on the right, got column %d in %q", column, lines[row])
+	}
+	if lines[0] != before[0] {
+		t.Fatalf("expected the toast to float without pushing the transcript down:\n%q\n%q", before[0], lines[0])
+	}
+	if strings.Count(screen(m), "retry") != 12 {
+		t.Fatalf("expected a long error to wrap:\n%s", screen(m))
+	}
+
+	i := slices.IndexFunc(scheduled, func(msg tea.Msg) bool { _, ok := msg.(toastDismissMsg); return ok })
+	if i < 0 {
+		t.Fatalf("expected an error toast to expire, scheduled %v", scheduled)
+	}
+	next, _ = m.Update(scheduled[i])
+	m = next.(Model)
+	assertScreen(t, m, nil, []string{"send failed"})
+}
+
+type oneFrameModel struct{}
+
+func (oneFrameModel) Init() tea.Cmd { return tea.Quit }
+
+func (m oneFrameModel) Update(tea.Msg) (tea.Model, tea.Cmd) { return m, nil }
+
+func (oneFrameModel) View() tea.View {
+	return tea.NewView(lipgloss.NewStyle().Foreground(lipgloss.Color("#123456")).Render("frame"))
+}
+
+func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want bool
+	}{
+		{name: "tmux", env: []string{"TERM=tmux-256color", "TERM_PROGRAM=tmux", "COLORTERM=truecolor"}, want: true},
+		{name: "no COLORTERM", env: []string{"TERM=tmux-256color", "TERM_PROGRAM=tmux"}},
+		{name: "GNU screen", env: []string{"TERM=screen-256color", "COLORTERM=truecolor"}},
+		{name: "NO_COLOR", env: []string{"TERM=tmux-256color", "COLORTERM=truecolor", "NO_COLOR=1"}},
+	} {
+		var out bytes.Buffer
+		opts := append(programOptions(t.Context(), append(tc.env, "TTY_FORCE=1")),
+			tea.WithInput(nil), tea.WithOutput(&out), tea.WithWindowSize(20, 3), tea.WithoutSignals())
+		if _, err := tea.NewProgram(oneFrameModel{}, opts...).Run(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.Contains(out.String(), "38;2;18;52;86"); got != tc.want {
+			t.Errorf("%s: true color output = %v, want %v: %q", tc.name, got, tc.want, out.String())
+		}
 	}
 }

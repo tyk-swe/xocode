@@ -107,7 +107,7 @@ func (m Model) sidebarView() string {
 }
 
 func (m Model) sidebarBody(width int) []string {
-	heading := lipgloss.NewStyle().Foreground(m.theme.Palette.Text).Bold(true)
+	heading := lipgloss.NewStyle().Foreground(m.palette.Text).Bold(true)
 	title := "Loading thread…"
 	if m.activeProj != nil {
 		title = m.activeProj.Thread.Title
@@ -144,7 +144,7 @@ func (m Model) contextSection() sidebarSection {
 	if summary.cost != nil {
 		lines = append(lines, fmt.Sprintf("$%.2f spent", *summary.cost))
 	}
-	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	return sidebarSection{title: "Context", lines: styledLines(muted, lines)}
 }
 
@@ -155,12 +155,12 @@ func (m Model) todoSection(width int) sidebarSection {
 	}
 	var lines []string
 	for _, step := range steps {
-		marker, color := "[ ] ", m.theme.Palette.Muted
+		marker, color := "[ ] ", m.palette.Muted
 		switch step.Status {
 		case "completed":
 			marker = "[✓] "
 		case "running":
-			marker, color = "[•] ", m.theme.Palette.Warning
+			marker, color = "[•] ", m.palette.Warning
 		}
 		for i, line := range wrapPlain(step.Text, width-len("[ ] ")) {
 			if i > 0 {
@@ -182,7 +182,7 @@ func latestTodoSteps(plans []domain.PlanArtifact) []domain.PlanStep {
 }
 
 func (m Model) filesSection(width int) sidebarSection {
-	palette := m.theme.Palette
+	palette := m.palette
 	var lines []string
 	for _, file := range m.modified.files {
 		stats := lipgloss.NewStyle().Foreground(palette.Diff.Added).Render(fmt.Sprintf("+%d", file.Insertions)) + " " +
@@ -196,22 +196,22 @@ func (m Model) filesSection(width int) sidebarSection {
 }
 
 func (m Model) subagentSection(width int) sidebarSection {
-	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	var lines []string
 	for _, agent := range m.activeProj.Subagents {
 		name := muted.Render(oneLine(subagentName(agent)))
-		lines = append(lines, alignLeftRight(name, m.theme.RenderSubagentStatus(agent.Status), width))
+		lines = append(lines, alignLeftRight(name, subagentPill(m.palette, agent.Status), width))
 	}
 	return sidebarSection{title: "Subagents", lines: lines}
 }
 
 func (m Model) workflowSection(width int) sidebarSection {
-	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	var lines []string
 	for _, workflow := range m.workflows[:min(len(m.workflows), sidebarWorkflowRows)] {
-		status := m.theme.RenderWorkflowStatus(workflow.Run.Status)
+		status := workflowPill(m.palette, workflow.Run.Status)
 		if pendingAsk(workflow) != nil {
-			status = lipgloss.NewStyle().Foreground(m.theme.Palette.Warning).Render("needs answer")
+			status = lipgloss.NewStyle().Foreground(m.palette.Warning).Render("needs answer")
 		}
 		lines = append(lines, alignLeftRight(muted.Render(oneLine(workflowName(workflow))), status, width))
 	}
@@ -222,7 +222,7 @@ func (m Model) workflowSection(width int) sidebarSection {
 }
 
 func (m Model) sidebarFooter(width int) []string {
-	palette := m.theme.Palette
+	palette := m.palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	text := lipgloss.NewStyle().Foreground(palette.Text)
 	location := truncateStart(m.location(), width)

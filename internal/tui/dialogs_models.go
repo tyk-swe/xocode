@@ -183,7 +183,10 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 		m.draft.Options = cloneOptionMap(change.options)
 		m.draft.RuntimeMode = mode
 		m.recalculateLayout()
-		return m, m.setToast(toastSuccess, cmp.Or(change.notice, "Draft set to "+m.formatProviderModelLabel(change.instance, change.model)))
+		if change.notice == "" {
+			return m, nil
+		}
+		return m, m.setToast(toastSuccess, change.notice)
 	}
 
 	thread := m.activeProj.Thread

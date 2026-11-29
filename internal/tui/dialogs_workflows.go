@@ -62,7 +62,7 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			item.Description = oneLine(name)
 		}
 		if pendingAsk(workflow) != nil {
-			item.Marker, item.MarkerColor, item.Hint = "?", m.theme.Palette.Warning, "needs answer"
+			item.Marker, item.MarkerColor, item.Hint = "?", m.palette.Warning, "needs answer"
 			item.Intent = func(m Model) (Model, tea.Cmd) {
 				return m.openWorkflowAsk(id)
 			}
@@ -82,7 +82,7 @@ func (m Model) openWorkflow(id domain.WorkflowRunID) Model {
 		if !ok {
 			return []string{"This workflow run is no longer listed"}
 		}
-		return append([]string{m.theme.RenderWorkflowStatus(workflow.Run.Status), ""}, stepLines(m.theme.Palette, workflow, width)...)
+		return append([]string{workflowPill(m.palette, workflow.Run.Status), ""}, stepLines(m.palette, workflow, width)...)
 	})
 }
 
@@ -98,7 +98,7 @@ func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 			if !ok || ask == nil {
 				return "This question has been answered"
 			}
-			steps := stepLines(m.theme.Palette, workflow, dialog.Large)
+			steps := stepLines(m.palette, workflow, dialog.Large)
 			return strings.Join(append(steps, "", ui.Sanitize(strings.TrimSpace(ask.Question))), "\n")
 		},
 		items: func(m Model) []dialog.Item[intent] {
@@ -206,8 +206,8 @@ func (m Model) subagentBody(id domain.NodeID, width int) []string {
 		return []string{"This subagent is no longer listed"}
 	}
 	agent := m.activeProj.Subagents[i]
-	heading := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted).Bold(true)
-	lines := []string{m.theme.RenderSubagentStatus(agent.Status)}
+	heading := lipgloss.NewStyle().Foreground(m.palette.Muted).Bold(true)
+	lines := []string{subagentPill(m.palette, agent.Status)}
 	for _, section := range []struct{ title, text string }{
 		{title: "Prompt", text: agent.Prompt},
 		{title: "Progress", text: agent.Progress},

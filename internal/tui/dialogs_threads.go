@@ -72,7 +72,7 @@ func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
 	if !ok {
 		return m, m.setToast(toastError, "No active thread to rename")
 	}
-	form, cmd := dialog.NewForm(m.theme.Palette, "Rename thread", "rename", []dialog.Field{
+	form, cmd := dialog.NewForm(m.palette, "Rename thread", "rename", []dialog.Field{
 		{Value: thread.Title, Placeholder: "Thread title"},
 	}, func(values []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
@@ -200,7 +200,7 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 			return m.selectThread(thread.ID)
 		},
 	}
-	palette := m.theme.Palette
+	palette := m.palette
 	switch {
 	case thread.PendingRuntimeRequest != nil && thread.PendingRuntimeRequest.Kind == domain.RequestKindUserInput:
 		item.Marker, item.MarkerColor = "?", palette.Warning

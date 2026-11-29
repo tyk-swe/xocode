@@ -128,8 +128,8 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 }
 
 func (m Model) leaderLegend(width int) []string {
-	text := lipgloss.NewStyle().Foreground(m.theme.Palette.Text)
-	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	text := lipgloss.NewStyle().Foreground(m.palette.Text)
+	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	lines := []string{" " + text.Bold(true).Render(keymap.LeaderKey)}
 	for _, command := range keymap.Commands() {
 		if command.Leader == "" || !m.enabled(command.ID) {

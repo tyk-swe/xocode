@@ -86,12 +86,12 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			},
 		})
 	}
-	commands, cmd := dialog.NewSelect(m.theme.Palette, "Commands", dialog.Medium, items)
+	commands, cmd := dialog.NewSelect(m.palette, "Commands", dialog.Medium, items)
 	return m.pushDialog(commands), cmd
 }
 
 func (m Model) openHelp() (Model, tea.Cmd) {
-	return m.pushDialog(dialog.NewText[intent](m.theme.Palette, "Help", dialog.Large, helpBody(m.theme.Palette))), nil
+	return m.pushDialog(dialog.NewText[intent](m.palette, "Help", dialog.Large, helpBody(m.palette))), nil
 }
 
 func helpBody(palette ui.Palette) func(width int) []string {
@@ -302,12 +302,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.revertTurn(turns[len(turns)-1].Ordinal)
 
 	case keymap.TranscriptExpand:
-		timeline, open := m.timeline.ToggleAll()
-		m.timeline = timeline
-		if open {
-			return m, m.setToast(toastInfo, "Expanded details")
-		}
-		return m, m.setToast(toastInfo, "Collapsed details")
+		m.timeline = m.timeline.ToggleAll()
+		return m, nil
 
 	case keymap.SidebarToggle:
 		m = m.toggleSidebar()
@@ -494,7 +490,7 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 	if m.draftMode || m.activeThreadID == "" {
 		m.draft.InteractionMode = mode
 		m.recalculateLayout()
-		return m, m.setToast(toastInfo, "Mode set to "+string(mode))
+		return m, nil
 	}
 	return m, m.setInteractionModeCmd(m.activeThreadID, mode)
 }
@@ -507,7 +503,7 @@ func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 		m.draft.RuntimeMode = mode
 		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, mode)
 		m.recalculateLayout()
-		return m, m.setToast(toastInfo, "Permissions set to "+permissionSpecForMode(mode).label)
+		return m, nil
 	}
 	thread := m.activeProj.Thread
 	m.rememberSessionSelection(thread.ProviderInstanceID, thread.ModelSelection.Model, thread.ModelSelection.Options, mode)

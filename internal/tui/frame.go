@@ -29,10 +29,6 @@ func (m *Model) handleResize(width, height int) {
 func (m *Model) recalculateLayout() {
 	w, h := m.width, m.height
 	home := m.activeThreadID == ""
-	top := 0
-	if m.toastText != "" {
-		top = 1
-	}
 	m.sidebarRect = paneRect{}
 	columnW := w
 	if m.sidebarVisible() {
@@ -67,9 +63,9 @@ func (m *Model) recalculateLayout() {
 		logoH := wordmarkRows(w, h)
 		gap := min(logoH, 1)
 		x := (w - cw) / 2
-		cy := max(top+(h-top-ch+logoH+gap)/2, top+logoH+gap)
-		cy = max(min(cy, h-ch-statusRows), top)
-		popupH := m.composer.PopupHeight(cy - top)
+		cy := max((h-ch+logoH+gap)/2, logoH+gap)
+		cy = max(min(cy, h-ch-statusRows), 0)
+		popupH := m.composer.PopupHeight(cy)
 		m.wordmarkRect = paneRect{x: x, y: cy - logoH - gap, w: cw, h: logoH}
 		m.composerRect = paneRect{x: x, y: cy, w: cw, h: ch}
 		m.popupRect = paneRect{x: x, y: cy - popupH, w: cw, h: popupH}
@@ -77,21 +73,21 @@ func (m *Model) recalculateLayout() {
 		return
 	}
 	if m.prompt != nil {
-		ch = min(len(m.prompt.View(m.promptSize(cw))), max(h-statusRows-top, 1))
+		ch = min(len(m.prompt.View(m.promptSize(cw))), max(h-statusRows, 1))
 	}
-	cy := max(h-statusRows-ch, top)
+	cy := max(h-statusRows-ch, 0)
 	if m.prompt != nil && m.prompt.Fullscreen() {
 		queueH = 0
 	}
 	popupH := 0
 	if m.prompt == nil {
-		popupH = m.composer.PopupHeight(cy - top - queueH)
+		popupH = m.composer.PopupHeight(cy - queueH)
 	}
 	m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
 	m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
 	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
-	m.timelineRect = paneRect{x: margin, y: top, w: cw, h: max(cy-queueH-top, 0)}
+	m.timelineRect = paneRect{x: margin, w: cw, h: max(cy-queueH, 0)}
 	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
 }
 
@@ -135,30 +131,30 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 			footer.draw(buf, m.homeFooter(footer.w), nil)
 		}
 	} else {
-		body := m.theme.Muted.Render("Loading thread…")
+		body := lipgloss.NewStyle().Foreground(m.palette.Muted).Render("Loading thread…")
 		if m.activeProj != nil {
 			body = m.timeline.View(m.scanFrame / 2)
 		}
 		m.timelineRect.draw(buf, body, nil)
 		if queued := m.queuedRuns(); len(queued) > 0 {
-			m.queueRect.draw(buf, m.queuedRow(m.queueRect.w, queued), m.theme.Palette.Panel)
+			m.queueRect.draw(buf, m.queuedRow(m.queueRect.w, queued), m.palette.Panel)
 		}
 	}
 	if m.prompt != nil {
 		lines, _ := m.promptLines(m.composerRect.w, m.composerRect.h)
-		m.composerRect.draw(buf, strings.Join(lines, "\n"), m.theme.Palette.Panel)
+		m.composerRect.draw(buf, strings.Join(lines, "\n"), m.palette.Panel)
 	} else {
 		box := m.composerBox(m.composerRect.w)
 		edge := m.composerRect
 		edge.y, edge.h = edge.y+len(box.Lines)-1, 1
 		body := m.composerRect
 		body.h = len(box.Lines) - 1
-		body.draw(buf, strings.Join(box.Lines[:body.h], "\n"), m.theme.Palette.Element)
+		body.draw(buf, strings.Join(box.Lines[:body.h], "\n"), m.palette.Element)
 		edge.draw(buf, box.Lines[body.h], nil)
 	}
 	m.statusRect.draw(buf, m.statusLine(m.statusRect.w), nil)
 	if m.popupRect.h > 0 {
-		m.popupRect.draw(buf, strings.Join(m.composer.Popup(m.popupRect.w, m.popupRect.h), "\n"), m.theme.Palette.Panel)
+		m.popupRect.draw(buf, strings.Join(m.composer.Popup(m.popupRect.w, m.popupRect.h), "\n"), m.palette.Panel)
 	}
 }
 
@@ -170,28 +166,28 @@ func (m Model) render() string {
 	} else {
 		m.drawThread(buf)
 	}
-	paintBackground(buf, buf.Bounds(), m.theme.Bg)
+	paintBackground(buf, buf.Bounds(), m.palette.Screen)
 	if m.sidebarVisible() {
 		if m.sidebarOverlaid() {
-			ui.Dim(buf, buf.Bounds(), m.theme.Palette.Text)
+			ui.Dim(buf, buf.Bounds(), m.palette.Text)
 		}
-		m.sidebarRect.draw(buf, m.sidebarView(), m.theme.Palette.Panel)
+		m.sidebarRect.draw(buf, m.sidebarView(), m.palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
-		ui.Dim(buf, buf.Bounds(), m.theme.Palette.Text)
+		ui.Dim(buf, buf.Bounds(), m.palette.Text)
 	}
 	if m.chord == chordLeader {
 		lines := m.leaderLegend(w)
-		paneRect{y: h - len(lines), w: w, h: len(lines)}.draw(buf, strings.Join(lines, "\n"), m.theme.Palette.Panel)
+		paneRect{y: h - len(lines), w: w, h: len(lines)}.draw(buf, strings.Join(lines, "\n"), m.palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
 		panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())
 		area := panel.Area
-		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, panel.Content, m.theme.Palette.Panel)
+		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, panel.Content, m.palette.Panel)
 	}
 	if m.toastText != "" {
-		toast := paneRect{w: w, h: 1}
-		toast.draw(buf, m.renderToastBar(w), m.theme.Bg)
+		area, content := m.toastPanel()
+		area.draw(buf, content, m.palette.Panel)
 	}
 	return buf.Render()
 }

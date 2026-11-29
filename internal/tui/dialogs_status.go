@@ -32,7 +32,7 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 }
 
 func statusBody(m Model, width int) []string {
-	palette := m.theme.Palette
+	palette := m.palette
 	heading := lipgloss.NewStyle().Foreground(palette.Muted).Bold(true)
 	label := lipgloss.NewStyle().Foreground(palette.Muted)
 	value := lipgloss.NewStyle().Foreground(palette.Text)

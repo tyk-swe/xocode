@@ -59,7 +59,7 @@ func (m Model) openWorktree() (Model, tea.Cmd) {
 	if m.draftMode {
 		branch, base = m.draft.Branch, m.draft.BaseRef
 	}
-	form, cmd := dialog.NewForm(m.theme.Palette, "New worktree", "use worktree", []dialog.Field{
+	form, cmd := dialog.NewForm(m.palette, "New worktree", "use worktree", []dialog.Field{
 		{Label: "Branch", Value: branch, Placeholder: "auto"},
 		{Label: "Base ref", Value: base, Placeholder: "current HEAD"},
 	}, func(values []string) intent {
@@ -200,11 +200,7 @@ func (m *Model) syncDraftProviderDefaults() {
 func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 	m.draft.UseWorktree = !m.draft.UseWorktree
 	m.recalculateLayout()
-	label := "Local checkout"
-	if m.draft.UseWorktree {
-		label = "New isolated worktree"
-	}
-	return m, m.setToast(toastInfo, "Workspace mode: "+label)
+	return m, nil
 }
 
 func (m *Model) rememberSessionSelection(

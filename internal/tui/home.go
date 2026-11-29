@@ -36,7 +36,7 @@ func wordmarkRows(width, height int) int {
 }
 
 func (m Model) wordmark() string {
-	palette := m.theme.Palette
+	palette := m.palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	bold := lipgloss.NewStyle().Foreground(palette.Text).Bold(true)
 	if m.wordmarkRect.h < len(wordmarkBold) {
@@ -72,11 +72,11 @@ func (m Model) homeFooterVisible() bool {
 
 func (m Model) homeFooter(width int) string {
 	version := strings.TrimSpace("xocode " + m.version)
-	return lipgloss.PlaceHorizontal(width, lipgloss.Right, lipgloss.NewStyle().Foreground(m.theme.Palette.Muted).Render(version))
+	return lipgloss.PlaceHorizontal(width, lipgloss.Right, lipgloss.NewStyle().Foreground(m.palette.Muted).Render(version))
 }
 
 func (m Model) draftTitle(width int) string {
-	palette := m.theme.Palette
+	palette := m.palette
 	line := lipgloss.NewStyle().Foreground(palette.Muted).Render("New thread ") +
 		lipgloss.NewStyle().Foreground(palette.Text).Bold(true).Render(oneLine(m.draft.Title))
 	return ansi.Truncate(line, width, "…")

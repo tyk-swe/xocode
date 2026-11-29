@@ -56,7 +56,7 @@ func (l listDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 }
 
 func (m Model) openList(title string, width int, source listSource, actions ...dialog.Action[intent]) (Model, tea.Cmd) {
-	list, cmd := dialog.NewSelect(m.theme.Palette, title, width, source.items(m), actions...)
+	list, cmd := dialog.NewSelect(m.palette, title, width, source.items(m), actions...)
 	return m.pushDialog(listDialog{Select: list, source: source}.sync(m)), cmd
 }
 
@@ -81,7 +81,7 @@ func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 }
 
 func (m Model) openText(title string, width int, body func(Model, int) []string) Model {
-	text := dialog.NewText[intent](m.theme.Palette, title, width, nil)
+	text := dialog.NewText[intent](m.palette, title, width, nil)
 	return m.pushDialog(textDialog{Text: text, body: body}.sync(m))
 }
 

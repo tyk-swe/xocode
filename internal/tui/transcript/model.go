@@ -92,9 +92,9 @@ func (m Model) Show(thread domain.ThreadID, entries []Entry) Model {
 
 func (m Model) Clear() Model { return m.Show("", nil) }
 
-func (m Model) ToggleAll() (Model, bool) {
+func (m Model) ToggleAll() Model {
 	m.openAll, m.toggled = !m.openAll, nil
-	return m.layout(m.viewport.AtBottom()), m.openAll
+	return m.layout(m.viewport.AtBottom())
 }
 
 func (m Model) open(key string) bool {

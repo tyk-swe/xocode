@@ -23,14 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
-)
-
-type toastKind int
-
-const (
-	toastInfo toastKind = iota
-	toastSuccess
-	toastError
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type subState struct {
@@ -68,7 +61,7 @@ func (s *subState) channel() <-chan Event {
 type Model struct {
 	backend       Backend
 	ctx           context.Context
-	theme         *Theme
+	palette       ui.Palette
 	sub           *subState
 	defaultConfig config.Config
 
@@ -145,7 +138,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 			opt(&cfg)
 		}
 	}
-	theme := DefaultTheme()
+	palette := ui.Dark()
 
 	defCfg := config.DefaultConfig("")
 	if backend != nil {
@@ -162,7 +155,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		homeDir:           homeDir,
 		backend:           backend,
 		ctx:               cfg.ctx,
-		theme:             theme,
+		palette:           palette,
 		sub:               &subState{},
 		defaultConfig:     defCfg,
 		initialProject:    cfg.initialProject,
@@ -170,8 +163,8 @@ func NewModel(backend Backend, opts ...Option) Model {
 		width:             120,
 		height:            36,
 		discoveringModels: backend != nil,
-		timeline:          transcript.New(theme.Palette),
-		composer:          composer.New(theme.Palette),
+		timeline:          transcript.New(palette),
+		composer:          composer.New(palette),
 		after:             afterDelay,
 		now:               time.Now,
 	}
@@ -268,7 +261,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toastDismissMsg:
 		if msg.id == m.toastID {
 			m.toastText = ""
-			m.recalculateLayout()
 		}
 		return m, nil
 
@@ -332,11 +324,10 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.recover(msg.lost)
 			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
-		toastCmd := m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection)
-		return m, tea.Batch(toastCmd, projCmd)
+		return m, projCmd
 
 	case threadForkedMsg:
 		if msg.err != nil {
@@ -749,28 +740,6 @@ func (m *Model) syncWorkspaceRoot() tea.Cmd {
 	return scan
 }
 
-func (m Model) formatProviderModelLabel(provID domain.ProviderInstanceID, modelID string) string {
-	provLabel := string(provID)
-	modelLabel := strings.TrimSpace(modelID)
-	if p := m.findProvider(provID); p != nil {
-		if strings.TrimSpace(p.DisplayName) != "" {
-			provLabel = p.DisplayName
-		}
-		if modelLabel != "" {
-			if matched, ok := resolveCatalogModelMatch(p.Models, modelLabel); ok && strings.TrimSpace(matched.DisplayName) != "" {
-				modelLabel = matched.DisplayName
-			}
-		}
-	}
-	if provLabel == "" {
-		return modelLabel
-	}
-	if modelLabel == "" {
-		return provLabel
-	}
-	return provLabel + " · " + modelLabel
-}
-
 func (m Model) currentSelectionSnapshot() (domain.ProviderInstanceID, domain.ModelSelection, domain.RuntimeMode, domain.InteractionMode) {
 	if m.draftMode || m.activeProj == nil {
 		return m.draft.ProviderID, domain.ModelSelection{
@@ -833,7 +802,7 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 			m.draft.InteractionMode = domain.InteractionModePlan
 		}
 		m.recalculateLayout()
-		return m, m.setToast(toastInfo, "Mode: "+string(m.draft.InteractionMode))
+		return m, nil
 	}
 
 	next := domain.InteractionModePlan
@@ -883,20 +852,6 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 		Text:         strings.TrimSpace(draft.Text()),
 		DispatchMode: mode,
 	}, restore{draft: draft})
-}
-
-func (m *Model) setToast(level toastKind, text string) tea.Cmd {
-	m.toastLevel = level
-	m.toastText = text
-	m.toastID++
-	id := m.toastID
-	m.recalculateLayout()
-	if level == toastInfo || level == toastSuccess {
-		return tea.Tick(4*time.Second, func(time.Time) tea.Msg {
-			return toastDismissMsg{id: id}
-		})
-	}
-	return nil
 }
 
 func (m Model) activeShell() *domain.ThreadShell {
@@ -999,17 +954,6 @@ func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, bool) {
 		}
 	}
 	return domain.Checkpoint{}, false
-}
-
-func (m Model) renderToastBar(width int) string {
-	style := m.theme.ToastInfo
-	switch m.toastLevel {
-	case toastSuccess:
-		style = m.theme.ToastSuccess
-	case toastError:
-		style = m.theme.ToastError
-	}
-	return clipLinesToWidth(style.Width(width).Render(truncateString(m.toastText, max(width-2, 8))), width)
 }
 
 func extractUserPrompts(p *domain.ThreadProjection) []string {
