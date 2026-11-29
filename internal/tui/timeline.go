@@ -1080,8 +1080,16 @@ func (t timelineModel) renderDraftCanvas(contentW int) string {
 
 func (t timelineModel) renderCenteredHint(headline, subtitle string, contentW int) string {
 	vpH := max(t.viewport.Height, 6)
-	padTop := max((vpH-4)/2, 1)
-	lines := make([]string, 0, padTop+5)
+	wrapW := max(contentW-2, 1)
+	headlineLines := strings.Split(wrapTextPreserveIndent(headline, wrapW), "\n")
+	var subLines []string
+	if subtitle != "" {
+		subLines = strings.Split(wrapTextPreserveIndent(subtitle, wrapW), "\n")
+	}
+
+	totalLines := len(headlineLines) + 1 + len(subLines)
+	padTop := max((vpH-totalLines)/2, 1)
+	lines := make([]string, 0, padTop+totalLines)
 	for range padTop {
 		lines = append(lines, "")
 	}
@@ -1092,10 +1100,12 @@ func (t timelineModel) renderCenteredHint(headline, subtitle string, contentW in
 		}
 		return strings.Repeat(" ", (contentW-w)/2) + s
 	}
-	lines = append(lines, center(t.theme.ModalTitle.Render(headline)))
+	for _, hl := range headlineLines {
+		lines = append(lines, center(t.theme.ModalTitle.Render(hl)))
+	}
 	lines = append(lines, "")
-	for _, subLine := range strings.Split(subtitle, "\n") {
-		lines = append(lines, center(t.theme.Subtle.Render(truncateString(subLine, contentW))))
+	for _, sl := range subLines {
+		lines = append(lines, center(t.theme.Subtle.Render(sl)))
 	}
 	return strings.Join(lines, "\n")
 }

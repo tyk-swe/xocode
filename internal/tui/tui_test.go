@@ -1051,8 +1051,12 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		t.Fatalf("expected active thread thr_1, got %q", m.ActiveThreadID())
 	}
 
+	if m.showInspector {
+		t.Fatalf("expected Diff/Inspector drawer closed by default at wide width")
+	}
+
 	viewWide := m.View()
-	for _, want := range []string{"XOCODE", "Implement TUI", "Fix SQLite WAL lock", "feat/tui", "Build the Bubble Tea TUI layout", "CHECKPOINTS"} {
+	for _, want := range []string{"XOCODE", "Implement TUI", "Fix SQLite WAL lock", "feat/tui", "Build the Bubble Tea TUI layout"} {
 		if !strings.Contains(viewWide, want) {
 			t.Errorf("wide view missing expected text %q", want)
 		}
@@ -1060,6 +1064,13 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	if strings.Contains(viewWide, "Hidden Subagent Thread") {
 		t.Errorf("subagent child thread should be hidden from primary sidebar list")
 	}
+
+	// Opening Diff drawer via Ctrl+D shows checkpoints and restores clean state on close.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !strings.Contains(m.View(), "CHECKPOINTS") {
+		t.Errorf("expected CHECKPOINTS visible after opening Diff drawer with Ctrl+D")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
 
 	// Select second thread via sidebar navigation.
 	m.setFocus(FocusSidebar)
@@ -1357,13 +1368,20 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	// Inspector starts on Checkpoints tab and auto-loaded checkpoint #0 diff.
-	if len(fb.diffCheckpointHits) == 0 {
-		t.Fatalf("expected initial checkpoint diff load")
+	if m.showInspector {
+		t.Fatalf("expected Diff/Inspector panel closed by default even on wide terminal")
 	}
 
-	// Focus inspector, move down to checkpoint #1, verify diff updates, then press 'r' to rollback.
-	m.setFocus(FocusInspector)
+	// Opening Diff with Ctrl+D opens Checkpoints/Diff tab, focuses Inspector, and loads checkpoint #0 diff.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !m.showInspector || m.Focus() != FocusInspector {
+		t.Fatalf("expected Ctrl+D to open and focus Inspector, got show=%v focus=%v", m.showInspector, m.Focus())
+	}
+	if len(fb.diffCheckpointHits) == 0 {
+		t.Fatalf("expected checkpoint diff load when opening Inspector")
+	}
+
+	// Move down to checkpoint #1, verify diff updates, then press 'r' to rollback.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
 	if !strings.Contains(m.View(), "+newLine()") {
 		t.Errorf("expected checkpoint #1 unified diff patch in inspector")
@@ -2011,21 +2029,33 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Ctrl+D toggles Diff panel off and back on without colliding with Tab.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	// Diff panel starts closed by default even at 140x36.
 	if m.showInspector {
-		t.Fatalf("expected Ctrl+D to hide Diff/Inspector panel")
-	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if !m.showInspector || m.inspector.tab != inspectorTabDiff {
-		t.Fatalf("expected Ctrl+D to reopen Diff panel on Diff tab")
+		t.Fatalf("expected Diff/Inspector panel closed by default at 140x36")
 	}
 
-	// Cycle all 4 diff modes with 's'.
-	m.setFocus(FocusInspector)
+	// Ctrl+D opens Diff panel AND immediately focuses Inspector so 's'/'z'/'2' work without F6.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !m.showInspector || m.inspector.tab != inspectorTabDiff || m.Focus() != FocusInspector {
+		t.Fatalf("expected Ctrl+D to open Diff tab and focus Inspector, got show=%v tab=%v focus=%v", m.showInspector, m.inspector.tab, m.Focus())
+	}
+
+	// Pressing 's' immediately operates on the Diff panel without needing F6.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // Uncommitted
 	if fb.uncommittedDiffHits == 0 || !strings.Contains(m.View(), "+dirtyLine") {
-		t.Fatalf("expected Uncommitted diff mode to load and render dirty diff")
+		t.Fatalf("expected Uncommitted diff mode to load and render dirty diff immediately after Ctrl+D")
+	}
+
+	// Closing with Ctrl+D hides Diff panel and restores FocusComposer.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if m.showInspector || m.Focus() != FocusComposer {
+		t.Fatalf("expected Ctrl+D close to hide Diff panel and restore FocusComposer, got show=%v focus=%v", m.showInspector, m.Focus())
+	}
+
+	// Reopen with Ctrl+D and cycle remaining diff modes without manually setting focus.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !m.showInspector || m.Focus() != FocusInspector {
+		t.Fatalf("expected Ctrl+D reopen to focus Inspector")
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // Branch vs base
 	if fb.branchDiffHits == 0 || !strings.Contains(m.View(), "+branchLine") {
@@ -2130,7 +2160,8 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Click Details tab in inspector top bar.
+	// Open inspector with Ctrl+D, then click Details tab in inspector top bar.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
 	tabClick := tea.MouseMsg{
 		X:      m.inspectorRect.x + 10,
 		Y:      m.inspectorRect.y + 1,
@@ -2147,5 +2178,16 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	for _, r := range []paneRect{m.sidebarRect, m.timelineRect, m.inspectorRect} {
 		next, _ = m.Update(tea.MouseMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseButtonWheelDown})
 		m = next.(Model)
+	}
+
+	// Draft thread hints wrap cleanly without ellipsis truncation even when Diff drawer narrows the center pane.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	if !m.IsDraftMode() {
+		t.Fatalf("expected Ctrl+N to enter Draft Thread mode")
+	}
+	draftView := ansi.Strip(m.View())
+	assertStrictFrameBounds(t, "draft-with-diff-140x36", m.View(), 140, 36)
+	if !strings.Contains(draftView, "Ctrl+K palette") || strings.Contains(draftView, "Shift+Ta…") {
+		t.Fatalf("expected Draft Thread hint lines to wrap instead of truncating with ellipsis:\n%s", draftView)
 	}
 }

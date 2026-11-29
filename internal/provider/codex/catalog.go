@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -296,6 +297,53 @@ func CuratedModels() []provider.ModelInfo {
 	}
 }
 
+func isLegacyCodexSlug(slug string) bool {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if !strings.HasPrefix(s, "gpt-") {
+		return false
+	}
+	rest := strings.TrimPrefix(s, "gpt-")
+	verSeg, variant, _ := strings.Cut(rest, "-")
+	if verSeg == "" {
+		return false
+	}
+
+	majorStr, minorStr, hasMinor := strings.Cut(verSeg, ".")
+	majorDigits := majorStr
+	for i := 0; i < len(majorStr); i++ {
+		if majorStr[i] < '0' || majorStr[i] > '9' {
+			majorDigits = majorStr[:i]
+			break
+		}
+	}
+	if majorDigits == "" {
+		return false
+	}
+	major, err := strconv.Atoi(majorDigits)
+	if err != nil {
+		return false
+	}
+	if major < 6 {
+		return true
+	}
+	if major > 6 {
+		return false
+	}
+
+	minor := 0
+	if hasMinor && minorStr != "" {
+		parsedMinor, err := strconv.Atoi(minorStr)
+		if err != nil {
+			return false
+		}
+		minor = parsedMinor
+	}
+	if minor >= 1 {
+		return false
+	}
+	return variant == "sol" || strings.HasPrefix(variant, "sol-")
+}
+
 func mapCodexModelListItems(items []ModelListItem) ([]provider.ModelInfo, string) {
 	curated := CuratedModels()
 	curatedByID := make(map[string]provider.ModelInfo, len(curated))
@@ -347,6 +395,11 @@ func mapCodexModelListItems(items []ModelListItem) ([]provider.ModelInfo, string
 			if info.Description == "" {
 				info.Description = cm.Description
 			}
+		} else {
+			info.IsLegacy = isLegacyCodexSlug(slug)
+		}
+		if info.IsDefault {
+			info.IsLegacy = false
 		}
 		out = append(out, info)
 	}

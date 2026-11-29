@@ -1499,3 +1499,86 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 		t.Fatalf("turn 2 prompt should not have Ultrathink prefix: %q", turn2Out)
 	}
 }
+
+func TestParseInitializeModelsLegacyClassification(t *testing.T) {
+	payload, err := json.Marshal(map[string]any{
+		"models": []map[string]any{
+			{"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+			{"value": "claude-opus-5-5", "displayName": "Opus 5.5"},
+			{"value": "claude-sonnet-5-5", "displayName": "Sonnet 5.5"},
+			{"value": "claude-fable-5-2", "displayName": "Fable 5.2"},
+			{"value": "claude-haiku-5-5", "displayName": "Haiku 5.5"},
+			{"value": "claude-opus-6-0", "displayName": "Opus 6.0"},
+			{"value": "claude-fable-5-1", "displayName": "Fable 5.1"},
+			{"value": "claude-fable-5", "displayName": "Fable 5"},
+			{"value": "claude-opus-5", "displayName": "Opus 5"},
+			{"value": "claude-sonnet-5", "displayName": "Sonnet 5"},
+			{"value": "claude-opus-4-8", "displayName": "Opus 4.8"},
+			{"value": "claude-opus-4-7", "displayName": "Opus 4.7"},
+			{"value": "claude-opus-4-6", "displayName": "Opus 4.6"},
+			{"value": "claude-sonnet-4-6", "displayName": "Sonnet 4.6"},
+			{"value": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	models, defSlug, err := parseInitializeModels(payload)
+	if err != nil {
+		t.Fatalf("parseInitializeModels: %v", err)
+	}
+	if defSlug != "claude-opus-5-5" {
+		t.Fatalf("defaultSlug = %q, want claude-opus-5-5", defSlug)
+	}
+
+	wantLegacy := map[string]bool{
+		"claude-opus-5-5":           false,
+		"claude-sonnet-5-5":         false,
+		"claude-fable-5-2":          false,
+		"claude-haiku-5-5":          false,
+		"claude-opus-6-0":           false,
+		"claude-fable-5-1":          true,
+		"claude-fable-5":            true,
+		"claude-opus-5":             true,
+		"claude-sonnet-5":           true,
+		"claude-opus-4-8":           true,
+		"claude-opus-4-7":           true,
+		"claude-opus-4-6":           true,
+		"claude-sonnet-4-6":         true,
+		"claude-haiku-4-5-20251001": true,
+	}
+	for _, m := range models {
+		want, ok := wantLegacy[m.ID]
+		if !ok {
+			t.Fatalf("unexpected model ID %q", m.ID)
+		}
+		if m.IsLegacy != want {
+			t.Errorf("model %q IsLegacy = %v, want %v", m.ID, m.IsLegacy, want)
+		}
+	}
+
+	// Default model is never collapsed as legacy even if its slug matches a legacy pattern.
+	legacyDefaultPayload, err := json.Marshal(map[string]any{
+		"models": []map[string]any{
+			{"value": "default", "resolvedModel": "claude-sonnet-5", "displayName": "Default"},
+			{"value": "claude-sonnet-5", "displayName": "Sonnet 5"},
+			{"value": "claude-opus-4-7", "displayName": "Opus 4.7"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy default payload: %v", err)
+	}
+	legacyDefModels, _, err := parseInitializeModels(legacyDefaultPayload)
+	if err != nil {
+		t.Fatalf("parseInitializeModels legacy default: %v", err)
+	}
+	for _, m := range legacyDefModels {
+		if m.ID == "claude-sonnet-5" && (!m.IsDefault || m.IsLegacy) {
+			t.Fatalf("default model must remain non-legacy: %+v", m)
+		}
+		if m.ID == "claude-opus-4-7" && !m.IsLegacy {
+			t.Fatalf("non-default older model must be marked legacy: %+v", m)
+		}
+	}
+}

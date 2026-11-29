@@ -173,7 +173,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		width:          120,
 		height:         36,
 		showSidebar:    true,
-		showInspector:  true,
+		showInspector:  false,
 		focus:          FocusComposer,
 		overlay:        OverlayNone,
 		sidebar:        newSidebarModel(theme),
@@ -1562,18 +1562,20 @@ func (m Model) toggleDiffPanel() (Model, tea.Cmd) {
 	if !m.showInspector {
 		m.diffMaximized = false
 		m.inspector.SetMaximized(false)
+		var focusCmd tea.Cmd
 		if m.focus == FocusInspector {
-			m.setFocus(FocusComposer)
+			focusCmd = m.setFocus(FocusComposer)
 		}
 		m.recalculateLayout()
-		return m, nil
+		return m, focusCmd
 	}
 	if m.width < 120 {
 		m.showSidebar = false
 	}
 	m.inspector.SetTab(inspectorTabDiff)
+	focusCmd := m.setFocus(FocusInspector)
 	m.recalculateLayout()
-	return m, m.loadCurrentDiffSourceCmd()
+	return m, tea.Batch(focusCmd, m.loadCurrentDiffSourceCmd())
 }
 
 func (m Model) loadCurrentDiffSourceCmd() tea.Cmd {
@@ -2252,9 +2254,6 @@ func (m *Model) handleResize(width, height int) {
 	} else {
 		if !m.userToggledSidebar {
 			m.showSidebar = true
-		}
-		if !m.userToggledInspect {
-			m.showInspector = true
 		}
 	}
 

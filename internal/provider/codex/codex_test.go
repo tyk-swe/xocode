@@ -1346,3 +1346,63 @@ func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
 		t.Fatalf("expected default collaborationMode when exiting plan mode: %+v", got2.CollaborationMode)
 	}
 }
+
+func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
+	items := []ModelListItem{
+		{ID: "gpt-6.2-sol", Model: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol", IsDefault: true},
+		{ID: "gpt-6.2-astra", Model: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra"},
+		{ID: "gpt-6.1-terra", Model: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra"},
+		{ID: "gpt-6.1-sol", Model: "gpt-6.1-sol", DisplayName: "GPT-6.1 Sol"},
+		{ID: "gpt-6-astra", Model: "gpt-6-astra", DisplayName: "GPT-6 Astra"},
+		{ID: "gpt-6-luna", Model: "gpt-6-luna", DisplayName: "GPT-6 Luna"},
+		{ID: "gpt-6.3-sol", Model: "gpt-6.3-sol", DisplayName: "GPT-6.3 Sol"},
+		{ID: "gpt-7-sol", Model: "gpt-7-sol", DisplayName: "GPT-7 Sol"},
+		{ID: "gpt-6-sol", Model: "gpt-6-sol", DisplayName: "GPT-6 Sol"},
+		{ID: "gpt-5.6-sol", Model: "gpt-5.6-sol", DisplayName: "GPT-5.6 Sol"},
+		{ID: "gpt-5.6-terra", Model: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra"},
+		{ID: "gpt-5.6-luna", Model: "gpt-5.6-luna", DisplayName: "GPT-5.6 Luna"},
+	}
+
+	models, defSlug := mapCodexModelListItems(items)
+	if defSlug != "gpt-6.2-sol" {
+		t.Fatalf("defaultSlug = %q, want gpt-6.2-sol", defSlug)
+	}
+
+	wantLegacy := map[string]bool{
+		"gpt-6.2-sol":   false,
+		"gpt-6.2-astra": false,
+		"gpt-6.1-terra": false,
+		"gpt-6.1-sol":   false,
+		"gpt-6-astra":   false,
+		"gpt-6-luna":    false,
+		"gpt-6.3-sol":   false,
+		"gpt-7-sol":     false,
+		"gpt-6-sol":     true,
+		"gpt-5.6-sol":   true,
+		"gpt-5.6-terra": true,
+		"gpt-5.6-luna":  true,
+	}
+	for _, m := range models {
+		want, ok := wantLegacy[m.ID]
+		if !ok {
+			t.Fatalf("unexpected model ID %q", m.ID)
+		}
+		if m.IsLegacy != want {
+			t.Errorf("model %q IsLegacy = %v, want %v", m.ID, m.IsLegacy, want)
+		}
+	}
+
+	// Default model is never marked legacy even if its slug matches a legacy pattern.
+	defLegacyModels, _ := mapCodexModelListItems([]ModelListItem{
+		{ID: "gpt-5.6-terra", Model: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra", IsDefault: true},
+		{ID: "gpt-6-sol", Model: "gpt-6-sol", DisplayName: "GPT-6 Sol"},
+	})
+	for _, m := range defLegacyModels {
+		if m.ID == "gpt-5.6-terra" && (!m.IsDefault || m.IsLegacy) {
+			t.Fatalf("default Codex model must remain non-legacy: %+v", m)
+		}
+		if m.ID == "gpt-6-sol" && !m.IsLegacy {
+			t.Fatalf("non-default legacy Codex model must be marked legacy: %+v", m)
+		}
+	}
+}

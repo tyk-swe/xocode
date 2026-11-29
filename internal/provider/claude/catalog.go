@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -224,6 +225,53 @@ func isFirstPartyClaudeSlug(slug string) bool {
 	return strings.HasPrefix(s, "claude-") && !strings.Contains(s, "@")
 }
 
+func isLegacyClaudeSlug(slug string) bool {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if !strings.HasPrefix(s, "claude-") {
+		return false
+	}
+	rest := strings.TrimPrefix(s, "claude-")
+	if strings.HasPrefix(rest, "2") || strings.HasPrefix(rest, "3-") || strings.HasPrefix(rest, "3.") {
+		return true
+	}
+
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '-' || r == '.'
+	})
+	if len(parts) < 2 {
+		return false
+	}
+
+	var minCurrentMinor int
+	switch parts[0] {
+	case "opus", "sonnet", "haiku":
+		minCurrentMinor = 5
+	case "fable":
+		minCurrentMinor = 2
+	default:
+		return false
+	}
+
+	major, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	if major < 5 {
+		return true
+	}
+	if major > 5 {
+		return false
+	}
+
+	minor := 0
+	if len(parts) >= 3 && len(parts[2]) <= 2 {
+		if parsedMinor, err := strconv.Atoi(parts[2]); err == nil {
+			minor = parsedMinor
+		}
+	}
+	return minor < minCurrentMinor
+}
+
 func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, error) {
 	var payload initializeResponsePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
@@ -337,6 +385,8 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 			if info.Description == "" {
 				info.Description = curatedMeta.Description
 			}
+		} else {
+			info.IsLegacy = isLegacyClaudeSlug(id)
 		}
 		discovered = append(discovered, info)
 	}
@@ -345,6 +395,7 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 		for i := range discovered {
 			if discovered[i].ID == defaultSlug {
 				discovered[i].IsDefault = true
+				discovered[i].IsLegacy = false
 				break
 			}
 		}
