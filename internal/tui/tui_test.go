@@ -2657,12 +2657,18 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 
 	m = typeText(t, m, "follow up while running")
-	if view := screen(m); !strings.Contains(view, "↵ queue") || strings.Contains(view, "steer") {
-		t.Fatalf("composer must only offer to queue when the provider lacks active steering:\n%s", view)
+	if view := screen(m); !strings.Contains(view, "↵ queue") || !strings.Contains(view, "interrupt and send") || strings.Contains(view, "steer") {
+		t.Fatalf("composer must queue by default and offer to interrupt when the provider lacks active steering:\n%s", view)
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
+	}
+
+	m = typeText(t, m, "drop that and do this")
+	m = leader(t, m, tea.KeyEnter)
+	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
+		t.Fatalf("expected the other follow-up to steer by restarting, got %+v", fb.sentMessages)
 	}
 
 }

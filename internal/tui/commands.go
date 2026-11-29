@@ -343,7 +343,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw == "" {
 			return m, m.setToast(toastError, "Usage: /steer <instruction>")
 		}
-		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
+		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.CanSteer() {
 			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
 		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchSteerActive)

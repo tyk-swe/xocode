@@ -343,6 +343,9 @@ type turnState struct {
 	runOrdinal       int
 	providerThreadID domain.ProviderThreadID
 	providerTurnID   domain.ProviderTurnID
+	attemptID        domain.RunAttemptID
+	turnOrdinal      int
+	nativeThreadRef  *domain.ProviderRef
 	rootNodeID       domain.NodeID
 	model            string
 	startedAt        time.Time
@@ -532,6 +535,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		runOrdinal:       input.RunOrdinal,
 		providerThreadID: input.ProviderThread.ID,
 		providerTurnID:   turnID,
+		attemptID:        input.AttemptID,
+		turnOrdinal:      input.ProviderTurnOrdinal,
+		nativeThreadRef:  input.ProviderThread.NativeThreadRef,
 		rootNodeID:       input.RootNodeID,
 		model:            input.ModelSelection.Model,
 		startedAt:        now,
@@ -1720,6 +1726,9 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		ID:               turnID,
 		ProviderThreadID: ptID,
 		NodeID:           nodeID,
+		RunAttemptID:     &ts.attemptID,
+		NativeThreadRef:  ts.nativeThreadRef,
+		Ordinal:          ts.turnOrdinal,
 		Status:           turnStatus,
 		TokenUsage:       turnUsage,
 		Model:            ts.model,
@@ -1747,6 +1756,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		ProviderThreadID:  &ptID,
 		ProviderTurnID:    &turnID,
 		RunOrdinal:        ts.runOrdinal,
+		ProviderTurn:      &pturn,
 		TerminalStatus:    termStatus,
 		Failure:           failure,
 		Reason:            reason,

@@ -182,16 +182,20 @@ func keyHint(palette ui.Palette, key, label string) string {
 }
 
 func (m Model) followUpHint() string {
-	canSteer := true
+	steersLive, restarts := true, false
 	if caps := m.activeCapabilities(); caps != nil {
-		canSteer = caps.Turns.SupportsActiveSteering
+		steersLive = caps.Turns.SupportsActiveSteering
+		restarts = !steersLive && caps.Turns.SteersByRestart()
 	}
 	verb, other := "queue", "steer"
-	if canSteer && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
+	if restarts {
+		other = "interrupt and send"
+	}
+	if steersLive && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
 		verb, other = other, verb
 	}
 	hint := keyHint(m.palette, "↵", verb)
-	if canSteer {
+	if steersLive || restarts {
 		hint += "  " + keyHint(m.palette, keymap.LeaderKey+" ↵", other)
 	}
 	return hint

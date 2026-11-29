@@ -82,7 +82,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 	}
 
 	switch outcome.Type {
-	case domain.EffectProviderTurnStart:
+	case domain.EffectProviderTurnStart, domain.EffectProviderTurnRestart:
 		if outcome.RunID == nil {
 			return nil
 		}

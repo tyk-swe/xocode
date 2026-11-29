@@ -185,7 +185,17 @@ func (a *App) SendMessage(
 	result.RunID = &run.ID
 	switch {
 	case run.UserMessageID != command.MessageID:
+		effects, err := a.Store().Outbox().ListByThread(ctx, command.ThreadID, true)
+		if err != nil {
+			return orchestrator.SendMessageResult{}, err
+		}
 		result.DispatchMode.Type = domain.DispatchSteerActive
+		if slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
+			return effect.Request.Type == domain.EffectProviderTurnRestart &&
+				effect.Request.MessageID != nil && *effect.Request.MessageID == command.MessageID
+		}) {
+			result.DispatchMode.Type = domain.DispatchRestartActive
+		}
 	case run.Status == domain.RunStatusQueued:
 		result.DispatchMode.Type = domain.DispatchQueueAfterActive
 	default:

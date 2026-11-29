@@ -189,7 +189,7 @@ func (m Model) capabilityStatus() statusSection {
 		}
 	}
 	return statusSection{title: "Provider capabilities", rows: []statusRow{
-		{label: "Steer a run", value: yesNo(caps.Turns.SupportsActiveSteering)},
+		{label: "Steer a run", value: steeringSupport(*caps)},
 		{label: "Interrupt", value: yesNo(caps.Turns.SupportsInterrupt)},
 		{label: "Native fork", value: yesNo(caps.Threads.CanForkThread)},
 		{label: "Rollback", value: yesNo(caps.CanRollbackWithConversation())},
@@ -204,4 +204,11 @@ func yesNo(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+func steeringSupport(caps domain.ProviderCapabilities) string {
+	if !caps.Turns.SupportsActiveSteering && caps.Turns.SteersByRestart() {
+		return "by restarting the turn"
+	}
+	return yesNo(caps.Turns.SupportsActiveSteering)
 }

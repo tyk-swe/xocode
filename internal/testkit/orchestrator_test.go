@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1855,6 +1856,222 @@ func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
 	if got, want := startedTexts(h.Mock), []string{"second", "third"}; !slices.Equal(got, want) {
 		t.Fatalf("turns started as %q, want %q", got, want)
 	}
+}
+
+func TestScenario3_SteeringWithoutLiveSteeringRestartsTheTurn(t *testing.T) {
+	adapter := restartOnly(mock.WithScripts(
+		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "run the migration?"}, WaitForInterrupt: true},
+		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "use staging?"}},
+	))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	thread := h.CreateThread("Restart", onInstance(adapter)).Thread.ID
+	run := *h.Send(thread, "migrate the database").RunID
+	h.WaitFor(thread, "approval request", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1
+	})
+
+	automatic := h.Send(thread, "then update the docs", func(c *domain.MessageDispatchCommand) {
+		c.DispatchMode = domain.DispatchMode{}
+		c.DeliveryIntent = "auto"
+	})
+	if automatic.DispatchMode.Type != domain.DispatchQueueAfterActive {
+		t.Fatalf("automatic delivery = %s, want it queued", automatic.DispatchMode.Type)
+	}
+	redirected := h.Send(thread, "use the staging copy instead", steer)
+	if redirected.DispatchMode.Type != domain.DispatchRestartActive || *redirected.RunID != run {
+		t.Fatalf("steer = %s on %v, want a restart of %s", redirected.DispatchMode.Type, redirected.RunID, run)
+	}
+	running := h.WaitFor(thread, "the new turn has the message", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 2 && slices.ContainsFunc(p.TurnItems, func(item domain.TurnItem) bool {
+			return item.Text == "use the staging copy instead" && item.Status == domain.TurnItemStatusCompleted
+		})
+	})
+	if attempt := activeAttempt(running, run); attempt.CompletedAt != nil || attempt.Status != domain.RunAttemptStatusRunning {
+		t.Fatalf("the new attempt was closed with the old turn: %+v", attempt)
+	}
+	allow := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread},
+		RequestID:   running.RuntimeRequests[1].ID,
+		Decision:    &allow,
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+	h.WaitForRun(thread, run)
+	h.WaitForRun(thread, *automatic.RunID)
+	waitForSettledEffects(t, h, thread)
+
+	proj := h.WaitFor(thread, "settled", func(domain.ThreadProjection) bool { return true })
+	if got := runByID(proj, run).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("restarted run = %s, want completed", got)
+	}
+	want := []string{"migrate the database", "use the staging copy instead", "then update the docs"}
+	if got := startedTexts(adapter); !slices.Equal(got, want) {
+		t.Fatalf("started turns = %q, want %q", got, want)
+	}
+	if got := attemptStatuses(proj, run); !slices.Equal(got, []domain.RunAttemptStatus{
+		domain.RunAttemptStatusSuperseded, domain.RunAttemptStatusCompleted,
+	}) {
+		t.Fatalf("attempts = %v", got)
+	}
+	if len(adapter.InterruptCalls()) != 1 {
+		t.Fatalf("interrupts = %+v, want the old turn interrupted once", adapter.InterruptCalls())
+	}
+	if status := proj.RuntimeRequests[0].Status; status != domain.RuntimeRequestCancelled {
+		t.Fatalf("approval of the replaced turn = %s, want cancelled", status)
+	}
+	for _, item := range proj.TurnItems {
+		if item.Status == domain.TurnItemStatusPending || item.Status == domain.TurnItemStatusRunning {
+			t.Fatalf("item left open after the run: %+v", item)
+		}
+	}
+}
+
+func TestScenario3_RestartReplacesASessionThatIgnoresTheInterrupt(t *testing.T) {
+	adapter := restartOnly(
+		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
+		mock.WithInterruptHook(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}),
+	)
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true),
+		WithEngineConfig(func(c *orchestrator.EngineConfig) { c.InterruptTimeout = 100 * time.Millisecond }))
+	thread := h.CreateThread("Stubborn", onInstance(adapter)).Thread.ID
+	run := *h.Send(thread, "keep working").RunID
+	waitForRunningRun(h, thread, run)
+	h.Send(thread, "stop and do this", steer)
+	if got := h.WaitForRun(thread, run).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("restarted run = %s, want completed", got)
+	}
+	proj := h.WaitFor(thread, "settled", func(domain.ThreadProjection) bool { return true })
+	var sessions []domain.ProviderSessionID
+	for _, attempt := range proj.Attempts {
+		if attempt.ProviderSessionID != nil {
+			sessions = append(sessions, *attempt.ProviderSessionID)
+		}
+	}
+	if len(sessions) != 2 || sessions[0] == sessions[1] {
+		t.Fatalf("sessions = %v, want the new turn on a new session", sessions)
+	}
+}
+
+func TestScenario3_RestartThatCannotStartFailsTheRunAndHoldsTheQueue(t *testing.T) {
+	adapter := restartOnly(mock.WithScripts(
+		mock.TurnScript{WaitForInterrupt: true},
+		mock.TurnScript{StartTurnErr: errors.New("provider is down")},
+	))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	thread := h.CreateThread("Down", onInstance(adapter)).Thread.ID
+	run := *h.Send(thread, "keep working").RunID
+	waitForRunningRun(h, thread, run)
+	later := *h.Send(thread, "later", queued).RunID
+	h.Send(thread, "new plan", steer)
+	if got := h.WaitForRun(thread, run).Status; got != domain.RunStatusFailed {
+		t.Fatalf("run = %s, want failed", got)
+	}
+	waitForSettledEffects(t, h, thread)
+	proj := h.WaitFor(thread, "settled", func(domain.ThreadProjection) bool { return true })
+	if held := runByID(proj, later); held.Status != domain.RunStatusQueued || !held.QueueHeld {
+		t.Fatalf("queued run = %s held=%v, want held", held.Status, held.QueueHeld)
+	}
+	if !hasErrorItem(proj, run, "provider is down") {
+		t.Fatalf("the failure is not shown: %+v", proj.TurnItems)
+	}
+}
+
+func TestScenario3_PromotingAQueuedMessageRestartsOnlyARunningTurn(t *testing.T) {
+	release := make(chan struct{})
+	adapter := restartOnly(
+		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
+		mock.WithOpenHook(func(ctx context.Context) error {
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}),
+	)
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	thread := h.CreateThread("Promote", onInstance(adapter)).Thread.ID
+	run := *h.Send(thread, "keep working").RunID
+	early := h.Send(thread, "too early to interrupt", steer)
+	if early.DispatchMode.Type != domain.DispatchQueueAfterActive {
+		t.Fatalf("steering a starting run = %s, want it queued", early.DispatchMode.Type)
+	}
+	promote := domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread},
+		QueuedRunID: *early.RunID,
+		TargetRunID: run,
+	}
+	if _, err := h.Engine.PromoteQueuedRunToSteer(context.Background(), promote); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("promoting before the turn runs = %v, want rejection", err)
+	}
+	close(release)
+	waitForRunningRun(h, thread, run)
+	h.WaitFor(thread, "provider turn", func(p domain.ThreadProjection) bool {
+		return orchestrator.CommandPolicy{}.HasRunningProviderTurn(&p, &p.Runs[0])
+	})
+
+	promote.CommandID = domain.NewCommandID()
+	if _, err := h.Engine.PromoteQueuedRunToSteer(context.Background(), promote); err != nil {
+		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
+	}
+	if got := h.WaitForRun(thread, run).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("restarted run = %s, want completed", got)
+	}
+	waitForSettledEffects(t, h, thread)
+	want := []string{"keep working", "too early to interrupt"}
+	if got := startedTexts(adapter); !slices.Equal(got, want) {
+		t.Fatalf("started turns = %q, want %q", got, want)
+	}
+}
+
+func TestScenario3_RestartRecoversALostConversationWithoutRepeatingTheNewMessage(t *testing.T) {
+	var resumes atomic.Int32
+	adapter := restartOnly(
+		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
+		mock.WithResumeHook(func(context.Context) error {
+			if resumes.Add(1) == 1 {
+				return provider.ErrNativeThreadUnavailable
+			}
+			return nil
+		}),
+	)
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	thread := h.CreateThread("Lost", onInstance(adapter)).Thread.ID
+	run := *h.Send(thread, "migrate the database").RunID
+	waitForRunningRun(h, thread, run)
+	h.Send(thread, "use the staging copy instead", steer)
+	h.WaitForRun(thread, run)
+
+	starts := adapter.StartCalls()
+	handoff := contextOf(starts[len(starts)-1])
+	if len(starts) != 2 || !strings.Contains(handoff, "migrate the database") || strings.Contains(handoff, "staging copy") {
+		t.Fatalf("starts=%d recovery context = %q", len(starts), handoff)
+	}
+}
+
+func steer(c *domain.MessageDispatchCommand) {
+	c.DispatchMode = domain.DispatchMode{Type: domain.DispatchSteerActive}
+}
+
+func restartOnly(options ...mock.Option) *mock.Adapter {
+	caps := mock.DefaultCapabilities()
+	caps.Turns.SupportsActiveSteering = false
+	caps.Turns.SupportsSteeringByInterruptRestart = true
+	return mock.New(append(options, mock.WithInstanceID("restarting"), mock.WithCapabilities(caps))...)
+}
+
+func attemptStatuses(proj domain.ThreadProjection, runID domain.RunID) []domain.RunAttemptStatus {
+	var statuses []domain.RunAttemptStatus
+	for _, attempt := range proj.Attempts {
+		if attempt.RunID == runID {
+			statuses = append(statuses, attempt.Status)
+		}
+	}
+	return statuses
 }
 
 func queued(c *domain.MessageDispatchCommand) { c.ExplicitQueue = true }

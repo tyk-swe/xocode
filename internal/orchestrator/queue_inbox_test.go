@@ -264,6 +264,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	// Pure policy check: promoting to steer when provider lacks SupportsActiveSteering fails cleanly.
 	noSteerCaps := mock.DefaultCapabilities()
 	noSteerCaps.Turns.SupportsActiveSteering = false
+	noSteerCaps.Turns.SupportsSteeringByInterruptRestart = false
 	activeRunID := domain.NewRunID()
 	queuedRunID := domain.NewRunID()
 	queuedMsgID := domain.NewMessageID()

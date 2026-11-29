@@ -30,6 +30,7 @@ type EngineConfig struct {
 	Clock                func() time.Time
 	StallTimeout         time.Duration
 	ProviderSetupTimeout time.Duration
+	InterruptTimeout     time.Duration
 }
 
 // AddProjectInput configures registering a local project workspace.
@@ -143,6 +144,7 @@ type Engine struct {
 	clock              func() time.Time
 	stallTimeout       time.Duration
 	setupTimeout       time.Duration
+	interruptTimeout   time.Duration
 
 	health context.Context
 	fail   context.CancelCauseFunc
@@ -194,6 +196,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		clock:              clock,
 		stallTimeout:       cmp.Or(cfg.StallTimeout, defaultStallTimeout),
 		setupTimeout:       cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout),
+		interruptTimeout:   cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout),
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -1683,7 +1686,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		effects = append(effects, change.effects...)
 		runID = &createdRunID
 
-	case domain.DispatchSteerActive:
+	case domain.DispatchSteerActive, domain.DispatchRestartActive:
 		targetRunID := resolvedMode.TargetRunID
 		if targetRunID == nil {
 			if active := e.policy.ActiveRun(&proj); active != nil {
@@ -1742,7 +1745,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		}
 		events = append(events, evItem)
 
-		effects = append(effects, domain.PendingOutboxEffect{
+		delivery := domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
 			ThreadID:  cmd.ThreadID,
@@ -1752,7 +1755,16 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 				MessageID:      &mid,
 				ModelSelection: cmd.ModelSelection,
 			},
-		})
+		}
+		if resolvedMode.Type == domain.DispatchRestartActive {
+			restartEvents, restart, err := decideRestartAttempt(&proj, cmd.CommandID, *targetRunID, mid, cmd.ModelSelection, now)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			events = append(events, restartEvents...)
+			delivery = restart
+		}
+		effects = append(effects, delivery)
 		runID = targetRunID
 
 	default:

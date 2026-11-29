@@ -41,6 +41,13 @@ type workSettlement struct {
 	reason             string
 	covers             func(*domain.RunID) bool
 	endsDelegatedTasks bool
+	next               *nextAttempt
+}
+
+type nextAttempt struct {
+	attempt domain.RunAttemptID
+	node    domain.NodeID
+	message domain.MessageID
 }
 
 type settledWork struct {
@@ -70,6 +77,10 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 		}
 	}
 
+	if s.next != nil {
+		untouched[s.next.node] = true
+	}
+
 	for _, req := range proj.RuntimeRequests {
 		if req.Status != domain.RuntimeRequestPending || !s.covers(req.RunID) {
 			continue
@@ -88,7 +99,8 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 	for _, att := range proj.Attempts {
 		attemptRuns[att.ID] = att.RunID
 		open := att.Status == domain.RunAttemptStatusPending || att.Status == domain.RunAttemptStatusRunning
-		if !open || !s.covers(&att.RunID) {
+		continuing := s.next != nil && att.ID == s.next.attempt
+		if !open || continuing || !s.covers(&att.RunID) {
 			continue
 		}
 		att.Status = mapRunToAttemptStatus(s.status)
@@ -146,7 +158,8 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 			item.Status == domain.TurnItemStatusWaiting
 		queued := item.Type == domain.TurnItemUserMessage && item.InputIntent == domain.InputIntentQueuedTurn
 		delegated := item.SubagentID != nil && untouched[*item.SubagentID]
-		if (!open && !item.Streaming) || queued || delegated || !s.covers(item.RunID) {
+		delivering := s.next != nil && item.MessageID != nil && *item.MessageID == s.next.message
+		if (!open && !item.Streaming) || queued || delegated || delivering || !s.covers(item.RunID) {
 			continue
 		}
 		if open {

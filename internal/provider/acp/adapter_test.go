@@ -521,7 +521,8 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	if err := sess.StartTurn(ctx, startInput(threadID, pt, "slow_wait_cancel")); err != nil {
+	input := startInput(threadID, pt, "slow_wait_cancel")
+	if err := sess.StartTurn(ctx, input); err != nil {
 		t.Fatalf("StartTurn(slow_wait_cancel): %v", err)
 	}
 
@@ -547,6 +548,13 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 		}
 		if ev.Type == provider.EventTurnTerminal && ev.TerminalStatus == domain.RunStatusCancelled {
 			turnCancelled = true
+		}
+		if ev.ProviderTurn != nil && (ev.ProviderTurn.RunAttemptID == nil || *ev.ProviderTurn.RunAttemptID != input.AttemptID ||
+			ev.ProviderTurn.Ordinal != input.ProviderTurnOrdinal) {
+			t.Fatalf("settled turn lost its attempt: %+v", ev.ProviderTurn)
+		}
+		if ev.Type == provider.EventTurnTerminal && ev.ProviderTurn == nil {
+			t.Fatalf("terminal event does not name the turn it ends: %+v", ev)
 		}
 	}
 	if !toolCancelled {

@@ -201,6 +201,7 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 	}
 	// Do not blindly retry provider-turn.start to avoid duplicating prompts on ambiguous failures.
 	if eff.Request.Type == domain.EffectProviderTurnStart ||
+		eff.Request.Type == domain.EffectProviderTurnRestart ||
 		eff.Request.Type == domain.EffectProviderTurnSteer ||
 		eff.Request.Type == domain.EffectProviderTurnInterrupt ||
 		eff.Request.Type == domain.EffectRuntimeRequestRespond ||
@@ -254,6 +255,8 @@ func classifyFailure(err error) domain.ProviderFailure {
 
 func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffect) error {
 	switch eff.Request.Type {
+	case domain.EffectProviderTurnRestart:
+		return w.handleProviderTurnRestart(ctx, eff)
 	case domain.EffectProviderTurnStart:
 		return w.handleProviderTurnStart(ctx, eff)
 	case domain.EffectProviderTurnSteer:
@@ -319,10 +322,16 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		return nil
 	}
 
-	userMsg := findMessage(&proj, run.UserMessageID)
-	if userMsg == nil {
-		return fmt.Errorf("provider-turn.start missing user message %s", run.UserMessageID)
+	restarted := eff.Request.Type == domain.EffectProviderTurnRestart
+	promptID := run.UserMessageID
+	if restarted {
+		promptID = *eff.Request.MessageID
 	}
+	userMsg := findMessage(&proj, promptID)
+	if userMsg == nil {
+		return fmt.Errorf("%s missing user message %s", eff.Request.Type, promptID)
+	}
+	fresh := run.FreshContext && !restarted
 
 	cwd, err := w.resolveThreadCwd(ctx, proj)
 	if err != nil {
@@ -389,14 +398,14 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	)
 
 	existing := activeProviderThread(&proj, modelSel.InstanceID)
-	if run.FreshContext {
+	if fresh {
 		existing = nil
 	}
-	if run.FreshContext || conversationRetired(&proj, modelSel.InstanceID) {
+	if fresh || conversationRetired(&proj, modelSel.InstanceID) {
 		_ = w.engine.sessions.DetachThread(providerCtx, proj.Thread.ID)
 	}
 
-	if pending := pendingContext(&proj); pending != nil && resolvedNatively(*pending) && !run.FreshContext {
+	if pending := pendingContext(&proj); pending != nil && resolvedNatively(*pending) && !fresh {
 		fork, err := w.forkPendingContext(providerCtx, *pending, forkTarget{
 			threadID: proj.Thread.ID,
 			adapter:  adapter,
@@ -458,7 +467,11 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 			})
 			if errors.Is(err, provider.ErrNativeThreadUnavailable) {
 				if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
-					return w.engine.rebuildConversation(change, modelSel.InstanceID, historyWithout(*change.proj, run.ID))
+					history := historyWithout(*change.proj, run.ID)
+					if restarted {
+						history = historyWithoutMessage(*change.proj, promptID)
+					}
+					return w.engine.rebuildConversation(change, modelSel.InstanceID, history)
 				}); err != nil {
 					return err
 				}
@@ -478,7 +491,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if pending := pendingContext(&prepared); pending != nil && delivery == nil {
 		history := transferHandoff(&prepared, *pending)
 		switch {
-		case run.FreshContext:
+		case fresh:
 			delivery = &contextDelivery{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}
 		case history != nil && acceptsContext(userMsg.Text):
 			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
@@ -525,12 +538,21 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if err := handle.StartTurn(providerCtx, startInput); err != nil {
 		return err
 	}
-	if delivery != nil {
-		if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
-			return delivery.record(change, run.ID, pt)
-		}); err != nil {
-			w.engine.recordPersistenceFailure(err)
+	if delivery == nil && !restarted {
+		return nil
+	}
+	if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+		if restarted {
+			if err := markSteerDelivered(change, promptID); err != nil {
+				return err
+			}
 		}
+		if delivery == nil {
+			return nil
+		}
+		return delivery.record(change, run.ID, pt)
+	}); err != nil {
+		w.engine.recordPersistenceFailure(err)
 	}
 	return nil
 }

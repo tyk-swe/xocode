@@ -480,8 +480,11 @@ func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {
 	if c.CanRollbackWithConversation() {
 		flags = append(flags, "rollback")
 	}
-	if c.Turns.SupportsActiveSteering {
+	switch {
+	case c.Turns.SupportsActiveSteering:
 		flags = append(flags, "steer")
+	case c.Turns.SteersByRestart():
+		flags = append(flags, "steer-by-restart")
 	}
 	if c.SupportsInteractionMode(domain.InteractionModePlan) {
 		flags = append(flags, "plan")

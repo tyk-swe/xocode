@@ -338,7 +338,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Switch model ID before dispatching this turn")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
-	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer an actively running turn instead of queuing")
+	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
 	cmd.Flags().Bool("wait", false, "Has no effect, send always waits for the resulting run")
 	return cmd

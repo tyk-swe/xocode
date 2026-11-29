@@ -69,6 +69,14 @@ type TurnCapabilities struct {
 	TerminalStatusQuality              TerminalStatusQuality `json:"terminalStatusQuality"`
 }
 
+func (c TurnCapabilities) SteersByRestart() bool {
+	return c.SupportsSteeringByInterruptRestart && c.SupportsInterrupt
+}
+
+func (c TurnCapabilities) CanSteer() bool {
+	return c.SupportsActiveSteering || c.SteersByRestart()
+}
+
 type StreamingCapabilities struct {
 	StreamsAssistantText  bool `json:"streamsAssistantText"`
 	StreamsReasoning      bool `json:"streamsReasoning"`

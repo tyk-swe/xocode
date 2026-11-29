@@ -116,9 +116,8 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
-	// Determine whether caller wants live steering.
-	wantsSteer := cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer"
-	if wantsSteer {
+	wantsRestart := cmd.DispatchMode.Type == domain.DispatchRestartActive || cmd.DeliveryIntent == "restart"
+	if wantsRestart || cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer" {
 		if active == nil {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
@@ -130,22 +129,32 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		if isSlashMaintenanceText(cmd.Text) && len(cmd.Attachments) == 0 {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
-		if !caps.Turns.SupportsActiveSteering {
+		if caps.Turns.SupportsActiveSteering && !wantsRestart {
+			targetID := active.ID
+			if cmd.DispatchMode.TargetRunID != nil && *cmd.DispatchMode.TargetRunID != "" {
+				targetID = *cmd.DispatchMode.TargetRunID
+			}
+			return domain.DispatchMode{
+				Type:        domain.DispatchSteerActive,
+				TargetRunID: &targetID,
+			}, nil
+		}
+		if !caps.Turns.SteersByRestart() {
 			return domain.DispatchMode{}, &PolicyError{
 				Err:        ErrCapabilityUnsupported,
 				CommandID:  cmd.CommandID,
 				ThreadID:   cmd.ThreadID,
 				InstanceID: proj.Thread.ProviderInstanceID,
 				Capability: "active_steering",
-				Detail:     fmt.Sprintf("provider %s does not support live active-run steering", proj.Thread.ProviderInstanceID),
+				Detail:     fmt.Sprintf("provider %s cannot steer an active run", proj.Thread.ProviderInstanceID),
 			}
 		}
-		targetID := active.ID
-		if cmd.DispatchMode.TargetRunID != nil && *cmd.DispatchMode.TargetRunID != "" {
-			targetID = *cmd.DispatchMode.TargetRunID
+		if !p.HasRunningProviderTurn(proj, active) {
+			return p.ensureQueuedMode(proj, cmd, caps)
 		}
+		targetID := active.ID
 		return domain.DispatchMode{
-			Type:        domain.DispatchSteerActive,
+			Type:        domain.DispatchRestartActive,
 			TargetRunID: &targetID,
 		}, nil
 	}

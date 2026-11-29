@@ -290,14 +290,24 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 			Detail:     "slash maintenance command cannot steer an active turn",
 		}
 	}
-	if !caps.Turns.SupportsActiveSteering {
+	restart := !caps.Turns.SupportsActiveSteering
+	if restart && !caps.Turns.SteersByRestart() {
 		return CommandDecision{}, &PolicyError{
 			Err:        ErrCapabilityUnsupported,
 			CommandID:  cmd.CommandID,
 			ThreadID:   proj.Thread.ID,
 			InstanceID: proj.Thread.ProviderInstanceID,
 			Capability: "active_steering",
-			Detail:     fmt.Sprintf("provider %s does not support live active-run steering", proj.Thread.ProviderInstanceID),
+			Detail:     fmt.Sprintf("provider %s cannot steer an active run", proj.Thread.ProviderInstanceID),
+		}
+	}
+	if restart && !p.HasRunningProviderTurn(&next, target) {
+		return CommandDecision{}, &PolicyError{
+			Err:        ErrCommandRejected,
+			CommandID:  cmd.CommandID,
+			ThreadID:   proj.Thread.ID,
+			InstanceID: proj.Thread.ProviderInstanceID,
+			Detail:     fmt.Sprintf("target run %s has no running turn to interrupt yet", target.ID),
 		}
 	}
 
@@ -378,6 +388,17 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	if queued.ModelSelection.InstanceID != "" {
 		ms := queued.ModelSelection
 		modelSel = &ms
+	}
+	if restart {
+		restartEvents, effect, err := decideRestartAttempt(&next, cmd.CommandID, targetID, mid, modelSel, now)
+		if err != nil {
+			return CommandDecision{}, err
+		}
+		return CommandDecision{
+			Events:     append(events, restartEvents...),
+			Projection: next,
+			Effects:    []domain.PendingOutboxEffect{effect},
+		}, nil
 	}
 	effects := []domain.PendingOutboxEffect{
 		{

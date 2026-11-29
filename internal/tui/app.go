@@ -832,7 +832,7 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 		return domain.DispatchQueueAfterActive
 	}
 	caps := m.activeCapabilities()
-	if caps != nil && !caps.Turns.SupportsActiveSteering {
+	if caps != nil && !caps.Turns.CanSteer() {
 		return domain.DispatchQueueAfterActive
 	}
 	return domain.DispatchSteerActive
