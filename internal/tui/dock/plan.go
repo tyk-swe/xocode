@@ -77,7 +77,7 @@ func (p Plan) Scroll(int, Size) Prompt { return p }
 func (p Plan) View(size Size) []string { return p.layout(size).rows }
 
 func (p Plan) layout(size Size) sheet {
-	s := newSheet(p.palette, p.palette.Plan, size.Width)
+	s := newSheet(p.palette, p.palette.Plan, size.Width).add("")
 	title := lipgloss.NewStyle().Foreground(p.palette.Text).Bold(true)
 	s = s.add(title.Render("Plan ready")).
 		text("Implement it now, or type to ask for changes", p.palette.Muted).

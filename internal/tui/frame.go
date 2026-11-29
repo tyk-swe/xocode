@@ -79,6 +79,10 @@ func (m *Model) recalculateLayout() {
 	if m.prompt != nil && m.prompt.Fullscreen() {
 		queueH = 0
 	}
+	spacing := 0
+	if h >= compactHeight {
+		spacing = 1
+	}
 	popupH := 0
 	if m.prompt == nil {
 		popupH = m.composer.PopupHeight(cy - queueH)
@@ -87,7 +91,7 @@ func (m *Model) recalculateLayout() {
 	m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
 	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
-	m.timelineRect = paneRect{x: margin, w: cw, h: max(cy-queueH, 0)}
+	m.timelineRect = paneRect{x: margin, w: cw, h: max(cy-queueH-spacing, 0)}
 	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
 }
 

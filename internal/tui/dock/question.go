@@ -322,7 +322,7 @@ func (q Question) Scroll(delta int, _ Size) Prompt {
 func (q Question) View(size Size) []string { return q.layout(size).rows }
 
 func (q Question) layout(size Size) sheet {
-	s := newSheet(q.palette, q.palette.Selected, size.Width)
+	s := newSheet(q.palette, q.palette.Selected, size.Width).add("")
 	text := lipgloss.NewStyle().Foreground(q.palette.Text)
 	muted := lipgloss.NewStyle().Foreground(q.palette.Muted)
 	if len(q.request.Questions) == 0 {

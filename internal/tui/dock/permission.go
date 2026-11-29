@@ -164,7 +164,7 @@ func (p Permission) visibleRows(size Size) int {
 }
 
 func (p Permission) head(width int) sheet {
-	s := newSheet(p.palette, p.palette.Warning, width)
+	s := newSheet(p.palette, p.palette.Warning, width).add("")
 	marker := lipgloss.NewStyle().Foreground(p.palette.Warning)
 	title := lipgloss.NewStyle().Foreground(p.palette.Text).Bold(true)
 	sign, label, _ := strings.Cut(permissionRequired, " ")
