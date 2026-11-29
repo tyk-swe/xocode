@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -286,6 +287,35 @@ func TestHelperProcess(t *testing.T) {
 				"output_tokens":           900,
 			},
 		})
+
+	case "replies_around_tool":
+		if readFrame() == nil {
+			return
+		}
+		frame := func(kind string, fields map[string]any) {
+			fields["type"] = kind
+			fields["session_id"] = "sess_replies"
+			writeLine(fields)
+		}
+		event := func(fields map[string]any) {
+			frame("stream_event", map[string]any{"event": fields})
+		}
+		reply := func(messageID, text string) {
+			event(map[string]any{"type": "message_start", "message": map[string]any{"id": messageID}})
+			event(map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
+			event(map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": text}})
+			frame("assistant", map[string]any{"message": map[string]any{"id": messageID, "role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}}})
+			event(map[string]any{"type": "content_block_stop", "index": 0})
+		}
+		reply("msg_before", "Checking the tests.")
+		frame("assistant", map[string]any{"message": map[string]any{"id": "msg_before", "role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "toolu_between", "name": "Bash", "input": map[string]any{"command": "go test"}},
+		}}})
+		frame("user", map[string]any{"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "toolu_between", "content": "ok"},
+		}}})
+		reply("msg_after", "All tests pass.")
+		frame("result", map[string]any{"subtype": "success", "is_error": false, "result": "All tests pass."})
 
 	case "approval_and_question":
 		if readFrame() == nil {
@@ -939,6 +969,59 @@ loop:
 		if reasoningOrds[i] != reasoningOrds[0] || reasoningOrds[0] == 0 {
 			t.Fatalf("reasoning item ordinal drifted or zero: %v", reasoningOrds)
 		}
+	}
+}
+
+func TestRepliesAroundAToolCallStaySeparate(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "replies_around_tool")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "check", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	items := make(map[domain.TurnItemID]domain.TurnItem)
+	timeout := time.After(5 * time.Second)
+	for settled := false; !settled; {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn settled")
+			}
+			if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil {
+				items[ev.TurnItem.ID] = *ev.TurnItem
+			}
+			settled = ev.Type == provider.EventTurnTerminal
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to settle")
+		}
+	}
+
+	ordered := slices.SortedFunc(maps.Values(items), func(a, b domain.TurnItem) int { return a.Ordinal - b.Ordinal })
+	var got []string
+	messages := make(map[domain.MessageID]bool)
+	for _, item := range ordered {
+		got = append(got, string(item.Type)+" "+item.Text)
+		if item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil {
+			messages[*item.MessageID] = true
+		}
+	}
+	want := []string{"assistant_message Checking the tests.", "command_execution ", "assistant_message All tests pass."}
+	if !slices.Equal(got, want) {
+		t.Fatalf("items in order = %q, want %q", got, want)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("expected each reply to keep its own message, got %d", len(messages))
 	}
 }
 

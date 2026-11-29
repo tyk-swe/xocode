@@ -319,11 +319,9 @@ type activeTurnState struct {
 	streamBlocks     map[int]*activeStreamBlock
 	openTools        map[string]*activeToolState
 	currentUsage     Usage
-	assistantMsgID   domain.MessageID
-	assistantItemID  domain.TurnItemID
-	assistantOrdinal int
-	reasoningItemID  domain.TurnItemID
-	reasoningOrdinal int
+	apiMessageID     string
+	replies          []replyItem
+	messageStart     int
 	usageLimited     bool
 	rateLimitResetAt *time.Time
 	finalText        string
@@ -337,6 +335,42 @@ func (t *activeTurnState) markStarted() {
 
 func (t *activeTurnState) nextOrdinal() int {
 	return int(t.itemSeq.Add(1))
+}
+
+type replyItem struct {
+	kind      string
+	id        domain.TurnItemID
+	messageID domain.MessageID
+	ordinal   int
+}
+
+func (t *activeTurnState) beginAPIMessage(id string) {
+	if id == "" || id == t.apiMessageID {
+		return
+	}
+	t.apiMessageID = id
+	t.messageStart = len(t.replies)
+}
+
+func (t *activeTurnState) newReply(kind string) replyItem {
+	reply := replyItem{kind: kind, id: domain.NewTurnItemID(), messageID: domain.NewMessageID(), ordinal: t.nextOrdinal()}
+	t.replies = append(t.replies, reply)
+	return reply
+}
+
+func (t *activeTurnState) openReply(kind string) replyItem {
+	open := t.replies[t.messageStart:]
+	if i := slices.IndexFunc(open, func(r replyItem) bool { return r.kind == kind }); i >= 0 {
+		return open[i]
+	}
+	return t.newReply(kind)
+}
+
+func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
+	if i := slices.IndexFunc(t.replies, func(r replyItem) bool { return r.id == id }); i >= 0 {
+		return t.replies[i]
+	}
+	return replyItem{}
 }
 
 type parsedClaudeOptions struct {
@@ -1015,13 +1049,14 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 	itemID := domain.TurnItemID(upd.ItemID)
 	now := time.Now().UTC()
 
+	s.mu.Lock()
+	reply := turn.reply(itemID)
+	if upd.Kind != "thinking" && upd.Text != "" {
+		turn.finalText = upd.Text
+	}
+	s.mu.Unlock()
+
 	if upd.Kind == "thinking" {
-		s.mu.Lock()
-		if turn.reasoningOrdinal == 0 {
-			turn.reasoningOrdinal = turn.nextOrdinal()
-		}
-		ord := turn.reasoningOrdinal
-		s.mu.Unlock()
 		if upd.Delta != "" {
 			s.emit(provider.ProviderEvent{
 				Type:             provider.EventReasoningDelta,
@@ -1054,7 +1089,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 				RunID:            &runID,
 				ProviderThreadID: &ptID,
 				ProviderTurnID:   &turnID,
-				Ordinal:          ord,
+				Ordinal:          reply.ordinal,
 				Status:           status,
 				Text:             upd.Text,
 				Streaming:        !upd.Completed,
@@ -1065,22 +1100,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 		return
 	}
 
-	// Assistant text delta / completion.
-	s.mu.Lock()
-	msgID := turn.assistantMsgID
-	if msgID == "" {
-		msgID = domain.NewMessageID()
-		turn.assistantMsgID = msgID
-	}
-	if turn.assistantOrdinal == 0 {
-		turn.assistantOrdinal = turn.nextOrdinal()
-	}
-	ord := turn.assistantOrdinal
-	if upd.Text != "" {
-		turn.finalText = upd.Text
-	}
-	s.mu.Unlock()
-
+	msgID := reply.messageID
 	if upd.Delta != "" {
 		s.emit(provider.ProviderEvent{
 			Type:             provider.EventTextDelta,
@@ -1131,7 +1151,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 			RunID:            &runID,
 			ProviderThreadID: &ptID,
 			ProviderTurnID:   &turnID,
-			Ordinal:          ord,
+			Ordinal:          reply.ordinal,
 			MessageID:        &msgID,
 			Status:           msgStatus,
 			Text:             upd.Text,
@@ -1248,7 +1268,13 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 	body := ev.Event
 	switch body.Type {
 	case "message_start":
-		if ev.ParentToolUseID == nil && body.Message != nil && body.Message.Usage != nil {
+		if ev.ParentToolUseID != nil || body.Message == nil {
+			return
+		}
+		s.mu.Lock()
+		turn.beginAPIMessage(body.Message.ID)
+		s.mu.Unlock()
+		if body.Message.Usage != nil {
 			s.mu.Lock()
 			turn.currentUsage = *body.Message.Usage
 			usageCopy := turn.currentUsage
@@ -1268,20 +1294,9 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 			toolName:  cb.Name,
 		}
 		switch cb.Type {
-		case "text":
-			if turn.assistantItemID == "" {
-				turn.assistantItemID = domain.NewTurnItemID()
-			}
-			if turn.assistantMsgID == "" {
-				turn.assistantMsgID = domain.NewMessageID()
-			}
-			blk.itemID = turn.assistantItemID
-			blk.messageID = turn.assistantMsgID
-		case "thinking":
-			if turn.reasoningItemID == "" {
-				turn.reasoningItemID = domain.NewTurnItemID()
-			}
-			blk.itemID = turn.reasoningItemID
+		case "text", "thinking":
+			reply := turn.newReply(cb.Type)
+			blk.itemID, blk.messageID = reply.id, reply.messageID
 		case "tool_use":
 			blk.itemID = domain.NewTurnItemID()
 		}
@@ -1395,25 +1410,22 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		}
 	}
 
+	if msg.ParentToolUseID == nil {
+		s.mu.Lock()
+		turn.beginAPIMessage(msg.Message.ID)
+		s.mu.Unlock()
+	}
+
 	if len(thinkingParts) > 0 {
 		s.mu.Lock()
-		if turn.reasoningItemID == "" {
-			turn.reasoningItemID = domain.NewTurnItemID()
-		}
-		itemID := turn.reasoningItemID
+		itemID := turn.openReply("thinking").id
 		s.mu.Unlock()
 		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "thinking", strings.Join(thinkingParts, "\n"), false)
 	}
 
 	if len(textParts) > 0 {
 		s.mu.Lock()
-		if turn.assistantItemID == "" {
-			turn.assistantItemID = domain.NewTurnItemID()
-		}
-		if turn.assistantMsgID == "" {
-			turn.assistantMsgID = domain.NewMessageID()
-		}
-		itemID := turn.assistantItemID
+		itemID := turn.openReply("text").id
 		s.mu.Unlock()
 		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "text", strings.Join(textParts, ""), false)
 	}
@@ -1468,13 +1480,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	hasText := turn.finalText != ""
 	var fallbackItemID domain.TurnItemID
 	if !hasText && !res.IsError && strings.TrimSpace(res.Result) != "" {
-		if turn.assistantItemID == "" {
-			turn.assistantItemID = domain.NewTurnItemID()
-		}
-		if turn.assistantMsgID == "" {
-			turn.assistantMsgID = domain.NewMessageID()
-		}
-		fallbackItemID = turn.assistantItemID
+		fallbackItemID = turn.openReply("text").id
 	}
 	s.providerSess.Status = domain.ProviderSessionReady
 	s.providerSess.UpdatedAt = time.Now().UTC()
