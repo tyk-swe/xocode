@@ -93,12 +93,12 @@ func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain
 	}
 	cmdID := domain.CommandID("cmd_permissions_" + string(eff.ID))
 	_, err = w.engine.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
-		func(change *threadChange) (*subagentCompletionNotice, error) {
+		func(change *threadChange) error {
 			run := findRun(change.proj, *eff.Request.RunID)
 			if run == nil {
-				return nil, nil
+				return nil
 			}
-			return nil, change.emitItem(permissionNotice(change, *run, outcome))
+			return change.emitItem(permissionNotice(change, *run, outcome))
 		})
 	return err
 }

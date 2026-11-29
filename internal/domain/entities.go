@@ -36,6 +36,10 @@ type ThreadLineage struct {
 	WorkflowStep         bool                `json:"workflowStep,omitempty"`
 }
 
+func (l ThreadLineage) IsDelegatedTask() bool {
+	return l.ParentThreadID != nil && l.RelationshipToParent != nil && *l.RelationshipToParent == ThreadRelationshipSubagent
+}
+
 // IsListedThreadLineage reports whether the thread belongs in the primary sidebar thread list.
 // Subagents and workflow agent steps live inside their parent/workflow views.
 func IsListedThreadLineage(lineage ThreadLineage) bool {
@@ -74,6 +78,8 @@ type ThreadForkSourcePoint struct {
 }
 
 // WorkspaceStrategy defines where a newly launched thread executes.
+const WorkspaceStrategyWorktree = "worktree"
+
 type WorkspaceStrategy struct {
 	Type         string `json:"type"` // "root" | "existing_worktree" | "worktree"
 	Branch       string `json:"branch,omitempty"`
@@ -708,6 +714,7 @@ type Subagent struct {
 	ThreadID           ThreadID           `json:"threadId"`
 	RunID              *RunID             `json:"runId,omitempty"`
 	ParentNodeID       NodeID             `json:"parentNodeId"`
+	StopRequested      bool               `json:"stopRequested,omitempty"`
 	Origin             SubagentOrigin     `json:"origin"`
 	CreatedBy          Actor              `json:"createdBy"`
 	Driver             ProviderDriverKind `json:"driver"`
@@ -725,6 +732,11 @@ type Subagent struct {
 	StartedAt          *time.Time         `json:"startedAt,omitempty"`
 	CompletedAt        *time.Time         `json:"completedAt,omitempty"`
 	UpdatedAt          time.Time          `json:"updatedAt"`
+}
+
+func (s Subagent) IsRunningTask() bool {
+	return s.Origin == SubagentOriginAppOwned &&
+		(s.Status == SubagentStatusPending || s.Status == SubagentStatusRunning || s.Status == SubagentStatusWaiting)
 }
 
 type ProviderFailureClass string

@@ -38,7 +38,8 @@ func (b *TUIBackend) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, er
 		return domain.ShellSnapshot{}, err
 	}
 	allShells, err := b.app.engine.ListThreadShells(ctx, store.ThreadListFilter{
-		IncludeArchived: true,
+		IncludeArchived:  true,
+		IncludeSubagents: true,
 	})
 	if err != nil {
 		return domain.ShellSnapshot{}, err

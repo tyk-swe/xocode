@@ -1988,6 +1988,33 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 	assertScreen(t, m, []string{"Verify styles and layout", "Checking narrow terminals"}, nil)
 }
 
+func TestDelegatedThreadsAreListedForPendingRequestsAndOpenFromTheirParent(t *testing.T) {
+	fb := newFakeBackend()
+	child := domain.ThreadID("thr_sub_hidden")
+	fb.threads["thr_1"].Subagents[0].ChildThreadID = &child
+	fb.threads[child].RuntimeRequests = []domain.RuntimeRequest{{
+		ID:     "req_child",
+		Kind:   domain.RequestKindCommand,
+		Status: domain.RuntimeRequestPending,
+		Prompt: "Delete the build cache?",
+	}}
+	m := bootModel(t, fb, 100, 60)
+	defer m.Close()
+
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"Hidden Subagent Thread"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "subagents")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != child {
+		t.Fatalf("expected the delegated thread to open, got %q:\n%s", m.ActiveThreadID(), screen(m))
+	}
+	assertScreen(t, m, []string{"Delete the build cache?"}, nil)
+}
+
 func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
 	fb := newFakeBackend()
 	for i, item := range fb.threads["thr_1"].TurnItems {

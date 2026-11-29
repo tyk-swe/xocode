@@ -13,7 +13,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const (
@@ -277,6 +276,10 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleProviderThreadRollback(ctx, eff)
 	case domain.EffectDelegatedTasksStop:
 		return w.handleDelegatedTasksStop(ctx, eff)
+	case domain.EffectDelegatedTasksTighten:
+		return w.handleTaskTightening(ctx, eff)
+	case domain.EffectSubagentDeliver:
+		return w.handleTaskDelivery(ctx, eff)
 	case domain.EffectThreadContentPurge:
 		return w.handleThreadContentPurge(ctx, eff)
 	case domain.EffectWorktreeCleanup:
@@ -1068,72 +1071,6 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		ResetConversation: resetConversation,
 	})
 	return err
-}
-
-func (w *EffectWorker) handleDelegatedTasksStop(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return err
-	}
-
-	seenChildren := make(map[domain.ThreadID]struct{})
-	var targets []domain.ThreadID
-
-	for _, sub := range proj.Subagents {
-		if eff.Request.SubagentID != nil && sub.ID != *eff.Request.SubagentID {
-			continue
-		}
-		if sub.ChildThreadID == nil || *sub.ChildThreadID == "" {
-			continue
-		}
-		if sub.Status == domain.SubagentStatusCompleted ||
-			sub.Status == domain.SubagentStatusFailed ||
-			sub.Status == domain.SubagentStatusCancelled ||
-			sub.Status == domain.SubagentStatusInterrupted {
-			continue
-		}
-		if _, dup := seenChildren[*sub.ChildThreadID]; !dup {
-			seenChildren[*sub.ChildThreadID] = struct{}{}
-			targets = append(targets, *sub.ChildThreadID)
-		}
-	}
-
-	// Also discover any child threads via projection store lineage if no specific subagentID filter.
-	if eff.Request.SubagentID == nil {
-		children, err := w.engine.store.Projections().ListShells(ctx, store.ThreadListFilter{
-			ParentThreadID:   eff.ThreadID,
-			IncludeSubagents: true,
-			IncludeArchived:  true,
-		})
-		if err == nil {
-			for _, ch := range children {
-				if ch.Lineage.RelationshipToParent != nil && *ch.Lineage.RelationshipToParent == domain.ThreadRelationshipSubagent {
-					if _, dup := seenChildren[ch.ID]; !dup {
-						seenChildren[ch.ID] = struct{}{}
-						targets = append(targets, ch.ID)
-					}
-				}
-			}
-		}
-	}
-
-	reason := eff.Request.Reason
-	if reason == "" {
-		reason = "Stopped because parent thread stopped"
-	}
-
-	for _, childID := range targets {
-		_, _ = w.engine.StopThread(ctx, domain.ThreadStopCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_stop_child_%s_%s", eff.ID, childID)),
-				ThreadID:  childID,
-				Type:      domain.CmdThreadStop,
-			},
-			Reason:             reason,
-			StopDelegatedTasks: true,
-		})
-	}
-	return nil
 }
 
 // Helper lookups over ThreadProjection.

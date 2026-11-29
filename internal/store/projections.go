@@ -212,7 +212,8 @@ func (s *ProjectionStore) ListShells(
 	}
 	if filter.Busy {
 		where = append(where, "(json_extract(shell_json, '$.activeRunId') IS NOT NULL OR "+
-			"json_extract(shell_json, '$.queuedRunCount') > COALESCE(json_extract(shell_json, '$.heldQueuedRunCount'), 0))")
+			"json_extract(shell_json, '$.queuedRunCount') > COALESCE(json_extract(shell_json, '$.heldQueuedRunCount'), 0) OR "+
+			"COALESCE(json_extract(shell_json, '$.runningTaskCount'), 0) > 0)")
 	}
 	if filter.WorktreePath != "" {
 		where = append(where, "worktree_path = ?")

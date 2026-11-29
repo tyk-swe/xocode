@@ -37,11 +37,10 @@ func (c *threadChange) emitItem(item domain.TurnItem) error {
 }
 
 type workSettlement struct {
-	status             domain.RunStatus
-	reason             string
-	covers             func(*domain.RunID) bool
-	endsDelegatedTasks bool
-	next               *nextAttempt
+	status domain.RunStatus
+	reason string
+	covers func(*domain.RunID) bool
+	next   *nextAttempt
 }
 
 type nextAttempt struct {
@@ -69,10 +68,7 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 
 	untouched := make(map[domain.NodeID]bool)
 	for _, sub := range proj.Subagents {
-		appOwned := sub.Origin == domain.SubagentOriginAppOwned
-		outlivesRun := appOwned && !s.endsDelegatedTasks
-		stillWorking := !appOwned && s.status == domain.RunStatusCompleted
-		if outlivesRun || stillWorking {
+		if sub.Origin == domain.SubagentOriginAppOwned || s.status == domain.RunStatusCompleted {
 			untouched[sub.ID] = true
 		}
 	}
@@ -272,20 +268,19 @@ func errorItem(change *threadChange, run domain.Run, failure domain.ProviderFail
 	}
 }
 
-func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome runOutcome) (*subagentCompletionNotice, error) {
+func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome runOutcome) error {
 	run := findRun(change.proj, runID)
 	if run == nil || domain.IsRunTerminal(run.Status) {
-		return nil, nil
+		return nil
 	}
 	stopped := interruptRequested(change.proj, runID)
 	if err := settleRun(change, runID, outcome); err != nil {
-		return nil, err
+		return err
 	}
-	notice := e.buildSubagentNotice(change.proj, outcome.status)
 	if outcome.status != domain.RunStatusCompleted && !stopped {
-		return notice, holdQueue(change)
+		return holdQueue(change)
 	}
-	return notice, e.promoteQueue(change)
+	return e.promoteQueue(change)
 }
 
 func idleProviderThreads(change *threadChange, covers func(domain.ProviderThread) bool) error {

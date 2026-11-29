@@ -130,10 +130,9 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 
 	// 4. Settle everything the dead process left open, since live provider callbacks cannot survive it.
 	settled, err := settleWork(change, workSettlement{
-		status:             domain.RunStatusInterrupted,
-		reason:             recoveryReason,
-		covers:             func(*domain.RunID) bool { return true },
-		endsDelegatedTasks: true,
+		status: domain.RunStatusInterrupted,
+		reason: recoveryReason,
+		covers: func(*domain.RunID) bool { return true },
 	})
 	if err != nil {
 		return summary, err

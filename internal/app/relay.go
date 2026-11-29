@@ -352,7 +352,8 @@ func (a *App) waitForRelayedMessage(
 				effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
 		})
 		if run, found := runOfMessage(proj, messageID); found && !steering &&
-			(domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusQueued && run.QueueHeld) {
+			(domain.IsRunTerminal(run.Status) && !proj.AwaitsDelegatedWork() ||
+				run.Status == domain.RunStatusQueued && run.QueueHeld) {
 			return run, proj, nil
 		}
 		if ownerExited {

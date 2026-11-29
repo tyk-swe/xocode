@@ -127,6 +127,7 @@ type queuedMessage struct {
 	model         domain.ModelSelection
 	explicitQueue bool
 	freshContext  bool
+	hold          bool
 }
 
 func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
@@ -146,7 +147,7 @@ func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (dom
 
 func (e *Engine) buildFollowUp(change *threadChange, cmdID domain.CommandID, queued queuedMessage) error {
 	proj := change.proj
-	held := queueIsHeld(proj)
+	held := queued.hold || queueIsHeld(proj)
 	idle := e.policy.ActiveRun(proj) == nil && !e.policy.HasPendingCheckpoint(proj)
 	if idle && !held && !slices.ContainsFunc(proj.Runs, isQueued) {
 		msg := queued.message

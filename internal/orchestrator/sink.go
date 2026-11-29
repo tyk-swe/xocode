@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -184,6 +185,7 @@ func (s *EventSink) Close() {
 // SQLite transaction, then publishes live updates and wakes EffectWorker lanes post-commit.
 func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult, error) {
 	var res CommitResult
+	effects := append(slices.Clone(input.Effects), taskDeliveries(input)...)
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		// 1. Idempotency check inside the transaction so concurrent duplicate commands cannot double-commit.
@@ -227,8 +229,8 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 
 		// 4. Enqueue outbox effects.
-		if len(input.Effects) > 0 {
-			if err := tx.Outbox().Enqueue(ctx, input.Effects); err != nil {
+		if len(effects) > 0 {
+			if err := tx.Outbox().Enqueue(ctx, effects); err != nil {
 				return err
 			}
 		}
@@ -267,7 +269,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 	}
 
 	// Post-commit: wake EffectWorker lanes when new effects were enqueued.
-	if len(input.Effects) > 0 {
+	if len(effects) > 0 {
 		s.wakeMu.RLock()
 		wake := s.onWake
 		s.wakeMu.RUnlock()

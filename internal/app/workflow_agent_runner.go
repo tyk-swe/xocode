@@ -196,6 +196,9 @@ func (r *OrchestratorAgentRunner) finishStep(
 		return created, fmt.Errorf("workflow agent step %q: initial run disappeared", stepID)
 	}
 	run := proj.Runs[index]
+	if latest, started := proj.LatestStartedRun(); started && latest.Ordinal > run.Ordinal {
+		run = latest
+	}
 	res := agentStepResult(&proj, run)
 	if run.Status == domain.RunStatusCompleted {
 		return res, nil

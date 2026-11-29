@@ -112,6 +112,8 @@ const (
 	EffectDelegatedTasksStop          OutboxEffectType = "delegated-tasks.stop"
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
+	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
+	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
 )
 
 // ProcessBoundEffectTypes are tied to a live child provider process and MUST be
@@ -132,6 +134,8 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectProviderThreadRollback,
 	EffectCheckpointCapture,
 	EffectDelegatedTasksStop,
+	EffectDelegatedTasksTighten,
+	EffectSubagentDeliver,
 	EffectThreadContentPurge,
 	EffectWorktreeCleanup,
 }
@@ -188,6 +192,8 @@ type OutboxEffectRequest struct {
 	// Subagent targeting (for subagent interrupt)
 	SubagentID   *NodeID `json:"subagentId,omitempty"`
 	NativeTaskID string  `json:"nativeTaskId,omitempty"`
+
+	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
 
 	// Worktree cleanup
 	WorktreePath string `json:"worktreePath,omitempty"`

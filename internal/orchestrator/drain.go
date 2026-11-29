@@ -38,8 +38,11 @@ func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	failures := make([]error, len(work.busy))
-	for i, shell := range work.busy {
+	parentsFirst := slices.SortedStableFunc(slices.Values(work.busy), func(a, b domain.ThreadShell) int {
+		return cmp.Compare(delegationRank(a), delegationRank(b))
+	})
+	failures := make([]error, len(parentsFirst))
+	for i, shell := range parentsFirst {
 		_, failures[i] = e.StopThread(ctx, domain.ThreadStopCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.NewCommandID(),
@@ -82,22 +85,59 @@ func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID
 	}
 }
 
-func (e *Engine) pendingWork(ctx context.Context, threadID *domain.ThreadID) (pendingWork, error) {
-	filter := store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}
-	if threadID != nil {
-		filter.ThreadID = *threadID
-	}
+func (e *Engine) pendingWork(ctx context.Context, root *domain.ThreadID) (pendingWork, error) {
 	var work pendingWork
 	err := e.store.ReadTx(ctx, func(tx *store.Tx) error {
-		effects, err := tx.Outbox().HasUnsettled(ctx, threadID)
+		scopes, err := workScopes(ctx, tx, root)
 		if err != nil {
 			return err
 		}
-		busy, err := tx.Projections().ListShells(ctx, filter)
-		work = pendingWork{effects: effects, busy: busy}
-		return err
+		for _, scope := range scopes {
+			effects, err := tx.Outbox().HasUnsettled(ctx, scope)
+			if err != nil {
+				return err
+			}
+			filter := store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}
+			if scope != nil {
+				filter.ThreadID = *scope
+			}
+			busy, err := tx.Projections().ListShells(ctx, filter)
+			if err != nil {
+				return err
+			}
+			work = pendingWork{effects: work.effects || effects, busy: append(work.busy, busy...)}
+		}
+		return nil
 	})
 	return work, err
+}
+
+func workScopes(ctx context.Context, tx *store.Tx, root *domain.ThreadID) ([]*domain.ThreadID, error) {
+	if root == nil {
+		return []*domain.ThreadID{nil}, nil
+	}
+	children, err := tx.Projections().ListShells(ctx, store.ThreadListFilter{
+		ParentThreadID:   *root,
+		IncludeArchived:  true,
+		IncludeSubagents: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	scopes := []*domain.ThreadID{root}
+	for _, child := range children {
+		if child.Lineage.IsDelegatedTask() {
+			scopes = append(scopes, &child.ID)
+		}
+	}
+	return scopes, nil
+}
+
+func delegationRank(shell domain.ThreadShell) int {
+	if shell.Lineage.IsDelegatedTask() {
+		return 1
+	}
+	return 0
 }
 
 func (e *Engine) canAdvance(work pendingWork) bool {

@@ -7,7 +7,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-type threadAmendment func(*threadChange) (*subagentCompletionNotice, error)
+type threadAmendment func(*threadChange) error
 
 func (e *Engine) amendThread(
 	ctx context.Context,
@@ -16,55 +16,42 @@ func (e *Engine) amendThread(
 	cmdType domain.CommandType,
 	amend threadAmendment,
 ) (domain.CommandReceipt, error) {
-	var notice *subagentCompletionNotice
-
 	unlock := e.lockThread(threadID)
-	receipt, err := func() (domain.CommandReceipt, error) {
-		defer unlock()
+	defer unlock()
 
-		if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil || found {
-			return existing, err
-		}
-		proj, ok, err := e.store.Projections().Get(ctx, threadID)
-		if err != nil {
-			return domain.CommandReceipt{}, err
-		}
-		if !ok {
-			return domain.CommandReceipt{}, ErrThreadNotFound
-		}
-
-		change := &threadChange{proj: &proj, now: e.now()}
-		notice, err = amend(change)
-		if err != nil {
-			return domain.CommandReceipt{}, err
-		}
-		res, err := e.sink.Commit(ctx, CommitInput{
-			CommandID: &cmdID,
-			Receipt: &domain.CommandReceipt{
-				CommandID:     cmdID,
-				AggregateKind: domain.AggregateThread,
-				AggregateID:   string(threadID),
-				CommandType:   cmdType,
-				AcceptedAt:    change.now,
-				Status:        domain.ReceiptAccepted,
-			},
-			Events:      change.events,
-			Projections: []domain.ThreadProjection{proj},
-			Effects:     change.effects,
-		})
-		if err != nil {
-			return domain.CommandReceipt{}, err
-		}
-		return *res.Receipt, nil
-	}()
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil || found {
+		return existing, err
+	}
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-
-	if notice != nil {
-		e.deliverSubagentCompletion(ctx, *notice)
+	if !ok {
+		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
-	return receipt, nil
+
+	change := &threadChange{proj: &proj, now: e.now()}
+	if err := amend(change); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	res, err := e.sink.Commit(ctx, CommitInput{
+		CommandID: &cmdID,
+		Receipt: &domain.CommandReceipt{
+			CommandID:     cmdID,
+			AggregateKind: domain.AggregateThread,
+			AggregateID:   string(threadID),
+			CommandType:   cmdType,
+			AcceptedAt:    change.now,
+			Status:        domain.ReceiptAccepted,
+		},
+		Events:      change.events,
+		Projections: []domain.ThreadProjection{proj},
+		Effects:     change.effects,
+	})
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	return *res.Receipt, nil
 }
 
 // RecordEffectOutcome handles terminal effect execution failures reported by EffectWorker.
@@ -105,8 +92,8 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		if outcome.SteerDeclined {
 			return e.requeueDeclinedSteer(ctx, outcome)
 		}
-		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdMessageDispatch, func(change *threadChange) (*subagentCompletionNotice, error) {
-			return nil, failUndeliveredSteer(change, *outcome.MessageID, failure)
+		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdMessageDispatch, func(change *threadChange) error {
+			return failUndeliveredSteer(change, *outcome.MessageID, failure)
 		})
 		return err
 
@@ -114,7 +101,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		if outcome.RequestID == nil {
 			return nil
 		}
-		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdRuntimeRequestRespond, func(change *threadChange) (*subagentCompletionNotice, error) {
+		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 			return e.recordUnconfirmedAnswer(change, *outcome.RequestID, outcome.SessionGone, failure)
 		})
 		return err
@@ -123,9 +110,9 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		if outcome.RunID == nil {
 			return nil
 		}
-		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) (*subagentCompletionNotice, error) {
+		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) error {
 			if run := findRun(change.proj, *outcome.RunID); run == nil || run.Status == domain.RunStatusWaiting {
-				return nil, nil
+				return nil
 			}
 			return e.concludeRun(change, *outcome.RunID, interruptFailureOutcome(outcome.SessionGone, failure))
 		})
@@ -176,7 +163,7 @@ func (e *Engine) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.Pro
 	if cmd.CommandID == "" {
 		cmd.CommandID = domain.NewCommandID()
 	}
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) (*subagentCompletionNotice, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) error {
 		return e.concludeRun(change, cmd.RunID, runOutcome{
 			status:  domain.RunStatusFailed,
 			reason:  cmd.Failure.Message,
@@ -198,25 +185,25 @@ func (e *Engine) recordUnconfirmedAnswer(
 	requestID domain.RuntimeRequestID,
 	sessionGone bool,
 	failure domain.ProviderFailure,
-) (*subagentCompletionNotice, error) {
+) error {
 	for _, req := range change.proj.RuntimeRequests {
 		if req.ID != requestID || req.RunID == nil {
 			continue
 		}
 		run := findRun(change.proj, *req.RunID)
 		if run == nil {
-			return nil, nil
+			return nil
 		}
 		failure.Message = "Answer delivery not confirmed. " + failure.Message
 		if err := change.emitItem(errorItem(change, *run, failure)); err != nil {
-			return nil, err
+			return err
 		}
 		if !sessionGone || run.Status == domain.RunStatusWaiting {
-			return nil, nil
+			return nil
 		}
 		return e.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusFailed, reason: failure.Message})
 	}
-	return nil, nil
+	return nil
 }
 
 func failUndeliveredSteer(change *threadChange, messageID domain.MessageID, failure domain.ProviderFailure) error {

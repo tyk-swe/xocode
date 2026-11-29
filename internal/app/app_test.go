@@ -1156,3 +1156,132 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitingCommandsAndWorkflowStepsIncludeDelegatedWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "delegating")
+	initTestGitRepo(t, repoDir)
+	def, err := workflow.Parse([]byte(`
+name: review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    prompt: "Review the change"
+`), "review.yaml")
+	if err != nil {
+		t.Fatalf("parse workflow: %v", err)
+	}
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"Asked a helper"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Helper findings"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Review including the findings"}},
+	)
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	finished := make(chan error, 1)
+	var workflowRun domain.WorkflowRun
+	go func() {
+		run, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+		workflowRun = run
+		finished <- err
+	}()
+	until := func(waitingFor string, ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case err := <-finished:
+				t.Fatalf("the workflow ended while waiting for %s: %v", waitingFor, err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s", waitingFor)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	read := func(threadID domain.ThreadID) domain.ThreadProjection {
+		t.Helper()
+		proj, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
+		if err != nil {
+			t.Fatalf("read thread: %v", err)
+		}
+		return proj
+	}
+	hasRunningTurn := func(proj domain.ThreadProjection) bool {
+		return slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	}
+	var parent domain.ThreadProjection
+	until("the step to start", func() bool {
+		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatalf("list threads: %v", err)
+		}
+		if len(shells) == 1 {
+			parent = read(shells[0].ID)
+		}
+		return hasRunningTurn(parent)
+	})
+	task, err := owner.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		ParentThreadID: parent.Thread.ID,
+		Task:           "Look closer",
+	})
+	if err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	until("the task to start", func() bool { return hasRunningTurn(read(task.ChildThreadID)) })
+	snapshot, err := owner.TUIBackend().LoadSnapshot(ctx)
+	if err != nil || !slices.ContainsFunc(snapshot.Threads, func(shell domain.ThreadShell) bool { return shell.ID == task.ChildThreadID }) {
+		t.Fatalf("the terminal interface cannot see the delegated thread: %+v %v", snapshot.Threads, err)
+	}
+	finish := func(threadID domain.ThreadID) {
+		t.Helper()
+		if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
+			Text:         "finish",
+			DispatchMode: domain.DispatchMode{Type: domain.DispatchSteerActive},
+			CreatedBy:    domain.ActorUser,
+		}); err != nil {
+			t.Fatalf("finish the turn: %v", err)
+		}
+	}
+	finish(parent.Thread.ID)
+	until("the step's turn to complete", func() bool {
+		return read(parent.Thread.ID).Runs[0].Status == domain.RunStatusCompleted
+	})
+
+	reader := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	waited := make(chan domain.ThreadProjection, 1)
+	go func() {
+		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, read(parent.Thread.ID).Runs[0].UserMessageID)
+		if err != nil {
+			t.Errorf("wait from another process: %v", err)
+		}
+		waited <- proj
+	}()
+	select {
+	case <-waited:
+		t.Fatal("a second process stopped waiting while the delegated task was running")
+	case err := <-finished:
+		t.Fatalf("the workflow ended while its delegated task was running: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	finish(task.ChildThreadID)
+	if err := <-finished; err != nil {
+		t.Fatalf("workflow: %v", err)
+	}
+	detail, _, err := owner.Workflows().GetRun(ctx, workflowRun.ID)
+	if err != nil || !strings.Contains(detail.Steps[0].Output, "Review including the findings") {
+		t.Fatalf("expected the step to record the answer given after the task reported back: %+v %v", detail.Steps, err)
+	}
+	if seen := <-waited; len(seen.Runs) != 2 || seen.Runs[1].Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the second process to wait for the result turn, got %+v", seen.Runs)
+	}
+}

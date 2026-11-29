@@ -174,7 +174,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			printRunResult(cmd.OutOrStdout(), finalProj, run)
+			printSentResult(cmd.OutOrStdout(), finalProj, run)
 			return outcome
 		},
 	}
@@ -349,7 +349,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			printRunResult(out, proj, run)
+			printSentResult(out, proj, run)
 			return outcome
 		},
 	}

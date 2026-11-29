@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -701,136 +703,459 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	}
 }
 
-// Scenario 7: Subagent spawn, nested lineage, hidden from sidebar list, completion delivery,
-// and parent stop propagation via delegated-tasks.stop.
-func TestScenario7_SubagentLineageCompletionAndStopPropagation(t *testing.T) {
+func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(
+		mock.TurnScript{WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Subagent audit found 0 issues."}},
+	)
+	parentRun := startTurn(h, pid, "audit this")
+	commandID := domain.NewCommandID()
+	request := func(c *domain.DelegatedTaskRequestCommand) { c.CommandID = commandID }
+	task := mustDelegate(h, pid, "Audit security headers", request)
 
-	parent := h.CreateThread("Parent thread")
-	pid := parent.Thread.ID
-
-	// (a) Spawn subagent 1 and verify completion delivery back to parent.
-	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Subagent audit found 0 issues."}})
-	sub1, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  pid,
-			Type:      domain.CmdDelegatedTaskRequest,
-		},
-		ParentThreadID: pid,
-		Task:           "Audit security headers",
-		Title:          "Security Auditor",
-		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
-	})
-	if err != nil {
-		t.Fatalf("SpawnSubagent 1: %v", err)
-	}
-
-	// Verify child lineage and sidebar hiding (subagents excluded from default ListThreadShells).
-	childProj, ok, err := h.Engine.GetThreadProjection(context.Background(), sub1.ChildThreadID)
+	child, ok, err := h.Engine.GetThreadProjection(ctx, task.ChildThreadID)
 	if err != nil || !ok {
 		t.Fatalf("get child projection: %v", err)
 	}
-	if childProj.Thread.Lineage.RelationshipToParent == nil ||
-		*childProj.Thread.Lineage.RelationshipToParent != domain.ThreadRelationshipSubagent ||
-		childProj.Thread.Lineage.RootThreadID != pid {
-		t.Fatalf("unexpected child lineage: %+v", childProj.Thread.Lineage)
+	lineage := child.Thread.Lineage
+	if !lineage.IsDelegatedTask() || lineage.RootThreadID != pid || *lineage.ParentThreadID != pid {
+		t.Fatalf("unexpected child lineage: %+v", lineage)
 	}
-
-	listedShells, err := h.Engine.ListThreadShells(context.Background(), store.ThreadListFilter{})
+	listed, err := h.Engine.ListThreadShells(ctx, store.ThreadListFilter{})
 	if err != nil {
 		t.Fatalf("ListThreadShells: %v", err)
 	}
-	if len(listedShells) != 1 || listedShells[0].ID != pid {
-		t.Fatalf("expected only parent in sidebar thread list, got %+v", listedShells)
+	if len(listed) != 1 || listed[0].ID != pid {
+		t.Fatalf("expected only the parent in the thread list, got %+v", listed)
+	}
+	again := mustDelegate(h, pid, "Audit security headers", request)
+	if !again.Duplicate || again.ChildThreadID != task.ChildThreadID || again.ChildRunID != task.ChildRunID {
+		t.Fatalf("expected a replayed request to return the same task, got %+v and %+v", again, task)
 	}
 
-	// Wait for subagent completion delivery back onto parent projection.
-	h.WaitForRun(sub1.ChildThreadID, sub1.ChildRunID)
-	parentAfter := h.WaitFor(pid, "subagent 1 delivered to parent", func(p domain.ThreadProjection) bool {
-		for _, s := range p.Subagents {
-			if s.ID == sub1.SubagentID && s.Status == domain.SubagentStatusCompleted {
-				return true
-			}
-		}
-		return false
-	})
-	var deliveredResult string
-	for _, s := range parentAfter.Subagents {
-		if s.ID == sub1.SubagentID {
-			deliveredResult = s.Result
-		}
+	reported := waitForTask(h, pid, task.SubagentID, domain.SubagentStatusCompleted)
+	if result := taskByID(reported, task.SubagentID).Result; result != "Subagent audit found 0 issues." {
+		t.Fatalf("expected the child's reply as the task result, got %q", result)
 	}
-	if deliveredResult != "Subagent audit found 0 issues." {
-		t.Fatalf("expected subagent result delivered to parent, got %q", deliveredResult)
+	if len(reported.Subagents) != 1 || len(reported.Runs) != 2 || reported.Runs[1].Status != domain.RunStatusQueued {
+		t.Fatalf("expected one task and a result waiting behind the running turn, got tasks=%d runs=%+v",
+			len(reported.Subagents), reported.Runs)
 	}
 
-	// (b) Spawn a long-running subagent 2 + nested grandchild, then stop parent with StopDelegatedTasks=true!
-	h.Mock.EnqueueScript(
-		mock.TurnScript{WaitForInterrupt: true},
-		mock.TurnScript{WaitForInterrupt: true},
-	)
-	sub2, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  pid,
-			Type:      domain.CmdDelegatedTaskRequest,
-		},
+	h.Send(pid, "wrap up", steer)
+	h.WaitForRun(pid, parentRun)
+	h.WaitForRun(pid, reported.Runs[1].ID)
+	if _, err := h.Engine.Dispatch(ctx, domain.DelegatedTaskCompleteCommand{
+		BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: pid, Type: domain.CmdDelegatedTaskComplete},
 		ParentThreadID: pid,
-		Task:           "Long running child",
-		Title:          "Worker Child",
-		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
-	})
-	if err != nil {
-		t.Fatalf("SpawnSubagent 2: %v", err)
+		SubagentID:     task.SubagentID,
+		Status:         domain.SubagentStatusFailed,
+	}); err != nil {
+		t.Fatalf("repeat completion: %v", err)
 	}
-	grandchild, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  sub2.ChildThreadID,
-			Type:      domain.CmdDelegatedTaskRequest,
-		},
-		ParentThreadID: sub2.ChildThreadID,
-		Task:           "Long running grandchild",
-		Title:          "Nested Grandchild",
-		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
-	})
-	if err != nil {
-		t.Fatalf("SpawnSubagent grandchild: %v", err)
+	if err := h.Engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	settled, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	if len(settled.Runs) != 2 || settled.Runs[1].Status != domain.RunStatusCompleted ||
+		taskByID(settled, task.SubagentID).Status != domain.SubagentStatusCompleted {
+		t.Fatalf("expected exactly one completed result turn, got runs=%+v tasks=%+v", settled.Runs, settled.Subagents)
+	}
+	texts := startedTexts(h.Mock)
+	if len(texts) != 3 || !strings.Contains(texts[2], string(task.SubagentID)) {
+		t.Fatalf("expected the parent to be told which task finished, got %q", texts)
+	}
+}
+
+func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testing.T) {
+	holding := mock.New(mock.WithInstanceID("holding"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithAdapters(holding))
+	ctx := context.Background()
+	pid := h.CreateThread("Parent thread", onInstance(holding)).Thread.ID
+	rejected := func(name string, parent domain.ThreadID, task string, opts ...func(*domain.DelegatedTaskRequestCommand)) {
+		t.Helper()
+		if _, err := delegateTask(h, parent, task, opts...); !errors.Is(err, orchestrator.ErrCommandRejected) {
+			t.Fatalf("expected delegation to be rejected for %s, got %v", name, err)
+		}
 	}
 
-	// Verify nested RootThreadID points all the way back to root parent!
-	gcProj, _, _ := h.Engine.GetThreadProjection(context.Background(), grandchild.ChildThreadID)
-	if gcProj.Thread.Lineage.RootThreadID != pid {
-		t.Fatalf("expected grandchild RootThreadID=%s, got %s", pid, gcProj.Thread.Lineage.RootThreadID)
+	rejected("an idle parent", pid, "too early")
+	parentRun := startTurn(h, pid, "coordinate")
+	rejected("a blank task", pid, "  ")
+	rejected("more permissions than the parent", pid, "escalate", func(c *domain.DelegatedTaskRequestCommand) {
+		c.RuntimeMode = domain.RuntimeModeFullAccess
+	})
+	rejected("another run", pid, "misdirected", func(c *domain.DelegatedTaskRequestCommand) {
+		c.ParentRunID = domain.NewRunID()
+	})
+
+	var tasks []orchestrator.SpawnSubagentResult
+	for i := range 8 {
+		tasks = append(tasks, mustDelegate(h, pid, fmt.Sprintf("task %d", i)))
+	}
+	rejected("a ninth running task", pid, "one too many")
+	waitForRunningTurn(h, tasks[0].ChildThreadID, tasks[0].ChildRunID)
+	rejected("a delegated task", tasks[0].ChildThreadID, "grandchild")
+
+	stop := func(id domain.NodeID) error {
+		_, err := h.Engine.StopSubagent(ctx, domain.SubagentStopCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: pid, Type: domain.CmdSubagentStop},
+			SubagentID:  id,
+		})
+		return err
+	}
+	if err := stop(domain.NewNodeID()); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("expected stopping an unknown task to be rejected, got %v", err)
+	}
+	if err := stop(tasks[0].SubagentID); err != nil {
+		t.Fatalf("StopSubagent: %v", err)
+	}
+	afterStop := waitForTask(h, pid, tasks[0].SubagentID, domain.SubagentStatusInterrupted)
+	if len(afterStop.RunningTasks()) != 7 || len(afterStop.Runs) != 1 {
+		t.Fatalf("expected only the stopped task to end without waking the parent, got running=%d runs=%d",
+			len(afterStop.RunningTasks()), len(afterStop.Runs))
+	}
+	tasks = append(tasks, mustDelegate(h, pid, "replacement"))
+
+	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: pid}, RunID: parentRun,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	for _, task := range tasks[1:] {
+		waitForTask(h, pid, task.SubagentID, domain.SubagentStatusInterrupted)
+		if run := h.WaitForRun(task.ChildThreadID, task.ChildRunID); run.Status != domain.RunStatusInterrupted {
+			t.Fatalf("expected the interrupt to reach %s, got %s", task.ChildThreadID, run.Status)
+		}
+	}
+	if err := h.Engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	if len(proj.Runs) != 1 {
+		t.Fatalf("expected an interrupted parent not to be woken, got %+v", proj.Runs)
+	}
+}
+
+func TestScenario7_TighteningAParentReachesItsDelegatedTasks(t *testing.T) {
+	hold := mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true})
+	live := mock.New(mock.WithInstanceID("live"), hold, mock.WithLivePermissions(nil))
+	caps := mock.DefaultCapabilities()
+	caps.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeFullAccess}
+	loose := mock.New(mock.WithInstanceID("loose"), hold, mock.WithCapabilities(caps))
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithAdapters(live, loose))
+	pid := h.CreateThread("Parent thread", onInstance(live), withFullAccess).Thread.ID
+	startTurn(h, pid, "coordinate")
+	follower := mustDelegate(h, pid, "can follow")
+	stuck := mustDelegate(h, pid, "cannot follow", func(c *domain.DelegatedTaskRequestCommand) {
+		c.ModelSelection = domain.ModelSelection{InstanceID: loose.InstanceID(), Model: "mock-model-1"}
+	})
+	waitForRunningTurn(h, follower.ChildThreadID, follower.ChildRunID)
+	waitForRunningTurn(h, stuck.ChildThreadID, stuck.ChildRunID)
+
+	setRuntimeMode(h, pid, domain.RuntimeModeApprovalRequired)
+
+	h.WaitFor(follower.ChildThreadID, "child to be tightened", func(p domain.ThreadProjection) bool {
+		return p.Thread.RuntimeMode == domain.RuntimeModeApprovalRequired
+	})
+	reported := waitForTask(h, pid, stuck.SubagentID, domain.SubagentStatusInterrupted)
+	if run := h.WaitForRun(stuck.ChildThreadID, stuck.ChildRunID); run.Status != domain.RunStatusInterrupted {
+		t.Fatalf("expected a task that cannot be tightened to stop, got %s", run.Status)
+	}
+	if taskByID(reported, follower.SubagentID).Status != domain.SubagentStatusRunning {
+		t.Fatalf("expected the tightened task to keep running, got %+v", reported.Subagents)
+	}
+	if len(reported.Runs) != 2 || reported.Runs[1].Status != domain.RunStatusQueued {
+		t.Fatalf("expected the parent to be told its task stopped, got %+v", reported.Runs)
+	}
+}
+
+func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{WaitForInterrupt: true})
+	parentRun := startTurn(h, pid, "coordinate")
+	task := mustDelegate(h, pid, "long work")
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+	h.Send(pid, "wrap up", steer)
+	h.WaitForRun(pid, parentRun)
+
+	heal := rejectEvents(t, h, "crash", "1 = 1")
+	h.Close()
+	heal()
+	h.Restart()
+
+	reported := waitForTask(h, pid, task.SubagentID, domain.SubagentStatusInterrupted)
+	if err := h.Engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	if len(reported.Runs) != 2 || reported.Runs[1].Status != domain.RunStatusQueued || !reported.Runs[1].QueueHeld {
+		t.Fatalf("expected the task result to wait for the user after a restart, got %+v", reported.Runs)
+	}
+	if calls := h.Mock.StartCalls(); len(calls) != 0 {
+		t.Fatalf("expected nothing to be sent after a restart, got %+v", calls)
+	}
+	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: pid},
+	}); err != nil {
+		t.Fatalf("ResumeQueue: %v", err)
+	}
+	if run := h.WaitForRun(pid, reported.Runs[1].ID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the resumed result turn to complete, got %s", run.Status)
+	}
+}
+
+func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(stallQuickly))
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{WaitForSteer: true})
+	parentRun := startTurn(h, pid, "coordinate")
+	task := mustDelegate(h, pid, "slow work")
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+	h.Send(pid, "wrap up", steer)
+	h.WaitForRun(pid, parentRun)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() { waited <- h.Engine.WaitThreadSettled(ctx, pid) }()
+	select {
+	case err := <-waited:
+		t.Fatalf("expected waiting to continue while the task runs, got %v", err)
+	case <-time.After(3 * quickStall):
 	}
 
-	// Wait until both child & grandchild turns are actively running.
-	h.WaitFor(sub2.ChildThreadID, "child running", func(p domain.ThreadProjection) bool {
-		return len(p.Runs) > 0 && p.Runs[0].Status == domain.RunStatusRunning
-	})
-	h.WaitFor(grandchild.ChildThreadID, "grandchild running", func(p domain.ThreadProjection) bool {
-		return len(p.Runs) > 0 && p.Runs[0].Status == domain.RunStatusRunning
-	})
+	h.Send(task.ChildThreadID, "finish", steer)
+	if err := <-waited; err != nil {
+		t.Fatalf("WaitThreadSettled: %v", err)
+	}
+	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	if len(proj.Runs) != 2 || proj.Runs[1].Status != domain.RunStatusCompleted {
+		t.Fatalf("expected waiting to end after the result turn, got %+v", proj.Runs)
+	}
+}
 
-	// Stop parent -> must propagate via delegated-tasks.stop to child AND recursively to grandchild!
+func TestScenario9_DeletingAParentRemovesItsDelegatedThreadsButNotItsForks(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	pid := h.CreateThread("Parent thread").Thread.ID
+	first := h.Send(pid, "first")
+	h.WaitForRun(pid, *first.RunID)
+	forkID := forkLatest(h, pid)
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForInterrupt: true})
+	startTurn(h, pid, "coordinate")
+	h.WriteFile("uncommitted.txt", "only in the parent")
+	task := mustDelegate(h, pid, "isolated work", func(c *domain.DelegatedTaskRequestCommand) {
+		c.Workspace = &domain.WorkspaceStrategy{Type: domain.WorkspaceStrategyWorktree}
+	})
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+	child, _, _ := h.Engine.GetThreadProjection(ctx, task.ChildThreadID)
+	worktree := child.Thread.WorktreePath
+	if _, err := os.Stat(filepath.Join(worktree, "app.txt")); worktree == "" || worktree == h.RepoDir || err != nil {
+		t.Fatalf("expected the task to get its own checkout of HEAD, got %q: %v", worktree, err)
+	}
+	if _, err := os.Stat(filepath.Join(worktree, "uncommitted.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected uncommitted parent files to stay out of the task checkout, got %v", err)
+	}
+
+	deleteThreadAndSettle(t, h, pid)
+
+	h.WaitFor(task.ChildThreadID, "delegated thread to be deleted", func(p domain.ThreadProjection) bool {
+		return p.Thread.DeletedAt != nil
+	})
+	waitForSettledEffects(t, h, task.ChildThreadID)
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the task checkout to be removed, got %v", err)
+	}
+	fork, _, _ := h.Engine.GetThreadProjection(ctx, forkID)
+	if fork.Thread.DeletedAt != nil || !h.FileExists("uncommitted.txt") {
+		t.Fatalf("expected the fork and the parent's files to survive, deleted=%v", fork.Thread.DeletedAt)
+	}
+}
+
+const quickStall = 200 * time.Millisecond
+
+func stallQuickly(config *orchestrator.EngineConfig) { config.StallTimeout = quickStall }
+
+func TestScenario7_ATaskThatCannotReportBackIsReportedAsAStall(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(stallQuickly))
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{TextDeltas: []string{"done"}})
+	parentRun := startTurn(h, pid, "coordinate")
+	loseEffects(t, h, domain.EffectSubagentDeliver)
+	task := mustDelegate(h, pid, "quick work")
+	h.WaitForRun(task.ChildThreadID, task.ChildRunID)
+	h.Send(pid, "wrap up", steer)
+	h.WaitForRun(pid, parentRun)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.Engine.WaitThreadSettled(ctx, pid); !errors.Is(err, orchestrator.ErrStalled) {
+		t.Fatalf("expected the missing task result to be reported, got %v", err)
+	}
+}
+
+func TestScenario7_StoppingAnIdleThreadStopsItsDelegatedTasks(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{WaitForInterrupt: true})
+	parentRun := startTurn(h, pid, "coordinate")
+	task := mustDelegate(h, pid, "slow work")
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+	h.Send(pid, "wrap up", steer)
+	h.WaitForRun(pid, parentRun)
+
 	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  pid,
-			Type:      domain.CmdThreadStop,
-		},
-		Reason:             "Abort mission",
+		BaseCommand:        domain.BaseCommand{ThreadID: pid, Type: domain.CmdThreadStop},
 		StopDelegatedTasks: true,
 	}); err != nil {
 		t.Fatalf("StopThread: %v", err)
 	}
-
-	cRun := h.WaitForRun(sub2.ChildThreadID, sub2.ChildRunID)
-	gcRun := h.WaitForRun(grandchild.ChildThreadID, grandchild.ChildRunID)
-	if cRun.Status != domain.RunStatusInterrupted || gcRun.Status != domain.RunStatusInterrupted {
-		t.Fatalf("expected both child and grandchild interrupted, got child=%s grandchild=%s", cRun.Status, gcRun.Status)
+	stopped := waitForTask(h, pid, task.SubagentID, domain.SubagentStatusInterrupted)
+	if run := h.WaitForRun(task.ChildThreadID, task.ChildRunID); run.Status != domain.RunStatusInterrupted || len(stopped.Runs) != 1 {
+		t.Fatalf("expected the task to be interrupted without waking its parent, task=%s runs=%+v", run.Status, stopped.Runs)
 	}
+}
+
+func TestScenario7_ATurnBeingStoppedCannotDelegate(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	slow := mock.New(mock.WithInstanceID("slow"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
+		mock.WithInterruptHook(func(ctx context.Context) error {
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}))
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithAdapters(slow))
+	defer unblock()
+	pid := h.CreateThread("Parent thread", onInstance(slow)).Thread.ID
+	runID := startTurn(h, pid, "coordinate")
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: pid}, RunID: runID,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	if _, err := delegateTask(h, pid, "too late"); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("expected a turn that is being stopped not to delegate, got %v", err)
+	}
+	unblock()
+	h.WaitForRun(pid, runID)
+}
+
+func TestScenario9_ADelegatedCheckoutStartsFromTheParentsCommit(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	parent := h.CreateThread("Parent thread", func(in *orchestrator.CreateThreadInput) { in.CreateWorktree = true }).Thread
+	commitFile(t, parent.WorktreePath, "parent.txt", "committed by the parent")
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForInterrupt: true})
+	startTurn(h, parent.ID, "coordinate")
+	task := mustDelegate(h, parent.ID, "isolated work", func(c *domain.DelegatedTaskRequestCommand) {
+		c.Workspace = &domain.WorkspaceStrategy{Type: domain.WorkspaceStrategyWorktree}
+	})
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+
+	child, _, _ := h.Engine.GetThreadProjection(context.Background(), task.ChildThreadID)
+	content, err := os.ReadFile(filepath.Join(child.Thread.WorktreePath, "parent.txt"))
+	if err != nil || string(content) != "committed by the parent" || child.Thread.WorktreePath == parent.WorktreePath {
+		t.Fatalf("expected a separate checkout of the parent's commit, got %q %q: %v", child.Thread.WorktreePath, content, err)
+	}
+}
+
+func commitFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	for _, args := range [][]string{{"add", name}, {"commit", "-m", "add " + name}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=xocode-test",
+			"GIT_AUTHOR_EMAIL=test@xocode.local",
+			"GIT_COMMITTER_NAME=xocode-test",
+			"GIT_COMMITTER_EMAIL=test@xocode.local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func delegateTask(
+	h *ScenarioHarness,
+	parentID domain.ThreadID,
+	task string,
+	opts ...func(*domain.DelegatedTaskRequestCommand),
+) (orchestrator.SpawnSubagentResult, error) {
+	cmd := domain.DelegatedTaskRequestCommand{
+		BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: parentID, Type: domain.CmdDelegatedTaskRequest},
+		ParentThreadID: parentID,
+		Task:           task,
+	}
+	for _, opt := range opts {
+		opt(&cmd)
+	}
+	return h.Engine.SpawnSubagent(context.Background(), cmd)
+}
+
+func mustDelegate(
+	h *ScenarioHarness,
+	parentID domain.ThreadID,
+	task string,
+	opts ...func(*domain.DelegatedTaskRequestCommand),
+) orchestrator.SpawnSubagentResult {
+	h.T.Helper()
+	result, err := delegateTask(h, parentID, task, opts...)
+	if err != nil {
+		h.T.Fatalf("delegate %q: %v", task, err)
+	}
+	return result
+}
+
+func waitForRunningTurn(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) {
+	h.T.Helper()
+	h.WaitFor(threadID, "provider turn is running", func(p domain.ThreadProjection) bool {
+		attempt := activeAttempt(p, runID).ID
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.RunAttemptID != nil && *turn.RunAttemptID == attempt && turn.Status == domain.ProviderTurnRunning
+		})
+	})
+}
+
+func startTurn(h *ScenarioHarness, threadID domain.ThreadID, text string) domain.RunID {
+	h.T.Helper()
+	runID := *h.Send(threadID, text).RunID
+	waitForRunningTurn(h, threadID, runID)
+	return runID
+}
+
+func taskByID(proj domain.ThreadProjection, id domain.NodeID) domain.Subagent {
+	for _, sub := range proj.Subagents {
+		if sub.ID == id {
+			return sub
+		}
+	}
+	return domain.Subagent{}
+}
+
+func waitForTask(
+	h *ScenarioHarness,
+	parentID domain.ThreadID,
+	taskID domain.NodeID,
+	status domain.SubagentStatus,
+) domain.ThreadProjection {
+	h.T.Helper()
+	return h.WaitFor(parentID, "task to be "+string(status), func(p domain.ThreadProjection) bool {
+		return taskByID(p, taskID).Status == status
+	})
 }
 
 // Scenario 8: Process-loss / crash recovery on engine restart:
@@ -1700,46 +2025,50 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 		_, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true})
 		return err
 	}
-	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForInterrupt: true})
+	h.Mock.EnqueueScript(
+		mock.TurnScript{WaitForInterrupt: true},
+		mock.TurnScript{WaitForSteer: true},
+		mock.TurnScript{WaitForInterrupt: true},
+		mock.TurnScript{WaitForInterrupt: true},
+	)
+	interrupt := func(runID domain.RunID) {
+		if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: runID}); err != nil {
+			t.Fatalf("InterruptTurn: %v", err)
+		}
+		h.WaitForRun(tid, runID)
+	}
 
-	first := h.Send(tid, "first")
-	waitForRunningRun(h, tid, *first.RunID)
+	first := startTurn(h, tid, "first")
 	second := h.Send(tid, "second", queued)
 	for name, command := range map[string]func() error{"archive": archive, "settle": settle} {
 		if err := command(); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
 			t.Fatalf("expected %s to be rejected while a run is active, got %v", name, err)
 		}
 	}
-	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: *first.RunID}); err != nil {
-		t.Fatalf("InterruptTurn: %v", err)
+	interrupt(first)
+	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
+		t.Fatalf("ResumeQueue: %v", err)
 	}
-	h.WaitForRun(tid, *first.RunID)
-
-	child, err := h.Engine.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
-		BaseCommand:    domain.BaseCommand{ThreadID: tid, Type: domain.CmdDelegatedTaskRequest},
-		ParentThreadID: tid,
-		Task:           "Audit headers",
-		Title:          "Auditor",
-		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
-	})
-	if err != nil {
-		t.Fatalf("SpawnSubagent: %v", err)
+	waitForRunningTurn(h, tid, *second.RunID)
+	child := mustDelegate(h, tid, "Audit headers")
+	waitForRunningTurn(h, child.ChildThreadID, child.ChildRunID)
+	h.Send(tid, "wrap up", steer)
+	h.WaitForRun(tid, *second.RunID)
+	for name, command := range map[string]func() error{"archive": archive, "settle": settle} {
+		if err := command(); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+			t.Fatalf("expected %s to be rejected while a delegated task runs, got %v", name, err)
+		}
 	}
-	if err := archive(); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
-		t.Fatalf("expected archive to be rejected while a delegated task runs, got %v", err)
-	}
-	if _, err := h.Engine.StopThread(ctx, domain.ThreadStopCommand{BaseCommand: base, StopDelegatedTasks: true}); err != nil {
-		t.Fatalf("StopThread: %v", err)
-	}
-	h.WaitFor(tid, "delegated task "+string(child.ChildThreadID)+" to end", func(p domain.ThreadProjection) bool {
-		return len(p.Subagents) == 1 && p.Subagents[0].Status != domain.SubagentStatusRunning && p.Subagents[0].Status != domain.SubagentStatusPending
-	})
+	third := startTurn(h, tid, "third")
+	fourth := h.Send(tid, "fourth", queued)
+	interrupt(third)
+	waitForTask(h, tid, child.SubagentID, domain.SubagentStatusInterrupted)
 
 	if err := archive(); err != nil {
 		t.Fatalf("ArchiveThread: %v", err)
 	}
 	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
-	if run := runByID(proj, *second.RunID); run.Status != domain.RunStatusCancelled {
+	if run := runByID(proj, *fourth.RunID); run.Status != domain.RunStatusCancelled {
 		t.Fatalf("expected archiving to cancel the queued run, got %s", run.Status)
 	}
 	if _, err := h.Engine.SendMessage(ctx, domain.MessageDispatchCommand{

@@ -41,6 +41,13 @@ func (s *rootState) runFailure(proj domain.ThreadProjection, run domain.Run) err
 	return fmt.Errorf("run %s ended with status %s", run.ID, run.Status)
 }
 
+func printSentResult(out io.Writer, proj domain.ThreadProjection, sent domain.Run) {
+	printRunResult(out, proj, sent)
+	for _, run := range proj.TaskResultRunsAfter(sent) {
+		printRunResult(out, proj, run)
+	}
+}
+
 func printRunResult(out io.Writer, proj domain.ThreadProjection, run domain.Run) {
 	fmt.Fprintf(out, "Run %s status: %s\n", run.ID, run.Status)
 	if reply := latestAssistantMessage(proj, &run.ID); reply != "" {
