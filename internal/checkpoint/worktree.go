@@ -22,6 +22,8 @@ type WorktreeInfo struct {
 	Locked    bool   `json:"locked,omitempty"`
 	LockNote  string `json:"lock_note,omitempty"`
 	Prunable  bool   `json:"prunable,omitempty"`
+
+	CreatedBranch bool `json:"createdBranch,omitempty"`
 }
 
 // CreateWorktree creates a linked Git worktree at worktreePath for the repository containing repoDir.
@@ -68,28 +70,28 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 		return nil, fmt.Errorf("checkpoint worktree: create parent directory: %w", err)
 	}
 
+	createsBranch := false
+	if branchName != "" {
+		exists, err := localBranchExists(ctx, canonicalRepo, branchName)
+		if err != nil {
+			return nil, err
+		}
+		if exists && baseBranch != "" {
+			return nil, fmt.Errorf("%w: %s", ErrBranchExists, branchName)
+		}
+		createsBranch = !exists
+	}
+
 	var args []string
 	switch {
 	case branchName != "" && baseBranch != "":
-		exists, err := localBranchExists(ctx, canonicalRepo, branchName)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			return nil, fmt.Errorf("%w: %s", ErrBranchExists, branchName)
-		}
 		args = []string{"worktree", "add", "-b", branchName, "--", targetPath, baseBranch}
 
-	case branchName != "" && baseBranch == "":
-		exists, err := localBranchExists(ctx, canonicalRepo, branchName)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			args = []string{"worktree", "add", "--", targetPath, branchName}
-		} else {
-			args = []string{"worktree", "add", "-b", branchName, "--", targetPath, "HEAD"}
-		}
+	case createsBranch:
+		args = []string{"worktree", "add", "-b", branchName, "--", targetPath, "HEAD"}
+
+	case branchName != "":
+		args = []string{"worktree", "add", "--", targetPath, branchName}
 
 	case branchName == "" && baseBranch != "":
 		args = []string{"worktree", "add", "--detach", "--", targetPath, baseBranch}
@@ -126,6 +128,7 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 		for i := range list {
 			if list[i].Path == createdPath {
 				info := list[i]
+				info.CreatedBranch = createsBranch
 				return &info, nil
 			}
 		}
@@ -134,11 +137,12 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 	headOID, _, _ := resolveHeadCommit(ctx, createdPath, defaultCommandTimeout)
 	curBranch, _ := CurrentBranch(ctx, createdPath)
 	info := &WorktreeInfo{
-		Path:     createdPath,
-		Head:     headOID,
-		Branch:   curBranch,
-		Detached: curBranch == "",
-		IsMain:   false,
+		Path:          createdPath,
+		Head:          headOID,
+		Branch:        curBranch,
+		Detached:      curBranch == "",
+		IsMain:        false,
+		CreatedBranch: createsBranch,
 	}
 	if curBranch != "" {
 		info.BranchRef = "refs/heads/" + curBranch
@@ -211,6 +215,27 @@ func RemoveWorktree(ctx context.Context, repoDir, worktreePath string, force boo
 		}
 	}
 
+	return err
+}
+
+// DiscardWorktree undoes CreateWorktree, including the branch it created.
+func DiscardWorktree(ctx context.Context, repoDir string, info WorktreeInfo) error {
+	if err := RemoveWorktree(ctx, repoDir, info.Path, true); err != nil {
+		return err
+	}
+	if !info.CreatedBranch {
+		return nil
+	}
+	canonicalRepo, err := resolveWorkingDir(ctx, repoDir, defaultCommandTimeout)
+	if err != nil {
+		return err
+	}
+	_, err = runGit(ctx, gitExecOptions{
+		op:      "worktree.delete-branch",
+		dir:     canonicalRepo,
+		args:    []string{"branch", "-D", "--", info.Branch},
+		timeout: defaultCommandTimeout,
+	})
 	return err
 }
 

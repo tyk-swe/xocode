@@ -1096,45 +1096,6 @@ func (w *EffectWorker) handleDelegatedTasksStop(ctx context.Context, eff domain.
 	return nil
 }
 
-func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	if w.engine.checkpoints == nil {
-		return nil
-	}
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return nil
-	}
-	cwd, err := w.resolveThreadCwd(ctx, proj)
-	if err != nil {
-		return nil
-	}
-	_, _ = w.engine.checkpoints.DeleteThreadRefs(ctx, cwd, string(eff.ThreadID))
-	return nil
-}
-
-func (w *EffectWorker) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {
-	wtPath := strings.TrimSpace(eff.Request.WorktreePath)
-	if wtPath == "" {
-		return nil
-	}
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return nil
-	}
-	project, found, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
-	if err != nil || !found || strings.TrimSpace(project.WorkspaceRoot) == "" {
-		return nil
-	}
-	// Never remove the project's main workspace root!
-	if canonRoot, err1 := checkpoint.CanonicalizePath(project.WorkspaceRoot); err1 == nil {
-		if canonWT, err2 := checkpoint.CanonicalizePath(wtPath); err2 == nil && canonRoot == canonWT {
-			return nil
-		}
-	}
-	_ = checkpoint.RemoveWorktree(ctx, project.WorkspaceRoot, wtPath, true)
-	return nil
-}
-
 // Helper lookups over ThreadProjection.
 
 func findRun(proj *domain.ThreadProjection, runID domain.RunID) *domain.Run {

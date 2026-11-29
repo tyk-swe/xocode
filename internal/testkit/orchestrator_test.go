@@ -2,6 +2,7 @@ package testkit
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1081,5 +1082,172 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(thread.Thread.WorktreePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected worktree directory removed on DeleteThread, stat err=%v", err)
+	}
+}
+
+func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.T) {
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	source := h.CreateThread("Source", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.Branch = "feat/shared"
+		in.WorktreePath = filepath.Join(h.TempDir, "wt-shared")
+	})
+	sourceID := source.Thread.ID
+	wt := source.Thread.WorktreePath
+	first := h.Send(sourceID, "Work inside the worktree")
+	h.WaitForRun(sourceID, *first.RunID)
+
+	fork, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: sourceID, Type: domain.CmdThreadFork},
+		SourceThreadID: sourceID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+	})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+
+	unsaved := filepath.Join(wt, "uncommitted.txt")
+	if err := os.WriteFile(unsaved, []byte("not committed\n"), 0o644); err != nil {
+		t.Fatalf("write uncommitted file: %v", err)
+	}
+
+	deleteThreadAndSettle(t, h, fork.TargetThreadID)
+	if _, err := os.Stat(unsaved); err != nil {
+		t.Fatalf("deleting a fork removed the source thread's uncommitted work: %v", err)
+	}
+
+	second, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: sourceID, Type: domain.CmdThreadFork},
+		SourceThreadID: sourceID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+	})
+	if err != nil {
+		t.Fatalf("second ForkThread: %v", err)
+	}
+	if _, err := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: second.TargetThreadID, Type: domain.CmdThreadArchive},
+	}); err != nil {
+		t.Fatalf("ArchiveThread: %v", err)
+	}
+
+	deleteThreadAndSettle(t, h, sourceID)
+	if _, err := os.Stat(unsaved); err != nil {
+		t.Fatalf("deleting the source removed a worktree an archived fork still uses: %v", err)
+	}
+	if refs, err := h.Checkpoints.ListRefs(ctx, h.RepoDir, string(sourceID)); err != nil || len(refs) != 0 {
+		t.Fatalf("expected the deleted source's checkpoint refs purged, refs=%+v err=%v", refs, err)
+	}
+
+	deleteThreadAndSettle(t, h, second.TargetThreadID)
+	if _, err := os.Stat(wt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the worktree removed with its last thread, stat err=%v", err)
+	}
+}
+
+func TestScenario9_DeletePurgesRefsAfterTheWorktreeWasRemovedByHand(t *testing.T) {
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	thread := h.CreateThread("Removed by hand", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.WorktreePath = filepath.Join(h.TempDir, "wt-gone")
+	})
+	id := thread.Thread.ID
+	run := h.Send(id, "Work inside the worktree")
+	h.WaitForRun(id, *run.RunID)
+	h.WaitFor(id, "checkpoint captured", func(p domain.ThreadProjection) bool { return len(p.Checkpoints) > 0 })
+	if err := checkpoint.RemoveWorktree(ctx, h.RepoDir, thread.Thread.WorktreePath, true); err != nil {
+		t.Fatalf("remove worktree: %v", err)
+	}
+
+	deleteThreadAndSettle(t, h, id)
+	if refs, err := h.Checkpoints.ListRefs(ctx, h.RepoDir, string(id)); err != nil || len(refs) != 0 {
+		t.Fatalf("expected checkpoint refs purged, refs=%+v err=%v", refs, err)
+	}
+}
+
+func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_threads BEFORE INSERT ON thread_projections
+		BEGIN SELECT RAISE(ABORT, 'injected failure'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	input := orchestrator.CreateThreadInput{
+		ProjectID:      h.Project.ID,
+		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
+		CreateWorktree: true,
+		Branch:         "feat/doomed",
+		BaseBranch:     "main",
+		WorktreePath:   filepath.Join(h.TempDir, "wt-doomed"),
+	}
+	if _, err := h.Engine.CreateThread(ctx, input); err == nil {
+		t.Fatal("expected the injected storage failure to fail CreateThread")
+	}
+	if _, err := os.Stat(input.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed create left its worktree behind, stat err=%v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_threads`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if _, err := h.Engine.CreateThread(ctx, input); err != nil {
+		t.Fatalf("retrying the same create must work after the failure: %v", err)
+	}
+}
+
+func TestScenario9_DeletedThreadsRejectLifecycleCommands(t *testing.T) {
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	id := h.CreateThread("Short lived").Thread.ID
+	deleteThreadAndSettle(t, h, id)
+
+	base := func(kind domain.CommandType) domain.BaseCommand {
+		return domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: id, Type: kind}
+	}
+	_, deleteErr := h.Engine.DeleteThread(ctx, domain.ThreadDeleteCommand{BaseCommand: base(domain.CmdThreadDelete)})
+	_, archiveErr := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: base(domain.CmdThreadArchive)})
+	_, unarchiveErr := h.Engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base(domain.CmdThreadUnarchive)})
+	for name, err := range map[string]error{"delete": deleteErr, "archive": archiveErr, "unarchive": unarchiveErr} {
+		if !errors.Is(err, orchestrator.ErrThreadDeleted) {
+			t.Errorf("%s on a deleted thread: got %v, want ErrThreadDeleted", name, err)
+		}
+	}
+}
+
+func deleteThreadAndSettle(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID) {
+	t.Helper()
+	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadDelete},
+	}); err != nil {
+		t.Fatalf("DeleteThread(%s): %v", threadID, err)
+	}
+	waitForSettledEffects(t, h, threadID)
+}
+
+func waitForSettledEffects(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		unsettled, err := h.Store.Outbox().ListByThread(context.Background(), threadID, true)
+		if err != nil {
+			t.Fatalf("list effects: %v", err)
+		}
+		if len(unsettled) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("effects never settled: %+v", unsettled)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

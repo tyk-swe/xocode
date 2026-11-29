@@ -744,35 +744,9 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 	}
 
 	// Provision Git worktree outside the command lock and DB TX (V2 Invariant #1).
-	branch := input.Branch
-	worktreePath := input.WorktreePath
-	if input.CreateWorktree {
-		if branch == "" {
-			branch = fmt.Sprintf("xocode/%s", threadID)
-		}
-		if worktreePath == "" {
-			worktreePath = filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID))
-		}
-		wtInfo, err := checkpoint.CreateWorktree(ctx, project.WorkspaceRoot, input.BaseBranch, branch, worktreePath)
-		if err != nil {
-			return domain.ThreadProjection{}, fmt.Errorf("create thread worktree: %w", err)
-		}
-		worktreePath = wtInfo.Path
-		if wtInfo.Branch != "" {
-			branch = wtInfo.Branch
-		}
-	}
-
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	// Re-check receipt under lock.
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+	workspace, err := provisionThreadWorkspace(ctx, project, threadID, input)
+	if err != nil {
 		return domain.ThreadProjection{}, err
-	} else if found {
-		if proj, ok, err := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
-			return proj, nil
-		}
 	}
 
 	now := e.now()
@@ -804,8 +778,8 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		ModelSelection:     modelSel,
 		RuntimeMode:        runtimeMode,
 		InteractionMode:    interactionMode,
-		Branch:             branch,
-		WorktreePath:       worktreePath,
+		Branch:             workspace.branch,
+		WorktreePath:       workspace.worktreePath,
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -815,22 +789,48 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		UpdatedAt:          now,
 	}
 
+	proj, duplicate, err := e.commitThreadCreation(ctx, cmdID, thread, input.InitialMessage)
+	if err != nil || duplicate {
+		return proj, errors.Join(err, workspace.discard(ctx))
+	}
+	return proj, nil
+}
+
+func (e *Engine) commitThreadCreation(
+	ctx context.Context,
+	cmdID domain.CommandID,
+	thread domain.AppThread,
+	initial *domain.InitialMessageInput,
+) (domain.ThreadProjection, bool, error) {
+	unlock := e.lockThread(thread.ID)
+	defer unlock()
+
+	// Re-check receipt under lock.
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+		return domain.ThreadProjection{}, false, err
+	} else if found {
+		if proj, ok, err := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
+			return proj, true, nil
+		}
+	}
+
+	now := thread.CreatedAt
 	var proj domain.ThreadProjection
 	var events []domain.DomainEvent
 	var effects []domain.PendingOutboxEffect
 
-	ev, err := domain.NewDomainEvent(domain.EventThreadCreated, threadID, thread, now)
+	ev, err := domain.NewDomainEvent(domain.EventThreadCreated, thread.ID, thread, now)
 	if err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
 	if err := ApplyEvent(&proj, ev); err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
 	events = append(events, ev)
 
 	// Optional initial message starts Run 1 immediately via outbox.
-	if input.InitialMessage != nil && strings.TrimSpace(input.InitialMessage.Text) != "" {
-		msgID := input.InitialMessage.MessageID
+	if initial != nil && strings.TrimSpace(initial.Text) != "" {
+		msgID := initial.MessageID
 		if msgID == "" {
 			msgID = domain.NewMessageID()
 		}
@@ -838,17 +838,17 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 			&proj,
 			cmdID,
 			msgID,
-			input.InitialMessage.Text,
-			input.InitialMessage.Attachments,
-			modelSel,
-			createdBy,
-			creationSource,
+			initial.Text,
+			initial.Attachments,
+			thread.ModelSelection,
+			thread.CreatedBy,
+			thread.CreationSource,
 			nil,
 			false,
 			now,
 		)
 		if err != nil {
-			return domain.ThreadProjection{}, err
+			return domain.ThreadProjection{}, false, err
 		}
 		events = append(events, initEvents...)
 		effects = append(effects, initEffects...)
@@ -857,7 +857,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 	receipt := domain.CommandReceipt{
 		CommandID:     cmdID,
 		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(threadID),
+		AggregateID:   string(thread.ID),
 		CommandType:   domain.CmdThreadCreate,
 		AcceptedAt:    now,
 		Status:        domain.ReceiptAccepted,
@@ -871,9 +871,9 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		Effects:     effects,
 	})
 	if err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
-	return proj, nil
+	return proj, false, nil
 }
 
 // UpdateThread updates thread metadata (title, branch, worktreePath).
@@ -955,6 +955,9 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
+	}
 	now := e.now()
 	ev, err := domain.NewDomainEvent(domain.EventThreadArchived, cmd.ThreadID, ThreadArchivedPayload{ArchivedAt: now}, now)
 	if err != nil {
@@ -1003,6 +1006,9 @@ func (e *Engine) UnarchiveThread(ctx context.Context, cmd domain.ThreadUnarchive
 	}
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
+	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
 	}
 	now := e.now()
 	ev, err := domain.NewDomainEvent(domain.EventThreadUnarchived, cmd.ThreadID, map[string]any{}, now)
@@ -1053,6 +1059,9 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 	}
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
+	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
 	}
 	if cmd.OnlyIfUnused && len(proj.Runs) > 0 {
 		return domain.CommandReceipt{}, fmt.Errorf("%w: thread has runs", ErrCommandRejected)
