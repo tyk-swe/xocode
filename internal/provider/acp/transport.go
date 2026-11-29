@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -205,10 +204,6 @@ func buildProcessEnv(overrides map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-func configureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
 // SetHandlers registers incoming request, notification, and termination handlers.
@@ -505,11 +500,9 @@ func (t *Transport) classifyProcessExit(readErr error) error {
 		if errors.As(t.waitErr, &exitErr) {
 			pe := &ProcessExitedError{
 				ExitCode: exitErr.ExitCode(),
+				Signal:   exitSignal(exitErr),
 				Stderr:   stderr,
 				Cause:    t.waitErr,
-			}
-			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				pe.Signal = status.Signal().String()
 			}
 			return pe
 		}
@@ -559,18 +552,7 @@ func (t *Transport) Close() error {
 		select {
 		case <-t.waitDone:
 		case <-time.After(250 * time.Millisecond):
-			// Send SIGTERM to process group, then SIGKILL if it refuses to exit.
-			pgid := t.cmd.Process.Pid
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
-			select {
-			case <-t.waitDone:
-			case <-time.After(1500 * time.Millisecond):
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
-				select {
-				case <-t.waitDone:
-				case <-time.After(500 * time.Millisecond):
-				}
-			}
+			terminateProcessGroup(t.cmd, t.waitDone)
 		}
 	}
 

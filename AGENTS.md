@@ -24,7 +24,7 @@ In descending order of importance
 
 ## Build and test commands
 
-Run verification from the repository root with Go 1.27+ and `git` on `PATH`:
+Run verification from the repository root with Go 1.26+ and `git` on `PATH`:
 
 - Format check: `gofmt -l cmd internal`
 - Static analysis: `go vet ./...`

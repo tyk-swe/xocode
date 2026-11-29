@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -246,15 +245,7 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 	cmd := exec.CommandContext(runCtx, "git", opts.args...)
 	cmd.Dir = opts.dir
 	cmd.Env = buildGitEnv(opts.env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		// Terminate the whole process group so child git helpers / filters do not leak.
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 2 * time.Second
+	configureGitCommand(cmd)
 
 	if opts.stdin != nil {
 		cmd.Stdin = bytes.NewReader(opts.stdin)

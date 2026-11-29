@@ -23,7 +23,7 @@
 
 ## Installation & Build
 
-Requires **Go 1.27+** and `git` on your `PATH`.
+Requires **Go 1.26+** and `git` on your `PATH`.
 
 ```bash
 # Install directly from GitHub into $GOPATH/bin

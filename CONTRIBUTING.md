@@ -1,6 +1,6 @@
 # Contributing
 
-Install Go 1.27 or newer and ensure `git` is available on your `PATH`. Normal
+Install Go 1.26 or newer and ensure `git` is available on your `PATH`. Normal
 builds use pure-Go SQLite (`modernc.org/sqlite`) with zero CGO dependencies.
 Running the race detector (`go test -race ./...`) requires a C compiler on the
 host toolchain. Run commands from the repository root.
