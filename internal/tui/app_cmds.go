@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -42,6 +43,7 @@ type (
 	threadCreatedMsg struct {
 		projection domain.ThreadProjection
 		err        error
+		lost       restore
 	}
 	threadDeletedMsg struct {
 		threadID domain.ThreadID
@@ -55,6 +57,7 @@ type (
 		projection domain.ThreadProjection
 		notice     string
 		err        error
+		lost       restore
 	}
 	modifiedFilesMsg struct {
 		threadID domain.ThreadID
@@ -87,6 +90,7 @@ type (
 		notice string
 		err    error
 		reload bool
+		lost   restore
 	}
 	toastDismissMsg struct {
 		id int
@@ -146,12 +150,12 @@ func (m Model) markThreadReadCmd(threadID domain.ThreadID) tea.Cmd {
 	}
 }
 
-func (m Model) createThreadCmd(input CreateThreadInput) tea.Cmd {
+func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, err: err}
+		return threadCreatedMsg{projection: proj, err: err, lost: lost}
 	}
 }
 
@@ -227,7 +231,7 @@ func (m Model) sendMessageCmd(input SendMessageInput) tea.Cmd {
 				notice = "Steer sent to active run"
 			}
 		}
-		return actionResultMsg{notice: notice, err: err, reload: false}
+		return actionResultMsg{notice: notice, err: err, lost: restore{draft: input.Text}}
 	}
 }
 
@@ -245,7 +249,7 @@ func (m Model) editQueuedRunCmd(input EditQueuedRunInput) tea.Cmd {
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.EditQueuedRun(ctx, input)
-		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err}
+		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: restore{draft: input.Text}}
 	}
 }
 
@@ -303,21 +307,23 @@ func (m Model) setInteractionModeCmd(threadID domain.ThreadID, mode domain.Inter
 	}
 }
 
-func (m Model) implementPlanCmd(threadID domain.ThreadID, leavePlanMode bool, prompt string) tea.Cmd {
+func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		if leavePlanMode {
-			if err := backend.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault); err != nil {
-				return actionResultMsg{err: err, reload: true}
-			}
+		err := backend.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault)
+		if err != nil {
+			return actionResultMsg{err: err, lost: restore{plan: plan}}
 		}
-		err := backend.SendMessage(ctx, SendMessageInput{
+		sendErr := backend.SendMessage(ctx, SendMessageInput{
 			ThreadID:     threadID,
 			Text:         prompt,
 			DispatchMode: domain.DispatchStartImmediately,
 		})
-		return actionResultMsg{err: err, reload: true}
+		if sendErr != nil {
+			sendErr = errors.Join(sendErr, backend.SetInteractionMode(ctx, threadID, domain.InteractionModePlan))
+		}
+		return actionResultMsg{err: sendErr, reload: true, lost: restore{plan: plan}}
 	}
 }
 

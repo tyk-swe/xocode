@@ -67,10 +67,6 @@ func (m Model) composerMeta() composer.Meta {
 	switch {
 	case m.editingQueuedRunID != "":
 		meta.Notice = "editing queued prompt"
-	case m.timeline.requestWidget.IsPendingApproval():
-		meta.Notice = "approval pending, tab to answer"
-	case m.timeline.requestWidget.IsPendingQuestion():
-		meta.Notice = "question pending, tab to answer"
 	}
 	return meta
 }
@@ -105,7 +101,7 @@ func (m Model) clickComposer(x, y int) (Model, tea.Cmd) {
 	case composer.TargetPermission:
 		return m.openPermissions()
 	default:
-		return m, m.setFocus(FocusComposer)
+		return m, nil
 	}
 }
 
@@ -145,11 +141,7 @@ func (m Model) statusLeft(room int) string {
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	fit := func(line string) string { return ansi.Truncate(line, room, "…") }
 	switch {
-	case m.focus == FocusRuntimeRequest:
-		return fit(muted.Render("1-9 pick · ↑↓ select · space toggle · f feedback · d deny · enter confirm · esc dismiss"))
-	case m.focus == FocusTimeline:
-		return fit(muted.Render("j/k select · enter open · 1-3 plan actions · g/G top and bottom · i composer · ? help"))
-	case m.activeRunInProgress():
+	case m.prompt == nil && m.activeRunInProgress():
 		interrupt := keyHint(palette, "esc", "interrupt")
 		if m.chord == chordInterrupt {
 			interrupt = lipgloss.NewStyle().Foreground(palette.Warning).Render("esc again to interrupt")
@@ -165,17 +157,12 @@ func (m Model) statusLeft(room int) string {
 }
 
 func (m Model) statusRight() []string {
-	if m.focus != FocusComposer {
-		return nil
-	}
 	palette := m.theme.Palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
 	warning := lipgloss.NewStyle().Foreground(palette.Warning)
 	var hints []string
 	switch usage := m.usageLine(); {
-	case m.timeline.requestWidget.IsPendingApproval() && !m.composer.Empty():
-		hints = append(hints, warning.Render("↵ decline with feedback"))
-	case m.activeRunInProgress() && !m.composer.Empty():
+	case m.prompt == nil && m.activeRunInProgress() && !m.composer.Empty():
 		hints = append(hints, m.followUpHint())
 	case usage != "":
 		hints = append(hints, muted.Render(usage))
@@ -293,7 +280,7 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	}
 	m.editingQueuedRunID = id
 	m = m.withComposer(m.composer.StashDraft().SetValue(queued[i].text))
-	return m, tea.Batch(m.setFocus(FocusComposer), m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels"))
+	return m, m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
 }
 
 func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {

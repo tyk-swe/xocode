@@ -1,0 +1,253 @@
+package tui
+
+import (
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/dock"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
+)
+
+const (
+	promptGuard           = 500 * time.Millisecond
+	minTranscriptRows     = 3
+	planImplementPreamble = "Implement the following proposed plan:\n\n"
+	planRefinePrefix      = "Refine plan: "
+)
+
+func pendingRequest(projection *domain.ThreadProjection) (domain.RuntimeRequest, bool) {
+	i := slices.IndexFunc(projection.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending })
+	if i < 0 {
+		return domain.RuntimeRequest{}, false
+	}
+	return projection.RuntimeRequests[i], true
+}
+
+func requestItem(projection *domain.ThreadProjection, id *domain.TurnItemID) *domain.TurnItem {
+	if id == nil {
+		return nil
+	}
+	items := transcriptTurnItems(projection)
+	i := slices.IndexFunc(items, func(item domain.TurnItem) bool { return item.ID == *id })
+	if i < 0 {
+		return nil
+	}
+	return &items[i]
+}
+
+func (m Model) readyPlan() (string, string, bool) {
+	p := m.activeProj
+	if m.draftMode || p == nil || p.Thread.InteractionMode != domain.InteractionModePlan {
+		return "", "", false
+	}
+	shell := domain.BuildThreadShell(*p)
+	if shell.ActiveRunID != nil || shell.QueuedRunCount > 0 || shell.LatestRunID == nil {
+		return "", "", false
+	}
+	latest := func(run *domain.RunID) bool { return run != nil && *run == *shell.LatestRunID }
+	for _, plan := range slices.Backward(p.Plans) {
+		open := plan.Status == domain.PlanStatusDraft || plan.Status == domain.PlanStatusActive
+		markdown := extractPlanMarkdown(plan.Markdown, plan.Steps, plan.Explanation)
+		if plan.Kind == domain.PlanKindProposedPlan && open && latest(plan.RunID) && markdown != "" {
+			return string(plan.ID), markdown, true
+		}
+	}
+	if slices.ContainsFunc(p.Plans, func(plan domain.PlanArtifact) bool {
+		return latest(plan.RunID) && plan.Kind == domain.PlanKindProposedPlan
+	}) {
+		return "", "", false
+	}
+	for _, item := range slices.Backward(transcriptTurnItems(p)) {
+		markdown := extractPlanMarkdown(item.Markdown, item.Steps, item.Explanation)
+		if item.Type == domain.TurnItemProposedPlan && item.Status != domain.TurnItemStatusCancelled && latest(item.RunID) && markdown != "" {
+			return string(item.ID), markdown, true
+		}
+	}
+	return "", "", false
+}
+
+func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
+	if m.draftMode || m.activeProj == nil {
+		return nil, nil
+	}
+	if request, ok := pendingRequest(m.activeProj); ok {
+		key := string(request.ID)
+		if request.Kind == domain.RequestKindUserInput {
+			if shown, ok := m.prompt.(dock.Question); ok && shown.Key() == key {
+				return shown.Refresh(request), nil
+			}
+			return dock.NewQuestion(m.theme.Palette, request)
+		}
+		item := requestItem(m.activeProj, request.ToolItemID)
+		if shown, ok := m.prompt.(dock.Permission); ok && shown.Key() == key {
+			return shown.Refresh(request, item), nil
+		}
+		return dock.NewPermission(m.theme.Palette, request, item), nil
+	}
+	key, _, ok := m.readyPlan()
+	if !ok || m.hiddenPlans[key] || !m.composer.Empty() {
+		return nil, nil
+	}
+	if shown, ok := m.prompt.(dock.Plan); ok && shown.Key() == key {
+		return shown, nil
+	}
+	return dock.NewPlan(m.theme.Palette, key), nil
+}
+
+func (m Model) syncPrompt() (Model, tea.Cmd) {
+	next, cmd := m.currentPrompt()
+	appeared := next != nil && (m.prompt == nil || m.prompt.Key() != next.Key())
+	m.prompt = next
+	if appeared {
+		m.promptShownAt = m.now()
+	}
+	m.recalculateLayout()
+	return m, cmd
+}
+
+func (m Model) promptArmed() bool {
+	return !m.now().Before(m.promptShownAt.Add(promptGuard))
+}
+
+func (m Model) promptSize(width int) dock.Size {
+	height := m.height - statusRows
+	if m.prompt == nil || !m.prompt.Fullscreen() {
+		height -= minTranscriptRows
+	}
+	return dock.Size{Width: width, Height: max(height, 1)}
+}
+
+func (m Model) hidePlan(key string, hidden bool) Model {
+	plans := maps.Clone(m.hiddenPlans)
+	if plans == nil {
+		plans = map[string]bool{}
+	}
+	plans[key] = hidden
+	m.hiddenPlans = plans
+	return m
+}
+
+func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
+	if m.prompt.Editing() && msg.Text == "" {
+		if id, ok := m.binding(keymap.Global, msg.String()); ok {
+			return m.run(id, SlashCommand{})
+		}
+	}
+	m, cmd, handled := m.updatePrompt(msg)
+	if handled {
+		return m, cmd
+	}
+	if id, ok := m.binding(keymap.Global, msg.String()); ok {
+		m, run := m.run(id, SlashCommand{})
+		return m, tea.Batch(cmd, run)
+	}
+	if m.prompt != nil {
+		if id, ok := m.binding(keymap.Composer, msg.String()); ok && !editsDraft(id) {
+			m, run := m.run(id, SlashCommand{})
+			return m, tea.Batch(cmd, run)
+		}
+		return m, cmd
+	}
+	m, typed := m.handleEditorKey(msg)
+	return m, tea.Batch(cmd, typed)
+}
+
+func (m Model) updatePrompt(msg tea.Msg) (Model, tea.Cmd, bool) {
+	next, result := m.prompt.Update(msg, m.promptSize(m.composerRect.w), m.promptArmed())
+	m.prompt = next
+	m, cmd := m.applyPromptResult(result)
+	return m, cmd, result.Handled
+}
+
+func (m Model) clickPrompt(x, y int) (Model, tea.Cmd) {
+	_, hidden := m.promptLines(m.composerRect.w, m.composerRect.h)
+	next, result := m.prompt.Click(x-m.composerRect.x, y-m.composerRect.y+hidden, m.promptSize(m.composerRect.w), m.promptArmed())
+	m.prompt = next
+	return m.applyPromptResult(result)
+}
+
+func (m Model) promptLines(width, height int) ([]string, int) {
+	lines := m.prompt.View(m.promptSize(width))
+	hidden := max(len(lines)-height, 0)
+	return lines[hidden:], hidden
+}
+
+func editsDraft(id keymap.ID) bool {
+	return id == keymap.InputStash || id == keymap.InputNewline || id == keymap.InputAlternate
+}
+
+func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
+	switch outcome := result.Outcome.(type) {
+	case dock.Decided:
+		m.promptShownAt = m.now()
+		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
+			ThreadID:  outcome.ThreadID,
+			RequestID: outcome.RequestID,
+			Decision:  &outcome.Decision,
+			Feedback:  outcome.Feedback,
+		}))
+	case dock.Answered:
+		m.promptShownAt = m.now()
+		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
+			ThreadID:  outcome.ThreadID,
+			RequestID: outcome.RequestID,
+			Answers:   outcome.Answers,
+		}))
+	case dock.Dismissed:
+		m.promptShownAt = m.now()
+		return m, tea.Batch(result.Cmd, m.dismissRuntimeRequestCmd(outcome.ThreadID, outcome.RequestID))
+	case dock.PlanChosen:
+		key, markdown, ok := m.readyPlan()
+		if !ok || key != outcome.Plan {
+			return m, result.Cmd
+		}
+		m, cmd := m.hidePlan(key, true).implementPlan(outcome.Action, key, markdown)
+		m, sync := m.syncPrompt()
+		return m, tea.Batch(result.Cmd, cmd, sync)
+	case dock.PlanClosed:
+		m, sync := m.hidePlan(outcome.Plan, true).syncPrompt()
+		return m, tea.Batch(result.Cmd, sync)
+	}
+	return m, result.Cmd
+}
+
+func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Model, tea.Cmd) {
+	prompt := planImplementPreamble + markdown
+	thread := m.activeProj.Thread
+	switch action {
+	case dock.PlanImplement:
+		return m, m.implementPlanCmd(thread.ID, key, prompt)
+	case dock.PlanImplementInWorktree:
+		return m, m.createThreadCmd(CreateThreadInput{
+			ProjectID:       m.activeProjectID(),
+			Title:           deriveTitleFromPrompt("Implement plan: " + firstLinePreview(markdown, 40)),
+			ModelSelection:  thread.ModelSelection,
+			RuntimeMode:     thread.RuntimeMode,
+			InteractionMode: domain.InteractionModeDefault,
+			UseWorktree:     true,
+			InitialMessage:  prompt,
+		}, restore{plan: key})
+	default:
+		return m.withComposer(m.composer.SetValue(planRefinePrefix)), nil
+	}
+}
+
+type restore struct {
+	draft string
+	plan  string
+}
+
+func (m Model) recover(lost restore) Model {
+	if lost.plan != "" {
+		m = m.hidePlan(lost.plan, false)
+	}
+	if strings.TrimSpace(lost.draft) != "" && m.composer.Empty() {
+		m = m.withComposer(m.composer.SetValue(lost.draft))
+	}
+	return m
+}

@@ -71,7 +71,7 @@ type row struct {
 func (r row) selectable() bool { return r.item >= 0 && !r.disabled }
 
 func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I], actions ...Action[I]) (Select[I], tea.Cmd) {
-	input := newInput(palette, "Search")
+	input := ui.NewInput(palette, "Search")
 	cmd := input.Focus()
 	s := Select[I]{palette: palette, title: title, width: width, base: items, actions: actions, input: input}.rebuild()
 	s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Current })

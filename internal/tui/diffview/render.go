@@ -1,6 +1,7 @@
 package diffview
 
 import (
+	"fmt"
 	"image/color"
 	"path"
 	"strconv"
@@ -26,7 +27,13 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 		return []string{lipgloss.NewStyle().Foreground(palette.Muted).Render(ansi.Truncate(emptyNote(file), width, "…"))}, nil
 	}
 	numberWidth := minNumberWidth
+	if file.Snippet {
+		numberWidth = 0
+	}
 	for _, hunk := range file.Hunks {
+		if file.Snippet {
+			break
+		}
 		for _, line := range hunk.Lines {
 			numberWidth = max(numberWidth, len(strconv.Itoa(line.Number)))
 		}
@@ -34,7 +41,9 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 	band := lipgloss.NewStyle().Foreground(palette.Diff.Hunk).Background(palette.Panel).Width(width)
 	for _, hunk := range file.Hunks {
 		starts = append(starts, len(lines))
-		lines = append(lines, band.Render(ansi.Truncate(" "+strings.TrimSpace(hunk.Header), width, "…")))
+		if !file.Snippet {
+			lines = append(lines, band.Render(ansi.Truncate(" "+strings.TrimSpace(hunk.Header), width, "…")))
+		}
 		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width)...)
 	}
 	return lines, starts
@@ -54,7 +63,11 @@ func emptyNote(file File) string {
 func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int) []string {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
-	contentWidth := max(width-numberWidth-5, 1)
+	gutterWidth := 0
+	if numberWidth > 0 {
+		gutterWidth = numberWidth + 2
+	}
+	contentWidth := max(width-gutterWidth-3-1, 1)
 	var rows []string
 	for i, line := range hunk.Lines {
 		spans, colors := after[i], rowColors{sign: " ", mark: palette.Muted, gutter: palette.Panel, body: palette.Panel}
@@ -70,8 +83,11 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 		for _, wrapped := range ui.Wrap(spans, contentWidth) {
 			text := ui.Render(wrapped, body)
 			padding := strings.Repeat(" ", max(contentWidth-ansi.StringWidth(text), 0)+1)
-			rows = append(rows, gutter.Render(" "+strings.Repeat(" ", numberWidth-len(number))+number+" ")+
-				body.Foreground(colors.mark).Render(" "+sign+" ")+text+body.Render(padding))
+			margin := ""
+			if gutterWidth > 0 {
+				margin = gutter.Render(fmt.Sprintf(" %*s ", numberWidth, number))
+			}
+			rows = append(rows, margin+body.Foreground(colors.mark).Render(" "+sign+" ")+text+body.Render(padding))
 			number, sign = "", " "
 		}
 	}

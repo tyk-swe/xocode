@@ -13,21 +13,18 @@ import (
 )
 
 type Theme struct {
-	Palette    ui.Palette
-	Bg         color.Color
-	SurfaceAlt color.Color
-	Border     color.Color
-	Text       color.Color
-	Primary    color.Color
-	Accent     color.Color
-	Success    color.Color
-	Warning    color.Color
+	Palette ui.Palette
+	Bg      color.Color
+	Border  color.Color
+	Text    color.Color
+	Accent  color.Color
+	Success color.Color
+	Warning color.Color
 
-	PaneTitle     lipgloss.Style
-	SectionHeader lipgloss.Style
-	Muted         lipgloss.Style
-	Subtle        lipgloss.Style
-	Bold          lipgloss.Style
+	PaneTitle lipgloss.Style
+	Muted     lipgloss.Style
+	Subtle    lipgloss.Style
+	Bold      lipgloss.Style
 
 	PillWaiting  lipgloss.Style
 	PillQueued   lipgloss.Style
@@ -35,14 +32,10 @@ type Theme struct {
 	PillWorktree lipgloss.Style
 	PillPlan     lipgloss.Style
 
-	PillApproval  lipgloss.Style
-	PillInput     lipgloss.Style
-	PillWorking   lipgloss.Style
-	PillFailed    lipgloss.Style
-	PillPlanReady lipgloss.Style
-	PillDone      lipgloss.Style
-
-	ComposerPillInactive lipgloss.Style
+	PillApproval lipgloss.Style
+	PillWorking  lipgloss.Style
+	PillFailed   lipgloss.Style
+	PillDone     lipgloss.Style
 
 	UserCard      lipgloss.Style
 	AssistantCard lipgloss.Style
@@ -53,24 +46,15 @@ type Theme struct {
 	SubagentCard  lipgloss.Style
 	NoticeCard    lipgloss.Style
 	ErrorCard     lipgloss.Style
-	ApprovalCard  lipgloss.Style
-	QuestionCard  lipgloss.Style
 
-	WorkGroupRow        lipgloss.Style
-	WorkGroupRowActive  lipgloss.Style
-	TurnDiffCard        lipgloss.Style
-	PlanActionPrimary   lipgloss.Style
-	PlanActionSecondary lipgloss.Style
-	PlanActionRefine    lipgloss.Style
+	WorkGroupRow       lipgloss.Style
+	WorkGroupRowActive lipgloss.Style
+	TurnDiffCard       lipgloss.Style
 
-	OptionNormal lipgloss.Style
-	OptionActive lipgloss.Style
-	OptionDanger lipgloss.Style
 	ToastInfo    lipgloss.Style
 	ToastSuccess lipgloss.Style
 	ToastError   lipgloss.Style
 
-	ModalBox   lipgloss.Style
 	ModalTitle lipgloss.Style
 
 	DiffAdd    lipgloss.Style
@@ -104,7 +88,6 @@ func DefaultTheme() *Theme {
 	surface := p.Panel
 	surfaceAlt := p.Element
 	border := p.Border
-	borderFocus := p.Build
 	text := p.Text
 	textMuted := p.Muted
 	textSubtle := p.Muted
@@ -115,7 +98,6 @@ func DefaultTheme() *Theme {
 	danger := p.Error
 	info := p.Secondary
 	purple := p.Plan
-	darkInk := p.Screen
 
 	pillBase := lipgloss.NewStyle().
 		Padding(0, 1).
@@ -129,16 +111,13 @@ func DefaultTheme() *Theme {
 	pillApproval := pillBase.
 		Background(surfaceAlt).
 		Foreground(warning)
-	pillInput := pillBase.
-		Background(surfaceAlt).
-		Foreground(info)
 	pillWorking := pillBase.
 		Background(p.Selected).
 		Foreground(accent)
 	pillFailed := pillBase.
 		Background(p.Diff.RemovedBg).
 		Foreground(danger)
-	pillPlanReady := pillBase.
+	pillPlan := pillBase.
 		Background(surfaceAlt).
 		Foreground(purple)
 	pillDone := pillBase.
@@ -149,47 +128,35 @@ func DefaultTheme() *Theme {
 		Foreground(textMuted)
 
 	return &Theme{
-		Palette:    p,
-		Bg:         bg,
-		SurfaceAlt: surfaceAlt,
-		Border:     border,
-		Text:       text,
-		Primary:    primary,
-		Accent:     accent,
-		Success:    success,
-		Warning:    warning,
+		Palette: p,
+		Bg:      bg,
+		Border:  border,
+		Text:    text,
+		Accent:  accent,
+		Success: success,
+		Warning: warning,
 
 		PaneTitle: lipgloss.NewStyle().
 			Foreground(text).
-			Bold(true),
-		SectionHeader: lipgloss.NewStyle().
-			Foreground(textMuted).
 			Bold(true),
 		Muted:  lipgloss.NewStyle().Foreground(textMuted),
 		Subtle: lipgloss.NewStyle().Foreground(textSubtle),
 		Bold:   lipgloss.NewStyle().Foreground(text).Bold(true),
 
 		PillWaiting: pillWaiting,
-		PillQueued:  pillPlanReady,
+		PillQueued:  pillPlan,
 		PillIdle: pillBase.
 			Background(surface).
 			Foreground(textSubtle),
 		PillWorktree: pillBase.
 			Background(surfaceAlt).
 			Foreground(accent),
-		PillPlan: pillPlanReady,
+		PillPlan: pillPlan,
 
-		PillApproval:  pillApproval,
-		PillInput:     pillInput,
-		PillWorking:   pillWorking,
-		PillFailed:    pillFailed,
-		PillPlanReady: pillPlanReady,
-		PillDone:      pillDone,
-
-		ComposerPillInactive: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(textSubtle).
-			Padding(0, 1),
+		PillApproval: pillApproval,
+		PillWorking:  pillWorking,
+		PillFailed:   pillFailed,
+		PillDone:     pillDone,
 
 		UserCard: lipgloss.NewStyle().
 			Border(lipgloss.ThickBorder(), false, false, false, true).
@@ -223,12 +190,6 @@ func DefaultTheme() *Theme {
 		ErrorCard: cardBase.
 			BorderForeground(danger).
 			Foreground(danger),
-		ApprovalCard: cardBase.
-			Border(lipgloss.DoubleBorder()).
-			BorderForeground(warning),
-		QuestionCard: cardBase.
-			Border(lipgloss.DoubleBorder()).
-			BorderForeground(info),
 
 		WorkGroupRow: lipgloss.NewStyle().
 			Foreground(textSubtle),
@@ -238,35 +199,7 @@ func DefaultTheme() *Theme {
 		TurnDiffCard: lipgloss.NewStyle().
 			Foreground(textMuted).
 			Padding(0, 1),
-		PlanActionPrimary: lipgloss.NewStyle().
-			Background(primary).
-			Foreground(darkInk).
-			Bold(true).
-			Padding(0, 1),
-		PlanActionSecondary: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(text).
-			Bold(true).
-			Padding(0, 1),
-		PlanActionRefine: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(textMuted).
-			Padding(0, 1),
 
-		OptionNormal: lipgloss.NewStyle().
-			Foreground(text).
-			Background(surfaceAlt).
-			Padding(0, 1),
-		OptionActive: lipgloss.NewStyle().
-			Foreground(darkInk).
-			Background(primary).
-			Bold(true).
-			Padding(0, 1),
-		OptionDanger: lipgloss.NewStyle().
-			Foreground(darkInk).
-			Background(danger).
-			Bold(true).
-			Padding(0, 1),
 		ToastInfo: lipgloss.NewStyle().
 			Background(p.Selected).
 			Foreground(text).
@@ -280,11 +213,6 @@ func DefaultTheme() *Theme {
 			Foreground(danger).
 			Padding(0, 1),
 
-		ModalBox: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(borderFocus).
-			Background(surface).
-			Padding(1, 2),
 		ModalTitle: lipgloss.NewStyle().
 			Foreground(text).
 			Bold(true),

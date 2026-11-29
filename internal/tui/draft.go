@@ -36,7 +36,7 @@ func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
 	scan := m.enterDraftMode()
 	m.resetDraftStateForProject(projectID)
 	m.recalculateLayout()
-	cmds := []tea.Cmd{scan, m.syncWorkspaceRoot(), m.setFocus(FocusComposer), m.loadWorkflowsCmd(projectID)}
+	cmds := []tea.Cmd{scan, m.syncWorkspaceRoot(), m.loadWorkflowsCmd(projectID)}
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(wd))
 	}
@@ -250,5 +250,5 @@ func (m Model) submitDraftThread(text string) (Model, tea.Cmd) {
 	if input.ProjectID == "" {
 		input.ProjectID = m.activeProjectID()
 	}
-	return m, m.createThreadCmd(input)
+	return m, m.createThreadCmd(input, restore{draft: text})
 }

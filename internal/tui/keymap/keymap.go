@@ -42,9 +42,6 @@ const (
 	SubagentsOpen    ID = "subagents.open"
 	WorkflowsOpen    ID = "workflows.open"
 	StateRefresh     ID = "state.refresh"
-	RequestFocus     ID = "request.focus"
-	FocusNext        ID = "focus.next"
-	FocusPrevious    ID = "focus.previous"
 	InputStash       ID = "input.stash"
 	InputNewline     ID = "input.newline"
 	InputAlternate   ID = "input.alternate"
@@ -128,7 +125,6 @@ var commands = []Command{
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
-	{ID: RequestFocus, Category: CategoryPrompt, Title: "Focus the pending request"},
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
 	{ID: ProvidersOpen, Category: CategoryModel, Title: "Switch provider", Slash: "provider", Args: "[instance] [model]", Hidden: true},
@@ -152,8 +148,6 @@ var commands = []Command{
 	{ID: ScrollPageDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a page", Keys: []string{"pgdown"}, Hidden: true},
 	{ID: ScrollTop, Scope: Composer, Category: CategoryView, Title: "Jump to the first message", Keys: []string{"ctrl+g", "home"}, Hidden: true},
 	{ID: ScrollBottom, Scope: Composer, Category: CategoryView, Title: "Jump to the latest message", Keys: []string{"ctrl+alt+g", "end"}, Hidden: true},
-	{ID: FocusNext, Category: CategoryView, Title: "Focus the next pane", Keys: []string{"f6"}, Hidden: true},
-	{ID: FocusPrevious, Category: CategoryView, Title: "Focus the previous pane", Keys: []string{"shift+f6"}, Hidden: true},
 
 	{ID: CommandsOpen, Category: CategoryApp, Title: "Show commands", Keys: []string{"ctrl+p"}, Hidden: true},
 	{ID: HelpOpen, Category: CategoryApp, Title: "Help", Keys: []string{"?"}, Slash: "help"},

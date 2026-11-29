@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aymanbagabas/go-udiff"
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -38,6 +40,7 @@ type File struct {
 	Removed      int
 	Binary       bool
 	Truncated    bool
+	Snippet      bool
 	Hunks        []Hunk
 }
 
@@ -76,6 +79,24 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 			Binary:       stat.Binary,
 			Truncated:    !ok && result.Truncated,
 			Hunks:        found.Hunks,
+		}
+	}
+	return files, nil
+}
+
+func ItemFiles(item domain.TurnItem) ([]File, error) {
+	if item.DiffStr != "" {
+		return Files(checkpoint.DiffResult{Patch: item.DiffStr})
+	}
+	var files []File
+	for _, edit := range item.Edits {
+		parsed, err := Files(checkpoint.DiffResult{Patch: udiff.Unified(edit.Path, edit.Path, edit.Old, edit.New)})
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range parsed {
+			file.Snippet = true
+			files = append(files, file)
 		}
 	}
 	return files, nil

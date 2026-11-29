@@ -193,7 +193,7 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openDiffSources()
 	case "r":
 		if cp, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
-			m.openRollbackModal(cp)
+			return m.openRollback(cp)
 		}
 		return m, nil
 	}

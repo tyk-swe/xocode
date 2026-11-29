@@ -13,7 +13,6 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 
@@ -23,21 +22,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
-)
-
-type FocusPane int
-
-const (
-	FocusComposer FocusPane = iota
-	FocusTimeline
-	FocusRuntimeRequest
-)
-
-type OverlayKind int
-
-const (
-	OverlayNone OverlayKind = iota
-	OverlayRollbackConfirm
+	"github.com/tyk-swe/xocode/internal/tui/dock"
 )
 
 type toastKind int
@@ -93,8 +78,9 @@ type Model struct {
 	height              int
 	sidebar             sidebarState
 	sidebarScroll       int
-	focus               FocusPane
-	overlay             OverlayKind
+	prompt              dock.Prompt
+	promptShownAt       time.Time
+	hiddenPlans         map[string]bool
 	toastText           string
 	toastLevel          toastKind
 	toastID             int
@@ -143,7 +129,6 @@ type Model struct {
 	// Child pane & overlay models
 	timeline timelineModel
 	composer composer.Model
-	rollback rollbackModal
 	diff     *diffScreen
 	commits  []checkpoint.GitCommitSummary
 	dialogs  []dialog.Dialog[intent]
@@ -186,8 +171,6 @@ func NewModel(backend Backend, opts ...Option) Model {
 		width:             120,
 		height:            36,
 		discoveringModels: backend != nil,
-		focus:             FocusComposer,
-		overlay:           OverlayNone,
 		timeline:          newTimelineModel(theme),
 		composer:          composer.New(theme.Palette),
 		after:             afterDelay,
@@ -236,14 +219,6 @@ func (m Model) ActiveProjection() *domain.ThreadProjection {
 	return m.activeProj
 }
 
-func (m Model) Focus() FocusPane {
-	return m.focus
-}
-
-func (m Model) Overlay() OverlayKind {
-	return m.overlay
-}
-
 func (m Model) IsDraftMode() bool {
 	return m.draftMode
 }
@@ -266,9 +241,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return next, cmd
 	}
+	updated, prompt := updated.syncPrompt()
 	updated, spin := updated.refreshDialogs().syncSpinner()
 	updated, scan := updated.syncScanner()
-	return updated, tea.Batch(cmd, spin, scan)
+	return updated, tea.Batch(cmd, prompt, spin, scan)
 }
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -323,7 +299,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.draftMode = true
 			m.resetDraftState()
 			m.recalculateLayout()
-			cmds = append(cmds, m.setFocus(m.focus))
 		}
 		if pid := m.activeProjectID(); pid != "" {
 			cmds = append(cmds, m.loadWorkflowsCmd(pid))
@@ -363,14 +338,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadCreatedMsg:
 		if msg.err != nil {
+			m = m.recover(msg.lost)
 			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
 		toastCmd := m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection)
-		focusCmd := m.setFocus(FocusComposer)
-		return m, tea.Batch(toastCmd, projCmd, focusCmd)
+		return m, tea.Batch(toastCmd, projCmd)
 
 	case threadForkedMsg:
 		if msg.err != nil {
@@ -384,6 +359,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
+			m = m.recover(msg.lost)
 			return m, m.setToast(toastError, msg.err.Error())
 		}
 		var cmds []tea.Cmd
@@ -449,11 +425,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(draft, m.setToast(toastSuccess, "Thread deleted"), m.loadSnapshotCmd())
 
 	case actionResultMsg:
-		if msg.err != nil {
-			return m, m.setToast(toastError, msg.err.Error())
-		}
 		var cmds []tea.Cmd
-		if msg.notice != "" {
+		switch {
+		case msg.err != nil:
+			m = m.recover(msg.lost)
+			cmds = append(cmds, m.setToast(toastError, msg.err.Error()))
+		case msg.notice != "":
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
 		if msg.reload {
@@ -490,14 +467,17 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handlePaste(msg)
 	}
 
-	if m.overlay == OverlayNone && m.focus == FocusComposer {
+	if m.prompt == nil {
 		return m.updateComposer(msg)
+	}
+	if m.prompt.Editing() {
+		next, cmd, _ := m.updatePrompt(msg)
+		return next, cmd
 	}
 	return m, nil
 }
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
-	hadPending := m.timeline.PendingRequest() != nil
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	pCopy := proj
 	if m.activeThreadID != proj.Thread.ID {
@@ -519,13 +499,6 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 	}
 	cmds := []tea.Cmd{m.syncWorkspaceRoot()}
 	m.recalculateLayout()
-
-	hasPending := m.timeline.PendingRequest() != nil
-	if hasPending && !hadPending && len(m.dialogs) == 0 && m.composer.Empty() && m.overlay == OverlayNone {
-		cmds = append(cmds, m.setFocus(FocusRuntimeRequest))
-	} else if !hasPending && m.focus == FocusRuntimeRequest {
-		cmds = append(cmds, m.setFocus(FocusComposer))
-	}
 
 	m, diffCmd := m.refreshDiff()
 	m, modifiedCmd := m.refreshModifiedFiles()
@@ -563,7 +536,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		m.removeThread(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
 			scan := m.enterDraftMode()
-			return m, tea.Batch(scan, m.setFocus(FocusComposer))
+			return m, scan
 		}
 		return m, nil
 
@@ -610,10 +583,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if len(m.dialogs) > 0 {
 		return m.updateDialog(msg)
 	}
-	if m.overlay != OverlayNone {
-		return m, nil
-	}
-
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
 	}
@@ -636,80 +605,51 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	mouse := msg.Mouse()
+	docked := m.prompt != nil && m.composerRect.contains(mouse.X, mouse.Y)
 	if isVerticalWheel(msg) {
-		if m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y) {
+		switch {
+		case docked:
+			delta := 1
+			if mouse.Button == tea.MouseWheelUp {
+				delta = -1
+			}
+			m.prompt = m.prompt.Scroll(delta, m.promptSize(m.composerRect.w))
+		case m.timelineRect.contains(mouse.X, mouse.Y):
 			return m, m.timeline.UpdateViewport(msg)
 		}
 		return m, nil
 	}
 
-	if isLeftClick(msg) {
-		switch {
-		case m.popupRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			return m.clickPopup(msg.Mouse().Y)
-
-		case m.queueRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			return m.openQueued()
-
-		case m.composerRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			return m.clickComposer(msg.Mouse().X, msg.Mouse().Y)
-
-		case m.statusRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			return m.clickStatus(msg.Mouse().X)
-
-		case m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			if m.timeline.requestWidget.HasPending() {
-				reqView := m.timeline.requestWidget.View(m.timelineRect.w, m.focus == FocusRuntimeRequest)
-				reqH := lipgloss.Height(reqView)
-				if msg.Mouse().Y >= m.timelineRect.y+m.timelineRect.h-reqH {
-					return m, m.setFocus(FocusRuntimeRequest)
-				}
-			}
-			return m, m.setFocus(FocusTimeline)
-		}
-	}
-
-	return m, nil
-}
-
-func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch m.overlay {
-	case OverlayRollbackConfirm:
-		res, closed := m.rollback.Update(msg)
-		if closed {
-			m.overlay = OverlayNone
-		}
-		if res != nil {
-			if !m.rollback.canRollback {
-				return m, m.setToast(toastError, "Rollback rejected: provider does not support conversation rollback")
-			}
-			m = m.closeDiff()
-			input := RollbackCheckpointInput{
-				ThreadID:     m.rollback.threadID,
-				ScopeID:      m.rollback.checkpoint.ScopeID,
-				CheckpointID: m.rollback.checkpoint.ID,
-				RestoreFiles: res.RestoreFiles,
-			}
-			var cmds []tea.Cmd
-			cmds = append(cmds, m.rollbackCheckpointCmd(input))
-			if !res.RestoreFiles && strings.TrimSpace(res.RestorePrompt) != "" {
-				m = m.withComposer(m.composer.SetValue(res.RestorePrompt))
-				cmds = append(cmds, m.setFocus(FocusComposer))
-				m.recalculateLayout()
-			}
-			return m, tea.Batch(cmds...)
-		}
+	if !isLeftClick(msg) {
 		return m, nil
-
+	}
+	switch {
+	case docked:
+		return m.clickPrompt(mouse.X, mouse.Y)
+	case m.popupRect.contains(mouse.X, mouse.Y):
+		return m.clickPopup(mouse.Y)
+	case m.queueRect.contains(mouse.X, mouse.Y):
+		return m.openQueued()
+	case m.composerRect.contains(mouse.X, mouse.Y):
+		return m.clickComposer(mouse.X, mouse.Y)
+	case m.statusRect.contains(mouse.X, mouse.Y):
+		return m.clickStatus(mouse.X)
+	case m.timelineRect.contains(mouse.X, mouse.Y):
+		if source, open := m.timeline.Click(mouse.Y - m.timelineRect.y); open {
+			return m.showDiff(source)
+		}
 	}
 	return m, nil
 }
 
-func (m Model) handleComposerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	key := msg.String()
 
 	if m.composer.Completing() {
 		switch key {
+		case "tab":
+			return m.withComposer(m.composer.Complete()), nil
 		case "up":
 			return m.withComposer(m.composer.Move(-1)), nil
 		case "down":
@@ -747,19 +687,6 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.executeSlashCommand(sc)
 		}
 
-		// Typing in composer + Enter while an Approval is pending declines with feedback cleanly.
-		if m.timeline.requestWidget.IsPendingApproval() {
-			req := m.timeline.requestWidget.request
-			dec := domain.ApprovalDecline
-			return m, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
-				ThreadID:  req.ThreadID,
-				RequestID: req.ID,
-				Decision:  &dec,
-				Feedback:  text,
-			})
-		}
-
-		// Submitting an edited queued run updates that queued run in place.
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
 			runID := m.editingQueuedRunID
 			m.editingQueuedRunID = ""
@@ -784,60 +711,20 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
 	switch {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
-	case m.overlay != OverlayNone, m.diff != nil:
-	case m.focus == FocusRuntimeRequest:
-		cmd = m.timeline.requestWidget.paste(msg)
-	case m.focus == FocusComposer:
+	case m.diff != nil:
+		return m, nil
+	case m.prompt == nil:
 		return m.updateComposer(msg)
 	}
-	return m, cmd
-}
-
-func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc", "i":
-		return m, m.setFocus(FocusComposer)
-	case "e":
-		m.timeline.ToggleExpandTools()
-		return m, nil
+	m, cmd, handled := m.updatePrompt(msg)
+	if handled || m.prompt != nil {
+		return m, cmd
 	}
-
-	act, cmd := m.timeline.HandleKey(msg)
-	var cmds []tea.Cmd
-	if cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	var diffCmd tea.Cmd
-	if act.openCheckpointDiff != nil {
-		m, diffCmd = m.showDiff(diffSource{kind: diffTurn, checkpoint: *act.openCheckpointDiff})
-	} else if act.openThreadDiff {
-		m, diffCmd = m.showDiff(diffSource{kind: diffAllTurns})
-	}
-	cmds = append(cmds, diffCmd)
-	if act.planAction != planActionNone {
-		nextM, planCmd := m.executePlanAction(act.planAction, act.planMarkdown)
-		return nextM, tea.Batch(append(cmds, planCmd)...)
-	}
-	return m, tea.Batch(cmds...)
-}
-
-func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
-	if cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if act.submit != nil {
-		cmds = append(cmds, m.respondRuntimeRequestCmd(*act.submit))
-		cmds = append(cmds, m.setFocus(FocusComposer))
-	} else if act.dismiss != nil && m.activeThreadID != "" {
-		cmds = append(cmds, m.dismissRuntimeRequestCmd(m.activeThreadID, *act.dismiss))
-		cmds = append(cmds, m.setFocus(FocusComposer))
-	}
-	return m, tea.Batch(cmds...)
+	m, paste := m.updateComposer(msg)
+	return m, tea.Batch(cmd, paste)
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
@@ -854,8 +741,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.recalculateLayout()
 	m.markSeen(id)
 	m.loadingThread = true
-	focusCmd := m.setFocus(FocusComposer)
-	return m, tea.Batch(m.loadThreadCmd(id), m.markThreadReadCmd(id), focusCmd)
+	return m, tea.Batch(m.loadThreadCmd(id), m.markThreadReadCmd(id))
 }
 
 func (m *Model) syncWorkspaceRoot() tea.Cmd {
@@ -965,67 +851,6 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 	return m, m.setInteractionModeCmd(m.activeThreadID, next)
 }
 
-func (m *Model) openRollbackModal(cp domain.Checkpoint) {
-	canRollback := false
-	if caps := m.activeCapabilities(); caps != nil {
-		canRollback = caps.CanRollbackWithConversation()
-	}
-	isIsolated := false
-	if shell := m.activeShell(); shell != nil {
-		isIsolated = shell.IsIsolatedWorktree()
-	}
-	m.rollback = rollbackModal{
-		theme:              m.theme,
-		threadID:           m.activeThreadID,
-		checkpoint:         cp,
-		canRollback:        canRollback,
-		isIsolatedWorktree: isIsolated,
-		restorePrompt:      findPromptForCheckpoint(m.activeProj, cp),
-		choice:             rollbackChoiceKeepFiles,
-	}
-	m.overlay = OverlayRollbackConfirm
-}
-
-func (m Model) executePlanAction(kind timelinePlanActionKind, planMD string) (Model, tea.Cmd) {
-	if strings.TrimSpace(planMD) == "" {
-		return m, nil
-	}
-	implPrompt := planImplementationPromptPrefix + planMD
-	switch kind {
-	case planActionImplement:
-		if m.activeThreadID == "" {
-			return m, nil
-		}
-		leavePlanMode := m.activeProj != nil && m.activeProj.Thread.InteractionMode != domain.InteractionModeDefault
-		return m, tea.Batch(
-			m.implementPlanCmd(m.activeThreadID, leavePlanMode, implPrompt),
-			m.setFocus(FocusComposer),
-		)
-
-	case planActionImplementWorktree:
-		var sel domain.ModelSelection
-		rtMode := m.defaultConfig.Defaults.RuntimeMode
-		if m.activeProj != nil {
-			sel = m.activeProj.Thread.ModelSelection
-			rtMode = m.activeProj.Thread.RuntimeMode
-		}
-		return m, m.createThreadCmd(CreateThreadInput{
-			ProjectID:       m.activeProjectID(),
-			Title:           deriveTitleFromPrompt("Implement plan: " + firstLinePreview(planMD, 40)),
-			ModelSelection:  sel,
-			RuntimeMode:     rtMode,
-			InteractionMode: domain.InteractionModeDefault,
-			UseWorktree:     true,
-			InitialMessage:  implPrompt,
-		})
-
-	case planActionRefine:
-		m = m.withComposer(m.composer.SetValue("Refine plan: "))
-		return m, m.setFocus(FocusComposer)
-	}
-	return m, nil
-}
-
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
 	caps := m.activeCapabilities()
 	canSteer := caps == nil || caps.Turns.SupportsActiveSteering
@@ -1063,38 +888,6 @@ func (m Model) dispatchUserMessage(text string, explicitMode domain.DispatchMode
 		Text:         text,
 		DispatchMode: mode,
 	})
-}
-
-func (m *Model) setFocus(pane FocusPane) tea.Cmd {
-	m.focus = pane
-	m.timeline.SetFocused(pane == FocusTimeline, pane == FocusRuntimeRequest)
-	if pane != FocusComposer {
-		m.composer = m.composer.Blur()
-		return nil
-	}
-	next, blink := m.composer.Focus()
-	m.composer = next
-	return blink
-}
-
-func (m *Model) cycleFocus(delta int) tea.Cmd {
-	ring := []FocusPane{FocusComposer}
-	if m.timeline.PendingRequest() != nil {
-		ring = append(ring, FocusRuntimeRequest)
-	}
-	if m.timelineRect.h > 0 {
-		ring = append(ring, FocusTimeline)
-	}
-
-	curIdx := 0
-	for i, p := range ring {
-		if p == m.focus {
-			curIdx = i
-			break
-		}
-	}
-	next := ring[(curIdx+delta+len(ring))%len(ring)]
-	return m.setFocus(next)
 }
 
 func (m *Model) setToast(level toastKind, text string) tea.Cmd {

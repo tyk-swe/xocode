@@ -32,27 +32,12 @@ func NewForm[I any](palette ui.Palette, title, action string, fields []Field, su
 	inputs := make([]textinput.Model, len(fields))
 	for i, field := range fields {
 		labels[i] = field.Label
-		inputs[i] = newInput(palette, field.Placeholder)
+		inputs[i] = ui.NewInput(palette, field.Placeholder)
 		inputs[i].SetValue(field.Value)
 		inputs[i].CursorEnd()
 	}
 	form := Form[I]{palette: palette, title: title, action: action, labels: labels, inputs: inputs, submit: submit}
 	return form.focused(0)
-}
-
-func newInput(palette ui.Palette, placeholder string) textinput.Model {
-	input := textinput.New()
-	input.Placeholder = placeholder
-	input.Prompt = ""
-	input.CharLimit = 200
-	text := lipgloss.NewStyle().Foreground(palette.Text)
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	state := textinput.StyleState{Text: text, Placeholder: muted, Prompt: text, Suggestion: muted}
-	styles := input.Styles()
-	styles.Focused, styles.Blurred = state, state
-	styles.Cursor.Color = palette.Text
-	input.SetStyles(styles)
-	return input
 }
 
 func (f Form[I]) focused(index int) (Form[I], tea.Cmd) {

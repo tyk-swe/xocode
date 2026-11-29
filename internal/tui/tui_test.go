@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,8 @@ type fakeBackend struct {
 	gitStatusHits       int
 	enforceSwitchMode   bool
 	failInteractionMode error
+	failSend            error
+	failCreate          error
 	mutationOrder       []string
 
 	// Subscription channels
@@ -504,6 +507,9 @@ func (f *fakeBackend) GetThread(_ context.Context, threadID domain.ThreadID) (do
 func (f *fakeBackend) CreateThread(_ context.Context, input CreateThreadInput) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failCreate != nil {
+		return domain.ThreadProjection{}, f.failCreate
+	}
 	f.createdInputs = append(f.createdInputs, input)
 	id := domain.ThreadID(fmt.Sprintf("thr_new_%d", len(f.createdInputs)))
 	now := time.Now().UTC()
@@ -666,6 +672,9 @@ func (f *fakeBackend) SetInteractionMode(_ context.Context, threadID domain.Thre
 func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failSend != nil {
+		return f.failSend
+	}
 	f.mutationOrder = append(f.mutationOrder, "send")
 	f.sentMessages = append(f.sentMessages, input)
 	if p, ok := f.threads[input.ThreadID]; ok {
@@ -1380,98 +1389,145 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	}
 }
 
-func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
+func showThread(t *testing.T, fb *fakeBackend, m Model, change func(*domain.ThreadProjection)) Model {
+	t.Helper()
+	fb.mu.Lock()
+	change(fb.threads["thr_1"])
+	fb.mu.Unlock()
+	return runCmd(t, m, m.loadThreadCmd("thr_1"))
+}
+
+func fakeClock(m Model) (Model, func()) {
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	return m, func() { now = now.Add(time.Second) }
+}
+
+func TestPermissionPromptReplacesTheComposerUntilAnswered(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootModel(t, fb, 160, 45)
+	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
+	m, tick := fakeClock(m)
+	m = typeText(t, m, "keep this draft")
 
-	// 1. Approval request with option selection + feedback.
-	approvalReq := domain.RuntimeRequest{
-		ID:       "req_approve_1",
-		ThreadID: "thr_1",
-		NodeID:   "nod_1",
-		Kind:     domain.RequestKindCommand,
-		Status:   domain.RuntimeRequestPending,
-		Prompt:   "Allow running `rm -rf tmp/`?",
-		Reason:   "Clean temporary build files",
-		Options: []domain.ApprovalOption{
-			{Decision: domain.ApprovalAccept, Label: "Allow once"},
-			{Decision: domain.ApprovalAcceptForSession, Label: "Allow session"},
-			{Decision: domain.ApprovalDecline, Label: "Deny"},
-		},
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:             "live",
-			SupportsFeedback: true,
-		},
+	toolID := domain.TurnItemID("itm_tool")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = append(p.TurnItems, domain.TurnItem{ID: toolID, Type: domain.TurnItemCommandExecution, Ordinal: 99, Status: domain.TurnItemStatusRunning, Command: "rm -rf build/cache"})
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_approve", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &toolID, Prompt: "Allow this command?",
+			Options: []domain.ApprovalOption{
+				{Decision: domain.ApprovalAccept, Label: "Allow once"},
+				{Decision: domain.ApprovalDecline, Label: "Deny"},
+			},
+			ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live", SupportsFeedback: true},
+		}}
+	})
+	assertScreen(t, m, []string{"Permission required", "Allow this command?", "$ rm -rf build/cache", "Allow once", "Deny"}, []string{"keep this draft"})
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 0 {
+		t.Fatalf("an enter typed as the prompt appeared must not approve, got %+v", fb.requestResponses)
+	}
+	tick()
+	m = typeText(t, m, "1y")
+	if len(fb.requestResponses) != 0 {
+		t.Fatalf("typed characters must not answer an approval, got %+v", fb.requestResponses)
 	}
 
-	proj := *m.ActiveProjection()
-	proj.RuntimeRequests = []domain.RuntimeRequest{approvalReq}
-	m, _ = m.applyThreadProjection(proj)
-
-	if m.Focus() != FocusRuntimeRequest {
-		t.Fatalf("expected auto-focus on pending runtime request, got %v", m.Focus())
-	}
-	view := screen(m)
-	if !strings.Contains(view, "APPROVAL REQUIRED") || !strings.Contains(view, "Allow running") {
-		t.Errorf("expected inline approval card rendered in timeline")
-	}
-
-	// Move right to "Allow session", add feedback, and press Enter.
 	m = sendKey(t, m, press(tea.KeyRight))
-	m = sendKey(t, m, typed('f'))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	m = typeText(t, m, "only inside tmp")
 	m = sendKey(t, m, press(tea.KeyEnter))
-
 	if len(fb.requestResponses) != 1 {
-		t.Fatalf("expected 1 runtime request response, got %d", len(fb.requestResponses))
+		t.Fatalf("expected one response, got %+v", fb.requestResponses)
 	}
-	resp := fb.requestResponses[0]
-	if resp.RequestID != "req_approve_1" || resp.Decision == nil || *resp.Decision != domain.ApprovalAcceptForSession {
-		t.Fatalf("unexpected approval decision: %+v", resp)
+	got := fb.requestResponses[0]
+	if got.RequestID != "req_approve" || got.Decision == nil || *got.Decision != domain.ApprovalDecline || got.Feedback != "only inside tmp" {
+		t.Fatalf("unexpected approval response: %+v", got)
 	}
-	if resp.Feedback != "only inside tmp" {
-		t.Fatalf("unexpected approval feedback: %q", resp.Feedback)
+	assertScreen(t, m, []string{"keep this draft"}, []string{"Permission required"})
+	if m.composer.Value() != "keep this draft" {
+		t.Fatalf("answering a prompt must leave the draft alone, got %q", m.composer.Value())
+	}
+}
+
+func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+	ask := func(id domain.RuntimeRequestID, questions ...domain.UserInputQuestion) {
+		t.Helper()
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{ID: id, ThreadID: "thr_1", Kind: domain.RequestKindUserInput, Status: domain.RuntimeRequestPending, Questions: questions}}
+		})
 	}
 
-	// 2. Structured agent question (user_input).
-	questionReq := domain.RuntimeRequest{
-		ID:       "req_question_1",
-		ThreadID: "thr_1",
-		NodeID:   "nod_2",
-		Kind:     domain.RequestKindUserInput,
-		Status:   domain.RuntimeRequestPending,
-		Prompt:   "Clarify architecture choice",
-		Questions: []domain.UserInputQuestion{
-			{
-				ID:       "q_storage",
-				Header:   "Storage Engine",
-				Question: "Which storage backend should be used?",
-				Options: []domain.UserInputQuestionOption{
-					{Label: "SQLite WAL", Value: "sqlite", Description: "Pure Go"},
-					{Label: "Postgres", Value: "postgres", Description: "External DB"},
-				},
-			},
-		},
-	}
-	proj2 := *m.ActiveProjection()
-	proj2.RuntimeRequests = []domain.RuntimeRequest{questionReq}
-	m, _ = m.applyThreadProjection(proj2)
-
-	if !strings.Contains(screen(m), "AGENT QUESTION") || !strings.Contains(screen(m), "SQLite WAL") {
-		t.Errorf("expected inline structured question card in timeline")
-	}
-
-	// Select second option ("postgres") and submit with Enter.
-	m = sendKey(t, m, press(tea.KeyDown))
+	ask("req_multi",
+		domain.UserInputQuestion{ID: "storage", Question: "Which backend?", Required: true, Options: []domain.UserInputQuestionOption{{Label: "SQLite", Value: "sqlite"}, {Label: "Postgres", Value: "postgres"}}},
+		domain.UserInputQuestion{ID: "extras", Question: "Which extras?", Required: true, MultiSelect: true, AllowCustomAnswer: true, Options: []domain.UserInputQuestionOption{{Label: "Metrics"}, {Label: "Tracing"}}},
+	)
+	m = sendKey(t, m, typed('2'))
 	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Which backend?", "Field 1 of 2"}, []string{"Which extras?"})
 
-	if len(fb.requestResponses) != 2 {
-		t.Fatalf("expected 2nd runtime request response, got %d", len(fb.requestResponses))
+	tick()
+	m = sendKey(t, m, typed('2'))
+	assertScreen(t, m, []string{"Which extras?", "Field 2 of 2"}, nil)
+	m = sendKey(t, m, press(tea.KeySpace))
+	m = sendKey(t, m, typed('3'))
+	m = typeText(t, m, "logs")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyTab))
+	assertScreen(t, m, []string{"Review your answers", "Metrics, logs"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 1 {
+		t.Fatalf("expected the answers to be sent once, got %+v", fb.requestResponses)
 	}
-	qResp := fb.requestResponses[1]
-	if qResp.RequestID != "req_question_1" || qResp.Answers["q_storage"] != "postgres" {
-		t.Fatalf("unexpected question answers: %+v", qResp.Answers)
+	want := domain.UserInputAnswers{"storage": "postgres", "extras": []string{"Metrics", "logs"}}
+	if got := fb.requestResponses[0]; got.RequestID != "req_multi" || !reflect.DeepEqual(got.Answers, want) {
+		t.Fatalf("unexpected answers: %+v", got)
+	}
+
+	ask("req_required", domain.UserInputQuestion{ID: "pick", Question: "Pick at least one", Required: true, MultiSelect: true, Options: []domain.UserInputQuestionOption{{Label: "One"}}})
+	tick()
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"An answer is required"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.requestResponses) != 1 || !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_required"}) {
+		t.Fatalf("expected esc to dismiss the unanswered question, got responses=%+v dismissed=%+v", fb.requestResponses, fb.dismissedRequests)
+	}
+}
+
+func TestFailedSubmitPutsTheTextBack(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	fb.failSend = errors.New("provider offline")
+	m = typeText(t, m, "fix the build")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"provider offline"}, nil)
+	if m.composer.Value() != "fix the build" {
+		t.Fatalf("expected the failed message back in the composer, got %q", m.composer.Value())
+	}
+
+	next, pending := m.Update(press(tea.KeyEnter))
+	m = typeText(t, next.(Model), "newer")
+	m = runCmd(t, m, pending)
+	if m.composer.Value() != "newer" {
+		t.Fatalf("a late failure must not overwrite newer text, got %q", m.composer.Value())
+	}
+
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	fb.failCreate = errors.New("worktree refused")
+	m = leader(t, m, 'n')
+	m = typeText(t, m, "start fresh")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"worktree refused"}, nil)
+	if !m.IsDraftMode() || m.composer.Value() != "start fresh" {
+		t.Fatalf("expected the draft prompt back, got %q", m.composer.Value())
 	}
 }
 
@@ -1541,27 +1597,21 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 		}
 		m = typeText(t, m, "/diff chk_2")
 		m = sendKey(t, m, press(tea.KeyEnter))
+		m = sendKey(t, m, typed('r'))
 	}
 
 	m = leader(t, m, 'd')
 	m = sendKey(t, m, typed('r'))
-	if m.Overlay() != OverlayNone {
-		t.Fatalf("a diff spanning several turns has no single rollback point, got overlay %v", m.Overlay())
-	}
+	assertScreen(t, m, nil, []string{"Revert to this checkpoint?"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	openTurn()
-	m = sendKey(t, m, typed('r'))
-	if !strings.Contains(screen(m), "Edit from here?") {
-		t.Fatalf("expected the rollback confirmation, got:\n%s", screen(m))
-	}
+	assertScreen(t, m, []string{"Revert to this checkpoint?", "Revert and keep changes", "Revert files too"}, []string{"worktree only"})
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_2" || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("expected the default rollback to keep files, got %+v", fb.rollbackInputs)
 	}
-	if view := screen(m); !strings.Contains(view, "Ask anything") && !strings.Contains(view, "Build the Bubble Tea TUI layout.") {
-		t.Fatalf("expected rollback to return to the conversation, got:\n%s", view)
-	}
+	assertScreen(t, m, []string{"Build the Bubble Tea TUI layout."}, []string{"Revert to this checkpoint?"})
 	if !strings.Contains(m.composer.Value(), "Build the Bubble Tea TUI layout.") {
 		t.Errorf("expected original prompt restored to composer, got %q", m.composer.Value())
 	}
@@ -1571,11 +1621,8 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	openTurn()
-	m = sendKey(t, m, typed('r'))
-	if !strings.Contains(screen(m), "disabled outside isolated worktrees") {
-		t.Errorf("expected clear disabled reason when thread is not in an isolated worktree")
-	}
-	m = sendKey(t, m, typed('2'))
+	assertScreen(t, m, []string{"worktree only"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 2 || fb.rollbackInputs[1].RestoreFiles {
 		t.Fatalf("reverting files must stay blocked outside an isolated worktree, got %+v", fb.rollbackInputs)
@@ -1584,10 +1631,7 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	_ = fb.SwitchProvider(context.Background(), "thr_1", domain.ModelSelection{InstanceID: "acp-local", Model: "acp-default"})
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	openTurn()
-	m = sendKey(t, m, typed('r'))
-	if !strings.Contains(screen(m), "Provider does not support conversation rollback") {
-		t.Errorf("expected honest capability warning when provider cannot roll back conversation")
-	}
+	assertScreen(t, m, []string{"Provider does not support conversation rollback"}, []string{"Revert and keep changes"})
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 2 {
 		t.Fatalf("rollback must be blocked when provider lacks conversation rollback capability")
@@ -1862,7 +1906,7 @@ func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
 			next, cmd := m.Update(dismiss)
 			m = runCmd(t, next.(Model), cmd)
 		}
-		if strings.Contains(screen(m), "Rename thread") || m.Overlay() != OverlayNone || m.ActiveThreadID() != "thr_1" {
+		if strings.Contains(screen(m), "Rename thread") || m.ActiveThreadID() != "thr_1" {
 			t.Fatalf("%s must only close the dialog, got:\n%s", name, screen(m))
 		}
 	}
@@ -1922,9 +1966,6 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 
 	if !m.IsDraftMode() {
 		t.Fatalf("expected launch with 0 threads to enter draft mode immediately")
-	}
-	if m.Focus() != FocusComposer {
-		t.Fatalf("expected FocusComposer in draft mode, got %v", m.Focus())
 	}
 	view := screen(m)
 	if !strings.Contains(view, "Ask anything") {
@@ -2244,7 +2285,7 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	}
 }
 
-func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
+func TestTranscriptFoldsWorkAndOpensItOnClick(t *testing.T) {
 	fb := newFakeBackend()
 	exitFail := 1
 	now := time.Now().UTC()
@@ -2252,7 +2293,6 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	run1 := domain.RunID("run_1")
 	run2 := domain.RunID("run_2")
 
-	fb.threads["thr_1"].Thread.InteractionMode = domain.InteractionModePlan
 	fb.threads["thr_1"].Runs = []domain.Run{
 		{ID: run1, ThreadID: "thr_1", Ordinal: 1, ProviderInstanceID: "claude", ModelSelection: domain.ModelSelection{InstanceID: "claude", Model: "claude-sonnet-4"}, Status: domain.RunStatusCompleted},
 		{ID: run2, ThreadID: "thr_1", Ordinal: 2, ProviderInstanceID: "codex", ModelSelection: domain.ModelSelection{InstanceID: "codex", Model: "gpt-5-codex"}, Status: domain.RunStatusCompleted},
@@ -2277,78 +2317,79 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	if !strings.Contains(view, "Switched to codex") {
 		t.Errorf("expected lifecycle divider when provider/model changes across runs")
 	}
-	if !strings.Contains(view, "Plan Ready") || !strings.Contains(view, "[1] Implement Plan") {
-		t.Errorf("expected actionable Plan Ready card with Implement Plan button")
-	}
 	if strings.Contains(view, "FAIL pkg/foo") {
 		t.Errorf("expected folded work group output hidden until expanded")
 	}
 
-	// Focus timeline, navigate to work group with 'n', toggle individually with Enter.
-	m.setFocus(FocusTimeline)
-	m.timeline.selectedEntryIdx = 0
-	m = sendKey(t, m, press(tea.KeyEnter))
+	m = clickOn(t, m, "2 steps")
 	if !strings.Contains(screen(m), "FAIL pkg/foo") {
-		t.Errorf("expected Enter on selected work group to expand that work group")
+		t.Errorf("expected a click on the work group to expand it:\n%s", screen(m))
+	}
+}
+
+func proposePlan(p *domain.ThreadProjection, number int) {
+	runID := domain.RunID(fmt.Sprintf("run_plan_%d", number))
+	p.Thread.InteractionMode = domain.InteractionModePlan
+	p.Runs = append(p.Runs, domain.Run{ID: runID, ThreadID: p.Thread.ID, Ordinal: 100 + number, Status: domain.RunStatusCompleted})
+	p.Plans = append(p.Plans, domain.PlanArtifact{
+		ID: domain.PlanID(fmt.Sprintf("pln_%d", number)), ThreadID: p.Thread.ID, RunID: &runID,
+		Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusActive, Markdown: fmt.Sprintf("Ship step %d", number),
+	})
+}
+
+func TestPlanPromptImplementsRefinesAndStaysOutOfTheWay(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+	plans := 0
+	propose := func() {
+		t.Helper()
+		plans++
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) { proposePlan(p, plans) })
+		tick()
 	}
 
-	// Press '1' in FocusTimeline to Implement Plan: switches mode to default + sends implementation prompt.
-	m = sendKey(t, m, typed('1'))
-	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModeDefault {
-		t.Fatalf("expected Implement Plan to switch interaction mode to default, got %+v", fb.interactionSets)
-	}
-	if len(fb.sentMessages) != 1 || !strings.HasPrefix(fb.sentMessages[0].Text, planImplementationPromptPrefix) {
-		t.Fatalf("expected Implement Plan to send prefixed plan prompt, got %+v", fb.sentMessages)
-	}
+	propose()
+	assertScreen(t, m, []string{"Plan ready", "Implement in worktree", "Refine"}, nil)
+	m = typeText(t, m, "use less state")
+	assertScreen(t, m, []string{"use less state"}, []string{"Plan ready"})
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	assertScreen(t, m, nil, []string{"Plan ready"})
 
-	// Multi-question keycap instant 1-9 selection auto-advances to question 2.
-	multiQ := domain.RuntimeRequest{
-		ID:       "req_q_multi",
-		ThreadID: "thr_1",
-		Kind:     domain.RequestKindUserInput,
-		Status:   domain.RuntimeRequestPending,
-		Questions: []domain.UserInputQuestion{
-			{ID: "q1", Question: "First choice?", Options: []domain.UserInputQuestionOption{{Label: "Alpha", Value: "a"}, {Label: "Beta", Value: "b"}}},
-			{ID: "q2", Question: "Second choice?", Options: []domain.UserInputQuestionOption{{Label: "Gamma", Value: "g"}, {Label: "Delta", Value: "d"}}},
-		},
-	}
-	proj := *m.ActiveProjection()
-	proj.RuntimeRequests = []domain.RuntimeRequest{multiQ}
-	m, _ = m.applyThreadProjection(proj)
-	if !strings.Contains(screen(m), "[1]") || !strings.Contains(screen(m), "[2]") {
-		t.Errorf("expected [1]/[2] keycap badges on question options")
-	}
-	m = sendKey(t, m, typed('2')) // picks Beta & advances to q2
-	if m.timeline.requestWidget.questionIdx != 1 {
-		t.Fatalf("expected digit selection to auto-advance to question 2, got idx %d", m.timeline.requestWidget.questionIdx)
-	}
-	m = sendKey(t, m, typed('1'))
+	propose()
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyRight))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.requestResponses) != 1 || fb.requestResponses[0].Answers["q1"] != "b" || fb.requestResponses[0].Answers["q2"] != "g" {
-		t.Fatalf("unexpected multi-question answers: %+v", fb.requestResponses)
+	if m.composer.Value() != planRefinePrefix || len(fb.sentMessages) != 0 {
+		t.Fatalf("expected Refine to only prefill the composer, got %q and %+v", m.composer.Value(), fb.sentMessages)
 	}
+	m = sendKey(t, m, press('c', tea.ModCtrl))
 
-	// Typing in composer + Enter while an Approval is pending declines with feedback.
-	pendingApp := domain.RuntimeRequest{
-		ID:       "req_app_fb",
-		ThreadID: "thr_1",
-		Kind:     domain.RequestKindCommand,
-		Status:   domain.RuntimeRequestPending,
-		Prompt:   "Run destructive command?",
-	}
-	proj2 := *m.ActiveProjection()
-	proj2.RuntimeRequests = []domain.RuntimeRequest{pendingApp}
-	m, _ = m.applyThreadProjection(proj2)
-	m.setFocus(FocusComposer)
-	m = typeText(t, m, "Use a dry-run flag instead")
+	propose()
+	fb.failInteractionMode = errors.New("mode switch failed")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.requestResponses) != 2 {
-		t.Fatalf("expected composer decline with feedback to submit approval response")
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("the plan must not be sent while the thread stays in plan mode, got %+v", fb.sentMessages)
 	}
-	lastResp := fb.requestResponses[1]
-	if lastResp.Decision == nil || *lastResp.Decision != domain.ApprovalDecline || lastResp.Feedback != "Use a dry-run flag instead" {
-		t.Fatalf("unexpected approval feedback decline: %+v", lastResp)
+	assertScreen(t, m, []string{"mode switch failed", "Plan ready"}, nil)
+
+	tick()
+	fb.failInteractionMode = nil
+	fb.failSend = errors.New("provider offline")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"provider offline", "Plan ready"}, nil)
+
+	tick()
+	fb.failSend, fb.sentMessages, fb.mutationOrder = nil, nil, nil
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != planImplementPreamble+"Ship step 3" {
+		t.Fatalf("expected the plan to be sent, got %+v", fb.sentMessages)
 	}
+	if !slices.Equal(fb.mutationOrder, []string{"interaction:default", "send"}) {
+		t.Fatalf("expected plan mode to end before the prompt is sent, got %v", fb.mutationOrder)
+	}
+	assertScreen(t, m, nil, []string{"Plan ready"})
 }
 
 func TestDiffViewerFitsShortTerminals(t *testing.T) {
@@ -2383,7 +2424,6 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 			t.Fatalf("expected toast auto-dismissed on matching toastDismissMsg")
 		}
 
-		m.setFocus(FocusComposer)
 		m = sendKey(t, m, typed('?'))
 		if !strings.Contains(screen(m), "Help") || !strings.Contains(screen(m), "Press ctrl+p") {
 			t.Fatalf("expected ? to open help from an empty composer, got:\n%s", screen(m))
@@ -2565,37 +2605,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 	}
 	if _, hasTier := m.draft.Options["serviceTier"]; hasTier {
 		t.Fatalf("expected draft /fast off to remove competing serviceTier, got %+v", m.draft.Options)
-	}
-
-	// Implement Plan must leave plan mode BEFORE sending the implementation prompt, and abort send if mode update fails.
-	m.draftMode = false
-	m.activeThreadID = "thr_1"
-	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
-
-	fb.mu.Lock()
-	fb.mutationOrder = nil
-	fb.sentMessages = nil
-	fb.failInteractionMode = fmt.Errorf("mode switch failed")
-	fb.mu.Unlock()
-
-	m, cmd = m.executePlanAction(planActionImplement, "1. Ship fix")
-	m = runCmd(t, m, cmd)
-	if len(fb.sentMessages) != 0 {
-		t.Fatalf("Implement Plan must not send prompt when leaving plan mode fails, got %+v", fb.sentMessages)
-	}
-
-	fb.mu.Lock()
-	fb.mutationOrder = nil
-	fb.failInteractionMode = nil
-	fb.mu.Unlock()
-
-	m, cmd = m.executePlanAction(planActionImplement, "1. Ship fix")
-	m = runCmd(t, m, cmd)
-	if len(fb.sentMessages) != 1 {
-		t.Fatalf("expected Implement Plan to send implementation prompt, got %+v", fb.sentMessages)
-	}
-	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "interaction:default" || fb.mutationOrder[1] != "send" {
-		t.Fatalf("expected leaving plan mode strictly before sending prompt, got order %v", fb.mutationOrder)
 	}
 }
 

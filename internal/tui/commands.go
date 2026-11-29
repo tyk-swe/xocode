@@ -31,8 +31,6 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
 		return len(m.queuedRuns()) > 0
-	case keymap.RequestFocus:
-		return m.timeline.PendingRequest() != nil
 	case keymap.InputAlternate:
 		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
@@ -44,7 +42,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.WorkflowsOpen:
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
-		return m.canUndo() && (m.focus != FocusComposer || m.composer.Empty())
+		return m.canUndo() && m.composer.Empty()
 	default:
 		return true
 	}
@@ -144,8 +142,8 @@ var paneHelp = []struct {
 	rows  [][2]string
 }{
 	{title: "Transcript and context", rows: [][2]string{
-		{"n, p, j, k, enter", "Select and toggle a work group or open a turn diff"},
-		{"1, 2, 3 on a plan", "Implement, implement in a worktree, refine"},
+		{"click", "Expand work and plans, or open a turn diff"},
+		{"←→, enter on a prompt", "Choose an answer and confirm it"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
@@ -297,8 +295,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			}
 			target = cp
 		}
-		m.openRollbackModal(target)
-		return m, nil
+		return m.openRollback(target)
 
 	case keymap.TranscriptExpand:
 		if m.timeline.ToggleExpandTools() {
@@ -364,18 +361,6 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 	case keymap.QueueCancel:
 		return m.cancelLatestQueuedRun()
-
-	case keymap.RequestFocus:
-		if m.focus == FocusRuntimeRequest {
-			return m, m.setFocus(FocusComposer)
-		}
-		return m, m.setFocus(FocusRuntimeRequest)
-
-	case keymap.FocusNext:
-		return m, m.cycleFocus(1)
-
-	case keymap.FocusPrevious:
-		return m, m.cycleFocus(-1)
 
 	case keymap.InputStash:
 		next, notice := m.composer.Stash()

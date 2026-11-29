@@ -6,7 +6,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
@@ -41,8 +40,6 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleCtrlC(msg)
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
-	case m.overlay != OverlayNone:
-		return m.handleOverlayKey(msg)
 	case m.chord == chordLeader:
 		return m.handleLeaderKey(key)
 	case key == keymap.LeaderKey:
@@ -61,43 +58,20 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m = m.closeSidebarOverlay()
 	}
+	if m.prompt != nil {
+		return m.handlePromptKey(msg)
+	}
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
 	}
-	if m.focus == FocusComposer {
-		if id, ok := m.binding(keymap.Composer, key); ok {
-			return m.run(id, SlashCommand{})
-		}
-	}
+	return m.handleEditorKey(msg)
+}
 
-	if key == "tab" || key == "shift+tab" {
-		if key == "tab" && m.focus == FocusComposer && m.composer.Completing() {
-			return m.withComposer(m.composer.Complete()), nil
-		}
-		if m.focus == FocusRuntimeRequest && m.timeline.requestWidget.HasPending() {
-			req := m.timeline.requestWidget.request
-			if req != nil && req.Kind == domain.RequestKindUserInput && len(req.Questions) > 1 {
-				act, cmd := m.timeline.requestWidget.Update(msg)
-				return m.applyRequestAction(act, cmd)
-			}
-		}
-		delta := 1
-		if key == "shift+tab" {
-			delta = -1
-		}
-		return m, m.cycleFocus(delta)
+func (m Model) handleEditorKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
+	if id, ok := m.binding(keymap.Composer, msg.String()); ok {
+		return m.run(id, SlashCommand{})
 	}
-
-	switch m.focus {
-	case FocusComposer:
-		return m.handleComposerKey(msg)
-	case FocusRuntimeRequest:
-		act, cmd := m.timeline.requestWidget.Update(msg)
-		return m.applyRequestAction(act, cmd)
-	case FocusTimeline:
-		return m.handleTimelineKey(msg)
-	}
-	return m, nil
+	return m.handleComposerKey(msg)
 }
 
 func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -105,13 +79,14 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
-	case m.overlay != OverlayNone:
-		return m.handleOverlayKey(tea.KeyPressMsg{Code: tea.KeyEscape})
 	case m.diff != nil:
 		return m.closeDiff(), nil
 	case m.sidebarOverlaid():
 		return m.closeSidebarOverlay(), nil
-	case m.composer.Value() != "":
+	case m.prompt != nil && m.prompt.Editing():
+		next, cmd, _ := m.updatePrompt(tea.KeyPressMsg{Code: tea.KeyEscape})
+		return next, cmd
+	case m.prompt == nil && m.composer.Value() != "":
 		m.editingQueuedRunID = ""
 		return m.withComposer(m.composer.Reset()), nil
 	case m.activeRunInProgress():
@@ -141,21 +116,15 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 		return m, m.interruptActiveRunCmd("Interrupted by user (Esc)")
 	case m.activeRunInProgress():
 		return m.arm(chordInterrupt, interruptTimeout)
-	case m.composer.Empty() && m.activeThreadID != "":
-		return m, m.setFocus(FocusTimeline)
 	}
 	return m, nil
 }
 
 func (m Model) canOpenHelpWithQuestionMark() bool {
-	switch m.focus {
-	case FocusTimeline:
-		return true
-	case FocusComposer:
-		return m.composer.Empty()
-	default:
-		return false
+	if m.prompt != nil {
+		return !m.prompt.Editing()
 	}
+	return m.composer.Empty()
 }
 
 func (m Model) leaderLegend(width int) []string {

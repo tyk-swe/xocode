@@ -71,16 +71,6 @@ func (m Model) SetPlaceholder(placeholder string) Model {
 	return m
 }
 
-func (m Model) Focus() (Model, tea.Cmd) {
-	cmd := m.input.Focus()
-	return m, cmd
-}
-
-func (m Model) Blur() Model {
-	m.input.Blur()
-	return m
-}
-
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	if scanned, ok := msg.(FilesMsg); ok {
 		if scanned.root != m.root {
