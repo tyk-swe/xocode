@@ -635,45 +635,84 @@ func (c composerModel) buildLeftPills(ctx composerRenderCtx) ([]string, composer
 }
 
 func (c composerModel) PillSpans(ctx composerRenderCtx) composerPillSpans {
-	_, spans := c.buildLeftPills(ctx)
-	return spans
+	leftParts, spans := c.buildLeftPills(ctx)
+	contentW := max(max(c.width-2, 4)-2, 4)
+	leftW := visualWidth(strings.Join(leftParts, " "))
+	rightW := visualWidth(c.renderRightAction(ctx))
+	budget := composerLeftBudget(contentW, leftW, rightW)
+
+	clipSpan := func(r paneRect) paneRect {
+		if r.w <= 0 || r.x >= budget {
+			return paneRect{}
+		}
+		if r.x+r.w > budget {
+			r.w = budget - r.x
+		}
+		return r
+	}
+	return composerPillSpans{
+		model:    clipSpan(spans.model),
+		perm:     clipSpan(spans.perm),
+		plan:     clipSpan(spans.plan),
+		worktree: clipSpan(spans.worktree),
+	}
+}
+
+func composerLeftBudget(width, leftW, rightW int) int {
+	if width <= 0 {
+		return 0
+	}
+	if rightW == 0 {
+		return width
+	}
+	if leftW+1+rightW <= width {
+		return min(leftW, width)
+	}
+	if width < 3 {
+		return width
+	}
+	if rightW <= width-2 {
+		return width - rightW - 1
+	}
+	rightBudget := max(width/2, 1)
+	return max(width-min(rightW, rightBudget)-1, 0)
 }
 
 func (c composerModel) ModelPillWidth(ctx composerRenderCtx) int {
 	return c.PillSpans(ctx).model.w
 }
 
-func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) string {
-	leftParts, spans := c.buildLeftPills(ctx)
-	c.modelPillWidth = spans.model.w
-
+func (c composerModel) renderRightAction(ctx composerRenderCtx) string {
 	hasText := strings.TrimSpace(c.input.Value()) != ""
 	isRunning := ctx.Shell != nil && ctx.Shell.ActiveRunID != nil
 
-	var rightAction string
 	switch {
 	case ctx.PendingApproval && hasText:
-		rightAction = c.theme.PillApproval.Render("↵ Decline w/ feedback")
+		return c.theme.PillApproval.Render("↵ Decline w/ feedback")
 	case isRunning && !hasText:
-		rightAction = c.theme.PillFailed.Render("■ Stop")
+		return c.theme.PillFailed.Render("■ Stop")
 	case isRunning && hasText:
 		canSteer := ctx.Caps == nil || ctx.Caps.Turns.SupportsActiveSteering
 		defaultSteer := ctx.DefaultFollowUp != config.FollowUpBehaviorQueue && canSteer
 		if defaultSteer {
-			rightAction = c.theme.ComposerPillActive.Render("↵ Steer") + " " + c.theme.Subtle.Render("Alt+↵ Queue")
-		} else if canSteer {
-			rightAction = c.theme.ComposerPillActive.Render("↵ Queue") + " " + c.theme.Subtle.Render("Alt+↵ Steer")
-		} else {
-			rightAction = c.theme.ComposerPillActive.Render("↵ Queue")
+			return c.theme.ComposerPillActive.Render("↵ Steer") + " " + c.theme.Subtle.Render("Alt+↵ Queue")
 		}
+		if canSteer {
+			return c.theme.ComposerPillActive.Render("↵ Queue") + " " + c.theme.Subtle.Render("Alt+↵ Steer")
+		}
+		return c.theme.ComposerPillActive.Render("↵ Queue")
 	case hasText:
-		rightAction = c.theme.OptionActive.Render("↵ Send")
+		return c.theme.OptionActive.Render("↵ Send")
 	default:
-		rightAction = c.theme.Subtle.Render("↵ Send")
+		return c.theme.Subtle.Render("↵ Send")
 	}
+}
 
+func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) string {
+	leftParts, spans := c.buildLeftPills(ctx)
+	c.modelPillWidth = spans.model.w
 	left := strings.Join(leftParts, " ")
-	return alignLeftRight(left, rightAction, width)
+	return alignLeftRight(left, c.renderRightAction(ctx), width)
 }
 
 func extractActiveMention(input string) (int, string, bool) {

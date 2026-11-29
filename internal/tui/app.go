@@ -1088,8 +1088,9 @@ func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	prevPopupH := m.composer.PopupHeight()
+	prevHasText := strings.TrimSpace(m.composer.Value()) != ""
 	cmd := m.composer.Update(msg)
-	if m.composer.PopupHeight() != prevPopupH {
+	if m.composer.PopupHeight() != prevPopupH || (strings.TrimSpace(m.composer.Value()) != "") != prevHasText {
 		m.recalculateLayout()
 	}
 	return m, cmd

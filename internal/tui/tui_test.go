@@ -2704,3 +2704,32 @@ func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
 		t.Fatalf("expected provider switch to codex after run completed, got %+v", fb.providerSwitches)
 	}
 }
+
+func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 44, 24)
+	defer m.Close()
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m.draft.Model = "claude-very-long-model-name-for-narrow-strip"
+	m.draft.RuntimeMode = domain.RuntimeModeFullAccess
+	m.draft.InteractionMode = domain.InteractionModePlan
+	m.recalculateLayout()
+
+	if m.worktreePillRect.w != 0 {
+		t.Fatalf("expected clipped worktree pill to have zero hit width on narrow terminal, got %+v", m.worktreePillRect)
+	}
+
+	rightEdgeClick := tea.MouseMsg{
+		X:      m.width - 4,
+		Y:      m.composerRect.y + m.composerRect.h - 2,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	}
+	next, _ := m.Update(rightEdgeClick)
+	m = next.(Model)
+	if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("expected clicking Send area on narrow terminal not to trigger clipped pills, got overlay=%v worktree=%v mode=%v",
+			m.Overlay(), m.draft.UseWorktree, m.draft.InteractionMode)
+	}
+}
