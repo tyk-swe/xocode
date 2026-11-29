@@ -15,257 +15,41 @@ import (
 type Theme struct {
 	Palette ui.Palette
 	Bg      color.Color
-	Border  color.Color
-	Text    color.Color
-	Accent  color.Color
-	Success color.Color
-	Warning color.Color
-
-	PaneTitle lipgloss.Style
-	Muted     lipgloss.Style
-	Subtle    lipgloss.Style
-	Bold      lipgloss.Style
+	Muted   lipgloss.Style
 
 	PillWaiting  lipgloss.Style
-	PillQueued   lipgloss.Style
 	PillIdle     lipgloss.Style
-	PillWorktree lipgloss.Style
-	PillPlan     lipgloss.Style
-
 	PillApproval lipgloss.Style
 	PillWorking  lipgloss.Style
 	PillFailed   lipgloss.Style
 	PillDone     lipgloss.Style
 
-	UserCard      lipgloss.Style
-	AssistantCard lipgloss.Style
-	ReasoningCard lipgloss.Style
-	ToolCard      lipgloss.Style
-	ToolCardErr   lipgloss.Style
-	PlanCard      lipgloss.Style
-	SubagentCard  lipgloss.Style
-	NoticeCard    lipgloss.Style
-	ErrorCard     lipgloss.Style
-
-	WorkGroupRow       lipgloss.Style
-	WorkGroupRowActive lipgloss.Style
-	TurnDiffCard       lipgloss.Style
-
 	ToastInfo    lipgloss.Style
 	ToastSuccess lipgloss.Style
 	ToastError   lipgloss.Style
-
-	ModalTitle lipgloss.Style
-
-	DiffAdd    lipgloss.Style
-	DiffDel    lipgloss.Style
-	DiffHunk   lipgloss.Style
-	DiffHeader lipgloss.Style
-	DiffCtx    lipgloss.Style
-
-	MdH1          lipgloss.Style
-	MdH2          lipgloss.Style
-	MdH3          lipgloss.Style
-	MdBold        lipgloss.Style
-	MdItalic      lipgloss.Style
-	MdStrike      lipgloss.Style
-	MdInlineCode  lipgloss.Style
-	MdLinkText    lipgloss.Style
-	MdLinkURL     lipgloss.Style
-	MdFileChip    lipgloss.Style
-	MdBlockquote  lipgloss.Style
-	MdRule        lipgloss.Style
-	MdCodeBlock   lipgloss.Style
-	MdCodeLang    lipgloss.Style
-	MdTableHeader lipgloss.Style
-	MdTableBorder lipgloss.Style
-	MdTableCell   lipgloss.Style
 }
 
 func DefaultTheme() *Theme {
 	p := ui.Dark()
-	bg := p.Screen
-	surface := p.Panel
-	surfaceAlt := p.Element
-	border := p.Border
-	text := p.Text
-	textMuted := p.Muted
-	textSubtle := p.Muted
-	primary := p.Build
-	accent := p.Build
-	success := p.Success
-	warning := p.Warning
-	danger := p.Error
-	info := p.Secondary
-	purple := p.Plan
-
-	pillBase := lipgloss.NewStyle().
-		Padding(0, 1).
-		Bold(true)
-
-	cardBase := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(border).
-		Padding(0, 1)
-
-	pillApproval := pillBase.
-		Background(surfaceAlt).
-		Foreground(warning)
-	pillWorking := pillBase.
-		Background(p.Selected).
-		Foreground(accent)
-	pillFailed := pillBase.
-		Background(p.Diff.RemovedBg).
-		Foreground(danger)
-	pillPlan := pillBase.
-		Background(surfaceAlt).
-		Foreground(purple)
-	pillDone := pillBase.
-		Background(surfaceAlt).
-		Foreground(success)
-	pillWaiting := pillBase.
-		Background(surfaceAlt).
-		Foreground(textMuted)
+	pill := lipgloss.NewStyle().Padding(0, 1).Bold(true)
+	raised := pill.Background(p.Element)
+	toast := lipgloss.NewStyle().Padding(0, 1)
 
 	return &Theme{
 		Palette: p,
-		Bg:      bg,
-		Border:  border,
-		Text:    text,
-		Accent:  accent,
-		Success: success,
-		Warning: warning,
+		Bg:      p.Screen,
+		Muted:   lipgloss.NewStyle().Foreground(p.Muted),
 
-		PaneTitle: lipgloss.NewStyle().
-			Foreground(text).
-			Bold(true),
-		Muted:  lipgloss.NewStyle().Foreground(textMuted),
-		Subtle: lipgloss.NewStyle().Foreground(textSubtle),
-		Bold:   lipgloss.NewStyle().Foreground(text).Bold(true),
+		PillWaiting:  raised.Foreground(p.Muted),
+		PillIdle:     pill.Background(p.Panel).Foreground(p.Muted),
+		PillApproval: raised.Foreground(p.Warning),
+		PillWorking:  pill.Background(p.Selected).Foreground(p.Build),
+		PillFailed:   pill.Background(p.Diff.RemovedBg).Foreground(p.Error),
+		PillDone:     raised.Foreground(p.Success),
 
-		PillWaiting: pillWaiting,
-		PillQueued:  pillPlan,
-		PillIdle: pillBase.
-			Background(surface).
-			Foreground(textSubtle),
-		PillWorktree: pillBase.
-			Background(surfaceAlt).
-			Foreground(accent),
-		PillPlan: pillPlan,
-
-		PillApproval: pillApproval,
-		PillWorking:  pillWorking,
-		PillFailed:   pillFailed,
-		PillDone:     pillDone,
-
-		UserCard: lipgloss.NewStyle().
-			Border(lipgloss.ThickBorder(), false, false, false, true).
-			BorderForeground(primary).
-			Padding(1, 1).
-			Background(surfaceAlt),
-		AssistantCard: lipgloss.NewStyle().
-			Foreground(text).
-			Padding(0, 1),
-		ReasoningCard: lipgloss.NewStyle().
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			BorderForeground(border).
-			Foreground(textMuted).
-			Italic(true).
-			PaddingLeft(1),
-		ToolCard: cardBase.
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			Background(surface).
-			BorderForeground(border),
-		ToolCardErr: cardBase.
-			BorderForeground(danger),
-		PlanCard: cardBase.
-			BorderForeground(purple),
-		SubagentCard: cardBase.
-			BorderForeground(info),
-		NoticeCard: lipgloss.NewStyle().
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			BorderForeground(border).
-			Foreground(textMuted).
-			PaddingLeft(1),
-		ErrorCard: cardBase.
-			BorderForeground(danger).
-			Foreground(danger),
-
-		WorkGroupRow: lipgloss.NewStyle().
-			Foreground(textSubtle),
-		WorkGroupRowActive: lipgloss.NewStyle().
-			Foreground(accent).
-			Bold(true),
-		TurnDiffCard: lipgloss.NewStyle().
-			Foreground(textMuted).
-			Padding(0, 1),
-
-		ToastInfo: lipgloss.NewStyle().
-			Background(p.Selected).
-			Foreground(text).
-			Padding(0, 1),
-		ToastSuccess: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(success).
-			Padding(0, 1),
-		ToastError: lipgloss.NewStyle().
-			Background(p.Diff.RemovedBg).
-			Foreground(danger).
-			Padding(0, 1),
-
-		ModalTitle: lipgloss.NewStyle().
-			Foreground(text).
-			Bold(true),
-		DiffAdd:    lipgloss.NewStyle().Foreground(p.Diff.Added),
-		DiffDel:    lipgloss.NewStyle().Foreground(p.Diff.Removed),
-		DiffHunk:   lipgloss.NewStyle().Foreground(p.Diff.Hunk).Bold(true),
-		DiffHeader: lipgloss.NewStyle().Foreground(primary).Bold(true),
-		DiffCtx:    lipgloss.NewStyle().Foreground(textMuted),
-
-		MdH1: lipgloss.NewStyle().
-			Foreground(p.Markdown.Heading).
-			Bold(true),
-		MdH2: lipgloss.NewStyle().
-			Foreground(p.Markdown.Heading).
-			Bold(true),
-		MdH3: lipgloss.NewStyle().
-			Foreground(p.Markdown.Heading).
-			Bold(true),
-		MdBold: lipgloss.NewStyle().
-			Foreground(p.Markdown.Strong).
-			Bold(true),
-		MdItalic: lipgloss.NewStyle().
-			Foreground(p.Markdown.Emphasis).
-			Italic(true),
-		MdStrike: lipgloss.NewStyle().
-			Foreground(textMuted).
-			Strikethrough(true),
-		MdInlineCode: lipgloss.NewStyle().
-			Foreground(p.Markdown.Code),
-		MdLinkText: lipgloss.NewStyle().
-			Foreground(p.Markdown.LinkText).
-			Underline(true),
-		MdLinkURL: lipgloss.NewStyle().
-			Foreground(p.Markdown.Link),
-		MdFileChip: lipgloss.NewStyle().
-			Foreground(p.Markdown.Code),
-		MdBlockquote: lipgloss.NewStyle().
-			Foreground(p.Markdown.Emphasis).
-			Italic(true),
-		MdRule: lipgloss.NewStyle().
-			Foreground(textMuted),
-		MdCodeBlock: lipgloss.NewStyle().
-			Foreground(p.Markdown.Text),
-		MdCodeLang: lipgloss.NewStyle().
-			Foreground(textMuted).
-			Bold(true),
-		MdTableHeader: lipgloss.NewStyle().
-			Foreground(p.Markdown.Heading).
-			Bold(true),
-		MdTableBorder: lipgloss.NewStyle().
-			Foreground(border),
-		MdTableCell: lipgloss.NewStyle().
-			Foreground(p.Markdown.Text),
+		ToastInfo:    toast.Background(p.Selected).Foreground(p.Text),
+		ToastSuccess: toast.Background(p.Element).Foreground(p.Success),
+		ToastError:   toast.Background(p.Diff.RemovedBg).Foreground(p.Error),
 	}
 }
 
@@ -305,39 +89,6 @@ func (t *Theme) RenderSubagentStatus(status domain.SubagentStatus) string {
 	}
 }
 
-func (t *Theme) RenderUnifiedDiff(patch string, maxWidth int) string {
-	if strings.TrimSpace(patch) == "" {
-		return t.Muted.Render("(no diff content)")
-	}
-	lines := strings.Split(strings.TrimRight(patch, "\n"), "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		display := line
-		if maxWidth > 4 && visualWidth(display) > maxWidth {
-			display = truncateString(display, maxWidth)
-		}
-		switch {
-		case strings.HasPrefix(line, "diff --git"),
-			strings.HasPrefix(line, "--- "),
-			strings.HasPrefix(line, "+++ "),
-			strings.HasPrefix(line, "index "),
-			strings.HasPrefix(line, "new file "),
-			strings.HasPrefix(line, "deleted file "),
-			strings.HasPrefix(line, "rename "):
-			out = append(out, t.DiffHeader.Render(display))
-		case strings.HasPrefix(line, "@@"):
-			out = append(out, t.DiffHunk.Render(display))
-		case strings.HasPrefix(line, "+"):
-			out = append(out, t.DiffAdd.Render(display))
-		case strings.HasPrefix(line, "-"):
-			out = append(out, t.DiffDel.Render(display))
-		default:
-			out = append(out, t.DiffCtx.Render(display))
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
 func visualWidth(s string) int {
 	return ansi.StringWidth(s)
 }
@@ -350,17 +101,6 @@ func truncateString(s string, maxLen int) string {
 		return s
 	}
 	return ansi.Truncate(s, maxLen, "…")
-}
-
-func padRightVisual(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	w := visualWidth(s)
-	if w >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-w)
 }
 
 func alignLeftRight(left, right string, width int) string {

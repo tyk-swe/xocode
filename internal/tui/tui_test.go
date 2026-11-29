@@ -1238,31 +1238,8 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	if !strings.Contains(view, "Streaming delta: refactoring viewport render loop...") {
 		t.Errorf("expected streaming text in timeline view")
 	}
-	if !strings.Contains(view, "running") {
-		t.Errorf("expected running status pill after live update")
-	}
-	if !strings.Contains(view, "streaming") {
-		t.Errorf("expected streaming pill on active assistant card")
-	}
-}
-
-func TestTranscriptPreservesAssistantBlocksAndRendersMessageFallbackOnce(t *testing.T) {
-	first, second := domain.MessageID("first"), domain.MessageID("second")
-	block := func(id domain.TurnItemID, messageID *domain.MessageID, text string) domain.TurnItem {
-		return domain.TurnItem{ID: id, Type: domain.TurnItemAssistantMessage, MessageID: messageID, Text: text, Status: domain.TurnItemStatusCompleted}
-	}
-	timeline := newTimelineModel(DefaultTheme())
-	timeline.SetSize(80, 24)
-	timeline.SetProjection(&domain.ThreadProjection{TurnItems: []domain.TurnItem{
-		block("provider-a", &first, "Repeated line"),
-		block("provider-b", &first, "Repeated line"),
-		block("provider-c", &first, "Final paragraph"),
-		block(domain.AssistantMessageItemID(first), &first, "Repeated line\nRepeated line\nFinal paragraph"),
-		block(domain.AssistantMessageItemID(second), &second, "Repeated line"),
-	}})
-	view := ansi.Strip(timeline.View())
-	if strings.Count(view, "Repeated line") != 3 || strings.Count(view, "Final paragraph") != 1 {
-		t.Fatalf("unexpected assistant transcript:\n%s", view)
+	if !strings.Contains(view, "esc interrupt") {
+		t.Errorf("expected the live run to offer an interrupt:\n%s", view)
 	}
 }
 
@@ -1687,6 +1664,14 @@ func resize(m Model, width, height int) Model {
 	return next.(Model)
 }
 
+func sidebarScreen(m Model) string {
+	lines := strings.Split(screen(m), "\n")
+	for i, line := range lines {
+		lines[i] = ansi.Cut(line, m.sidebarRect.x, m.sidebarRect.x+m.sidebarRect.w)
+	}
+	return strings.Join(lines, "\n")
+}
+
 func assertScreen(t *testing.T, m Model, present, absent []string) {
 	t.Helper()
 	view := screen(m)
@@ -1717,7 +1702,8 @@ func TestSidebarSummarizesTheThread(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	assertScreen(t, m, []string{
+	sidebar := sidebarScreen(m)
+	for _, want := range []string{
 		"Implement TUI",
 		"42,500 tokens", "21% used", "$0.04 spent",
 		"[✓] Draft the layout", "[•] Wire the sidebar", "[ ] Write the docs",
@@ -1725,7 +1711,11 @@ func TestSidebarSummarizesTheThread(t *testing.T) {
 		"Verifier Agent",
 		"Release Verification", "needs answer",
 		"/repo/.worktrees/tui:feat/live",
-	}, nil)
+	} {
+		if !strings.Contains(sidebar, want) {
+			t.Fatalf("expected %q in the sidebar:\n%s", want, sidebar)
+		}
+	}
 
 	m = resize(m, 160, 16)
 	assertScreen(t, m, []string{"• xocode"}, []string{"Release Verification"})
@@ -1800,8 +1790,15 @@ func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	assertScreen(t, m, []string{"900 tokens"},
-		[]string{"% used", "spent", "Todo", "Modified Files", "Subagents", "Workflows"})
+	sidebar := sidebarScreen(m)
+	if !strings.Contains(sidebar, "900 tokens") {
+		t.Fatalf("expected the usage in the sidebar:\n%s", sidebar)
+	}
+	for _, unwanted := range []string{"% used", "spent", "Todo", "Modified Files", "Subagents", "Workflows"} {
+		if strings.Contains(sidebar, unwanted) {
+			t.Errorf("expected %q to be hidden:\n%s", unwanted, sidebar)
+		}
+	}
 }
 
 func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
@@ -1887,17 +1884,18 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 
 func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootModel(t, fb, 160, 45)
+	for i, item := range fb.threads["thr_1"].TurnItems {
+		if item.Type == domain.TurnItemCommandExecution {
+			fb.threads["thr_1"].TurnItems[i].Output = "first output line\n" + strings.Repeat("more output\n", 12) + "last output line"
+		}
+	}
+	m := bootModel(t, fb, 160, 60)
 	defer m.Close()
 
-	// Tool output starts collapsed and expands on Ctrl+E.
-	if strings.Contains(screen(m), "internal/domain 0.142s") {
-		t.Errorf("expected tool stdout collapsed by default")
-	}
+	assertScreen(t, m, []string{"last output line"}, []string{"first output line"})
 	m = leader(t, m, 'e')
-	if !strings.Contains(screen(m), "internal/domain 0.142s") {
-		t.Errorf("expected tool stdout visible after Ctrl+E expand")
-	}
+	m = sendKey(t, m, press(tea.KeyHome))
+	assertScreen(t, m, []string{"first output line", "last output line"}, nil)
 
 	m = sendKey(t, m, press('p', tea.ModCtrl))
 	if !strings.Contains(screen(m), "Suggested") {
@@ -2329,45 +2327,51 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	}
 }
 
-func TestTranscriptFoldsWorkAndOpensItOnClick(t *testing.T) {
+func TestClickingTheTranscriptExpandsOpensDiffsAndForks(t *testing.T) {
 	fb := newFakeBackend()
-	exitFail := 1
-	now := time.Now().UTC()
-	started := now.Add(-15 * time.Second)
-	run1 := domain.RunID("run_1")
-	run2 := domain.RunID("run_2")
-
-	fb.threads["thr_1"].Runs = []domain.Run{
+	run1, run2 := domain.RunID("run_1"), domain.RunID("run_2")
+	thread := fb.threads["thr_1"]
+	thread.Runs = []domain.Run{
 		{ID: run1, ThreadID: "thr_1", Ordinal: 1, ProviderInstanceID: "claude", ModelSelection: domain.ModelSelection{InstanceID: "claude", Model: "claude-sonnet-4"}, Status: domain.RunStatusCompleted},
 		{ID: run2, ThreadID: "thr_1", Ordinal: 2, ProviderInstanceID: "codex", ModelSelection: domain.ModelSelection{InstanceID: "codex", Model: "gpt-5-codex"}, Status: domain.RunStatusCompleted},
 	}
-	fb.threads["thr_1"].TurnItems = []domain.TurnItem{
-		{ID: "i1", RunID: &run1, Type: domain.TurnItemUserMessage, Ordinal: 1, Status: domain.TurnItemStatusCompleted, Text: "Plan the refactor"},
-		{ID: "i2", RunID: &run1, Type: domain.TurnItemReasoning, Ordinal: 2, Status: domain.TurnItemStatusCompleted, Text: "Checking package layout", StartedAt: &started, CompletedAt: &now},
-		{ID: "i3", RunID: &run1, Type: domain.TurnItemCommandExecution, Ordinal: 3, Status: domain.TurnItemStatusFailed, ToolName: "bash", Command: "go test ./...", Output: "FAIL pkg/foo", ExitCode: &exitFail, StartedAt: &started, CompletedAt: &now},
-		{ID: "i4", RunID: &run2, Type: domain.TurnItemProposedPlan, Ordinal: 4, Status: domain.TurnItemStatusCompleted, Title: "Refactor Plan", Markdown: "# Step 1\nUpdate store layer"},
+	thread.TurnItems = []domain.TurnItem{
+		{ID: "i1", RunID: &run1, Type: domain.TurnItemUserMessage, Status: domain.TurnItemStatusCompleted, Text: "Plan the refactor"},
+		{ID: "i2", RunID: &run1, Type: domain.TurnItemFileRead, Status: domain.TurnItemStatusCompleted, FileName: "pkg/engine.go"},
+		{ID: "i3", RunID: &run1, Type: domain.TurnItemFileRead, Status: domain.TurnItemStatusCompleted, FileName: "pkg/store.go"},
+		{ID: "i4", RunID: &run2, Type: domain.TurnItemUserMessage, Status: domain.TurnItemStatusCompleted, Text: "Now update the store"},
+		{ID: "i5", RunID: &run2, Type: domain.TurnItemAssistantMessage, Status: domain.TurnItemStatusCompleted, Text: "Store updated"},
 	}
-	fb.threads["thr_1"].Plans = []domain.PlanArtifact{
-		{ID: "pln_1", ThreadID: "thr_1", Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusActive, Markdown: "# Step 1\nUpdate store layer"},
-	}
+	thread.Checkpoints = []domain.Checkpoint{{
+		ID: "chk_2", ThreadID: "thr_1", RunID: &run2, OrdinalWithinScope: 2, Status: domain.CheckpointStatusReady,
+		FilesTotal: &domain.CheckpointFileTotals{Count: 1, Additions: 4, Deletions: 1},
+	}}
 
-	m := bootModel(t, fb, 140, 36)
+	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
+	assertScreen(t, m, []string{"Explored: 2 reads", "Switched to Codex"}, []string{"pkg/engine.go"})
 
-	view := screen(m)
-	if !strings.Contains(view, "Worked for") || !strings.Contains(view, "2 steps") || !strings.Contains(view, "failed") {
-		t.Errorf("expected folded 2-step work group with failure highlight, got view without expected summary")
-	}
-	if !strings.Contains(view, "Switched to codex") {
-		t.Errorf("expected lifecycle divider when provider/model changes across runs")
-	}
-	if strings.Contains(view, "FAIL pkg/foo") {
-		t.Errorf("expected folded work group output hidden until expanded")
-	}
+	m = clickOn(t, m, "Explored: 2 reads")
+	assertScreen(t, m, []string{"Read pkg/engine.go", "Read pkg/store.go"}, nil)
 
-	m = clickOn(t, m, "2 steps")
-	if !strings.Contains(screen(m), "FAIL pkg/foo") {
-		t.Errorf("expected a click on the work group to expand it:\n%s", screen(m))
+	m = clickOn(t, m, "1 file +4 -1")
+	if m.diff == nil {
+		t.Fatalf("expected the turn diff to open:\n%s", screen(m))
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = clickOn(t, m, "Plan the refactor")
+	assertScreen(t, m, []string{"Revert to here", "Fork from here", "first message"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = clickOn(t, m, "Now update the store")
+	m = clickOn(t, m, "Fork from here")
+	want := domain.ThreadForkSourcePoint{Type: "run", RunID: run1}
+	if len(fb.forkInputs) != 1 || fb.forkInputs[0].SourcePoint != want {
+		t.Fatalf("expected a fork that stops before the clicked prompt, got %+v", fb.forkInputs)
+	}
+	if m.ActiveThreadID() == "thr_1" || m.composer.Value() != "Now update the store" {
+		t.Fatalf("expected the fork to open with the prompt ready to edit, got thread %q and %q", m.ActiveThreadID(), m.composer.Value())
 	}
 }
 

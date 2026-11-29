@@ -50,6 +50,7 @@ type (
 		err      error
 	}
 	threadForkedMsg struct {
+		prompt     string
 		projection domain.ThreadProjection
 		err        error
 	}
@@ -159,12 +160,12 @@ func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
 	}
 }
 
-func (m Model) forkThreadCmd(input ForkThreadInput) tea.Cmd {
+func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.ForkThread(ctx, input)
-		return threadForkedMsg{projection: proj, err: err}
+		return threadForkedMsg{projection: proj, prompt: prompt, err: err}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
+	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
 const (
@@ -32,7 +33,7 @@ func requestItem(projection *domain.ThreadProjection, id *domain.TurnItemID) *do
 	if id == nil {
 		return nil
 	}
-	items := transcriptTurnItems(projection)
+	items := transcript.Items(*projection)
 	i := slices.IndexFunc(items, func(item domain.TurnItem) bool { return item.ID == *id })
 	if i < 0 {
 		return nil
@@ -52,7 +53,7 @@ func (m Model) readyPlan() (string, string, bool) {
 	latest := func(run *domain.RunID) bool { return run != nil && *run == *shell.LatestRunID }
 	for _, plan := range slices.Backward(p.Plans) {
 		open := plan.Status == domain.PlanStatusDraft || plan.Status == domain.PlanStatusActive
-		markdown := extractPlanMarkdown(plan.Markdown, plan.Steps, plan.Explanation)
+		markdown := transcript.PlanMarkdown(plan.Markdown, plan.Steps, plan.Explanation)
 		if plan.Kind == domain.PlanKindProposedPlan && open && latest(plan.RunID) && markdown != "" {
 			return string(plan.ID), markdown, true
 		}
@@ -62,8 +63,8 @@ func (m Model) readyPlan() (string, string, bool) {
 	}) {
 		return "", "", false
 	}
-	for _, item := range slices.Backward(transcriptTurnItems(p)) {
-		markdown := extractPlanMarkdown(item.Markdown, item.Steps, item.Explanation)
+	for _, item := range slices.Backward(transcript.Items(*p)) {
+		markdown := transcript.PlanMarkdown(item.Markdown, item.Steps, item.Explanation)
 		if item.Type == domain.TurnItemProposedPlan && item.Status != domain.TurnItemStatusCancelled && latest(item.RunID) && markdown != "" {
 			return string(item.ID), markdown, true
 		}

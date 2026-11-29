@@ -224,8 +224,16 @@ func (m Model) modeColor(mode domain.InteractionMode) color.Color {
 	return m.theme.Palette.Build
 }
 
+func (m Model) animating() bool {
+	listing := slices.ContainsFunc(m.dialogs, func(d dialog.Dialog[intent]) bool {
+		_, ok := d.(listDialog)
+		return ok
+	})
+	return m.activeRunInProgress() || listing && slices.ContainsFunc(m.threads, isWorkingThread)
+}
+
 func (m Model) syncScanner() (Model, tea.Cmd) {
-	if m.scanning || !m.activeRunInProgress() {
+	if m.scanning || !m.animating() {
 		return m, nil
 	}
 	m.scanning = true

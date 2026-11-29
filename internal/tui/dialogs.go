@@ -99,26 +99,6 @@ func (m Model) refreshDialogs() Model {
 	return m
 }
 
-func (m Model) spinnerNeeded() bool {
-	listing := slices.ContainsFunc(m.dialogs, func(d dialog.Dialog[intent]) bool {
-		_, ok := d.(listDialog)
-		return ok
-	})
-	return m.timeline.HasActiveRun() || listing && slices.ContainsFunc(m.threads, isWorkingThread)
-}
-
-func (m Model) syncSpinner() (Model, tea.Cmd) {
-	needed := m.spinnerNeeded()
-	if needed == m.spinnerActive {
-		return m, nil
-	}
-	m.spinnerActive = needed
-	if !needed {
-		return m, nil
-	}
-	return m, m.timeline.SpinnerTick()
-}
-
 func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	top := len(m.dialogs) - 1
 	next, cmd, result := m.dialogs[top].Update(msg, m.screenSize())

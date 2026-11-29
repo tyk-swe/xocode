@@ -90,7 +90,7 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.activeProj = nil
 	m.editingQueuedRunID = ""
 	m.diff, m.commits = nil, nil
-	m.timeline.SetProjection(nil)
+	m.timeline = m.timeline.Clear()
 	m.composer = m.composer.SeedHistory(nil)
 	m.drafts++
 	m.resetDraftStateForProject(preservedProjectID)

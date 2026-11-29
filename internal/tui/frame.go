@@ -92,7 +92,7 @@ func (m *Model) recalculateLayout() {
 	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
 	m.timelineRect = paneRect{x: margin, y: top, w: cw, h: max(cy-queueH-top, 0)}
-	m.timeline.SetSize(cw, m.timelineRect.h)
+	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
 }
 
 func (r paneRect) draw(canvas *lipgloss.Canvas, content string, bg color.Color) {
@@ -135,11 +135,11 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 			footer.draw(buf, m.homeFooter(footer.w), nil)
 		}
 	} else {
-		transcript := m.theme.Muted.Render("Loading thread…")
+		body := m.theme.Muted.Render("Loading thread…")
 		if m.activeProj != nil {
-			transcript = m.timeline.View()
+			body = m.timeline.View(m.scanFrame / 2)
 		}
-		m.timelineRect.draw(buf, transcript, nil)
+		m.timelineRect.draw(buf, body, nil)
 		if queued := m.queuedRuns(); len(queued) > 0 {
 			m.queueRect.draw(buf, m.queuedRow(m.queueRect.w, queued), m.theme.Palette.Panel)
 		}

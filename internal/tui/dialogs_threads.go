@@ -8,10 +8,10 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 const (
@@ -207,7 +207,7 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 	case thread.PendingRuntimeRequest != nil:
 		item.Marker, item.MarkerColor = "!", palette.Warning
 	case isWorkingThread(thread):
-		item.Marker, item.MarkerColor = ansi.Strip(m.timeline.spinner.View()), palette.Build
+		item.Marker, item.MarkerColor = ui.SpinnerFrame(m.scanFrame/2), palette.Build
 	case m.unread[thread.ID] && thread.HasUnseenFailure:
 		item.Marker, item.MarkerColor = "●", palette.Error
 	case m.unread[thread.ID]:

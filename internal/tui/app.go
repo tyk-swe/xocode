@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -23,6 +22,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
+	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
 type toastKind int
@@ -88,7 +88,6 @@ type Model struct {
 	loadingThread       bool
 	discoveringModels   bool
 	subscriptionStarted bool
-	spinnerActive       bool
 	scanning            bool
 	scanFrame           int
 	drafts              int
@@ -127,7 +126,7 @@ type Model struct {
 	homeDir         string
 
 	// Child pane & overlay models
-	timeline timelineModel
+	timeline transcript.Model
 	composer composer.Model
 	diff     *diffScreen
 	commits  []checkpoint.GitCommitSummary
@@ -171,7 +170,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		width:             120,
 		height:            36,
 		discoveringModels: backend != nil,
-		timeline:          newTimelineModel(theme),
+		timeline:          transcript.New(theme.Palette),
 		composer:          composer.New(theme.Palette),
 		after:             afterDelay,
 		now:               time.Now,
@@ -242,9 +241,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	}
 	updated, prompt := updated.syncPrompt()
-	updated, spin := updated.refreshDialogs().syncSpinner()
-	updated, scan := updated.syncScanner()
-	return updated, tea.Batch(cmd, prompt, spin, scan)
+	updated, scan := updated.refreshDialogs().syncScanner()
+	return updated, tea.Batch(cmd, prompt, scan)
 }
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -271,13 +269,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.id == m.toastID {
 			m.toastText = ""
 			m.recalculateLayout()
-		}
-		return m, nil
-
-	case spinner.TickMsg:
-		if m.spinnerNeeded() {
-			cmd := m.timeline.UpdateSpinner(msg)
-			return m, cmd
 		}
 		return m, nil
 
@@ -315,7 +306,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
 		m.recalculateLayout()
-		return m, nil
+		return m.syncTranscript(), nil
 
 	case modelsDiscoveredMsg:
 		m.discoveringModels = false
@@ -324,7 +315,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDraftProviderDefaults()
 			m.recalculateLayout()
 		}
-		return m, nil
+		return m.syncTranscript(), nil
 
 	case threadLoadedMsg:
 		if msg.threadID != m.activeThreadID || m.activeThreadID == "" {
@@ -355,6 +346,10 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection)
+		if msg.prompt != "" {
+			m.composer = m.composer.StashDraft()
+			m = m.withComposer(m.composer.SetValue(msg.prompt))
+		}
 		return m, tea.Batch(toastCmd, projCmd)
 
 	case threadMutatedMsg:
@@ -490,7 +485,7 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 	m.upsertThread(domain.BuildThreadShell(proj), false)
 	m.markSeen(proj.Thread.ID)
 
-	m.timeline.SetProjection(m.activeProj)
+	m = m.syncTranscript()
 	if threadChanged {
 		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 		m.git, m.modified = gitState{}, modifiedFiles{}
@@ -616,7 +611,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 			m.prompt = m.prompt.Scroll(delta, m.promptSize(m.composerRect.w))
 		case m.timelineRect.contains(mouse.X, mouse.Y):
-			return m, m.timeline.UpdateViewport(msg)
+			timeline, cmd := m.timeline.Scroll(msg)
+			m.timeline = timeline
+			return m, cmd
 		}
 		return m, nil
 	}
@@ -636,9 +633,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case m.statusRect.contains(mouse.X, mouse.Y):
 		return m.clickStatus(mouse.X)
 	case m.timelineRect.contains(mouse.X, mouse.Y):
-		if source, open := m.timeline.Click(mouse.Y - m.timelineRect.y); open {
-			return m.showDiff(source)
-		}
+		return m.clickTranscript(mouse.Y - m.timelineRect.y)
 	}
 	return m, nil
 }
@@ -731,7 +726,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	if id != m.activeThreadID {
 		m.activeProj = nil
 		m.diff, m.commits = nil, nil
-		m.timeline.SetProjection(nil)
+		m.timeline = m.timeline.Clear()
 		m.git, m.modified = gitState{}, modifiedFiles{}
 		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 		m.composer = m.composer.StashDraft()

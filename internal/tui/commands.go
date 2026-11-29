@@ -143,7 +143,7 @@ var paneHelp = []struct {
 	rows  [][2]string
 }{
 	{title: "Transcript and context", rows: [][2]string{
-		{"click", "Expand work and plans, or open a turn diff"},
+		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
 		{"←→, enter on a prompt", "Choose an answer and confirm it"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
@@ -199,19 +199,19 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.cycleEffort()
 
 	case keymap.ScrollPageUp:
-		m.timeline.PageUp()
+		m.timeline = m.timeline.PageUp()
 		return m, nil
 
 	case keymap.ScrollPageDown:
-		m.timeline.PageDown()
+		m.timeline = m.timeline.PageDown()
 		return m, nil
 
 	case keymap.ScrollTop:
-		m.timeline.ScrollToTop()
+		m.timeline = m.timeline.Top()
 		return m, nil
 
 	case keymap.ScrollBottom:
-		m.timeline.ScrollToBottom()
+		m.timeline = m.timeline.Bottom()
 		return m, nil
 
 	case keymap.SpeedSet:
@@ -266,7 +266,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			SourceThreadID: m.activeThreadID,
 			SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 			Title:          sc.Raw,
-		})
+		}, "")
 
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {
@@ -302,10 +302,12 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.revertTurn(turns[len(turns)-1].Ordinal)
 
 	case keymap.TranscriptExpand:
-		if m.timeline.ToggleExpandTools() {
-			return m, m.setToast(toastInfo, "Expanded work groups and tool outputs")
+		timeline, open := m.timeline.ToggleAll()
+		m.timeline = timeline
+		if open {
+			return m, m.setToast(toastInfo, "Expanded details")
 		}
-		return m, m.setToast(toastInfo, "Collapsed work groups and tool outputs")
+		return m, m.setToast(toastInfo, "Collapsed details")
 
 	case keymap.SidebarToggle:
 		m = m.toggleSidebar()
