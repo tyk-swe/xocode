@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -447,7 +447,20 @@ func (m *newThreadModal) isTextField(f newThreadField) bool {
 	return f == ntFieldTitle || f == ntFieldBranch || f == ntFieldBaseRef
 }
 
-func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, cancel bool, cmd tea.Cmd) {
+func (m *newThreadModal) updateTextField(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch m.focusIdx {
+	case ntFieldTitle:
+		m.titleInput, cmd = m.titleInput.Update(msg)
+	case ntFieldBranch:
+		m.branchInput, cmd = m.branchInput.Update(msg)
+	case ntFieldBaseRef:
+		m.baseRefInput, cmd = m.baseRefInput.Update(msg)
+	}
+	return cmd
+}
+
+func (m *newThreadModal) Update(msg tea.KeyPressMsg) (submit *CreateThreadInput, cancel bool, cmd tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		return nil, true, nil
@@ -466,22 +479,17 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 		return &in, false, nil
 	}
 
+	if m.isTextField(m.focusIdx) {
+		return nil, false, m.updateTextField(msg)
+	}
+
 	switch m.focusIdx {
-	case ntFieldTitle:
-		m.titleInput, cmd = m.titleInput.Update(msg)
-		return nil, false, cmd
-	case ntFieldBranch:
-		m.branchInput, cmd = m.branchInput.Update(msg)
-		return nil, false, cmd
-	case ntFieldBaseRef:
-		m.baseRefInput, cmd = m.baseRefInput.Update(msg)
-		return nil, false, cmd
 	case ntFieldProject:
 		if len(m.projects) > 0 {
 			switch msg.String() {
 			case "left", "h":
 				m.projectIdx = (m.projectIdx + len(m.projects) - 1) % len(m.projects)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.projectIdx = (m.projectIdx + 1) % len(m.projects)
 			}
 		}
@@ -491,7 +499,7 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			case "left", "h":
 				m.providerIdx = (m.providerIdx + len(m.providers) - 1) % len(m.providers)
 				m.syncProviderDefaults()
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.providerIdx = (m.providerIdx + 1) % len(m.providers)
 				m.syncProviderDefaults()
 			}
@@ -503,7 +511,7 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			case "left", "h":
 				m.modelIdx = (m.modelIdx + len(models) - 1) % len(models)
 				m.syncModelOptionDefaults(nil)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.modelIdx = (m.modelIdx + 1) % len(models)
 				m.syncModelOptionDefaults(nil)
 			}
@@ -513,7 +521,7 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			switch msg.String() {
 			case "left", "h":
 				m.effortIdx = (m.effortIdx + len(opt.Choices) - 1) % len(opt.Choices)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.effortIdx = (m.effortIdx + 1) % len(opt.Choices)
 			}
 		}
@@ -523,7 +531,7 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			switch msg.String() {
 			case "left", "h":
 				m.speedIdx = (m.speedIdx + len(segs) - 1) % len(segs)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.speedIdx = (m.speedIdx + 1) % len(segs)
 			}
 		}
@@ -533,7 +541,7 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			switch msg.String() {
 			case "left", "h":
 				m.runtimeModeIdx = (m.runtimeModeIdx + len(modes) - 1) % len(modes)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.runtimeModeIdx = (m.runtimeModeIdx + 1) % len(modes)
 			}
 		}
@@ -543,17 +551,17 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			switch msg.String() {
 			case "left", "h":
 				m.interactionModeIdx = (m.interactionModeIdx + len(modes) - 1) % len(modes)
-			case "right", "l", " ":
+			case "right", "l", "space":
 				m.interactionModeIdx = (m.interactionModeIdx + 1) % len(modes)
 			}
 		}
 	case ntFieldWorktree:
 		switch msg.String() {
-		case "left", "right", "h", "l", " ", "w":
+		case "left", "right", "h", "l", "space", "w":
 			m.useWorktree = !m.useWorktree
 		}
 	case ntFieldSubmit:
-		if msg.String() == " " {
+		if msg.String() == "space" {
 			in := m.buildInput()
 			return &in, false, nil
 		}
@@ -629,9 +637,9 @@ func (m newThreadModal) View(maxWidth, maxHeight int) string {
 	}
 	innerW := max(boxW-6, 20)
 	inputW := max(innerW-16, 10)
-	m.titleInput.Width = inputW
-	m.branchInput.Width = inputW
-	m.baseRefInput.Width = inputW
+	m.titleInput.SetWidth(inputW)
+	m.branchInput.SetWidth(inputW)
+	m.baseRefInput.SetWidth(inputW)
 
 	projLabel := "(none)"
 	if len(m.projects) > 0 {
@@ -721,7 +729,7 @@ func (m newThreadModal) View(maxWidth, maxHeight int) string {
 		m.theme.Subtle.Render(truncateString("Tab/↑/↓ move · ←/→/Space change · Enter next/create · Ctrl+Enter create · Esc cancel", innerW)),
 	)
 
-	rendered := m.theme.ModalBox.Padding(0, 1).Width(max(boxW-2, 16)).Render(strings.Join(rows, "\n"))
+	rendered := m.theme.ModalBox.Padding(0, 1).Width(max(boxW, 18)).Render(strings.Join(rows, "\n"))
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 
@@ -757,7 +765,7 @@ type rollbackModal struct {
 	choice             rollbackChoice
 }
 
-func (r *rollbackModal) Update(msg tea.KeyMsg) (*rollbackModalResult, bool) {
+func (r *rollbackModal) Update(msg tea.KeyPressMsg) (*rollbackModalResult, bool) {
 	if !r.canRollback {
 		switch msg.String() {
 		case "esc", "q", "enter", "n":
@@ -841,7 +849,7 @@ func (r rollbackModal) View(maxWidth, maxHeight int) string {
 
 	if !r.canRollback {
 		lines = append(lines,
-			r.theme.ErrorCard.Width(innerW).Render(wrapTextPreserveIndent("Provider does not support conversation rollback. Coordinated rollback is blocked before modifying workspace files.", max(innerW-4, 12))),
+			r.theme.ErrorCard.Width(innerW+r.theme.ErrorCard.GetHorizontalBorderSize()).Render(wrapTextPreserveIndent("Provider does not support conversation rollback. Coordinated rollback is blocked before modifying workspace files.", max(innerW-4, 12))),
 			"",
 			r.theme.Subtle.Render("Press Esc or Enter to close"),
 		)
@@ -881,7 +889,7 @@ func (r rollbackModal) View(maxWidth, maxHeight int) string {
 			r.theme.Subtle.Render(truncateString("↑/↓/Tab select · Enter confirm · Esc cancel", innerW)),
 		)
 	}
-	rendered := r.theme.ModalBox.Padding(0, 1).Width(max(boxW-2, 16)).Render(strings.Join(lines, "\n"))
+	rendered := r.theme.ModalBox.Padding(0, 1).Width(max(boxW, 18)).Render(strings.Join(lines, "\n"))
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 
@@ -909,7 +917,7 @@ func (m *renameThreadModal) Open(threadID domain.ThreadID, currentTitle string) 
 	return m.input.Focus()
 }
 
-func (m *renameThreadModal) Update(msg tea.KeyMsg) (newTitle string, submitted bool, closed bool, cmd tea.Cmd) {
+func (m *renameThreadModal) Update(msg tea.KeyPressMsg) (newTitle string, submitted bool, closed bool, cmd tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.input.Blur()
@@ -933,7 +941,7 @@ func (m renameThreadModal) View(maxWidth, maxHeight int) string {
 		boxW = max(maxWidth, 20)
 	}
 	innerW := max(boxW-6, 18)
-	m.input.Width = max(innerW-2, 10)
+	m.input.SetWidth(max(innerW-2, 10))
 
 	lines := []string{
 		m.theme.ModalTitle.Render("RENAME THREAD"),
@@ -942,7 +950,7 @@ func (m renameThreadModal) View(maxWidth, maxHeight int) string {
 		"",
 		m.theme.Subtle.Render(truncateString("Enter save · Esc cancel", innerW)),
 	}
-	rendered := m.theme.ModalBox.Padding(0, 1).Width(max(boxW-2, 16)).Render(strings.Join(lines, "\n"))
+	rendered := m.theme.ModalBox.Padding(0, 1).Width(max(boxW, 18)).Render(strings.Join(lines, "\n"))
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 
@@ -952,7 +960,7 @@ type deleteConfirmModal struct {
 	threadTitle string
 }
 
-func (d deleteConfirmModal) Update(msg tea.KeyMsg) (confirmed bool, closed bool) {
+func (d deleteConfirmModal) Update(msg tea.KeyPressMsg) (confirmed bool, closed bool) {
 	switch msg.String() {
 	case "esc", "n", "q":
 		return false, true
@@ -981,7 +989,7 @@ func (d deleteConfirmModal) View(maxWidth, maxHeight int) string {
 		"",
 		truncateString(d.theme.OptionDanger.Render("[Enter / y] Delete")+"  "+d.theme.OptionNormal.Render("[Esc / n] Cancel"), innerW),
 	}
-	rendered := d.theme.ModalBox.Padding(0, 1).Width(max(boxW-2, 16)).Render(strings.Join(lines, "\n"))
+	rendered := d.theme.ModalBox.Padding(0, 1).Width(max(boxW, 18)).Render(strings.Join(lines, "\n"))
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 
@@ -993,7 +1001,7 @@ type helpModal struct {
 }
 
 func newHelpModal(theme Theme) helpModal {
-	vp := viewport.New(60, 16)
+	vp := viewport.New(viewport.WithWidth(60), viewport.WithHeight(16))
 	vp.MouseWheelEnabled = true
 	return helpModal{
 		theme:    theme,
@@ -1020,12 +1028,12 @@ func (h *helpModal) Resize(maxWidth, maxHeight int) {
 
 	innerW := max(boxW-6, 18)
 	vpH := max(boxH-6, 3)
-	h.viewport.Width = innerW
-	h.viewport.Height = vpH
+	h.viewport.SetWidth(innerW)
+	h.viewport.SetHeight(vpH)
 	h.viewport.SetContent(h.buildContent(innerW))
 }
 
-func (h *helpModal) Update(msg tea.KeyMsg) (closed bool, cmd tea.Cmd) {
+func (h *helpModal) Update(msg tea.KeyPressMsg) (closed bool, cmd tea.Cmd) {
 	switch msg.String() {
 	case "esc", "?", "q", "enter":
 		return true, nil
@@ -1105,7 +1113,7 @@ func (h helpModal) View(maxWidth, maxHeight int) string {
 	)
 	footer := h.theme.Subtle.Render(truncateString("↑/↓/PgUp/PgDn scroll · Esc or ? close", innerW))
 	body := strings.Join([]string{header, "", h.viewport.View(), "", footer}, "\n")
-	rendered := h.theme.ModalBox.Padding(0, 1).Width(max(h.width-2, 16)).Render(body)
+	rendered := h.theme.ModalBox.Padding(0, 1).Width(max(h.width, 18)).Render(body)
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 

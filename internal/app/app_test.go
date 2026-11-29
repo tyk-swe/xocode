@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -369,11 +370,11 @@ doneWaiting:
 	if !m.IsDraftMode() || m.ActiveThreadID() != "" {
 		t.Fatal("expected Home on launch with a saved thread")
 	}
-	inbox, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
-	if !strings.Contains(inbox.View(), createdProj.Thread.Title) {
+	inbox, _ := m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	if !strings.Contains(ansi.Strip(inbox.View().Content), createdProj.Thread.Title) {
 		t.Fatal("created thread is missing from the inbox")
 	}
-	selected, load := inbox.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	selected, load := inbox.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = selected.(tui.Model)
 	runBatch(load)
 
@@ -381,7 +382,7 @@ doneWaiting:
 		t.Fatalf("expected TUI model to select thread %s, got %s", createdProj.Thread.ID, m.ActiveThreadID())
 	}
 
-	view := m.View()
+	view := ansi.Strip(m.View().Content)
 	if !strings.Contains(view, createdProj.Thread.Title) || !strings.Contains(view, "real App backend!") {
 		t.Fatalf("expected thread title and assistant reply, got:\n%s", view)
 	}

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -344,7 +344,7 @@ func (m modelPickerModel) activeRunBlocksSwitch() bool {
 	return m.initialProvider != "" && prov.InstanceID != m.initialProvider
 }
 
-func (m modelPickerModel) Update(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m modelPickerModel) Update(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	key := msg.String()
 	m.statusNotice = ""
 
@@ -392,12 +392,12 @@ func (m modelPickerModel) Update(msg tea.KeyMsg) (modelPickerModel, modelPickerA
 func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (modelPickerModel, modelPickerAction) {
 	layout := m.computeLayout(screenW, screenH)
 
-	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+	if isVerticalWheel(msg) {
 		delta := 1
-		if msg.Button == tea.MouseButtonWheelUp {
+		if msg.Mouse().Button == tea.MouseWheelUp {
 			delta = -1
 		}
-		if layout.modelListRect.contains(msg.X, msg.Y) {
+		if layout.modelListRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			rows := m.visibleModelRows()
 			if len(rows) > 0 {
 				m.focus = pickerFocusModels
@@ -406,7 +406,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 			}
 			return m, modelPickerAction{}
 		}
-		if layout.traitListRect.contains(msg.X, msg.Y) {
+		if layout.traitListRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			rows := m.traitRows()
 			if len(rows) > 0 {
 				m.focus = pickerFocusEffort
@@ -420,30 +420,30 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 		return m, modelPickerAction{}
 	}
 
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+	if !isLeftClick(msg) {
 		return m, modelPickerAction{}
 	}
 
 	m.statusNotice = ""
 
-	if !layout.modalRect.contains(msg.X, msg.Y) {
+	if !layout.modalRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 		return m, modelPickerAction{Closed: true}
 	}
 
-	if layout.refreshRect.contains(msg.X, msg.Y) {
+	if layout.refreshRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 		m.discovering = true
 		return m, modelPickerAction{RefreshRequested: true}
 	}
-	if layout.cancelRect.contains(msg.X, msg.Y) {
+	if layout.cancelRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 		return m, modelPickerAction{Closed: true}
 	}
-	if layout.applyRect.contains(msg.X, msg.Y) {
+	if layout.applyRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 		m = m.commitFocusedTraitIfApplicable()
 		return m.confirm()
 	}
 
 	for _, hit := range layout.providerRects {
-		if hit.rect.contains(msg.X, msg.Y) {
+		if hit.rect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			if hit.idx != m.providerIdx && hit.idx >= 0 && hit.idx < len(m.providers) {
 				m.providerIdx = hit.idx
 				m.onProviderSwitched()
@@ -454,7 +454,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 	}
 
 	for _, hit := range layout.modelRects {
-		if hit.rect.contains(msg.X, msg.Y) {
+		if hit.rect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			rows := m.visibleModelRows()
 			if hit.idx < 0 || hit.idx >= len(rows) {
 				return m, modelPickerAction{}
@@ -477,7 +477,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 	}
 
 	for _, hit := range layout.traitRects {
-		if hit.rect.contains(msg.X, msg.Y) {
+		if hit.rect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			rows := m.traitRows()
 			if hit.idx < 0 || hit.idx >= len(rows) {
 				return m, modelPickerAction{}
@@ -490,7 +490,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 	}
 
 	for _, hit := range layout.speedRects {
-		if hit.rect.contains(msg.X, msg.Y) {
+		if hit.rect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			segs := m.speedSegments()
 			if hit.idx < 0 || hit.idx >= len(segs) {
 				return m, modelPickerAction{}
@@ -502,7 +502,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 	}
 
 	for _, hit := range layout.permRects {
-		if hit.rect.contains(msg.X, msg.Y) {
+		if hit.rect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			if hit.idx < 0 || hit.idx >= len(permissionModeSpecs) {
 				return m, modelPickerAction{}
 			}
@@ -521,7 +521,7 @@ func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (m
 	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateProviders(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m modelPickerModel) updateProviders(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	switch msg.String() {
 	case "left", "h", "up", "k", "ctrl+p":
 		if len(m.providers) > 1 && m.providerIdx > 0 {
@@ -539,7 +539,7 @@ func (m modelPickerModel) updateProviders(msg tea.KeyMsg) (modelPickerModel, mod
 	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m modelPickerModel) updateModels(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	rows := m.visibleModelRows()
 	switch msg.String() {
 	case "up", "ctrl+p":
@@ -590,7 +590,7 @@ func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, modelP
 			}
 		}
 		return m.confirm()
-	case " ":
+	case "space":
 		if len(rows) > 0 {
 			row := rows[clampInt(m.modelCursor, 0, len(rows)-1)]
 			if row.kind == modelRowLegacyToggle {
@@ -605,21 +605,28 @@ func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, modelP
 		return m, modelPickerAction{}
 	}
 
-	if msg.Type == tea.KeyRunes && !msg.Alt {
-		text := filterPrintable(string(msg.Runes))
-		if text == "" {
-			return m, modelPickerAction{}
-		}
-		if text == "/" && m.searchQuery == "" {
-			return m, modelPickerAction{}
-		}
-		m.searchQuery += text
-		m.onSearchChanged()
+	if !msg.Mod.Contains(tea.ModAlt) {
+		m.appendSearch(msg.Text)
 	}
 	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m *modelPickerModel) paste(text string) {
+	if m.focus == pickerFocusModels {
+		m.appendSearch(text)
+	}
+}
+
+func (m *modelPickerModel) appendSearch(raw string) {
+	text := filterPrintable(raw)
+	if text == "" || (text == "/" && m.searchQuery == "") {
+		return
+	}
+	m.searchQuery += text
+	m.onSearchChanged()
+}
+
+func (m modelPickerModel) updateEffort(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	rows := m.traitRows()
 	if len(rows) == 0 {
 		if msg.String() == "enter" {
@@ -648,7 +655,7 @@ func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, modelP
 				m = m.applyTraitAtCursor(rows)
 			}
 		}
-	case " ":
+	case "space":
 		m = m.applyTraitAtCursor(rows)
 	case "left", "h":
 		m = m.commitFocusedTraitIfApplicable()
@@ -667,7 +674,7 @@ func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, modelP
 	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m modelPickerModel) updateSpeed(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	segs := m.speedSegments()
 	if len(segs) == 0 {
 		if msg.String() == "enter" {
@@ -686,7 +693,7 @@ func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, modelPi
 		if curIdx < len(segs)-1 {
 			m = m.applySpeedSegment(segs[curIdx+1])
 		}
-	case " ":
+	case "space":
 		nextIdx := (curIdx + 1) % len(segs)
 		m = m.applySpeedSegment(segs[nextIdx])
 	case "up", "k":
@@ -703,7 +710,7 @@ func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, modelPi
 	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
+func (m modelPickerModel) updatePermissions(msg tea.KeyPressMsg) (modelPickerModel, modelPickerAction) {
 	switch msg.String() {
 	case "left", "h":
 		if m.permCursor > 0 {
@@ -715,7 +722,7 @@ func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, m
 			m.permCursor++
 			m.applyFocusedPermissionIfSupported()
 		}
-	case " ":
+	case "space":
 		m.permCursor = (m.permCursor + 1) % len(permissionModeSpecs)
 		m.applyFocusedPermissionIfSupported()
 	case "up", "k":

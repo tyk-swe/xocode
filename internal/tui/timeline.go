@@ -7,12 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/aymanbagabas/go-udiff"
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -149,7 +149,7 @@ func (w *runtimeRequestWidget) IsTyping() bool {
 	return w.editingFeedback || w.editingCustom
 }
 
-func (w *runtimeRequestWidget) Update(msg tea.KeyMsg) (requestAction, tea.Cmd) {
+func (w *runtimeRequestWidget) Update(msg tea.KeyPressMsg) (requestAction, tea.Cmd) {
 	if !w.HasPending() {
 		return requestAction{}, nil
 	}
@@ -159,7 +159,20 @@ func (w *runtimeRequestWidget) Update(msg tea.KeyMsg) (requestAction, tea.Cmd) {
 	return w.updateApproval(msg)
 }
 
-func (w *runtimeRequestWidget) updateApproval(msg tea.KeyMsg) (requestAction, tea.Cmd) {
+func (w *runtimeRequestWidget) paste(msg tea.PasteMsg) tea.Cmd {
+	var cmd tea.Cmd
+	switch {
+	case !w.HasPending():
+	case w.editingFeedback:
+		w.feedbackInput, cmd = w.feedbackInput.Update(msg)
+	case w.editingCustom && w.questionIdx < len(w.request.Questions):
+		id := w.request.Questions[w.questionIdx].ID
+		w.customInputs[id], cmd = w.customInputs[id].Update(msg)
+	}
+	return cmd
+}
+
+func (w *runtimeRequestWidget) updateApproval(msg tea.KeyPressMsg) (requestAction, tea.Cmd) {
 	if w.editingFeedback {
 		switch msg.String() {
 		case "esc":
@@ -229,7 +242,7 @@ func (w *runtimeRequestWidget) buildApprovalSubmit() requestAction {
 	}
 }
 
-func (w *runtimeRequestWidget) updateQuestion(msg tea.KeyMsg) (requestAction, tea.Cmd) {
+func (w *runtimeRequestWidget) updateQuestion(msg tea.KeyPressMsg) (requestAction, tea.Cmd) {
 	if len(w.request.Questions) == 0 {
 		if msg.String() == "enter" {
 			return requestAction{
@@ -309,7 +322,7 @@ func (w *runtimeRequestWidget) updateQuestion(msg tea.KeyMsg) (requestAction, te
 				}
 			}
 		}
-	case " ":
+	case "space":
 		cur := w.optionCursors[q.ID]
 		if q.MultiSelect {
 			w.selectedMulti[q.ID][cur] = !w.selectedMulti[q.ID][cur]
@@ -457,7 +470,7 @@ func (w runtimeRequestWidget) viewApproval(innerW int, focused bool) string {
 	lines = append(lines, truncateString(strings.Join(optStrs, " "), innerW))
 
 	if w.editingFeedback || w.feedbackInput.Value() != "" {
-		w.feedbackInput.Width = max(innerW-12, 10)
+		w.feedbackInput.SetWidth(max(innerW-12, 10))
 		lines = append(lines, truncateString(w.feedbackInput.View(), innerW))
 	}
 
@@ -467,7 +480,7 @@ func (w runtimeRequestWidget) viewApproval(innerW int, focused bool) string {
 	}
 	lines = append(lines, w.theme.Subtle.Render(truncateString(hint, innerW)))
 
-	return w.theme.ApprovalCard.Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return w.theme.ApprovalCard.Width(innerW + 4).Render(strings.Join(lines, "\n"))
 }
 
 func (w runtimeRequestWidget) viewQuestion(innerW int, focused bool) string {
@@ -522,7 +535,7 @@ func (w runtimeRequestWidget) viewQuestion(innerW int, focused bool) string {
 
 		if q.AllowCustomAnswer || len(q.Options) == 0 || w.editingCustom {
 			ci := w.customInputs[q.ID]
-			ci.Width = max(innerW-6, 10)
+			ci.SetWidth(max(innerW-6, 10))
 			lines = append(lines, truncateString(ci.View(), innerW))
 		}
 	}
@@ -536,7 +549,7 @@ func (w runtimeRequestWidget) viewQuestion(innerW int, focused bool) string {
 	}
 	lines = append(lines, w.theme.Subtle.Render(truncateString(hint, innerW)))
 
-	return w.theme.QuestionCard.Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return w.theme.QuestionCard.Width(innerW + 4).Render(strings.Join(lines, "\n"))
 }
 
 type timelineEntryKind int
@@ -576,7 +589,7 @@ type timelineModel struct {
 }
 
 func newTimelineModel(theme Theme) timelineModel {
-	vp := viewport.New(60, 20)
+	vp := viewport.New(viewport.WithWidth(60), viewport.WithHeight(20))
 	vp.MouseWheelEnabled = true
 
 	sp := spinner.New()
@@ -685,7 +698,7 @@ func (t *timelineModel) HasActionablePlan() bool {
 	return strings.TrimSpace(t.actionablePlanMD) != ""
 }
 
-func (t *timelineModel) HandleKey(msg tea.KeyMsg) (timelineAction, tea.Cmd) {
+func (t *timelineModel) HandleKey(msg tea.KeyPressMsg) (timelineAction, tea.Cmd) {
 	key := msg.String()
 	switch key {
 	case "g":
@@ -725,7 +738,7 @@ func (t *timelineModel) HandleKey(msg tea.KeyMsg) (timelineAction, tea.Cmd) {
 			}
 			t.refreshContent(false)
 		}
-		t.viewport.LineDown(1)
+		t.viewport.ScrollDown(1)
 		return timelineAction{}, nil
 	case "k":
 		if len(t.entries) > 0 {
@@ -736,7 +749,7 @@ func (t *timelineModel) HandleKey(msg tea.KeyMsg) (timelineAction, tea.Cmd) {
 			}
 			t.refreshContent(false)
 		}
-		t.viewport.LineUp(1)
+		t.viewport.ScrollUp(1)
 		return timelineAction{}, nil
 	case "enter":
 		if t.selectedEntryIdx >= 0 && t.selectedEntryIdx < len(t.entries) {
@@ -779,15 +792,15 @@ func (t *timelineModel) scrollSelectedEntryIntoView() {
 		return
 	}
 	target := t.entries[t.selectedEntryIdx].lineOffset
-	if target < t.viewport.YOffset {
+	if target < t.viewport.YOffset() {
 		t.viewport.SetYOffset(max(target-1, 0))
-	} else if target >= t.viewport.YOffset+t.viewport.Height {
-		t.viewport.SetYOffset(max(target-t.viewport.Height+3, 0))
+	} else if target >= t.viewport.YOffset()+t.viewport.Height() {
+		t.viewport.SetYOffset(max(target-t.viewport.Height()+3, 0))
 	}
 }
 
 func (t *timelineModel) UpdateViewport(msg tea.Msg) tea.Cmd {
-	if km, ok := msg.(tea.KeyMsg); ok {
+	if km, ok := msg.(tea.KeyPressMsg); ok {
 		switch km.String() {
 		case "g":
 			t.viewport.GotoTop()
@@ -803,15 +816,15 @@ func (t *timelineModel) UpdateViewport(msg tea.Msg) tea.Cmd {
 }
 
 func (t *timelineModel) resizeViewport() {
-	t.viewport.Width = t.width
-	t.viewport.Height = t.height
+	t.viewport.SetWidth(t.width)
+	t.viewport.SetHeight(t.height)
 	if t.requestWidget.HasPending() {
-		t.viewport.Height = max(t.height-lipgloss.Height(t.requestWidget.View(t.width, t.requestFocused)), 0)
+		t.viewport.SetHeight(max(t.height-lipgloss.Height(t.requestWidget.View(t.width, t.requestFocused)), 0))
 	}
 }
 
 func (t *timelineModel) refreshContent(scrollToBottom bool) {
-	contentW := max(t.viewport.Width, 1)
+	contentW := max(t.viewport.Width(), 1)
 	content, entries, planMD := t.buildTimelineBody(contentW)
 	t.entries = entries
 	t.actionablePlanMD = planMD
@@ -1056,7 +1069,7 @@ func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry,
 }
 
 func (t timelineModel) renderCenteredHint(headline, subtitle string, contentW int) string {
-	vpH := max(t.viewport.Height, 6)
+	vpH := max(t.viewport.Height(), 6)
 	wrapW := max(contentW-2, 1)
 	headlineLines := strings.Split(wrapTextPreserveIndent(headline, wrapW), "\n")
 	var subLines []string
@@ -1213,7 +1226,7 @@ func (t timelineModel) renderWorkGroup(group []domain.TurnItem, width int, isSel
 }
 
 func renderTimelineCard(style lipgloss.Style, width int, body string) string {
-	return clipLinesToWidth(style.Width(width-style.GetHorizontalBorderSize()).Render(body), width)
+	return clipLinesToWidth(style.Width(width).Render(body), width)
 }
 
 func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) string {
@@ -1579,7 +1592,7 @@ func (t timelineModel) renderSubagentStruct(sub domain.Subagent, width int) stri
 
 func (t timelineModel) View() string {
 	var sections []string
-	if t.viewport.Height > 0 {
+	if t.viewport.Height() > 0 {
 		sections = append(sections, t.viewport.View())
 	}
 	if t.requestWidget.HasPending() {

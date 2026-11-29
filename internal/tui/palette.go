@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -199,7 +199,7 @@ func (p *paletteModel) refilter() {
 	}
 }
 
-func (p *paletteModel) Update(msg tea.KeyMsg) (chosen *paletteItem, closed bool, cmd tea.Cmd) {
+func (p *paletteModel) Update(msg tea.KeyPressMsg) (chosen *paletteItem, closed bool, cmd tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		p.input.Blur()
@@ -234,7 +234,7 @@ func (p paletteModel) View(maxWidth, maxHeight int) string {
 		boxW = max(maxWidth, 20)
 	}
 	innerW := max(boxW-6, 20)
-	p.input.Width = max(innerW-4, 10)
+	p.input.SetWidth(max(innerW-4, 10))
 
 	maxRows := min(max(maxHeight-10, 3), 12)
 	textBudget := max(innerW-2, 8)
@@ -267,7 +267,7 @@ func (p paletteModel) View(maxWidth, maxHeight int) string {
 	}
 
 	lines = append(lines, "", p.theme.Subtle.Render(truncateString("↑/↓ select · Enter run · Esc close", innerW)))
-	rendered := p.theme.ModalBox.Width(max(boxW-2, 16)).Render(strings.Join(lines, "\n"))
+	rendered := p.theme.ModalBox.Width(max(boxW, 18)).Render(strings.Join(lines, "\n"))
 	return clipLinesToWidth(rendered, maxWidth)
 }
 

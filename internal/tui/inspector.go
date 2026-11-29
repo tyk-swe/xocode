@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -99,7 +99,7 @@ type inspectorModel struct {
 
 func newInspectorModel(theme Theme) inspectorModel {
 	newVP := func() viewport.Model {
-		vp := viewport.New(36, 12)
+		vp := viewport.New(viewport.WithWidth(36), viewport.WithHeight(12))
 		vp.MouseWheelEnabled = true
 		return vp
 	}
@@ -303,7 +303,7 @@ func (in *inspectorModel) Click(y int) inspectorAction {
 	return inspectorAction{}
 }
 
-func (in *inspectorModel) Update(msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
+func (in *inspectorModel) Update(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
 	key := msg.String()
 	switch key {
 	case "1", "2", "3", "4":
@@ -361,7 +361,7 @@ func (in *inspectorModel) actionForCurrentDiffSource() inspectorAction {
 	return inspectorAction{}
 }
 
-func (in *inspectorModel) updateDiffTab(msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
+func (in *inspectorModel) updateDiffTab(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
 	switch msg.String() {
 	case "s", "]":
 		in.SetDiffSource((in.diffSource + 1) % diffSourceCount)
@@ -443,7 +443,7 @@ func (in *inspectorModel) updateDiffTab(msg tea.KeyMsg) (inspectorAction, tea.Cm
 	return inspectorAction{}, cmd
 }
 
-func (in *inspectorModel) updateScrollViewport(vp *viewport.Model, msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
+func (in *inspectorModel) updateScrollViewport(vp *viewport.Model, msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
 	switch msg.String() {
 	case "g":
 		vp.GotoTop()
@@ -463,7 +463,7 @@ func (in *inspectorModel) updateScrollViewport(vp *viewport.Model, msg tea.KeyMs
 	return inspectorAction{}, cmd
 }
 
-func (in *inspectorModel) updateWorkflows(msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
+func (in *inspectorModel) updateWorkflows(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
 	if len(in.workflows) == 0 {
 		return in.updateScrollViewport(&in.workflowsViewport, msg)
 	}
@@ -534,14 +534,14 @@ func (in *inspectorModel) resizeViewports() {
 			listRows = min(len(in.commits), in.maxDiffItems()) + 2
 		}
 	}
-	in.diffViewport.Width = innerW
-	in.diffViewport.Height = max(tabVPH-in.sourceRows()-listRows, 1)
-	in.detailsViewport.Width = innerW
-	in.detailsViewport.Height = tabVPH
-	in.subagentsViewport.Width = innerW
-	in.subagentsViewport.Height = tabVPH
-	in.workflowsViewport.Width = innerW
-	in.workflowsViewport.Height = tabVPH
+	in.diffViewport.SetWidth(innerW)
+	in.diffViewport.SetHeight(max(tabVPH-in.sourceRows()-listRows, 1))
+	in.detailsViewport.SetWidth(innerW)
+	in.detailsViewport.SetHeight(tabVPH)
+	in.subagentsViewport.SetWidth(innerW)
+	in.subagentsViewport.SetHeight(tabVPH)
+	in.workflowsViewport.SetWidth(innerW)
+	in.workflowsViewport.SetHeight(tabVPH)
 }
 
 func (in *inspectorModel) refreshAllContents() {
@@ -552,12 +552,12 @@ func (in *inspectorModel) refreshAllContents() {
 }
 
 func (in *inspectorModel) refreshDiffContent() {
-	w := max(in.diffViewport.Width-1, 8)
+	w := max(in.diffViewport.Width()-1, 8)
 	switch {
 	case in.diffLoading:
 		in.diffViewport.SetContent(in.theme.Muted.Render("Loading diff..."))
 	case in.diffErr != "":
-		in.diffViewport.SetContent(in.theme.ErrorCard.Width(w).Render(wrapTextPreserveIndent(in.diffErr, max(w-4, 8))))
+		in.diffViewport.SetContent(in.theme.ErrorCard.Width(w + in.theme.ErrorCard.GetHorizontalBorderSize()).Render(wrapTextPreserveIndent(in.diffErr, max(w-4, 8))))
 	case in.diffResult == nil:
 		in.diffViewport.SetContent(in.theme.Subtle.Render("Press Enter to load diff · s to switch source · z to maximize."))
 	default:
@@ -589,17 +589,17 @@ func (in *inspectorModel) refreshDiffContent() {
 }
 
 func (in *inspectorModel) refreshDetailsContent() {
-	w := max(in.detailsViewport.Width-1, 8)
+	w := max(in.detailsViewport.Width()-1, 8)
 	in.detailsViewport.SetContent(in.buildDetailsBody(w))
 }
 
 func (in *inspectorModel) refreshSubagentsContent() {
-	w := max(in.subagentsViewport.Width-1, 8)
+	w := max(in.subagentsViewport.Width()-1, 8)
 	in.subagentsViewport.SetContent(in.buildSubagentsBody(w))
 }
 
 func (in *inspectorModel) refreshWorkflowsContent() {
-	w := max(in.workflowsViewport.Width-1, 8)
+	w := max(in.workflowsViewport.Width()-1, 8)
 	in.workflowsViewport.SetContent(in.buildWorkflowsBody(w))
 }
 

@@ -1,60 +1,18 @@
 package tui
 
 import (
-	"io"
+	"bytes"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
-
-func newTrueColorTheme() Theme {
-	r := lipgloss.NewRenderer(io.Discard)
-	r.SetColorProfile(termenv.TrueColor)
-	base := DefaultTheme()
-
-	bind := func(s lipgloss.Style) lipgloss.Style {
-		return s.Renderer(r)
-	}
-
-	base.PaneTitle = bind(base.PaneTitle)
-	base.TabActive = bind(base.TabActive)
-	base.TabInactive = bind(base.TabInactive)
-	base.PillApproval = bind(base.PillApproval)
-	base.PillInput = bind(base.PillInput)
-	base.PillWorking = bind(base.PillWorking)
-	base.PillFailed = bind(base.PillFailed)
-	base.PillPlanReady = bind(base.PillPlanReady)
-	base.PillDone = bind(base.PillDone)
-	base.PillWorktree = bind(base.PillWorktree)
-	base.Muted = bind(base.Muted)
-	base.Subtle = bind(base.Subtle)
-	base.DiffAdd = bind(base.DiffAdd)
-	base.MdH1 = bind(base.MdH1)
-	base.MdH2 = bind(base.MdH2)
-	base.MdH3 = bind(base.MdH3)
-	base.MdBold = bind(base.MdBold)
-	base.MdItalic = bind(base.MdItalic)
-	base.MdStrike = bind(base.MdStrike)
-	base.MdInlineCode = bind(base.MdInlineCode)
-	base.MdLinkText = bind(base.MdLinkText)
-	base.MdLinkURL = bind(base.MdLinkURL)
-	base.MdFileChip = bind(base.MdFileChip)
-	base.MdBlockquote = bind(base.MdBlockquote)
-	base.MdRule = bind(base.MdRule)
-	base.MdCodeBlock = bind(base.MdCodeBlock)
-	base.MdCodeLang = bind(base.MdCodeLang)
-	base.MdTableHeader = bind(base.MdTableHeader)
-	base.MdTableBorder = bind(base.MdTableBorder)
-	base.MdTableCell = bind(base.MdTableCell)
-	return base
-}
 
 func assertBalancedCSI(t *testing.T, s string) {
 	t.Helper()
@@ -86,7 +44,7 @@ func assertBalancedCSI(t *testing.T, s string) {
 
 func TestTruncateStringANSISafe(t *testing.T) {
 	t.Parallel()
-	theme := newTrueColorTheme()
+	theme := DefaultTheme()
 
 	t.Run("sidebar THREADS (0) header is not prematurely truncated", func(t *testing.T) {
 		t.Parallel()
@@ -156,7 +114,7 @@ func TestTruncateStringANSISafe(t *testing.T) {
 
 func TestAlignLeftRightAndWidthHelpers(t *testing.T) {
 	t.Parallel()
-	theme := newTrueColorTheme()
+	theme := DefaultTheme()
 
 	t.Run("padRightVisual pads styled and wide text accurately", func(t *testing.T) {
 		t.Parallel()
@@ -356,7 +314,7 @@ func TestWrapTextPreserveIndent(t *testing.T) {
 
 func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 	t.Parallel()
-	theme := newTrueColorTheme()
+	theme := DefaultTheme()
 
 	t.Run("nested lists preserve indentation and hanging indent", func(t *testing.T) {
 		t.Parallel()
@@ -561,4 +519,37 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 			t.Fatalf("expected default renderMarkdown to render inline bold, got %q", got)
 		}
 	})
+}
+
+type oneFrameModel struct{}
+
+func (oneFrameModel) Init() tea.Cmd { return tea.Quit }
+
+func (m oneFrameModel) Update(tea.Msg) (tea.Model, tea.Cmd) { return m, nil }
+
+func (oneFrameModel) View() tea.View {
+	return tea.NewView(lipgloss.NewStyle().Foreground(lipgloss.Color("#123456")).Render("frame"))
+}
+
+func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want bool
+	}{
+		{name: "tmux", env: []string{"TERM=tmux-256color", "TERM_PROGRAM=tmux", "COLORTERM=truecolor"}, want: true},
+		{name: "no COLORTERM", env: []string{"TERM=tmux-256color", "TERM_PROGRAM=tmux"}},
+		{name: "GNU screen", env: []string{"TERM=screen-256color", "COLORTERM=truecolor"}},
+		{name: "NO_COLOR", env: []string{"TERM=tmux-256color", "COLORTERM=truecolor", "NO_COLOR=1"}},
+	} {
+		var out bytes.Buffer
+		opts := append(programOptions(t.Context(), append(tc.env, "TTY_FORCE=1")),
+			tea.WithInput(nil), tea.WithOutput(&out), tea.WithWindowSize(20, 3), tea.WithoutSignals())
+		if _, err := tea.NewProgram(oneFrameModel{}, opts...).Run(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.Contains(out.String(), "38;2;18;52;86"); got != tc.want {
+			t.Errorf("%s: true color output = %v, want %v: %q", tc.name, got, tc.want, out.String())
+		}
+	}
 }

@@ -3,14 +3,17 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -204,14 +207,20 @@ func Run(ctx context.Context, backend Backend, opts ...Option) error {
 	m := NewModel(backend, allOpts...)
 	defer m.Close()
 
-	prog := tea.NewProgram(
-		m,
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
-		tea.WithContext(ctx),
-	)
+	prog := tea.NewProgram(m, programOptions(ctx, os.Environ())...)
 	_, err := prog.Run()
 	return err
+}
+
+func programOptions(ctx context.Context, environ uv.Environ) []tea.ProgramOption {
+	base := []tea.ProgramOption{tea.WithContext(ctx), tea.WithEnvironment(environ)}
+	colorTerm := strings.ToLower(environ.Getenv("COLORTERM"))
+	advertised := colorTerm == "truecolor" || colorTerm == "24bit"
+	gnuScreen := strings.HasPrefix(environ.Getenv("TERM"), "screen") && environ.Getenv("TERM_PROGRAM") != "tmux"
+	if !advertised || gnuScreen || environ.Getenv("NO_COLOR") != "" {
+		return base
+	}
+	return append(base, tea.WithColorProfile(colorprofile.TrueColor))
 }
 
 func (m Model) Close() {
@@ -459,8 +468,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMsg:
 		return m.handleMouseMsg(msg)
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKeyMsg(msg)
+
+	case tea.PasteMsg:
+		return m.handlePaste(msg)
 	}
 
 	if m.overlay == OverlayNone && m.focus == FocusComposer {
@@ -601,9 +613,20 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 	return m, nil
 }
 
+func isVerticalWheel(msg tea.MouseMsg) bool {
+	button := msg.Mouse().Button
+	_, wheel := msg.(tea.MouseWheelMsg)
+	return wheel && (button == tea.MouseWheelUp || button == tea.MouseWheelDown)
+}
+
+func isLeftClick(msg tea.MouseMsg) bool {
+	_, click := msg.(tea.MouseClickMsg)
+	return click && msg.Mouse().Button == tea.MouseLeft
+}
+
 func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.overlay == OverlayHelp {
-		if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		if isVerticalWheel(msg) {
 			var cmd tea.Cmd
 			m.helpModal.viewport, cmd = m.helpModal.viewport.Update(msg)
 			return m, cmd
@@ -619,42 +642,42 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.showSidebar && !m.sidebarRect.contains(msg.X, msg.Y) {
-		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+	if m.showSidebar && !m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y) {
+		if isLeftClick(msg) {
 			return m.toggleInbox()
 		}
 		return m, nil
 	}
-	if m.contextOverlaid() && !m.showSidebar && !m.inspectorRect.contains(msg.X, msg.Y) {
-		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+	if m.contextOverlaid() && !m.showSidebar && !m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y) {
+		if isLeftClick(msg) {
 			m.showInspector = false
 			m.recalculateLayout()
 			return m, m.setFocus(FocusComposer)
 		}
 		return m, nil
 	}
-	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+	if isVerticalWheel(msg) {
 		switch {
-		case m.sidebarRect.contains(msg.X, msg.Y):
-			if msg.Button == tea.MouseButtonWheelUp {
+		case m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y):
+			if msg.Mouse().Button == tea.MouseWheelUp {
 				m.sidebar.Scroll(-1)
 			} else {
 				m.sidebar.Scroll(1)
 			}
 			return m, nil
-		case m.inspectorRect.contains(msg.X, msg.Y):
+		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			return m, m.inspector.UpdateMouse(msg)
-		case m.timelineRect.contains(msg.X, msg.Y):
+		case m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			return m, m.timeline.UpdateViewport(msg)
 		}
 		return m, nil
 	}
 
-	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+	if isLeftClick(msg) {
 		switch {
-		case m.sidebarRect.contains(msg.X, msg.Y):
+		case m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			focusCmd := m.setFocus(FocusSidebar)
-			relY := msg.Y - m.sidebarRect.y
+			relY := msg.Mouse().Y - m.sidebarRect.y
 			if row, idx, ok := m.sidebar.RowAtRelativeY(relY); ok {
 				m.sidebar.cursor = idx
 				switch row.kind {
@@ -668,29 +691,29 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, focusCmd
 
-		case m.inspectorRect.contains(msg.X, msg.Y):
+		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			focusCmd := m.setFocus(FocusInspector)
-			act := m.inspector.Click(msg.Y - m.inspectorRect.y)
+			act := m.inspector.Click(msg.Mouse().Y - m.inspectorRect.y)
 			return m.applyInspectorAction(act, focusCmd)
 
-		case m.composerRect.contains(msg.X, msg.Y):
+		case m.composerRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			switch {
-			case m.modelPillRect.contains(msg.X, msg.Y):
+			case m.modelPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
 				return m.openModelPicker(pickerFocusModels)
-			case m.permPillRect.contains(msg.X, msg.Y):
+			case m.permPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
 				return m.openModelPicker(pickerFocusPermissions)
-			case m.planPillRect.contains(msg.X, msg.Y):
+			case m.planPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
 				return m.togglePlanMode()
-			case m.worktreePillRect.contains(msg.X, msg.Y) && m.draftMode:
+			case m.worktreePillRect.contains(msg.Mouse().X, msg.Mouse().Y) && m.draftMode:
 				return m.toggleDraftWorktree()
 			}
 			return m, m.setFocus(FocusComposer)
 
-		case m.timelineRect.contains(msg.X, msg.Y):
+		case m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			if m.timeline.requestWidget.HasPending() {
 				reqView := m.timeline.requestWidget.View(m.timelineRect.w, m.focus == FocusRuntimeRequest)
 				reqH := lipgloss.Height(reqView)
-				if msg.Y >= m.timelineRect.y+m.timelineRect.h-reqH {
+				if msg.Mouse().Y >= m.timelineRect.y+m.timelineRect.h-reqH {
 					return m, m.setFocus(FocusRuntimeRequest)
 				}
 			}
@@ -701,7 +724,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "ctrl+q" {
 		m.Close()
@@ -845,7 +868,7 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 	}
 }
 
-func (m Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.overlay {
 	case OverlayHelp:
 		closed, cmd := m.helpModal.Update(msg)
@@ -931,7 +954,7 @@ func (m Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleComposerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
 	if m.composer.HasPopup() {
@@ -1063,6 +1086,10 @@ func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	return m.updateComposer(msg)
+}
+
+func (m Model) updateComposer(msg tea.Msg) (tea.Model, tea.Cmd) {
 	prevPopupH := m.composer.PopupHeight()
 	prevHasText := strings.TrimSpace(m.composer.Value()) != ""
 	cmd := m.composer.Update(msg)
@@ -1072,7 +1099,32 @@ func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	switch {
+	case m.overlay == OverlayPalette:
+		m.palette.input, cmd = m.palette.input.Update(msg)
+		m.palette.refilter()
+	case m.overlay == OverlayNewThread:
+		cmd = m.newModal.updateTextField(msg)
+	case m.overlay == OverlayRenameThread:
+		m.renameModal.input, cmd = m.renameModal.input.Update(msg)
+	case m.overlay == OverlayModelPicker:
+		m.modelPicker.paste(msg.Content)
+	case m.overlay != OverlayNone:
+	case m.showSidebar:
+		if m.sidebar.filtering {
+			cmd = m.sidebar.UpdateFilter(msg)
+		}
+	case m.focus == FocusRuntimeRequest:
+		cmd = m.timeline.requestWidget.paste(msg)
+	case m.focus == FocusComposer:
+		return m.updateComposer(msg)
+	}
+	return m, cmd
+}
+
+func (m Model) handleSidebarKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.sidebar.filtering {
 		switch msg.String() {
 		case "esc":
@@ -1098,7 +1150,7 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		m.sidebar.Move(1)
 		return m, nil
-	case "enter", " ":
+	case "enter", "space":
 		if row, ok := m.sidebar.SelectedRow(); ok {
 			if row.kind == sidebarRowSettledShelf {
 				m.sidebar.ToggleSettledShelf()
@@ -1200,7 +1252,7 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "i":
 		return m, m.setFocus(FocusComposer)
@@ -1235,7 +1287,7 @@ func (m Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m Model) handleInspectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
 		if m.diffMaximized {
 			m.diffMaximized = false

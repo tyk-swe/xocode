@@ -1,14 +1,11 @@
 package tui
 
 import (
-	"io"
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -192,19 +189,15 @@ func syntheticPickerProviders() []provider.ProbeResult {
 	return []provider.ProbeResult{claudeLike, codexLike, acpLike}
 }
 
-func keyRunes(s string) []tea.KeyMsg {
-	msgs := make([]tea.KeyMsg, 0, len(s))
+func keyRunes(s string) []tea.KeyPressMsg {
+	msgs := make([]tea.KeyPressMsg, 0, len(s))
 	for _, r := range s {
-		msgs = append(msgs, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		msgs = append(msgs, typed(r))
 	}
 	return msgs
 }
 
-func keySpecial(t tea.KeyType) tea.KeyMsg {
-	return tea.KeyMsg{Type: t}
-}
-
-func applyKeys(m modelPickerModel, msgs ...tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func applyKeys(m modelPickerModel, msgs ...tea.KeyPressMsg) (modelPickerModel, *modelPickerResult, bool) {
 	var act modelPickerAction
 	for _, msg := range msgs {
 		m, act = m.Update(msg)
@@ -213,31 +206,6 @@ func applyKeys(m modelPickerModel, msgs ...tea.KeyMsg) (modelPickerModel, *model
 		}
 	}
 	return m, act.Result, act.Closed
-}
-
-func newFullTrueColorTheme() Theme {
-	r := lipgloss.NewRenderer(io.Discard)
-	r.SetColorProfile(termenv.TrueColor)
-	t := DefaultTheme()
-	bind := func(s lipgloss.Style) lipgloss.Style { return s.Renderer(r) }
-
-	t.ModalBox = bind(t.ModalBox)
-	t.ModalTitle = bind(t.ModalTitle)
-	t.SectionHeader = bind(t.SectionHeader)
-	t.Bold = bind(t.Bold)
-	t.Muted = bind(t.Muted)
-	t.Subtle = bind(t.Subtle)
-	t.PaletteItem = bind(t.PaletteItem)
-	t.PaletteSelected = bind(t.PaletteSelected)
-	t.OptionActive = bind(t.OptionActive)
-	t.ComposerPill = bind(t.ComposerPill)
-	t.ComposerPillActive = bind(t.ComposerPillActive)
-	t.ComposerPillInactive = bind(t.ComposerPillInactive)
-	t.PermSegment = bind(t.PermSegment)
-	t.PermSegmentActive = bind(t.PermSegmentActive)
-	t.PermSegmentDanger = bind(t.PermSegmentDanger)
-	t.PillFailed = bind(t.PillFailed)
-	return t
 }
 
 func TestModelPickerOpenAndInitialFocus(t *testing.T) {
@@ -274,7 +242,7 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 			t.Fatalf("expected initial options preserved, got %#v", opts)
 		}
 
-		_, act := p.Update(keySpecial(tea.KeyEnter))
+		_, act := p.Update(press(tea.KeyEnter))
 		res, closed := act.Result, act.Closed
 		if !closed || res == nil {
 			t.Fatalf("expected confirm on Enter, got res=%v closed=%v", res, closed)
@@ -315,7 +283,7 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 			domain.RuntimeModeApprovalRequired,
 			pickerFocusModels,
 		)
-		p, res, closed := applyKeys(p, append(keyRunes("custom"), keySpecial(tea.KeyEsc))...)
+		p, res, closed := applyKeys(p, append(keyRunes("custom"), press(tea.KeyEscape))...)
 		if closed {
 			t.Fatalf("expected first Esc to clear filter instead of closing picker")
 		}
@@ -325,7 +293,7 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 		if res != nil {
 			t.Fatalf("expected nil result on Esc, got %+v", res)
 		}
-		p, res, closed = applyKeys(p, keySpecial(tea.KeyEsc))
+		p, res, closed = applyKeys(p, press(tea.KeyEscape))
 		if !closed {
 			t.Fatalf("expected second Esc to close picker")
 		}
@@ -349,12 +317,12 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		pickerFocusEffort,
 	)
 
-	p, _, _ = applyKeys(p, keySpecial(tea.KeyDown), keySpecial(tea.KeySpace), keySpecial(tea.KeyLeft), keySpecial(tea.KeyLeft))
+	p, _, _ = applyKeys(p, press(tea.KeyDown), press(tea.KeySpace), press(tea.KeyLeft), press(tea.KeyLeft))
 	if p.Focus() != pickerFocusProviders {
 		t.Fatalf("expected focus on Providers, got %v", p.Focus())
 	}
 
-	p, res, closed := applyKeys(p, keySpecial(tea.KeyRight))
+	p, res, closed := applyKeys(p, press(tea.KeyRight))
 	if closed || res != nil {
 		t.Fatalf("unexpected close on provider right")
 	}
@@ -370,7 +338,7 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		t.Fatalf("expected unsupported Auto mode reconciled to Supervised on synth-codex, got %q", p.SelectedRuntimeMode())
 	}
 
-	p, act := p.Update(keySpecial(tea.KeyEnter))
+	p, act := p.Update(press(tea.KeyEnter))
 	if act.Closed || act.Result != nil {
 		t.Fatalf("expected Enter on Providers to move to Models instead of closing")
 	}
@@ -378,7 +346,7 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		t.Fatalf("expected focus on Models after Enter on Providers, got %v", p.Focus())
 	}
 
-	p, act = p.Update(keySpecial(tea.KeyEnter))
+	p, act = p.Update(press(tea.KeyEnter))
 	res, closed = act.Result, act.Closed
 	if !closed || res == nil {
 		t.Fatalf("expected confirm after Enter on Models")
@@ -419,7 +387,7 @@ func TestModelPickerFilteringCustomSlugAndBackspace(t *testing.T) {
 			}
 		}
 
-		p, _, _ = applyKeys(p, keySpecial(tea.KeyCtrlU))
+		p, _, _ = applyKeys(p, press('u', tea.ModCtrl))
 		p, _, _ = applyKeys(p, keyRunes("vintage")...)
 		if p.SelectedModel() != "sc-legacy-beta" {
 			t.Fatalf("expected description search to auto-reveal legacy model sc-legacy-beta, got %q", p.SelectedModel())
@@ -437,7 +405,7 @@ func TestModelPickerFilteringCustomSlugAndBackspace(t *testing.T) {
 			pickerFocusModels,
 		)
 
-		keys := append(keyRunes("org/custom-slug-9x"), keySpecial(tea.KeyBackspace))
+		keys := append(keyRunes("org/custom-slug-9x"), press(tea.KeyBackspace))
 		p, _, _ = applyKeys(p, keys...)
 
 		rows := p.visibleModelRows()
@@ -448,7 +416,7 @@ func TestModelPickerFilteringCustomSlugAndBackspace(t *testing.T) {
 			t.Fatalf("unexpected custom row label: %q", rows[0].label)
 		}
 
-		_, act := p.Update(keySpecial(tea.KeyEnter))
+		_, act := p.Update(press(tea.KeyEnter))
 		res, closed := act.Result, act.Closed
 		if !closed || res == nil {
 			t.Fatalf("expected custom slug confirmation")
@@ -480,7 +448,7 @@ func TestModelPickerLegacyShowMoreToggle(t *testing.T) {
 		t.Fatalf("unexpected legacy toggle row: %+v", initialRows[2])
 	}
 
-	p, res, closed := applyKeys(p, keySpecial(tea.KeyDown), keySpecial(tea.KeyDown), keySpecial(tea.KeyEnter))
+	p, res, closed := applyKeys(p, press(tea.KeyDown), press(tea.KeyDown), press(tea.KeyEnter))
 	if closed || res != nil {
 		t.Fatalf("expected Enter on Show more row to expand legacy models without closing")
 	}
@@ -493,7 +461,7 @@ func TestModelPickerLegacyShowMoreToggle(t *testing.T) {
 		t.Fatalf("expected cursor on first revealed legacy model sc-legacy-alpha, got %q", p.SelectedModel())
 	}
 
-	_, act := p.Update(keySpecial(tea.KeyEnter))
+	_, act := p.Update(press(tea.KeyEnter))
 	res, closed = act.Result, act.Closed
 	if !closed || res == nil || res.Model != "sc-legacy-alpha" {
 		t.Fatalf("expected confirming legacy model sc-legacy-alpha, got res=%+v closed=%v", res, closed)
@@ -517,18 +485,18 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 
 		p, _, _ = applyKeys(
 			p,
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeySpace),
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeySpace),
-			keySpecial(tea.KeyTab),
+			press(tea.KeyDown),
+			press(tea.KeySpace),
+			press(tea.KeyDown),
+			press(tea.KeyDown),
+			press(tea.KeySpace),
+			press(tea.KeyTab),
 		)
 		if p.Focus() != pickerFocusSpeed {
 			t.Fatalf("expected Tab from Effort to land on Speed, got %v", p.Focus())
 		}
 
-		p, res, closed := applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+		p, res, closed := applyKeys(p, press(tea.KeyRight), press(tea.KeyEnter))
 		if !closed || res == nil {
 			t.Fatalf("expected confirmation")
 		}
@@ -556,11 +524,11 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 
 		p, res, closed := applyKeys(
 			p,
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeySpace),
-			keySpecial(tea.KeyEnter),
+			press(tea.KeyDown),
+			press(tea.KeyDown),
+			press(tea.KeyDown),
+			press(tea.KeySpace),
+			press(tea.KeyEnter),
 		)
 		if !closed || res == nil {
 			t.Fatalf("expected confirm")
@@ -586,9 +554,9 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 
 		p, _, _ = applyKeys(
 			p,
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeyDown),
-			keySpecial(tea.KeyTab),
+			press(tea.KeyDown),
+			press(tea.KeyDown),
+			press(tea.KeyTab),
 		)
 		if p.Focus() != pickerFocusSpeed {
 			t.Fatalf("expected focus on Speed, got %v", p.Focus())
@@ -596,9 +564,9 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 
 		_, res, closed := applyKeys(
 			p,
-			keySpecial(tea.KeyRight),
-			keySpecial(tea.KeyRight),
-			keySpecial(tea.KeyEnter),
+			press(tea.KeyRight),
+			press(tea.KeyRight),
+			press(tea.KeyEnter),
 		)
 		if !closed || res == nil {
 			t.Fatalf("expected confirm")
@@ -622,11 +590,11 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 			pickerFocusModels,
 		)
 
-		p, _ = p.Update(keySpecial(tea.KeyTab))
+		p, _ = p.Update(press(tea.KeyTab))
 		if p.Focus() != pickerFocusPermissions {
 			t.Fatalf("expected Tab on optionless model to skip Effort and Speed straight to Permissions, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyShiftTab))
+		p, _ = p.Update(press(tea.KeyTab, tea.ModShift))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected Shift+Tab back to Models, got %v", p.Focus())
 		}
@@ -646,7 +614,7 @@ func TestModelPickerCapabilityGatedPermissions(t *testing.T) {
 		pickerFocusPermissions,
 	)
 
-	p, res, closed := applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	p, res, closed := applyKeys(p, press(tea.KeyRight), press(tea.KeyEnter))
 	if closed || res != nil {
 		t.Fatalf("unsupported Auto-accept edits mode must not confirm; got res=%+v closed=%v", res, closed)
 	}
@@ -654,12 +622,12 @@ func TestModelPickerCapabilityGatedPermissions(t *testing.T) {
 		t.Fatalf("expected unsupported mode warning notice, got %q", p.statusNotice)
 	}
 
-	p, res, closed = applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	p, res, closed = applyKeys(p, press(tea.KeyRight), press(tea.KeyEnter))
 	if closed || res != nil {
 		t.Fatalf("unsupported Auto mode must not confirm; got res=%+v closed=%v", res, closed)
 	}
 
-	p, res, closed = applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	p, res, closed = applyKeys(p, press(tea.KeyRight), press(tea.KeyEnter))
 	if !closed || res == nil {
 		t.Fatalf("supported Full access mode should confirm cleanly")
 	}
@@ -686,11 +654,11 @@ func TestModelPickerCapabilityGatedPermissions(t *testing.T) {
 		if mp.SelectedRuntimeMode() != domain.RuntimeModeApprovalRequired {
 			t.Fatalf("expected fallback to Supervised when supported modes empty, got %q", mp.SelectedRuntimeMode())
 		}
-		mp, r, c := applyKeys(mp, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+		mp, r, c := applyKeys(mp, press(tea.KeyRight), press(tea.KeyEnter))
 		if c || r != nil {
 			t.Fatalf("expected unsupported mode blocked when SupportedRuntimeModes empty")
 		}
-		_, r, c = applyKeys(mp, keySpecial(tea.KeyLeft), keySpecial(tea.KeyEnter))
+		_, r, c = applyKeys(mp, press(tea.KeyLeft), press(tea.KeyEnter))
 		if !c || r == nil || r.RuntimeMode != domain.RuntimeModeApprovalRequired {
 			t.Fatalf("expected Supervised confirmed, got res=%+v closed=%v", r, c)
 		}
@@ -712,41 +680,41 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 			pickerFocusModels,
 		)
 
-		p, _ = p.Update(keySpecial(tea.KeyLeft))
+		p, _ = p.Update(press(tea.KeyLeft))
 		if p.Focus() != pickerFocusProviders {
 			t.Fatalf("expected Left from Models to focus Providers, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyDown))
+		p, _ = p.Update(press(tea.KeyDown))
 		if selected, _ := p.SelectedProvider(); selected.InstanceID == "synth-claude" || p.Focus() != pickerFocusProviders {
 			t.Fatal("Down did not select the next provider")
 		}
-		p, _ = p.Update(keySpecial(tea.KeyUp))
-		p, _ = p.Update(keySpecial(tea.KeyEnter))
+		p, _ = p.Update(press(tea.KeyUp))
+		p, _ = p.Update(press(tea.KeyEnter))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected Enter from Providers to focus Models, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyRight))
+		p, _ = p.Update(press(tea.KeyRight))
 		if p.Focus() != pickerFocusEffort {
 			t.Fatalf("expected Right from Models to focus Effort, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyLeft))
+		p, _ = p.Update(press(tea.KeyLeft))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected Left from Effort to return to Models, got %v", p.Focus())
 		}
 
-		p, _, _ = applyKeys(p, keySpecial(tea.KeyTab), keySpecial(tea.KeyTab), keySpecial(tea.KeyTab))
+		p, _, _ = applyKeys(p, press(tea.KeyTab), press(tea.KeyTab), press(tea.KeyTab))
 		if p.Focus() != pickerFocusPermissions {
 			t.Fatalf("expected focus on Permissions, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyUp))
+		p, _ = p.Update(press(tea.KeyUp))
 		if p.Focus() != pickerFocusSpeed {
 			t.Fatalf("expected Up from Permissions to land on Speed when available, got %v", p.Focus())
 		}
-		p, _ = p.Update(keySpecial(tea.KeyUp))
+		p, _ = p.Update(press(tea.KeyUp))
 		if p.Focus() != pickerFocusEffort {
 			t.Fatalf("expected Up from Speed to land on Effort, got %v", p.Focus())
 		}
-		p, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+		p, _ = p.Update(typed('/'))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected '/' from Effort to jump to Models search, got %v", p.Focus())
 		}
@@ -757,7 +725,7 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 		p := newModelPickerModel(DefaultTheme())
 		p.Open(nil, "", domain.ModelSelection{}, domain.RuntimeModeApprovalRequired, pickerFocusModels)
 
-		p, act := p.Update(keySpecial(tea.KeyEnter))
+		p, act := p.Update(press(tea.KeyEnter))
 		if act.Closed || act.Result != nil {
 			t.Fatalf("expected Enter with no providers not to confirm")
 		}
@@ -767,7 +735,7 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 				t.Fatalf("line %d overflowed width 80", i)
 			}
 		}
-		_, act = p.Update(keySpecial(tea.KeyEsc))
+		_, act = p.Update(press(tea.KeyEscape))
 		if !act.Closed || act.Result != nil {
 			t.Fatalf("expected Esc to close empty picker")
 		}
@@ -777,7 +745,7 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 func TestModelPickerViewInvariantsWideAndNarrow(t *testing.T) {
 	t.Parallel()
 	providers := syntheticPickerProviders()
-	theme := newFullTrueColorTheme()
+	theme := DefaultTheme()
 
 	sizes := []struct {
 		name   string
@@ -857,8 +825,8 @@ func TestModelPickerTranslatesFastModeForCodexServiceTier(t *testing.T) {
 	// Confirming an unrelated permission change must preserve Fast (serviceTier=priority).
 	_, res, closed := applyKeys(
 		p,
-		keySpecial(tea.KeyRight),
-		keySpecial(tea.KeyEnter),
+		press(tea.KeyRight),
+		press(tea.KeyEnter),
 	)
 	if !closed || res == nil {
 		t.Fatalf("expected modelPickerResult on Enter")
@@ -888,7 +856,7 @@ func TestModelPickerResolvesAliasAndPreservesCustomOptions(t *testing.T) {
 	if p.SelectedModel() != "cx-nova" {
 		t.Fatalf("expected alias 'nova' resolved to canonical 'cx-nova', got %q", p.SelectedModel())
 	}
-	_, res, closed := applyKeys(p, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	_, res, closed := applyKeys(p, press(tea.KeyRight), press(tea.KeyEnter))
 	if !closed || res == nil {
 		t.Fatalf("expected confirm for resolved alias")
 	}
@@ -909,7 +877,7 @@ func TestModelPickerResolvesAliasAndPreservesCustomOptions(t *testing.T) {
 		domain.RuntimeModeApprovalRequired,
 		pickerFocusPermissions,
 	)
-	_, res2, closed2 := applyKeys(p2, keySpecial(tea.KeyRight), keySpecial(tea.KeyEnter))
+	_, res2, closed2 := applyKeys(p2, press(tea.KeyRight), press(tea.KeyEnter))
 	if !closed2 || res2 == nil {
 		t.Fatalf("expected confirm for custom model")
 	}
@@ -923,11 +891,10 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 	providers := syntheticPickerProviders()
 
 	clickAt := func(r paneRect) tea.MouseMsg {
-		return tea.MouseMsg{
+		return tea.MouseClickMsg{
 			X:      r.x + max(r.w/2, 0),
 			Y:      r.y,
-			Action: tea.MouseActionPress,
-			Button: tea.MouseButtonLeft,
+			Button: tea.MouseLeft,
 		}
 	}
 
@@ -942,7 +909,7 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 
 	const screenW, screenH = 120, 32
 
-	outside, act := p.HandleMouse(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, screenW, screenH)
+	outside, act := p.HandleMouse(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft}, screenW, screenH)
 	if !act.Closed || act.Result != nil {
 		t.Fatalf("expected clicking outside modal to close without result, got %+v", act)
 	}
@@ -981,10 +948,10 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 
 	layout = p.computeLayout(screenW, screenH)
 	prevCursor := p.modelCursor
-	p, _ = p.HandleMouse(tea.MouseMsg{
+	p, _ = p.HandleMouse(tea.MouseWheelMsg{
 		X:      layout.modelListRect.x + 1,
 		Y:      layout.modelListRect.y + 1,
-		Button: tea.MouseButtonWheelDown,
+		Button: tea.MouseWheelDown,
 	}, screenW, screenH)
 	if p.modelCursor != prevCursor+1 {
 		t.Fatalf("expected wheel down to advance model cursor from %d to %d, got %d", prevCursor, prevCursor+1, p.modelCursor)
@@ -1035,7 +1002,7 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 		t.Fatalf("expected Discovering indicator while discovering=true")
 	}
 
-	p, act := p.Update(keySpecial(tea.KeyCtrlR))
+	p, act := p.Update(press('r', tea.ModCtrl))
 	if act.Closed || !act.RefreshRequested {
 		t.Fatalf("expected Ctrl+R to request refresh without closing, got %+v", act)
 	}
@@ -1053,10 +1020,10 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 		t.Fatalf("expected newly discovered model visible immediately after UpdateProviders")
 	}
 
-	p, _ = p.Update(keySpecial(tea.KeyLeft))
-	p, _ = p.Update(keySpecial(tea.KeyRight))
-	p, _ = p.Update(keySpecial(tea.KeyEnter))
-	p, act = p.Update(keySpecial(tea.KeyEnter))
+	p, _ = p.Update(press(tea.KeyLeft))
+	p, _ = p.Update(press(tea.KeyRight))
+	p, _ = p.Update(press(tea.KeyEnter))
+	p, act = p.Update(press(tea.KeyEnter))
 	if act.Closed || act.Result != nil {
 		t.Fatalf("expected cross-provider switch blocked while active run is in progress")
 	}
@@ -1065,8 +1032,8 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 	}
 
 	p.SetRuntimeState(false, false)
-	p, _ = p.Update(keySpecial(tea.KeyLeft))
-	p, _ = p.Update(keySpecial(tea.KeyRight))
+	p, _ = p.Update(press(tea.KeyLeft))
+	p, _ = p.Update(press(tea.KeyRight))
 	plain := ansi.Strip(p.View(100, 28))
 	if !strings.Contains(plain, "acp-cli not found on PATH") {
 		t.Fatalf("expected offline provider diagnostic in preview line:\n%s", plain)
