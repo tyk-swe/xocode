@@ -22,7 +22,6 @@ const (
 	paletteKindCheckpoint paletteItemKind = "checkpoint"
 )
 
-// paletteItem represents one selectable command or navigation jump in the Ctrl+K palette.
 type paletteItem struct {
 	Kind         paletteItemKind
 	Title        string
@@ -34,7 +33,6 @@ type paletteItem struct {
 	CheckpointID domain.CheckpointID
 }
 
-// paletteModel provides fuzzy jump across threads, actions, providers/models, and checkpoints.
 type paletteModel struct {
 	theme    Theme
 	input    textinput.Model
@@ -59,30 +57,37 @@ func (p *paletteModel) Open(
 	providers []provider.ProbeResult,
 	active *domain.ThreadProjection,
 ) tea.Cmd {
-	items := make([]paletteItem, 0, len(threads)+24)
+	items := make([]paletteItem, 0, len(threads)+32)
 
-	// Built-in actions
 	actions := []paletteItem{
-		{Kind: paletteKindAction, Title: "New Thread", Subtitle: "Create a new thread (Ctrl+N)", ActionID: "new_thread"},
+		{Kind: paletteKindAction, Title: "New Draft Thread", Subtitle: "Start typing immediately (Ctrl+N)", ActionID: "new_draft_thread"},
+		{Kind: paletteKindAction, Title: "New Thread Modal", Subtitle: "Configure project, branch, base ref (Ctrl+Shift+N)", ActionID: "new_thread"},
 		{Kind: paletteKindAction, Title: "New Thread in Worktree", Subtitle: "Create thread with isolated git worktree", ActionID: "new_worktree_thread"},
-		{Kind: paletteKindAction, Title: "Toggle Sidebar", Subtitle: "Show or hide threads sidebar (Ctrl+B)", ActionID: "toggle_sidebar"},
-		{Kind: paletteKindAction, Title: "Toggle Inspector", Subtitle: "Show or hide inspector drawer (Ctrl+I)", ActionID: "toggle_inspector"},
-		{Kind: paletteKindAction, Title: "View Thread Diff", Subtitle: "Open full thread git diff in inspector", ActionID: "diff_thread"},
+		{Kind: paletteKindAction, Title: "Model, Effort & Permissions Picker", Subtitle: "Switch provider, model, reasoning, speed, permissions (Alt+M)", ActionID: "open_model_picker"},
+		{Kind: paletteKindAction, Title: "Toggle Plan Mode", Subtitle: "Switch between Default and Plan mode (Shift+Tab)", ActionID: "toggle_plan_mode"},
+		{Kind: paletteKindAction, Title: "Toggle Diff Panel", Subtitle: "Show or hide right Diff/Inspector panel (Ctrl+D)", ActionID: "toggle_inspector"},
+		{Kind: paletteKindAction, Title: "Maximize / Restore Diff Panel", Subtitle: "Toggle full-width Diff view (z)", ActionID: "toggle_diff_maximize"},
+		{Kind: paletteKindAction, Title: "Toggle Sidebar", Subtitle: "Show or hide left sidebar (Ctrl+B)", ActionID: "toggle_sidebar"},
+		{Kind: paletteKindAction, Title: "Toggle Sidebar Grouping (Inbox / Projects)", Subtitle: "Switch between Inbox sections and Project tree (g)", ActionID: "toggle_sidebar_grouping"},
+		{Kind: paletteKindAction, Title: "Pin / Unpin Active Thread", Subtitle: "Pin or unpin thread in sidebar", ActionID: "toggle_pin_thread"},
+		{Kind: paletteKindAction, Title: "Settle / Reactivate Active Thread", Subtitle: "Move thread to or from Settled shelf", ActionID: "toggle_settle_thread"},
+		{Kind: paletteKindAction, Title: "Rename Active Thread", Subtitle: "Edit thread title", ActionID: "rename_thread"},
+		{Kind: paletteKindAction, Title: "View Thread Diff", Subtitle: "Open full thread git diff in Diff panel", ActionID: "diff_thread"},
 		{Kind: paletteKindAction, Title: "Fork Active Thread", Subtitle: "Fork from latest stable point", ActionID: "fork_thread"},
 		{Kind: paletteKindAction, Title: "Interrupt / Stop Active Run", Subtitle: "Stop currently running turn", ActionID: "stop_run"},
-		{Kind: paletteKindAction, Title: "Toggle Tool Output Cards", Subtitle: "Expand or collapse tool cards (Ctrl+E)", ActionID: "toggle_tools"},
+		{Kind: paletteKindAction, Title: "Toggle Work Groups & Tool Output", Subtitle: "Expand or collapse work groups (Ctrl+E)", ActionID: "toggle_tools"},
 		{Kind: paletteKindAction, Title: "Switch Interaction Mode: Plan", Subtitle: "Switch active thread to plan mode", ActionID: "mode_plan"},
 		{Kind: paletteKindAction, Title: "Switch Interaction Mode: Default", Subtitle: "Switch active thread to default mode", ActionID: "mode_default"},
-		{Kind: paletteKindAction, Title: "Open Workflows Tab", Subtitle: "Inspect workflow runs & open asks", ActionID: "tab_workflows"},
-		{Kind: paletteKindAction, Title: "Open Thread Info Tab", Subtitle: "Inspect capabilities & token usage", ActionID: "tab_info"},
+		{Kind: paletteKindAction, Title: "Open Thread Details Tab", Subtitle: "Inspect git status, usage, and capabilities", ActionID: "tab_info"},
 		{Kind: paletteKindAction, Title: "Open Subagents Tab", Subtitle: "Inspect nested subagents", ActionID: "tab_subagents"},
+		{Kind: paletteKindAction, Title: "Open Workflows Tab", Subtitle: "Inspect workflow runs & open asks", ActionID: "tab_workflows"},
+		{Kind: paletteKindAction, Title: "Refresh Live Provider Models", Subtitle: "Re-discover live models from installed CLIs", ActionID: "refresh_models"},
 		{Kind: paletteKindAction, Title: "Refresh State", Subtitle: "Reload projects, threads, and workflows", ActionID: "refresh"},
-		{Kind: paletteKindAction, Title: "Help & Shortcuts", Subtitle: "Show keybindings and slash commands", ActionID: "help"},
-		{Kind: paletteKindAction, Title: "Quit xocode", Subtitle: "Exit application", ActionID: "quit"},
+		{Kind: paletteKindAction, Title: "Help & Shortcuts", Subtitle: "Show keybindings and slash commands (?)", ActionID: "help"},
+		{Kind: paletteKindAction, Title: "Quit xocode", Subtitle: "Exit application (Ctrl+Q)", ActionID: "quit"},
 	}
 	items = append(items, actions...)
 
-	// Threads
 	for _, th := range threads {
 		if !domain.IsListedThreadLineage(th.Lineage) {
 			continue
@@ -103,7 +108,6 @@ func (p *paletteModel) Open(
 		})
 	}
 
-	// Providers & models
 	for _, prov := range providers {
 		items = append(items, paletteItem{
 			Kind:       paletteKindProvider,
@@ -113,17 +117,20 @@ func (p *paletteModel) Open(
 			ModelID:    prov.DefaultModel,
 		})
 		for _, mod := range prov.Models {
+			label := mod.DisplayName
+			if label == "" {
+				label = mod.ID
+			}
 			items = append(items, paletteItem{
 				Kind:       paletteKindModel,
 				Title:      fmt.Sprintf("Model: %s", mod.ID),
-				Subtitle:   fmt.Sprintf("%s · %s", prov.InstanceID, mod.DisplayName),
+				Subtitle:   fmt.Sprintf("%s · %s", prov.InstanceID, label),
 				ProviderID: prov.InstanceID,
 				ModelID:    mod.ID,
 			})
 		}
 	}
 
-	// Active thread checkpoints
 	if active != nil {
 		for _, cp := range active.Checkpoints {
 			sha := cp.CommitSHA
@@ -211,25 +218,26 @@ func (p *paletteModel) Update(msg tea.KeyMsg) (chosen *paletteItem, closed bool,
 }
 
 func (p paletteModel) View(maxWidth, maxHeight int) string {
-	boxW := min(max(maxWidth-6, 40), 74)
-	innerW := max(boxW-6, 26)
-	p.input.Width = innerW - 4
+	boxW := min(max(maxWidth-4, 36), 76)
+	if boxW > maxWidth {
+		boxW = max(maxWidth, 20)
+	}
+	innerW := max(boxW-6, 20)
+	p.input.Width = max(innerW-4, 10)
 
-	maxRows := min(max(maxHeight-10, 4), 12)
+	maxRows := min(max(maxHeight-10, 3), 12)
+	textBudget := max(innerW-2, 8)
 
 	lines := []string{
-		p.theme.ModalTitle.Render("COMMAND PALETTE"),
-		p.input.View(),
+		p.theme.ModalTitle.Render(truncateString("COMMAND PALETTE", innerW)),
+		truncateString(p.input.View(), innerW),
 		p.theme.Subtle.Render(strings.Repeat("─", innerW)),
 	}
 
 	if len(p.filtered) == 0 {
-		lines = append(lines, p.theme.Muted.Render("No matching commands or threads."))
+		lines = append(lines, p.theme.Muted.Render(truncateString("No matching commands or threads.", innerW)))
 	} else {
-		start := 0
-		if p.cursor >= maxRows {
-			start = p.cursor - maxRows + 1
-		}
+		start := scrollWindowStart(p.cursor, len(p.filtered), maxRows)
 		end := min(start+maxRows, len(p.filtered))
 		for i := start; i < end; i++ {
 			item := p.filtered[i]
@@ -238,17 +246,18 @@ func (p paletteModel) View(maxWidth, maxHeight int) string {
 			if item.Subtitle != "" {
 				rowText += "  " + item.Subtitle
 			}
-			rowText = truncateString(rowText, innerW)
+			rowText = padRightVisual(truncateString(rowText, textBudget), textBudget)
 			if i == p.cursor {
-				lines = append(lines, p.theme.PaletteSelected.Width(innerW).Render(rowText))
+				lines = append(lines, p.theme.PaletteSelected.Render(rowText))
 			} else {
-				lines = append(lines, p.theme.PaletteItem.Width(innerW).Render(rowText))
+				lines = append(lines, p.theme.PaletteItem.Render(rowText))
 			}
 		}
 	}
 
-	lines = append(lines, "", p.theme.Subtle.Render("↑/↓ select · Enter run · Esc close"))
-	return p.theme.ModalBox.Width(boxW).Render(strings.Join(lines, "\n"))
+	lines = append(lines, "", p.theme.Subtle.Render(truncateString("↑/↓ select · Enter run · Esc close", innerW)))
+	rendered := p.theme.ModalBox.Width(max(boxW-2, 16)).Render(strings.Join(lines, "\n"))
+	return clipLinesToWidth(rendered, maxWidth)
 }
 
 func shortPaletteKind(k paletteItemKind) string {
@@ -268,7 +277,6 @@ func shortPaletteKind(k paletteItemKind) string {
 	}
 }
 
-// fuzzyScore computes a deterministic subsequence match score (higher is better).
 func fuzzyScore(query, target string) (int, bool) {
 	q := []rune(strings.ToLower(query))
 	t := []rune(strings.ToLower(target))
@@ -276,7 +284,6 @@ func fuzzyScore(query, target string) (int, bool) {
 		return 0, true
 	}
 	if strings.Contains(string(t), string(q)) {
-		// Exact contiguous substring gets a strong boost.
 		idx := strings.Index(string(t), string(q))
 		return 1000 - idx, true
 	}
@@ -287,10 +294,10 @@ func fuzzyScore(query, target string) (int, bool) {
 		if r == q[qi] {
 			score += 10
 			if ti == prevMatch+1 {
-				score += 15 // consecutive bonus
+				score += 15
 			}
 			if ti == 0 || t[ti-1] == ' ' || t[ti-1] == '/' || t[ti-1] == '-' || t[ti-1] == '_' {
-				score += 8 // word boundary bonus
+				score += 8
 			}
 			prevMatch = ti
 			qi++
