@@ -45,7 +45,7 @@ var slashCatalog = []slashSpec{
 	{name: "stop", usage: "/stop [reason]", desc: "Interrupt active run or stop thread"},
 	{name: "steer", usage: "/steer <instruction>", desc: "Steer the currently running turn", needsArgs: true},
 	{name: "queue", usage: "/queue <message>", desc: "Queue a follow-up message after active run", needsArgs: true},
-	{name: "workflow", usage: "/workflow [resume|list]", desc: "Open Workflows tab or resume workflow"},
+	{name: "workflow", usage: "/workflow [resume|list]", desc: "Open Workflows or resume workflow"},
 	{name: "new", usage: "/new [title]", desc: "Start a new draft thread"},
 	{name: "new-modal", usage: "/new-modal [title]", desc: "Open full New Thread configuration modal"},
 	{name: "help", usage: "/help", desc: "Show scrollable shortcuts and slash commands"},
@@ -118,7 +118,6 @@ type composerRenderCtx struct {
 	EffortLabel        string
 	FastMode           bool
 	RuntimeMode        domain.RuntimeMode
-	DefaultRuntimeMode domain.RuntimeMode
 	InteractionMode    domain.InteractionMode
 	UseWorktree        bool
 	DefaultFollowUp    string
@@ -151,9 +150,6 @@ type composerModel struct {
 	history    []string
 	historyIdx int
 	stashes    []string
-
-	// Cached visual width of left Model+Effort pill for mouse hit-testing
-	modelPillWidth int
 }
 
 func newComposerModel(theme Theme) composerModel {
@@ -162,14 +158,9 @@ func newComposerModel(theme Theme) composerModel {
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 16000
 	ta.SetHeight(3)
-	ta.SetPromptFunc(2, func(lineIdx int) string {
-		if lineIdx == 0 {
-			return "❯ "
-		}
-		return "  "
-	})
-	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(theme.Primary).Bold(true)
-	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(theme.TextMuted)
+	ta.Prompt = ""
+	ta.FocusedStyle.Placeholder = theme.Muted
+	ta.BlurredStyle.Placeholder = theme.Subtle
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
 	ta.BlurredStyle.CursorLine = lipgloss.NewStyle()
 	ta.Focus()
@@ -187,7 +178,6 @@ func (c *composerModel) SetSize(width, height int) {
 	c.height = max(height, 4)
 	innerW := max(c.width-4, 6)
 	c.input.SetWidth(innerW)
-	// Outer border (2) + bottom controls strip (1) -> remaining height is textarea.
 	taHeight := max(c.height-3, 1)
 	if taHeight > 6 {
 		taHeight = 6
@@ -541,22 +531,13 @@ func (c *composerModel) View(ctx composerRenderCtx) string {
 	if c.width <= 4 {
 		return ""
 	}
-	innerW := max(c.width-2, 4)
-	contentW := max(innerW-2, 4)
-
-	controlsLine := c.renderControlsStrip(ctx, contentW)
-
-	body := strings.Join([]string{
-		c.input.View(),
-		controlsLine,
-	}, "\n")
-
-	borderStyle := c.theme.Pane
+	body := c.input.View() + "\n" + c.renderControlsStrip(ctx, max(c.width-4, 4))
+	accent := c.theme.Border
 	if c.focused {
-		borderStyle = c.theme.PaneFocused
+		accent = c.theme.Primary
 	}
-	rendered := borderStyle.Padding(0, 1).Width(innerW).Height(max(c.height-2, 2)).Render(body)
-	return clampRenderedBox(rendered, c.width, c.height)
+	return lipgloss.NewStyle().Border(lipgloss.ThickBorder(), false, false, false, true).
+		BorderForeground(accent).Padding(1, 1).Width(c.width - 1).Render(body)
 }
 
 type composerPillSpans struct {
@@ -582,43 +563,55 @@ func (c composerModel) buildLeftPills(ctx composerRenderCtx) ([]string, composer
 		return rect
 	}
 
-	prov := strings.TrimSpace(ctx.ProviderLabel)
-	if prov == "" {
-		prov = "provider"
+	mode := "Build"
+	if ctx.InteractionMode == domain.InteractionModePlan {
+		mode = "Plan"
 	}
-	mod := strings.TrimSpace(ctx.ModelLabel)
-	if mod == "" {
-		mod = "default"
+	spans.plan = appendPart(lipgloss.NewStyle().Foreground(c.theme.Primary).Bold(true).Render(mode))
+	label := strings.TrimSpace(ctx.ModelLabel)
+	if label == "" {
+		label = "default"
 	}
-	pillText := fmt.Sprintf("[%s] %s", prov, mod)
 	if eff := strings.TrimSpace(ctx.EffortLabel); eff != "" && eff != "default" {
-		pillText += " · " + eff
+		label += " · " + eff
 	}
 	if ctx.FastMode {
-		pillText += " ⚡"
+		label += " · Fast"
 	}
-	pillText += " ▾"
-	spans.model = appendPart(c.theme.ComposerPill.Render(pillText))
-
-	if ctx.RuntimeMode != "" && ctx.RuntimeMode != ctx.DefaultRuntimeMode {
+	var permission, workspace string
+	if ctx.RuntimeMode != "" {
 		spec := permissionSpecForMode(ctx.RuntimeMode)
+		style := c.theme.Muted
 		if spec.dangerous {
-			spans.perm = appendPart(c.theme.ComposerPermWarnPill.Render(spec.label))
-		} else {
-			spans.perm = appendPart(c.theme.ComposerPillActive.Render(spec.label))
+			style = style.Foreground(c.theme.Warning)
 		}
-	}
-
-	if ctx.InteractionMode == domain.InteractionModePlan {
-		spans.plan = appendPart(c.theme.ComposerPlanPill.Render("Plan"))
+		permission = style.Render(spec.label)
 	}
 
 	if ctx.DraftMode {
 		if ctx.UseWorktree {
-			spans.worktree = appendPart(c.theme.PillWorktree.Render("⎇ New worktree"))
+			workspace = c.theme.PillWorktree.Render("⎇ New worktree")
 		} else {
-			spans.worktree = appendPart(c.theme.ComposerPillInactive.Render("Local"))
+			workspace = c.theme.ComposerPillInactive.Render("Local")
 		}
+	}
+
+	labelWidth := c.width - 4 - curX - visualWidth(c.renderRightAction(ctx)) - 4
+	for _, control := range []string{permission, workspace} {
+		if control != "" {
+			labelWidth -= visualWidth(control) + 1
+		}
+	}
+	withProvider := label + " · " + ctx.ProviderLabel
+	if ctx.ProviderLabel != "" && !strings.EqualFold(ctx.ProviderLabel, ctx.ModelLabel) && visualWidth(withProvider) <= labelWidth {
+		label = withProvider
+	}
+	spans.model = appendPart(c.theme.Bold.Render(truncateString(label, max(labelWidth, 5)) + " ▾"))
+	if permission != "" {
+		spans.perm = appendPart(permission)
+	}
+	if workspace != "" {
+		spans.worktree = appendPart(workspace)
 	}
 
 	if ctx.EditingQueuedRunID != "" {
@@ -678,10 +671,6 @@ func composerLeftBudget(width, leftW, rightW int) int {
 	return max(width-min(rightW, rightBudget)-1, 0)
 }
 
-func (c composerModel) ModelPillWidth(ctx composerRenderCtx) int {
-	return c.PillSpans(ctx).model.w
-}
-
 func (c composerModel) renderRightAction(ctx composerRenderCtx) string {
 	hasText := strings.TrimSpace(c.input.Value()) != ""
 	isRunning := ctx.Shell != nil && ctx.Shell.ActiveRunID != nil
@@ -709,8 +698,7 @@ func (c composerModel) renderRightAction(ctx composerRenderCtx) string {
 }
 
 func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) string {
-	leftParts, spans := c.buildLeftPills(ctx)
-	c.modelPillWidth = spans.model.w
+	leftParts, _ := c.buildLeftPills(ctx)
 	left := strings.Join(leftParts, " ")
 	return alignLeftRight(left, c.renderRightAction(ctx), width)
 }

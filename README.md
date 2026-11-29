@@ -15,9 +15,9 @@
   - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml`)
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
-- **T3 Code Terminal UX**
-  - Inbox-style thread sidebar with **Pinned**, **Active**, **Working**, and **Settled** sections, status pills (`Approval`, `Input`, `Working`, `Failed`, `Plan Ready`, `Done`), inline rename, and pin or settle actions.
-  - Keyboard-first **Unified Model, Provider, Effort, Speed, and Permissions Picker** (`Ctrl+O` / `Alt+M`) with horizontal provider tabs, live search, mouse support, dynamic capability-driven effort and speed options, and honest 4-mode permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`).
+- **Terminal workspace**
+  - A centered Home prompt starts a thread in the selected project. The searchable inbox groups threads by status or project. It shows pending requests and supports pinning, settling, and renaming threads.
+  - Keyboard-first **Unified Model, Provider, Effort, Speed, and Permissions Picker** (`Ctrl+O` / `Alt+M`) with a vertical provider list, live search, mouse support, dynamic capability-driven effort and speed options, and honest 4-mode permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`).
   - Clean timeline with foldable work groups, inline turn diff summaries, proposed plan cards, `1`-`9` quick answers for agent questions, prompt history recall, prompt stashing, and queued-run controls (promote to steer, edit, or cancel).
   - Multi-source Diff view (`Ctrl+D`) covering turn checkpoints, uncommitted changes, branch diffs against base, and recent commits alongside a lightweight Thread Details and Git status inspector.
 - **Hidden-Ref Git Checkpoints & Worktrees**
@@ -75,7 +75,7 @@ Global flags available on every command:
 xocode [path]
 ```
 
-Launches the full-screen Bubble Tea TUI, automatically registering and pre-selecting `[path]` (or the current directory if it is a Git repository or registered project).
+Opens Home and selects `[path]` or the current Git repository or registered project. Send a prompt to create a thread, or press `Ctrl+B` to open a saved conversation. At 108 columns and wider, thread context docks beside the transcript. On smaller terminals, choose **Open Thread Context** from the command palette.
 
 ### Projects
 
@@ -154,15 +154,16 @@ xocode version
 | `Alt+E` | Open picker focused on Reasoning Effort |
 | `Alt+A` | Open picker focused on Permissions |
 | `Ctrl+N` | Start a new thread |
-| `Ctrl+B` | Toggle left inbox-style thread sidebar |
+| `Ctrl+B` | Open the inbox. Press `/` to filter, `Enter` to open, or `Esc` to return |
 | `Ctrl+D` | Toggle multi-source Diff panel (Turn / Uncommitted / Branch / Commits) |
-| `Ctrl+I` | Toggle right inspector drawer (Thread Details / Checkpoints / Subagents / Workflows) |
+| `1` through `4` with context focused | Open Changes, Context, Subagents, or Workflows |
 | `Ctrl+E` | Expand or collapse folded work groups and tool-call outputs |
 | `Ctrl+A` | Focus pending approval or structured question card (`1`-`9` quick answers) |
 | `Ctrl+S` | Stash or restore composer draft |
 | `Alt+Up` | Pull latest queued message into the composer for editing |
-| `Tab` / `Shift+Tab` | Cycle pane focus (Composer / Timeline / Sidebar / Inspector) |
-| `Enter` / `Alt+Enter` | Send prompt (follows configured `steer` or `queue` default while running) / Insert newline |
+| `Tab` / `Shift+Tab` | Move focus or complete a composer suggestion. Shift+Tab toggles Plan in the composer |
+| `Enter` / `Alt+Enter` | Send a prompt / use the alternate queue or steer action while running |
+| `Ctrl+J` | Insert a newline |
 | `Ctrl+C` / `Ctrl+Q` | Interrupt active run / Quit |
 | `?` | Toggle help overlay |
 
@@ -175,7 +176,7 @@ xocode version
 | `/model [model-id]` | Open the Unified Model Picker or switch model directly on the active thread |
 | `/provider [instance] [model]` | Open provider picker or switch provider mid-thread (native or portable context handoff) |
 | `/rename <title>` | Rename the active thread |
-| `/pin` / `/settle` | Pin or settle the active thread in the sidebar |
+| `/pin` / `/settle` | Pin or settle the active thread in the inbox |
 | `/fork [title]` | Fork active thread from latest stable point |
 | `/rollback [checkpoint-id\|ordinal]` | Open coordinated conversation + workspace rollback dialog |
 | `/diff [checkpoint-id\|ordinal]` | Open diff viewer for turn changes, uncommitted edits, branch diff, or commits |
@@ -183,7 +184,7 @@ xocode version
 | `/stop [reason]` | Interrupt active run or stop thread |
 | `/steer <instruction>` | Steer an actively running turn mid-flight |
 | `/queue <message>` | Explicitly queue a follow-up turn after the active run |
-| `/workflow [resume\|list]` | Switch to Workflows inspector tab or resume a workflow |
+| `/workflow [resume\|list]` | Open Workflows or resume a workflow |
 | `/help` | Show shortcuts and slash commands |
 | `/quit` | Exit xocode |
 
@@ -295,7 +296,7 @@ xocode workflow answer <run-id> <ask-id> --choice approve --resume
 cmd/xocode/main.go          Thin binary entrypoint with SIGINT/SIGTERM handling
 internal/app/               Embedded runtime wiring, OrchestratorAgentRunner, TUIBackend, Doctor
 internal/cli/               Cobra command tree and human/JSON formatters
-internal/tui/               Bubble Tea 3-pane interactive TUI (Sidebar, Timeline, Inspector, Composer)
+internal/tui/               Bubble Tea Home, conversation, inbox, and context views
 internal/orchestrator/      Pure V2 command policy, EventSink, per-thread EffectWorker, Crash Recovery
 internal/store/             Pure-Go SQLite WAL storage (events, projections, receipts, outbox, workflows)
 internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/...), diffs, rollback, worktrees

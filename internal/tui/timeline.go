@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -560,11 +561,6 @@ type timelineModel struct {
 	focused        bool
 	requestFocused bool
 
-	draftMode     bool
-	draftProject  string
-	draftWorktree bool
-	draftModel    string
-
 	viewport         viewport.Model
 	spinner          spinner.Model
 	projection       *domain.ThreadProjection
@@ -597,10 +593,14 @@ func newTimelineModel(theme Theme) timelineModel {
 }
 
 func (t *timelineModel) SetSize(width, height int) {
-	t.width = max(width, 10)
-	t.height = max(height, 6)
+	w, h := max(width, 10), max(height, 1)
+	if t.width == w && t.height == h {
+		return
+	}
+	atBottom := t.viewport.AtBottom()
+	t.width, t.height = w, h
 	t.resizeViewport()
-	t.refreshContent(false)
+	t.refreshContent(atBottom)
 }
 
 func (t *timelineModel) SetFocused(focused bool, requestFocused bool) {
@@ -612,32 +612,10 @@ func (t *timelineModel) SetFocused(focused bool, requestFocused bool) {
 	t.refreshContent(false)
 }
 
-func (t *timelineModel) SetDraftContext(active bool, projectName string, useWorktree bool, modelSummary string) {
-	changed := t.draftMode != active || t.draftProject != projectName || t.draftWorktree != useWorktree || t.draftModel != modelSummary
-	t.draftMode = active
-	t.draftProject = projectName
-	t.draftWorktree = useWorktree
-	t.draftModel = modelSummary
-	if active {
-		t.projection = nil
-		t.requestWidget.Sync(nil)
-		t.entries = nil
-		t.selectedEntryIdx = -1
-		t.actionablePlanMD = ""
-	}
-	if changed {
-		t.resizeViewport()
-		t.refreshContent(false)
-	}
-}
-
 func (t *timelineModel) SetProjection(p *domain.ThreadProjection) {
 	wasAtBottom := t.viewport.AtBottom() || t.projection == nil || (p != nil && t.projection.Thread.ID != p.Thread.ID)
 	threadChanged := p != nil && (t.projection == nil || t.projection.Thread.ID != p.Thread.ID)
 	t.projection = p
-	if p != nil {
-		t.draftMode = false
-	}
 	if threadChanged {
 		t.selectedEntryIdx = -1
 	}
@@ -823,19 +801,15 @@ func (t *timelineModel) UpdateViewport(msg tea.Msg) tea.Cmd {
 }
 
 func (t *timelineModel) resizeViewport() {
-	innerW := max(t.width-4, 8)
-	availH := max(t.height-3, 3)
+	t.viewport.Width = t.width
+	t.viewport.Height = t.height
 	if t.requestWidget.HasPending() {
-		reqView := t.requestWidget.View(t.width-2, t.requestFocused)
-		reqH := lipgloss.Height(reqView)
-		availH = max(availH-reqH-1, 3)
+		t.viewport.Height = max(t.height-lipgloss.Height(t.requestWidget.View(t.width, t.requestFocused)), 0)
 	}
-	t.viewport.Width = innerW
-	t.viewport.Height = availH
 }
 
 func (t *timelineModel) refreshContent(scrollToBottom bool) {
-	contentW := max(t.viewport.Width-2, 12)
+	contentW := max(t.viewport.Width, 1)
 	content, entries, planMD := t.buildTimelineBody(contentW)
 	t.entries = entries
 	t.actionablePlanMD = planMD
@@ -862,21 +836,37 @@ func isWorkGroupItem(typ domain.TurnItemType) bool {
 	}
 }
 
-func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry, string) {
-	if t.projection == nil {
-		return t.renderDraftCanvas(contentW), nil, ""
-	}
-
-	p := t.projection
-	shell := domain.BuildThreadShell(*p)
-	items := make([]domain.TurnItem, 0, len(p.VisibleTurnItems)+len(p.TurnItems))
+func transcriptTurnItems(p *domain.ThreadProjection) []domain.TurnItem {
+	var items []domain.TurnItem
 	if len(p.VisibleTurnItems) > 0 {
+		items = make([]domain.TurnItem, 0, len(p.VisibleTurnItems))
 		for _, v := range p.VisibleTurnItems {
 			items = append(items, v.Item)
 		}
 	} else {
-		items = append(items, p.TurnItems...)
+		items = slices.Clone(p.TurnItems)
 	}
+
+	native := make(map[domain.MessageID]bool)
+	for _, item := range items {
+		if item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil && *item.MessageID != "" && item.ID != domain.AssistantMessageItemID(*item.MessageID) {
+			native[*item.MessageID] = true
+		}
+	}
+	return slices.DeleteFunc(items, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil &&
+			native[*item.MessageID] && item.ID == domain.AssistantMessageItemID(*item.MessageID)
+	})
+}
+
+func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry, string) {
+	if t.projection == nil {
+		return "", nil, ""
+	}
+
+	p := t.projection
+	shell := domain.BuildThreadShell(*p)
+	items := transcriptTurnItems(p)
 
 	runsByID := make(map[domain.RunID]domain.Run, len(p.Runs))
 	for _, r := range p.Runs {
@@ -1062,22 +1052,6 @@ func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry,
 	return strings.Join(blocks, "\n\n"), entries, actionablePlanMD
 }
 
-func (t timelineModel) renderDraftCanvas(contentW int) string {
-	ws := "Local checkout"
-	if t.draftWorktree {
-		ws = "New isolated worktree"
-	}
-	metaParts := []string{ws}
-	if t.draftProject != "" {
-		metaParts = append(metaParts, t.draftProject)
-	}
-	if t.draftModel != "" {
-		metaParts = append(metaParts, t.draftModel)
-	}
-	sub := strings.Join(metaParts, " · ") + "\nCtrl+O / Alt+M model & permissions · Alt+W worktree · Shift+Tab plan · Ctrl+K palette"
-	return t.renderCenteredHint("Send a message to start the conversation.", sub, contentW)
-}
-
 func (t timelineModel) renderCenteredHint(headline, subtitle string, contentW int) string {
 	vpH := max(t.viewport.Height, 6)
 	wrapW := max(contentW-2, 1)
@@ -1227,12 +1201,16 @@ func (t timelineModel) renderWorkGroup(group []domain.TurnItem, width int, isSel
 	innerW := max(width-2, 10)
 	for _, it := range group {
 		if it.Type == domain.TurnItemReasoning {
-			lines = append(lines, t.theme.ReasoningCard.Width(innerW).Render(renderMarkdownWithTheme(it.Text, max(innerW-4, 8), t.theme)))
+			lines = append(lines, renderTimelineCard(t.theme.ReasoningCard, innerW, renderMarkdownWithTheme(it.Text, max(innerW-4, 8), t.theme)))
 		} else {
 			lines = append(lines, t.renderExpandedToolItem(it, innerW))
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func renderTimelineCard(style lipgloss.Style, width int, body string) string {
+	return clipLinesToWidth(style.Width(width-style.GetHorizontalBorderSize()).Render(body), width)
 }
 
 func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) string {
@@ -1321,11 +1299,10 @@ func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) s
 	if item.Status == domain.TurnItemStatusFailed || (item.ExitCode != nil && *item.ExitCode != 0) {
 		cardStyle = t.theme.ToolCardErr
 	}
-	return clipLinesToWidth(cardStyle.Width(width).Render(strings.Join(lines, "\n")), width)
+	return renderTimelineCard(cardStyle, width, strings.Join(lines, "\n"))
 }
 
 func (t timelineModel) renderTurnDiffCard(cpID domain.CheckpointID, totals *domain.CheckpointFileTotals, width int, isSelected bool) string {
-	bodyW := max(width-4, 10)
 	left := "◈ Turn changes"
 	if totals != nil {
 		fileWord := "files"
@@ -1345,11 +1322,7 @@ func (t timelineModel) renderTurnDiffCard(cpID domain.CheckpointID, totals *doma
 	if isSelected {
 		right = t.theme.OptionActive.Render("Enter: Open diff")
 	}
-	cardStyle := t.theme.TurnDiffCard
-	if isSelected {
-		cardStyle = cardStyle.BorderForeground(t.theme.Primary)
-	}
-	return clipLinesToWidth(cardStyle.Width(width).Render(alignLeftRight(left, right, bodyW)), width)
+	return renderTimelineCard(t.theme.TurnDiffCard, width, alignLeftRight(left, right, width-2))
 }
 
 func (t timelineModel) renderProposedPlanCard(planKey, title, status, markdown string, steps []domain.PlanStep, explanation string, actionable bool, width int, isSelected bool) string {
@@ -1399,7 +1372,7 @@ func (t timelineModel) renderProposedPlanCard(planKey, title, status, markdown s
 	if isSelected {
 		cardStyle = cardStyle.BorderForeground(t.theme.Primary)
 	}
-	return clipLinesToWidth(cardStyle.Width(width).Render(strings.Join(lines, "\n")), width)
+	return renderTimelineCard(cardStyle, width, strings.Join(lines, "\n"))
 }
 
 func (t timelineModel) renderTodoCard(title, status string, steps []domain.PlanStep, explanation string, width int) string {
@@ -1420,7 +1393,7 @@ func (t timelineModel) renderTodoCard(title, status string, steps []domain.PlanS
 		}
 		lines = append(lines, fmt.Sprintf("%s %s", icon, wrapTextPreserveIndent(st.Text, max(bodyW-5, 10))))
 	}
-	return clipLinesToWidth(t.theme.PlanCard.Width(width).Render(strings.Join(lines, "\n")), width)
+	return renderTimelineCard(t.theme.PlanCard, width, strings.Join(lines, "\n"))
 }
 
 func (t timelineModel) renderLifecycleDivider(label string, width int) string {
@@ -1438,8 +1411,7 @@ func (t timelineModel) renderFallbackMessage(m domain.ConversationMessage, width
 	bodyW := max(width-4, 10)
 	switch m.Role {
 	case domain.MessageRoleUser:
-		header := t.theme.PaneTitle.Render("YOU")
-		return clipLinesToWidth(t.theme.UserCard.Width(width).Render(header+"\n"+wrapTextPreserveIndent(m.Text, bodyW)), width)
+		return renderTimelineCard(t.theme.UserCard, width, wrapTextPreserveIndent(m.Text, bodyW))
 	case domain.MessageRoleAssistant:
 		var lines []string
 		if m.Streaming {
@@ -1450,9 +1422,9 @@ func (t timelineModel) renderFallbackMessage(m domain.ConversationMessage, width
 			md += t.theme.PaneTitle.Render(" ▍")
 		}
 		lines = append(lines, md)
-		return clipLinesToWidth(t.theme.AssistantCard.Width(width).Render(strings.Join(lines, "\n")), width)
+		return renderTimelineCard(t.theme.AssistantCard, width, strings.Join(lines, "\n"))
 	default:
-		return clipLinesToWidth(t.theme.NoticeCard.Width(width).Render(wrapTextPreserveIndent(m.Text, bodyW)), width)
+		return renderTimelineCard(t.theme.NoticeCard, width, wrapTextPreserveIndent(m.Text, bodyW))
 	}
 }
 
@@ -1460,14 +1432,14 @@ func (t timelineModel) renderTurnItem(item domain.TurnItem, width int) string {
 	bodyW := max(width-4, 10)
 	switch item.Type {
 	case domain.TurnItemUserMessage:
-		header := t.theme.PaneTitle.Render("YOU")
+		header := ""
 		switch item.InputIntent {
 		case domain.InputIntentSteer, domain.InputIntentPromotedQueuedToSteer:
-			header += " " + t.theme.PillWaiting.Render("steer")
+			header = t.theme.PillWaiting.Render("steer") + "\n"
 		case domain.InputIntentQueuedTurn:
-			header += " " + t.theme.PillQueued.Render("queued")
+			header = t.theme.PillQueued.Render("queued") + "\n"
 		}
-		return clipLinesToWidth(t.theme.UserCard.Width(width).Render(header+"\n"+wrapTextPreserveIndent(item.Text, bodyW)), width)
+		return renderTimelineCard(t.theme.UserCard, width, header+wrapTextPreserveIndent(item.Text, bodyW))
 
 	case domain.TurnItemAssistantMessage:
 		var lines []string
@@ -1481,7 +1453,7 @@ func (t timelineModel) renderTurnItem(item domain.TurnItem, width int) string {
 		if body != "" {
 			lines = append(lines, body)
 		}
-		return clipLinesToWidth(t.theme.AssistantCard.Width(width).Render(strings.Join(lines, "\n")), width)
+		return renderTimelineCard(t.theme.AssistantCard, width, strings.Join(lines, "\n"))
 
 	case domain.TurnItemTodoList:
 		title := item.Title
@@ -1503,9 +1475,9 @@ func (t timelineModel) renderTurnItem(item domain.TurnItem, width int) string {
 		if text == "" {
 			text = item.Title
 		}
-		return clipLinesToWidth(t.theme.NoticeCard.Width(width).Render(
+		return renderTimelineCard(t.theme.NoticeCard, width,
 			fmt.Sprintf("%s [%s]: %s", t.theme.Bold.Render(label), status, wrapTextPreserveIndent(text, max(bodyW-12, 10))),
-		), width)
+		)
 
 	case domain.TurnItemHandoff:
 		msg := item.Summary
@@ -1529,7 +1501,7 @@ func (t timelineModel) renderTurnItem(item domain.TurnItem, width int) string {
 		if msg == "" {
 			msg = string(item.Type)
 		}
-		return clipLinesToWidth(t.theme.NoticeCard.Width(width).Render("• "+wrapTextPreserveIndent(msg, bodyW)), width)
+		return renderTimelineCard(t.theme.NoticeCard, width, "• "+wrapTextPreserveIndent(msg, bodyW))
 
 	case domain.TurnItemError:
 		msg := item.Text
@@ -1542,11 +1514,11 @@ func (t timelineModel) renderTurnItem(item domain.TurnItem, width int) string {
 		if msg == "" {
 			msg = "Unknown provider error"
 		}
-		return clipLinesToWidth(t.theme.ErrorCard.Width(width).Render("✖ ERROR\n"+wrapTextPreserveIndent(msg, bodyW)), width)
+		return renderTimelineCard(t.theme.ErrorCard, width, "✖ ERROR\n"+wrapTextPreserveIndent(msg, bodyW))
 
 	default:
 		if item.Text != "" {
-			return clipLinesToWidth(t.theme.NoticeCard.Width(width).Render(wrapTextPreserveIndent(item.Text, bodyW)), width)
+			return renderTimelineCard(t.theme.NoticeCard, width, wrapTextPreserveIndent(item.Text, bodyW))
 		}
 		return ""
 	}
@@ -1572,7 +1544,7 @@ func (t timelineModel) renderSubagentItem(item domain.TurnItem, width int) strin
 	if item.Result != "" {
 		lines = append(lines, wrapTextPreserveIndent(item.Result, bodyW))
 	}
-	return clipLinesToWidth(t.theme.SubagentCard.Width(width).Render(strings.Join(lines, "\n")), width)
+	return renderTimelineCard(t.theme.SubagentCard, width, strings.Join(lines, "\n"))
 }
 
 func (t timelineModel) renderSubagentStruct(sub domain.Subagent, width int) string {
@@ -1595,68 +1567,18 @@ func (t timelineModel) renderSubagentStruct(sub domain.Subagent, width int) stri
 	if sub.Result != "" {
 		lines = append(lines, wrapTextPreserveIndent(sub.Result, bodyW))
 	}
-	return clipLinesToWidth(t.theme.SubagentCard.Width(width).Render(strings.Join(lines, "\n")), width)
+	return renderTimelineCard(t.theme.SubagentCard, width, strings.Join(lines, "\n"))
 }
 
 func (t timelineModel) View() string {
-	if t.width <= 4 || t.height <= 4 {
-		return ""
-	}
-	innerW := max(t.width-2, 4)
-	innerH := max(t.height-2, 2)
-
-	titleStyle := t.theme.PaneTitleDim
-	if t.focused || t.requestFocused {
-		titleStyle = t.theme.PaneTitle
-	}
-	var header string
-	if t.projection != nil {
-		th := t.projection.Thread
-		shell := domain.BuildThreadShell(*t.projection)
-		leftParts := []string{
-			titleStyle.Render(truncateString(th.Title, max(innerW/2, 10))),
-			t.theme.RenderStatusPill(shell),
-		}
-		var rightParts []string
-		if th.Branch != "" {
-			rightParts = append(rightParts, t.theme.PillWorktree.Render("⎇ "+truncateString(th.Branch, 18)))
-		}
-		if t.expandAllTools {
-			rightParts = append(rightParts, t.theme.Subtle.Render("tools:open"))
-		}
-		header = alignLeftRight(strings.Join(leftParts, " "), strings.Join(rightParts, " "), innerW)
-	} else {
-		left := titleStyle.Render("NEW THREAD")
-		right := t.theme.Subtle.Render("Draft")
-		if t.draftWorktree {
-			right = t.theme.PillWorktree.Render("⎇ New worktree")
-		}
-		header = alignLeftRight(left, right, innerW)
-	}
-
 	var sections []string
-	sections = append(sections, truncateString(header, innerW))
-	sections = append(sections, clipLinesToWidth(t.viewport.View(), innerW))
-
+	if t.viewport.Height > 0 {
+		sections = append(sections, t.viewport.View())
+	}
 	if t.requestWidget.HasPending() {
-		sections = append(sections, t.requestWidget.View(innerW, t.requestFocused))
+		sections = append(sections, t.requestWidget.View(t.width, t.requestFocused))
 	}
-
-	body := strings.Join(sections, "\n")
-	lines := strings.Split(body, "\n")
-	for len(lines) < innerH {
-		lines = append(lines, "")
-	}
-	if len(lines) > innerH {
-		lines = lines[:innerH]
-	}
-
-	borderStyle := t.theme.Pane
-	if t.focused || t.requestFocused {
-		borderStyle = t.theme.PaneFocused
-	}
-	rendered := borderStyle.Width(innerW).Height(innerH).Render(strings.Join(lines, "\n"))
-	return clampRenderedBox(rendered, t.width, t.height)
+	return strings.Join(sections, "\n")
 }
 
 func extractPlanMarkdown(markdown string, steps []domain.PlanStep, explanation string) string {

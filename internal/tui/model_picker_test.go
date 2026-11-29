@@ -717,8 +717,13 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 			t.Fatalf("expected Left from Models to focus Providers, got %v", p.Focus())
 		}
 		p, _ = p.Update(keySpecial(tea.KeyDown))
+		if selected, _ := p.SelectedProvider(); selected.InstanceID == "synth-claude" || p.Focus() != pickerFocusProviders {
+			t.Fatal("Down did not select the next provider")
+		}
+		p, _ = p.Update(keySpecial(tea.KeyUp))
+		p, _ = p.Update(keySpecial(tea.KeyEnter))
 		if p.Focus() != pickerFocusModels {
-			t.Fatalf("expected Down from Providers to focus Models, got %v", p.Focus())
+			t.Fatalf("expected Enter from Providers to focus Models, got %v", p.Focus())
 		}
 		p, _ = p.Update(keySpecial(tea.KeyRight))
 		if p.Focus() != pickerFocusEffort {

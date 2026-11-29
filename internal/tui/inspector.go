@@ -25,8 +25,8 @@ const (
 )
 
 var inspectorTabLabels = []string{
-	"Diff",
-	"Details",
+	"Changes",
+	"Context",
 	"Subagents",
 	"Workflows",
 }
@@ -48,13 +48,6 @@ var diffSourceLabels = []string{
 	"Commits",
 }
 
-var diffSourceShortLabels = []string{
-	"Turn",
-	"Uncomm",
-	"Branch",
-	"Commits",
-}
-
 type inspectorAction struct {
 	loadCheckpointDiff *domain.CheckpointID
 	loadThreadDiff     bool
@@ -67,12 +60,6 @@ type inspectorAction struct {
 	requestRollback    *domain.Checkpoint
 	answerWorkflowAsk  *AnswerWorkflowAskInput
 	resumeWorkflow     *domain.WorkflowRunID
-}
-
-type inspectorTabSpan struct {
-	tab    inspectorTab
-	startX int
-	endX   int
 }
 
 type inspectorModel struct {
@@ -90,6 +77,7 @@ type inspectorModel struct {
 	gitErr     string
 
 	// Diff tab state (4 modes)
+	sourceListOpen   bool
 	diffSource       diffSourceMode
 	checkpointCursor int
 	commits          []checkpoint.GitCommitSummary
@@ -117,7 +105,7 @@ func newInspectorModel(theme Theme) inspectorModel {
 	}
 	return inspectorModel{
 		theme:             theme,
-		tab:               inspectorTabDiff,
+		tab:               inspectorTabDetails,
 		diffSource:        diffSourceTurn,
 		diffViewport:      newVP(),
 		detailsViewport:   newVP(),
@@ -127,8 +115,11 @@ func newInspectorModel(theme Theme) inspectorModel {
 }
 
 func (in *inspectorModel) SetSize(width, height int) {
-	in.width = max(width, 0)
-	in.height = max(height, 0)
+	w, h := max(width, 0), max(height, 0)
+	if in.width == w && in.height == h {
+		return
+	}
+	in.width, in.height = w, h
 	in.resizeViewports()
 	in.refreshAllContents()
 }
@@ -146,6 +137,7 @@ func (in *inspectorModel) SetTab(tab inspectorTab) {
 		return
 	}
 	in.tab = tab
+	in.sourceListOpen = false
 	in.resizeViewports()
 	in.refreshAllContents()
 }
@@ -155,6 +147,7 @@ func (in *inspectorModel) SetDiffSource(src diffSourceMode) {
 		return
 	}
 	in.diffSource = src
+	in.sourceListOpen = false
 	in.resizeViewports()
 	in.refreshDiffContent()
 }
@@ -282,31 +275,39 @@ func (in *inspectorModel) UpdateMouse(msg tea.MouseMsg) tea.Cmd {
 	return cmd
 }
 
-func (in *inspectorModel) TabAtRelativeX(relX int) (inspectorTab, bool) {
-	_, spans := in.renderTabBar(max(in.width-2, 6))
-	contentX := relX - 1
-	for _, sp := range spans {
-		if contentX >= sp.startX && contentX < sp.endX {
-			return sp.tab, true
-		}
+func (in *inspectorModel) selectView(view inspectorTab) inspectorAction {
+	in.SetTab(view)
+	switch view {
+	case inspectorTabDiff:
+		return in.actionForCurrentDiffSource()
+	case inspectorTabDetails:
+		return inspectorAction{loadGitStatus: true}
 	}
-	return inspectorTabDiff, false
+	return inspectorAction{}
+}
+
+func (in *inspectorModel) Click(y int) inspectorAction {
+	if idx := y - in.navigationTop(); idx >= 0 && idx < len(inspectorTabLabels) {
+		return in.selectView(inspectorTab(idx))
+	}
+	source := y - in.bodyTop()
+	if in.tab == inspectorTabDiff && source >= 0 && source < in.sourceRows() {
+		if in.sourceRows() == 1 {
+			in.sourceListOpen = true
+			in.resizeViewports()
+			return inspectorAction{}
+		}
+		in.SetDiffSource(diffSourceMode(source))
+		return in.actionForCurrentDiffSource()
+	}
+	return inspectorAction{}
 }
 
 func (in *inspectorModel) Update(msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
-	switch msg.String() {
-	case "1":
-		in.SetTab(inspectorTabDiff)
-		return in.actionForCurrentDiffSource(), nil
-	case "2":
-		in.SetTab(inspectorTabDetails)
-		return inspectorAction{loadGitStatus: true}, nil
-	case "3":
-		in.SetTab(inspectorTabSubagents)
-		return inspectorAction{}, nil
-	case "4":
-		in.SetTab(inspectorTabWorkflows)
-		return inspectorAction{}, nil
+	key := msg.String()
+	switch key {
+	case "1", "2", "3", "4":
+		return in.selectView(inspectorTab(key[0] - '1')), nil
 	case "z":
 		if in.tab == inspectorTabDiff {
 			return inspectorAction{toggleMaximize: true}, nil
@@ -316,11 +317,9 @@ func (in *inspectorModel) Update(msg tea.KeyMsg) (inspectorAction, tea.Cmd) {
 	if in.tab != inspectorTabDiff {
 		switch msg.String() {
 		case "[":
-			in.SetTab((in.tab + inspectorTab(len(inspectorTabLabels)) - 1) % inspectorTab(len(inspectorTabLabels)))
-			return inspectorAction{}, nil
+			return in.selectView((in.tab + inspectorTab(len(inspectorTabLabels)) - 1) % inspectorTab(len(inspectorTabLabels))), nil
 		case "]":
-			in.SetTab((in.tab + 1) % inspectorTab(len(inspectorTabLabels)))
-			return inspectorAction{}, nil
+			return in.selectView((in.tab + 1) % inspectorTab(len(inspectorTabLabels))), nil
 		}
 	}
 
@@ -523,31 +522,20 @@ func (in *inspectorModel) updateWorkflows(msg tea.KeyMsg) (inspectorAction, tea.
 
 func (in *inspectorModel) resizeViewports() {
 	innerW := max(in.width-4, 8)
-	innerH := max(in.height-2, 4)
-
-	// Diff tab overhead: tab bar (1) + source bar (1) + list header/items + hint line (1).
+	tabVPH := max(in.navigationTop()-in.bodyTop(), 1)
 	listRows := 1
 	switch in.diffSource {
 	case diffSourceTurn:
 		if in.projection != nil && len(in.projection.Checkpoints) > 0 {
-			listRows = min(len(in.projection.Checkpoints), 4) + 2
-		} else {
-			listRows = 2
+			listRows = min(len(in.projection.Checkpoints), in.maxDiffItems()) + 2
 		}
 	case diffSourceCommits:
 		if len(in.commits) > 0 {
-			listRows = min(len(in.commits), 4) + 2
-		} else {
-			listRows = 2
+			listRows = min(len(in.commits), in.maxDiffItems()) + 2
 		}
-	default:
-		listRows = 1
 	}
-	diffVPH := max(innerH-listRows-3, 3)
 	in.diffViewport.Width = innerW
-	in.diffViewport.Height = diffVPH
-
-	tabVPH := max(innerH-2, 3)
+	in.diffViewport.Height = max(tabVPH-in.sourceRows()-listRows, 1)
 	in.detailsViewport.Width = innerW
 	in.detailsViewport.Height = tabVPH
 	in.subagentsViewport.Width = innerW
@@ -615,100 +603,93 @@ func (in *inspectorModel) refreshWorkflowsContent() {
 	in.workflowsViewport.SetContent(in.buildWorkflowsBody(w))
 }
 
-func (in inspectorModel) renderTabBar(innerW int) (string, []inspectorTabSpan) {
-	tabs := make([]string, 0, len(inspectorTabLabels))
-	spans := make([]inspectorTabSpan, 0, len(inspectorTabLabels))
-	cursorX := 0
-	for i, lbl := range inspectorTabLabels {
-		short := lbl
-		if innerW < 34 && len(short) > 4 {
-			short = short[:4]
-		}
-		var rendered string
-		if inspectorTab(i) == in.tab {
-			rendered = in.theme.TabActive.Render(short)
-		} else {
-			rendered = in.theme.TabInactive.Render(short)
-		}
-		w := visualWidth(rendered)
-		spans = append(spans, inspectorTabSpan{
-			tab:    inspectorTab(i),
-			startX: cursorX,
-			endX:   cursorX + w,
-		})
-		cursorX += w + 1
-		tabs = append(tabs, rendered)
+func (in inspectorModel) navigationTop() int {
+	rows := in.height - len(inspectorTabLabels)
+	if rows > int(diffSourceCount) {
+		return rows - 1
 	}
-	left := strings.Join(tabs, " ")
-	right := ""
-	if in.tab == inspectorTabDiff {
-		if in.maximized {
-			right = in.theme.ComposerPillActive.Render("z restore")
-		} else if innerW >= 38 {
-			right = in.theme.Subtle.Render("z max")
-		}
+	return rows
+}
+
+func (in inspectorModel) bodyTop() int {
+	return clampInt(in.navigationTop()-int(diffSourceCount)-1, 0, 3)
+}
+
+func (in inspectorModel) sourceRows() int {
+	if in.height >= 21 || in.sourceListOpen {
+		return int(diffSourceCount)
 	}
-	return alignLeftRight(left, right, innerW), spans
+	return 1
+}
+
+func (in inspectorModel) maxDiffItems() int {
+	return min(4, max(in.navigationTop()-in.bodyTop()-in.sourceRows()-4, 1))
 }
 
 func (in inspectorModel) View() string {
-	if in.width <= 6 || in.height <= 4 {
+	if in.width < 7 || in.height < 7 {
 		return ""
 	}
-	innerW := max(in.width-2, 6)
-	innerH := max(in.height-2, 2)
-
-	tabLine, _ := in.renderTabBar(innerW)
-
+	innerW := in.width - 4
+	title := "Project context"
+	if in.projection != nil {
+		title = in.projection.Thread.Title
+	}
+	lines := make([]string, in.height)
+	top := in.bodyTop()
+	if top > 0 {
+		lines[top/2] = in.theme.PaneTitle.Render(truncateString(title, innerW))
+	}
 	var body string
 	switch in.tab {
+	case inspectorTabDetails:
+		body = in.detailsViewport.View()
 	case inspectorTabDiff:
 		body = in.viewDiffTab(innerW)
-	case inspectorTabDetails:
-		body = clipLinesToWidth(in.detailsViewport.View(), innerW)
 	case inspectorTabSubagents:
-		body = clipLinesToWidth(in.subagentsViewport.View(), innerW)
+		body = in.subagentsViewport.View()
 	case inspectorTabWorkflows:
-		body = clipLinesToWidth(in.workflowsViewport.View(), innerW)
+		body = in.workflowsViewport.View()
 	}
-
-	full := truncateString(tabLine, innerW) + "\n" + body
-	lines := strings.Split(full, "\n")
-	for len(lines) < innerH {
-		lines = append(lines, "")
+	copy(lines[top:in.navigationTop()], strings.Split(body, "\n"))
+	for i, label := range inspectorTabLabels {
+		style := in.theme.Muted
+		marker := "  "
+		if in.tab == inspectorTab(i) {
+			marker = "▸ "
+			style = in.theme.Bold
+		}
+		if in.projection != nil && inspectorTab(i) == inspectorTabSubagents {
+			label += fmt.Sprintf(" (%d)", len(in.projection.Subagents))
+		}
+		if inspectorTab(i) == inspectorTabWorkflows {
+			label += fmt.Sprintf(" (%d)", len(in.workflows))
+		}
+		lines[in.navigationTop()+i] = alignLeftRight(style.Render(marker+label), in.theme.Subtle.Render(fmt.Sprint(i+1)), innerW)
 	}
-	if len(lines) > innerH {
-		lines = lines[:innerH]
+	for i, line := range lines {
+		lines[i] = "  " + truncateString(line, innerW)
 	}
-
-	borderStyle := in.theme.Pane
-	if in.focused {
-		borderStyle = in.theme.PaneFocused
-	}
-	rendered := borderStyle.Width(innerW).Height(innerH).Render(strings.Join(lines, "\n"))
-	return clampRenderedBox(rendered, in.width, in.height)
+	return strings.Join(lines, "\n")
 }
 
-func (in inspectorModel) renderDiffSourceBar(innerW int) string {
-	useShort := innerW < 54
-	parts := make([]string, 0, diffSourceCount)
-	for i := diffSourceMode(0); i < diffSourceCount; i++ {
-		lbl := diffSourceLabels[i]
-		if useShort {
-			lbl = diffSourceShortLabels[i]
-		}
-		if i == in.diffSource {
-			parts = append(parts, in.theme.DiffSourceTabActive.Render(lbl))
+func (in inspectorModel) diffSourceList() []string {
+	if in.sourceRows() == 1 {
+		return []string{in.theme.Bold.Render(diffSourceLabels[in.diffSource] + " ▾")}
+	}
+	var lines []string
+	for i, label := range diffSourceLabels {
+		if diffSourceMode(i) == in.diffSource {
+			lines = append(lines, in.theme.Bold.Render("▸ "+label))
 		} else {
-			parts = append(parts, in.theme.DiffSourceTab.Render(lbl))
+			lines = append(lines, in.theme.Muted.Render("  "+label))
 		}
 	}
-	return truncateString(strings.Join(parts, " "), innerW)
+	return lines
 }
 
 func (in inspectorModel) viewDiffTab(innerW int) string {
-	var lines []string
-	lines = append(lines, in.renderDiffSourceBar(innerW))
+	lines := in.diffSourceList()
 
 	switch in.diffSource {
 	case diffSourceTurn:
@@ -720,7 +701,7 @@ func (in inspectorModel) viewDiffTab(innerW int) string {
 				lines = append(lines, in.theme.Muted.Render("No checkpoints yet · s source · t thread diff"))
 			} else {
 				lines = append(lines, in.theme.SectionHeader.Render(fmt.Sprintf("CHECKPOINTS (%d)", len(cps))))
-				maxList := 4
+				maxList := in.maxDiffItems()
 				start := scrollWindowStart(in.checkpointCursor, len(cps), maxList)
 				end := min(start+maxList, len(cps))
 				for i := start; i < end; i++ {
@@ -749,7 +730,7 @@ func (in inspectorModel) viewDiffTab(innerW int) string {
 			lines = append(lines, in.theme.Muted.Render("No recent commits loaded · Enter refresh"))
 		} else {
 			lines = append(lines, in.theme.SectionHeader.Render(fmt.Sprintf("COMMITS (%d)", len(in.commits))))
-			maxList := 4
+			maxList := in.maxDiffItems()
 			start := scrollWindowStart(in.commitCursor, len(in.commits), maxList)
 			end := min(start+maxList, len(in.commits))
 			for i := start; i < end; i++ {
@@ -775,6 +756,10 @@ func (in inspectorModel) viewDiffTab(innerW int) string {
 		lines = append(lines, in.theme.Subtle.Render(truncateString(fmt.Sprintf("Branch vs %s · Enter refresh · s/[/] source · z max", base), innerW)))
 	}
 
+	if !in.sourceListOpen {
+		space := max(0, in.navigationTop()-in.bodyTop()-1)
+		lines = lines[:min(len(lines), space)]
+	}
 	lines = append(lines, clipLinesToWidth(in.diffViewport.View(), innerW))
 	return strings.Join(lines, "\n")
 }
@@ -782,7 +767,26 @@ func (in inspectorModel) viewDiffTab(innerW int) string {
 func (in inspectorModel) buildDetailsBody(innerW int) string {
 	var lines []string
 
-	lines = append(lines, in.theme.SectionHeader.Render("GIT WORKSPACE"))
+	if usage := latestTokenUsage(in.projection); usage != nil {
+		lines = append(lines, in.theme.SectionHeader.Render("Token usage"))
+		usedStr := formatCompactNumber(usage.UsedTokens)
+		if usage.MaxTokens != nil && *usage.MaxTokens > 0 {
+			usedStr += " / " + formatCompactNumber(*usage.MaxTokens)
+		}
+		lines = append(lines, in.kv("Context", usedStr, innerW))
+		if usage.InputTokens > 0 || usage.OutputTokens > 0 {
+			lines = append(lines, in.kv("In / Out", fmt.Sprintf("%s / %s", formatCompactNumber(usage.InputTokens), formatCompactNumber(usage.OutputTokens)), innerW))
+		}
+		if usage.CachedInputTokens > 0 {
+			lines = append(lines, in.kv("Cached", formatCompactNumber(usage.CachedInputTokens), innerW))
+		}
+		if usage.TotalCostUSD != nil {
+			lines = append(lines, in.kv("Cost", fmt.Sprintf("$%.4f", *usage.TotalCostUSD), innerW))
+		}
+		lines = append(lines, "")
+	}
+
+	lines = append(lines, in.theme.SectionHeader.Render("Workspace"))
 	if in.gitStatus != nil {
 		gs := in.gitStatus
 		branch := gs.Branch
@@ -817,7 +821,7 @@ func (in inspectorModel) buildDetailsBody(innerW int) string {
 	} else if in.gitErr != "" {
 		lines = append(lines, in.theme.Subtle.Render(truncateString("Git: "+in.gitErr, innerW)))
 	} else {
-		lines = append(lines, in.theme.Subtle.Render("Not a git workspace or loading..."))
+		lines = append(lines, in.theme.Subtle.Render("Workspace details unavailable"))
 	}
 
 	if in.projection == nil {
@@ -826,7 +830,7 @@ func (in inspectorModel) buildDetailsBody(innerW int) string {
 	}
 
 	th := in.projection.Thread
-	lines = append(lines, "", in.theme.SectionHeader.Render("THREAD DETAILS"))
+	lines = append(lines, "", in.theme.SectionHeader.Render("Thread details"))
 	lines = append(lines, in.kv("ID", string(th.ID), innerW))
 	lines = append(lines, in.kv("Provider", string(th.ProviderInstanceID), innerW))
 	lines = append(lines, in.kv("Model", th.ModelSelection.Model, innerW))
@@ -848,26 +852,8 @@ func (in inspectorModel) buildDetailsBody(innerW int) string {
 		lines = append(lines, in.kv("Forked", string(th.ForkedFrom.ThreadID), innerW))
 	}
 
-	if usage := latestTokenUsage(in.projection); usage != nil {
-		lines = append(lines, "", in.theme.SectionHeader.Render("TOKEN USAGE"))
-		usedStr := formatCompactNumber(usage.UsedTokens)
-		if usage.MaxTokens != nil && *usage.MaxTokens > 0 {
-			usedStr += " / " + formatCompactNumber(*usage.MaxTokens)
-		}
-		lines = append(lines, in.kv("Context", usedStr, innerW))
-		if usage.InputTokens > 0 || usage.OutputTokens > 0 {
-			lines = append(lines, in.kv("In / Out", fmt.Sprintf("%s / %s", formatCompactNumber(usage.InputTokens), formatCompactNumber(usage.OutputTokens)), innerW))
-		}
-		if usage.CachedInputTokens > 0 {
-			lines = append(lines, in.kv("Cached", formatCompactNumber(usage.CachedInputTokens), innerW))
-		}
-		if usage.TotalCostUSD != nil {
-			lines = append(lines, in.kv("Cost", fmt.Sprintf("$%.4f", *usage.TotalCostUSD), innerW))
-		}
-	}
-
 	if caps := in.effectiveCapabilities(); caps != nil {
-		lines = append(lines, "", in.theme.SectionHeader.Render("CAPABILITIES"))
+		lines = append(lines, "", in.theme.SectionHeader.Render("Capabilities"))
 		lines = append(lines, in.kv("Steer", yesNo(caps.Turns.SupportsActiveSteering), innerW))
 		lines = append(lines, in.kv("Interrupt", yesNo(caps.Turns.SupportsInterrupt), innerW))
 		lines = append(lines, in.kv("Native Fork", yesNo(caps.Threads.CanForkThread), innerW))
@@ -989,7 +975,7 @@ func (in inspectorModel) buildWorkflowsBody(innerW int) string {
 
 func (in inspectorModel) kv(label, value string, width int) string {
 	valW := max(width-len(label)-3, 6)
-	return truncateString(in.theme.Subtle.Render(label+": ")+in.theme.Bold.Render(truncateString(value, valW)), width)
+	return truncateString(in.theme.Subtle.Render(label+": ")+in.theme.Muted.Render(truncateString(value, valW)), width)
 }
 
 func (in inspectorModel) effectiveCapabilities() *domain.ProviderCapabilities {

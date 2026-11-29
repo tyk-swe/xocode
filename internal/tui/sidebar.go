@@ -157,15 +157,6 @@ func (s *sidebarModel) SelectedThread() (domain.ThreadShell, bool) {
 	return domain.ThreadShell{}, false
 }
 
-func (s *sidebarModel) FirstThread() (domain.ThreadShell, bool) {
-	for _, row := range s.rows {
-		if row.kind == sidebarRowThread {
-			return row.thread, true
-		}
-	}
-	return domain.ThreadShell{}, false
-}
-
 func (s *sidebarModel) StartFilter() tea.Cmd {
 	s.filtering = true
 	return s.filterInput.Focus()
@@ -487,6 +478,9 @@ func (s *sidebarModel) visibleLineBudget() int {
 }
 
 func (s *sidebarModel) ensureCursorVisible() {
+	if s.height == 0 {
+		return
+	}
 	if s.cursor < 0 || len(s.rows) == 0 {
 		s.offset = 0
 		return
@@ -585,9 +579,10 @@ func (s sidebarModel) renderLinesWithHits() ([]string, []sidebarRowHit) {
 	var hits []sidebarRowHit
 
 	if len(s.rows) == 0 {
-		lines = append(lines, s.theme.Muted.Render(truncateString("No threads yet.", innerW)))
-		if len(lines) < innerH {
-			lines = append(lines, s.theme.Subtle.Render(truncateString("Type below or press n.", innerW)))
+		if s.filterInput.Value() != "" {
+			lines = append(lines, s.theme.Muted.Render(truncateString("No matching threads.", innerW)))
+		} else {
+			lines = append(lines, s.theme.Muted.Render(truncateString("No threads yet. Press n to start one.", innerW)))
 		}
 		return lines, hits
 	}
@@ -644,14 +639,12 @@ func (s sidebarModel) renderThreadCard(row sidebarRow, isSelected bool, innerW i
 	isUnread := s.unread[th.ID] || th.HasUnseenCompletion || th.HasUnseenFailure
 
 	cardStyle := s.theme.InboxCard
-	contentW := max(innerW-2, 4)
 	if isSelected {
 		cardStyle = s.theme.InboxCardSelected
-		contentW = max(innerW-3, 4)
 	} else if isActive {
 		cardStyle = s.theme.InboxCardActive
-		contentW = max(innerW-3, 4)
 	}
+	contentW := max(innerW-cardStyle.GetHorizontalFrameSize(), 4)
 
 	projName := strings.TrimSpace(row.project.Title)
 	if projName == "" {
@@ -700,7 +693,7 @@ func (s sidebarModel) renderThreadCard(row sidebarRow, isSelected bool, innerW i
 		cardLines = append(cardLines, line3)
 	}
 
-	rendered := cardStyle.Width(innerW).Render(strings.Join(cardLines, "\n"))
+	rendered := cardStyle.Width(innerW - cardStyle.GetHorizontalBorderSize()).Render(strings.Join(cardLines, "\n"))
 	out := strings.Split(rendered, "\n")
 	if len(out) > maxLines {
 		out = out[:maxLines]

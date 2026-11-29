@@ -88,15 +88,13 @@ type Model struct {
 	defaultConfig config.Config
 
 	initialProject domain.ProjectID
-	initialThread  domain.ThreadID
 
 	width               int
 	height              int
 	showSidebar         bool
 	showInspector       bool
 	diffMaximized       bool
-	userToggledSidebar  bool
-	userToggledInspect  bool
+	inboxReturnFocus    FocusPane
 	focus               FocusPane
 	overlay             OverlayKind
 	toastText           string
@@ -116,6 +114,9 @@ type Model struct {
 	lastSidebarUndo     *sidebarUndoAction
 
 	// Mouse hit-testing regions
+	wordmarkRect     paneRect
+	popupRect        paneRect
+	queueRect        paneRect
 	sidebarRect      paneRect
 	timelineRect     paneRect
 	inspectorRect    paneRect
@@ -174,11 +175,9 @@ func NewModel(backend Backend, opts ...Option) Model {
 		sub:               &subState{},
 		defaultConfig:     defCfg,
 		initialProject:    cfg.initialProject,
-		initialThread:     cfg.initialThread,
+		activeThreadID:    cfg.initialThread,
 		width:             120,
 		height:            36,
-		showSidebar:       true,
-		showInspector:     false,
 		discoveringModels: backend != nil,
 		focus:             FocusComposer,
 		overlay:           OverlayNone,
@@ -285,24 +284,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sidebar.SetData(m.projects, m.threads, m.archivedThreads)
 
 		var cmds []tea.Cmd
-		targetThread := m.activeThreadID
-		if targetThread == "" && m.initialThread != "" {
-			targetThread = m.initialThread
-		}
-		if targetThread == "" && !m.draftMode {
-			if first, ok := m.sidebar.FirstThread(); ok {
-				targetThread = first.ID
-			}
-		}
-		if targetThread != "" {
-			m.draftMode = false
-			m.activeThreadID = targetThread
-			m.sidebar.SetActiveThread(targetThread)
+		if m.activeThreadID != "" {
+			m.sidebar.SetActiveThread(m.activeThreadID)
 			m.loadingThread = true
-			cmds = append(cmds, m.loadThreadCmd(targetThread))
-		} else {
-			m.enterDraftMode()
-			cmds = append(cmds, m.setFocus(FocusComposer))
+			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+		} else if !m.draftMode {
+			m.draftMode = true
+			m.resetDraftState()
+			m.recalculateLayout()
+			cmds = append(cmds, m.setFocus(m.focus))
 		}
 		if pid := m.activeProjectID(); pid != "" {
 			cmds = append(cmds, m.loadWorkflowsCmd(pid))
@@ -320,9 +310,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
 		m.inspector.SetProjection(m.activeProj, m.activeProvider())
-		if m.draftMode {
-			m.syncTimelineDraftContext()
-		}
 		if m.overlay == OverlayModelPicker {
 			m.modelPicker.UpdateProviders(m.providers, m.discoveringModels)
 		}
@@ -335,9 +322,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.providers = mergeDiscoveredProviders(m.providers, msg.discovered)
 			m.syncDraftProviderDefaults()
 			m.inspector.SetProjection(m.activeProj, m.activeProvider())
-			if m.draftMode {
-				m.syncTimelineDraftContext()
-			}
 			m.recalculateLayout()
 		}
 		if m.overlay == OverlayModelPicker {
@@ -346,6 +330,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case threadLoadedMsg:
+		if msg.threadID != m.activeThreadID || m.activeThreadID == "" {
+			return m, nil
+		}
 		m.loadingThread = false
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
@@ -501,6 +488,9 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 		m.modelPicker.SetRuntimeState(m.activeRunInProgress(), m.discoveringModels)
 	}
 	if threadChanged {
+		m.showInspector = m.width >= contextDockWidth
+		m.diffMaximized = false
+		m.inspector.SetMaximized(false)
 		m.editingQueuedRunID = ""
 		m.composer.SeedHistory(extractUserPrompts(&pCopy))
 		if wd := m.activeWorkspaceDir(); wd != "" {
@@ -518,7 +508,7 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 	}
 
 	hasPending := m.timeline.PendingRequest() != nil
-	if hasPending && !hadPending && strings.TrimSpace(m.composer.Value()) == "" && m.overlay == OverlayNone {
+	if hasPending && !hadPending && !m.showSidebar && strings.TrimSpace(m.composer.Value()) == "" && m.overlay == OverlayNone {
 		cmds = append(cmds, m.setFocus(FocusRuntimeRequest))
 	} else if !hasPending && m.focus == FocusRuntimeRequest {
 		cmds = append(cmds, m.setFocus(FocusComposer))
@@ -565,14 +555,6 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		m.threads = removeShellByID(m.threads, ev.ThreadID)
 		m.sidebar.RemoveThread(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
-			m.activeThreadID = ""
-			m.activeProj = nil
-			m.inspector.SetProjection(nil, nil)
-			if first, ok := m.sidebar.FirstThread(); ok {
-				m.activeThreadID = first.ID
-				m.sidebar.SetActiveThread(first.ID)
-				return m, m.loadThreadCmd(first.ID)
-			}
 			m.enterDraftMode()
 			return m, m.setFocus(FocusComposer)
 		}
@@ -637,6 +619,20 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.showSidebar && !m.sidebarRect.contains(msg.X, msg.Y) {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			return m.toggleInbox()
+		}
+		return m, nil
+	}
+	if m.contextOverlaid() && !m.showSidebar && !m.inspectorRect.contains(msg.X, msg.Y) {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			m.showInspector = false
+			m.recalculateLayout()
+			return m, m.setFocus(FocusComposer)
+		}
+		return m, nil
+	}
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
 		switch {
 		case m.sidebarRect.contains(msg.X, msg.Y):
@@ -674,22 +670,8 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 		case m.inspectorRect.contains(msg.X, msg.Y):
 			focusCmd := m.setFocus(FocusInspector)
-			relY := msg.Y - m.inspectorRect.y
-			relX := msg.X - m.inspectorRect.x
-			if relY == 1 {
-				if tab, ok := m.inspector.TabAtRelativeX(relX); ok {
-					m.inspector.SetTab(tab)
-					if tab == inspectorTabDiff {
-						return m, tea.Batch(focusCmd, m.loadCurrentDiffSourceCmd())
-					}
-					if tab == inspectorTabDetails {
-						if wd := m.activeWorkspaceDir(); wd != "" {
-							return m, tea.Batch(focusCmd, m.loadGitStatusCmd(wd))
-						}
-					}
-				}
-			}
-			return m, focusCmd
+			act := m.inspector.Click(msg.Y - m.inspectorRect.y)
+			return m.applyInspectorAction(act, focusCmd)
 
 		case m.composerRect.contains(msg.X, msg.Y):
 			switch {
@@ -706,9 +688,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 		case m.timelineRect.contains(msg.X, msg.Y):
 			if m.timeline.requestWidget.HasPending() {
-				reqView := m.timeline.requestWidget.View(max(m.timelineRect.w-2, 10), m.focus == FocusRuntimeRequest)
+				reqView := m.timeline.requestWidget.View(m.timelineRect.w, m.focus == FocusRuntimeRequest)
 				reqH := lipgloss.Height(reqView)
-				if msg.Y >= m.timelineRect.y+m.timelineRect.h-reqH-1 {
+				if msg.Y >= m.timelineRect.y+m.timelineRect.h-reqH {
 					return m, m.setFocus(FocusRuntimeRequest)
 				}
 			}
@@ -730,6 +712,9 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleOverlayKey(msg)
 	}
 
+	if m.showSidebar && key != "ctrl+b" && key != "ctrl+n" && key != "ctrl+c" && key != "?" {
+		return m.handleSidebarKey(msg)
+	}
 	switch key {
 	case "ctrl+c":
 		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
@@ -745,25 +730,13 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+n":
 		m.enterDraftMode()
 		focusCmd := m.setFocus(FocusComposer)
-		toastCmd := m.setToast(toastInfo, "New draft thread · type below and press Enter")
-		return m, tea.Batch(focusCmd, toastCmd)
+		return m, focusCmd
 
 	case "ctrl+shift+n":
 		return m.openNewThreadModal("", false, "", "")
 
 	case "ctrl+b":
-		m.diffMaximized = false
-		m.inspector.SetMaximized(false)
-		m.showSidebar = !m.showSidebar
-		m.userToggledSidebar = true
-		if m.showSidebar && m.width < 120 {
-			m.showInspector = false
-		}
-		if !m.showSidebar && m.focus == FocusSidebar {
-			m.setFocus(FocusComposer)
-		}
-		m.recalculateLayout()
-		return m, nil
+		return m.toggleInbox()
 
 	case "ctrl+d":
 		return m.toggleDiffPanel()
@@ -1084,7 +1057,10 @@ func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.recalculateLayout()
 			return m, nil
 		}
-		return m, m.setFocus(FocusTimeline)
+		if m.activeThreadID != "" {
+			return m, m.setFocus(FocusTimeline)
+		}
+		return m, nil
 	}
 
 	prevPopupH := m.composer.PopupHeight()
@@ -1100,8 +1076,7 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.sidebar.filtering {
 		switch msg.String() {
 		case "esc":
-			m.sidebar.ClearFilter()
-			return m, nil
+			return m.toggleInbox()
 		case "enter":
 			m.sidebar.filtering = false
 			m.sidebar.filterInput.Blur()
@@ -1172,7 +1147,7 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setThreadSettledCmd(th.ID, nextSettled, notice)
 		}
 		return m, nil
-	case "u":
+	case "u", "ctrl+z":
 		if cmd, ok := m.tryUndoSidebarAction(); ok {
 			return m, cmd
 		}
@@ -1220,7 +1195,7 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "esc":
-		return m, m.setFocus(FocusComposer)
+		return m.toggleInbox()
 	}
 	return m, nil
 }
@@ -1240,24 +1215,14 @@ func (m Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 	if act.openCheckpointDiff != nil && m.activeThreadID != "" {
-		m.showInspector = true
-		m.userToggledInspect = true
-		if m.width < 120 {
-			m.showSidebar = false
-		}
-		m.inspector.SetTab(inspectorTabDiff)
+		m.openContext(inspectorTabDiff)
 		m.inspector.SetDiffSource(diffSourceTurn)
 		m.inspector.SelectCheckpointByID(*act.openCheckpointDiff)
 		m.inspector.SetDiffLoading(true)
 		m.recalculateLayout()
 		cmds = append(cmds, m.loadCheckpointDiffCmd(m.activeThreadID, *act.openCheckpointDiff))
 	} else if act.openThreadDiff && m.activeThreadID != "" {
-		m.showInspector = true
-		m.userToggledInspect = true
-		if m.width < 120 {
-			m.showSidebar = false
-		}
-		m.inspector.SetTab(inspectorTabDiff)
+		m.openContext(inspectorTabDiff)
 		m.inspector.SetDiffSource(diffSourceTurn)
 		m.inspector.SetDiffLoading(true)
 		m.recalculateLayout()
@@ -1278,9 +1243,17 @@ func (m Model) handleInspectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.recalculateLayout()
 			return m, nil
 		}
+		if m.width < contextDockWidth || m.draftMode {
+			m.showInspector = false
+			m.recalculateLayout()
+		}
 		return m, m.setFocus(FocusComposer)
 	}
 	act, cmd := m.inspector.Update(msg)
+	return m.applyInspectorAction(act, cmd)
+}
+
+func (m Model) applyInspectorAction(act inspectorAction, cmd tea.Cmd) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	if cmd != nil {
 		cmds = append(cmds, cmd)
@@ -1359,8 +1332,17 @@ func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, te
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
+	m.showSidebar = false
+	m.sidebar.ClearFilter()
+	if id != m.activeThreadID {
+		m.activeProj = nil
+		m.timeline.SetProjection(nil)
+		m.inspector.SetProjection(nil, nil)
+		m.composer.StashIfNonEmpty()
+	}
 	m.draftMode = false
 	m.activeThreadID = id
+	m.recalculateLayout()
 	m.sidebar.SetActiveThread(id)
 	m.loadingThread = true
 	focusCmd := m.setFocus(FocusComposer)
@@ -1467,6 +1449,13 @@ func (m *Model) syncDraftProviderDefaults() {
 
 func (m *Model) enterDraftMode() {
 	preservedProjectID := m.activeProjectID()
+	m.showSidebar = false
+	m.sidebar.ClearFilter()
+	m.sidebar.SetActiveThread("")
+	m.showInspector = false
+	m.loadingThread = false
+	m.toastText = ""
+	m.composer.StashIfNonEmpty()
 	m.draftMode = true
 	m.activeThreadID = ""
 	m.activeProj = nil
@@ -1474,8 +1463,10 @@ func (m *Model) enterDraftMode() {
 	m.diffMaximized = false
 	m.inspector.SetMaximized(false)
 	m.inspector.SetProjection(nil, nil)
+	m.inspector.SetTab(inspectorTabDetails)
+	m.timeline.SetProjection(nil)
+	m.composer.SeedHistory(nil)
 	m.resetDraftStateForProject(preservedProjectID)
-	m.syncTimelineDraftContext()
 	if m.overlay == OverlayModelPicker {
 		m.modelPicker.SetRuntimeState(false, m.discoveringModels)
 	}
@@ -1485,18 +1476,8 @@ func (m *Model) enterDraftMode() {
 	m.recalculateLayout()
 }
 
-func (m *Model) syncTimelineDraftContext() {
-	projTitle := ""
-	if p := m.findProject(m.draft.ProjectID); p != nil {
-		projTitle = p.Title
-	}
-	modelStr := m.formatProviderModelLabel(m.draft.ProviderID, m.draft.Model)
-	m.timeline.SetDraftContext(m.draftMode, projTitle, m.draft.UseWorktree, modelStr)
-}
-
 func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 	m.draft.UseWorktree = !m.draft.UseWorktree
-	m.syncTimelineDraftContext()
 	m.recalculateLayout()
 	label := "Local checkout"
 	if m.draft.UseWorktree {
@@ -1625,7 +1606,6 @@ func (m Model) applyModelPickerResult(res modelPickerResult) (Model, tea.Cmd) {
 		m.draft.Model = res.Model
 		m.draft.Options = cloneOptionMap(res.Options)
 		m.draft.RuntimeMode = res.RuntimeMode
-		m.syncTimelineDraftContext()
 		m.recalculateLayout()
 		return m, m.setToast(toastSuccess, "Draft set to "+m.formatProviderModelLabel(res.ProviderID, res.Model))
 	}
@@ -1715,26 +1695,44 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 	return m, m.setInteractionModeCmd(m.activeThreadID, next)
 }
 
+func (m Model) toggleInbox() (Model, tea.Cmd) {
+	if m.showSidebar {
+		m.showSidebar = false
+		m.sidebar.ClearFilter()
+		m.recalculateLayout()
+		if m.inboxReturnFocus == FocusInspector && !m.showInspector ||
+			m.inboxReturnFocus == FocusRuntimeRequest && m.timeline.PendingRequest() == nil {
+			return m, m.setFocus(FocusComposer)
+		}
+		return m, m.setFocus(m.inboxReturnFocus)
+	}
+	m.showSidebar = true
+	m.inboxReturnFocus = m.focus
+	m.recalculateLayout()
+	return m, m.setFocus(FocusSidebar)
+}
+
+func (m *Model) openContext(view inspectorTab) tea.Cmd {
+	m.showInspector = true
+	m.inspector.SetTab(view)
+	cmd := m.setFocus(FocusInspector)
+	m.recalculateLayout()
+	return cmd
+}
+
 func (m Model) toggleDiffPanel() (Model, tea.Cmd) {
-	m.showInspector = !m.showInspector
-	m.userToggledInspect = true
-	if !m.showInspector {
+	if m.activeThreadID == "" {
+		return m, nil
+	}
+	if m.showInspector && m.inspector.tab == inspectorTabDiff {
+		m.showInspector = m.width >= contextDockWidth
+		m.inspector.SetTab(inspectorTabDetails)
 		m.diffMaximized = false
 		m.inspector.SetMaximized(false)
-		var focusCmd tea.Cmd
-		if m.focus == FocusInspector {
-			focusCmd = m.setFocus(FocusComposer)
-		}
 		m.recalculateLayout()
-		return m, focusCmd
+		return m, m.setFocus(FocusComposer)
 	}
-	if m.width < 120 {
-		m.showSidebar = false
-	}
-	m.inspector.SetTab(inspectorTabDiff)
-	focusCmd := m.setFocus(FocusInspector)
-	m.recalculateLayout()
-	return m, tea.Batch(focusCmd, m.loadCurrentDiffSourceCmd())
+	return m, tea.Batch(m.openContext(inspectorTabDiff), m.loadCurrentDiffSourceCmd())
 }
 
 func (m Model) loadCurrentDiffSourceCmd() tea.Cmd {
@@ -1960,7 +1958,6 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	case "worktree":
 		if m.draftMode && sc.Raw == "" {
 			m.draft.UseWorktree = !m.draft.UseWorktree
-			m.syncTimelineDraftContext()
 			return m, m.setToast(toastInfo, fmt.Sprintf("Worktree: %s", yesNo(m.draft.UseWorktree)))
 		}
 		return m.openNewThreadModal("", true, sc.Raw, "")
@@ -2134,12 +2131,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread for diff")
 		}
-		m.showInspector = true
-		m.userToggledInspect = true
-		if m.width < 120 {
-			m.showSidebar = false
-		}
-		m.inspector.SetTab(inspectorTabDiff)
+		m.openContext(inspectorTabDiff)
 		m.inspector.SetDiffSource(diffSourceTurn)
 		m.recalculateLayout()
 		m.inspector.SetDiffLoading(true)
@@ -2201,12 +2193,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m.dispatchUserMessage(sc.Raw, domain.DispatchQueueAfterActive)
 
 	case "workflow":
-		m.showInspector = true
-		m.userToggledInspect = true
-		if m.width < 120 {
-			m.showSidebar = false
-		}
-		m.inspector.SetTab(inspectorTabWorkflows)
+		m.openContext(inspectorTabWorkflows)
 		m.recalculateLayout()
 		if len(sc.Args) > 0 && strings.EqualFold(sc.Args[0], "resume") {
 			var runID domain.WorkflowRunID
@@ -2244,12 +2231,7 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		if m.activeThreadID == "" {
 			return m, nil
 		}
-		m.showInspector = true
-		m.userToggledInspect = true
-		if m.width < 120 {
-			m.showSidebar = false
-		}
-		m.inspector.SetTab(inspectorTabDiff)
+		m.openContext(inspectorTabDiff)
 		m.inspector.SetDiffSource(diffSourceTurn)
 		m.inspector.SelectCheckpointByID(item.CheckpointID)
 		m.inspector.SetDiffLoading(true)
@@ -2270,20 +2252,11 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		case "toggle_plan_mode":
 			return m.togglePlanMode()
 		case "toggle_sidebar":
-			m.diffMaximized = false
-			m.inspector.SetMaximized(false)
-			m.showSidebar = !m.showSidebar
-			m.userToggledSidebar = true
-			if m.showSidebar && m.width < 120 {
-				m.showInspector = false
-			}
-			m.recalculateLayout()
-			return m, nil
+			return m.toggleInbox()
 		case "toggle_inspector":
 			return m.toggleDiffPanel()
 		case "toggle_diff_maximize":
-			m.showInspector = true
-			m.inspector.SetTab(inspectorTabDiff)
+			m.openContext(inspectorTabDiff)
 			m.diffMaximized = !m.diffMaximized
 			m.inspector.SetMaximized(m.diffMaximized)
 			m.recalculateLayout()
@@ -2314,25 +2287,15 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		case "mode_default":
 			return m.executeSlashCommand(SlashCommand{Name: "mode", Args: []string{"default"}})
 		case "tab_workflows":
-			m.showInspector = true
-			m.inspector.SetTab(inspectorTabWorkflows)
-			m.recalculateLayout()
-			return m, m.setFocus(FocusInspector)
+			return m, m.openContext(inspectorTabWorkflows)
 		case "tab_info":
-			m.showInspector = true
-			m.inspector.SetTab(inspectorTabDetails)
-			m.recalculateLayout()
-			var cmds []tea.Cmd
-			cmds = append(cmds, m.setFocus(FocusInspector))
+			focusCmd := m.openContext(inspectorTabDetails)
 			if wd := m.activeWorkspaceDir(); wd != "" {
-				cmds = append(cmds, m.loadGitStatusCmd(wd))
+				return m, tea.Batch(focusCmd, m.loadGitStatusCmd(wd))
 			}
-			return m, tea.Batch(cmds...)
+			return m, focusCmd
 		case "tab_subagents":
-			m.showInspector = true
-			m.inspector.SetTab(inspectorTabSubagents)
-			m.recalculateLayout()
-			return m, m.setFocus(FocusInspector)
+			return m, m.openContext(inspectorTabSubagents)
 		case "refresh_models":
 			m.discoveringModels = true
 			return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
@@ -2351,162 +2314,9 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleResize(width, height int) {
-	m.width = max(width, 20)
-	m.height = max(height, 10)
-
-	if m.width < 90 {
-		if !m.userToggledSidebar {
-			m.showSidebar = false
-		}
-		if !m.userToggledInspect {
-			m.showInspector = false
-		}
-		if m.showSidebar && m.showInspector {
-			m.showInspector = false
-		}
-	} else if m.width < 120 {
-		if !m.userToggledInspect {
-			m.showInspector = false
-		}
-		if !m.userToggledSidebar {
-			m.showSidebar = true
-		}
-		if m.showSidebar && m.showInspector {
-			m.showInspector = false
-		}
-	} else {
-		if !m.userToggledSidebar {
-			m.showSidebar = true
-		}
-	}
-
-	if m.overlay == OverlayHelp {
-		m.helpModal.Resize(m.width, m.height)
-	}
-	m.recalculateLayout()
-}
-
-func (m *Model) recalculateLayout() {
-	w := max(m.width, 20)
-	h := max(m.height, 10)
-
-	headerH := 1
-	footerH := 1
-	toastH := 0
-	if m.toastText != "" {
-		toastH = 1
-	}
-
-	queued := m.queuedRuns()
-	queuedH := m.composer.QueuedBarHeight(queued)
-	popupH := m.composer.PopupHeight()
-
-	composerH := 6
-	if h < 26 {
-		composerH = 4
-	} else if h < 32 {
-		composerH = 5
-	}
-
-	bodyH := h - headerH - footerH - toastH - popupH - queuedH - composerH
-	if bodyH < 5 {
-		composerH = 4
-		bodyH = max(h-headerH-footerH-toastH-popupH-queuedH-composerH, 4)
-	}
-
-	bodyY := headerH + toastH
-
-	if m.diffMaximized && m.showInspector {
-		m.sidebar.SetSize(0, bodyH)
-		m.timeline.SetSize(0, bodyH)
-		m.inspector.SetSize(w, bodyH)
-		m.composer.SetSize(w, composerH)
-
-		m.sidebarRect = paneRect{}
-		m.timelineRect = paneRect{}
-		m.inspectorRect = paneRect{x: 0, y: bodyY, w: w, h: bodyH}
-		composerY := bodyY + bodyH + popupH + queuedH
-		m.composerRect = paneRect{x: 0, y: composerY, w: w, h: composerH}
-		m.updateComposerPillRects(composerY, composerH, queued)
-		return
-	}
-
-	sidebarW := 0
-	inspectorW := 0
-
-	if m.showSidebar {
-		switch {
-		case w >= 140:
-			sidebarW = 32
-		case w >= 110:
-			sidebarW = 28
-		case w >= 70:
-			sidebarW = 24
-		default:
-			sidebarW = max(w/3, 16)
-		}
-	}
-
-	if m.showInspector {
-		switch {
-		case w >= 140:
-			inspectorW = 48
-		case w >= 110:
-			inspectorW = 40
-		case w >= 70:
-			inspectorW = 32
-		default:
-			inspectorW = max(w/2, 20)
-		}
-	}
-
-	minTimelineW := 24
-	if w-sidebarW-inspectorW < minTimelineW {
-		if inspectorW > 0 && w-sidebarW >= minTimelineW {
-			inspectorW = max(w-sidebarW-minTimelineW, 0)
-			if inspectorW < 20 {
-				inspectorW = 0
-			}
-		}
-		if w-sidebarW-inspectorW < minTimelineW && sidebarW > 0 {
-			sidebarW = max(w-inspectorW-minTimelineW, 0)
-			if sidebarW < 16 {
-				sidebarW = 0
-			}
-		}
-	}
-
-	timelineW := max(w-sidebarW-inspectorW, 12)
-
-	m.sidebar.SetSize(sidebarW, bodyH)
-	m.timeline.SetSize(timelineW, bodyH)
-	m.inspector.SetSize(inspectorW, bodyH)
-	m.composer.SetSize(w, composerH)
-
-	curX := 0
-	if sidebarW > 4 {
-		m.sidebarRect = paneRect{x: curX, y: bodyY, w: sidebarW, h: bodyH}
-		curX += sidebarW
-	} else {
-		m.sidebarRect = paneRect{}
-	}
-	m.timelineRect = paneRect{x: curX, y: bodyY, w: timelineW, h: bodyH}
-	curX += timelineW
-	if inspectorW > 6 {
-		m.inspectorRect = paneRect{x: curX, y: bodyY, w: inspectorW, h: bodyH}
-	} else {
-		m.inspectorRect = paneRect{}
-	}
-
-	composerY := bodyY + bodyH + popupH + queuedH
-	m.composerRect = paneRect{x: 0, y: composerY, w: w, h: composerH}
-	m.updateComposerPillRects(composerY, composerH, queued)
-}
-
 func (m *Model) updateComposerPillRects(composerY, composerH int, queued []queuedRunSummary) {
 	pillY := composerY + composerH - 2
-	const baseX = 2
+	baseX := m.composerRect.x + 2
 	spans := m.composer.PillSpans(m.buildComposerRenderCtx(queued))
 	offset := func(r paneRect) paneRect {
 		if r.w <= 0 || r.h <= 0 {
@@ -2521,6 +2331,12 @@ func (m *Model) updateComposerPillRects(composerY, composerH int, queued []queue
 }
 
 func (m *Model) setFocus(pane FocusPane) tea.Cmd {
+	if pane != FocusInspector && pane != FocusSidebar && m.contextOverlaid() {
+		m.showInspector = m.activeThreadID != "" && m.width >= contextDockWidth
+		m.diffMaximized = false
+		m.inspector.SetMaximized(false)
+		m.recalculateLayout()
+	}
 	m.focus = pane
 	m.sidebar.SetFocused(pane == FocusSidebar)
 	m.timeline.SetFocused(pane == FocusTimeline, pane == FocusRuntimeRequest)
@@ -2533,13 +2349,13 @@ func (m *Model) cycleFocus(delta int) tea.Cmd {
 	if m.timeline.PendingRequest() != nil && !m.diffMaximized {
 		ring = append(ring, FocusRuntimeRequest)
 	}
-	if !m.diffMaximized {
+	if m.timelineRect.h > 0 && !m.diffMaximized {
 		ring = append(ring, FocusTimeline)
 	}
 	if m.showSidebar && m.sidebar.width > 4 && !m.diffMaximized {
 		ring = append(ring, FocusSidebar)
 	}
-	if m.showInspector && m.inspector.width > 6 {
+	if m.inspectorRect.w > 0 {
 		ring = append(ring, FocusInspector)
 	}
 
@@ -2585,6 +2401,9 @@ func (m Model) activeShell() *domain.ThreadShell {
 func (m Model) activeProjectID() domain.ProjectID {
 	if m.activeProj != nil && m.activeProj.Thread.ProjectID != "" {
 		return m.activeProj.Thread.ProjectID
+	}
+	if m.draftMode && m.draft.ProjectID != "" {
+		return m.draft.ProjectID
 	}
 	if m.initialProject != "" {
 		return m.initialProject
@@ -2706,7 +2525,6 @@ func (m Model) buildComposerRenderCtx(queued []queuedRunSummary) composerRenderC
 		Shell:              m.activeShell(),
 		Caps:               m.activeCapabilities(),
 		DraftMode:          m.draftMode || m.activeProj == nil,
-		DefaultRuntimeMode: m.defaultConfig.Defaults.RuntimeMode,
 		DefaultFollowUp:    m.defaultConfig.Defaults.FollowUpBehavior,
 		QueuedRuns:         queued,
 		EditingQueuedRunID: m.editingQueuedRunID,
@@ -2754,105 +2572,6 @@ func (m Model) buildComposerRenderCtx(queued []queuedRunSummary) composerRenderC
 	return ctx
 }
 
-func (m Model) View() string {
-	w := max(m.width, 20)
-	h := max(m.height, 10)
-
-	header := m.renderHeaderBar(w)
-	footer := m.renderFooterBar(w)
-
-	var middle string
-	if m.diffMaximized && m.showInspector {
-		middle = m.inspector.View()
-	} else {
-		var panes []string
-		if m.showSidebar && m.sidebar.width > 4 {
-			panes = append(panes, m.sidebar.View())
-		}
-		panes = append(panes, m.timeline.View())
-		if m.showInspector && m.inspector.width > 6 {
-			panes = append(panes, m.inspector.View())
-		}
-		middle = lipgloss.JoinHorizontal(lipgloss.Top, panes...)
-	}
-
-	queued := m.queuedRuns()
-	popupView := m.composer.PopupView(w)
-	queuedView := m.composer.QueuedBarView(w, queued)
-	compCopy := m.composer
-	composerView := compCopy.View(m.buildComposerRenderCtx(queued))
-
-	sections := []string{header}
-	if m.toastText != "" {
-		sections = append(sections, m.renderToastBar(w))
-	}
-	sections = append(sections, middle)
-	if popupView != "" {
-		sections = append(sections, popupView)
-	}
-	if queuedView != "" {
-		sections = append(sections, queuedView)
-	}
-	sections = append(sections, composerView, footer)
-	base := clampRenderedBox(lipgloss.JoinVertical(lipgloss.Left, sections...), w, h)
-
-	switch m.overlay {
-	case OverlayPalette:
-		return renderCenteredOverlay(base, m.palette.View(w, h), w, h)
-	case OverlayNewThread:
-		return renderCenteredOverlay(base, m.newModal.View(w, h), w, h)
-	case OverlayModelPicker:
-		return renderCenteredOverlay(base, m.modelPicker.View(w, h), w, h)
-	case OverlayHelp:
-		return renderCenteredOverlay(base, m.helpModal.View(w, h), w, h)
-	case OverlayRollbackConfirm:
-		return renderCenteredOverlay(base, m.rollback.View(w, h), w, h)
-	case OverlayRenameThread:
-		return renderCenteredOverlay(base, m.renameModal.View(w, h), w, h)
-	case OverlayDeleteConfirm:
-		return renderCenteredOverlay(base, m.deleteModal.View(w, h), w, h)
-	default:
-		return base
-	}
-}
-
-func (m Model) renderHeaderBar(width int) string {
-	leftParts := []string{"XOCODE"}
-	if p := m.findProject(m.activeProjectID()); p != nil && p.Title != "" {
-		leftParts = append(leftParts, p.Title)
-	}
-	if m.draftMode || m.activeProj == nil {
-		leftParts = append(leftParts, "New thread")
-	} else if m.activeProj.Thread.Title != "" {
-		leftParts = append(leftParts, truncateString(m.activeProj.Thread.Title, max(width/3, 12)))
-	}
-	left := strings.Join(leftParts, " · ")
-
-	var rightParts []string
-	if m.activeProj != nil {
-		th := m.activeProj.Thread
-		if th.Branch != "" {
-			rightParts = append(rightParts, "⎇ "+th.Branch)
-		}
-		if label := m.formatProviderModelLabel(th.ProviderInstanceID, th.ModelSelection.Model); label != "" {
-			rightParts = append(rightParts, label)
-		}
-	} else if m.draftMode {
-		if m.draft.UseWorktree {
-			rightParts = append(rightParts, "⎇ worktree")
-		} else {
-			rightParts = append(rightParts, "local")
-		}
-		if label := m.formatProviderModelLabel(m.draft.ProviderID, m.draft.Model); label != "" {
-			rightParts = append(rightParts, label)
-		}
-	}
-	right := strings.Join(rightParts, "  ")
-
-	line := alignLeftRight(left, right, max(width-2, 8))
-	return clipLinesToWidth(m.theme.HeaderBar.Width(width).Render(line), width)
-}
-
 func (m Model) renderToastBar(width int) string {
 	style := m.theme.ToastInfo
 	switch m.toastLevel {
@@ -2870,15 +2589,29 @@ func (m Model) renderFooterBar(width int) string {
 	case FocusSidebar:
 		legend = "↑/↓ nav · Enter open · p pin · s settle · u undo · r rename · d delete · n draft · N modal · g view · / filter · ? help"
 	case FocusInspector:
-		legend = "1-4 tabs · s/[/] diff source · z maximize · r edit from here · u/d scroll · R resume · Tab/F6 focus · ? help"
+		legend = "1–4 views   [ ] diff source   z maximize   Esc back   ? help"
 	case FocusRuntimeRequest:
 		legend = "1-9 instant pick · ←/→/↑/↓ select · Space toggle · f feedback · d deny · Enter confirm · Esc dismiss"
 	case FocusTimeline:
 		legend = "j/k/n/p select · Enter toggle/diff · 1-3 plan actions · g/G top/bottom · e tools · i composer · ? help"
 	default:
-		legend = "Enter send · Shift+Tab plan · Ctrl+O model · Ctrl+D diff · Ctrl+N draft · Ctrl+K palette · Ctrl+B sidebar · Ctrl+S stash · ? help"
+		inbox := "Ctrl+B inbox"
+		count := 0
+		for _, thread := range m.threads {
+			if thread.ID != m.activeThreadID && thread.PendingRuntimeRequest != nil {
+				count++
+			}
+		}
+		if count > 0 {
+			inbox += fmt.Sprintf(" (%d)", count)
+		}
+		legend = inbox + "   Ctrl+K commands   Ctrl+O model   ? help"
 	}
-	return clipLinesToWidth(m.theme.FooterBar.Width(width).Render(truncateString(legend, max(width-2, 8))), width)
+	right := ""
+	if project := m.findProject(m.activeProjectID()); project != nil && width >= visualWidth(legend)+visualWidth(project.Title)+5 {
+		right = project.Title
+	}
+	return m.theme.FooterBar.Width(width).Render(alignLeftRight(legend, right, width-2))
 }
 
 func extractUserPrompts(p *domain.ThreadProjection) []string {

@@ -3243,7 +3243,7 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 			if err := addEv(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: true}, ev.RunID, nil); err != nil {
 				return err
 			}
-			itemID := domain.TurnItemID("asst_" + string(msgID))
+			itemID := domain.AssistantMessageItemID(msgID)
 			if ev.ItemID != nil && *ev.ItemID != "" {
 				itemID = *ev.ItemID
 			}
@@ -3322,7 +3322,7 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 						status = domain.TurnItemStatusRunning
 					}
 					item := domain.TurnItem{
-						ID:               domain.TurnItemID("asst_" + string(msg.ID)),
+						ID:               domain.AssistantMessageItemID(msg.ID),
 						Type:             domain.TurnItemAssistantMessage,
 						ThreadID:         ev.ThreadID,
 						RunID:            ev.RunID,
