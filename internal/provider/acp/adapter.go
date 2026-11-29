@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 // Compile-time interface assertions.
 var (
 	_ provider.ProviderAdapter = (*Adapter)(nil)
+	_ provider.ModelDiscoverer = (*Adapter)(nil)
 	_ provider.SessionHandle   = (*Session)(nil)
 )
 
@@ -39,6 +41,11 @@ type Config struct {
 // Adapter implements provider.ProviderAdapter for any strict ACP JSON-RPC 2.0 CLI agent.
 type Adapter struct {
 	cfg Config
+
+	catalogMu         sync.RWMutex
+	discoveredModels  []provider.ModelInfo
+	discoveredDefault string
+	hasDiscovered     bool
 }
 
 // NewAdapter creates a strict generic ACP ProviderAdapter.
@@ -185,12 +192,7 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 // launching an agent process, MCP server, hooks, or login flow.
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res := ProbeBinary(ctx, a.cfg.Command)
-	models := make([]provider.ModelInfo, 0, len(a.cfg.Models))
-	for _, m := range a.cfg.Models {
-		if strings.TrimSpace(m) != "" {
-			models = append(models, provider.ModelInfo{ID: m, DisplayName: m})
-		}
-	}
+	models, defModel := a.cachedModelsAndDefault()
 	out := provider.ProbeResult{
 		InstanceID:     a.cfg.InstanceID,
 		Driver:         domain.DriverACP,
@@ -198,7 +200,7 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 		Installed:      res.Available,
 		Available:      res.Available,
 		ExecutablePath: res.ResolvedPath,
-		DefaultModel:   a.cfg.DefaultModel,
+		DefaultModel:   defModel,
 		Models:         models,
 		Capabilities:   a.Capabilities(),
 	}
@@ -240,6 +242,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	now := time.Now().UTC()
 	s := &Session{
+		adapter:    a,
 		id:         sessID,
 		instanceID: a.cfg.InstanceID,
 		cwd:        cwd,
@@ -304,6 +307,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 // Session implements provider.SessionHandle over a live strict ACP Client.
 type Session struct {
+	adapter    *Adapter
 	id         domain.ProviderSessionID
 	instanceID domain.ProviderInstanceID
 	cwd        string
@@ -411,18 +415,19 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 			pt.ProviderSessionID = &s.id
 			pt.Status = domain.ProviderThreadIdle
 			pt.UpdatedAt = time.Now().UTC()
-			s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection.Model)
+			s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
 			s.setProviderThread(pt, existingNativeID)
 			return pt, nil
 		}
 
 		if s.client.CanLoadSession() {
 			if _, err := s.client.LoadSession(ctx, existingNativeID, cwd, nil); err == nil {
+				s.syncDiscoveredCatalog()
 				pt := *input.ExistingProviderThread
 				pt.ProviderSessionID = &s.id
 				pt.Status = domain.ProviderThreadIdle
 				pt.UpdatedAt = time.Now().UTC()
-				s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection.Model)
+				s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
 				s.setProviderThread(pt, existingNativeID)
 				return pt, nil
 			}
@@ -433,8 +438,9 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
+	s.syncDiscoveredCatalog()
 
-	s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection.Model)
+	s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
@@ -492,10 +498,11 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		if _, err := s.client.LoadSession(ctx, nativeID, cwd, nil); err != nil {
 			return domain.ProviderThread{}, classifyACPError(err, true)
 		}
+		s.syncDiscoveredCatalog()
 	}
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection.Model)
+		s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
 	}
 
 	pt := input.ProviderThread
@@ -535,7 +542,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	// Lazy config application: never fails on unoffered models or "Default" sentinel.
-	s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection.Model)
+	s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection)
 
 	blocks := s.buildPromptBlocks(input)
 
@@ -723,9 +730,10 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
+	s.syncDiscoveredCatalog()
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection.Model)
+		s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
 
 	now := time.Now().UTC()
@@ -809,9 +817,39 @@ func (s *Session) ensureOpen() error {
 	return nil
 }
 
-func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID, model string) {
-	// Never fail on unoffered models or "Default" sentinel.
-	_, _ = s.client.SetModel(ctx, nativeSessionID, model)
+func (s *Session) syncDiscoveredCatalog() {
+	if s.adapter == nil || s.client == nil {
+		return
+	}
+	s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
+}
+
+func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) {
+	_, _ = s.client.SetModel(ctx, nativeSessionID, sel.Model)
+	if len(sel.Options) == 0 {
+		return
+	}
+	effort := ""
+	if v, ok := sel.Options["effort"].(string); ok && strings.TrimSpace(v) != "" {
+		effort = strings.TrimSpace(v)
+	} else if v, ok := sel.Options["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+		effort = strings.TrimSpace(v)
+	}
+	if effort != "" {
+		_, _ = s.client.SetThoughtLevel(ctx, nativeSessionID, effort)
+	}
+
+	keys := make([]string, 0, len(sel.Options))
+	for k := range sel.Options {
+		if k == "effort" || k == "reasoningEffort" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		_, _ = s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k])
+	}
 }
 
 func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {
@@ -912,6 +950,9 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 	// Metadata-level updates can arrive even outside a prompt turn.
 	switch upd.SessionUpdate {
 	case "available_commands_update", "current_mode_update", "config_option_update":
+		if upd.SessionUpdate == "config_option_update" {
+			s.syncDiscoveredCatalog()
+		}
 		s.mu.Lock()
 		pt := s.providerThread
 		nativeID := s.nativeSessionID

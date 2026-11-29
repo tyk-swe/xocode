@@ -652,3 +652,92 @@ func TestAdapterClientFSEnabledRoundtrip(t *testing.T) {
 		t.Fatalf("expected fs roundtrip 'ok:hello-fs', got %q", text.String())
 	}
 }
+
+func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "config_options")
+	adapter.cfg.DefaultModel = ""
+	adapter.cfg.Models = []string{"acp-custom-slug"}
+
+	cat, err := adapter.DiscoverModels(ctx)
+	if err != nil {
+		t.Fatalf("DiscoverModels: %v", err)
+	}
+	if cat.Source != "live" {
+		t.Fatalf("expected Source=live, got %q", cat.Source)
+	}
+	if cat.DefaultModel != "acp-model-a" {
+		t.Fatalf("DefaultModel = %q, want acp-model-a", cat.DefaultModel)
+	}
+	if len(cat.Models) != 3 {
+		t.Fatalf("expected 3 models (2 discovered + 1 custom), got %d: %+v", len(cat.Models), cat.Models)
+	}
+
+	var hasEffort, hasMode, hasFast bool
+	for _, opt := range cat.Models[0].Options {
+		if opt.ID == "effort" && opt.Role == "reasoning" && len(opt.Choices) == 3 {
+			hasEffort = true
+		}
+		if opt.ID == "mode" && opt.Role == "mode" && len(opt.Choices) == 2 {
+			hasMode = true
+		}
+		if opt.ID == "fast" && opt.Kind == provider.ModelOptionBoolean {
+			hasFast = true
+		}
+	}
+	if !hasEffort || !hasMode || !hasFast {
+		t.Fatalf("expected effort, mode, and fast descriptors on discovered ACP model: %+v", cat.Models[0].Options)
+	}
+
+	// Probe should now return the cached discovered catalog without launching a subprocess.
+	probe := adapter.Probe(ctx)
+	if len(probe.Models) != 3 || probe.DefaultModel != "acp-model-a" {
+		t.Fatalf("expected Probe to surface cached ACP catalog, got %+v", probe)
+	}
+
+	// Verify lazy thought_level + extra option application during session lifecycle.
+	threadID := domain.NewThreadID()
+	sessHandle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sessHandle.Close(context.Background()) }()
+	sess := sessHandle.(*Session)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "acp-test",
+			Model:      "acp-model-a",
+			Options: map[string]any{
+				"effort":     "high",
+				"fast":       true,
+				"unoffered":  "should-be-ignored-cleanly",
+				"other-bool": false,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if pt.NativeThreadRef == nil || pt.NativeThreadRef.NativeID != "sess-cfg-1" {
+		t.Fatalf("unexpected native thread ref: %+v", pt.NativeThreadRef)
+	}
+
+	// Unoffered thought level must never error.
+	applied, err := sess.Client().SetThoughtLevel(ctx, "sess-cfg-1", "nonexistent-level")
+	if err != nil || applied {
+		t.Fatalf("unoffered thought level should return (false, nil), got applied=%v err=%v", applied, err)
+	}
+	// Offered thought level applies cleanly.
+	applied, err = sess.Client().SetThoughtLevel(ctx, "sess-cfg-1", "high")
+	if err != nil || !applied {
+		t.Fatalf("offered thought level should return (true, nil), got applied=%v err=%v", applied, err)
+	}
+}

@@ -23,6 +23,7 @@ type Config struct {
 	ExtraArgs        []string
 	Env              []string
 	DefaultModel     string
+	Models           []string
 	FlushInterval    time.Duration
 	IncludePartials  *bool
 	InterruptTimeout time.Duration
@@ -53,7 +54,10 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-var _ provider.ProviderAdapter = (*Adapter)(nil)
+var (
+	_ provider.ProviderAdapter = (*Adapter)(nil)
+	_ provider.ModelDiscoverer = (*Adapter)(nil)
+)
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
@@ -168,11 +172,13 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 
 // Probe performs a passive health check via `claude --version` (never opening a session or running hooks).
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
+	models := provider.MergeModelCatalog(nil, CuratedModels(), a.cfg.Models)
 	res := provider.ProbeResult{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverClaude,
 		DisplayName:  a.cfg.DisplayName,
-		DefaultModel: NormalizeModel(a.cfg.DefaultModel),
+		DefaultModel: provider.ResolveDefaultModel(models, a.cfg.DefaultModel),
+		Models:       models,
 		Capabilities: a.Capabilities(),
 	}
 
@@ -329,6 +335,68 @@ func (t *activeTurnState) nextOrdinal() int {
 	return int(t.itemSeq.Add(1))
 }
 
+type parsedClaudeOptions struct {
+	effort                string
+	hasFastMode           bool
+	fastMode              bool
+	hasUltracode          bool
+	ultracode             bool
+	thinking              *bool
+	showThinkingSummaries *bool
+}
+
+func parseClaudeOptions(raw map[string]any) parsedClaudeOptions {
+	var out parsedClaudeOptions
+	if len(raw) == 0 {
+		return out
+	}
+	if v, ok := raw["effort"].(string); ok && strings.TrimSpace(v) != "" {
+		out.effort = strings.ToLower(strings.TrimSpace(v))
+	} else if v, ok := raw["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+		out.effort = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v, ok := raw["fastMode"].(bool); ok {
+		out.hasFastMode = true
+		out.fastMode = v
+	}
+	if v, ok := raw["ultracode"].(bool); ok {
+		out.hasUltracode = true
+		out.ultracode = v
+	}
+	if v, ok := raw["thinking"].(bool); ok {
+		cp := v
+		out.thinking = &cp
+	}
+	if v, ok := raw["showThinkingSummaries"].(bool); ok {
+		cp := v
+		out.showThinkingSummaries = &cp
+	}
+	return out
+}
+
+func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
+	settings := make(map[string]any)
+	if opts.hasFastMode && opts.fastMode {
+		settings["fastMode"] = true
+	}
+	if opts.hasUltracode && opts.ultracode {
+		settings["ultracode"] = true
+	}
+	if opts.thinking != nil {
+		settings["alwaysThinkingEnabled"] = *opts.thinking
+		if *opts.thinking {
+			settings["showThinkingSummaries"] = true
+		}
+	}
+	if opts.showThinkingSummaries != nil {
+		settings["showThinkingSummaries"] = *opts.showThinkingSummaries
+	}
+	if len(settings) == 0 {
+		return nil
+	}
+	return settings
+}
+
 // Session implements provider.SessionHandle for one live Claude CLI session.
 type Session struct {
 	adapter       *Adapter
@@ -336,6 +404,9 @@ type Session struct {
 	threadID      domain.ThreadID
 	cwd           string
 	model         string
+	effort        string
+	fastMode      bool
+	ultracode     bool
 	runtimePolicy provider.RuntimePolicy
 	nativeSessID  string
 	forkOnLaunch  bool
@@ -528,12 +599,20 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		}
 	}
 
+	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
+	launchEffort := ""
+	if IsValidCLIEffort(parsedOpts.effort) {
+		launchEffort = parsedOpts.effort
+	}
+
 	opts := LaunchOptions{
 		Binary:             s.adapter.cfg.Binary,
 		ExtraArgs:          s.adapter.cfg.ExtraArgs,
 		CWD:                cwd,
 		Env:                s.adapter.cfg.Env,
 		Model:              model,
+		Effort:             launchEffort,
+		Settings:           buildLaunchSettings(parsedOpts),
 		PermissionMode:     PermissionModeForPolicy(input.RuntimePolicy),
 		ResumeSessionID:    resumeID,
 		ForkSession:        forkSession,
@@ -553,6 +632,10 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	}
 	s.client = client
 	s.clientCancel = cancel
+	s.model = model
+	s.effort = parsedOpts.effort
+	s.fastMode = parsedOpts.fastMode
+	s.ultracode = parsedOpts.ultracode
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.Cwd = cwd
 	s.providerSess.Model = model
@@ -575,10 +658,35 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	// If model changed on an already-running process, attempt in-session model switch.
 	requestedModel := NormalizeModel(input.ModelSelection.Model)
-	needModelSwitch := s.client != nil && requestedModel != "" && requestedModel != s.model
+	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
 	existingClient := s.client
+	needModelSwitch := existingClient != nil && requestedModel != "" && requestedModel != s.model
+
+	var flagUpdates map[string]any
+	if existingClient != nil {
+		flagUpdates = make(map[string]any)
+		if IsValidCLIEffort(parsedOpts.effort) && parsedOpts.effort != s.effort {
+			flagUpdates["effortLevel"] = parsedOpts.effort
+		}
+		if parsedOpts.hasFastMode && parsedOpts.fastMode != s.fastMode {
+			if parsedOpts.fastMode {
+				flagUpdates["fastMode"] = true
+			} else {
+				flagUpdates["fastMode"] = nil
+			}
+		}
+		if parsedOpts.hasUltracode && parsedOpts.ultracode != s.ultracode {
+			if parsedOpts.ultracode {
+				flagUpdates["ultracode"] = true
+			} else {
+				flagUpdates["ultracode"] = nil
+			}
+		}
+		if len(flagUpdates) == 0 {
+			flagUpdates = nil
+		}
+	}
 
 	client, err := s.ensureClientLocked(input)
 	if err != nil {
@@ -608,15 +716,38 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if nativeSessionID == "" && input.ProviderThread.NativeThreadRef != nil {
 		nativeSessionID = input.ProviderThread.NativeThreadRef.NativeID
 	}
+	effectiveEffort := parsedOpts.effort
+	if effectiveEffort == "" {
+		effectiveEffort = s.effort
+	}
 	s.mu.Unlock()
 
-	if needModelSwitch && existingClient != nil {
+	if needModelSwitch && existingClient != nil && existingClient == client {
 		if err := existingClient.SetModel(ctx, requestedModel); err == nil {
 			s.mu.Lock()
 			s.model = requestedModel
 			s.providerSess.Model = requestedModel
 			s.mu.Unlock()
 		}
+	}
+	if len(flagUpdates) > 0 && existingClient != nil && existingClient == client {
+		if err := existingClient.ApplyFlagSettings(ctx, flagUpdates); err == nil {
+			s.mu.Lock()
+			if IsValidCLIEffort(parsedOpts.effort) {
+				s.effort = parsedOpts.effort
+			}
+			if parsedOpts.hasFastMode {
+				s.fastMode = parsedOpts.fastMode
+			}
+			if parsedOpts.hasUltracode {
+				s.ultracode = parsedOpts.ultracode
+			}
+			s.mu.Unlock()
+		}
+	} else if existingClient != nil && existingClient == client && IsUltrathinkEffort(parsedOpts.effort) {
+		s.mu.Lock()
+		s.effort = parsedOpts.effort
+		s.mu.Unlock()
 	}
 
 	// Emit turn.started so the orchestrator tracks the ProviderTurnID.
@@ -641,7 +772,12 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		},
 	})
 
-	if err := client.SendUserMessage(nativeSessionID, input.Message.Text); err != nil {
+	promptText := input.Message.Text
+	if IsUltrathinkEffort(effectiveEffort) {
+		promptText = ApplyUltrathinkPrefix(promptText)
+	}
+
+	if err := client.SendUserMessage(nativeSessionID, promptText); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
 		s.activeTurn = nil

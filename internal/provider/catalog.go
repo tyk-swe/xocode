@@ -1,0 +1,127 @@
+package provider
+
+import "strings"
+
+func NormalizeModelSlug(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") {
+		return ""
+	}
+	return trimmed
+}
+
+func CloneModelInfo(m ModelInfo) ModelInfo {
+	out := m
+	if len(m.Aliases) > 0 {
+		out.Aliases = append([]string(nil), m.Aliases...)
+	}
+	if len(m.Options) > 0 {
+		opts := make([]ModelOptionDescriptor, len(m.Options))
+		for i, opt := range m.Options {
+			optCopy := opt
+			if len(opt.Choices) > 0 {
+				optCopy.Choices = append([]ModelOptionChoice(nil), opt.Choices...)
+			}
+			opts[i] = optCopy
+		}
+		out.Options = opts
+	}
+	return out
+}
+
+func MergeModelCatalog(primary, fallback []ModelInfo, configured []string) []ModelInfo {
+	fallbackByID := make(map[string]ModelInfo, len(fallback))
+	for _, m := range fallback {
+		id := NormalizeModelSlug(m.ID)
+		if id == "" {
+			continue
+		}
+		if _, exists := fallbackByID[id]; !exists {
+			fallbackByID[id] = m
+		}
+	}
+
+	seen := make(map[string]struct{}, len(primary)+len(fallback)+len(configured))
+	merged := make([]ModelInfo, 0, len(primary)+len(fallback)+len(configured))
+	hasDefault := false
+
+	appendModel := func(m ModelInfo, allowFallbackEnrich bool) {
+		id := NormalizeModelSlug(m.ID)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+
+		entry := CloneModelInfo(m)
+		entry.ID = id
+		if allowFallbackEnrich {
+			if fb, ok := fallbackByID[id]; ok {
+				if entry.ContextWindow == 0 {
+					entry.ContextWindow = fb.ContextWindow
+				}
+				if len(entry.Aliases) == 0 && len(fb.Aliases) > 0 {
+					entry.Aliases = append([]string(nil), fb.Aliases...)
+				}
+				if entry.Description == "" {
+					entry.Description = fb.Description
+				}
+				if !entry.IsLegacy && fb.IsLegacy {
+					entry.IsLegacy = true
+				}
+			}
+		}
+		if strings.TrimSpace(entry.DisplayName) == "" {
+			entry.DisplayName = id
+		}
+		if entry.IsDefault {
+			if hasDefault {
+				entry.IsDefault = false
+			} else {
+				hasDefault = true
+			}
+		}
+		merged = append(merged, entry)
+	}
+
+	for _, m := range primary {
+		appendModel(m, true)
+	}
+	for _, m := range fallback {
+		appendModel(m, false)
+	}
+	for _, rawSlug := range configured {
+		id := NormalizeModelSlug(rawSlug)
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		merged = append(merged, ModelInfo{
+			ID:          id,
+			DisplayName: id,
+			IsCustom:    true,
+		})
+	}
+
+	return merged
+}
+
+func ResolveDefaultModel(models []ModelInfo, configuredDefault string) string {
+	if def := NormalizeModelSlug(configuredDefault); def != "" {
+		return def
+	}
+	for _, m := range models {
+		if m.IsDefault {
+			return m.ID
+		}
+	}
+	if len(models) > 0 {
+		return models[0].ID
+	}
+	return ""
+}

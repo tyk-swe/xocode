@@ -20,11 +20,37 @@ type LaunchOptions struct {
 	CWD                string
 	Env                []string
 	Model              string
+	Effort             string
+	Settings           map[string]any
 	PermissionMode     string
 	ResumeSessionID    string
 	ForkSession        bool
 	AppendSystemPrompt string
 	IncludePartials    bool
+}
+
+func IsValidCLIEffort(effort string) bool {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+func IsUltrathinkEffort(effort string) bool {
+	return strings.EqualFold(strings.TrimSpace(effort), "ultrathink")
+}
+
+func ApplyUltrathinkPrefix(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return text
+	}
+	if len(trimmed) >= len("ultrathink:") && strings.EqualFold(trimmed[:len("ultrathink:")], "ultrathink:") {
+		return text
+	}
+	return "Ultrathink:\n" + text
 }
 
 // NormalizeModel strips the "Default" sentinel (case-insensitive) and whitespace
@@ -71,6 +97,14 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	}
 	if model := NormalizeModel(opts.Model); model != "" {
 		args = append(args, "--model", model)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(opts.Effort)); IsValidCLIEffort(effort) {
+		args = append(args, "--effort", effort)
+	}
+	if len(opts.Settings) > 0 {
+		if encoded, err := json.Marshal(opts.Settings); err == nil {
+			args = append(args, "--settings", string(encoded))
+		}
 	}
 	if mode := strings.TrimSpace(opts.PermissionMode); mode != "" {
 		args = append(args, "--permission-mode", mode)
@@ -348,6 +382,7 @@ type ControlRequestBody struct {
 	Description           string          `json:"description,omitempty"`
 	Mode                  string          `json:"mode,omitempty"`
 	Model                 string          `json:"model,omitempty"`
+	Settings              map[string]any  `json:"settings,omitempty"`
 }
 
 // ControlRequestMessage is sent in either direction as {"type":"control_request",...}.

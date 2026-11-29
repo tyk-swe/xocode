@@ -263,6 +263,36 @@ func (a *Adapter) nextScript() TurnScript {
 	return s
 }
 
+var (
+	_ provider.ProviderAdapter = (*Adapter)(nil)
+	_ provider.ModelDiscoverer = (*Adapter)(nil)
+)
+
+func defaultMockOptions() []provider.ModelOptionDescriptor {
+	return []provider.ModelOptionDescriptor{
+		{
+			ID:    "effort",
+			Label: "Reasoning Effort",
+			Kind:  provider.ModelOptionSelect,
+			Role:  "reasoning",
+			Choices: []provider.ModelOptionChoice{
+				{ID: "low", Label: "Low"},
+				{ID: "medium", Label: "Medium", IsDefault: true},
+				{ID: "high", Label: "High"},
+				{ID: "xhigh", Label: "Extra High"},
+				{ID: "max", Label: "Max"},
+			},
+		},
+		{
+			ID:          "fastMode",
+			Label:       "Fast Mode",
+			Kind:        provider.ModelOptionBoolean,
+			Role:        "speed",
+			DefaultBool: false,
+		},
+	}
+}
+
 func (a *Adapter) Probe(_ context.Context) provider.ProbeResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -278,10 +308,37 @@ func (a *Adapter) Probe(_ context.Context) provider.ProbeResult {
 		Version:      "mock-1.0.0",
 		DefaultModel: "mock-model-1",
 		Models: []provider.ModelInfo{
-			{ID: "mock-model-1", DisplayName: "Mock Model 1", ContextWindow: 200000, SupportsReasoning: true, SupportsPlanMode: true},
+			{
+				ID:                "mock-model-1",
+				DisplayName:       "Mock Model 1",
+				Description:       "Default deterministic mock model",
+				ContextWindow:     200000,
+				IsDefault:         true,
+				SupportsReasoning: true,
+				SupportsPlanMode:  true,
+				Options:           defaultMockOptions(),
+			},
+			{
+				ID:                "mock-model-2",
+				DisplayName:       "Mock Model 2",
+				Description:       "Secondary deterministic mock model",
+				ContextWindow:     200000,
+				SupportsReasoning: true,
+				SupportsPlanMode:  true,
+				Options:           defaultMockOptions(),
+			},
 		},
 		Capabilities: a.capabilities,
 	}
+}
+
+func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
+	res := a.Probe(ctx)
+	return provider.ModelCatalog{
+		Models:       res.Models,
+		DefaultModel: res.DefaultModel,
+		Source:       "mock",
+	}, nil
 }
 
 func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {

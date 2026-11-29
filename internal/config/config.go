@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -17,7 +18,14 @@ const (
 	DefaultDBFileName = "state.db"
 	WorkflowsDirName  = "workflows"
 	WorktreesDirName  = "worktrees"
+
+	FollowUpBehaviorSteer = "steer"
+	FollowUpBehaviorQueue = "queue"
 )
+
+func ValidFollowUpBehavior(v string) bool {
+	return v == FollowUpBehaviorSteer || v == FollowUpBehaviorQueue
+}
 
 // ProviderInstanceConfig configures one registered provider instance (built-in or custom ACP).
 type ProviderInstanceConfig struct {
@@ -42,12 +50,15 @@ func (p ProviderInstanceConfig) IsEnabled() bool {
 
 // DefaultsConfig holds default selections for new threads.
 type DefaultsConfig struct {
-	Provider        domain.ProviderInstanceID `toml:"provider" json:"provider"`
-	Model           string                    `toml:"model" json:"model"`
-	RuntimeMode     domain.RuntimeMode        `toml:"runtime_mode" json:"runtimeMode"`
-	InteractionMode domain.InteractionMode    `toml:"interaction_mode" json:"interactionMode"`
-	UseWorktree     bool                      `toml:"use_worktree" json:"useWorktree"`
-	AutoCheckpoint  *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
+	Provider         domain.ProviderInstanceID `toml:"provider" json:"provider"`
+	Model            string                    `toml:"model" json:"model"`
+	Effort           string                    `toml:"effort,omitempty" json:"effort,omitempty"`
+	FastMode         bool                      `toml:"fast_mode,omitempty" json:"fastMode,omitempty"`
+	FollowUpBehavior string                    `toml:"follow_up_behavior,omitempty" json:"followUpBehavior,omitempty"`
+	RuntimeMode      domain.RuntimeMode        `toml:"runtime_mode" json:"runtimeMode"`
+	InteractionMode  domain.InteractionMode    `toml:"interaction_mode" json:"interactionMode"`
+	UseWorktree      bool                      `toml:"use_worktree" json:"useWorktree"`
+	AutoCheckpoint   *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
 }
 
 // AutoCheckpointEnabled returns whether turn-end checkpoints are enabled (default true).
@@ -85,6 +96,8 @@ func ConfigPath(homeDir string) string {
 }
 
 // DefaultConfig returns a valid Config populated with built-in provider instances.
+// Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
+// and codex-cli 0.172.0 app-server model/list.
 func DefaultConfig(homeDir string) Config {
 	enabled := true
 	autoChk := true
@@ -92,12 +105,13 @@ func DefaultConfig(homeDir string) Config {
 		HomeDir: homeDir,
 		DBPath:  filepath.Join(homeDir, DefaultDBFileName),
 		Defaults: DefaultsConfig{
-			Provider:        domain.DefaultInstanceIDForDriver(domain.DriverClaude),
-			Model:           "claude-sonnet-4-6",
-			RuntimeMode:     domain.RuntimeModeApprovalRequired,
-			InteractionMode: domain.InteractionModeDefault,
-			UseWorktree:     false,
-			AutoCheckpoint:  &autoChk,
+			Provider:         domain.DefaultInstanceIDForDriver(domain.DriverClaude),
+			Model:            "claude-opus-5-5",
+			FollowUpBehavior: FollowUpBehaviorSteer,
+			RuntimeMode:      domain.RuntimeModeApprovalRequired,
+			InteractionMode:  domain.InteractionModeDefault,
+			UseWorktree:      false,
+			AutoCheckpoint:   &autoChk,
 		},
 		Providers: map[domain.ProviderInstanceID]ProviderInstanceConfig{
 			domain.DefaultInstanceIDForDriver(domain.DriverClaude): {
@@ -105,14 +119,14 @@ func DefaultConfig(homeDir string) Config {
 				DisplayName:  "Claude Code",
 				Enabled:      &enabled,
 				Command:      "claude",
-				DefaultModel: "claude-sonnet-4-6",
+				DefaultModel: "claude-opus-5-5",
 			},
 			domain.DefaultInstanceIDForDriver(domain.DriverCodex): {
 				Driver:       domain.DriverCodex,
 				DisplayName:  "Codex",
 				Enabled:      &enabled,
 				Command:      "codex",
-				DefaultModel: "gpt-5.4",
+				DefaultModel: "gpt-6.2-sol",
 			},
 		},
 	}
@@ -155,6 +169,16 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 	if parsed.Defaults.Model != "" {
 		cfg.Defaults.Model = parsed.Defaults.Model
+	}
+	if effort := strings.TrimSpace(parsed.Defaults.Effort); effort != "" {
+		cfg.Defaults.Effort = effort
+	}
+	cfg.Defaults.FastMode = parsed.Defaults.FastMode
+	if behavior := strings.TrimSpace(parsed.Defaults.FollowUpBehavior); behavior != "" {
+		if !ValidFollowUpBehavior(behavior) {
+			return Config{}, fmt.Errorf("invalid defaults.follow_up_behavior %q", behavior)
+		}
+		cfg.Defaults.FollowUpBehavior = behavior
 	}
 	if parsed.Defaults.RuntimeMode != "" {
 		if !domain.ValidRuntimeMode(parsed.Defaults.RuntimeMode) {
@@ -291,8 +315,19 @@ func (c Config) DefaultModelSelection() domain.ModelSelection {
 			model = p.DefaultModel
 		}
 	}
+	var opts map[string]any
+	if effort := strings.TrimSpace(c.Defaults.Effort); effort != "" {
+		opts = map[string]any{"effort": effort}
+	}
+	if c.Defaults.FastMode {
+		if opts == nil {
+			opts = make(map[string]any, 1)
+		}
+		opts["fastMode"] = true
+	}
 	return domain.ModelSelection{
 		InstanceID: instID,
 		Model:      model,
+		Options:    opts,
 	}
 }

@@ -362,6 +362,17 @@ func (c *Client) SetPermissionMode(ctx context.Context, mode string) error {
 	return err
 }
 
+func (c *Client) ApplyFlagSettings(ctx context.Context, settings map[string]any) error {
+	if len(settings) == 0 {
+		return nil
+	}
+	_, err := c.SendControlRequest(ctx, ControlRequestBody{
+		Subtype:  "apply_flag_settings",
+		Settings: settings,
+	})
+	return err
+}
+
 // RespondControlSuccess writes a success control_response for a CLI-initiated control_request.
 func (c *Client) RespondControlSuccess(requestID string, payload any) error {
 	msg, err := NewControlSuccessResponse(requestID, payload)

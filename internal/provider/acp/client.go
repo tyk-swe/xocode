@@ -396,6 +396,109 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string
 	return nil
 }
 
+func (c *Client) SetThoughtLevel(ctx context.Context, sessionID, level string) (bool, error) {
+	trimmed := strings.TrimSpace(level)
+	if trimmed == "" || strings.EqualFold(trimmed, DefaultModelSentinel) {
+		return false, nil
+	}
+
+	c.mu.RLock()
+	configOpt := c.findConfigOptionByCategoryLocked("thought_level")
+	if configOpt == nil {
+		configOpt = c.findConfigOptionByCategoryLocked("thinking")
+	}
+	c.mu.RUnlock()
+	if configOpt == nil {
+		return false, nil
+	}
+
+	if configOpt.Type == "boolean" {
+		var boolVal bool
+		switch strings.ToLower(trimmed) {
+		case "true", "on", "1":
+			boolVal = true
+		case "false", "off", "0":
+			boolVal = false
+		default:
+			return false, nil
+		}
+		return c.applyConfigOptionValue(ctx, sessionID, *configOpt, boolVal)
+	}
+
+	return c.applyConfigOptionValue(ctx, sessionID, *configOpt, trimmed)
+}
+
+func (c *Client) SetOption(ctx context.Context, sessionID, configID string, value any) (bool, error) {
+	id := strings.TrimSpace(configID)
+	if id == "" || value == nil {
+		return false, nil
+	}
+
+	c.mu.RLock()
+	var target *SessionConfigOption
+	for i := range c.configOptions {
+		if c.configOptions[i].EffectiveID() == id {
+			opt := c.configOptions[i]
+			target = &opt
+			break
+		}
+	}
+	c.mu.RUnlock()
+	if target == nil {
+		return false, nil
+	}
+
+	return c.applyConfigOptionValue(ctx, sessionID, *target, value)
+}
+
+func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, opt SessionConfigOption, value any) (bool, error) {
+	switch opt.Type {
+	case "select":
+		strVal, ok := value.(string)
+		if !ok {
+			return false, nil
+		}
+		trimmed := strings.TrimSpace(strVal)
+		if trimmed == "" || strings.EqualFold(trimmed, DefaultModelSentinel) {
+			return false, nil
+		}
+		if !optionOffersValue(opt, trimmed) {
+			return false, nil
+		}
+		if opt.CurrentStringValue() == trimmed {
+			return true, nil
+		}
+		if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), trimmed); err != nil {
+			var rpcErr *RPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+
+	case "boolean":
+		boolVal, ok := value.(bool)
+		if !ok {
+			return false, nil
+		}
+		if cur, hasCur := opt.CurrentBoolValue(); hasCur && cur == boolVal {
+			return true, nil
+		}
+		if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), boolVal); err != nil {
+			var rpcErr *RPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+
+	default:
+		return false, nil
+	}
+}
+
 // Prompt executes a `session/prompt` turn and returns its PromptResponse.
 // It tracks prompt-active state so Cancel() is safely gated on an active prompt.
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentBlock) (*PromptResponse, error) {

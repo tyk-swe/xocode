@@ -196,13 +196,51 @@ type InitializeResult struct {
 	UserAgent      string `json:"userAgent,omitempty"`
 }
 
+type ModelListParams struct {
+	IncludeHidden bool    `json:"includeHidden"`
+	Cursor        *string `json:"cursor,omitempty"`
+	Limit         int     `json:"limit,omitempty"`
+}
+
+type ModelReasoningEffortOption struct {
+	ReasoningEffort string `json:"reasoningEffort"`
+	Description     string `json:"description,omitempty"`
+}
+
+type ModelServiceTierOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type ModelListItem struct {
+	ID                        string                       `json:"id"`
+	Model                     string                       `json:"model"`
+	DisplayName               string                       `json:"displayName,omitempty"`
+	Description               string                       `json:"description,omitempty"`
+	Hidden                    bool                         `json:"hidden,omitempty"`
+	IsDefault                 bool                         `json:"isDefault,omitempty"`
+	DefaultReasoningEffort    string                       `json:"defaultReasoningEffort,omitempty"`
+	SupportedReasoningEfforts []ModelReasoningEffortOption `json:"supportedReasoningEfforts,omitempty"`
+	DefaultServiceTier        string                       `json:"defaultServiceTier,omitempty"`
+	ServiceTiers              []ModelServiceTierOption     `json:"serviceTiers,omitempty"`
+	AdditionalSpeedTiers      []string                     `json:"additionalSpeedTiers,omitempty"`
+}
+
+type ModelListResult struct {
+	Data       []ModelListItem `json:"data"`
+	NextCursor *string         `json:"nextCursor,omitempty"`
+}
+
 // --- Thread lifecycle ---
 
 type ThreadStartParams struct {
 	Model                 string         `json:"model,omitempty"`
 	CWD                   string         `json:"cwd,omitempty"`
 	ApprovalPolicy        any            `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer     string         `json:"approvalsReviewer,omitempty"`
 	Sandbox               string         `json:"sandbox,omitempty"`
+	ServiceTier           string         `json:"serviceTier,omitempty"`
 	BaseInstructions      string         `json:"baseInstructions,omitempty"`
 	DeveloperInstructions string         `json:"developerInstructions,omitempty"`
 	Ephemeral             *bool          `json:"ephemeral,omitempty"`
@@ -300,8 +338,11 @@ type TurnStartParams struct {
 	Model             string             `json:"model,omitempty"`
 	CWD               string             `json:"cwd,omitempty"`
 	ApprovalPolicy    any                `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer string             `json:"approvalsReviewer,omitempty"`
 	SandboxPolicy     any                `json:"sandboxPolicy,omitempty"`
 	Effort            string             `json:"effort,omitempty"`
+	ServiceTier       string             `json:"serviceTier,omitempty"`
+	Summary           string             `json:"summary,omitempty"`
 	CollaborationMode *CollaborationMode `json:"collaborationMode,omitempty"`
 }
 

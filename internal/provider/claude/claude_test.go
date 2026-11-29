@@ -429,6 +429,123 @@ func TestHelperProcess(t *testing.T) {
 			"session_id": "sess_args",
 			"result":     fmt.Sprintf("cwd=%s args=%s", cwd, strings.Join(args, " ")),
 		})
+
+	case "discover_models":
+		if !slices.Contains(args, "--print") || !slices.Contains(args, "--no-session-persistence") || !slices.Contains(args, "--strict-mcp-config") {
+			fmt.Fprintf(os.Stderr, "missing isolated discovery flags: %v\n", args)
+			os.Exit(1)
+		}
+		if os.Getenv("ENABLE_CLAUDEAI_MCP_SERVERS") != "false" || os.Getenv("CLAUDE_CODE_AUTO_CONNECT_IDE") != "0" || os.Getenv("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL") != "1" {
+			fmt.Fprintln(os.Stderr, "missing isolated discovery env vars")
+			os.Exit(1)
+		}
+		req := readFrame()
+		if req == nil {
+			return
+		}
+		reqID, _ := req["request_id"].(string)
+		reqBody, _ := req["request"].(map[string]any)
+		if req["type"] != "control_request" || reqBody["subtype"] != "initialize" {
+			fmt.Fprintf(os.Stderr, "expected initialize control_request, got %#v\n", req)
+			os.Exit(1)
+		}
+		writeLine(map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": reqID,
+				"response": map[string]any{
+					"models": []map[string]any{
+						{
+							"value":         "default",
+							"resolvedModel": "claude-synth-flagship",
+							"displayName":   "Default",
+						},
+						{
+							"value":                 "opus",
+							"resolvedModel":         "claude-synth-flagship",
+							"displayName":           "Synth Flagship",
+							"description":           "Synthetic flagship model",
+							"supportsEffort":        true,
+							"supportedEffortLevels": []string{"low", "medium", "high", "max"},
+							"supportsFastMode":      true,
+						},
+						{
+							"value":               "us.anthropic.synth-bedrock-v1",
+							"resolvedModel":       "us.anthropic.synth-bedrock-v1",
+							"displayName":         "Bedrock Synth",
+							"supportsEffort":      false,
+							"supportsThinkingOff": true,
+						},
+					},
+				},
+			},
+		})
+
+	case "discover_error":
+		fmt.Fprintln(os.Stderr, "not authenticated")
+		os.Exit(1)
+
+	case "discover_timeout":
+		time.Sleep(5 * time.Second)
+
+	case "options_and_flag_settings":
+		first := readFrame()
+		if first == nil {
+			return
+		}
+		firstMsg, _ := first["message"].(map[string]any)
+		firstText, _ := firstMsg["content"].(string)
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_opts"})
+		writeLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"is_error":   false,
+			"session_id": "sess_opts",
+			"result":     fmt.Sprintf("args=%s|prompt=%s", strings.Join(args, " "), firstText),
+		})
+
+		// Second turn expects apply_flag_settings control_request before user prompt.
+		var appliedSettings map[string]any
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] == "control_request" {
+				reqID, _ := frame["request_id"].(string)
+				body, _ := frame["request"].(map[string]any)
+				if body["subtype"] == "set_effort" {
+					fmt.Fprintln(os.Stderr, "unsupported set_effort must never be sent")
+					os.Exit(1)
+				}
+				if body["subtype"] == "apply_flag_settings" {
+					appliedSettings, _ = body["settings"].(map[string]any)
+					writeLine(map[string]any{
+						"type": "control_response",
+						"response": map[string]any{
+							"subtype":    "success",
+							"request_id": reqID,
+							"response":   map[string]any{},
+						},
+					})
+				}
+				continue
+			}
+			if frame["type"] == "user" {
+				msgObj, _ := frame["message"].(map[string]any)
+				secondText, _ := msgObj["content"].(string)
+				encoded, _ := json.Marshal(appliedSettings)
+				writeLine(map[string]any{
+					"type":       "result",
+					"subtype":    "success",
+					"is_error":   false,
+					"session_id": "sess_opts",
+					"result":     fmt.Sprintf("settings=%s|prompt=%s", string(encoded), secondText),
+				})
+				return
+			}
+		}
 	}
 }
 
@@ -1190,5 +1307,195 @@ func TestWireFrameReplayAndGatewayRateLimit(t *testing.T) {
 	}
 	if gotUsage == nil || gotUsage.InputTokens != 80 || gotUsage.OutputTokens != 12 {
 		t.Fatalf("unexpected replayed usage: %+v", gotUsage)
+	}
+}
+
+func TestCuratedCatalogAndProbeInvariants(t *testing.T) {
+	models := CuratedModels()
+	if len(models) == 0 {
+		t.Fatal("expected non-empty curated Claude catalog")
+	}
+	seen := make(map[string]struct{}, len(models))
+	defaultCount := 0
+	for _, m := range models {
+		if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.DisplayName) == "" {
+			t.Fatalf("curated model missing ID or DisplayName: %+v", m)
+		}
+		if _, dup := seen[m.ID]; dup {
+			t.Fatalf("duplicate model ID in curated catalog: %q", m.ID)
+		}
+		seen[m.ID] = struct{}{}
+		if m.IsDefault {
+			defaultCount++
+		}
+		for _, opt := range m.Options {
+			if opt.Kind == provider.ModelOptionSelect {
+				if len(opt.Choices) == 0 {
+					t.Fatalf("select option %q on %q has no choices", opt.ID, m.ID)
+				}
+				optDefaults := 0
+				for _, ch := range opt.Choices {
+					if ch.IsDefault {
+						optDefaults++
+					}
+				}
+				if optDefaults > 1 {
+					t.Fatalf("select option %q on %q has %d defaults", opt.ID, m.ID, optDefaults)
+				}
+			}
+		}
+	}
+	if defaultCount != 1 {
+		t.Fatalf("expected exactly 1 default curated model, got %d", defaultCount)
+	}
+
+	adapter := NewAdapter(Config{
+		Binary: "xocode-nonexistent-claude-binary-xyz",
+		Models: []string{"custom-org/claude-private"},
+	})
+	probe := adapter.Probe(context.Background())
+	if len(probe.Models) != len(models)+1 {
+		t.Fatalf("expected curated + custom models in probe, got %d", len(probe.Models))
+	}
+	if probe.DefaultModel == "" {
+		t.Fatal("expected non-empty DefaultModel on ProbeResult")
+	}
+	last := probe.Models[len(probe.Models)-1]
+	if last.ID != "custom-org/claude-private" || !last.IsCustom {
+		t.Fatalf("expected custom model appended with IsCustom=true, got %+v", last)
+	}
+}
+
+func TestDiscoverModelsLiveAndFallback(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "discover_models")
+	adapter.cfg.Models = []string{"user/custom-model"}
+
+	cat, err := adapter.DiscoverModels(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverModels: %v", err)
+	}
+	if cat.Source != "live" {
+		t.Fatalf("expected Source=live, got %q", cat.Source)
+	}
+	if cat.DefaultModel != "claude-synth-flagship" {
+		t.Fatalf("DefaultModel = %q, want claude-synth-flagship", cat.DefaultModel)
+	}
+	if len(cat.Models) != 3 {
+		t.Fatalf("expected 3 models (2 live + 1 custom), got %d: %+v", len(cat.Models), cat.Models)
+	}
+	if cat.Models[0].ID != "claude-synth-flagship" || !cat.Models[0].IsDefault {
+		t.Fatalf("unexpected primary discovered model: %+v", cat.Models[0])
+	}
+	if cat.Models[1].ID != "us.anthropic.synth-bedrock-v1" {
+		t.Fatalf("expected bedrock value preserved verbatim, got %+v", cat.Models[1])
+	}
+	if cat.Models[2].ID != "user/custom-model" || !cat.Models[2].IsCustom {
+		t.Fatalf("expected custom model merged, got %+v", cat.Models[2])
+	}
+
+	// Error fallback
+	errAdapter := newFakeClaudeAdapter(t, "discover_error")
+	fb, err := errAdapter.DiscoverModels(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverModels error fallback: %v", err)
+	}
+	if fb.Source != "fallback" || len(fb.Models) == 0 || fb.DefaultModel == "" {
+		t.Fatalf("expected clean fallback catalog on error, got %+v", fb)
+	}
+
+	// Timeout fallback
+	timeoutAdapter := newFakeClaudeAdapter(t, "discover_timeout")
+	tCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	tfb, err := timeoutAdapter.DiscoverModels(tCtx)
+	if err != nil {
+		t.Fatalf("DiscoverModels timeout fallback: %v", err)
+	}
+	if tfb.Source != "fallback" || len(tfb.Models) == 0 {
+		t.Fatalf("expected clean fallback catalog on timeout, got %+v", tfb)
+	}
+}
+
+func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
+	argsValid := BuildCLIArgs(LaunchOptions{
+		Effort:   "high",
+		Settings: map[string]any{"fastMode": true, "ultracode": true},
+	})
+	if !slices.Contains(argsValid, "--effort") || !slices.Contains(argsValid, "high") {
+		t.Fatalf("expected --effort high in args: %v", argsValid)
+	}
+	if !slices.Contains(argsValid, "--settings") {
+		t.Fatalf("expected --settings in args: %v", argsValid)
+	}
+
+	argsUltra := BuildCLIArgs(LaunchOptions{Effort: "ultrathink"})
+	if slices.Contains(argsUltra, "--effort") {
+		t.Fatalf("BuildCLIArgs must never pass --effort ultrathink: %v", argsUltra)
+	}
+	if got := ApplyUltrathinkPrefix("/help"); got != "/help" {
+		t.Fatalf("slash commands must not receive Ultrathink prefix: %q", got)
+	}
+	if got := ApplyUltrathinkPrefix("solve bug"); got != "Ultrathink:\nsolve bug" {
+		t.Fatalf("unexpected Ultrathink prefix: %q", got)
+	}
+
+	adapter := newFakeClaudeAdapter(t, "options_and_flag_settings")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+
+	// Turn 1: ultrathink + fastMode=true on launch.
+	in1 := makeTurnInput(threadID, pt, "fix parser", policy, "synth-model")
+	in1.ModelSelection.Options = map[string]any{"effort": "ultrathink", "fastMode": true}
+	if err := sess.StartTurn(ctx, in1); err != nil {
+		t.Fatalf("StartTurn 1: %v", err)
+	}
+	var turn1Out string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			turn1Out = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if strings.Contains(turn1Out, "--effort") {
+		t.Fatalf("ultrathink must not pass --effort CLI flag: %q", turn1Out)
+	}
+	if !strings.Contains(turn1Out, "--settings") || !strings.Contains(turn1Out, `"fastMode":true`) {
+		t.Fatalf("expected --settings with fastMode:true: %q", turn1Out)
+	}
+	if !strings.Contains(turn1Out, "|prompt=Ultrathink:\nfix parser") {
+		t.Fatalf("expected Ultrathink prefix on prompt: %q", turn1Out)
+	}
+
+	// Turn 2: switch effort -> high, fastMode -> false, ultracode -> true mid-session via apply_flag_settings.
+	in2 := makeTurnInput(threadID, pt, "follow up", policy, "synth-model")
+	in2.RunOrdinal = 2
+	in2.ProviderTurnOrdinal = 2
+	in2.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": false, "ultracode": true}
+	if err := sess.StartTurn(ctx, in2); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	var turn2Out string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			turn2Out = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if !strings.Contains(turn2Out, `"effortLevel":"high"`) || !strings.Contains(turn2Out, `"fastMode":null`) || !strings.Contains(turn2Out, `"ultracode":true`) {
+		t.Fatalf("expected apply_flag_settings update, got %q", turn2Out)
+	}
+	if !strings.Contains(turn2Out, "|prompt=follow up") {
+		t.Fatalf("turn 2 prompt should not have Ultrathink prefix: %q", turn2Out)
 	}
 }

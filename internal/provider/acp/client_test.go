@@ -615,20 +615,109 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionNew:
-			res := map[string]any{
-				"sessionId": "sess-1",
-				"modes": map[string]any{
-					"currentModeId": "code",
-					"availableModes": []map[string]any{
-						{"id": "code", "name": "Code"},
-						{"id": "plan", "name": "Plan"},
+			var res map[string]any
+			if scenario == "config_options" {
+				res = map[string]any{
+					"sessionId": "sess-cfg-1",
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"name":         "Model",
+							"category":     "model",
+							"type":         "select",
+							"currentValue": "acp-model-a",
+							"options": []map[string]any{
+								{"value": "acp-model-a", "name": "ACP Model A"},
+								{"value": "acp-model-b", "name": "ACP Model B"},
+							},
+						},
+						{
+							"id":           "effort",
+							"name":         "Effort",
+							"category":     "thought_level",
+							"type":         "select",
+							"currentValue": "medium",
+							"options": []map[string]any{
+								{"value": "low", "name": "Low"},
+								{"value": "medium", "name": "Medium"},
+								{"value": "high", "name": "High"},
+							},
+						},
+						{
+							"id":           "mode",
+							"name":         "Mode",
+							"category":     "mode",
+							"type":         "select",
+							"currentValue": "build",
+							"options": []map[string]any{
+								{"value": "build", "name": "Build"},
+								{"value": "plan", "name": "Plan"},
+							},
+						},
+						{
+							"id":           "fast",
+							"name":         "Fast",
+							"type":         "boolean",
+							"currentValue": false,
+						},
 					},
-				},
-				"models": map[string]any{
-					"currentModelId": "model-default",
-					"availableModels": []map[string]any{
-						{"modelId": "model-default", "name": "Default Model"},
-						{"modelId": "model-fast", "name": "Fast Model"},
+				}
+			} else {
+				res = map[string]any{
+					"sessionId": "sess-1",
+					"modes": map[string]any{
+						"currentModeId": "code",
+						"availableModes": []map[string]any{
+							{"id": "code", "name": "Code"},
+							{"id": "plan", "name": "Plan"},
+						},
+					},
+					"models": map[string]any{
+						"currentModelId": "model-default",
+						"availableModels": []map[string]any{
+							{"modelId": "model-default", "name": "Default Model"},
+							{"modelId": "model-fast", "name": "Fast Model"},
+						},
+					},
+				}
+			}
+			resRaw, _ := json.Marshal(res)
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionSetConfigOption:
+			var req SetSessionConfigOptionRequest
+			_ = json.Unmarshal(msg.Params, &req)
+			valRaw, _ := json.Marshal(req.Value)
+			res := map[string]any{
+				"configOptions": []map[string]any{
+					{
+						"id":           "model",
+						"name":         "Model",
+						"category":     "model",
+						"type":         "select",
+						"currentValue": "acp-model-a",
+						"options": []map[string]any{
+							{"value": "acp-model-a", "name": "ACP Model A"},
+							{"value": "acp-model-b", "name": "ACP Model B"},
+						},
+					},
+					{
+						"id":           "effort",
+						"name":         "Effort",
+						"category":     "thought_level",
+						"type":         "select",
+						"currentValue": "high",
+						"options": []map[string]any{
+							{"value": "low", "name": "Low"},
+							{"value": "medium", "name": "Medium"},
+							{"value": "high", "name": "High"},
+						},
+					},
+					{
+						"id":           req.ConfigID,
+						"name":         req.ConfigID,
+						"type":         req.Type,
+						"currentValue": json.RawMessage(valRaw),
 					},
 				},
 			}

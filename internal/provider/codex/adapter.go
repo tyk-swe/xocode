@@ -24,6 +24,7 @@ type Config struct {
 	ExtraArgs        []string
 	Env              []string
 	DefaultModel     string
+	Models           []string
 	FlushInterval    time.Duration
 	InterruptTimeout time.Duration
 }
@@ -53,7 +54,10 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-var _ provider.ProviderAdapter = (*Adapter)(nil)
+var (
+	_ provider.ProviderAdapter = (*Adapter)(nil)
+	_ provider.ModelDiscoverer = (*Adapter)(nil)
+)
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
@@ -155,6 +159,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportedRuntimeModes: []domain.RuntimeMode{
 				domain.RuntimeModeApprovalRequired,
 				domain.RuntimeModeAutoAcceptEdits,
+				domain.RuntimeModeAuto,
 				domain.RuntimeModeFullAccess,
 			},
 			SupportedInteractionModes: []domain.InteractionMode{
@@ -167,11 +172,13 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 
 // Probe performs a passive `codex --version` check without launching app-server or opening a session.
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
+	models := provider.MergeModelCatalog(nil, CuratedModels(), a.cfg.Models)
 	res := provider.ProbeResult{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverCodex,
 		DisplayName:  a.cfg.DisplayName,
-		DefaultModel: NormalizeModel(a.cfg.DefaultModel),
+		DefaultModel: provider.ResolveDefaultModel(models, a.cfg.DefaultModel),
+		Models:       models,
 		Capabilities: a.Capabilities(),
 	}
 
@@ -275,30 +282,63 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	return sess, nil
 }
 
-// CodexPolicyParams maps xocode's RuntimePolicy onto Codex native approvalPolicy and sandbox fields.
-// Unrecognized modes always fall back to Supervised ("on-request" / "workspace-write").
-func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sandbox string) {
+// CodexPolicyParams maps RuntimePolicy onto valid codex-cli 0.172.0 approvalPolicy,
+// sandbox, and approvalsReviewer values (never emitting rejected "on-failure").
+func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sandbox string, approvalsReviewer string) {
 	switch policy.RuntimeMode {
 	case domain.RuntimeModeApprovalRequired:
+		approvalPolicy = "untrusted"
+		sandbox = "read-only"
+		approvalsReviewer = "user"
+	case domain.RuntimeModeAutoAcceptEdits:
 		approvalPolicy = "on-request"
 		sandbox = "workspace-write"
-	case domain.RuntimeModeAutoAcceptEdits:
-		approvalPolicy = "on-failure"
+		approvalsReviewer = "user"
+	case domain.RuntimeModeAuto:
+		approvalPolicy = "on-request"
 		sandbox = "workspace-write"
+		approvalsReviewer = "auto_review"
 	case domain.RuntimeModeFullAccess:
 		approvalPolicy = "never"
 		sandbox = "danger-full-access"
+		approvalsReviewer = "user"
 	default:
-		approvalPolicy = "on-request"
-		sandbox = "workspace-write"
+		approvalPolicy = "untrusted"
+		sandbox = "read-only"
+		approvalsReviewer = "user"
 	}
 	if policy.ApprovalPolicy != "" {
-		approvalPolicy = string(policy.ApprovalPolicy)
+		if policy.ApprovalPolicy == domain.ApprovalPolicyOnFailure {
+			approvalPolicy = "on-request"
+		} else {
+			approvalPolicy = string(policy.ApprovalPolicy)
+		}
 	}
 	if policy.SandboxPolicy != "" {
 		sandbox = string(policy.SandboxPolicy)
 	}
-	return approvalPolicy, sandbox
+	return approvalPolicy, sandbox, approvalsReviewer
+}
+
+func codexOptionsFromSelection(opts map[string]any) (effort string, serviceTier string, summary string) {
+	summary = "auto"
+	if len(opts) == 0 {
+		return "", "", summary
+	}
+	if v, ok := opts["effort"].(string); ok && strings.TrimSpace(v) != "" {
+		effort = strings.TrimSpace(v)
+	} else if v, ok := opts["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+		effort = strings.TrimSpace(v)
+	}
+	if v, ok := opts["serviceTier"].(string); ok && strings.TrimSpace(v) != "" {
+		serviceTier = strings.TrimSpace(v)
+	} else if fast, ok := opts["fastMode"].(bool); ok && fast {
+		serviceTier = "priority"
+	}
+	if v, ok := opts["summary"].(string); ok && strings.TrimSpace(v) != "" {
+		summary = strings.TrimSpace(v)
+	}
+	return effort, serviceTier, summary
 }
 
 func codexSandboxPolicyObject(sandbox string) map[string]any {
@@ -484,16 +524,27 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		cwd = s.cwd
 	}
 	model := NormalizeModel(input.ModelSelection.Model)
-	approval, sandbox := CodexPolicyParams(input.RuntimePolicy)
+	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
+	_, serviceTier, _ := codexOptionsFromSelection(input.ModelSelection.Options)
 
 	var res ThreadStartResult
 	if err := s.client.Request(ctx, "thread/start", ThreadStartParams{
-		Model:          model,
-		CWD:            cwd,
-		ApprovalPolicy: approval,
-		Sandbox:        sandbox,
+		Model:             model,
+		CWD:               cwd,
+		ApprovalPolicy:    approval,
+		ApprovalsReviewer: reviewer,
+		Sandbox:           sandbox,
+		ServiceTier:       serviceTier,
 	}, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
+	}
+	if resModel := NormalizeModel(res.Thread.Model); resModel != "" {
+		s.mu.Lock()
+		if s.model == "" {
+			s.model = resModel
+			s.providerSess.Model = resModel
+		}
+		s.mu.Unlock()
 	}
 
 	now := time.Now().UTC()
@@ -533,7 +584,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		approval, sandbox := CodexPolicyParams(*input.RuntimePolicy)
+		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
 		params.ApprovalPolicy = approval
 		params.Sandbox = sandbox
 	}
@@ -593,7 +644,18 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	model := NormalizeModel(input.ModelSelection.Model)
-	approval, sandbox := CodexPolicyParams(input.RuntimePolicy)
+	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
+	effort, serviceTier, summary := codexOptionsFromSelection(input.ModelSelection.Options)
+
+	s.mu.Lock()
+	effectiveModel := model
+	if effectiveModel == "" {
+		effectiveModel = s.model
+	} else {
+		s.model = effectiveModel
+		s.providerSess.Model = effectiveModel
+	}
+	s.mu.Unlock()
 
 	var textParts []string
 	for _, note := range input.AppContext {
@@ -617,20 +679,32 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	params := TurnStartParams{
-		ThreadID:       nativeThreadID,
-		Input:          userInput,
-		Model:          model,
-		CWD:            cwd,
-		ApprovalPolicy: approval,
-		SandboxPolicy:  codexSandboxPolicyObject(sandbox),
+		ThreadID:          nativeThreadID,
+		Input:             userInput,
+		Model:             model,
+		CWD:               cwd,
+		ApprovalPolicy:    approval,
+		ApprovalsReviewer: reviewer,
+		SandboxPolicy:     codexSandboxPolicyObject(sandbox),
+		Effort:            effort,
+		ServiceTier:       serviceTier,
+		Summary:           summary,
 	}
-	if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
-		params.CollaborationMode = &CollaborationMode{
-			Mode: "plan",
+	if effectiveModel != "" {
+		collabMode := "default"
+		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
+			collabMode = "plan"
 		}
-	}
-	if effort, ok := input.ModelSelection.Options["reasoningEffort"].(string); ok && effort != "" {
-		params.Effort = effort
+		settings := map[string]any{
+			"model": effectiveModel,
+		}
+		if effort != "" {
+			settings["reasoning_effort"] = effort
+		}
+		params.CollaborationMode = &CollaborationMode{
+			Mode:     collabMode,
+			Settings: settings,
+		}
 	}
 
 	var res TurnStartResult
@@ -956,7 +1030,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		approval, sandbox := CodexPolicyParams(*input.RuntimePolicy)
+		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
 		params.ApprovalPolicy = approval
 		params.Sandbox = sandbox
 	}
