@@ -2218,3 +2218,358 @@ func TestScenario8_ProviderSetupThatHangsFailsTheRun(t *testing.T) {
 		t.Fatalf("a provider that never starts should fail the run, got %s", run.Status)
 	}
 }
+
+func TestScenario6_HandoffsSurviveFailedStartsAndOnlyTheNewestIsDelivered(t *testing.T) {
+	failing := mock.New(mock.WithInstanceID("failing"), mock.WithDriver(domain.DriverACP),
+		mock.WithScripts(mock.TurnScript{StartTurnErr: errors.New("provider is down")}))
+	next := mock.New(mock.WithInstanceID("next"), mock.WithDriver(domain.DriverCodex))
+	h := NewScenarioHarness(t, WithAdapters(failing, next), WithDisableCheckpoints(true))
+	tid := h.CreateThread("Handoff delivery").Thread.ID
+	h.WaitForRun(tid, *h.Send(tid, "original question").RunID)
+
+	switchTo(h, tid, failing)
+	h.WaitForRun(tid, *h.Send(tid, "first try").RunID)
+	h.WaitForRun(tid, *h.Send(tid, "second try").RunID)
+	if starts := failing.StartCalls(); !strings.Contains(contextOf(starts[len(starts)-1]), "original question") {
+		t.Fatalf("history was lost with the failed start: %+v", starts)
+	}
+
+	switchTo(h, tid, h.Mock)
+	switchTo(h, tid, next)
+	h.WaitForRun(tid, *h.Send(tid, "after two switches").RunID)
+	h.WaitForRun(tid, *h.Send(tid, "one more").RunID)
+	starts := next.StartCalls()
+	if len(starts[0].AppContext) != 1 || !strings.Contains(contextOf(starts[0]), "original question") {
+		t.Fatalf("first turn after switching got %+v, want one handoff", starts[0].AppContext)
+	}
+	if len(starts[1].AppContext) != 0 {
+		t.Fatalf("a superseded handoff was delivered later: %+v", starts[1].AppContext)
+	}
+}
+
+func TestScenario6_SwitchingWithinAProviderKeepsItsConversation(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Model change").Thread.ID
+	h.WaitForRun(tid, *h.Send(tid, "original question").RunID)
+
+	switchTo(h, tid, h.Mock)
+	h.WaitForRun(tid, *h.Send(tid, "continue").RunID)
+
+	starts := h.Mock.StartCalls()
+	if len(starts[1].AppContext) != 0 || len(h.Mock.ForkCalls()) != 0 || nativeID(starts[1]) != nativeID(starts[0]) {
+		t.Fatalf("switching to the same provider restarted its conversation: context %+v, forks %d, thread %s then %s",
+			starts[1].AppContext, len(h.Mock.ForkCalls()), nativeID(starts[0]), nativeID(starts[1]))
+	}
+}
+
+func TestScenario6_ForkHistoryFollowsLaterProviderSwitches(t *testing.T) {
+	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverACP))
+	h := NewScenarioHarness(t, WithAdapters(other), WithDisableCheckpoints(true))
+	source := h.CreateThread("Source").Thread.ID
+	h.WaitForRun(source, *h.Send(source, "inherited question").RunID)
+
+	untouched := forkLatest(h, source)
+	switchTo(h, untouched, other)
+	h.WaitForRun(untouched, *h.Send(untouched, "switched at once").RunID)
+
+	used := forkLatest(h, source)
+	h.WaitForRun(used, *h.Send(used, "asked on the fork").RunID)
+	switchTo(h, used, other)
+	h.WaitForRun(used, *h.Send(used, "switched later").RunID)
+
+	starts := other.StartCalls()
+	if first := contextOf(starts[0]); !strings.Contains(first, "inherited question") {
+		t.Fatalf("fork switched before its first turn got %q", first)
+	}
+	if second := contextOf(starts[1]); !strings.Contains(second, "inherited question") || !strings.Contains(second, "asked on the fork") {
+		t.Fatalf("fork switched after a turn got %q", second)
+	}
+}
+
+func TestScenario6_HandoffWaitsForAPromptAndCarriesOnlySentMessages(t *testing.T) {
+	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverACP))
+	h := NewScenarioHarness(t, WithAdapters(other), WithDisableCheckpoints(true))
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	tid := h.CreateThread("Held queue").Thread.ID
+	first := *h.Send(tid, "original question").RunID
+	waitForRunningRun(h, tid, first)
+	h.Send(tid, "queued follow-up", queued)
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid},
+		RunID:       first,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	h.WaitForRun(tid, first)
+	switchTo(h, tid, other)
+
+	h.WaitForRun(tid, *h.Send(tid, "/status").RunID)
+	h.WaitForRun(tid, *h.Send(tid, "carry on").RunID)
+
+	starts := other.StartCalls()
+	if got := startedTexts(other); !slices.Equal(got, []string{"queued follow-up", "/status", "carry on"}) {
+		t.Fatalf("started %v", got)
+	}
+	delivered := contextOf(starts[0])
+	if !strings.Contains(delivered, "original question") || strings.Contains(delivered, "queued follow-up") {
+		t.Fatalf("handoff = %q, want only messages that were sent", delivered)
+	}
+	switchTo(h, tid, h.Mock)
+	h.WaitForRun(tid, *h.Send(tid, "/status").RunID)
+	h.WaitForRun(tid, *h.Send(tid, "now continue").RunID)
+	calls := h.Mock.StartCalls()
+	if command := calls[len(calls)-2]; len(command.AppContext) != 0 {
+		t.Fatalf("slash command consumed the handoff: %+v", command.AppContext)
+	}
+	if prompt := contextOf(calls[len(calls)-1]); !strings.Contains(prompt, "carry on") {
+		t.Fatalf("first prompt after a slash command got %q, want the waiting handoff", prompt)
+	}
+}
+
+func TestScenario6_FreshContextStartsACleanProviderSession(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Fresh").Thread.ID
+	first := *h.Send(tid, "original question").RunID
+	h.WaitForRun(tid, first)
+	fresh := *h.Send(tid, "start over", func(c *domain.MessageDispatchCommand) { c.FreshContext = true }).RunID
+	h.WaitForRun(tid, fresh)
+
+	proj := h.WaitFor(tid, "runs", func(domain.ThreadProjection) bool { return true })
+	starts := h.Mock.StartCalls()
+	if sessionOf(t, proj, fresh) == sessionOf(t, proj, first) || nativeID(starts[1]) == nativeID(starts[0]) {
+		t.Fatalf("fresh context reused session %s or conversation %s", sessionOf(t, proj, fresh), nativeID(starts[1]))
+	}
+}
+
+func TestScenario6_OnlyALostConversationIsReplaced(t *testing.T) {
+	failures := make(chan error, 1)
+	adapter := mock.New(mock.WithInstanceID("resumable"), mock.WithDriver(domain.DriverACP), mock.WithResumeHook(func(context.Context) error {
+		select {
+		case err := <-failures:
+			return err
+		default:
+			return nil
+		}
+	}))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	tid := h.CreateThread("Resume", onInstance(adapter)).Thread.ID
+	run := func(text string, want domain.RunStatus) {
+		t.Helper()
+		id := *h.Send(tid, text).RunID
+		if got := h.WaitForRun(tid, id).Status; got != want {
+			t.Fatalf("run %q ended %s, want %s", text, got, want)
+		}
+	}
+	run("original question", domain.RunStatusCompleted)
+
+	failures <- errors.New("temporarily unreachable")
+	run("while unreachable", domain.RunStatusFailed)
+	run("reachable again", domain.RunStatusCompleted)
+	starts := adapter.StartCalls()
+	original := nativeID(starts[0])
+	if len(starts) != 2 || nativeID(starts[1]) != original || len(starts[1].AppContext) != 0 {
+		t.Fatalf("a temporary resume failure replaced the conversation: %+v", starts)
+	}
+
+	failures <- fmt.Errorf("deleted by the provider: %w", provider.ErrNativeThreadUnavailable)
+	run("after it was deleted", domain.RunStatusCompleted)
+	starts = adapter.StartCalls()
+	replaced := starts[2]
+	if got := contextOf(replaced); nativeID(replaced) == original || !strings.Contains(got, "original question") || strings.Contains(got, "after it was deleted") {
+		t.Fatalf("replacement conversation %s (was %s) got context %q", nativeID(replaced), original, got)
+	}
+
+	adapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{
+		Code:    provider.FailureNativeThreadUnavailable,
+		Class:   domain.FailureClassProviderError,
+		Message: "no conversation found",
+	}})
+	run("lost during the turn", domain.RunStatusFailed)
+	run("send again", domain.RunStatusCompleted)
+	starts = adapter.StartCalls()
+	recovered := starts[len(starts)-1]
+	if got := contextOf(recovered); nativeID(recovered) == nativeID(replaced) || !strings.Contains(got, "after it was deleted") || strings.Contains(got, "lost during the turn") {
+		t.Fatalf("conversation after a lost turn %s (was %s) got context %q", nativeID(recovered), nativeID(replaced), got)
+	}
+}
+
+func TestScenario5_RollbackCountsOnlyTurnsTheProviderStillHolds(t *testing.T) {
+	h := NewScenarioHarness(t)
+	tid := h.CreateThread("Two rollbacks").Thread.ID
+	var runs []domain.RunID
+	send := func(text string) {
+		runs = append(runs, *h.Send(tid, text).RunID)
+		h.WaitForRun(tid, runs[len(runs)-1])
+	}
+	send("one")
+	send("two")
+	send("three")
+	rollbackTo(h, tid, runs[1])
+	send("four")
+	rollbackTo(h, tid, runs[1])
+
+	proj := h.WaitFor(tid, "runs", func(domain.ThreadProjection) bool { return true })
+	calls := h.Mock.RollbackCalls()
+	var held []domain.RunAttemptID
+	for _, turn := range calls[len(calls)-1].ProviderThreadTurns {
+		held = append(held, *turn.RunAttemptID)
+	}
+	want := []domain.RunAttemptID{activeAttempt(proj, runs[0]).ID, activeAttempt(proj, runs[1]).ID, activeAttempt(proj, runs[3]).ID}
+	if !slices.Equal(held, want) {
+		t.Fatalf("second rollback saw turns of attempts %v, want %v", held, want)
+	}
+}
+
+func TestScenario5_RollbackBeyondTheProviderConversationRebuildsIt(t *testing.T) {
+	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverCodex))
+	h := NewScenarioHarness(t, WithAdapters(other))
+	run := func(tid domain.ThreadID, text string) domain.RunID {
+		id := *h.Send(tid, text).RunID
+		h.WaitForRun(tid, id)
+		return id
+	}
+	rebuilt := func(tid domain.ThreadID, previous provider.StartTurnInput, keep, drop string) {
+		t.Helper()
+		run(tid, "after the rollback")
+		starts := other.StartCalls()
+		last := starts[len(starts)-1]
+		if got := contextOf(last); !strings.Contains(got, keep) || strings.Contains(got, drop) {
+			t.Fatalf("context after rollback = %q, want %q without %q", got, keep, drop)
+		}
+		if previous.ThreadID == tid && nativeID(last) == nativeID(previous) {
+			t.Fatalf("rolled back conversation %s was continued", nativeID(last))
+		}
+		if previous.ThreadID == tid && *last.ProviderThread.ProviderSessionID == *previous.ProviderThread.ProviderSessionID {
+			t.Fatalf("the session holding the rolled back conversation was reused: %s", *last.ProviderThread.ProviderSessionID)
+		}
+	}
+
+	switched := h.CreateThread("Rolled back past a switch").Thread.ID
+	kept := run(switched, "kept question")
+	switchTo(h, switched, other)
+	run(switched, "dropped question")
+	before := other.StartCalls()[0]
+	rollbackTo(h, switched, kept)
+	if calls := other.RollbackCalls(); len(calls) != 0 {
+		t.Fatalf("provider was asked to roll back turns it never held: %+v", calls)
+	}
+	late := before.ProviderThread
+	late.Status = domain.ProviderThreadIdle
+	if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+		Type:           provider.EventThreadUpdated,
+		ThreadID:       switched,
+		ProviderThread: &late,
+	}); err != nil {
+		t.Fatalf("late provider thread report: %v", err)
+	}
+	rebuilt(switched, before, "kept question", "dropped question")
+	deleteThreadAndSettle(t, h, switched)
+
+	unused := h.CreateThread("Rolled back before the new provider ran").Thread.ID
+	kept = run(unused, "early question")
+	run(unused, "late question")
+	switchTo(h, unused, other)
+	rollbackTo(h, unused, kept)
+	rebuilt(unused, provider.StartTurnInput{}, "early question", "late question")
+	deleteThreadAndSettle(t, h, unused)
+
+	returned := h.CreateThread("Switched away and back before rolling back").Thread.ID
+	kept = run(returned, "first question")
+	run(returned, "second question")
+	switchTo(h, returned, other)
+	switchTo(h, returned, h.Mock)
+	rollbackTo(h, returned, kept)
+	run(returned, "after the rollback")
+	starts := h.Mock.StartCalls()
+	if got := contextOf(starts[len(starts)-1]); !strings.Contains(got, "first question") || strings.Contains(got, "second question") {
+		t.Fatalf("pending context after rollback = %q, want it without the rolled back run", got)
+	}
+	deleteThreadAndSettle(t, h, returned)
+
+	source := h.CreateThread("Fork source").Thread.ID
+	run(source, "inherited question")
+	fork := forkLatest(h, source)
+	switchTo(h, fork, other)
+	run(fork, "forked question")
+	before = other.StartCalls()[len(other.StartCalls())-1]
+	rollbackTo(h, fork, "")
+	rebuilt(fork, before, "inherited question", "forked question")
+}
+
+func TestScenario5_RollbackWithoutTheTargetTurnLeavesTheWorkspaceAlone(t *testing.T) {
+	h := NewScenarioHarness(t)
+	tid := h.CreateThread("Missing turn").Thread.ID
+	first := *h.Send(tid, "one").RunID
+	h.WaitForRun(tid, first)
+	h.WriteFile("notes.txt", "written after the first run")
+	second := *h.Send(tid, "two").RunID
+	h.WaitForRun(tid, second)
+
+	proj := h.WaitFor(tid, "checkpoints", func(p domain.ThreadProjection) bool { return checkpointAfter(p, second) != "" })
+	attempt := activeAttempt(proj, first).ID
+	proj.ProviderTurns = slices.DeleteFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+		return turn.RunAttemptID != nil && *turn.RunAttemptID == attempt
+	})
+	if err := h.Store.Projections().Upsert(context.Background(), proj, 1000); err != nil {
+		t.Fatalf("forget the first turn: %v", err)
+	}
+	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid},
+		CheckpointID: checkpointAfter(proj, first),
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true)); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	settled := h.WaitFor(tid, "rollback", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure == nil || len(h.Mock.RollbackCalls()) != 0 || !h.FileExists("notes.txt") {
+		t.Fatalf("failure=%+v provider calls=%d file kept=%v, want a failure that changes nothing",
+			settled.Thread.RollbackFailure, len(h.Mock.RollbackCalls()), h.FileExists("notes.txt"))
+	}
+}
+
+func switchTo(h *ScenarioHarness, threadID domain.ThreadID, adapter *mock.Adapter) {
+	h.T.Helper()
+	if _, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: threadID},
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-2"},
+	}); err != nil {
+		h.T.Fatalf("SwitchProvider: %v", err)
+	}
+}
+
+func rollbackTo(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) {
+	h.T.Helper()
+	proj := h.WaitFor(threadID, "checkpoints", func(domain.ThreadProjection) bool { return true })
+	var target domain.CheckpointID
+	if runID != "" {
+		target = checkpointAfter(proj, runID)
+	}
+	for _, cp := range proj.Checkpoints {
+		if runID == "" && cp.OrdinalWithinScope == 0 {
+			target = cp.ID
+		}
+	}
+	command := domain.NewCommandID()
+	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: command, ThreadID: threadID},
+		CheckpointID: target,
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true)); err != nil {
+		h.T.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	settled := h.WaitFor(threadID, "rollback", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure != nil {
+		h.T.Fatalf("rollback failed: %+v", settled.Thread.RollbackFailure)
+	}
+}
+
+func contextOf(start provider.StartTurnInput) string {
+	return fmt.Sprint(start.AppContext)
+}
+
+func nativeID(start provider.StartTurnInput) string {
+	if start.ProviderThread.NativeThreadRef == nil {
+		return ""
+	}
+	return start.ProviderThread.NativeThreadRef.NativeID
+}

@@ -316,7 +316,13 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		if err := json.Unmarshal(ev.Payload, &pt); err != nil {
 			return fmt.Errorf("apply %s: %w", ev.Type, err)
 		}
+		if known := findProviderThread(proj, pt.ID); known != nil && known.Status == domain.ProviderThreadClosed {
+			pt.Status = domain.ProviderThreadClosed
+		}
 		upsertProviderThread(proj, pt)
+		if pt.Status == domain.ProviderThreadClosed && proj.Thread.ActiveProviderThreadID != nil && *proj.Thread.ActiveProviderThreadID == pt.ID {
+			proj.Thread.ActiveProviderThreadID = nil
+		}
 		if pt.AppThreadID != nil && *pt.AppThreadID == proj.Thread.ID &&
 			pt.Status != domain.ProviderThreadClosed && pt.Status != domain.ProviderThreadArchived {
 			if pt.ProviderInstanceID == "" || pt.ProviderInstanceID == proj.Thread.ProviderInstanceID {

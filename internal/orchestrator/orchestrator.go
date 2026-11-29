@@ -1388,69 +1388,23 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 	}
 	events = append(events, evCreated)
 
+	history := resolution.Handoff
+	transfer.Status = domain.ContextTransferResolvedPortable
+	transfer.Resolution = &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)}
 	if resolution.Strategy == handoff.StrategyNativeFork {
 		transfer.Status = domain.ContextTransferResolvedNative
-		transfer.Resolution = &domain.ContextTransferResolution{
-			Strategy:          string(handoff.StrategyNativeFork),
-			ProviderThreadRef: srcPoint.ProviderThreadRef,
-		}
-	} else {
-		transfer.Status = domain.ContextTransferResolvedPortable
-		if resolution.Handoff != nil {
-			h := *resolution.Handoff
-			h.ThreadID = cmd.TargetThreadID
-			xid := transfer.ID
-			h.TransferID = &xid
-			hid := h.ID
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy:         string(handoff.StrategyPortableContext),
-				ContextHandoffID: &hid,
-			}
-			resolution.Handoff = &h
-
-			evHandoff, err := domain.NewDomainEvent(domain.EventContextHandoffUpdated, cmd.TargetThreadID, h, now)
-			if err != nil {
-				return ForkThreadResult{}, err
-			}
-			if err := ApplyEvent(&targetProj, evHandoff); err != nil {
-				return ForkThreadResult{}, err
-			}
-			events = append(events, evHandoff)
-
-			handoffItem := domain.TurnItem{
-				ID:               domain.NewTurnItemID(),
-				Type:             domain.TurnItemHandoff,
-				ThreadID:         cmd.TargetThreadID,
-				Status:           domain.TurnItemStatusCompleted,
-				ContextHandoffID: &hid,
-				HandoffStrategy:  h.Strategy,
-				Summary:          h.SummaryText,
-				ForkSource:       forkOrigin,
-				UpdatedAt:        now,
-			}
-			evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.TargetThreadID, TurnItemUpdatedPayload{Item: handoffItem}, now)
-			if err != nil {
-				return ForkThreadResult{}, err
-			}
-			if err := ApplyEvent(&targetProj, evItem); err != nil {
-				return ForkThreadResult{}, err
-			}
-			events = append(events, evItem)
-		} else {
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy: string(handoff.StrategyPortableContext),
-			}
-		}
+		transfer.Resolution.ProviderThreadRef = srcPoint.ProviderThreadRef
+		history = handoff.BuildHandoffThroughRun(&srcProj, srcPoint.RunID, handoff.EffectiveBudget(e.maxHandoffChars, targetAdapter.Capabilities()))
 	}
-
-	evXfr, err := domain.NewDomainEvent(domain.EventContextTransferCreated, cmd.TargetThreadID, transfer, now)
+	change := &threadChange{proj: &targetProj, now: now, events: events}
+	appended, stored, err := appendTransfer(change, transfer, *history, forkOrigin)
 	if err != nil {
 		return ForkThreadResult{}, err
 	}
-	if err := ApplyEvent(&targetProj, evXfr); err != nil {
-		return ForkThreadResult{}, err
+	transfer, events = appended, change.events
+	if resolution.Handoff != nil {
+		resolution.Handoff = &stored
 	}
-	events = append(events, evXfr)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,
@@ -1527,37 +1481,26 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 		return SwitchProviderResult{}, err
 	}
 
-	srcPT := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
+	srcInst := sourceAdapter.InstanceID()
+	tgtInst := targetAdapter.InstanceID()
 	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
-		SourceProjection:     &proj,
-		SourceDriver:         sourceAdapter.Driver(),
-		SourceInstanceID:     sourceAdapter.InstanceID(),
-		TargetDriver:         targetAdapter.Driver(),
-		TargetInstanceID:     targetAdapter.InstanceID(),
-		TargetCapabilities:   targetAdapter.Capabilities(),
-		SourceProviderThread: srcPT,
-		MaxChars:             e.maxHandoffChars,
+		SourceProjection:   &proj,
+		SourceInstanceID:   srcInst,
+		TargetInstanceID:   tgtInst,
+		TargetCapabilities: targetAdapter.Capabilities(),
+		MaxChars:           e.maxHandoffChars,
 	})
 
 	now := e.now()
-	var events []domain.DomainEvent
-	var effects []domain.PendingOutboxEffect
-
-	evSwitch, err := domain.NewDomainEvent(domain.EventThreadProviderSwitched, cmd.ThreadID, ThreadProviderSwitchedPayload{
-		ProviderInstanceID: cmd.ModelSelection.InstanceID,
+	change := &threadChange{proj: &proj, now: now}
+	if err := change.emit(domain.EventThreadProviderSwitched, ThreadProviderSwitchedPayload{
+		ProviderInstanceID: tgtInst,
 		ModelSelection:     cmd.ModelSelection,
 		ClearActiveThread:  resolution.Strategy == handoff.StrategyPortableContext,
-	}, now)
-	if err != nil {
+	}, nil, nil); err != nil {
 		return SwitchProviderResult{}, err
 	}
-	if err := ApplyEvent(&proj, evSwitch); err != nil {
-		return SwitchProviderResult{}, err
-	}
-	events = append(events, evSwitch)
 
-	srcInst := sourceAdapter.InstanceID()
-	tgtInst := targetAdapter.InstanceID()
 	transfer := domain.ContextTransfer{
 		ID:                       domain.NewContextTransferID(),
 		Type:                     domain.ContextTransferProviderHandoff,
@@ -1566,69 +1509,31 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 		SourcePoint:              domain.ContextSourcePoint{ThreadID: cmd.ThreadID},
 		SourceProviderInstanceID: &srcInst,
 		TargetProviderInstanceID: &tgtInst,
+		Resolution:               &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)},
 		CreatedBy:                domain.ActorUser,
 		CreatedAt:                now,
 		UpdatedAt:                now,
 	}
-
-	if resolution.Strategy == handoff.StrategyNativeFork {
-		transfer.Status = domain.ContextTransferResolvedNative
-		transfer.Resolution = &domain.ContextTransferResolution{Strategy: string(handoff.StrategyNativeFork)}
+	if resolution.Handoff == nil {
+		transfer.Status = domain.ContextTransferConsumed
+		transfer.ConsumedAt = &now
+		if err := change.emit(domain.EventContextTransferCreated, transfer, nil, nil); err != nil {
+			return SwitchProviderResult{}, err
+		}
 	} else {
 		transfer.Status = domain.ContextTransferResolvedPortable
-		if resolution.Handoff != nil {
-			h := *resolution.Handoff
-			h.ThreadID = cmd.ThreadID
-			xid := transfer.ID
-			h.TransferID = &xid
-			hid := h.ID
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy:         string(handoff.StrategyPortableContext),
-				ContextHandoffID: &hid,
-			}
-			resolution.Handoff = &h
-
-			evHandoff, err := domain.NewDomainEvent(domain.EventContextHandoffUpdated, cmd.ThreadID, h, now)
-			if err != nil {
-				return SwitchProviderResult{}, err
-			}
-			if err := ApplyEvent(&proj, evHandoff); err != nil {
-				return SwitchProviderResult{}, err
-			}
-			events = append(events, evHandoff)
-
-			handoffItem := domain.TurnItem{
-				ID:               domain.NewTurnItemID(),
-				Type:             domain.TurnItemHandoff,
-				ThreadID:         cmd.ThreadID,
-				Status:           domain.TurnItemStatusCompleted,
-				ContextHandoffID: &hid,
-				HandoffStrategy:  h.Strategy,
-				Summary:          h.SummaryText,
-				UpdatedAt:        now,
-			}
-			evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.ThreadID, TurnItemUpdatedPayload{Item: handoffItem}, now)
-			if err != nil {
-				return SwitchProviderResult{}, err
-			}
-			if err := ApplyEvent(&proj, evItem); err != nil {
-				return SwitchProviderResult{}, err
-			}
-			events = append(events, evItem)
+		if err := supersedeContext(change); err != nil {
+			return SwitchProviderResult{}, err
 		}
-	}
-
-	evXfr, err := domain.NewDomainEvent(domain.EventContextTransferCreated, cmd.ThreadID, transfer, now)
-	if err != nil {
-		return SwitchProviderResult{}, err
-	}
-	if err := ApplyEvent(&proj, evXfr); err != nil {
-		return SwitchProviderResult{}, err
-	}
-	events = append(events, evXfr)
-
-	if srcInst != tgtInst {
-		effects = append(effects, domain.PendingOutboxEffect{
+		appended, history, err := appendTransfer(change, transfer, *resolution.Handoff, nil)
+		if err != nil {
+			return SwitchProviderResult{}, err
+		}
+		transfer, resolution.Handoff = appended, &history
+		if err := retargetQueued(change, cmd.ModelSelection); err != nil {
+			return SwitchProviderResult{}, err
+		}
+		change.effects = append(change.effects, domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
 			ThreadID:  cmd.ThreadID,
@@ -1650,9 +1555,9 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     change.effects,
 	})
 	if err != nil {
 		return SwitchProviderResult{}, err
@@ -3351,9 +3256,12 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 			if ev.ProviderThreadID != nil {
 				if pth := findProviderThread(&proj, *ev.ProviderThreadID); pth != nil {
 					upth := *pth
-					if ev.ThreadDisposition == provider.ThreadDispositionBroken {
+					switch {
+					case lostConversation(ev.Failure):
+						upth.Status = domain.ProviderThreadClosed
+					case ev.ThreadDisposition == provider.ThreadDispositionBroken:
 						upth.Status = domain.ProviderThreadError
-					} else {
+					default:
 						upth.Status = domain.ProviderThreadIdle
 					}
 					upth.UpdatedAt = now
@@ -3396,9 +3304,15 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 				})
 				break
 			}
-			subagentNotify, err = e.concludeRun(change, targetRun.ID, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure})
+			lostRunID := targetRun.ID
+			subagentNotify, err = e.concludeRun(change, lostRunID, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure})
 			if err != nil {
 				return err
+			}
+			if lostConversation(ev.Failure) {
+				if err := e.rebuildConversation(change, proj.Thread.ProviderInstanceID, historyWithout(proj, lostRunID)); err != nil {
+					return err
+				}
 			}
 
 		case provider.EventSessionExited:
@@ -3552,103 +3466,34 @@ func (e *Engine) bindRunProviderThread(
 	attemptID domain.RunAttemptID,
 	sessionID domain.ProviderSessionID,
 	pt domain.ProviderThread,
-	consumedXfrID *domain.ContextTransferID,
-	consumedHndID *domain.ContextHandoffID,
 ) error {
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
-	if err != nil || !ok {
-		return err
-	}
-	now := e.now()
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, threadID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		if err := ApplyEvent(&proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
 	if pt.AppThreadID == nil {
-		tid := threadID
-		pt.AppThreadID = &tid
+		pt.AppThreadID = &threadID
 	}
-	if err := add(domain.EventProviderThreadUpdated, pt); err != nil {
-		return err
-	}
-	if run := findRun(&proj, runID); run != nil {
-		uRun := *run
-		ptid := pt.ID
-		uRun.ProviderThreadID = &ptid
-		if err := add(domain.EventRunUpdated, uRun); err != nil {
+	return e.updateThread(ctx, threadID, func(change *threadChange) error {
+		if err := change.emit(domain.EventProviderThreadUpdated, pt, &runID, nil); err != nil {
 			return err
 		}
-	}
-	for _, att := range proj.Attempts {
-		if att.ID == attemptID {
-			uAtt := att
-			uAtt.ProviderThreadID = pt.ID
-			uAtt.ProviderSessionID = &sessionID
-			if pt.NativeThreadRef != nil {
-				uAtt.NativeThreadID = pt.NativeThreadRef.NativeID
-			}
-			if err := add(domain.EventRunAttemptUpdated, uAtt); err != nil {
+		if run := findRun(change.proj, runID); run != nil {
+			bound := *run
+			bound.ProviderThreadID = &pt.ID
+			if err := change.emit(domain.EventRunUpdated, bound, &runID, nil); err != nil {
 				return err
 			}
-			break
 		}
-	}
-	if consumedXfrID != nil {
-		for _, xfr := range proj.ContextTransfers {
-			if xfr.ID == *consumedXfrID {
-				uXfr := xfr
-				uXfr.Status = domain.ContextTransferConsumed
-				uXfr.TargetRunID = &runID
-				uXfr.ConsumedAt = &now
-				uXfr.UpdatedAt = now
-				if err := add(domain.EventContextTransferUpdated, uXfr); err != nil {
-					return err
-				}
-				break
+		for _, attempt := range change.proj.Attempts {
+			if attempt.ID != attemptID {
+				continue
 			}
-		}
-	}
-	if consumedHndID != nil {
-		for _, h := range proj.ContextHandoffs {
-			if h.ID == *consumedHndID {
-				uH := h
-				uH.TargetRunID = runID
-				uH.ToProviderThreadID = pt.ID
-				uH.UpdatedAt = now
-				nativeID := ""
-				if pt.NativeThreadRef != nil {
-					nativeID = pt.NativeThreadRef.NativeID
-				}
-				uH.Delivery = &domain.ContextHandoffDelivery{
-					NativeThreadID: nativeID,
-					Status:         "injected",
-				}
-				if err := add(domain.EventContextHandoffUpdated, uH); err != nil {
-					return err
-				}
-				break
+			attempt.ProviderThreadID = pt.ID
+			attempt.ProviderSessionID = &sessionID
+			if pt.NativeThreadRef != nil {
+				attempt.NativeThreadID = pt.NativeThreadRef.NativeID
 			}
+			return change.emit(domain.EventRunAttemptUpdated, attempt, &runID, nil)
 		}
-	}
-
-	_, err = e.sink.Commit(ctx, CommitInput{
-		Events:      events,
-		Projections: []domain.ThreadProjection{proj},
+		return nil
 	})
-	return err
 }
 
 func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain.CheckpointCaptureCompleteCommand) (domain.CommandReceipt, error) {
@@ -3859,14 +3704,24 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 	if err := ApplyEvent(&proj, ev); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	events := []domain.DomainEvent{ev}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{ev}}
+	instanceID := proj.Thread.ProviderInstanceID
+	switch {
+	case cmd.ResetConversation:
+		err = e.rebuildConversation(change, instanceID, proj)
+	case pendingContext(&proj) != nil:
+		err = e.rebuildPendingContext(change, instanceID, proj)
+	}
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
 
 	// Drain any queued run that waited behind the rollback.
 	qEvs, qEffs, err := e.buildPromoteQueuedRunEvents(&proj, domain.NewCommandID(), now)
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	events = append(events, qEvs...)
+	events := append(change.events, qEvs...)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,

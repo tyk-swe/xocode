@@ -472,3 +472,17 @@ func (e *Engine) decideThread(
 	}
 	return *res.Receipt, nil
 }
+
+func retargetQueued(change *threadChange, selection domain.ModelSelection) error {
+	for _, run := range slices.Clone(change.proj.Runs) {
+		if !isQueued(run) || run.ProviderInstanceID == selection.InstanceID {
+			continue
+		}
+		run.ProviderInstanceID = selection.InstanceID
+		run.ModelSelection = selection
+		if err := change.emit(domain.EventRunUpdated, run, &run.ID, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

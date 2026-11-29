@@ -93,6 +93,7 @@ type Adapter struct {
 	interruptHook func(context.Context) error
 	openHook      func(context.Context) error
 	rollbackHook  func(context.Context) error
+	resumeHook    func(context.Context) error
 
 	livePermissions bool
 	permissionErr   error
@@ -247,6 +248,10 @@ func WithOpenHook(hook func(context.Context) error) Option {
 
 func WithRollbackHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.rollbackHook = hook }
+}
+
+func WithResumeHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.resumeHook = hook }
 }
 
 func WithLivePermissions(err error) Option {
@@ -540,20 +545,6 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
 	now := time.Now().UTC()
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread {
-		pt := *input.ExistingProviderThread
-		sessID := s.providerSession.ID
-		pt.ProviderSessionID = &sessID
-		pt.Status = domain.ProviderThreadIdle
-		pt.UpdatedAt = now
-		if _, ok := s.threads[pt.ID]; !ok {
-			s.threads[pt.ID] = &mockThreadState{thread: pt}
-		} else {
-			s.threads[pt.ID].thread = pt
-		}
-		return pt, nil
-	}
-
 	ptID := domain.NewProviderThreadID()
 	sessID := s.providerSession.ID
 	appTID := input.ThreadID
@@ -577,10 +568,27 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 }
 
 func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadInput) (domain.ProviderThread, error) {
-	return s.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:               input.ThreadID,
-		ExistingProviderThread: &input.ProviderThread,
-	})
+	if hook := s.adapter.resumeHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return domain.ProviderThread{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return domain.ProviderThread{}, provider.ErrSessionStopped
+	}
+	pt := input.ProviderThread
+	sessID := s.providerSession.ID
+	pt.ProviderSessionID = &sessID
+	pt.Status = domain.ProviderThreadIdle
+	pt.UpdatedAt = time.Now().UTC()
+	if state, ok := s.threads[pt.ID]; ok {
+		state.thread = pt
+	} else {
+		s.threads[pt.ID] = &mockThreadState{thread: pt}
+	}
+	return pt, nil
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {

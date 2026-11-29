@@ -188,14 +188,11 @@ func TestResolveProviderSwitchStrategy(t *testing.T) {
 	caps.Context.MaxRecommendedHandoffChars = &maxCap
 
 	res := ResolveProviderSwitchStrategy(ProviderSwitchStrategyInput{
-		SourceProjection:     proj,
-		SourceDriver:         domain.DriverClaude,
-		SourceInstanceID:     "claude",
-		TargetDriver:         domain.DriverACP,
-		TargetInstanceID:     "acp-custom",
-		TargetCapabilities:   caps,
-		SourceProviderThread: &proj.ProviderThreads[0],
-		MaxChars:             16000,
+		SourceProjection:   proj,
+		SourceInstanceID:   "claude",
+		TargetInstanceID:   "acp-custom",
+		TargetCapabilities: caps,
+		MaxChars:           16000,
 	})
 	if res.Strategy != StrategyPortableContext {
 		t.Fatalf("expected portable_context on provider switch, got %s", res.Strategy)

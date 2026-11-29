@@ -403,39 +403,6 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		cwd = s.cwd
 	}
 
-	// Reuse existing native session if already attached, or load if advertised.
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread &&
-		input.ExistingProviderThread.NativeThreadRef != nil &&
-		input.ExistingProviderThread.NativeThreadRef.NativeID != "" {
-		existingNativeID := input.ExistingProviderThread.NativeThreadRef.NativeID
-		s.mu.Lock()
-		currentNative := s.nativeSessionID
-		s.mu.Unlock()
-
-		if currentNative == existingNativeID {
-			pt := *input.ExistingProviderThread
-			pt.ProviderSessionID = &s.id
-			pt.Status = domain.ProviderThreadIdle
-			pt.UpdatedAt = time.Now().UTC()
-			s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
-			s.setProviderThread(pt, existingNativeID)
-			return pt, nil
-		}
-
-		if s.client.CanLoadSession() {
-			if _, err := s.client.LoadSession(ctx, existingNativeID, cwd, nil); err == nil {
-				s.syncDiscoveredCatalog()
-				pt := *input.ExistingProviderThread
-				pt.ProviderSessionID = &s.id
-				pt.Status = domain.ProviderThreadIdle
-				pt.UpdatedAt = time.Now().UTC()
-				s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
-				s.setProviderThread(pt, existingNativeID)
-				return pt, nil
-			}
-		}
-	}
-
 	resp, err := s.client.NewSession(ctx, cwd, nil)
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
@@ -490,7 +457,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 				Driver:  domain.DriverACP,
 				Class:   domain.FailureClassValidationError,
 				Message: "ACP agent does not advertise loadSession capability",
-				Err:     provider.ErrUnsupported,
+				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
 			}
 		}
 		cwd := s.cwd
@@ -498,7 +465,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 			cwd = input.RuntimePolicy.Cwd
 		}
 		if _, err := s.client.LoadSession(ctx, nativeID, cwd, nil); err != nil {
-			return domain.ProviderThread{}, classifyACPError(err, true)
+			return domain.ProviderThread{}, classifyResumeError(err)
 		}
 		s.syncDiscoveredCatalog()
 	}
@@ -2156,6 +2123,15 @@ func buildPlanEvents(upd *SessionUpdateEnvelope, planID domain.PlanID, itemID do
 		UpdatedAt:        now,
 	}
 	return artifact, item
+}
+
+func classifyResumeError(err error) error {
+	failure := classifyACPError(err, true)
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && failure.Class == domain.FailureClassProviderError {
+		failure.Err = fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err)
+	}
+	return failure
 }
 
 func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {

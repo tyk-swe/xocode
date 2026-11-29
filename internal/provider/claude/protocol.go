@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aymanbagabas/go-udiff"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 // DriverName is the canonical provider driver identifier for Claude Code.
@@ -17,18 +20,17 @@ const DriverName = "claude"
 
 // LaunchOptions configures spawning the Claude CLI in bidirectional stream-json mode.
 type LaunchOptions struct {
-	Binary             string
-	ExtraArgs          []string
-	CWD                string
-	Env                []string
-	Model              string
-	Effort             string
-	Settings           map[string]any
-	PermissionMode     string
-	ResumeSessionID    string
-	ForkSession        bool
-	AppendSystemPrompt string
-	IncludePartials    bool
+	Binary          string
+	ExtraArgs       []string
+	CWD             string
+	Env             []string
+	Model           string
+	Effort          string
+	Settings        map[string]any
+	PermissionMode  string
+	ResumeSessionID string
+	ForkSession     bool
+	IncludePartials bool
 }
 
 func IsValidCLIEffort(effort string) bool {
@@ -119,9 +121,6 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 		if opts.ForkSession {
 			args = append(args, "--fork-session")
 		}
-	}
-	if prompt := strings.TrimSpace(opts.AppendSystemPrompt); prompt != "" {
-		args = append(args, "--append-system-prompt", prompt)
 	}
 	return args
 }
@@ -478,21 +477,44 @@ type OutgoingUserMessage struct {
 	Message         OutgoingMessageBody `json:"message"`
 }
 
-// OutgoingMessageBody is the message payload of OutgoingUserMessage.
 type OutgoingMessageBody struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Context []string
+	Text    string
+}
+
+type outgoingTextBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
+	if len(b.Context) == 0 {
+		return json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{b.Role, b.Text})
+	}
+	blocks := make([]outgoingTextBlock, 0, len(b.Context)+1)
+	for _, text := range append(slices.Clip(b.Context), b.Text) {
+		blocks = append(blocks, outgoingTextBlock{Type: "text", Text: text})
+	}
+	return json.Marshal(struct {
+		Role    string              `json:"role"`
+		Content []outgoingTextBlock `json:"content"`
+	}{b.Role, blocks})
 }
 
 // NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
-func NewUserPromptFrame(sessionID, text string) OutgoingUserMessage {
+func NewUserPromptFrame(sessionID, text string, context ...string) OutgoingUserMessage {
 	return OutgoingUserMessage{
 		Type:            "user",
 		SessionID:       sessionID,
 		ParentToolUseID: nil,
 		Message: OutgoingMessageBody{
 			Role:    "user",
-			Content: text,
+			Context: context,
+			Text:    text,
 		},
 	}
 }
@@ -707,6 +729,10 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		code = fmt.Sprintf("api_error_%d", *msg.APIErrorStatus)
 	} else if msg.TerminalReason != "" {
 		code = msg.TerminalReason
+	}
+
+	if strings.Contains(textLower, "no conversation found with session id") {
+		code = provider.FailureNativeThreadUnavailable
 	}
 
 	message := strings.TrimSpace(msg.Result)

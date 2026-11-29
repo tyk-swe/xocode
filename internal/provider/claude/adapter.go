@@ -556,18 +556,6 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 	}
 	s.runtimePolicy = input.RuntimePolicy
 
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread {
-		pt := *input.ExistingProviderThread
-		pt.ProviderSessionID = &s.sessionID
-		pt.Status = domain.ProviderThreadIdle
-		pt.UpdatedAt = time.Now().UTC()
-		if pt.NativeThreadRef != nil && pt.NativeThreadRef.NativeID != "" {
-			s.nativeSessID = pt.NativeThreadRef.NativeID
-		}
-		s.providerThread = &pt
-		return pt, nil
-	}
-
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
 	pt := domain.ProviderThread{
@@ -580,7 +568,7 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-	if s.nativeSessID != "" && !input.ForceNewNativeThread {
+	if s.nativeSessID != "" {
 		pt.NativeThreadRef = &domain.ProviderRef{
 			Driver:   domain.DriverClaude,
 			NativeID: s.nativeSessID,
@@ -647,13 +635,6 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		includePartials = *s.adapter.cfg.IncludePartials
 	}
 
-	var sysNotes []string
-	for _, note := range input.AppContext {
-		if trimmed := strings.TrimSpace(note.Text); trimmed != "" {
-			sysNotes = append(sysNotes, trimmed)
-		}
-	}
-
 	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
 	launchEffort := ""
 	if IsValidCLIEffort(parsedOpts.effort) {
@@ -661,18 +642,17 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	}
 
 	opts := LaunchOptions{
-		Binary:             s.adapter.cfg.Binary,
-		ExtraArgs:          s.adapter.cfg.ExtraArgs,
-		CWD:                cwd,
-		Env:                s.adapter.cfg.Env,
-		Model:              model,
-		Effort:             launchEffort,
-		Settings:           buildLaunchSettings(parsedOpts),
-		PermissionMode:     PermissionModeForPolicy(input.RuntimePolicy),
-		ResumeSessionID:    resumeID,
-		ForkSession:        awaitsFork(input.ProviderThread, resumeID),
-		AppendSystemPrompt: strings.Join(sysNotes, "\n\n"),
-		IncludePartials:    includePartials,
+		Binary:          s.adapter.cfg.Binary,
+		ExtraArgs:       s.adapter.cfg.ExtraArgs,
+		CWD:             cwd,
+		Env:             s.adapter.cfg.Env,
+		Model:           model,
+		Effort:          launchEffort,
+		Settings:        buildLaunchSettings(parsedOpts),
+		PermissionMode:  PermissionModeForPolicy(input.RuntimePolicy),
+		ResumeSessionID: resumeID,
+		ForkSession:     awaitsFork(input.ProviderThread, resumeID),
+		IncludePartials: includePartials,
 	}
 
 	clientCtx, cancel := context.WithCancel(context.Background())
@@ -849,7 +829,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		promptText = ApplyUltrathinkPrefix(promptText)
 	}
 
-	if err := client.SendUserMessage(nativeSessionID, promptText); err != nil {
+	if err := client.SendUserMessage(nativeSessionID, promptText, promptContext(input.AppContext)...); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
 		s.activeTurn = nil
@@ -864,6 +844,16 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	return nil
+}
+
+func promptContext(notes []provider.AppContextNote) []string {
+	var blocks []string
+	for _, note := range notes {
+		if text := strings.TrimSpace(note.Text); text != "" {
+			blocks = append(blocks, text)
+		}
+	}
+	return blocks
 }
 
 func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) error {

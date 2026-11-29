@@ -773,6 +773,16 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionLoad:
+			if scenario == "load_errors" {
+				var req LoadSessionRequest
+				_ = json.Unmarshal(msg.Params, &req)
+				rejection := &RPCError{Code: ErrCodeAuthRequired, Message: "sign in first"}
+				if req.SessionID == "sess-gone" {
+					rejection = &RPCError{Code: -32602, Message: "unknown session"}
+				}
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: rejection})
+				continue
+			}
 			resRaw, _ := json.Marshal(map[string]any{})
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 

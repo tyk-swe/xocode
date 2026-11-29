@@ -20,7 +20,19 @@ type forkOutcome struct {
 	providerThread *domain.ProviderThread
 	handle         provider.SessionHandle
 	newSession     bool
-	appContext     []provider.AppContextNote
+	fallback       *domain.ContextHandoff
+}
+
+func (w *EffectWorker) forkPendingContext(
+	ctx context.Context,
+	pending domain.ContextTransfer,
+	target forkTarget,
+) (forkOutcome, error) {
+	source, found, err := w.engine.GetThreadProjection(ctx, pending.SourceThreadID)
+	if err != nil || !found || source.Thread.DeletedAt != nil {
+		return forkOutcome{}, err
+	}
+	return w.forkNativeThread(ctx, source, pending.SourcePoint.RunID, target)
 }
 
 func (w *EffectWorker) forkNativeThread(
@@ -30,9 +42,9 @@ func (w *EffectWorker) forkNativeThread(
 	target forkTarget,
 ) (forkOutcome, error) {
 	capabilities := target.adapter.Capabilities()
-	portable := forkOutcome{appContext: []provider.AppContextNote{handoff.FormatAppContextNote(
-		handoff.BuildHandoffThroughRun(&source, forkRunID, handoff.EffectiveBudget(w.engine.maxHandoffChars, capabilities)),
-	)}}
+	portable := forkOutcome{
+		fallback: handoff.BuildHandoffThroughRun(&source, forkRunID, handoff.EffectiveBudget(w.engine.maxHandoffChars, capabilities)),
+	}
 
 	sourceThread := activeProviderThread(&source, target.adapter.InstanceID())
 	if sourceThread == nil {

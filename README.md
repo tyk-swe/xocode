@@ -20,6 +20,8 @@
   - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
   - Allowing a Claude Code request for the session never writes persistent settings, and it cannot leave Plan mode or turn on full access.
   - Confirmation requests from Codex MCP servers show up as approvals. Requests that need typed input are cancelled with a notice.
+  - A provider switch hands the thread history to the new provider with your next prompt, and queued messages move to that provider too. Switching models within one provider keeps its conversation. A slash command is sent on its own, so the history waits for the next regular prompt.
+  - If a provider no longer has a conversation, xocode starts a new one and hands it the thread history. Claude Code only reports this after receiving the prompt, so that run fails and your next message carries the history. Other resume errors fail the run and keep the conversation for another try.
 - **Terminal workspace**
   - A layout adapted from [OpenCode](https://github.com/anomalyco/opencode), without tabs. Home is the draft for a new thread, and a searchable dialog switches between threads grouped by date or project, where you can pin, settle, archive, rename, and delete them.
   - The transcript folds file reads and searches into one row, shows file edits as syntax highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.
@@ -30,6 +32,7 @@
 - **Hidden-Ref Git Checkpoints & Worktrees**
   - Captures workspace snapshots into `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE` without mutating your Git index, stash, or branches.
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
+  - A rollback to a point that the current provider conversation does not cover, such as one before a provider switch, starts a new conversation from the remaining history.
 - **Subagents & Durable Workflows**
   - First-class child subagent lineage (`relationship: subagent`) nested under parent threads.
   - Resumable YAML workflows (`.xocode/workflows/*.yaml` and `~/.xocode/workflows/*.yaml`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.

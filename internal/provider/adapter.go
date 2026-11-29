@@ -11,16 +11,17 @@ import (
 
 // Sentinel errors for capability-driven handling and classification in the orchestrator.
 var (
-	ErrUnsupported         = errors.New("provider operation unsupported")
-	ErrSteerUnsupported    = errors.New("provider does not support active-run steering")
-	ErrSteerDeclined       = errors.New("provider declined active-run steer")
-	ErrRollbackUnsupported = errors.New("provider does not support conversation rollback")
-	ErrForkUnsupported     = errors.New("provider does not support native thread fork")
-	ErrSessionStopped      = errors.New("provider session stopped")
-	ErrThreadInUse         = errors.New("provider native thread is in use")
-	ErrInterruptTimeout    = errors.New("provider did not confirm turn interrupt in time")
-	ErrRequiresSignIn      = errors.New("provider requires sign-in or authentication")
-	ErrProtocol            = errors.New("provider protocol error")
+	ErrUnsupported             = errors.New("provider operation unsupported")
+	ErrSteerUnsupported        = errors.New("provider does not support active-run steering")
+	ErrSteerDeclined           = errors.New("provider declined active-run steer")
+	ErrRollbackUnsupported     = errors.New("provider does not support conversation rollback")
+	ErrForkUnsupported         = errors.New("provider does not support native thread fork")
+	ErrSessionStopped          = errors.New("provider session stopped")
+	ErrNativeThreadUnavailable = errors.New("provider conversation is no longer available")
+	ErrThreadInUse             = errors.New("provider native thread is in use")
+	ErrInterruptTimeout        = errors.New("provider did not confirm turn interrupt in time")
+	ErrRequiresSignIn          = errors.New("provider requires sign-in or authentication")
+	ErrProtocol                = errors.New("provider protocol error")
 )
 
 // AdapterError carries structured diagnostic context from a provider adapter.
@@ -172,14 +173,14 @@ type OpenSessionInput struct {
 	InitialNativeThread string                   `json:"initialNativeThreadId,omitempty"`
 }
 
+const FailureNativeThreadUnavailable = "native_thread_unavailable"
+
 // EnsureThreadInput creates or attaches a provider-native thread inside a live session.
 type EnsureThreadInput struct {
-	ThreadID               domain.ThreadID        `json:"threadId"`
-	Title                  string                 `json:"title,omitempty"`
-	ModelSelection         domain.ModelSelection  `json:"modelSelection"`
-	RuntimePolicy          RuntimePolicy          `json:"runtimePolicy"`
-	ExistingProviderThread *domain.ProviderThread `json:"existingProviderThread,omitempty"`
-	ForceNewNativeThread   bool                   `json:"forceNewNativeThread,omitempty"`
+	ThreadID       domain.ThreadID       `json:"threadId"`
+	Title          string                `json:"title,omitempty"`
+	ModelSelection domain.ModelSelection `json:"modelSelection"`
+	RuntimePolicy  RuntimePolicy         `json:"runtimePolicy"`
 }
 
 // ResumeThreadInput resumes an existing provider-native thread inside a live session.

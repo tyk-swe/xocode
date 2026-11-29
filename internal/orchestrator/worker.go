@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -380,67 +381,47 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	defer cancelProvider()
 
 	var (
-		appContext    []provider.AppContextNote
-		pt            domain.ProviderThread
-		ptResolved    bool
-		consumedXfrID *domain.ContextTransferID
-		consumedHndID *domain.ContextHandoffID
-		handle        provider.SessionHandle
-		isNewSession  bool
+		pt           domain.ProviderThread
+		ptResolved   bool
+		delivery     *contextDelivery
+		handle       provider.SessionHandle
+		isNewSession bool
 	)
 
-	// Check for unconsumed context transfer (from fork or mid-thread provider switch).
-	pendingXfr := findUnconsumedTransfer(&proj)
-	if pendingXfr != nil && pendingXfr.Resolution != nil {
-		switch pendingXfr.Resolution.Strategy {
-		case string(handoff.StrategyNativeFork):
-			source, found, err := w.engine.GetThreadProjection(ctx, pendingXfr.SourceThreadID)
-			if err != nil {
-				return err
-			}
-			if !found {
-				break
-			}
-			fork, err := w.forkNativeThread(providerCtx, source, pendingXfr.SourcePoint.RunID, forkTarget{
-				threadID: proj.Thread.ID,
-				adapter:  adapter,
-				model:    modelSel,
-				policy:   runtimePolicy,
-			})
-			if err != nil {
-				return err
-			}
-			if fork.providerThread != nil {
-				pt, ptResolved = *fork.providerThread, true
-			}
-			handle, isNewSession = fork.handle, fork.newSession
-			appContext = append(appContext, fork.appContext...)
-			id := pendingXfr.ID
-			consumedXfrID = &id
+	existing := activeProviderThread(&proj, modelSel.InstanceID)
+	if run.FreshContext {
+		existing = nil
+	}
+	if run.FreshContext || conversationRetired(&proj, modelSel.InstanceID) {
+		_ = w.engine.sessions.DetachThread(providerCtx, proj.Thread.ID)
+	}
 
-		case string(handoff.StrategyPortableContext):
-			var h *domain.ContextHandoff
-			if pendingXfr.Resolution.ContextHandoffID != nil {
-				h = findContextHandoff(&proj, *pendingXfr.Resolution.ContextHandoffID)
-			}
-			if h == nil {
-				h = findLatestReadyHandoff(&proj)
-			}
-			if h != nil && strings.TrimSpace(h.SummaryText) != "" {
-				appContext = append(appContext, handoff.FormatAppContextNote(h))
-				hid := h.ID
-				consumedHndID = &hid
-			}
-			xid := pendingXfr.ID
-			consumedXfrID = &xid
+	if pending := pendingContext(&proj); pending != nil && resolvedNatively(*pending) && !run.FreshContext {
+		fork, err := w.forkPendingContext(providerCtx, *pending, forkTarget{
+			threadID: proj.Thread.ID,
+			adapter:  adapter,
+			model:    modelSel,
+			policy:   runtimePolicy,
+		})
+		if err != nil {
+			return err
+		}
+		handle, isNewSession = fork.handle, fork.newSession
+		if fork.providerThread != nil {
+			pt, ptResolved = *fork.providerThread, true
+			delivery = &contextDelivery{transfer: pending.ID, outcome: domain.ContextTransferConsumed}
+		} else if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+			return fallBackToPortable(change, pending.ID, fork.fallback)
+		}); err != nil {
+			return err
 		}
 	}
 
 	// Ensure a live provider session for this thread.
 	if handle == nil {
 		var existingNative string
-		if existingPT := activeProviderThread(&proj, modelSel.InstanceID); existingPT != nil && existingPT.NativeThreadRef != nil {
-			existingNative = existingPT.NativeThreadRef.NativeID
+		if existing != nil && existing.NativeThreadRef != nil {
+			existingNative = existing.NativeThreadRef.NativeID
 		}
 		handle, isNewSession, err = w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 			ThreadID:            proj.Thread.ID,
@@ -460,38 +441,51 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 
 	// Ensure or resume provider-native thread inside the live session.
 	if !ptResolved {
-		existingPT := activeProviderThread(&proj, modelSel.InstanceID)
-		if existingPT != nil && !run.FreshContext {
+		ensure := provider.EnsureThreadInput{
+			ThreadID:       proj.Thread.ID,
+			Title:          proj.Thread.Title,
+			ModelSelection: modelSel,
+			RuntimePolicy:  runtimePolicy,
+		}
+		if existing == nil {
+			pt, err = handle.EnsureThread(providerCtx, ensure)
+		} else {
 			pt, err = handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
-				ProviderThread: *existingPT,
+				ProviderThread: *existing,
 				ThreadID:       proj.Thread.ID,
 				ModelSelection: &modelSel,
 				RuntimePolicy:  &runtimePolicy,
 			})
-			if err != nil {
-				pt, err = handle.EnsureThread(providerCtx, provider.EnsureThreadInput{
-					ThreadID:               proj.Thread.ID,
-					Title:                  proj.Thread.Title,
-					ModelSelection:         modelSel,
-					RuntimePolicy:          runtimePolicy,
-					ExistingProviderThread: existingPT,
-				})
+			if errors.Is(err, provider.ErrNativeThreadUnavailable) {
+				if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+					return w.engine.rebuildConversation(change, modelSel.InstanceID, historyWithout(*change.proj, run.ID))
+				}); err != nil {
+					return err
+				}
+				pt, err = handle.EnsureThread(providerCtx, ensure)
 			}
-		} else {
-			pt, err = handle.EnsureThread(providerCtx, provider.EnsureThreadInput{
-				ThreadID:             proj.Thread.ID,
-				Title:                proj.Thread.Title,
-				ModelSelection:       modelSel,
-				RuntimePolicy:        runtimePolicy,
-				ForceNewNativeThread: run.FreshContext,
-			})
 		}
 		if err != nil {
 			return err
 		}
 	}
 
-	// Persist provider thread & bind to run/attempt + mark transfer/handoff consumed.
+	prepared, found, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !found {
+		return err
+	}
+	var appContext []provider.AppContextNote
+	if pending := pendingContext(&prepared); pending != nil && delivery == nil {
+		history := transferHandoff(&prepared, *pending)
+		switch {
+		case run.FreshContext:
+			delivery = &contextDelivery{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}
+		case history != nil && acceptsContext(userMsg.Text):
+			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
+			delivery = &contextDelivery{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}
+		}
+	}
+
 	attemptID := domain.NewRunAttemptID()
 	if run.ActiveAttemptID != nil {
 		attemptID = *run.ActiveAttemptID
@@ -501,7 +495,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		rootNodeID = *run.RootNodeID
 	}
 
-	if err := w.engine.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt, consumedXfrID, consumedHndID); err != nil {
+	if err := w.engine.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); err != nil {
 		return err
 	}
 
@@ -528,7 +522,17 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		AppContext:     appContext,
 	}
 
-	return handle.StartTurn(providerCtx, startInput)
+	if err := handle.StartTurn(providerCtx, startInput); err != nil {
+		return err
+	}
+	if delivery != nil {
+		if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+			return delivery.record(change, run.ID, pt)
+		}); err != nil {
+			w.engine.recordPersistenceFailure(err)
+		}
+	}
+	return nil
 }
 
 func (w *EffectWorker) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEffect) error {
@@ -940,28 +944,6 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		}
 	}
 
-	// Step A: Coordinate provider conversation rollback FIRST before touching workspace files!
-	pt := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
-	if pt == nil {
-		return failRollback("no active provider thread to roll back")
-	}
-
-	runtimePolicy := provider.RuntimePolicy{
-		RuntimeMode:     proj.Thread.RuntimeMode,
-		InteractionMode: proj.Thread.InteractionMode,
-		Cwd:             cwd,
-	}
-	providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
-	defer cancelProvider()
-	handle, _, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
-		ThreadID:       proj.Thread.ID,
-		ModelSelection: proj.Thread.ModelSelection,
-		RuntimePolicy:  runtimePolicy,
-	})
-	if err != nil {
-		return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
-	}
-
 	targetOrd := targetCP.OrdinalWithinScope
 	if targetCP.AppRunOrdinal != nil {
 		targetOrd = *targetCP.AppRunOrdinal
@@ -974,29 +956,52 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	var targetPTurn *domain.ProviderTurn
 	if targetCP.RunID != nil {
 		if run := findRun(&proj, *targetCP.RunID); run != nil && run.ActiveAttemptID != nil {
-			for i := len(proj.ProviderTurns) - 1; i >= 0; i-- {
-				if proj.ProviderTurns[i].RunAttemptID != nil && *proj.ProviderTurns[i].RunAttemptID == *run.ActiveAttemptID {
-					t := proj.ProviderTurns[i]
-					targetPTurn = &t
+			for _, turn := range slices.Backward(proj.ProviderTurns) {
+				if turn.RunAttemptID != nil && *turn.RunAttemptID == *run.ActiveAttemptID {
+					targetPTurn = &turn
 					break
 				}
 			}
 		}
 	}
+	if targetOrd > 0 && targetPTurn == nil {
+		return failRollback("the provider recorded no turn for the target run")
+	}
 
-	_, rbErr := handle.RollbackThread(ctx, provider.RollbackThreadInput{
-		ProviderThread: *pt,
-		Target: provider.RollbackTarget{
-			Type:          targetType,
-			CheckpointID:  targetCP.ID,
-			AppRunOrdinal: targetOrd,
-			ProviderTurn:  targetPTurn,
-		},
-		ProviderThreadTurns: providerTurnsForThread(&proj, pt.ID),
-	})
-	if rbErr != nil {
-		// Provider rollback failed -> DO NOT touch workspace files!
-		return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", rbErr))
+	// Step A: Coordinate provider conversation rollback FIRST before touching workspace files!
+	pt := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
+	resetConversation := pt == nil ||
+		(targetOrd == 0 && proj.Thread.ForkedFrom != nil) ||
+		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID)
+	if !resetConversation {
+		runtimePolicy := provider.RuntimePolicy{
+			RuntimeMode:     proj.Thread.RuntimeMode,
+			InteractionMode: proj.Thread.InteractionMode,
+			Cwd:             cwd,
+		}
+		providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
+		defer cancelProvider()
+		handle, _, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+			ThreadID:       proj.Thread.ID,
+			ModelSelection: proj.Thread.ModelSelection,
+			RuntimePolicy:  runtimePolicy,
+		})
+		if err != nil {
+			return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
+		}
+		if _, err := handle.RollbackThread(ctx, provider.RollbackThreadInput{
+			ProviderThread: *pt,
+			Target: provider.RollbackTarget{
+				Type:          targetType,
+				CheckpointID:  targetCP.ID,
+				AppRunOrdinal: targetOrd,
+				ProviderTurn:  targetPTurn,
+			},
+			ProviderThreadTurns: heldTurns(&proj, pt.ID),
+		}); err != nil {
+			// Provider rollback failed -> DO NOT touch workspace files!
+			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))
+		}
 	}
 
 	// Step B: ONLY AFTER provider conversation rollback succeeded, restore workspace files & prune newer refs.
@@ -1022,10 +1027,11 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 			ThreadID:  eff.ThreadID,
 			Type:      domain.CmdCheckpointRollbackComplete,
 		},
-		RequestID:    reqID,
-		ScopeID:      scopeID,
-		CheckpointID: targetCP.ID,
-		RestoredRef:  restoredRef,
+		RequestID:         reqID,
+		ScopeID:           scopeID,
+		CheckpointID:      targetCP.ID,
+		RestoredRef:       restoredRef,
+		ResetConversation: resetConversation,
 	})
 	return err
 }
@@ -1130,18 +1136,33 @@ func findProviderThread(proj *domain.ThreadProjection, ptID domain.ProviderThrea
 
 func activeProviderThread(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) *domain.ProviderThread {
 	if proj.Thread.ActiveProviderThreadID != nil {
-		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID {
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID && !isRetired(*pt) {
 			return pt
 		}
 	}
-	for i := len(proj.ProviderThreads) - 1; i >= 0; i-- {
-		pt := &proj.ProviderThreads[i]
-		if pt.ProviderInstanceID == instanceID && pt.Status != domain.ProviderThreadClosed && pt.Status != domain.ProviderThreadArchived {
-			cp := *pt
-			return &cp
+	for _, pt := range slices.Backward(proj.ProviderThreads) {
+		if pt.ProviderInstanceID != instanceID {
+			continue
 		}
+		if isRetired(pt) {
+			return nil
+		}
+		return &pt
 	}
 	return nil
+}
+
+func isRetired(thread domain.ProviderThread) bool {
+	return thread.Status == domain.ProviderThreadClosed || thread.Status == domain.ProviderThreadArchived
+}
+
+func heldTurns(proj *domain.ThreadProjection, ptID domain.ProviderThreadID) []domain.ProviderTurn {
+	return slices.DeleteFunc(providerTurnsForThread(proj, ptID), func(turn domain.ProviderTurn) bool {
+		return slices.ContainsFunc(proj.Attempts, func(attempt domain.RunAttempt) bool {
+			run := findRun(proj, attempt.RunID)
+			return turn.RunAttemptID != nil && *turn.RunAttemptID == attempt.ID && run != nil && run.Status == domain.RunStatusRolledBack
+		})
+	})
 }
 
 func providerTurnsForThread(proj *domain.ThreadProjection, ptID domain.ProviderThreadID) []domain.ProviderTurn {
@@ -1259,37 +1280,4 @@ func ensureDefaultScope(proj *domain.ThreadProjection, cwd string, now time.Time
 		Label:               "workspace",
 		CreatedAt:           now,
 	}
-}
-
-func findUnconsumedTransfer(proj *domain.ThreadProjection) *domain.ContextTransfer {
-	for i := len(proj.ContextTransfers) - 1; i >= 0; i-- {
-		xfr := &proj.ContextTransfers[i]
-		if xfr.TargetThreadID == proj.Thread.ID &&
-			(xfr.Status == domain.ContextTransferResolvedNative || xfr.Status == domain.ContextTransferResolvedPortable) &&
-			xfr.ConsumedAt == nil {
-			cp := *xfr
-			return &cp
-		}
-	}
-	return nil
-}
-
-func findContextHandoff(proj *domain.ThreadProjection, id domain.ContextHandoffID) *domain.ContextHandoff {
-	for i := range proj.ContextHandoffs {
-		if proj.ContextHandoffs[i].ID == id {
-			h := proj.ContextHandoffs[i]
-			return &h
-		}
-	}
-	return nil
-}
-
-func findLatestReadyHandoff(proj *domain.ThreadProjection) *domain.ContextHandoff {
-	for i := len(proj.ContextHandoffs) - 1; i >= 0; i-- {
-		if proj.ContextHandoffs[i].Status == domain.ContextHandoffReady {
-			h := proj.ContextHandoffs[i]
-			return &h
-		}
-	}
-	return nil
 }

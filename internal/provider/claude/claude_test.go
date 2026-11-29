@@ -485,6 +485,39 @@ func TestHelperProcess(t *testing.T) {
 			"result":     "Steered: " + text,
 		})
 
+	case "echo_prompt":
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] != "user" {
+				continue
+			}
+			message, _ := frame["message"].(map[string]any)
+			content, _ := json.Marshal(message["content"])
+			writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_prompt"})
+			writeLine(map[string]any{
+				"type":       "result",
+				"subtype":    "success",
+				"is_error":   false,
+				"session_id": "sess_prompt",
+				"result":     fmt.Sprintf("content=%s args=%s", content, strings.Join(args, " ")),
+			})
+		}
+
+	case "missing_conversation":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{
+			"type":     "result",
+			"subtype":  "error_during_execution",
+			"is_error": true,
+			"errors":   []string{"No conversation found with session ID: sess_gone"},
+		})
+		os.Exit(1)
+
 	case "crash_mid_turn":
 		if readFrame() == nil {
 			return
@@ -1311,8 +1344,8 @@ doSteer:
 	}
 
 	var gotText string
-	var gotSteerEvent bool
-	for {
+	var gotSteerEvent, gotTerminal bool
+	for !gotSteerEvent || !gotTerminal {
 		select {
 		case ev, ok := <-sess.Events():
 			if !ok {
@@ -1324,15 +1357,13 @@ doSteer:
 			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
 				gotText = ev.Message.Text
 			}
-			if ev.Type == provider.EventTurnTerminal {
-				if !gotSteerEvent || gotText != "Steered: focus on tests" {
-					t.Fatalf("unexpected steer result: steerEvent=%v text=%q", gotSteerEvent, gotText)
-				}
-				return
-			}
+			gotTerminal = gotTerminal || ev.Type == provider.EventTurnTerminal
 		case <-timeout:
-			t.Fatal("timed out waiting for steer completion")
+			t.Fatalf("timed out waiting for steer completion: steerEvent=%v terminal=%v", gotSteerEvent, gotTerminal)
 		}
+	}
+	if gotText != "Steered: focus on tests" {
+		t.Fatalf("steered turn replied %q", gotText)
 	}
 }
 
@@ -1515,6 +1546,84 @@ func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 	resumed, _ := finishTurn(t, relaunched, nil)
 	if !strings.Contains(resumed, "--resume sess_args") || strings.Contains(resumed, "--fork-session") {
 		t.Fatalf("a restarted fork must resume its own session without forking again, got %q", resumed)
+	}
+}
+
+func TestHandoffContextTravelsWithThePrompt(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "echo_prompt")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	for _, turn := range []struct{ context, prompt string }{
+		{context: "history-at-launch", prompt: "first prompt"},
+		{context: "history-for-the-live-process", prompt: "second prompt"},
+		{context: "", prompt: "third prompt"},
+	} {
+		input := makeTurnInput(threadID, thread, turn.prompt, policy, "")
+		want := `content="` + turn.prompt + `"`
+		if turn.context != "" {
+			input.AppContext = []provider.AppContextNote{{Key: "note", Text: turn.context}}
+			want = `content=[{"text":"` + turn.context + `","type":"text"},{"text":"` + turn.prompt + `","type":"text"}]`
+		}
+		if err := sess.StartTurn(ctx, input); err != nil {
+			t.Fatalf("StartTurn %q: %v", turn.prompt, err)
+		}
+		sent, _ := finishTurn(t, sess, nil)
+		content, args, _ := strings.Cut(sent, " args=")
+		if content != want {
+			t.Fatalf("prompt %q was sent as %s, want %s", turn.prompt, content, want)
+		}
+		if strings.Contains(args, "history-") {
+			t.Fatalf("handoff context must not depend on launch flags: %s", args)
+		}
+	}
+}
+
+func TestResumingAMissingConversationIsReportedAsLost(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "missing_conversation")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		Driver:          domain.DriverClaude,
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverClaude, NativeID: "sess_gone", Strength: domain.NativeRefStrong},
+	}
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "continue", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type != provider.EventTurnTerminal {
+				continue
+			}
+			if ev.Failure == nil || ev.Failure.Code != provider.FailureNativeThreadUnavailable {
+				t.Fatalf("a missing conversation was reported as %+v", ev.Failure)
+			}
+			return
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to fail")
+		}
 	}
 }
 

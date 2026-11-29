@@ -53,6 +53,29 @@ func startInput(threadID domain.ThreadID, pt domain.ProviderThread, text string)
 	}
 }
 
+func TestResumeOnlyReportsARejectedSessionAsLost(t *testing.T) {
+	adapter := newTestACPAdapter(t, "load_errors")
+	ctx := context.Background()
+	cwd := t.TempDir()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{Cwd: cwd},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	for nativeID, lost := range map[string]bool{"sess-gone": true, "sess-locked": false} {
+		_, err := sess.ResumeThread(ctx, provider.ResumeThreadInput{ProviderThread: domain.ProviderThread{
+			ID:              domain.NewProviderThreadID(),
+			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverACP, NativeID: nativeID, Strength: domain.NativeRefStrong},
+		}})
+		if err == nil || errors.Is(err, provider.ErrNativeThreadUnavailable) != lost {
+			t.Fatalf("resuming %s returned %v, want lost=%v", nativeID, err, lost)
+		}
+	}
+}
+
 func collectEventsUntil(t *testing.T, ch <-chan provider.ProviderEvent, timeout time.Duration, stop func(provider.ProviderEvent) bool) []provider.ProviderEvent {
 	t.Helper()
 	timer := time.NewTimer(timeout)
@@ -191,8 +214,8 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 			ID:              domain.NewProviderThreadID(),
 			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverACP, NativeID: "other-sess", Strength: domain.NativeRefStrong},
 		},
-	}); !errors.Is(err, provider.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported when loadSession unadvertised, got %v", err)
+	}); !errors.Is(err, provider.ErrUnsupported) || !errors.Is(err, provider.ErrNativeThreadUnavailable) {
+		t.Fatalf("expected an unsupported, unavailable session when loadSession is unadvertised, got %v", err)
 	}
 }
 

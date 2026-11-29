@@ -512,17 +512,6 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.mu.Unlock()
 
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread &&
-		input.ExistingProviderThread.NativeThreadRef != nil &&
-		strings.TrimSpace(input.ExistingProviderThread.NativeThreadRef.NativeID) != "" {
-		return s.ResumeThread(ctx, provider.ResumeThreadInput{
-			ProviderThread: *input.ExistingProviderThread,
-			ThreadID:       input.ThreadID,
-			ModelSelection: &input.ModelSelection,
-			RuntimePolicy:  &input.RuntimePolicy,
-		})
-	}
-
 	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	if cwd == "" {
 		cwd = s.cwd
@@ -920,12 +909,17 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	case "thread_start":
 		turnsToRemove = append(turnsToRemove, input.ProviderThreadTurns...)
 	case "provider_turn":
-		if input.Target.ProviderTurn != nil {
-			headRef = input.Target.ProviderTurn.NativeTurnRef
-			for _, t := range input.ProviderThreadTurns {
-				if t.Ordinal > input.Target.ProviderTurn.Ordinal {
-					turnsToRemove = append(turnsToRemove, t)
-				}
+		if input.Target.ProviderTurn == nil {
+			return provider.ThreadSnapshot{}, &provider.AdapterError{
+				Driver:  domain.DriverCodex,
+				Class:   domain.FailureClassValidationError,
+				Message: "cannot roll back Codex thread without a target turn",
+			}
+		}
+		headRef = input.Target.ProviderTurn.NativeTurnRef
+		for _, t := range input.ProviderThreadTurns {
+			if t.Ordinal > input.Target.ProviderTurn.Ordinal {
+				turnsToRemove = append(turnsToRemove, t)
 			}
 		}
 	default:
@@ -2678,6 +2672,15 @@ func wrapRPCError(err error) error {
 				Class:   domain.FailureClassProviderError,
 				Message: rpcErr.Message,
 				Err:     provider.ErrThreadInUse,
+			}
+		}
+		if rpcErr.Code == -32600 && strings.Contains(rpcErr.Message, "no rollout found") {
+			return &provider.AdapterError{
+				Driver:  domain.DriverCodex,
+				Code:    provider.FailureNativeThreadUnavailable,
+				Class:   domain.FailureClassProviderError,
+				Message: rpcErr.Message,
+				Err:     provider.ErrNativeThreadUnavailable,
 			}
 		}
 		return &provider.AdapterError{

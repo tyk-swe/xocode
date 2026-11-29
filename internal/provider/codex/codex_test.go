@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -179,6 +180,14 @@ func TestHelperProcess(t *testing.T) {
 		case "thread/resume":
 			var p ThreadResumeParams
 			_ = json.Unmarshal(msg.Params, &p)
+			if mode == "resume_errors" {
+				if p.ThreadID == "codex_thr_gone" {
+					sendError(id, -32600, "no rollout found for thread id "+p.ThreadID)
+					continue
+				}
+				sendError(id, -32603, "failed to read the thread store")
+				continue
+			}
 			loaded[p.ThreadID] = true
 			sendResult(id, map[string]any{
 				"thread": map[string]any{
@@ -1092,6 +1101,27 @@ func assertOwnProcessGroup(t *testing.T, pidFile string) {
 	}
 	if strings.TrimSpace(string(group)) != string(pid) {
 		t.Fatalf("provider process %s is in group %s, so Ctrl-C in the terminal would reach it", pid, strings.TrimSpace(string(group)))
+	}
+}
+
+func TestResumeOnlyReportsAMissingThreadAsLost(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "resume_errors")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	for nativeID, lost := range map[string]bool{"codex_thr_gone": true, "codex_thr_kept": false} {
+		_, err := sess.ResumeThread(ctx, provider.ResumeThreadInput{ProviderThread: domain.ProviderThread{
+			ID:              domain.NewProviderThreadID(),
+			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: nativeID, Strength: domain.NativeRefStrong},
+		}})
+		if err == nil || errors.Is(err, provider.ErrNativeThreadUnavailable) != lost {
+			t.Fatalf("resuming %s returned %v, want lost=%v", nativeID, err, lost)
+		}
 	}
 }
 

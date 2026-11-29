@@ -49,14 +49,11 @@ type ForkStrategyInput struct {
 // ProviderSwitchStrategyInput provides the pure inputs needed to choose how a mid-thread
 // provider switch transfers context.
 type ProviderSwitchStrategyInput struct {
-	SourceProjection     *domain.ThreadProjection
-	SourceDriver         domain.ProviderDriverKind
-	SourceInstanceID     domain.ProviderInstanceID
-	TargetDriver         domain.ProviderDriverKind
-	TargetInstanceID     domain.ProviderInstanceID
-	TargetCapabilities   domain.ProviderCapabilities
-	SourceProviderThread *domain.ProviderThread
-	MaxChars             int
+	SourceProjection   *domain.ThreadProjection
+	SourceInstanceID   domain.ProviderInstanceID
+	TargetInstanceID   domain.ProviderInstanceID
+	TargetCapabilities domain.ProviderCapabilities
+	MaxChars           int
 }
 
 // ResolveForkStrategy decides whether a thread fork can use native provider forking or must
@@ -85,35 +82,17 @@ func ResolveForkStrategy(input ForkStrategyInput) StrategyResolution {
 	}
 }
 
-// ResolveProviderSwitchStrategy decides how to carry context when switching providers mid-thread.
-// Switching across different drivers or provider instances always uses a bounded portable handoff.
 func ResolveProviderSwitchStrategy(input ProviderSwitchStrategyInput) StrategyResolution {
-	budget := EffectiveBudget(input.MaxChars, input.TargetCapabilities)
-
-	sameProvider := input.SourceDriver != "" &&
-		input.SourceDriver == input.TargetDriver &&
-		input.SourceInstanceID != "" &&
-		input.SourceInstanceID == input.TargetInstanceID
-
-	if sameProvider &&
-		input.TargetCapabilities.Threads.CanForkThread &&
-		input.TargetCapabilities.Identity.NativeThreadIDs == domain.NativeRefStrong &&
-		hasStrongNativeThreadRef(input.SourceProviderThread) {
+	if input.SourceInstanceID == input.TargetInstanceID {
 		return StrategyResolution{
 			Strategy: StrategyNativeFork,
-			Reason:   "same provider instance supports native thread continuation/fork",
+			Reason:   "same provider instance continues its conversation",
 		}
 	}
-
-	reason := "cross-provider switch requires portable context handoff"
-	if sameProvider {
-		reason = "provider lacks strong native fork support; falling back to portable context handoff"
-	}
-	handoff := BuildHandoff(input.SourceProjection, budget)
 	return StrategyResolution{
 		Strategy: StrategyPortableContext,
-		Reason:   reason,
-		Handoff:  handoff,
+		Reason:   "cross-provider switch requires portable context handoff",
+		Handoff:  BuildHandoff(input.SourceProjection, EffectiveBudget(input.MaxChars, input.TargetCapabilities)),
 	}
 }
 
@@ -216,7 +195,7 @@ func BuildHandoffThroughRun(
 	// Map visible (non-rolled-back, non-cancelled-queued) runs.
 	visibleRuns := make(map[domain.RunID]domain.Run, len(proj.Runs))
 	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusRolledBack {
+		if r.Status == domain.RunStatusRolledBack || r.Status == domain.RunStatusQueued {
 			continue
 		}
 		if r.Status == domain.RunStatusCancelled && r.StartedAt == nil {
@@ -242,7 +221,7 @@ func BuildHandoffThroughRun(
 		fromPTIDs = append(fromPTIDs, *ptID)
 	}
 
-	var entries []historyEntry
+	entries := inheritedEntries(proj)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
 	// Prefer TurnItems because they preserve chronological ordering across messages, tools, plans, and checkpoints.
@@ -290,13 +269,10 @@ func BuildHandoffThroughRun(
 			addPT(r.ProviderThreadID)
 		}
 		kind := domain.TurnItemUserMessage
-		prefix := "User"
 		if m.Role == domain.MessageRoleAssistant {
 			kind = domain.TurnItemAssistantMessage
-			prefix = "Assistant"
 		} else if m.Role == domain.MessageRoleSystem {
 			kind = domain.TurnItemSystemNotice
-			prefix = "System"
 		}
 		itemID := domain.TurnItemID("msgitem_" + string(m.ID))
 		entries = append(entries, historyEntry{
@@ -310,7 +286,7 @@ func BuildHandoffThroughRun(
 				Status:    domain.TurnItemStatusCompleted,
 				Kind:      kind,
 			},
-			line:       fmt.Sprintf("[%s]: %s", prefix, strings.TrimSpace(m.Text)),
+			line:       historyLine(kind, m.Text),
 			runOrdinal: runOrdinal,
 		})
 	}
@@ -482,7 +458,6 @@ func buildHistoryEntryFromTurnItem(
 	var zero historyEntry
 	var role domain.MessageRole
 	var text string
-	var line string
 
 	switch item.Type {
 	case domain.TurnItemUserMessage:
@@ -491,14 +466,12 @@ func buildHistoryEntryFromTurnItem(
 			return zero, false
 		}
 		role = domain.MessageRoleUser
-		line = fmt.Sprintf("[User]: %s", text)
 	case domain.TurnItemAssistantMessage:
 		text = strings.TrimSpace(item.Text)
 		if text == "" {
 			return zero, false
 		}
 		role = domain.MessageRoleAssistant
-		line = fmt.Sprintf("[Assistant]: %s", text)
 	case domain.TurnItemCommandExecution, domain.TurnItemFileRead, domain.TurnItemFileSearch:
 		cmd := strings.TrimSpace(item.Command)
 		if cmd == "" && item.Type == domain.TurnItemCommandExecution {
@@ -514,7 +487,6 @@ func buildHistoryEntryFromTurnItem(
 		} else {
 			text = fmt.Sprintf("Command `%s` (%s)", cmd, item.Status)
 		}
-		line = fmt.Sprintf("[Tool]: %s", text)
 	case domain.TurnItemFileChange:
 		paths := make([]string, 0, len(item.FileChanges))
 		for _, fc := range item.FileChanges {
@@ -530,7 +502,6 @@ func buildHistoryEntryFromTurnItem(
 		}
 		role = domain.MessageRoleAssistant
 		text = fmt.Sprintf("Modified files: %s", strings.Join(paths, ", "))
-		line = fmt.Sprintf("[FileChange]: %s", text)
 	case domain.TurnItemProposedPlan:
 		md := strings.TrimSpace(item.Markdown)
 		if md == "" {
@@ -538,7 +509,6 @@ func buildHistoryEntryFromTurnItem(
 		}
 		role = domain.MessageRoleAssistant
 		text = compactSnippet(md, 600)
-		line = fmt.Sprintf("[Plan]: %s", text)
 	case domain.TurnItemSubagent:
 		res := compactSnippet(item.Result, 300)
 		if res == "" && item.Title == "" {
@@ -550,7 +520,6 @@ func buildHistoryEntryFromTurnItem(
 		} else {
 			text = fmt.Sprintf("Subagent %q (%s)", item.Title, item.Status)
 		}
-		line = fmt.Sprintf("[Subagent]: %s", text)
 	default:
 		return zero, false
 	}
@@ -567,9 +536,47 @@ func buildHistoryEntryFromTurnItem(
 			Status:           item.Status,
 			Kind:             item.Type,
 		},
-		line:       line,
+		line:       historyLine(item.Type, text),
 		runOrdinal: runOrdinal,
 	}, true
+}
+
+func inheritedEntries(proj *domain.ThreadProjection) []historyEntry {
+	var entries []historyEntry
+	for _, transfer := range proj.ContextTransfers {
+		if transfer.Type != domain.ContextTransferFork || transfer.TargetThreadID != proj.Thread.ID ||
+			transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
+			continue
+		}
+		for _, inherited := range proj.ContextHandoffs {
+			if inherited.ID != *transfer.Resolution.ContextHandoffID || inherited.History == nil {
+				continue
+			}
+			for _, message := range inherited.History.Messages {
+				entries = append(entries, historyEntry{msg: message, line: historyLine(message.Kind, message.Text)})
+			}
+		}
+	}
+	return entries
+}
+
+func historyLine(kind domain.TurnItemType, text string) string {
+	label := "System"
+	switch kind {
+	case domain.TurnItemUserMessage:
+		label = "User"
+	case domain.TurnItemAssistantMessage:
+		label = "Assistant"
+	case domain.TurnItemCommandExecution, domain.TurnItemFileRead, domain.TurnItemFileSearch:
+		label = "Tool"
+	case domain.TurnItemFileChange:
+		label = "FileChange"
+	case domain.TurnItemProposedPlan:
+		label = "Plan"
+	case domain.TurnItemSubagent:
+		label = "Subagent"
+	}
+	return fmt.Sprintf("[%s]: %s", label, strings.TrimSpace(text))
 }
 
 func buildHandoffHeader(thread domain.AppThread, fromOrd, toOrd int) string {
