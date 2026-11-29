@@ -273,3 +273,12 @@ func TestCallsStillStreamingTheirArgumentsShowAPlaceholder(t *testing.T) {
 	}}, 80, 30)
 	assertShows(t, plain(m), []string{"$ …", `Web search "…"`, "Read …"}, []string{"$ Bash"})
 }
+
+func TestAnEmptyForkSaysItContinuesTheConversation(t *testing.T) {
+	fresh := plain(show(domain.ThreadProjection{}, 80, 6))
+	fork := plain(show(domain.ThreadProjection{
+		Thread: domain.AppThread{ForkedFrom: &domain.ThreadForkOrigin{Type: "run", ThreadID: "thr_source"}},
+	}, 80, 6))
+	assertShows(t, fresh, []string{"start the conversation"}, []string{"forked"})
+	assertShows(t, fork, []string{"continue the forked conversation"}, []string{"start the conversation"})
+}

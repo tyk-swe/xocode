@@ -11,10 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
-const (
-	emptyHint = "Send a message to start the conversation."
-	awaited   = "…"
-)
+const awaited = "…"
 
 type Source struct {
 	Projection   domain.ThreadProjection
@@ -124,9 +121,16 @@ func Build(source Source) []Entry {
 	}
 	entries = append(entries, b.unlisted(lastTodos >= 0, items)...)
 	if len(entries) == 0 {
-		return []Entry{{Key: "empty", Block: Notice{Text: emptyHint}}}
+		return []Entry{{Key: "empty", Block: Notice{Text: emptyHint(p.Thread)}}}
 	}
 	return entries
+}
+
+func emptyHint(thread domain.AppThread) string {
+	if thread.ForkedFrom != nil {
+		return "Send a message to continue the forked conversation."
+	}
+	return "Send a message to start the conversation."
 }
 
 func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
