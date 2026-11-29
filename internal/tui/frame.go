@@ -18,8 +18,7 @@ const (
 	composerChrome = 4
 	compactChrome  = 2
 	statusRows     = 1
-	logoHeight     = 4
-	logoWidth      = 39
+	composerInset  = 3
 )
 
 func centeredRect(desiredWidth, desiredHeight, width, height int) paneRect {
@@ -70,15 +69,13 @@ func (m *Model) recalculateLayout() {
 	queueH := min(len(m.queuedRuns()), 1)
 	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}
 	if home {
-		logoH := logoHeight
-		if h < 18 || w < logoWidth {
-			logoH = 1
-		}
+		logoH := wordmarkRows(w, h)
+		gap := min(logoH, 1)
 		x := (w - cw) / 2
-		cy := max(top+(h-top-ch+logoH+1)/2, top+logoH+1)
+		cy := max(top+(h-top-ch+logoH+gap)/2, top+logoH+gap)
 		cy = max(min(cy, h-ch-statusRows), top)
 		popupH := m.composer.PopupHeight(cy - top)
-		m.wordmarkRect = paneRect{x: x, y: cy - logoH - 1, w: cw, h: logoH}
+		m.wordmarkRect = paneRect{x: x, y: cy - logoH - gap, w: cw, h: logoH}
 		m.composerRect = paneRect{x: x, y: cy, w: cw, h: ch}
 		m.popupRect = paneRect{x: x, y: cy - popupH, w: cw, h: popupH}
 		m.statusRect = paneRect{x: x, y: cy + ch, w: cw, h: statusRows}
@@ -115,19 +112,6 @@ func paintBackground(canvas *lipgloss.Canvas, area uv.Rectangle, bg color.Color)
 	}
 }
 
-func (m Model) wordmark() string {
-	if m.wordmarkRect.h < 4 {
-		return lipgloss.PlaceHorizontal(m.wordmarkRect.w, lipgloss.Center, m.theme.Bold.Render("xocode"))
-	}
-	xo := []string{"           ", "▄   ▄ ▄▄▄▄▄", " ▀▄▀  █   █", "▀   ▀ ▀▀▀▀▀"}
-	code := []string{"                ▄      ", "▄▄▄▄ ▄▄▄▄▄ ▄▄▄▄ █ ▄▄▄▄▄", "█    █   █ █    █ █▄▄▄█", "▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀▀ ▀▄▄▄▄"}
-	var lines []string
-	for i := range xo {
-		lines = append(lines, m.theme.Muted.Render(xo[i])+" "+m.theme.Bold.Render(code[i]))
-	}
-	return lipgloss.PlaceHorizontal(m.wordmarkRect.w, lipgloss.Center, strings.Join(lines, "\n"))
-}
-
 func (m Model) View() tea.View {
 	view := tea.NewView(m.render())
 	view.AltScreen = true
@@ -138,6 +122,14 @@ func (m Model) View() tea.View {
 func (m Model) drawThread(buf *lipgloss.Canvas) {
 	if m.activeThreadID == "" {
 		m.wordmarkRect.draw(buf, m.wordmark(), nil)
+		if m.draft.Title != "" {
+			title := paneRect{x: m.composerRect.x + composerInset, y: m.composerRect.y - 1, w: m.composerRect.w - composerInset, h: 1}
+			title.draw(buf, m.draftTitle(title.w), nil)
+		}
+		if m.homeFooterVisible() {
+			footer := paneRect{y: m.height - 1, w: m.width - 2, h: 1}
+			footer.draw(buf, m.homeFooter(footer.w), nil)
+		}
 	} else {
 		transcript := m.theme.Muted.Render("Loading thread…")
 		if m.activeProj != nil {
@@ -170,10 +162,7 @@ func (m Model) render() string {
 		m.drawThread(buf)
 	}
 	var overlay string
-	switch m.overlay {
-	case OverlayNewThread:
-		overlay = m.newModal.View(w, h)
-	case OverlayRollbackConfirm:
+	if m.overlay == OverlayRollbackConfirm {
 		overlay = m.rollback.View(w, h)
 	}
 	paintBackground(buf, buf.Bounds(), m.theme.Bg)

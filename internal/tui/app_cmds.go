@@ -22,25 +22,6 @@ func (r paneRect) contains(px, py int) bool {
 	return r.w > 0 && r.h > 0 && px >= r.x && px < r.x+r.w && py >= r.y && py < r.y+r.h
 }
 
-type draftState struct {
-	ProjectID       domain.ProjectID
-	ProviderID      domain.ProviderInstanceID
-	Model           string
-	Options         map[string]any
-	RuntimeMode     domain.RuntimeMode
-	InteractionMode domain.InteractionMode
-	UseWorktree     bool
-	Branch          string
-	BaseRef         string
-}
-
-type sessionModelSelection struct {
-	ProviderID  domain.ProviderInstanceID
-	Model       string
-	Options     map[string]any
-	RuntimeMode domain.RuntimeMode
-}
-
 type (
 	snapshotLoadedMsg struct {
 		snapshot domain.ShellSnapshot

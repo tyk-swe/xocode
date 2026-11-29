@@ -72,10 +72,17 @@ func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
 	if !ok {
 		return m, m.setToast(toastError, "No active thread to rename")
 	}
-	prompt, cmd := dialog.NewPrompt(m.theme.Palette, "Rename thread", thread.Title, func(title string) intent {
-		return func(m Model) (Model, tea.Cmd) { return m, m.renameThreadCmd(id, title) }
+	form, cmd := dialog.NewForm(m.theme.Palette, "Rename thread", "rename", []dialog.Field{
+		{Value: thread.Title, Placeholder: "Thread title"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			if values[0] == "" {
+				return m, nil
+			}
+			return m, m.renameThreadCmd(id, values[0])
+		}
 	})
-	return m.pushDialog(prompt), cmd
+	return m.pushDialog(form), cmd
 }
 
 func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {

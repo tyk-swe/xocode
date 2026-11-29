@@ -1797,7 +1797,7 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 	assertScreen(t, m, []string{"Verify styles and layout", "Checking narrow terminals"}, nil)
 }
 
-func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
+func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1830,41 +1830,6 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 		t.Fatalf("expected open dialog jump to thr_2, got %q", m.ActiveThreadID())
 	}
 
-	// New Thread Modal (/new-modal) with title + worktree + base ref + safe Enter.
-	m = typeText(t, m, "/new-modal")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayNewThread {
-		t.Fatalf("expected OverlayNewThread, got %v", m.Overlay())
-	}
-	m = typeText(t, m, "Worktree Refactor")
-	// Safe Enter on Title advances to Provider instead of submitting prematurely.
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayNewThread {
-		t.Fatalf("expected Enter on Title field to advance instead of submitting immediately")
-	}
-	for i := 0; i < 4; i++ {
-		m = sendKey(t, m, press(tea.KeyTab))
-	}
-	// Toggle worktree on
-	m = sendKey(t, m, press(tea.KeySpace))
-	// Tab to Branch, then BaseRef, type BaseRef
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = typeText(t, m, "main")
-	// Enter on BaseRef advances to Create Thread submit button, then Enter submits.
-	m = sendKey(t, m, press(tea.KeyEnter))
-	m = sendKey(t, m, press(tea.KeyEnter))
-
-	if len(fb.createdInputs) != 1 {
-		t.Fatalf("expected 1 created thread, got %d", len(fb.createdInputs))
-	}
-	created := fb.createdInputs[0]
-	if created.Title != "Worktree Refactor" || !created.UseWorktree || created.BaseRef != "main" {
-		t.Fatalf("unexpected CreateThreadInput: %+v", created)
-	}
-	if m.ActiveThreadID() != "thr_new_1" {
-		t.Fatalf("expected active thread switched to thr_new_1, got %q", m.ActiveThreadID())
-	}
 }
 
 func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
@@ -1969,8 +1934,9 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 		t.Errorf("expected a draft in the local checkout by default")
 	}
 
-	// /worktree toggles New worktree; Shift+Tab toggles Plan mode.
 	m = typeText(t, m, "/worktree")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"New worktree", "Branch", "Base ref"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter))
 	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
 	view = screen(m)
@@ -2107,6 +2073,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 		t.Fatalf("the first press must only ask, deleted %v", fb.deletedThreads)
 	}
 	ctrl('d')
+	assertScreen(t, m, []string{"Thread deleted"}, nil)
 	if !slices.Equal(fb.deletedThreads, []domain.ThreadID{"thr_1"}) || !m.IsDraftMode() || line("Implement TUI renamed") >= 0 {
 		t.Fatalf("expected the active thread deleted and a draft behind the list, got %v:\n%s", fb.deletedThreads, screen(m))
 	}
@@ -2632,6 +2599,59 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 	}
 }
 
+func TestSlashNewAndWorktreeFillTheHomeDraft(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 140, 36, WithVersion("9.9.9"))
+	defer m.Close()
+	m = runCmd(t, m, m.loadSnapshotCmd())
+
+	submit := func(text string) CreateThreadInput {
+		t.Helper()
+		before := len(fb.createdInputs)
+		m = typeText(t, m, text)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.createdInputs) != before+1 {
+			t.Fatalf("expected %q to create a thread, got %d inputs:\n%s", text, len(fb.createdInputs), screen(m))
+		}
+		return fb.createdInputs[before]
+	}
+	command := func(text string) {
+		t.Helper()
+		m = typeText(t, m, text)
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
+
+	command("/new Worktree Refactor")
+	if !m.IsDraftMode() {
+		t.Fatalf("expected /new to open a draft")
+	}
+	assertScreen(t, m, []string{"New thread Worktree Refactor", "xocode 9.9.9"}, []string{"new worktree"})
+
+	command("/worktree")
+	m = sendKey(t, m, press(tea.KeyTab))
+	command("main")
+	assertScreen(t, m, []string{"new worktree from main", "New thread Worktree Refactor"}, []string{"Base ref"})
+
+	first := submit("split the store package")
+	if first.Title != "Worktree Refactor" || !first.UseWorktree || first.Branch != "" || first.BaseRef != "main" ||
+		first.InitialMessage != "split the store package" {
+		t.Fatalf("unexpected input from a titled worktree draft: %+v", first)
+	}
+
+	command("/worktree feature-x develop")
+	second := submit("add a migration")
+	if second.Title != "add a migration" || !second.UseWorktree || second.Branch != "feature-x" || second.BaseRef != "develop" {
+		t.Fatalf("unexpected input from /worktree with arguments: %+v", second)
+	}
+
+	command("/worktree feature-y main")
+	m = clickOn(t, m, "new worktree")
+	third := submit("stay in the checkout")
+	if third.UseWorktree || third.Branch != "" || third.BaseRef != "" {
+		t.Fatalf("expected a local draft to drop the worktree refs, got %+v", third)
+	}
+}
+
 func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	fb := newFakeBackend()
 	now := time.Now().UTC()
@@ -2835,27 +2855,21 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected clicking the location on Home to select a new worktree")
 	}
 
-	m = typeText(t, m, "/new-modal")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayNewThread {
-		t.Fatalf("expected OverlayNewThread")
+	for _, command := range []string{"/effort high", "/speed", "Fast"} {
+		m = typeText(t, m, command)
+		m = sendKey(t, m, press(tea.KeyEnter))
 	}
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = sendKey(t, m, press(tea.KeyRight))
-	m = sendKey(t, m, press(tea.KeyTab))
-	m = sendKey(t, m, press(tea.KeyRight))
+	m = typeText(t, m, "carry the selection")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 {
-		t.Fatalf("expected 1 created thread from modal, got %d", len(fb.createdInputs))
+		t.Fatalf("expected 1 created thread from the draft, got %d", len(fb.createdInputs))
 	}
 	created := fb.createdInputs[0]
 	if created.ModelSelection.InstanceID != "codex" || created.ModelSelection.Model != "gpt-6.2-sol" {
-		t.Fatalf("expected modal to inherit codex/gpt-6.2-sol, got %+v", created.ModelSelection)
+		t.Fatalf("expected the draft to create with codex/gpt-6.2-sol, got %+v", created.ModelSelection)
 	}
 	if created.ModelSelection.Options["effort"] != "high" || created.ModelSelection.Options["serviceTier"] != "priority" {
-		t.Fatalf("expected modal to emit descriptor option keys effort=high and serviceTier=priority, got %+v", created.ModelSelection.Options)
+		t.Fatalf("expected descriptor option keys effort=high and serviceTier=priority, got %+v", created.ModelSelection.Options)
 	}
 }
 

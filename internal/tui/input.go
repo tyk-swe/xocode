@@ -110,7 +110,7 @@ func (m Model) clickComposer(x, y int) (Model, tea.Cmd) {
 }
 
 func (m Model) clickStatus(x int) (Model, tea.Cmd) {
-	if m.activeThreadID == "" && x-m.statusRect.x <= ansi.StringWidth(m.statusLocation()) {
+	if left, _ := m.statusParts(m.statusRect.w); m.activeThreadID == "" && x-m.statusRect.x <= lipgloss.Width(left) {
 		return m.toggleDraftWorktree()
 	}
 	return m, nil
@@ -126,45 +126,42 @@ func (m Model) clickPopup(y int) (Model, tea.Cmd) {
 }
 
 func (m Model) statusLine(width int) string {
-	left, right := m.statusLeft(), m.statusRight()
-	reserve := min(lipgloss.Width(left), statusReserve, width/2)
+	left, hints := m.statusParts(width)
+	return " " + alignLeftRight(left, hints, max(width-1, 0))
+}
+
+func (m Model) statusParts(width int) (string, string) {
+	right := m.statusRight()
+	reserve := min(lipgloss.Width(m.statusLeft(width)), statusReserve, width/2)
 	for len(right) > 1 && lipgloss.Width(strings.Join(right, "  "))+reserve+3 > width {
 		right = right[1:]
 	}
 	hints := strings.Join(right, "  ")
-	room := max(width-lipgloss.Width(hints)-3, 0)
-	if m.focus == FocusComposer && !m.activeRunInProgress() {
-		left = lipgloss.NewStyle().Foreground(m.theme.Palette.Muted).Render(truncateStart(left, room))
-	}
-	return " " + alignLeftRight(ansi.Truncate(left, room, "…"), hints, max(width-1, 0))
+	return m.statusLeft(max(width-lipgloss.Width(hints)-3, 0)), hints
 }
 
-func (m Model) statusLeft() string {
+func (m Model) statusLeft(room int) string {
 	palette := m.theme.Palette
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
+	fit := func(line string) string { return ansi.Truncate(line, room, "…") }
 	switch {
 	case m.focus == FocusRuntimeRequest:
-		return muted.Render("1-9 pick · ↑↓ select · space toggle · f feedback · d deny · enter confirm · esc dismiss")
+		return fit(muted.Render("1-9 pick · ↑↓ select · space toggle · f feedback · d deny · enter confirm · esc dismiss"))
 	case m.focus == FocusTimeline:
-		return muted.Render("j/k select · enter open · 1-3 plan actions · g/G top and bottom · i composer · ? help")
+		return fit(muted.Render("j/k select · enter open · 1-3 plan actions · g/G top and bottom · i composer · ? help"))
 	case m.activeRunInProgress():
 		interrupt := keyHint(palette, "esc", "interrupt")
 		if m.chord == chordInterrupt {
 			interrupt = lipgloss.NewStyle().Foreground(palette.Warning).Render("esc again to interrupt")
 		}
-		return palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode())) + " " + interrupt
+		return fit(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode())) + " " + interrupt)
 	case m.sidebarVisible():
 		return ""
+	case m.activeThreadID == "":
+		return muted.Render(m.draftLocation(room))
 	default:
-		return m.statusLocation()
+		return muted.Render(truncateStart(m.location(), room))
 	}
-}
-
-func (m Model) statusLocation() string {
-	if m.activeThreadID == "" && m.draft.UseWorktree {
-		return strings.TrimPrefix(m.location()+" · new worktree", " · ")
-	}
-	return m.location()
 }
 
 func (m Model) statusRight() []string {

@@ -164,25 +164,19 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openHelp()
 
 	case keymap.ThreadNew:
-		if sc.Raw != "" {
-			return m.openNewThreadModal(sc.Raw, false, "", "")
-		}
-		scan := m.enterDraftMode()
-		focus := tea.Batch(scan, m.setFocus(FocusComposer))
-		if sc.Name == "" {
-			return m, focus
-		}
-		return m, tea.Batch(focus, m.setToast(toastInfo, "New draft thread ready"))
-
-	case keymap.ThreadNewModal:
-		return m.openNewThreadModal(sc.Raw, false, "", "")
+		return m.newThread(sc.Raw)
 
 	case keymap.ThreadWorktree:
-		if m.draftMode && sc.Name != "" && sc.Raw == "" {
-			m.draft.UseWorktree = !m.draft.UseWorktree
-			return m, m.setToast(toastInfo, fmt.Sprintf("Worktree: %s", yesNo(m.draft.UseWorktree)))
+		switch args := strings.Fields(sc.Raw); len(args) {
+		case 0:
+			return m.openWorktree()
+		case 1:
+			return m.useWorktree(args[0], "")
+		case 2:
+			return m.useWorktree(args[0], args[1])
+		default:
+			return m, m.setToast(toastError, "Usage: /worktree [branch] [base]")
 		}
-		return m.openNewThreadModal("", true, sc.Raw, "")
 
 	case keymap.DraftWorktree:
 		return m.toggleDraftWorktree()

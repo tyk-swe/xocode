@@ -10,7 +10,6 @@ const (
 	CommandsOpen     ID = "commands.open"
 	HelpOpen         ID = "help.open"
 	ThreadNew        ID = "thread.new"
-	ThreadNewModal   ID = "thread.new_modal"
 	ThreadWorktree   ID = "thread.new_worktree"
 	ThreadRename     ID = "thread.rename"
 	ThreadPin        ID = "thread.pin"
@@ -111,8 +110,7 @@ func (c Command) Shortcut() string {
 
 var commands = []Command{
 	{ID: ThreadNew, Category: CategoryThread, Title: "New thread", Leader: "n", Hint: "new", Slash: "new", Args: "[title]", Suggested: true},
-	{ID: ThreadNewModal, Category: CategoryThread, Title: "New thread with options", Slash: "new-modal", Args: "[title]"},
-	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch]"},
+	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]"},
 	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
