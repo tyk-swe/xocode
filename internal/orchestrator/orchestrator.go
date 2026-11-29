@@ -660,6 +660,9 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{CommandID: c.CommandID, ThreadID: c.ThreadID, ModelSelection: &ms})
 	case domain.ThreadStopCommand:
 		return e.StopThread(ctx, c)
+	case domain.ThreadMergeBackCommand:
+		res, err := e.MergeBackThread(ctx, c)
+		return res.Receipt, err
 	case domain.ThreadForkCommand:
 		res, err := e.ForkThread(ctx, c)
 		return res.Receipt, err
@@ -3325,6 +3328,9 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 				return err
 			}
 			if lostConversation(ev.Failure) {
+				if err := restoreMergeBacks(change, []domain.RunID{lostRunID}); err != nil {
+					return err
+				}
 				if err := e.rebuildConversation(change, proj.Thread.ProviderInstanceID, historyWithout(proj, lostRunID)); err != nil {
 					return err
 				}
@@ -3720,6 +3726,9 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 		return domain.CommandReceipt{}, err
 	}
 	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{ev}}
+	if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	instanceID := proj.Thread.ProviderInstanceID
 	switch {
 	case cmd.ResetConversation:

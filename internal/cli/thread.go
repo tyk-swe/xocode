@@ -31,6 +31,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadListCmd(st),
 		newThreadShowCmd(st),
 		newThreadForkCmd(st),
+		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
 		newThreadStopCmd(st),
 		newThreadQueueCmd(st),
@@ -647,6 +648,53 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Target provider instance ID for forked thread")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Target model ID for forked thread")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional title for the forked thread")
+	return cmd
+}
+
+func newThreadMergeBackCmd(st *rootState) *cobra.Command {
+	var runFlag string
+
+	cmd := &cobra.Command{
+		Use:   "merge-back <fork-thread-id>",
+		Short: "Hand a fork's work to its parent thread with the parent's next message",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			a, err := st.openApp(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = a.Close(context.Background()) }()
+
+			forkID := domain.ThreadID(args[0])
+			command := domain.ThreadMergeBackCommand{BaseCommand: domain.BaseCommand{
+				CommandID: domain.NewCommandID(),
+				ThreadID:  forkID,
+				Type:      domain.CmdThreadMergeBack,
+			}}
+			if runFlag != "" {
+				runID := domain.RunID(runFlag)
+				command.SourceRunID = &runID
+			}
+			res, err := a.Engine().MergeBackThread(ctx, command)
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+				return err
+			}
+
+			if st.asJSON {
+				return st.writeJSON(cmd, map[string]any{
+					"sourceThreadId": forkID,
+					"threadId":       res.TargetThreadID,
+					"projection":     res.Projection,
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Merged fork %s back into %s. The next message sent to %s carries the fork's work\n",
+				forkID, res.TargetThreadID, res.TargetThreadID)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&runFlag, "run", "", "Merge the fork only up to this completed run")
 	return cmd
 }
 

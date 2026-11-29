@@ -2848,3 +2848,171 @@ func TestScenario9_AttachmentsLastAsLongAsAThreadThatRefersToThem(t *testing.T) 
 		t.Fatal("the attachment outlived every thread that referred to it")
 	}
 }
+
+func forkOnto(h *ScenarioHarness, source domain.ThreadID, adapter *mock.Adapter) domain.ThreadID {
+	h.T.Helper()
+	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: source},
+		SourceThreadID: source,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+		ModelSelection: &domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"},
+	})
+	if err != nil {
+		h.T.Fatalf("ForkThread: %v", err)
+	}
+	return fork.TargetThreadID
+}
+
+func mergeBack(h *ScenarioHarness, fork domain.ThreadID, upTo *domain.RunID) error {
+	_, err := h.Engine.MergeBackThread(context.Background(), domain.ThreadMergeBackCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: fork},
+		SourceRunID: upTo,
+	})
+	return err
+}
+
+func completeRun(h *ScenarioHarness, threadID domain.ThreadID, text string) domain.RunID {
+	h.T.Helper()
+	runID := *h.Send(threadID, text).RunID
+	if run := h.WaitForRun(threadID, runID); run.Status != domain.RunStatusCompleted {
+		h.T.Fatalf("run %q ended %s", text, run.Status)
+	}
+	return runID
+}
+
+func TestScenario6_MergingAForkBackSendsItsWorkWithTheParentsNextMessage(t *testing.T) {
+	forkAgent := mock.New(mock.WithInstanceID("fork-agent"))
+	later := mock.New(mock.WithInstanceID("later"))
+	h := NewScenarioHarness(t, WithAdapters(forkAgent, later))
+	parent := h.CreateThread("Parent").Thread.ID
+	completeRun(h, parent, "shared groundwork")
+	fork := forkOnto(h, parent, forkAgent)
+	first := completeRun(h, fork, "first idea in the fork")
+	completeRun(h, fork, "second idea in the fork")
+	received := func(text string) []provider.AppContextNote {
+		t.Helper()
+		completeRun(h, parent, text)
+		starts := h.Mock.StartCalls()
+		return starts[len(starts)-1].AppContext
+	}
+
+	if err := mergeBack(h, fork, &first); err != nil {
+		t.Fatalf("merge back up to the first run: %v", err)
+	}
+	got := fmt.Sprint(received("take the first idea"))
+	if !strings.Contains(got, "first idea in the fork") || strings.Contains(got, "second idea") || strings.Contains(got, "shared groundwork") {
+		t.Fatalf("the parent received %q, want only the fork's first run", got)
+	}
+
+	for range 2 {
+		if err := mergeBack(h, fork, nil); err != nil {
+			t.Fatalf("merge back: %v", err)
+		}
+	}
+	if notes := received("/status"); len(notes) != 0 {
+		t.Fatalf("a slash command carried merged work: %+v", notes)
+	}
+	notes := received("take everything")
+	if len(notes) != 1 || !strings.Contains(notes[0].Text, "second idea in the fork") || strings.Contains(notes[0].Text, "shared groundwork") {
+		t.Fatalf("merging the same fork twice delivered %+v, want the fork's own work once", notes)
+	}
+	if notes := received("carry on"); len(notes) != 0 {
+		t.Fatalf("merged work was delivered twice: %+v", notes)
+	}
+
+	switchTo(h, parent, later)
+	completeRun(h, parent, "continue elsewhere")
+	handedOff := contextOf(later.StartCalls()[0])
+	if !strings.Contains(handedOff, "second idea in the fork") || !strings.Contains(handedOff, "shared groundwork") {
+		t.Fatalf("switching providers lost the merged work: %q", handedOff)
+	}
+}
+
+func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
+	h := NewScenarioHarness(t)
+	parent := h.CreateThread("Parent").Thread.ID
+	completeRun(h, parent, "shared groundwork")
+	fork := forkLatest(h, parent)
+	refused := func(label string, source domain.ThreadID, upTo *domain.RunID, want error) {
+		t.Helper()
+		if err := mergeBack(h, source, upTo); !errors.Is(err, want) {
+			t.Fatalf("%s: err=%v, want %v", label, err, want)
+		}
+	}
+	refused("a thread that is not a fork", parent, nil, orchestrator.ErrCommandRejected)
+	refused("a fork with no work of its own", fork, nil, orchestrator.ErrCommandRejected)
+
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Class: domain.FailureClassProviderError, Message: "broke"}})
+	failed := *h.Send(fork, "a failed attempt").RunID
+	h.WaitForRun(fork, failed)
+	refused("a failed run", fork, &failed, orchestrator.ErrCommandRejected)
+	completeRun(h, fork, "work worth keeping")
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	busy := *h.Send(parent, "still working").RunID
+	waitForRunningRun(h, parent, busy)
+	refused("a busy parent", fork, nil, orchestrator.ErrActiveRunInProgress)
+	h.Send(parent, "waiting in line", queued)
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: parent},
+		RunID:       busy,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	h.WaitForRun(parent, busy)
+	refused("a parent with a held message", fork, nil, orchestrator.ErrCommandRejected)
+	completeRun(h, parent, "clear the queue")
+	h.WaitFor(parent, "an empty queue", func(p domain.ThreadProjection) bool {
+		return !slices.ContainsFunc(p.Runs, func(run domain.Run) bool { return !domain.IsRunTerminal(run.Status) })
+	})
+
+	other := forkLatest(h, parent)
+	completeRun(h, other, "a competing idea")
+	if err := mergeBack(h, fork, nil); err != nil {
+		t.Fatalf("merge back: %v", err)
+	}
+	refused("a second fork while the first is undelivered", other, nil, orchestrator.ErrCommandRejected)
+
+	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: parent}}); err != nil {
+		t.Fatalf("ArchiveThread: %v", err)
+	}
+	refused("an archived parent", fork, nil, orchestrator.ErrThreadArchived)
+}
+
+func TestScenario5_UndoingTheTurnThatReceivedAForkSendsItAgain(t *testing.T) {
+	h := NewScenarioHarness(t)
+	parent := h.CreateThread("Parent").Thread.ID
+	base := completeRun(h, parent, "shared groundwork")
+	fork := forkLatest(h, parent)
+	completeRun(h, fork, "fork finding")
+	sentContext := func() string {
+		starts := h.Mock.StartCalls()
+		return contextOf(starts[len(starts)-1])
+	}
+	if err := mergeBack(h, fork, nil); err != nil {
+		t.Fatalf("merge back: %v", err)
+	}
+	completeRun(h, parent, "use the finding")
+
+	rollbackTo(h, parent, base)
+	completeRun(h, parent, "use it differently")
+	if got := sentContext(); !strings.Contains(got, "fork finding") {
+		t.Fatalf("after rolling back the turn that received the fork, the parent got %q", got)
+	}
+
+	completeRun(h, fork, "a later discovery")
+	if err := mergeBack(h, fork, nil); err != nil {
+		t.Fatalf("merge back again: %v", err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{
+		Code:    provider.FailureNativeThreadUnavailable,
+		Class:   domain.FailureClassProviderError,
+		Message: "no conversation found",
+	}})
+	lost := *h.Send(parent, "lost with the conversation").RunID
+	h.WaitForRun(parent, lost)
+	completeRun(h, parent, "send it once more")
+	if got := sentContext(); !strings.Contains(got, "a later discovery") {
+		t.Fatalf("after the conversation was lost, the parent got %q", got)
+	}
+}

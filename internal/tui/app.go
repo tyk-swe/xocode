@@ -340,6 +340,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(toastCmd, projCmd)
 
+	case threadMergedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Merge back failed: "+msg.err.Error())
+		}
+		toastCmd := m.setToast(toastSuccess, "Merged back. Your next message here carries the fork's work")
+		m, openCmd := m.selectThread(msg.parent.Thread.ID)
+		return m, tea.Batch(toastCmd, openCmd)
+
 	case threadMutatedMsg:
 		if msg.err != nil {
 			m = m.recover(msg.lost)

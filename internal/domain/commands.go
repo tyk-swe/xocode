@@ -19,6 +19,7 @@ const (
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
 	CmdThreadStop               CommandType = "thread.stop"
 	CmdThreadFork               CommandType = "thread.fork"
+	CmdThreadMergeBack          CommandType = "thread.merge_back"
 	CmdProviderSwitch           CommandType = "provider.switch"
 
 	CmdMessageDispatch         CommandType = "message.dispatch"
@@ -177,6 +178,11 @@ type ThreadForkCommand struct {
 	ModelSelection *ModelSelection       `json:"modelSelection,omitempty"`
 	CreatedBy      Actor                 `json:"createdBy"`
 	CreationSource CreationSource        `json:"creationSource"`
+}
+
+type ThreadMergeBackCommand struct {
+	BaseCommand
+	SourceRunID *RunID `json:"sourceRunId,omitempty"`
 }
 
 type ProviderSwitchCommand struct {

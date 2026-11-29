@@ -15,6 +15,7 @@ const (
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
 	ThreadFork       ID = "thread.fork"
+	ThreadMergeBack  ID = "thread.merge-back"
 	ThreadsOpen      ID = "threads.open"
 	OpenProject      ID = "open.open"
 	ThreadUndo       ID = "thread.undo"
@@ -115,6 +116,7 @@ var commands = []Command{
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
+	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back"},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 
 	{ID: RunStop, Category: CategoryPrompt, Title: "Stop run", Slash: "stop", Args: "[reason]"},

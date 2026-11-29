@@ -54,6 +54,10 @@ type (
 		projection domain.ThreadProjection
 		err        error
 	}
+	threadMergedMsg struct {
+		parent domain.ThreadProjection
+		err    error
+	}
 	threadMutatedMsg struct {
 		projection domain.ThreadProjection
 		notice     string
@@ -163,6 +167,15 @@ func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
 	return func() tea.Msg {
 		proj, err := backend.ForkThread(ctx, input)
 		return threadForkedMsg{projection: proj, prompt: prompt, err: err}
+	}
+}
+
+func (m Model) mergeBackCmd(forkID domain.ThreadID) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		parent, err := backend.MergeBackThread(ctx, forkID)
+		return threadMergedMsg{parent: parent, err: err}
 	}
 }
 

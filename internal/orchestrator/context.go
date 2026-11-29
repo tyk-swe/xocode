@@ -123,13 +123,17 @@ func supersedeContext(change *threadChange) error {
 		if !carriesContext(change.proj.Thread.ID, transfer) || !awaitsDelivery(transfer) {
 			continue
 		}
-		transfer.Status = domain.ContextTransferSuperseded
-		transfer.UpdatedAt = change.now
-		if err := change.emit(domain.EventContextTransferUpdated, transfer, nil, nil); err != nil {
+		if err := supersedeTransfer(change, transfer); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func supersedeTransfer(change *threadChange, transfer domain.ContextTransfer) error {
+	transfer.Status = domain.ContextTransferSuperseded
+	transfer.UpdatedAt = change.now
+	return change.emit(domain.EventContextTransferUpdated, transfer, nil, nil)
 }
 
 func retireConversation(change *threadChange, instanceID domain.ProviderInstanceID) error {

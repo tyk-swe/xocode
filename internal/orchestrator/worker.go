@@ -392,7 +392,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	var (
 		pt           domain.ProviderThread
 		ptResolved   bool
-		delivery     *contextDelivery
+		deliveries   []contextDelivery
 		handle       provider.SessionHandle
 		isNewSession bool
 	)
@@ -418,7 +418,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		handle, isNewSession = fork.handle, fork.newSession
 		if fork.providerThread != nil {
 			pt, ptResolved = *fork.providerThread, true
-			delivery = &contextDelivery{transfer: pending.ID, outcome: domain.ContextTransferConsumed}
+			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferConsumed}}
 		} else if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 			return fallBackToPortable(change, pending.ID, fork.fallback)
 		}); err != nil {
@@ -488,14 +488,24 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		return err
 	}
 	var appContext []provider.AppContextNote
-	if pending := pendingContext(&prepared); pending != nil && delivery == nil {
+	if pending := pendingContext(&prepared); pending != nil && len(deliveries) == 0 {
 		history := transferHandoff(&prepared, *pending)
 		switch {
 		case fresh:
-			delivery = &contextDelivery{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}
+			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}}
 		case history != nil && acceptsContext(userMsg.Text):
 			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
-			delivery = &contextDelivery{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}
+			deliveries = []contextDelivery{{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}}
+		}
+	}
+	if acceptsContext(userMsg.Text) {
+		for _, merged := range pendingMergeBacks(&prepared) {
+			history := transferHandoff(&prepared, merged)
+			if history == nil {
+				continue
+			}
+			appContext = append(appContext, handoff.FormatAppContextNote(history))
+			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed})
 		}
 	}
 
@@ -538,7 +548,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if err := handle.StartTurn(providerCtx, startInput); err != nil {
 		return err
 	}
-	if delivery == nil && !restarted {
+	if len(deliveries) == 0 && !restarted {
 		return nil
 	}
 	if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
@@ -547,10 +557,12 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 				return err
 			}
 		}
-		if delivery == nil {
-			return nil
+		for _, delivery := range deliveries {
+			if err := delivery.record(change, run.ID, pt); err != nil {
+				return err
+			}
 		}
-		return delivery.record(change, run.ID, pt)
+		return nil
 	}); err != nil {
 		w.engine.recordPersistenceFailure(err)
 	}

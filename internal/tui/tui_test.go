@@ -608,6 +608,21 @@ func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (doma
 	return cp, nil
 }
 
+func (f *fakeBackend) MergeBackThread(_ context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fork, ok := f.threads[forkID]
+	if !ok || fork.Thread.ForkedFrom == nil {
+		return domain.ThreadProjection{}, errors.New("thread is not a fork")
+	}
+	f.mutationOrder = append(f.mutationOrder, "merge-back:"+string(forkID))
+	parent, ok := f.threads[fork.Thread.ForkedFrom.ThreadID]
+	if !ok {
+		return domain.ThreadProjection{}, errors.New("parent thread not found")
+	}
+	return *parent, nil
+}
+
 func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3492,4 +3507,29 @@ func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
 			t.Errorf("%s: true color output = %v, want %v: %q", tc.name, got, tc.want, out.String())
 		}
 	}
+}
+
+func TestMergeBackCommandReturnsToTheParentThread(t *testing.T) {
+	fb := newFakeBackend()
+	fork, err := fb.ForkThread(context.Background(), ForkThreadInput{SourceThreadID: "thr_1", Title: "Side quest"})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, open := m.selectThread(fork.Thread.ID)
+	m = runCmd(t, m, open)
+
+	m = typeText(t, m, "/merge-back")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Contains(fb.mutationOrder, "merge-back:"+string(fork.Thread.ID)) {
+		t.Fatalf("expected the fork to be merged back, got %q", fb.mutationOrder)
+	}
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected the parent thread to open, got %q", m.ActiveThreadID())
+	}
+
+	m = typeText(t, m, "/merge-back")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Merge back failed: thread is not a fork"}, nil)
 }

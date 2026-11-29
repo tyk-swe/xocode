@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -166,6 +167,32 @@ func BuildHandoffThroughRun(
 	throughRunID *domain.RunID,
 	maxChars int,
 ) *domain.ContextHandoff {
+	return buildHandoff(proj, throughRunID, maxChars, handoffOrigin{
+		strategy:  domain.HandoffFullThreadSummary,
+		title:     "Portable conversation context handoff.\nThread",
+		inherited: inheritedHandoffs(proj),
+	})
+}
+
+func BuildMergeBack(fork *domain.ThreadProjection, throughRunID domain.RunID, maxChars int) *domain.ContextHandoff {
+	return buildHandoff(fork, &throughRunID, maxChars, handoffOrigin{
+		strategy: domain.HandoffForkDeltaSummary,
+		title:    "Work from a fork of this conversation, merged back into it.\nFork",
+	})
+}
+
+type handoffOrigin struct {
+	strategy  domain.ContextHandoffStrategy
+	title     string
+	inherited []domain.ContextHandoff
+}
+
+func buildHandoff(
+	proj *domain.ThreadProjection,
+	throughRunID *domain.RunID,
+	maxChars int,
+	origin handoffOrigin,
+) *domain.ContextHandoff {
 	now := time.Now().UTC()
 	if maxChars <= 0 {
 		maxChars = DefaultMaxHandoffChars
@@ -221,8 +248,9 @@ func BuildHandoffThroughRun(
 		fromPTIDs = append(fromPTIDs, *ptID)
 	}
 
-	inherited := inheritedHandoffs(proj)
-	entries := historyEntries(inherited)
+	carried := origin.inherited
+	entries := historyEntries(carried)
+	merged := mergedHandoffs(proj)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
 	// Prefer TurnItems because they preserve chronological ordering across messages, tools, plans, and checkpoints.
@@ -237,6 +265,9 @@ func BuildHandoffThroughRun(
 			runOrdinal = r.Ordinal
 			runStatus = r.Status
 			addPT(r.ProviderThreadID)
+			entries = append(entries, historyEntries(merged[r.ID])...)
+			carried = append(carried, merged[r.ID]...)
+			delete(merged, r.ID)
 		}
 		addPT(item.ProviderThreadID)
 
@@ -312,7 +343,7 @@ func BuildHandoffThroughRun(
 	}
 
 	// Build header and reserve budget so final SummaryText NEVER exceeds maxChars.
-	header := buildHandoffHeader(proj.Thread, coveredFrom, coveredTo)
+	header := buildHandoffHeader(origin.title, proj.Thread, coveredFrom, coveredTo)
 	omittedMarker := "\n[... earlier conversation history omitted to fit context budget ...]\n"
 
 	// Select entries from newest to oldest within remaining character budget.
@@ -417,10 +448,10 @@ func BuildHandoffThroughRun(
 		FromProviderThreadIDs: fromPTIDs,
 		CoveredFromOrdinal:    coveredFrom,
 		CoveredToOrdinal:      coveredTo,
-		Strategy:              domain.HandoffFullThreadSummary,
+		Strategy:              origin.strategy,
 		Status:                domain.ContextHandoffReady,
 		SummaryText:           summary,
-		Attachments:           carriedAttachments(proj, visibleRuns, inherited),
+		Attachments:           carriedAttachments(proj, visibleRuns, carried),
 		History: &domain.ContextHandoffHistory{
 			Messages:       histMessages,
 			Coverage:       coverage,
@@ -588,17 +619,32 @@ func historyEntries(handoffs []domain.ContextHandoff) []historyEntry {
 func inheritedHandoffs(proj *domain.ThreadProjection) []domain.ContextHandoff {
 	var handoffs []domain.ContextHandoff
 	for _, transfer := range proj.ContextTransfers {
-		if transfer.Type != domain.ContextTransferFork || transfer.TargetThreadID != proj.Thread.ID ||
-			transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
+		if transfer.Type != domain.ContextTransferFork || transfer.TargetThreadID != proj.Thread.ID {
 			continue
 		}
-		for _, inherited := range proj.ContextHandoffs {
-			if inherited.ID == *transfer.Resolution.ContextHandoffID {
-				handoffs = append(handoffs, inherited)
-			}
-		}
+		handoffs = append(handoffs, handoffsOf(proj, transfer)...)
 	}
 	return handoffs
+}
+
+func mergedHandoffs(proj *domain.ThreadProjection) map[domain.RunID][]domain.ContextHandoff {
+	handoffs := make(map[domain.RunID][]domain.ContextHandoff)
+	for _, transfer := range proj.ContextTransfers {
+		if transfer.Type != domain.ContextTransferMergeBack || transfer.TargetThreadID != proj.Thread.ID || transfer.TargetRunID == nil {
+			continue
+		}
+		handoffs[*transfer.TargetRunID] = append(handoffs[*transfer.TargetRunID], handoffsOf(proj, transfer)...)
+	}
+	return handoffs
+}
+
+func handoffsOf(proj *domain.ThreadProjection, transfer domain.ContextTransfer) []domain.ContextHandoff {
+	if transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(proj.ContextHandoffs), func(handoff domain.ContextHandoff) bool {
+		return handoff.ID != *transfer.Resolution.ContextHandoffID
+	})
 }
 
 func historyLine(kind domain.TurnItemType, text string) string {
@@ -620,13 +666,12 @@ func historyLine(kind domain.TurnItemType, text string) string {
 	return fmt.Sprintf("[%s]: %s", label, strings.TrimSpace(text))
 }
 
-func buildHandoffHeader(thread domain.AppThread, fromOrd, toOrd int) string {
+func buildHandoffHeader(title string, thread domain.AppThread, fromOrd, toOrd int) string {
 	var b strings.Builder
-	b.WriteString("Portable conversation context handoff.\n")
 	if thread.Title != "" {
-		fmt.Fprintf(&b, "Thread: %s (%s)\n", thread.Title, thread.ID)
+		fmt.Fprintf(&b, "%s: %s (%s)\n", title, thread.Title, thread.ID)
 	} else {
-		fmt.Fprintf(&b, "Thread: %s\n", thread.ID)
+		fmt.Fprintf(&b, "%s: %s\n", title, thread.ID)
 	}
 	if fromOrd > 0 && toOrd >= fromOrd {
 		fmt.Fprintf(&b, "Covered runs: %d-%d\n", fromOrd, toOrd)

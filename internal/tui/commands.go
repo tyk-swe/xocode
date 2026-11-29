@@ -28,6 +28,9 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadFork,
 		keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
+	case keymap.ThreadMergeBack:
+		return m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil &&
+			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
 	case keymap.Rollback:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
@@ -269,6 +272,12 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 			Title:          sc.Raw,
 		}, "")
+
+	case keymap.ThreadMergeBack:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to merge back")
+		}
+		return m, m.mergeBackCmd(m.activeThreadID)
 
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {

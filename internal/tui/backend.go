@@ -116,6 +116,7 @@ type Backend interface {
 	UnarchiveThread(ctx context.Context, threadID domain.ThreadID) error
 	DeleteThread(ctx context.Context, threadID domain.ThreadID) error
 	ForkThread(ctx context.Context, input ForkThreadInput) (domain.ThreadProjection, error)
+	MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error)
 
 	// Thread runtime & model settings
 	SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error

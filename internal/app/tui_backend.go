@@ -223,6 +223,17 @@ func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) 
 	return res.Projection, nil
 }
 
+func (b *TUIBackend) MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
+	res, err := b.app.engine.MergeBackThread(ctx, domain.ThreadMergeBackCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  forkID,
+			Type:      domain.CmdThreadMergeBack,
+		},
+	})
+	return res.Projection, err
+}
+
 func (b *TUIBackend) SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
 	if selection.Model == "" && selection.InstanceID != "" {
 		if resolved, err := b.app.ResolveModelSelection(nil, selection.InstanceID, ""); err == nil {

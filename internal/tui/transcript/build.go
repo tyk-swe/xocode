@@ -344,7 +344,11 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	case domain.TurnItemApprovalRequest, domain.TurnItemUserInputRequest:
 		return b.resolved(item)
 	case domain.TurnItemHandoff:
-		return Notice{Text: "Context handed off", Body: ui.SanitizeText(cmp.Or(item.Summary, item.Text))}, true
+		title := "Context handed off"
+		if item.HandoffStrategy == domain.HandoffForkDeltaSummary {
+			title = "Fork merged back, sent with the next message"
+		}
+		return Notice{Text: title, Body: ui.SanitizeText(cmp.Or(item.Summary, item.Text))}, true
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:

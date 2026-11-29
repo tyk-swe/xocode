@@ -1473,3 +1473,43 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 		t.Fatalf("a refused message left its attachment behind: %v", left)
 	}
 }
+
+func TestMergeBackHandsAForkToItsParent(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "merged")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := runCLI(t, homeDir, adapters, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	parent := strings.Fields(run("thread", "start", "groundwork", "--project", repoDir, "--provider", "mock", "--model", "mock-1"))[1]
+	var forked struct {
+		ThreadID string `json:"threadId"`
+	}
+	if err := json.Unmarshal([]byte(run("thread", "fork", parent, "--json")), &forked); err != nil {
+		t.Fatalf("decode fork: %v", err)
+	}
+	run("thread", "send", forked.ThreadID, "an idea from the fork")
+	run("thread", "send", forked.ThreadID, "a later fork detail")
+	forkRuns := showThread(t, homeDir, adapters, forked.ThreadID).Runs
+
+	if out := run("thread", "merge-back", forked.ThreadID, "--run", string(forkRuns[0].ID)); !strings.Contains(out, "into "+parent) {
+		t.Fatalf("merge-back should name the parent thread, got %q", out)
+	}
+	run("thread", "send", parent, "use it")
+	starts := mockAdapter.StartCalls()
+	received := fmt.Sprint(starts[len(starts)-1].AppContext)
+	if !strings.Contains(received, "an idea from the fork") || strings.Contains(received, "a later fork detail") {
+		t.Fatalf("the parent should receive the fork up to the chosen run, got %q", received)
+	}
+	if out, _, err := runCLI(t, homeDir, adapters, "thread", "merge-back", parent); err == nil {
+		t.Fatalf("merging back a thread that is not a fork should fail, got %q", out)
+	}
+}

@@ -30,6 +30,9 @@
   - Approvals, agent questions, and ready plans take the place of the composer until you answer them. The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
   - A full screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits.
   - Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
+- **Merge Back**
+  - `thread merge-back <fork-thread-id>`, or `/merge-back` inside a fork, hands the work done in the fork to its parent with the parent's next regular prompt. It covers the fork up to its latest completed run, or up to the run you pass with `--run`. Only the conversation moves, so no Git merge happens.
+  - The parent must have no active run or queued message. Merging the same fork again replaces what is still waiting, and a different fork has to wait until the parent has received it. If you roll back the run that received it, it is sent again with your next prompt.
 - **Attachments**
   - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. A queued prompt keeps its attachments when you edit it, and pasting more adds to them.
   - xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
@@ -137,6 +140,7 @@ xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread fork <thread-id> [--run <run-id>] [--checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
+xocode thread merge-back <fork-thread-id> [--run <run-id>]
 xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
 xocode thread stop <thread-id> [--reason <text>]
 xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel>]
@@ -245,6 +249,7 @@ xocode version
 | `/rename [title]` | Rename the thread |
 | `/pin`, `/settle` | Pin or settle the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
+| `/merge-back` | Hand this fork's work to its parent thread |
 | `/models [model-id]` | Pick a model, or switch to the one you name |
 | `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
 | `/effort [level]` | Change reasoning effort |
