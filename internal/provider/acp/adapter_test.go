@@ -877,3 +877,35 @@ func TestAdapterBooleanThinkingOptionApplied(t *testing.T) {
 		t.Fatalf("expected boolean effort=true applied to ACP thinking config option, found=%v val=%v", found, thinkingVal)
 	}
 }
+
+func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	adapter := newTestACPAdapter(t, "reject_model")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	in := startInput(threadID, pt, "hello")
+	in.ModelSelection.Model = "model-fast"
+	err = sess.StartTurn(ctx, in)
+	var refused *provider.AdapterError
+	if !errors.As(err, &refused) || !refused.RefusedBeforePrompt || !strings.Contains(err.Error(), "model is not available") {
+		t.Fatalf("a rejected model change should refuse the prompt, got %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "hello")); err != nil {
+		t.Fatalf("the session should stay usable on its current model: %v", err)
+	}
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+}

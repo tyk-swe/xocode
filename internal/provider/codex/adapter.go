@@ -75,7 +75,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
-			CanReadThreadSnapshot:     true,
+			CanReadThreadSnapshot:     false,
 			CanRollbackThread:         true,
 			CanForkThread:             true,
 			CanForkFromTurn:           true,
@@ -108,7 +108,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			EmitsToolCompleted:           true,
 			EmitsToolOutput:              true,
 			SupportsMCPTools:             true,
-			SupportsDynamicToolCallbacks: true,
+			SupportsDynamicToolCallbacks: false,
 			SupportsBackgroundWait:       false,
 		},
 		Approvals: domain.ApprovalCapabilities{
@@ -801,10 +801,12 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	}
 
 	runID := input.RunID
+	messageID := input.Message.MessageID
 	ptID := input.ProviderThread.ID
 	turnID := turn.providerTurnID
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventSteerUpdated,
+		MessageID:        &messageID,
 		ThreadID:         input.ThreadID,
 		RunID:            &runID,
 		ProviderThreadID: &ptID,

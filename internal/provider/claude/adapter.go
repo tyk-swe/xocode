@@ -124,7 +124,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Planning: domain.PlanningCapabilities{
 			EmitsPlanUpdated:            true,
-			EmitsTodoList:               true,
+			EmitsTodoList:               false,
 			EmitsProposedPlan:           true,
 			SupportsStructuredQuestions: true,
 			PlanDeltasHaveItemIDs:       false,
@@ -390,9 +390,7 @@ func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
 
 type parsedClaudeOptions struct {
 	effort                string
-	hasFastMode           bool
 	fastMode              bool
-	hasUltracode          bool
 	ultracode             bool
 	thinking              *bool
 	showThinkingSummaries *bool
@@ -409,38 +407,31 @@ func parseClaudeOptions(raw map[string]any) parsedClaudeOptions {
 		out.effort = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v, ok := raw["fastMode"].(bool); ok {
-		out.hasFastMode = true
 		out.fastMode = v
 	}
 	if v, ok := raw["ultracode"].(bool); ok {
-		out.hasUltracode = true
 		out.ultracode = v
 	}
 	if v, ok := raw["thinking"].(bool); ok {
-		cp := v
-		out.thinking = &cp
+		out.thinking = &v
 	}
 	if v, ok := raw["showThinkingSummaries"].(bool); ok {
-		cp := v
-		out.showThinkingSummaries = &cp
+		out.showThinkingSummaries = &v
 	}
 	return out
 }
 
-func cloneBoolPtr(v *bool) *bool {
-	if v == nil {
-		return nil
-	}
-	c := *v
-	return &c
-}
+const effortSetting = "effortLevel"
 
-func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
+func flagSettings(opts parsedClaudeOptions) map[string]any {
 	settings := make(map[string]any)
-	if opts.hasFastMode && opts.fastMode {
+	if IsValidCLIEffort(opts.effort) {
+		settings[effortSetting] = opts.effort
+	}
+	if opts.fastMode {
 		settings["fastMode"] = true
 	}
-	if opts.hasUltracode && opts.ultracode {
+	if opts.ultracode {
 		settings["ultracode"] = true
 	}
 	if opts.thinking != nil {
@@ -452,26 +443,35 @@ func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
 	if opts.showThinkingSummaries != nil {
 		settings["showThinkingSummaries"] = *opts.showThinkingSummaries
 	}
-	if len(settings) == 0 {
-		return nil
-	}
 	return settings
+}
+
+func changedSettings(applied, wanted map[string]any) map[string]any {
+	changes := make(map[string]any)
+	for key, value := range wanted {
+		if applied[key] != value {
+			changes[key] = value
+		}
+	}
+	for key := range applied {
+		if _, kept := wanted[key]; !kept {
+			changes[key] = nil
+		}
+	}
+	return changes
 }
 
 // Session implements provider.SessionHandle for one live Claude CLI session.
 type Session struct {
-	adapter               *Adapter
-	sessionID             domain.ProviderSessionID
-	threadID              domain.ThreadID
-	cwd                   string
-	model                 string
-	effort                string
-	fastMode              bool
-	ultracode             bool
-	thinking              *bool
-	showThinkingSummaries *bool
-	runtimePolicy         provider.RuntimePolicy
-	nativeSessID          string
+	adapter         *Adapter
+	sessionID       domain.ProviderSessionID
+	threadID        domain.ThreadID
+	cwd             string
+	model           string
+	appliedModel    string
+	appliedSettings map[string]any
+	runtimePolicy   provider.RuntimePolicy
+	nativeSessID    string
 
 	mu             sync.Mutex
 	providerSess   domain.ProviderSession
@@ -635,11 +635,10 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		includePartials = *s.adapter.cfg.IncludePartials
 	}
 
-	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
-	launchEffort := ""
-	if IsValidCLIEffort(parsedOpts.effort) {
-		launchEffort = parsedOpts.effort
-	}
+	settings := flagSettings(parseClaudeOptions(input.ModelSelection.Options))
+	launchEffort, _ := settings[effortSetting].(string)
+	launchSettings := maps.Clone(settings)
+	delete(launchSettings, effortSetting)
 
 	opts := LaunchOptions{
 		Binary:          s.adapter.cfg.Binary,
@@ -648,7 +647,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		Env:             s.adapter.cfg.Env,
 		Model:           model,
 		Effort:          launchEffort,
-		Settings:        buildLaunchSettings(parsedOpts),
+		Settings:        launchSettings,
 		PermissionMode:  PermissionModeForPolicy(input.RuntimePolicy),
 		ResumeSessionID: resumeID,
 		ForkSession:     awaitsFork(input.ProviderThread, resumeID),
@@ -668,11 +667,8 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	s.client = client
 	s.clientCancel = cancel
 	s.model = model
-	s.effort = parsedOpts.effort
-	s.fastMode = parsedOpts.fastMode
-	s.ultracode = parsedOpts.ultracode
-	s.thinking = cloneBoolPtr(parsedOpts.thinking)
-	s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
+	s.appliedModel = model
+	s.appliedSettings = settings
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.Cwd = cwd
 	s.providerSess.Model = model
@@ -697,46 +693,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	requestedModel := NormalizeModel(input.ModelSelection.Model)
 	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
-	existingClient := s.client
-	needModelSwitch := existingClient != nil && requestedModel != "" && requestedModel != s.model
-
-	var flagUpdates map[string]any
-	if existingClient != nil {
-		flagUpdates = make(map[string]any)
-		if IsValidCLIEffort(parsedOpts.effort) && parsedOpts.effort != s.effort {
-			flagUpdates["effortLevel"] = parsedOpts.effort
-		} else if parsedOpts.effort == "" && IsValidCLIEffort(s.effort) {
-			flagUpdates["effortLevel"] = nil
-		}
-		if parsedOpts.hasFastMode && parsedOpts.fastMode != s.fastMode {
-			if parsedOpts.fastMode {
-				flagUpdates["fastMode"] = true
-			} else {
-				flagUpdates["fastMode"] = nil
-			}
-		}
-		if parsedOpts.hasUltracode && parsedOpts.ultracode != s.ultracode {
-			if parsedOpts.ultracode {
-				flagUpdates["ultracode"] = true
-			} else {
-				flagUpdates["ultracode"] = nil
-			}
-		}
-		if parsedOpts.thinking != nil && (s.thinking == nil || *parsedOpts.thinking != *s.thinking) {
-			flagUpdates["alwaysThinkingEnabled"] = *parsedOpts.thinking
-			if *parsedOpts.thinking {
-				flagUpdates["showThinkingSummaries"] = true
-			} else if parsedOpts.showThinkingSummaries == nil {
-				flagUpdates["showThinkingSummaries"] = false
-			}
-		}
-		if parsedOpts.showThinkingSummaries != nil && (s.showThinkingSummaries == nil || *parsedOpts.showThinkingSummaries != *s.showThinkingSummaries) {
-			flagUpdates["showThinkingSummaries"] = *parsedOpts.showThinkingSummaries
-		}
-		if len(flagUpdates) == 0 {
-			flagUpdates = nil
-		}
-	}
 
 	client, err := s.ensureClientLocked(input)
 	if err != nil {
@@ -750,7 +706,23 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 	s.runtimePolicy = input.RuntimePolicy
+	s.mu.Unlock()
 
+	if err := s.applySelection(ctx, client, requestedModel, flagSettings(parsedOpts)); err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverClaude,
+			Class:               domain.FailureClassProviderError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return provider.ErrSessionStopped
+	}
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
 	turn := &activeTurnState{
@@ -767,40 +739,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if nativeSessionID == "" && input.ProviderThread.NativeThreadRef != nil {
 		nativeSessionID = input.ProviderThread.NativeThreadRef.NativeID
 	}
-	effectiveEffort := parsedOpts.effort
 	s.mu.Unlock()
-
-	if needModelSwitch && existingClient != nil && existingClient == client {
-		if err := existingClient.SetModel(ctx, requestedModel); err == nil {
-			s.mu.Lock()
-			s.model = requestedModel
-			s.providerSess.Model = requestedModel
-			s.mu.Unlock()
-		}
-	}
-	if len(flagUpdates) > 0 && existingClient != nil && existingClient == client {
-		if err := existingClient.ApplyFlagSettings(ctx, flagUpdates); err == nil {
-			s.mu.Lock()
-			s.effort = parsedOpts.effort
-			if parsedOpts.hasFastMode {
-				s.fastMode = parsedOpts.fastMode
-			}
-			if parsedOpts.hasUltracode {
-				s.ultracode = parsedOpts.ultracode
-			}
-			if parsedOpts.thinking != nil {
-				s.thinking = cloneBoolPtr(parsedOpts.thinking)
-			}
-			if parsedOpts.showThinkingSummaries != nil {
-				s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
-			}
-			s.mu.Unlock()
-		}
-	} else if existingClient != nil && existingClient == client {
-		s.mu.Lock()
-		s.effort = parsedOpts.effort
-		s.mu.Unlock()
-	}
 
 	// Emit turn.started so the orchestrator tracks the ProviderTurnID.
 	runID := input.RunID
@@ -825,7 +764,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	})
 
 	promptText := input.Message.Text
-	if IsUltrathinkEffort(effectiveEffort) {
+	if IsUltrathinkEffort(parsedOpts.effort) {
 		promptText = ApplyUltrathinkPrefix(promptText)
 	}
 
@@ -843,6 +782,31 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
+	return nil
+}
+
+func (s *Session) applySelection(ctx context.Context, client *Client, model string, settings map[string]any) error {
+	s.mu.Lock()
+	appliedModel, changes := s.appliedModel, changedSettings(s.appliedSettings, settings)
+	s.mu.Unlock()
+
+	if model != "" && model != appliedModel {
+		if err := client.SetModel(ctx, model); err != nil {
+			return fmt.Errorf("claude could not switch to model %s: %w", model, err)
+		}
+		s.mu.Lock()
+		s.model, s.appliedModel, s.providerSess.Model = model, model, model
+		s.mu.Unlock()
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	if err := client.ApplyFlagSettings(ctx, changes); err != nil {
+		return fmt.Errorf("claude could not apply the model options: %w", err)
+	}
+	s.mu.Lock()
+	s.appliedSettings = settings
+	s.mu.Unlock()
 	return nil
 }
 
@@ -875,10 +839,12 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 		}
 	}
 	runID := input.RunID
+	messageID := input.Message.MessageID
 	ptID := input.ProviderThread.ID
 	turnID := turn.providerTurnID
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventSteerUpdated,
+		MessageID:        &messageID,
 		ThreadID:         input.ThreadID,
 		RunID:            &runID,
 		ProviderThreadID: &ptID,

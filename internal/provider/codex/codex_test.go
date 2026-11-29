@@ -1165,28 +1165,39 @@ func TestSteerForkAndRollback(t *testing.T) {
 		}
 	}
 doSteer:
+	steerID := domain.NewMessageID()
 	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
 		ThreadID:       threadID,
 		RunID:          in.RunID,
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
-		Message:        provider.TurnMessage{Text: "also check docs"},
+		Message:        provider.TurnMessage{MessageID: steerID, Text: "also check docs"},
 	}); err != nil {
 		t.Fatalf("SteerTurn: %v", err)
 	}
 
 	var gotText string
 	var gotNativeTurnID string
+	var steered, finished bool
 	for {
 		select {
 		case ev := <-sess.Events():
 			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
 				gotText = ev.Message.Text
 			}
+			if ev.Type == provider.EventSteerUpdated {
+				if ev.MessageID == nil || *ev.MessageID != steerID {
+					t.Fatalf("the steer update should name its message, got %v", ev.MessageID)
+				}
+				steered = true
+			}
 			if ev.Type == provider.EventTurnTerminal {
 				if ev.ProviderTurn != nil && ev.ProviderTurn.NativeTurnRef != nil {
 					gotNativeTurnID = ev.ProviderTurn.NativeTurnRef.NativeID
 				}
+				finished = true
+			}
+			if steered && finished {
 				goto testForkRollback
 			}
 		case <-timeout:

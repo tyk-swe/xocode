@@ -71,6 +71,41 @@ func TestHelperProcess(t *testing.T) {
 	cwd, _ := os.Getwd()
 
 	switch mode {
+	case "option_changes":
+		var controls []string
+		prompts := 0
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] == "control_request" {
+				reqID, _ := frame["request_id"].(string)
+				body, _ := frame["request"].(map[string]any)
+				settings, _ := body["settings"].(map[string]any)
+				encoded, _ := json.Marshal(body)
+				response := map[string]any{"subtype": "success", "request_id": reqID, "response": map[string]any{}}
+				if body["model"] == "model-missing" || settings["ultracode"] == true {
+					response = map[string]any{"subtype": "error", "request_id": reqID, "error": "Model 'model-missing' not found"}
+				} else {
+					controls = append(controls, string(encoded))
+				}
+				writeLine(map[string]any{"type": "control_response", "response": response})
+				continue
+			}
+			if frame["type"] == "user" {
+				prompts++
+				writeLine(map[string]any{
+					"type":       "result",
+					"subtype":    "success",
+					"is_error":   false,
+					"session_id": "sess_changes",
+					"result":     fmt.Sprintf("prompts=%d controls=%s", prompts, strings.Join(controls, " ")),
+				})
+				controls = nil
+			}
+		}
+
 	case "stream_and_tools":
 		userMsg := readFrame()
 		if userMsg == nil {
@@ -1333,12 +1368,13 @@ func TestSteerTurn(t *testing.T) {
 	}
 doSteer:
 	assertOwnProcessGroup(t, pidFile)
+	steerID := domain.NewMessageID()
 	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
 		ThreadID:       threadID,
 		RunID:          in.RunID,
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
-		Message:        provider.TurnMessage{Text: "focus on tests"},
+		Message:        provider.TurnMessage{MessageID: steerID, Text: "focus on tests"},
 	}); err != nil {
 		t.Fatalf("SteerTurn: %v", err)
 	}
@@ -1352,6 +1388,9 @@ doSteer:
 				t.Fatal("events closed unexpectedly")
 			}
 			if ev.Type == provider.EventSteerUpdated && ev.SteerStatus == "completed" {
+				if ev.MessageID == nil || *ev.MessageID != steerID {
+					t.Fatalf("the steer update should name its message, got %v", ev.MessageID)
+				}
 				gotSteerEvent = true
 			}
 			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
@@ -2157,4 +2196,66 @@ func TestParseInitializeModelsLegacyClassification(t *testing.T) {
 			t.Fatalf("non-default older model must be marked legacy: %+v", m)
 		}
 	}
+}
+
+func TestModelAndOptionChangesReachARunningSession(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "option_changes")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	start := func(model string, options map[string]any) error {
+		t.Helper()
+		in := makeTurnInput(threadID, pt, "prompt", policy, model)
+		in.ModelSelection.Options = options
+		resumed := provider.ResumeThreadInput{
+			ProviderThread: pt, ThreadID: threadID, ModelSelection: &in.ModelSelection, RuntimePolicy: &policy,
+		}
+		if _, err := sess.ResumeThread(ctx, resumed); err != nil {
+			t.Fatalf("ResumeThread: %v", err)
+		}
+		return sess.StartTurn(ctx, in)
+	}
+	expect := func(model string, options map[string]any, prompts string, controls ...string) {
+		t.Helper()
+		if err := start(model, options); err != nil {
+			t.Fatalf("StartTurn %s %v: %v", model, options, err)
+		}
+		reply, _ := finishTurn(t, sess, nil)
+		if !strings.HasPrefix(reply, prompts+" ") {
+			t.Fatalf("expected %s, got %q", prompts, reply)
+		}
+		if len(controls) == 0 && !strings.HasSuffix(reply, "controls=") {
+			t.Fatalf("expected no changes, got %q", reply)
+		}
+		for _, control := range controls {
+			if !strings.Contains(reply, control) {
+				t.Fatalf("expected the session to receive %s, got %q", control, reply)
+			}
+		}
+	}
+
+	expect("model-a", nil, "prompts=1")
+	expect("model-b", nil, "prompts=2", `"model":"model-b"`)
+	if err := start("model-missing", nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("a rejected model change should fail the turn, got %v", err)
+	}
+	expect("model-b", nil, "prompts=3")
+	expect("model-b", map[string]any{"effort": "high", "fastMode": true}, "prompts=4", `"effortLevel":"high"`, `"fastMode":true`)
+	expect("model-b", nil, "prompts=5", `"effortLevel":null`, `"fastMode":null`)
+	expect("model-b", map[string]any{"effort": "high"}, "prompts=6", `"effortLevel":"high"`)
+	expect("model-b", map[string]any{"effort": "ultrathink"}, "prompts=7", `"effortLevel":null`)
+	if err := start("model-b", map[string]any{"ultracode": true}); err == nil {
+		t.Fatal("a rejected option change should fail the turn")
+	}
+	expect("model-b", nil, "prompts=8")
 }

@@ -409,7 +409,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.syncDiscoveredCatalog()
 
-	s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
+	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
@@ -471,7 +471,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
+		_ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
 	}
 
 	pt := input.ProviderThread
@@ -511,7 +511,15 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	// Lazy config application: never fails on unoffered models or "Default" sentinel.
-	s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection)
+	if err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection); err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverACP,
+			Class:               domain.FailureClassProviderError,
+			Message:             fmt.Sprintf("the ACP agent rejected the model settings: %v", err),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
 
 	blocks := s.buildPromptBlocks(input)
 
@@ -702,7 +710,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	s.syncDiscoveredCatalog()
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
+		_ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
 
 	now := time.Now().UTC()
@@ -793,10 +801,12 @@ func (s *Session) syncDiscoveredCatalog() {
 	s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
 }
 
-func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) {
-	_, _ = s.client.SetModel(ctx, nativeSessionID, sel.Model)
+func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
+	if _, err := s.client.SetModel(ctx, nativeSessionID, sel.Model); err != nil {
+		return err
+	}
 	if len(sel.Options) == 0 {
-		return
+		return nil
 	}
 	effort := ""
 	if v, ok := sel.Options["effort"].(string); ok && strings.TrimSpace(v) != "" {
@@ -809,7 +819,9 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 		effort = strconv.FormatBool(v)
 	}
 	if effort != "" {
-		_, _ = s.client.SetThoughtLevel(ctx, nativeSessionID, effort)
+		if _, err := s.client.SetThoughtLevel(ctx, nativeSessionID, effort); err != nil {
+			return err
+		}
 	}
 
 	keys := make([]string, 0, len(sel.Options))
@@ -821,8 +833,11 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		_, _ = s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k])
+		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {

@@ -787,6 +787,10 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionSetMode, MethodSessionSetModel:
+			if scenario == "reject_model" && msg.Method == MethodSessionSetModel {
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32603, Message: "model is not available"}})
+				continue
+			}
 			resRaw, _ := json.Marshal(map[string]any{})
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
