@@ -30,7 +30,9 @@ type EffectOutcome struct {
 	RunID         *domain.RunID
 	AttemptID     *domain.RunAttemptID
 	MessageID     *domain.MessageID
+	RequestID     *domain.RuntimeRequestID
 	SteerDeclined bool
+	SessionGone   bool
 	Error         string
 	Failure       *domain.ProviderFailure
 }
@@ -145,7 +147,8 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string)
 	execErr := w.executeEffect(ctx, eff)
 	now := w.engine.now()
 	if execErr == nil {
-		_, _ = w.engine.store.Outbox().Succeed(ctx, eff.ID, workerID, now)
+		_, err := w.engine.store.Outbox().Succeed(ctx, eff.ID, workerID, now)
+		w.notePersistence(ctx, eff, err)
 		// Completing an effect on a thread lane may unblock the next FIFO effect on that lane.
 		w.Wake()
 		return true, nil
@@ -154,14 +157,22 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string)
 	// Determine whether the failure is retryable.
 	if isRetryableEffectError(eff, execErr) && eff.AttemptCount < maxEffectRetryAttempts && ctx.Err() == nil {
 		backoff := time.Duration(eff.AttemptCount) * 50 * time.Millisecond
-		_, _ = w.engine.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), backoff, now)
+		_, err := w.engine.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), backoff, now)
+		w.notePersistence(ctx, eff, err)
 		return true, nil
 	}
 
-	_, _ = w.engine.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
-	w.reportTerminalEffectFailure(ctx, eff, execErr)
+	w.notePersistence(ctx, eff, w.reportTerminalEffectFailure(ctx, eff, execErr))
+	_, err = w.engine.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
+	w.notePersistence(ctx, eff, err)
 	w.Wake()
 	return true, nil
+}
+
+func (w *EffectWorker) notePersistence(ctx context.Context, eff domain.OutboxEffect, err error) {
+	if err != nil && ctx.Err() == nil {
+		w.engine.recordPersistenceFailure(fmt.Errorf("record %s effect %s: %w", eff.Request.Type, eff.ID, err))
+	}
 }
 
 func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
@@ -197,24 +208,33 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 	return true
 }
 
-func (w *EffectWorker) reportTerminalEffectFailure(ctx context.Context, eff domain.OutboxEffect, execErr error) {
+func (w *EffectWorker) reportTerminalEffectFailure(ctx context.Context, eff domain.OutboxEffect, execErr error) error {
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
 	failure := classifyFailure(execErr)
+	sessionGone := errors.Is(execErr, provider.ErrSessionStopped)
 	steerDeclined := eff.Request.Type == domain.EffectProviderTurnSteer &&
-		(errors.Is(execErr, provider.ErrSteerDeclined) || errors.Is(execErr, provider.ErrSessionStopped))
-	_ = w.engine.RecordEffectOutcome(ctx, EffectOutcome{
+		(errors.Is(execErr, provider.ErrSteerDeclined) || sessionGone)
+	err := w.engine.RecordEffectOutcome(ctx, EffectOutcome{
 		EffectID:      eff.ID,
 		ThreadID:      eff.ThreadID,
 		Type:          eff.Request.Type,
 		Succeeded:     false,
 		RunID:         eff.Request.RunID,
 		MessageID:     eff.Request.MessageID,
+		RequestID:     eff.Request.RequestID,
 		SteerDeclined: steerDeclined,
+		SessionGone:   sessionGone,
 		Error:         execErr.Error(),
 		Failure:       &failure,
 	})
+	if eff.Request.Type == domain.EffectProviderTurnInterrupt {
+		if handle, live := w.engine.sessions.GetByThread(eff.ThreadID); live {
+			_ = w.engine.sessions.DetachSession(ctx, handle.SessionID())
+		}
+	}
+	return err
 }
 
 func classifyFailure(err error) domain.ProviderFailure {
@@ -507,7 +527,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		rootNodeID = *run.RootNodeID
 	}
 
-	if err := w.engine.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, pt, consumedXfrID, consumedHndID); err != nil {
+	if err := w.engine.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt, consumedXfrID, consumedHndID); err != nil {
 		return err
 	}
 
@@ -612,12 +632,6 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 	if !ok {
 		return nil
 	}
-	handle, live := w.engine.sessions.GetByThread(eff.ThreadID)
-	if !live {
-		// Session is already gone; treat interrupt as satisfied.
-		return nil
-	}
-
 	var run *domain.Run
 	if eff.Request.RunID != nil {
 		run = findRun(&proj, *eff.Request.RunID)
@@ -625,8 +639,12 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 	if run == nil {
 		run = CommandPolicy{}.ActiveRun(&proj)
 	}
-	if run == nil || domain.IsRunTerminal(run.Status) {
+	if run == nil || domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
 		return nil
+	}
+	handle, live := w.engine.sessions.GetByThread(eff.ThreadID)
+	if !live {
+		return provider.ErrSessionStopped
 	}
 
 	var pt domain.ProviderThread
@@ -662,8 +680,7 @@ func isNonRetryableInterruptError(err error) bool {
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "not active") ||
 		strings.Contains(lower, "already interrupted") ||
-		strings.Contains(lower, "already stopped") ||
-		errors.Is(err, provider.ErrSessionStopped)
+		strings.Contains(lower, "already stopped")
 }
 
 func (w *EffectWorker) handleProviderSessionDetach(ctx context.Context, eff domain.OutboxEffect) error {
@@ -737,11 +754,7 @@ func (w *EffectWorker) handleCheckpointCapture(ctx context.Context, eff domain.O
 	}
 
 	ordinal := nextCheckpointOrdinal(&proj, run)
-	var parentCPID *domain.CheckpointID
-	if prev := latestReadyCheckpoint(&proj); prev != nil {
-		id := prev.ID
-		parentCPID = &id
-	}
+	parentCPID := latestReadyCheckpointID(&proj)
 
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_cp_complete_%s", eff.ID))
 	complete := func(cp domain.Checkpoint) error {
@@ -763,19 +776,7 @@ func (w *EffectWorker) handleCheckpointCapture(ctx context.Context, eff domain.O
 	}
 
 	if w.engine.disableCheckpoints || w.engine.checkpoints == nil {
-		ord := ordinal
-		return complete(domain.Checkpoint{
-			ID:                 domain.NewCheckpointID(),
-			ThreadID:           proj.Thread.ID,
-			ScopeID:            scope.ID,
-			RunID:              eff.Request.RunID,
-			NodeID:             nodeID,
-			ParentCheckpointID: parentCPID,
-			OrdinalWithinScope: ordinal,
-			AppRunOrdinal:      &ord,
-			Status:             domain.CheckpointStatusMissing,
-			CapturedAt:         w.engine.now(),
-		})
+		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, domain.CheckpointStatusMissing, w.engine.now()))
 	}
 
 	var captured *checkpoint.Checkpoint
@@ -816,19 +817,7 @@ func (w *EffectWorker) handleCheckpointCapture(ctx context.Context, eff domain.O
 		if errors.Is(err, checkpoint.ErrNotGitRepo) {
 			status = domain.CheckpointStatusMissing
 		}
-		ord := ordinal
-		return complete(domain.Checkpoint{
-			ID:                 domain.NewCheckpointID(),
-			ThreadID:           proj.Thread.ID,
-			ScopeID:            scope.ID,
-			RunID:              eff.Request.RunID,
-			NodeID:             nodeID,
-			ParentCheckpointID: parentCPID,
-			OrdinalWithinScope: ordinal,
-			AppRunOrdinal:      &ord,
-			Status:             status,
-			CapturedAt:         w.engine.now(),
-		})
+		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, w.engine.now()))
 	}
 
 	var files []domain.CheckpointFileSummary
@@ -879,6 +868,44 @@ func (w *EffectWorker) handleCheckpointCapture(ctx context.Context, eff domain.O
 	})
 }
 
+func latestReadyCheckpointID(proj *domain.ThreadProjection) *domain.CheckpointID {
+	prev := latestReadyCheckpoint(proj)
+	if prev == nil {
+		return nil
+	}
+	return &prev.ID
+}
+
+func uncapturedCheckpoint(
+	proj *domain.ThreadProjection,
+	scope domain.CheckpointScope,
+	runID *domain.RunID,
+	status domain.CheckpointStatus,
+	now time.Time,
+) domain.Checkpoint {
+	var run *domain.Run
+	if runID != nil {
+		run = findRun(proj, *runID)
+	}
+	nodeID := scope.NodeID
+	if run != nil && run.RootNodeID != nil {
+		nodeID = *run.RootNodeID
+	}
+	ordinal := nextCheckpointOrdinal(proj, run)
+	return domain.Checkpoint{
+		ID:                 domain.NewCheckpointID(),
+		ThreadID:           proj.Thread.ID,
+		ScopeID:            scope.ID,
+		RunID:              runID,
+		NodeID:             nodeID,
+		ParentCheckpointID: latestReadyCheckpointID(proj),
+		OrdinalWithinScope: ordinal,
+		AppRunOrdinal:      &ordinal,
+		Status:             status,
+		CapturedAt:         now,
+	}
+}
+
 func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff domain.OutboxEffect) error {
 	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil {
@@ -894,7 +921,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	}
 
 	failRollback := func(msg string) error {
-		_, _ = w.engine.Dispatch(ctx, domain.CheckpointRollbackFailCommand{
+		_, err := w.engine.Dispatch(ctx, domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID)),
 				ThreadID:  eff.ThreadID,
@@ -903,7 +930,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 			RequestID: reqID,
 			Message:   msg,
 		})
-		return nil
+		return err
 	}
 
 	if eff.Request.CheckpointID == nil {

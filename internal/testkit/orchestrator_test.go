@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 )
@@ -1250,4 +1251,297 @@ func waitForSettledEffects(t *testing.T, h *ScenarioHarness, threadID domain.Thr
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) {
+	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptError(errors.New("interrupt rejected")))
+	h := NewScenarioHarness(t, WithAdapters(stubborn), WithDisableCheckpoints(true))
+	tid := h.CreateThread("Stubborn", onInstance(stubborn)).Thread.ID
+	stubborn.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+
+	stuck := h.Send(tid, "Run forever")
+	waitForRunningRun(h, tid, *stuck.RunID)
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
+		RunID:       *stuck.RunID,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	if run := h.WaitForRun(tid, *stuck.RunID); run.Status != domain.RunStatusInterrupted {
+		t.Fatalf("expected the run to settle as interrupted, got %s", run.Status)
+	}
+
+	next := h.Send(tid, "Try again")
+	if run := h.WaitForRun(tid, *next.RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the next turn to complete on a new session, got %s", run.Status)
+	}
+	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	before, after := activeAttempt(proj, *stuck.RunID), activeAttempt(proj, *next.RunID)
+	if before.ProviderSessionID == nil || after.ProviderSessionID == nil || *before.ProviderSessionID == *after.ProviderSessionID {
+		t.Fatalf("expected the stubborn session to be replaced, before=%v after=%v", before.ProviderSessionID, after.ProviderSessionID)
+	}
+}
+
+func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		respondErr  error
+		runSurvives bool
+	}{
+		{name: "session still live", respondErr: errors.New("pipe is full"), runSurvives: true},
+		{name: "session gone", respondErr: provider.ErrSessionStopped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lossy := mock.New(mock.WithInstanceID("lossy"), mock.WithRespondError(tc.respondErr))
+			h := NewScenarioHarness(t, WithAdapters(lossy), WithDisableCheckpoints(true))
+			tid := h.CreateThread("Lossy answers", onInstance(lossy)).Thread.ID
+			requestID := domain.NewRuntimeRequestID()
+			lossy.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{RequestID: requestID, Kind: domain.RequestKindCommand, Prompt: "Run it?"}})
+
+			sent := h.Send(tid, "Do it")
+			h.WaitFor(tid, "pending approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+			accept := domain.ApprovalAccept
+			if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRuntimeRequestRespond},
+				RequestID:   requestID,
+				Decision:    &accept,
+			}); err != nil {
+				t.Fatalf("RespondRuntimeRequest: %v", err)
+			}
+
+			waitForSettledEffects(t, h, tid)
+			proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+			if !hasErrorItem(proj, *sent.RunID, "Answer delivery not confirmed") {
+				t.Fatalf("expected the lost answer to be reported, items=%+v", proj.TurnItems)
+			}
+			if status := proj.RuntimeRequests[0].Status; status == domain.RuntimeRequestPending {
+				t.Fatalf("an unconfirmed answer must not be asked again, request is %s", status)
+			}
+			run := runByID(proj, *sent.RunID)
+			if tc.runSurvives != domain.IsRunActive(run.Status) {
+				t.Fatalf("run survives=%v expected, run is %s", tc.runSurvives, run.Status)
+			}
+		})
+	}
+}
+
+func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T) {
+	h := NewScenarioHarness(t)
+	tid := h.CreateThread("Unwritable checkpoints").Thread.ID
+
+	allowCheckpoints := rejectEvents(t, h, "reject_checkpoints",
+		`NEW.event_type = 'checkpoint.captured' AND NEW.payload_json LIKE '%"status":"ready"%'`)
+	first := h.Send(tid, "First change")
+	if run := h.WaitForRun(tid, *first.RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the run to complete without a checkpoint, got %s", run.Status)
+	}
+	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	if len(proj.Checkpoints) != 1 || proj.Checkpoints[0].Status != domain.CheckpointStatusError {
+		t.Fatalf("expected one checkpoint recording the failure, got %+v", proj.Checkpoints)
+	}
+	allowCheckpoints()
+
+	second := h.Send(tid, "Second change")
+	h.WaitForRun(tid, *second.RunID)
+	third := h.Send(tid, "Third change")
+	h.WaitForRun(tid, *third.RunID)
+	proj, _, _ = h.Engine.GetThreadProjection(context.Background(), tid)
+	var target domain.Checkpoint
+	for _, cp := range proj.Checkpoints {
+		if cp.Status == domain.CheckpointStatusReady && cp.RunID != nil && *cp.RunID == *second.RunID {
+			target = cp
+		}
+	}
+	rejectEvents(t, h, "reject_rollbacks", `NEW.event_type = 'checkpoint.rollback-completed'`)
+	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+		ScopeID:      target.ScopeID,
+		CheckpointID: target.ID,
+		RestoreFiles: true,
+	}); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	h.WaitFor(tid, "rollback request settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+}
+
+func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Replaced session").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	sent := h.Send(tid, "Keep working")
+	attempt := activeAttempt(waitForRunningRun(h, tid, *sent.RunID), *sent.RunID)
+	if attempt.ProviderSessionID == nil {
+		t.Fatalf("expected the attempt to record its provider session: %+v", attempt)
+	}
+	ingest := func(ev provider.ProviderEvent) domain.Run {
+		t.Helper()
+		ev.ThreadID = tid
+		if err := h.Engine.IngestProviderEvent(context.Background(), ev); err != nil {
+			t.Fatalf("ingest %s: %v", ev.Type, err)
+		}
+		proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+		return runByID(proj, *sent.RunID)
+	}
+
+	replacedAttempt := domain.NewRunAttemptID()
+	run := ingest(provider.ProviderEvent{
+		Type:           provider.EventTurnTerminal,
+		RunID:          sent.RunID,
+		TerminalStatus: domain.RunStatusInterrupted,
+		ProviderTurn: &domain.ProviderTurn{
+			ID:               domain.NewProviderTurnID(),
+			ProviderThreadID: attempt.ProviderThreadID,
+			NodeID:           attempt.RootNodeID,
+			RunAttemptID:     &replacedAttempt,
+			Status:           domain.ProviderTurnInterrupted,
+		},
+	})
+	if run.Status != domain.RunStatusRunning {
+		t.Fatalf("a replaced attempt's turn settled the run: %s", run.Status)
+	}
+	run = ingest(provider.ProviderEvent{Type: provider.EventSessionExited, ProviderSessionID: domain.NewProviderSessionID()})
+	if run.Status != domain.RunStatusRunning {
+		t.Fatalf("another session's exit settled the run: %s", run.Status)
+	}
+	run = ingest(provider.ProviderEvent{Type: provider.EventSessionExited, ProviderSessionID: *attempt.ProviderSessionID})
+	if run.Status != domain.RunStatusFailed {
+		t.Fatalf("the run's own session exit must fail it, got %s", run.Status)
+	}
+}
+
+func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	source := h.CreateThread("Source").Thread.ID
+	first := h.Send(source, "Investigate")
+	h.WaitForRun(source, *first.RunID)
+	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: source, Type: domain.CmdThreadFork},
+		SourceThreadID: source,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+	})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+
+	exitCode := 7
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{SimulateExitCode: &exitCode})
+	forked := h.Send(fork.TargetThreadID, "Continue in the fork")
+	waitForRunningRun(h, fork.TargetThreadID, *forked.RunID)
+	crashing := h.Send(source, "Crash the shared process")
+
+	if run := h.WaitForRun(source, *crashing.RunID); run.Status != domain.RunStatusFailed {
+		t.Fatalf("expected the source run to fail, got %s", run.Status)
+	}
+	if run := h.WaitForRun(fork.TargetThreadID, *forked.RunID); run.Status != domain.RunStatusFailed {
+		t.Fatalf("expected the fork's run on the same process to fail, got %s", run.Status)
+	}
+}
+
+func TestScenario8_SessionThatClosesWithoutAnExitFailsItsRun(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Silent exit").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{DropSession: true})
+	sent := h.Send(tid, "Vanish")
+	if run := h.WaitForRun(tid, *sent.RunID); run.Status != domain.RunStatusFailed {
+		t.Fatalf("expected the run to fail, got %s", run.Status)
+	}
+}
+
+func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Unwritable events").Thread.ID
+	rejectEvents(t, h, "reject_reasoning", `NEW.payload_json LIKE '%unpersistable%'`)
+	h.Mock.EnqueueScript(mock.TurnScript{ReasoningDeltas: []string{"unpersistable"}, WaitForInterrupt: true})
+	sent := h.Send(tid, "Think")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := h.Engine.WaitForRun(ctx, tid, *sent.RunID); !errors.Is(err, orchestrator.ErrPersistence) {
+		t.Fatalf("expected ErrPersistence, got %v", err)
+	}
+}
+
+func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Delete while busy").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	running := h.Send(tid, "Long task")
+	waitForRunningRun(h, tid, *running.RunID)
+	queued := h.Send(tid, "Afterwards", func(c *domain.MessageDispatchCommand) { c.ExplicitQueue = true })
+
+	deleteThreadAndSettle(t, h, tid)
+
+	proj, _, err := h.Engine.GetThreadProjection(context.Background(), tid)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	if got := runByID(proj, *running.RunID).Status; got != domain.RunStatusInterrupted {
+		t.Fatalf("expected the active run to be interrupted, got %s", got)
+	}
+	if got := runByID(proj, *queued.RunID).Status; got != domain.RunStatusCancelled {
+		t.Fatalf("expected the queued run to be cancelled, got %s", got)
+	}
+	if len(h.Mock.StartCalls()) != 1 {
+		t.Fatalf("a deleted thread must not start queued work, starts=%d", len(h.Mock.StartCalls()))
+	}
+}
+
+func onInstance(adapter *mock.Adapter) func(*orchestrator.CreateThreadInput) {
+	return func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"}
+	}
+}
+
+func runByID(proj domain.ThreadProjection, runID domain.RunID) domain.Run {
+	for _, run := range proj.Runs {
+		if run.ID == runID {
+			return run
+		}
+	}
+	return domain.Run{}
+}
+
+func activeAttempt(proj domain.ThreadProjection, runID domain.RunID) domain.RunAttempt {
+	active := runByID(proj, runID).ActiveAttemptID
+	for _, attempt := range proj.Attempts {
+		if active != nil && attempt.ID == *active {
+			return attempt
+		}
+	}
+	return domain.RunAttempt{}
+}
+
+func waitForRunningRun(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) domain.ThreadProjection {
+	h.T.Helper()
+	return h.WaitFor(threadID, "run is running", func(p domain.ThreadProjection) bool {
+		return runByID(p, runID).Status == domain.RunStatusRunning && activeAttempt(p, runID).ProviderThreadID != ""
+	})
+}
+
+func hasErrorItem(proj domain.ThreadProjection, runID domain.RunID, message string) bool {
+	for _, item := range proj.TurnItems {
+		if item.Type == domain.TurnItemError && item.RunID != nil && *item.RunID == runID &&
+			item.Failure != nil && strings.Contains(item.Failure.Message, message) {
+			return true
+		}
+	}
+	return false
+}
+
+func rejectEvents(t *testing.T, h *ScenarioHarness, trigger, condition string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := db.ExecContext(context.Background(), statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	exec("CREATE TRIGGER " + trigger + " BEFORE INSERT ON events WHEN " + condition +
+		" BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+	return func() { t.Helper(); exec("DROP TRIGGER " + trigger) }
 }

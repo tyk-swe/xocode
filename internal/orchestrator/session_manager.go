@@ -3,10 +3,18 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+const (
+	maxIngestAttempts = 3
+	ingestRetryDelay  = 50 * time.Millisecond
 )
 
 type managedSession struct {
@@ -141,26 +149,68 @@ func (m *SessionManager) EnsureSession(
 
 func (m *SessionManager) pumpEvents(defaultThreadID domain.ThreadID, ms *managedSession) {
 	defer m.pumpWG.Done()
-	eventsCh := ms.handle.Events()
-	for ev := range eventsCh {
+	exited := false
+	for ev := range ms.handle.Events() {
 		if ev.ThreadID == "" {
 			ev.ThreadID = defaultThreadID
 		}
 		if ev.ProviderSessionID == "" {
 			ev.ProviderSessionID = ms.handle.SessionID()
 		}
-		// Always ingest using a background-derived context that respects engine shutdown
-		// so terminal/exit events can finish persisting.
-		ingestCtx := m.engine.engineContext()
-		if ingestCtx.Err() != nil {
+		if ev.Type != provider.EventSessionExited {
+			m.ingest(ev)
 			continue
 		}
-		_ = m.engine.IngestProviderEvent(ingestCtx, ev)
-		if ev.Type == provider.EventSessionExited {
-			m.markClosed(ms)
-		}
+		exited = true
+		m.deliverExit(ms, ev)
+		m.markClosed(ms)
+	}
+	if !exited {
+		m.deliverExit(ms, provider.ProviderEvent{
+			Type:              provider.EventSessionExited,
+			Driver:            ms.handle.Driver(),
+			ProviderSessionID: ms.handle.SessionID(),
+			ThreadID:          defaultThreadID,
+		})
 	}
 	m.markClosed(ms)
+}
+
+func (m *SessionManager) deliverExit(ms *managedSession, ev provider.ProviderEvent) {
+	m.mu.RLock()
+	sharers := slices.Collect(maps.Keys(ms.refThreads))
+	m.mu.RUnlock()
+
+	m.ingest(ev)
+	for _, threadID := range sharers {
+		if threadID == ev.ThreadID {
+			continue
+		}
+		shared := ev
+		shared.ThreadID = threadID
+		shared.RunID = nil
+		shared.ProviderThreadID = nil
+		shared.ProviderTurnID = nil
+		m.ingest(shared)
+	}
+}
+
+func (m *SessionManager) ingest(ev provider.ProviderEvent) {
+	ctx := m.engine.engineContext()
+	for attempt := 1; ctx.Err() == nil; attempt++ {
+		err := m.engine.IngestProviderEvent(ctx, ev)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if attempt == maxIngestAttempts {
+			m.engine.recordPersistenceFailure(fmt.Errorf("ingest %s for thread %s: %w", ev.Type, ev.ThreadID, err))
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Duration(attempt) * ingestRetryDelay):
+		}
+	}
 }
 
 func (m *SessionManager) markClosed(ms *managedSession) {

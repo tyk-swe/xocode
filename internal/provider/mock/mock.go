@@ -57,6 +57,7 @@ type TurnScript struct {
 	FailWith         *domain.ProviderFailure
 	SimulateExitCode *int
 	DropPromptOnFail bool
+	DropSession      bool
 }
 
 // RecordedResponse captures a runtime-request response received by a mock session.
@@ -86,6 +87,9 @@ type Adapter struct {
 	responses  []RecordedResponse
 	forks      []provider.ForkThreadInput
 	rollbacks  []provider.RollbackThreadInput
+
+	respondErr   error
+	interruptErr error
 }
 
 // DefaultCapabilities returns full Orchestrator V2 capabilities for the mock adapter.
@@ -220,6 +224,14 @@ func WithDefaultScript(script TurnScript) Option {
 
 func WithScripts(scripts ...TurnScript) Option {
 	return func(a *Adapter) { a.scripts = append(a.scripts, scripts...) }
+}
+
+func WithRespondError(err error) Option {
+	return func(a *Adapter) { a.respondErr = err }
+}
+
+func WithInterruptError(err error) Option {
+	return func(a *Adapter) { a.interruptErr = err }
 }
 
 func WithProbeResult(res provider.ProbeResult) Option {
@@ -371,6 +383,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		steerCh:         make(map[domain.ProviderTurnID]chan provider.SteerTurnInput),
 		done:            make(chan struct{}),
 		eventsClosed:    make(chan struct{}),
+		threadID:        input.ThreadID,
 	}
 
 	a.mu.Lock()
@@ -442,7 +455,9 @@ type Session struct {
 	pendingReqs     map[domain.RuntimeRequestID]chan provider.RespondToRequestInput
 	interruptCh     map[domain.ProviderTurnID]chan struct{}
 	steerCh         map[domain.ProviderTurnID]chan provider.SteerTurnInput
+	threadID        domain.ThreadID
 	closed          atomic.Bool
+	exitReported    atomic.Bool
 	closeOnce       sync.Once
 	done            chan struct{}
 	eventsClosed    chan struct{}
@@ -684,8 +699,14 @@ func (s *Session) runTurn(
 	}
 
 	// Optional abrupt process exit simulation (crash / unexpected exit).
+	if script.DropSession {
+		s.exitReported.Store(true)
+		s.closeInternal()
+		return
+	}
 	if script.SimulateExitCode != nil {
 		code := *script.SimulateExitCode
+		s.exitReported.Store(true)
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventSessionExited,
 			Driver:            s.adapter.driver,
@@ -1223,7 +1244,11 @@ func (s *Session) InterruptTurn(_ context.Context, input provider.InterruptTurnI
 	}
 	s.adapter.mu.Lock()
 	s.adapter.interrupts = append(s.adapter.interrupts, input)
+	interruptErr := s.adapter.interruptErr
 	s.adapter.mu.Unlock()
+	if interruptErr != nil {
+		return interruptErr
+	}
 
 	s.mu.Lock()
 	ch, ok := s.interruptCh[input.ProviderTurnID]
@@ -1245,7 +1270,11 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 		Feedback:  input.Feedback,
 		Answers:   input.Answers,
 	})
+	respondErr := s.adapter.respondErr
 	s.adapter.mu.Unlock()
+	if respondErr != nil {
+		return respondErr
+	}
 
 	s.mu.Lock()
 	ch, ok := s.pendingReqs[input.RequestID]
@@ -1361,6 +1390,19 @@ func (s *Session) beginShutdown() {
 		go func() {
 			s.wg.Wait()
 			s.emitMu.Lock()
+			if s.exitReported.CompareAndSwap(false, true) {
+				select {
+				case s.events <- provider.ProviderEvent{
+					Type:              provider.EventSessionExited,
+					Driver:            s.adapter.driver,
+					ProviderSessionID: s.providerSession.ID,
+					ThreadID:          s.threadID,
+					Reason:            "mock session closed",
+					Timestamp:         time.Now().UTC(),
+				}:
+				default:
+				}
+			}
 			close(s.events)
 			s.emitMu.Unlock()
 			close(s.eventsClosed)

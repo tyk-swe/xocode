@@ -21,6 +21,7 @@ var (
 	ErrRollbackNotAllowed     = errors.New("orchestrator: rollback not allowed")
 	ErrThreadDeleted          = errors.New("orchestrator: thread is deleted")
 	ErrEngineClosed           = errors.New("orchestrator: engine is closed")
+	ErrPersistence            = errors.New("orchestrator: could not persist engine state")
 )
 
 // PolicyError describes a pure CommandPolicy rejection with capability diagnostic context.

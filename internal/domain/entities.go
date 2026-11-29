@@ -340,6 +340,7 @@ type RunAttempt struct {
 	RootNodeID         NodeID             `json:"rootNodeId"`
 	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId"`
 	ProviderThreadID   ProviderThreadID   `json:"providerThreadId"`
+	ProviderSessionID  *ProviderSessionID `json:"providerSessionId,omitempty"`
 	ProviderTurnID     *ProviderTurnID    `json:"providerTurnId,omitempty"`
 	NativeThreadID     string             `json:"nativeThreadId,omitempty"`
 	Reason             RunAttemptReason   `json:"reason"`
