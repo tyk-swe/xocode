@@ -49,13 +49,15 @@ type CreateThreadInput struct {
 	Branch          string
 	BaseRef         string
 	InitialMessage  string
+	AttachmentPaths []string
 }
 
 // SendMessageInput dispatches a user message to a thread.
 type SendMessageInput struct {
-	ThreadID     domain.ThreadID
-	Text         string
-	DispatchMode domain.DispatchModeType
+	ThreadID        domain.ThreadID
+	Text            string
+	AttachmentPaths []string
+	DispatchMode    domain.DispatchModeType
 }
 
 // ForkThreadInput forks an existing thread from a specific point.
@@ -92,11 +94,11 @@ type AnswerWorkflowAskInput struct {
 }
 
 type EditQueuedRunInput struct {
-	ThreadID       domain.ThreadID
-	RunID          domain.RunID
-	Text           string
-	ModelSelection *domain.ModelSelection
-	Attachments    []domain.ChatAttachment
+	ThreadID        domain.ThreadID
+	RunID           domain.RunID
+	Text            string
+	ModelSelection  *domain.ModelSelection
+	AttachmentPaths []string
 }
 
 // Backend decouples the Bubble Tea UI from the concrete orchestrator, workflow,

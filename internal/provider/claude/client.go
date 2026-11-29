@@ -285,8 +285,8 @@ func (c *Client) WriteFrame(v any) error {
 }
 
 // SendUserMessage sends a user prompt NDJSON message to Claude CLI stdin.
-func (c *Client) SendUserMessage(sessionID, text string, context ...string) error {
-	return c.WriteFrame(NewUserPromptFrame(sessionID, text, context...))
+func (c *Client) SendUserMessage(sessionID string, body OutgoingMessageBody) error {
+	return c.WriteFrame(NewUserPromptFrame(sessionID, body))
 }
 
 // SendControlRequest sends a control_request and awaits its matching control_response.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/gofrs/flock"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -125,6 +126,7 @@ type App struct {
 	store       *store.Store
 	checkpoints *checkpoint.Store
 	registry    *provider.Registry
+	attachments attachment.Store
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
@@ -222,6 +224,12 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	cpStore := checkpoint.NewStore()
 	disableCP := oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled()
 
+	attachments, err := attachment.New(cfg.HomeDir)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
 	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{
 		Store:              st,
 		Registry:           reg,
@@ -231,6 +239,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		DisableCheckpoints: disableCP,
 		MaxHandoffChars:    oc.maxHandoffChars,
 		Clock:              oc.clock,
+		Attachments:        attachments,
 	})
 	if err != nil {
 		_ = st.Close()
@@ -251,6 +260,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 
 	a := &App{
+		attachments: attachments,
 		cfg:         cfg,
 		store:       st,
 		checkpoints: cpStore,

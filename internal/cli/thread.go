@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -52,6 +54,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		branchFlag      string
 		baseBranchFlag  string
 		titleFlag       string
+		attachFlags     []string
 	)
 
 	cmd := &cobra.Command{
@@ -99,7 +102,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 
 			prompt := strings.TrimSpace(strings.Join(args, " "))
 			var initMsg *domain.InitialMessageInput
-			if prompt != "" {
+			if prompt != "" || len(attachFlags) > 0 {
 				initMsg = &domain.InitialMessageInput{
 					MessageID: domain.NewMessageID(),
 					Text:      prompt,
@@ -110,20 +113,29 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if title == "" && prompt != "" {
 				title = truncateText(prompt, 60)
 			}
+			if title == "" && len(attachFlags) > 0 {
+				title = truncateText(filepath.Base(attachFlags[0]), 60)
+			}
 
-			proj, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
-				CommandID:       domain.NewCommandID(),
-				ProjectID:       project.ID,
-				Title:           title,
-				ModelSelection:  modelSel,
-				RuntimeMode:     runtimeMode,
-				InteractionMode: interactionMode,
-				CreateWorktree:  useWorktree,
-				Branch:          branchFlag,
-				BaseBranch:      baseBranchFlag,
-				CreatedBy:       domain.ActorUser,
-				CreationSource:  domain.CreationSourceCLI,
-				InitialMessage:  initMsg,
+			commandID := domain.NewCommandID()
+			proj, err := app.Attaching(ctx, a, commandID, attachFlags, func(attachments []domain.ChatAttachment) (domain.ThreadProjection, error) {
+				if initMsg != nil {
+					initMsg.Attachments = attachments
+				}
+				return a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+					CommandID:       commandID,
+					ProjectID:       project.ID,
+					Title:           title,
+					ModelSelection:  modelSel,
+					RuntimeMode:     runtimeMode,
+					InteractionMode: interactionMode,
+					CreateWorktree:  useWorktree,
+					Branch:          branchFlag,
+					BaseBranch:      baseBranchFlag,
+					CreatedBy:       domain.ActorUser,
+					CreationSource:  domain.CreationSourceCLI,
+					InitialMessage:  initMsg,
+				})
 			})
 			if err != nil {
 				return err
@@ -178,6 +190,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
 	cmd.Flags().Bool("wait", false, "Has no effect, start always waits for the initial turn")
+	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
 	return cmd
 }
 
@@ -203,17 +216,18 @@ func printThreadCreated(out io.Writer, proj domain.ThreadProjection) {
 
 func newThreadSendCmd(st *rootState) *cobra.Command {
 	var (
-		modelFlag  string
-		effortFlag string
-		fastFlag   bool
-		steerFlag  bool
-		queueFlag  bool
+		modelFlag   string
+		effortFlag  string
+		fastFlag    bool
+		steerFlag   bool
+		queueFlag   bool
+		attachFlags []string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "send <thread-id> <message>",
+		Use:   "send <thread-id> [message]",
 		Short: "Send a message to an existing thread",
-		Args:  cobra.MinimumNArgs(2),
+		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			effort, err := normalizeEffortFlag(effortFlag)
 			if err != nil {
@@ -229,8 +243,8 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 
 			threadID := domain.ThreadID(args[0])
 			text := strings.TrimSpace(strings.Join(args[1:], " "))
-			if text == "" {
-				return fmt.Errorf("message must not be empty")
+			if text == "" && len(attachFlags) == 0 {
+				return fmt.Errorf("message must not be empty without attachments")
 			}
 
 			var modelSelOverride *domain.ModelSelection
@@ -276,20 +290,24 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				explicitQueue = true
 			}
 
-			res, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
-				BaseCommand: domain.BaseCommand{
-					CommandID: domain.NewCommandID(),
-					ThreadID:  threadID,
-					Type:      domain.CmdMessageDispatch,
-				},
-				MessageID:      domain.NewMessageID(),
-				Text:           text,
-				ModelSelection: modelSelOverride,
-				DispatchMode:   domain.DispatchMode{Type: modeType},
-				DeliveryIntent: deliveryIntent,
-				ExplicitQueue:  explicitQueue,
-				CreatedBy:      domain.ActorUser,
-				CreationSource: domain.CreationSourceCLI,
+			commandID := domain.NewCommandID()
+			res, err := app.Attaching(ctx, a, commandID, attachFlags, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
+				return a.SendMessage(ctx, domain.MessageDispatchCommand{
+					BaseCommand: domain.BaseCommand{
+						CommandID: commandID,
+						ThreadID:  threadID,
+						Type:      domain.CmdMessageDispatch,
+					},
+					MessageID:      domain.NewMessageID(),
+					Text:           text,
+					Attachments:    attachments,
+					ModelSelection: modelSelOverride,
+					DispatchMode:   domain.DispatchMode{Type: modeType},
+					DeliveryIntent: deliveryIntent,
+					ExplicitQueue:  explicitQueue,
+					CreatedBy:      domain.ActorUser,
+					CreationSource: domain.CreationSourceCLI,
+				})
 			})
 			if err != nil {
 				return err
@@ -341,6 +359,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
 	cmd.Flags().Bool("wait", false, "Has no effect, send always waits for the resulting run")
+	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	return cmd
 }
 
@@ -524,6 +543,9 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "\nMessages (%d):\n", len(proj.Messages))
 				for _, m := range proj.Messages {
 					fmt.Fprintf(out, "  [%s] %s\n", m.Role, m.Text)
+					for _, attachment := range m.Attachments {
+						fmt.Fprintf(out, "    attached %s %q at %s\n", attachment.Kind, attachment.Name, attachment.Path)
+					}
 				}
 			}
 			return nil

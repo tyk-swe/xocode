@@ -221,7 +221,8 @@ func BuildHandoffThroughRun(
 		fromPTIDs = append(fromPTIDs, *ptID)
 	}
 
-	entries := inheritedEntries(proj)
+	inherited := inheritedHandoffs(proj)
+	entries := historyEntries(inherited)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
 	// Prefer TurnItems because they preserve chronological ordering across messages, tools, plans, and checkpoints.
@@ -254,7 +255,8 @@ func BuildHandoffThroughRun(
 		if _, dup := seenMessageIDs[m.ID]; dup {
 			continue
 		}
-		if strings.TrimSpace(m.Text) == "" {
+		text := withAttachmentNotes(m.Text, m.Attachments)
+		if strings.TrimSpace(text) == "" {
 			continue
 		}
 		runOrdinal := 0
@@ -278,7 +280,7 @@ func BuildHandoffThroughRun(
 		entries = append(entries, historyEntry{
 			msg: domain.HistoricalMessage{
 				Role:      m.Role,
-				Text:      m.Text,
+				Text:      text,
 				RunStatus: runStatus,
 				ThreadID:  proj.Thread.ID,
 				RunID:     m.RunID,
@@ -286,7 +288,7 @@ func BuildHandoffThroughRun(
 				Status:    domain.TurnItemStatusCompleted,
 				Kind:      kind,
 			},
-			line:       historyLine(kind, m.Text),
+			line:       historyLine(kind, text),
 			runOrdinal: runOrdinal,
 		})
 	}
@@ -418,6 +420,7 @@ func BuildHandoffThroughRun(
 		Strategy:              domain.HandoffFullThreadSummary,
 		Status:                domain.ContextHandoffReady,
 		SummaryText:           summary,
+		Attachments:           carriedAttachments(proj, visibleRuns, inherited),
 		History: &domain.ContextHandoffHistory{
 			Messages:       histMessages,
 			Coverage:       coverage,
@@ -461,7 +464,7 @@ func buildHistoryEntryFromTurnItem(
 
 	switch item.Type {
 	case domain.TurnItemUserMessage:
-		text = strings.TrimSpace(item.Text)
+		text = strings.TrimSpace(withAttachmentNotes(item.Text, item.Attachments))
 		if text == "" {
 			return zero, false
 		}
@@ -541,23 +544,61 @@ func buildHistoryEntryFromTurnItem(
 	}, true
 }
 
-func inheritedEntries(proj *domain.ThreadProjection) []historyEntry {
+func withAttachmentNotes(text string, attachments []domain.ChatAttachment) string {
+	lines := []string{strings.TrimSpace(text)}
+	for _, attachment := range attachments {
+		lines = append(lines, provider.AttachmentNote(attachment))
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func carriedAttachments(
+	proj *domain.ThreadProjection,
+	visibleRuns map[domain.RunID]domain.Run,
+	inherited []domain.ContextHandoff,
+) []domain.ChatAttachment {
+	var attachments []domain.ChatAttachment
+	for _, handoff := range inherited {
+		attachments = append(attachments, handoff.Attachments...)
+	}
+	for _, message := range proj.Messages {
+		if message.RunID != nil && *message.RunID != "" {
+			if _, visible := visibleRuns[*message.RunID]; !visible {
+				continue
+			}
+		}
+		attachments = append(attachments, message.Attachments...)
+	}
+	return attachments
+}
+
+func historyEntries(handoffs []domain.ContextHandoff) []historyEntry {
 	var entries []historyEntry
+	for _, handoff := range handoffs {
+		if handoff.History == nil {
+			continue
+		}
+		for _, message := range handoff.History.Messages {
+			entries = append(entries, historyEntry{msg: message, line: historyLine(message.Kind, message.Text)})
+		}
+	}
+	return entries
+}
+
+func inheritedHandoffs(proj *domain.ThreadProjection) []domain.ContextHandoff {
+	var handoffs []domain.ContextHandoff
 	for _, transfer := range proj.ContextTransfers {
 		if transfer.Type != domain.ContextTransferFork || transfer.TargetThreadID != proj.Thread.ID ||
 			transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
 			continue
 		}
 		for _, inherited := range proj.ContextHandoffs {
-			if inherited.ID != *transfer.Resolution.ContextHandoffID || inherited.History == nil {
-				continue
-			}
-			for _, message := range inherited.History.Messages {
-				entries = append(entries, historyEntry{msg: message, line: historyLine(message.Kind, message.Text)})
+			if inherited.ID == *transfer.Resolution.ContextHandoffID {
+				handoffs = append(handoffs, inherited)
 			}
 		}
 	}
-	return entries
+	return handoffs
 }
 
 func historyLine(kind domain.TurnItemType, text string) string {

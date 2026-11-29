@@ -241,6 +241,7 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 		InteractionMode: m.draft.InteractionMode,
 		UseWorktree:     m.draft.UseWorktree,
 		InitialMessage:  text,
+		AttachmentPaths: draft.Files(),
 	}
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef

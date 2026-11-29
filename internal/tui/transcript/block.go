@@ -23,10 +23,11 @@ type Entry struct {
 type Block interface{ block() }
 
 type User struct {
-	Text string
-	Tag  string
-	Mode domain.InteractionMode
-	Turn int
+	Text        string
+	Attachments []string
+	Tag         string
+	Mode        domain.InteractionMode
+	Turn        int
 }
 
 type Reply struct{ Text string }

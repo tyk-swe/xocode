@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
@@ -2789,4 +2790,61 @@ func nativeID(start provider.StartTurnInput) string {
 		return ""
 	}
 	return start.ProviderThread.NativeThreadRef.NativeID
+}
+
+func TestScenario9_AttachmentsLastAsLongAsAThreadThatRefersToThem(t *testing.T) {
+	files, err := attachment.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := mock.New(mock.WithInstanceID("elsewhere"), mock.WithDriver(domain.DriverCodex))
+	h := NewScenarioHarness(t, WithAdapters(other), WithEngineConfig(func(cfg *orchestrator.EngineConfig) {
+		cfg.Attachments = files
+	}))
+	original := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(original, []byte("stack trace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imported, err := files.Import([]string{original, original})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, private := imported[0], imported[1]
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	source := h.CreateThread("source", func(in *orchestrator.CreateThreadInput) {
+		in.InitialMessage = &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Attachments: []domain.ChatAttachment{shared}}
+	})
+	if len(source.Runs) != 1 {
+		t.Fatalf("a prompt made only of attachments started %d runs", len(source.Runs))
+	}
+	h.WaitForRun(source.Thread.ID, source.Runs[0].ID)
+
+	fork := forkLatest(h, source.Thread.ID)
+	switchTo(h, fork, other)
+	h.WaitForRun(fork, *h.Send(fork, "carry on").RunID)
+	starts := other.StartCalls()
+	if len(starts) != 1 || !strings.Contains(contextOf(starts[0]), shared.Path) {
+		t.Fatalf("the handoff did not tell the next provider where the attachment is: %+v", starts)
+	}
+
+	late := h.Send(source.Thread.ID, "and this", func(cmd *domain.MessageDispatchCommand) {
+		cmd.Attachments = []domain.ChatAttachment{private}
+	})
+	h.WaitForRun(source.Thread.ID, *late.RunID)
+
+	deleteThreadAndSettle(t, h, source.Thread.ID)
+	if !exists(shared.Path) {
+		t.Fatal("deleting the source removed an attachment the fork still refers to")
+	}
+	if exists(private.Path) {
+		t.Fatal("an attachment only the deleted thread referred to was left behind")
+	}
+	deleteThreadAndSettle(t, h, fork)
+	if exists(shared.Path) {
+		t.Fatal("the attachment outlived every thread that referred to it")
+	}
 }

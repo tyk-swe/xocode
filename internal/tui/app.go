@@ -683,9 +683,10 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			runID := m.editingQueuedRunID
 			m.editingQueuedRunID = ""
 			return m, m.editQueuedRunCmd(EditQueuedRunInput{
-				ThreadID: m.activeThreadID,
-				RunID:    runID,
-				Text:     text,
+				ThreadID:        m.activeThreadID,
+				RunID:           runID,
+				Text:            text,
+				AttachmentPaths: draft.Files(),
 			}, restore{draft: draft})
 		}
 
@@ -851,9 +852,10 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 		}
 	}
 	return m, m.sendMessageCmd(SendMessageInput{
-		ThreadID:     m.activeThreadID,
-		Text:         strings.TrimSpace(draft.Text()),
-		DispatchMode: mode,
+		ThreadID:        m.activeThreadID,
+		Text:            strings.TrimSpace(draft.Text()),
+		AttachmentPaths: draft.Files(),
+		DispatchMode:    mode,
 	}, restore{draft: draft})
 }
 

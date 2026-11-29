@@ -598,6 +598,29 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "attachments":
+				sendResult(id, map[string]any{"turn": map[string]any{"id": nativeTurnID, "status": "inProgress"}})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress"},
+				})
+				steerReq := readMsg()
+				if steerReq == nil || steerReq.Method != "turn/steer" {
+					os.Exit(1)
+				}
+				var sp TurnSteerParams
+				_ = json.Unmarshal(steerReq.Params, &sp)
+				sendResult(*steerReq.ID, map[string]any{"turnId": nativeTurnID})
+				report, _ := json.Marshal([][]UserInputItem{p.Input, sp.Input})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_att", "type": "agentMessage", "text": string(report)},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
 			case "crash_mid_turn":
 				nowSec := time.Now().Unix()
 				sendResult(id, map[string]any{
@@ -1710,5 +1733,65 @@ func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
 		if m.ID == "gpt-6-sol" && !m.IsLegacy {
 			t.Fatalf("non-default legacy Codex model must be marked legacy: %+v", m)
 		}
+	}
+}
+
+func TestAttachmentsReachTurnsAndSteers(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "attachments")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	image := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: "/attached/shot.png", MimeType: "image/png"}
+	file := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: "/attached/notes.txt"}
+	input := makeCodexTurnInput(threadID, pt, "look", policy, "")
+	input.Message.Attachments = []domain.ChatAttachment{image, file}
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	var turnID domain.ProviderTurnID
+	for turnID == "" {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventTurnStarted && ev.ProviderTurnID != nil {
+				turnID = *ev.ProviderTurnID
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the turn to start")
+		}
+	}
+	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
+		ThreadID:       threadID,
+		RunID:          input.RunID,
+		ProviderThread: pt,
+		ProviderTurnID: turnID,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Attachments: []domain.ChatAttachment{image}},
+	}); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+
+	report, _, _ := finishCodexTurn(t, sess, domain.ApprovalDecline)
+	var sent [][]UserInputItem
+	if err := json.Unmarshal([]byte(report), &sent); err != nil || len(sent) != 2 {
+		t.Fatalf("decode %q: %v", report, err)
+	}
+	started, steered := sent[0], sent[1]
+	if len(started) != 2 || started[1].Type != "localImage" || started[1].Path != image.Path {
+		t.Fatalf("the turn should send the image by path, got %+v", started)
+	}
+	if !strings.Contains(started[0].Text, provider.AttachmentNote(file)) || !strings.Contains(started[0].Text, "look") || strings.Contains(started[0].Text, image.Path) {
+		t.Fatalf("the turn text should name only the other file, got %q", started[0].Text)
+	}
+	if len(steered) != 1 || steered[0].Type != "localImage" || steered[0].Path != image.Path {
+		t.Fatalf("an image-only steer should send just the image, got %+v", steered)
 	}
 }

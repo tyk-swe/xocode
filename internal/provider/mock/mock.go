@@ -127,6 +127,7 @@ func DefaultCapabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
 			TerminalStatusQuality:              domain.TerminalStatusStrong,

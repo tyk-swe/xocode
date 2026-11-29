@@ -3,6 +3,7 @@ package claude
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -540,6 +541,40 @@ func TestHelperProcess(t *testing.T) {
 				"result":     fmt.Sprintf("content=%s args=%s", content, strings.Join(args, " ")),
 			})
 		}
+
+	case "attachments":
+		userContent := func() []any {
+			for {
+				frame := readFrame()
+				if frame == nil {
+					os.Exit(0)
+				}
+				if frame["type"] == "user" {
+					message, _ := frame["message"].(map[string]any)
+					content, _ := message["content"].([]any)
+					return content
+				}
+			}
+		}
+		started := userContent()
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_attach"})
+		steered := userContent()
+		var reads []string
+		for _, path := range strings.Split(os.Getenv("XOCODE_FAKE_READS"), string(os.PathListSeparator)) {
+			writeLine(map[string]any{
+				"type":       "control_request",
+				"request_id": "cli_req_" + path,
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Read", "tool_use_id": "toolu_" + path,
+					"input": map[string]any{"file_path": path},
+				},
+			})
+			body, _ := readFrame()["response"].(map[string]any)
+			inner, _ := body["response"].(map[string]any)
+			reads = append(reads, fmt.Sprint(inner["behavior"]))
+		}
+		report, _ := json.Marshal(map[string]any{"started": started, "steered": steered, "reads": reads})
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_attach", "result": string(report)})
 
 	case "missing_conversation":
 		if readFrame() == nil {
@@ -2258,4 +2293,108 @@ func TestModelAndOptionChangesReachARunningSession(t *testing.T) {
 		t.Fatal("a rejected option change should fail the turn")
 	}
 	expect("model-b", nil, "prompts=8")
+}
+
+func TestAttachmentsAreSentAndOnlyThoseFilesMayBeReadUnasked(t *testing.T) {
+	dir := t.TempDir()
+	imagePath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(imagePath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attached := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: filepath.Join(dir, "notes.txt")}
+	steered := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "more.txt", Path: filepath.Join(dir, "more.txt")}
+	image := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imagePath, MimeType: "image/png"}
+	secret := filepath.Join(dir, "secret.txt")
+	reads := strings.Join([]string{attached.Path, steered.Path, secret}, string(os.PathListSeparator))
+
+	adapter := newFakeClaudeAdapter(t, "attachments", "XOCODE_FAKE_READS="+reads)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	unreadable := makeTurnInput(threadID, thread, "look", policy, "")
+	unreadable.Message.Attachments = []domain.ChatAttachment{{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "gone.png", Path: filepath.Join(dir, "gone.png"), MimeType: "image/png"}}
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(ctx, unreadable); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an unreadable image should refuse the prompt, got %v", err)
+	}
+
+	input := makeTurnInput(threadID, thread, "look", policy, "")
+	input.Message.Attachments = []domain.ChatAttachment{attached}
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
+		ThreadID:       threadID,
+		RunID:          input.RunID,
+		ProviderThread: thread,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "and these", Attachments: []domain.ChatAttachment{image, steered}},
+	}); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+
+	var asked []string
+	var report string
+	timeout := time.After(5 * time.Second)
+	for finished := false; !finished; {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				report = ev.Message.Text
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				asked = append(asked, ev.RuntimeRequest.Prompt+" "+ev.RuntimeRequest.Reason)
+				decline := domain.ApprovalDecline
+				if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &decline}); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			finished = ev.Type == provider.EventTurnTerminal
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+
+	var got struct {
+		Started []map[string]any `json:"started"`
+		Steered []map[string]any `json:"steered"`
+		Reads   []string         `json:"reads"`
+	}
+	if err := json.Unmarshal([]byte(report), &got); err != nil {
+		t.Fatalf("decode %q: %v", report, err)
+	}
+	if !slices.Equal(got.Reads, []string{"allow", "allow", "deny"}) || len(asked) != 1 {
+		t.Fatalf("only the attached files should be readable without asking, got %v after asking %v", got.Reads, asked)
+	}
+	texts := func(blocks []map[string]any) (all string) {
+		for _, block := range blocks {
+			all += fmt.Sprint(block["text"]) + "\n"
+		}
+		return all
+	}
+	if !strings.Contains(texts(got.Started), provider.AttachmentNote(attached)) || !strings.Contains(texts(got.Steered), provider.AttachmentNote(steered)) {
+		t.Fatalf("files should be named in the prompt, got %v then %v", got.Started, got.Steered)
+	}
+	var source map[string]any
+	for _, block := range got.Steered {
+		if block["type"] == "image" {
+			source, _ = block["source"].(map[string]any)
+		}
+	}
+	want := map[string]any{"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString([]byte("png-bytes"))}
+	if !maps.Equal(source, want) {
+		t.Fatalf("a steered image should be sent inline, got %v", got.Steered)
+	}
 }

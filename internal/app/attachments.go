@@ -1,0 +1,49 @@
+package app
+
+import (
+	"context"
+	"errors"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+func (a *App) queuedAttachments(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) ([]domain.ChatAttachment, error) {
+	proj, err := a.loadThreadProjection(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	for _, run := range proj.Runs {
+		if run.ID != runID {
+			continue
+		}
+		for _, message := range proj.Messages {
+			if message.ID == run.UserMessageID {
+				return message.Attachments, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func Attaching[T any](
+	ctx context.Context,
+	a *App,
+	commandID domain.CommandID,
+	paths []string,
+	dispatch func([]domain.ChatAttachment) (T, error),
+) (T, error) {
+	var none T
+	attachments, err := a.attachments.Import(paths)
+	if err != nil {
+		return none, err
+	}
+	result, failure := dispatch(attachments)
+	if failure == nil || ctx.Err() != nil {
+		return result, failure
+	}
+	_, applied, err := a.store.Receipts().GetByCommandID(ctx, commandID)
+	if err != nil || applied {
+		return result, errors.Join(failure, err)
+	}
+	return result, errors.Join(failure, a.attachments.Remove(domain.AttachmentIDsOf(attachments)...))
+}

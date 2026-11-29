@@ -233,6 +233,7 @@ type ContextHandoff struct {
 	SummaryMessageID            *MessageID              `json:"summaryMessageId,omitempty"`
 	SummaryText                 string                  `json:"summaryText"`
 	History                     *ContextHandoffHistory  `json:"history,omitempty"`
+	Attachments                 []ChatAttachment        `json:"attachments,omitempty"`
 	Delivery                    *ContextHandoffDelivery `json:"delivery,omitempty"`
 	CreatedByProviderInstanceID *ProviderInstanceID     `json:"createdByProviderInstanceId,omitempty"`
 	CreatedAt                   time.Time               `json:"createdAt"`

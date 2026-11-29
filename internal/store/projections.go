@@ -116,6 +116,18 @@ func (s *ProjectionStore) Upsert(
 	return nil
 }
 
+func (s *ProjectionStore) ReferencedByLiveThread(ctx context.Context, token string) (bool, error) {
+	var referenced bool
+	err := s.exec.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM thread_projections WHERE deleted_at IS NULL AND instr(projection_json, ?) > 0)",
+		token,
+	).Scan(&referenced)
+	if err != nil {
+		return false, fmt.Errorf("store: look up references to %s: %w", token, err)
+	}
+	return referenced, nil
+}
+
 // Get loads the full ThreadProjection for threadID.
 func (s *ProjectionStore) Get(
 	ctx context.Context,

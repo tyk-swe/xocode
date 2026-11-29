@@ -92,6 +92,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			ActiveSteeringInterruptsTools:      false,
 			SupportsSteeringByInterruptRestart: false,
 			SupportsQueuedMessages:             true,
@@ -224,6 +225,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		model:         model,
 		runtimePolicy: input.RuntimePolicy,
 		nativeSessID:  strings.TrimSpace(input.InitialNativeThread),
+		attached:      make(map[string]struct{}),
 		events:        make(chan provider.ProviderEvent, 256),
 		stopEmitCh:    make(chan struct{}),
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
@@ -481,6 +483,7 @@ type Session struct {
 	activeTurn     *activeTurnState
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
 	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
+	attached       map[string]struct{}
 	closed         bool
 
 	coalescer    *TextDeltaCoalescer
@@ -677,6 +680,22 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
+	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
+	promptText := input.Message.Text
+	if IsUltrathinkEffort(parsedOpts.effort) {
+		promptText = ApplyUltrathinkPrefix(promptText)
+	}
+	prompt, err := userMessage(input.Message.Attachments, promptText, promptContext(input.AppContext))
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverClaude,
+			Class:               domain.FailureClassValidationError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -692,7 +711,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	requestedModel := NormalizeModel(input.ModelSelection.Model)
-	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
 
 	client, err := s.ensureClientLocked(input)
 	if err != nil {
@@ -763,12 +781,8 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		},
 	})
 
-	promptText := input.Message.Text
-	if IsUltrathinkEffort(parsedOpts.effort) {
-		promptText = ApplyUltrathinkPrefix(promptText)
-	}
-
-	if err := client.SendUserMessage(nativeSessionID, promptText, promptContext(input.AppContext)...); err != nil {
+	s.allowReadingOf(input.Message.Attachments)
+	if err := client.SendUserMessage(nativeSessionID, prompt); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
 		s.activeTurn = nil
@@ -830,7 +844,17 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 	if client == nil || turn == nil || turn.settled.Load() {
 		return provider.ErrSteerDeclined
 	}
-	if err := client.SendUserMessage(nativeSessionID, input.Message.Text); err != nil {
+	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, nil)
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	s.allowReadingOf(input.Message.Attachments)
+	if err := client.SendUserMessage(nativeSessionID, prompt); err != nil {
 		return &provider.AdapterError{
 			Driver:  domain.DriverClaude,
 			Class:   domain.FailureClassTransportError,
@@ -1586,6 +1610,15 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	// Structured user input via AskUserQuestion.
 	if toolName == "AskUserQuestion" {
 		s.handleAskUserQuestion(turn, req)
+		return
+	}
+
+	if toolName == "Read" && s.readsAttachment(req.Request.Input) {
+		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			Behavior:     "allow",
+			UpdatedInput: req.Request.Input,
+			ToolUseID:    req.Request.ToolUseID,
+		})
 		return
 	}
 

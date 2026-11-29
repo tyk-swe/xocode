@@ -108,26 +108,32 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 	}
 
 	var initMsg *domain.InitialMessageInput
-	if strings.TrimSpace(input.InitialMessage) != "" {
+	if strings.TrimSpace(input.InitialMessage) != "" || len(input.AttachmentPaths) > 0 {
 		initMsg = &domain.InitialMessageInput{
 			MessageID: domain.NewMessageID(),
 			Text:      input.InitialMessage,
 		}
 	}
 
-	return b.app.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
-		CommandID:       domain.NewCommandID(),
-		ProjectID:       input.ProjectID,
-		Title:           input.Title,
-		ModelSelection:  modelSel,
-		RuntimeMode:     runtimeMode,
-		InteractionMode: interactionMode,
-		Branch:          input.Branch,
-		BaseBranch:      input.BaseRef,
-		CreateWorktree:  input.UseWorktree,
-		CreatedBy:       domain.ActorUser,
-		CreationSource:  domain.CreationSourceTUI,
-		InitialMessage:  initMsg,
+	commandID := domain.NewCommandID()
+	return Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (domain.ThreadProjection, error) {
+		if initMsg != nil {
+			initMsg.Attachments = attachments
+		}
+		return b.app.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+			CommandID:       commandID,
+			ProjectID:       input.ProjectID,
+			Title:           input.Title,
+			ModelSelection:  modelSel,
+			RuntimeMode:     runtimeMode,
+			InteractionMode: interactionMode,
+			Branch:          input.Branch,
+			BaseBranch:      input.BaseRef,
+			CreateWorktree:  input.UseWorktree,
+			CreatedBy:       domain.ActorUser,
+			CreationSource:  domain.CreationSourceTUI,
+			InitialMessage:  initMsg,
+		})
 	})
 }
 
@@ -275,19 +281,23 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 	if modeType == domain.DispatchSteerActive {
 		deliveryIntent = "steer"
 	}
-	_, err := b.app.engine.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  input.ThreadID,
-			Type:      domain.CmdMessageDispatch,
-		},
-		MessageID:      domain.NewMessageID(),
-		Text:           input.Text,
-		DispatchMode:   domain.DispatchMode{Type: modeType},
-		DeliveryIntent: deliveryIntent,
-		ExplicitQueue:  explicitQueue,
-		CreatedBy:      domain.ActorUser,
-		CreationSource: domain.CreationSourceTUI,
+	commandID := domain.NewCommandID()
+	_, err := Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
+		return b.app.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: commandID,
+				ThreadID:  input.ThreadID,
+				Type:      domain.CmdMessageDispatch,
+			},
+			MessageID:      domain.NewMessageID(),
+			Text:           input.Text,
+			Attachments:    attachments,
+			DispatchMode:   domain.DispatchMode{Type: modeType},
+			DeliveryIntent: deliveryIntent,
+			ExplicitQueue:  explicitQueue,
+			CreatedBy:      domain.ActorUser,
+			CreationSource: domain.CreationSourceTUI,
+		})
 	})
 	return err
 }
@@ -301,13 +311,24 @@ func (b *TUIBackend) CancelQueuedRun(ctx context.Context, threadID domain.Thread
 }
 
 func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
-	return b.app.EditQueuedRun(ctx, EditQueuedRunInput{
-		CommandID:      domain.NewCommandID(),
-		ThreadID:       input.ThreadID,
-		RunID:          input.RunID,
-		Text:           input.Text,
-		ModelSelection: input.ModelSelection,
-		Attachments:    input.Attachments,
+	commandID := domain.NewCommandID()
+	return Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
+		var attachments []domain.ChatAttachment
+		if len(added) > 0 {
+			existing, err := b.app.queuedAttachments(ctx, input.ThreadID, input.RunID)
+			if err != nil {
+				return domain.ThreadProjection{}, err
+			}
+			attachments = append(existing, added...)
+		}
+		return b.app.EditQueuedRun(ctx, EditQueuedRunInput{
+			CommandID:      commandID,
+			ThreadID:       input.ThreadID,
+			RunID:          input.RunID,
+			Text:           input.Text,
+			ModelSelection: input.ModelSelection,
+			Attachments:    attachments,
+		})
 	})
 }
 

@@ -166,13 +166,3 @@ type ModelSelection struct {
 	Model      string             `json:"model"`
 	Options    map[string]any     `json:"options,omitempty"`
 }
-
-// ChatAttachment references an image or file attached to a user or assistant message.
-type ChatAttachment struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"` // "image" | "file"
-	Name     string `json:"name"`
-	Path     string `json:"path,omitempty"`
-	MimeType string `json:"mimeType,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-}

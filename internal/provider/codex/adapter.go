@@ -90,6 +90,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			ActiveSteeringInterruptsTools:      false,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
@@ -651,30 +652,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	s.mu.Unlock()
 
-	var textParts []string
-	for _, note := range input.AppContext {
-		if t := strings.TrimSpace(note.Text); t != "" {
-			textParts = append(textParts, t)
-		}
-	}
-	textParts = append(textParts, input.Message.Text)
-
-	userInput := []UserInputItem{{
-		Type: "text",
-		Text: strings.Join(textParts, "\n\n"),
-	}}
-	for _, att := range input.Message.Attachments {
-		if att.Kind == "image" && att.Path != "" {
-			userInput = append(userInput, UserInputItem{
-				Type: "localImage",
-				Path: att.Path,
-			})
-		}
-	}
-
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
-		Input:             userInput,
+		Input:             userInput(input.Message, input.AppContext),
 		Model:             model,
 		CWD:               cwd,
 		ApprovalPolicy:    approval,
@@ -792,10 +772,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	if err := s.client.Request(ctx, "turn/steer", TurnSteerParams{
 		ThreadID:       nativeThreadID,
 		ExpectedTurnID: nativeTurnID,
-		Input: []UserInputItem{{
-			Type: "text",
-			Text: input.Message.Text,
-		}},
+		Input:          userInput(input.Message, nil),
 	}, &res); err != nil {
 		return wrapRPCError(err)
 	}

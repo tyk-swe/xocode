@@ -30,6 +30,11 @@
   - Approvals, agent questions, and ready plans take the place of the composer until you answer them. The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
   - A full screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits.
   - Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
+- **Attachments**
+  - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. A queued prompt keeps its attachments when you edit it, and pasting more adds to them.
+  - xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
+  - PNG, JPEG, GIF, and WebP images, recognized by their content, are sent to Claude Code, Codex, and ACP agents that accept images. Other files are passed to the agent by path. Claude Code can read exactly the files you attached without asking.
+  - A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB in total, and other files up to 50 MiB each.
 - **Hidden-Ref Git Checkpoints & Worktrees**
   - Captures workspace snapshots into `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE` without mutating your Git index, stash, or branches.
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
@@ -123,10 +128,11 @@ xocode thread start [prompt] [--project <id|path>] [--provider <id>] [--model <i
                              [--effort <low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                              [--mode <runtime-mode>] [--interaction <default|plan>]
                              [--worktree] [--branch <name>] [--base <ref>]
-                             [--title <title>]
-xocode thread send <thread-id> <message> [--model <id>]
+                             [--title <title>] [--attach <path>]...
+xocode thread send <thread-id> [message] [--model <id>]
                                          [--effort <low|medium|high|xhigh|max|ultra|ultrathink>]
                                          [--fast] [--steer] [--queue]
+                                         [--attach <path>]...
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread fork <thread-id> [--run <run-id>] [--checkpoint <cp-id>]

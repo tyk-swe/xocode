@@ -1080,3 +1080,79 @@ steps:
 		t.Fatalf("resume should reuse the finished answer, sent the prompt %d more times and got %q", prompts, detail.Steps[0].Output)
 	}
 }
+
+func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repoDir := filepath.Join(t.TempDir(), "queued-attachments")
+	initTestGitRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	a, err := app.Open(ctx, app.WithHomeDir(t.TempDir()), app.WithExtraAdapters(mockAdapter))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	file := func(name string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	backend := a.TUIBackend()
+	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:       project.ID,
+		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
+		AttachmentPaths: []string{file("first.txt")},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	tid := created.Thread.ID
+	if err := backend.SendMessage(ctx, tui.SendMessageInput{
+		ThreadID:        tid,
+		Text:            "later",
+		DispatchMode:    domain.DispatchQueueAfterActive,
+		AttachmentPaths: []string{file("second.txt")},
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	queuedPrompt := func() (domain.RunID, []string) {
+		proj, err := backend.GetThread(ctx, tid)
+		if err != nil {
+			t.Fatalf("GetThread: %v", err)
+		}
+		queued := proj.Runs[len(proj.Runs)-1]
+		var names []string
+		for _, message := range proj.Messages {
+			if message.ID == queued.UserMessageID {
+				for _, attachment := range message.Attachments {
+					names = append(names, attachment.Name)
+				}
+			}
+		}
+		return queued.ID, names
+	}
+	runID, _ := queuedPrompt()
+
+	for _, edit := range []struct {
+		text  string
+		paths []string
+	}{
+		{text: "later with more", paths: []string{file("third.txt")}},
+		{text: "later reworded"},
+	} {
+		if _, err := backend.EditQueuedRun(ctx, tui.EditQueuedRunInput{
+			ThreadID: tid, RunID: runID, Text: edit.text, AttachmentPaths: edit.paths,
+		}); err != nil {
+			t.Fatalf("EditQueuedRun %q: %v", edit.text, err)
+		}
+		if _, names := queuedPrompt(); !slices.Equal(names, []string{"second.txt", "third.txt"}) {
+			t.Fatalf("after %q the queued prompt has %v", edit.text, names)
+		}
+	}
+}

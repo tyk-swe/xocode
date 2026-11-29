@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,13 +47,43 @@ func (w threadWorkspace) discard(ctx context.Context) error {
 	return checkpoint.DiscardWorktree(context.WithoutCancel(ctx), w.repoDir, *w.created)
 }
 
-func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	if w.engine.checkpoints == nil {
+type AttachmentRemover interface {
+	Remove(ids ...string) error
+}
+
+func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
+	if w.engine.attachments == nil {
 		return nil
 	}
+	content, err := json.Marshal(proj)
+	if err != nil {
+		return fmt.Errorf("orchestrator: encode deleted thread %s: %w", proj.Thread.ID, err)
+	}
+	for _, id := range domain.AttachmentIDs(string(content)) {
+		referenced, err := w.engine.store.Projections().ReferencedByLiveThread(ctx, id)
+		if err != nil {
+			return err
+		}
+		if referenced {
+			continue
+		}
+		if err := w.engine.attachments.Remove(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
 	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok {
 		return err
+	}
+	if err := w.removeUnreferencedAttachments(ctx, proj); err != nil {
+		return err
+	}
+	if w.engine.checkpoints == nil {
+		return nil
 	}
 	project, _, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {

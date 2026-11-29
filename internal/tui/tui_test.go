@@ -2075,6 +2075,39 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 	}
 }
 
+func TestPastedAttachmentsAreSubmittedWithPromptsAndNewThreads(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "diagram.png")
+	if err := os.WriteFile(image, []byte("pixels"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	paste := func(content string) {
+		next, cmd := m.Update(tea.PasteMsg{Content: content})
+		m = runCmd(t, next.(Model), cmd)
+	}
+	const chip = "[Attached diagram.png]"
+
+	paste(image)
+	assertScreen(t, m, []string{chip}, []string{filepath.Dir(image)})
+	fb.failSend = errors.New("provider offline")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"provider offline", chip}, nil)
+	fb.failSend = nil
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != chip || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{image}) {
+		t.Fatalf("expected the attachment to be sent with the prompt, got %+v", fb.sentMessages)
+	}
+
+	m = leader(t, m, 'n')
+	paste(image)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 1 || !slices.Equal(fb.createdInputs[0].AttachmentPaths, []string{image}) {
+		t.Fatalf("expected the new thread to receive the attachment, got %+v", fb.createdInputs)
+	}
+}
+
 const helpIntro = "Press ctrl+p to search every command"
 
 func assertStrictFrameBounds(t *testing.T, label, view string, width, height int) {
@@ -3104,7 +3137,8 @@ func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
 	}
 	m = typeText(t, m, " edited")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_1" || fb.editedQueuedRuns[0].Text != "first queued edited" {
+	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_1" || fb.editedQueuedRuns[0].Text != "first queued edited" ||
+		len(fb.editedQueuedRuns[0].AttachmentPaths) != 0 {
 		t.Fatalf("expected the edit to be saved, got %+v", fb.editedQueuedRuns)
 	}
 	m = sendKey(t, m, press('s', tea.ModCtrl))

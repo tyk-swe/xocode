@@ -2,9 +2,11 @@ package acp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -916,4 +918,65 @@ func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
 	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
 		return ev.Type == provider.EventTurnTerminal
 	})
+}
+
+func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	adapter := newTestACPAdapter(t, "echo_prompt")
+	threadID := domain.NewThreadID()
+	dir := t.TempDir()
+	policy := provider.RuntimePolicy{Cwd: dir}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	imagePath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(imagePath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notesPath := filepath.Join(dir, "notes.txt")
+	in := startInput(threadID, pt, "look at these")
+	in.Message.Attachments = []domain.ChatAttachment{
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imagePath, MimeType: "image/png"},
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: notesPath},
+	}
+	if err := sess.StartTurn(ctx, in); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	var echoed strings.Builder
+	for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	}) {
+		if ev.Type == provider.EventTextDelta {
+			echoed.WriteString(ev.Delta)
+		}
+	}
+	var blocks []ContentBlock
+	if err := json.Unmarshal([]byte(echoed.String()), &blocks); err != nil {
+		t.Fatalf("decode the prompt the agent received from %q: %v", echoed.String(), err)
+	}
+	if len(blocks) != 2 || blocks[1].Type != "image" || blocks[1].MimeType != "image/png" || blocks[1].Data != base64.StdEncoding.EncodeToString([]byte("png-bytes")) {
+		t.Fatalf("the agent should receive the image inline, got %+v", blocks)
+	}
+	note := provider.AttachmentNote(in.Message.Attachments[1])
+	if !strings.Contains(blocks[0].Text, note) || !strings.Contains(blocks[0].Text, "look at these") || strings.Contains(blocks[0].Text, imagePath) {
+		t.Fatalf("the text should name only the file that was not sent inline, got %q", blocks[0].Text)
+	}
+
+	if err := os.Remove(imagePath); err != nil {
+		t.Fatal(err)
+	}
+	missing := startInput(threadID, pt, "again")
+	missing.Message.Attachments = in.Message.Attachments[:1]
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(ctx, missing); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an unreadable image should refuse the prompt, got %v", err)
+	}
 }

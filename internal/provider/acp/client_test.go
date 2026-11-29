@@ -806,6 +806,17 @@ func runFakeACPAgent(scenario string) {
 					text = req.Prompt[0].Text
 				}
 
+				if scenario == "echo_prompt" {
+					blocks, _ := json.Marshal(req.Prompt)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": string(blocks)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					return
+				}
+
 				switch text {
 				case "stream_all":
 					sendUpdate(req.SessionID, map[string]any{

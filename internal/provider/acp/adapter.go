@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -524,7 +523,16 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	blocks := s.buildPromptBlocks(input)
+	blocks, err := s.buildPromptBlocks(input)
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverACP,
+			Class:               domain.FailureClassValidationError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
@@ -891,51 +899,36 @@ func (s *Session) buildThreadMetadata() map[string]any {
 	return meta
 }
 
-func (s *Session) buildPromptBlocks(input provider.StartTurnInput) []ContentBlock {
+func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
+	caps := s.client.AgentCapabilities()
+	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
+	images, notes := provider.SplitAttachments(input.Message.Attachments, func(attachment domain.ChatAttachment) bool {
+		return supportsImages && provider.IsImageAttachment(attachment)
+	})
+
 	var textParts []string
 	for _, note := range input.AppContext {
 		if strings.TrimSpace(note.Text) != "" {
 			textParts = append(textParts, fmt.Sprintf("<external_%s>%s</external_%s>", note.Key, note.Text, note.Key))
 		}
 	}
+	textParts = append(textParts, notes...)
 	if input.Message.Text != "" {
 		textParts = append(textParts, input.Message.Text)
 	}
 
-	caps := s.client.AgentCapabilities()
-	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
-
-	var imageBlocks []ContentBlock
-	var fallbackPaths []string
-	for _, att := range input.Message.Attachments {
-		if att.Kind == "image" && supportsImages && att.Path != "" {
-			if data, err := os.ReadFile(att.Path); err == nil {
-				mime := att.MimeType
-				if mime == "" {
-					mime = "image/png"
-				}
-				imageBlocks = append(imageBlocks, ContentBlock{
-					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(data),
-					MimeType: mime,
-				})
-				continue
-			}
-		}
-		if att.Path != "" {
-			fallbackPaths = append(fallbackPaths, att.Path)
-		}
-	}
-	if len(fallbackPaths) > 0 {
-		textParts = append(textParts, "Attached files:\n- "+strings.Join(fallbackPaths, "\n- "))
-	}
-
-	blocks := make([]ContentBlock, 0, 1+len(imageBlocks))
-	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(imageBlocks) == 0 {
+	blocks := make([]ContentBlock, 0, 1+len(images))
+	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(images) == 0 {
 		blocks = append(blocks, ContentBlock{Type: "text", Text: combined})
 	}
-	blocks = append(blocks, imageBlocks...)
-	return blocks
+	for _, image := range images {
+		data, err := provider.ReadAttachment(image)
+		if err != nil {
+			return nil, err
+		}
+		blocks = append(blocks, ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: image.MimeType})
+	}
+	return blocks, nil
 }
 
 func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateEnvelope) {

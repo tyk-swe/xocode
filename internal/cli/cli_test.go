@@ -1402,3 +1402,74 @@ func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 		t.Fatalf("%d effects left unfinished", left)
 	}
 }
+
+func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "attach")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	evidence := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(evidence, []byte("stack trace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := runCLI(t, homeDir, adapters, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	stored := func() []string {
+		matches, err := filepath.Glob(filepath.Join(homeDir, "attachments", "*", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return matches
+	}
+
+	started := run("thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--attach", evidence)
+	threadID := strings.Fields(started)[1]
+	run("thread", "send", threadID, "--attach", evidence, "--attach", evidence)
+
+	var sent []domain.ChatAttachment
+	for i, start := range mockAdapter.StartCalls() {
+		if len(start.Message.Attachments) != i+1 {
+			t.Fatalf("turn %d received %+v", i+1, start.Message.Attachments)
+		}
+		sent = append(sent, start.Message.Attachments...)
+	}
+	if len(sent) != 3 {
+		t.Fatalf("expected both prompts to carry their attachments, got %+v", sent)
+	}
+	shown := run("thread", "show", threadID)
+	for _, attachment := range sent {
+		content, err := os.ReadFile(attachment.Path)
+		if err != nil || string(content) != "stack trace" || !strings.HasPrefix(attachment.Path, filepath.Join(homeDir, "attachments")) {
+			t.Fatalf("attachment %+v is not a readable copy in the home: %q %v", attachment, content, err)
+		}
+		if !strings.Contains(shown, fmt.Sprintf("attached file %q at %s", "evidence.log", attachment.Path)) {
+			t.Fatalf("thread show does not list %s:\n%s", attachment.Path, shown)
+		}
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "look", "--attach", evidence, "--attach", missing); err == nil {
+		t.Fatal("a missing attachment should reject the message")
+	}
+	if got := len(stored()); got != 3 || len(mockAdapter.StartCalls()) != 2 {
+		t.Fatalf("a rejected attachment left %d copies and %d turns", got, len(mockAdapter.StartCalls()))
+	}
+
+	run("thread", "delete", threadID)
+	if left := stored(); len(left) != 0 {
+		t.Fatalf("deleting the thread left its attachments behind: %v", left)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "look", "--attach", evidence); err == nil {
+		t.Fatal("a deleted thread should reject the message")
+	}
+	if left := stored(); len(left) != 0 {
+		t.Fatalf("a refused message left its attachment behind: %v", left)
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -480,42 +479,52 @@ type OutgoingUserMessage struct {
 type OutgoingMessageBody struct {
 	Role    string
 	Context []string
+	Images  []ImageSource
 	Text    string
 }
 
-type outgoingTextBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type ImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+type outgoingBlock struct {
+	Type   string       `json:"type"`
+	Text   string       `json:"text,omitempty"`
+	Source *ImageSource `json:"source,omitempty"`
 }
 
 func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
-	if len(b.Context) == 0 {
+	if len(b.Context) == 0 && len(b.Images) == 0 {
 		return json.Marshal(struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		}{b.Role, b.Text})
 	}
-	blocks := make([]outgoingTextBlock, 0, len(b.Context)+1)
-	for _, text := range append(slices.Clip(b.Context), b.Text) {
-		blocks = append(blocks, outgoingTextBlock{Type: "text", Text: text})
+	blocks := make([]outgoingBlock, 0, len(b.Context)+len(b.Images)+1)
+	for _, text := range b.Context {
+		blocks = append(blocks, outgoingBlock{Type: "text", Text: text})
+	}
+	for _, image := range b.Images {
+		blocks = append(blocks, outgoingBlock{Type: "image", Source: &image})
+	}
+	if b.Text != "" {
+		blocks = append(blocks, outgoingBlock{Type: "text", Text: b.Text})
 	}
 	return json.Marshal(struct {
-		Role    string              `json:"role"`
-		Content []outgoingTextBlock `json:"content"`
+		Role    string          `json:"role"`
+		Content []outgoingBlock `json:"content"`
 	}{b.Role, blocks})
 }
 
 // NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
-func NewUserPromptFrame(sessionID, text string, context ...string) OutgoingUserMessage {
+func NewUserPromptFrame(sessionID string, body OutgoingMessageBody) OutgoingUserMessage {
 	return OutgoingUserMessage{
 		Type:            "user",
 		SessionID:       sessionID,
 		ParentToolUseID: nil,
-		Message: OutgoingMessageBody{
-			Role:    "user",
-			Context: context,
-			Text:    text,
-		},
+		Message:         body,
 	}
 }
 

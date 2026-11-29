@@ -286,6 +286,9 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	switch item.Type {
 	case domain.TurnItemUserMessage:
 		user := User{Text: ui.SanitizeText(item.Text), Mode: domain.InteractionModeDefault}
+		for _, attachment := range item.Attachments {
+			user.Attachments = append(user.Attachments, ui.Sanitize(attachment.Name))
+		}
 		if item.InputIntent == domain.InputIntentSteer || item.InputIntent == domain.InputIntentPromotedQueuedToSteer {
 			user.Tag = "steer"
 		}

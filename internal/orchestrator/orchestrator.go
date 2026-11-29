@@ -31,6 +31,7 @@ type EngineConfig struct {
 	StallTimeout         time.Duration
 	ProviderSetupTimeout time.Duration
 	InterruptTimeout     time.Duration
+	Attachments          AttachmentRemover
 }
 
 // AddProjectInput configures registering a local project workspace.
@@ -145,6 +146,7 @@ type Engine struct {
 	stallTimeout       time.Duration
 	setupTimeout       time.Duration
 	interruptTimeout   time.Duration
+	attachments        AttachmentRemover
 
 	health context.Context
 	fail   context.CancelCauseFunc
@@ -197,6 +199,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		stallTimeout:       cmp.Or(cfg.StallTimeout, defaultStallTimeout),
 		setupTimeout:       cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout),
 		interruptTimeout:   cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout),
+		attachments:        cfg.Attachments,
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -859,7 +862,7 @@ func (e *Engine) commitThreadCreation(
 	events = append(events, ev)
 
 	// Optional initial message starts Run 1 immediately via outbox.
-	if initial != nil && strings.TrimSpace(initial.Text) != "" {
+	if initial != nil && (strings.TrimSpace(initial.Text) != "" || len(initial.Attachments) > 0) {
 		msgID := initial.MessageID
 		if msgID == "" {
 			msgID = domain.NewMessageID()
