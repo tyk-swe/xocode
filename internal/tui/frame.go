@@ -26,8 +26,6 @@ func (m *Model) handleResize(width, height int) {
 	w := max(width, 20)
 	if (w >= contextDockWidth) != (m.width >= contextDockWidth) {
 		m.showInspector = m.activeThreadID != "" && w >= contextDockWidth
-		m.diffMaximized = false
-		m.inspector.SetMaximized(false)
 		if !m.showInspector && m.focus == FocusInspector {
 			m.setFocus(FocusComposer)
 		}
@@ -37,13 +35,13 @@ func (m *Model) handleResize(width, height int) {
 }
 
 func (m Model) contextOverlaid() bool {
-	return m.inspectorRect.w > 0 && (m.width < contextDockWidth || m.diffMaximized || m.activeThreadID == "")
+	return m.inspectorRect.w > 0 && (m.width < contextDockWidth || m.activeThreadID == "")
 }
 
 func (m *Model) recalculateLayout() {
 	w, h := m.width, m.height
 	home := m.activeThreadID == ""
-	dock := m.showInspector && !home && !m.diffMaximized && w >= contextDockWidth
+	dock := m.showInspector && !home && w >= contextDockWidth
 	top := 0
 	if m.toastText != "" {
 		top = 1
@@ -53,15 +51,15 @@ func (m *Model) recalculateLayout() {
 	columnW := w
 	if m.showInspector {
 		pw := min(w, contextWidth)
-		if m.diffMaximized {
-			pw = w
-		}
 		m.inspectorRect = paneRect{x: w - pw, y: top, w: pw, h: bottom - top}
 		if dock {
 			columnW -= pw
 		}
 	}
 	m.inspector.SetSize(m.inspectorRect.w, m.inspectorRect.h)
+	if m.diff != nil {
+		*m = m.withDiffView(m.diff.view.Resize(w, max(h-diffChromeRows, 1)))
+	}
 
 	margin := 2
 	if w < 60 {
@@ -146,9 +144,8 @@ func (m Model) View() tea.View {
 	return view
 }
 
-func (m Model) render() string {
+func (m Model) drawThread(buf *lipgloss.Canvas) {
 	w, h := m.width, m.height
-	buf := lipgloss.NewCanvas(w, h)
 	queued := m.queuedRuns()
 	if m.activeThreadID == "" {
 		m.wordmarkRect.draw(buf, m.wordmark(), nil)
@@ -173,6 +170,16 @@ func (m Model) render() string {
 		m.inspectorRect.draw(buf, m.inspector.View(), m.theme.Surface)
 	}
 	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
+}
+
+func (m Model) render() string {
+	w, h := m.width, m.height
+	buf := lipgloss.NewCanvas(w, h)
+	if m.diff != nil {
+		m.drawDiff(buf)
+	} else {
+		m.drawThread(buf)
+	}
 	var overlay string
 	switch m.overlay {
 	case OverlayNewThread:

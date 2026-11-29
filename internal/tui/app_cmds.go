@@ -81,7 +81,7 @@ type (
 	}
 	diffLoadedMsg struct {
 		threadID domain.ThreadID
-		source   diffSourceMode
+		source   diffSource
 		diff     *checkpoint.DiffResult
 		err      error
 	}
@@ -420,57 +420,12 @@ func (m Model) dismissRuntimeRequestCmd(threadID domain.ThreadID, reqID domain.R
 	}
 }
 
-func (m Model) loadCheckpointDiffCmd(threadID domain.ThreadID, cpID domain.CheckpointID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffCheckpoint(ctx, threadID, cpID)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceTurn, diff: diff, err: err}
-	}
-}
-
-func (m Model) loadThreadDiffCmd(threadID domain.ThreadID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffThread(ctx, threadID)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceTurn, diff: diff, err: err}
-	}
-}
-
-func (m Model) loadUncommittedDiffCmd(threadID domain.ThreadID, workdir string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.UncommittedDiff(ctx, workdir)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceUncommitted, diff: &diff, err: err}
-	}
-}
-
-func (m Model) loadBranchDiffCmd(threadID domain.ThreadID, workdir, baseRef string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.BranchDiff(ctx, workdir, baseRef)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceBranch, diff: &diff, err: err}
-	}
-}
-
 func (m Model) loadRecentCommitsCmd(threadID domain.ThreadID, workdir string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		commits, err := backend.RecentCommits(ctx, workdir, 50)
 		return commitsLoadedMsg{threadID: threadID, commits: commits, err: err}
-	}
-}
-
-func (m Model) loadCommitDiffCmd(threadID domain.ThreadID, workdir, sha string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.CommitDiff(ctx, workdir, sha)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceCommits, diff: &diff, err: err}
 	}
 }
 

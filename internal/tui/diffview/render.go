@@ -1,0 +1,96 @@
+package diffview
+
+import (
+	"image/color"
+	"path"
+	"strconv"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+const minNumberWidth = 2
+
+type rowColors struct {
+	sign   string
+	mark   color.Color
+	gutter color.Color
+	body   color.Color
+}
+
+func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []int) {
+	if len(file.Hunks) == 0 {
+		return []string{lipgloss.NewStyle().Foreground(palette.Muted).Render(ansi.Truncate(emptyNote(file), width, "…"))}, nil
+	}
+	numberWidth := minNumberWidth
+	for _, hunk := range file.Hunks {
+		for _, line := range hunk.Lines {
+			numberWidth = max(numberWidth, len(strconv.Itoa(line.Number)))
+		}
+	}
+	band := lipgloss.NewStyle().Foreground(palette.Diff.Hunk).Background(palette.Panel).Width(width)
+	for _, hunk := range file.Hunks {
+		starts = append(starts, len(lines))
+		lines = append(lines, band.Render(ansi.Truncate(" "+strings.TrimSpace(hunk.Header), width, "…")))
+		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width)...)
+	}
+	return lines, starts
+}
+
+func emptyNote(file File) string {
+	switch {
+	case file.Binary:
+		return "Binary file"
+	case file.Truncated:
+		return "Not shown because the diff was truncated"
+	default:
+		return "No content changes"
+	}
+}
+
+func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int) []string {
+	before := highlightSide(palette, language, hunk, Added)
+	after := highlightSide(palette, language, hunk, Removed)
+	contentWidth := max(width-numberWidth-5, 1)
+	var rows []string
+	for i, line := range hunk.Lines {
+		spans, colors := after[i], rowColors{sign: " ", mark: palette.Muted, gutter: palette.Panel, body: palette.Panel}
+		switch line.Op {
+		case Added:
+			colors = rowColors{sign: "+", mark: palette.Diff.Added, gutter: palette.Diff.AddedGutter, body: palette.Diff.AddedBg}
+		case Removed:
+			spans, colors = before[i], rowColors{sign: "-", mark: palette.Diff.Removed, gutter: palette.Diff.RemovedGutter, body: palette.Diff.RemovedBg}
+		}
+		gutter := lipgloss.NewStyle().Foreground(palette.Diff.LineNumber).Background(colors.gutter)
+		body := lipgloss.NewStyle().Foreground(palette.Text).Background(colors.body)
+		number, sign := strconv.Itoa(line.Number), colors.sign
+		for _, wrapped := range ui.Wrap(spans, contentWidth) {
+			text := ui.Render(wrapped, body)
+			padding := strings.Repeat(" ", max(contentWidth-ansi.StringWidth(text), 0)+1)
+			rows = append(rows, gutter.Render(" "+strings.Repeat(" ", numberWidth-len(number))+number+" ")+
+				body.Foreground(colors.mark).Render(" "+sign+" ")+text+body.Render(padding))
+			number, sign = "", " "
+		}
+	}
+	return rows
+}
+
+func highlightSide(palette ui.Palette, language string, hunk Hunk, skipped Op) map[int][]ui.Span {
+	var indexes []int
+	var source []string
+	for i, line := range hunk.Lines {
+		if line.Op != skipped {
+			indexes = append(indexes, i)
+			source = append(source, line.Text)
+		}
+	}
+	highlighted := palette.Highlight(strings.Join(source, "\n"), language)
+	spans := make(map[int][]ui.Span, len(indexes))
+	for position, i := range indexes {
+		spans[i] = highlighted[position]
+	}
+	return spans
+}

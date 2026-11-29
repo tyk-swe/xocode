@@ -35,9 +35,7 @@ const (
 	ModeSet          ID = "mode.set"
 	ModeToggle       ID = "mode.toggle"
 	DraftWorktree    ID = "draft.worktree"
-	DiffToggle       ID = "diff.toggle"
-	DiffMaximize     ID = "diff.maximize"
-	DiffThread       ID = "diff.thread"
+	DiffOpen         ID = "diff.open"
 	Rollback         ID = "rollback.open"
 	TranscriptExpand ID = "transcript.expand"
 	ContextOpen      ID = "context.open"
@@ -145,9 +143,7 @@ var commands = []Command{
 	{ID: ModelsRefresh, Category: CategoryModel, Title: "Refresh provider models"},
 
 	{ID: ContextOpen, Category: CategoryView, Title: "Show thread context", Leader: "b", Hint: "context"},
-	{ID: DiffToggle, Category: CategoryView, Title: "Toggle diff panel", Leader: "d", Hint: "diff"},
-	{ID: DiffThread, Category: CategoryView, Title: "View thread diff", Slash: "diff", Args: "[checkpoint]"},
-	{ID: DiffMaximize, Category: CategoryView, Title: "Maximize or restore the diff panel"},
+	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
 	{ID: Rollback, Category: CategoryView, Title: "Roll back to a checkpoint", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents"},

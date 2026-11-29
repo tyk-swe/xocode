@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -91,7 +92,6 @@ type Model struct {
 	width               int
 	height              int
 	showInspector       bool
-	diffMaximized       bool
 	focus               FocusPane
 	overlay             OverlayKind
 	toastText           string
@@ -142,6 +142,8 @@ type Model struct {
 	composer  composerModel
 	newModal  newThreadModal
 	rollback  rollbackModal
+	diff      *diffScreen
+	commits   []checkpoint.GitCommitSummary
 	dialogs   []dialog.Dialog[intent]
 	chord     chord
 	chordID   int
@@ -347,7 +349,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
 		}
-		return m.applyThreadProjection(msg.projection, true)
+		return m.applyThreadProjection(msg.projection)
 
 	case threadCreatedMsg:
 		if msg.err != nil {
@@ -356,7 +358,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		toastCmd := m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
-		m, projCmd := m.applyThreadProjection(msg.projection, false)
+		m, projCmd := m.applyThreadProjection(msg.projection)
 		focusCmd := m.setFocus(FocusComposer)
 		return m, tea.Batch(toastCmd, projCmd, focusCmd)
 
@@ -367,7 +369,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
-		m, projCmd := m.applyThreadProjection(msg.projection, false)
+		m, projCmd := m.applyThreadProjection(msg.projection)
 		return m, tea.Batch(toastCmd, projCmd)
 
 	case threadMutatedMsg:
@@ -382,7 +384,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
 			if msg.projection.Thread.ID == m.activeThreadID {
 				var projCmd tea.Cmd
-				m, projCmd = m.applyThreadProjection(msg.projection, false)
+				m, projCmd = m.applyThreadProjection(msg.projection)
 				cmds = append(cmds, projCmd)
 			}
 		}
@@ -397,21 +399,11 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case diffLoadedMsg:
-		if msg.threadID == m.activeThreadID && msg.source == m.inspector.diffSource {
-			m.inspector.SetDiffResult(msg.diff, msg.err)
-		}
-		if msg.err != nil {
-			return m, m.setToast(toastError, "Diff failed: "+msg.err.Error())
-		}
-		return m, nil
+		return m.applyDiff(msg), nil
 
 	case commitsLoadedMsg:
 		if msg.threadID == m.activeThreadID {
-			m.inspector.SetRecentCommits(msg.commits, msg.err)
-			if msg.err == nil && len(msg.commits) > 0 && m.inspector.diffSource == diffSourceCommits {
-				m.inspector.SetDiffLoading(true)
-				return m, m.loadCommitDiffCmd(msg.threadID, m.activeWorkspaceDir(), msg.commits[0].SHA)
-			}
+			m.commits = msg.commits
 		}
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Commits failed: "+msg.err.Error())
@@ -484,10 +476,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff bool) (Model, tea.Cmd) {
+func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
 	hadPending := m.timeline.PendingRequest() != nil
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	pCopy := proj
+	if m.activeThreadID != proj.Thread.ID {
+		m.diff, m.commits = nil, nil
+	}
 	m.activeProj = &pCopy
 	m.activeThreadID = proj.Thread.ID
 	m.draftMode = false
@@ -499,8 +494,6 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 	m.inspector.SetProjection(m.activeProj, m.activeProvider())
 	if threadChanged {
 		m.showInspector = m.width >= contextDockWidth
-		m.diffMaximized = false
-		m.inspector.SetMaximized(false)
 		m.editingQueuedRunID = ""
 		m.composer.SeedHistory(extractUserPrompts(&pCopy))
 		if wd := m.activeWorkspaceDir(); wd != "" {
@@ -517,9 +510,8 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 		cmds = append(cmds, m.setFocus(FocusComposer))
 	}
 
-	if autoLoadDiff && m.showInspector && m.inspector.tab == inspectorTabDiff {
-		cmds = append(cmds, m.loadCurrentDiffSourceCmd())
-	}
+	m, diffCmd := m.refreshDiff()
+	cmds = append(cmds, diffCmd)
 	if threadChanged {
 		if wd := m.activeWorkspaceDir(); wd != "" {
 			cmds = append(cmds, m.loadGitStatusCmd(wd))
@@ -537,7 +529,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.Projection != nil {
 			m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
 			if ev.Projection.Thread.ID == m.activeThreadID {
-				return m.applyThreadProjection(*ev.Projection, false)
+				return m.applyThreadProjection(*ev.Projection)
 			}
 			return m, nil
 		}
@@ -613,6 +605,10 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.overlay != OverlayNone {
 		return m, nil
+	}
+
+	if m.diff != nil {
+		return m.handleDiffMouse(msg)
 	}
 
 	if m.contextOverlaid() && !m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y) {
@@ -691,6 +687,7 @@ func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if !m.rollback.canRollback {
 				return m, m.setToast(toastError, "Rollback rejected: provider does not support conversation rollback")
 			}
+			m = m.closeDiff()
 			input := RollbackCheckpointInput{
 				ThreadID:     m.rollback.threadID,
 				ScopeID:      m.rollback.checkpoint.ScopeID,
@@ -818,7 +815,7 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.overlay == OverlayNewThread:
 		cmd = m.newModal.updateTextField(msg)
-	case m.overlay != OverlayNone:
+	case m.overlay != OverlayNone, m.diff != nil:
 	case m.focus == FocusRuntimeRequest:
 		cmd = m.timeline.requestWidget.paste(msg)
 	case m.focus == FocusComposer:
@@ -841,20 +838,13 @@ func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	if act.openCheckpointDiff != nil && m.activeThreadID != "" {
-		m.openContext(inspectorTabDiff)
-		m.inspector.SetDiffSource(diffSourceTurn)
-		m.inspector.SelectCheckpointByID(*act.openCheckpointDiff)
-		m.inspector.SetDiffLoading(true)
-		m.recalculateLayout()
-		cmds = append(cmds, m.loadCheckpointDiffCmd(m.activeThreadID, *act.openCheckpointDiff))
-	} else if act.openThreadDiff && m.activeThreadID != "" {
-		m.openContext(inspectorTabDiff)
-		m.inspector.SetDiffSource(diffSourceTurn)
-		m.inspector.SetDiffLoading(true)
-		m.recalculateLayout()
-		cmds = append(cmds, m.loadThreadDiffCmd(m.activeThreadID))
+	var diffCmd tea.Cmd
+	if act.openCheckpointDiff != nil {
+		m, diffCmd = m.showDiff(diffSource{kind: diffTurn, checkpoint: *act.openCheckpointDiff})
+	} else if act.openThreadDiff {
+		m, diffCmd = m.showDiff(diffSource{kind: diffAllTurns})
 	}
+	cmds = append(cmds, diffCmd)
 	if act.planAction != planActionNone {
 		nextM, planCmd := m.executePlanAction(act.planAction, act.planMarkdown)
 		return nextM, tea.Batch(append(cmds, planCmd)...)
@@ -864,12 +854,6 @@ func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
-		if m.diffMaximized {
-			m.diffMaximized = false
-			m.inspector.SetMaximized(false)
-			m.recalculateLayout()
-			return m, nil
-		}
 		if m.width < contextDockWidth || m.draftMode {
 			m.showInspector = false
 			m.recalculateLayout()
@@ -885,54 +869,10 @@ func (m Model) applyInspectorAction(act inspectorAction, cmd tea.Cmd) (tea.Model
 	if cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	if act.toggleMaximize {
-		m.diffMaximized = !m.diffMaximized
-		m.inspector.SetMaximized(m.diffMaximized)
-		m.recalculateLayout()
-	}
-	if act.loadCheckpointDiff != nil && m.activeThreadID != "" {
-		m.inspector.SetDiffLoading(true)
-		cmds = append(cmds, m.loadCheckpointDiffCmd(m.activeThreadID, *act.loadCheckpointDiff))
-	}
-	if act.loadThreadDiff && m.activeThreadID != "" {
-		m.inspector.SetDiffLoading(true)
-		cmds = append(cmds, m.loadThreadDiffCmd(m.activeThreadID))
-	}
-	if act.loadUncommitted {
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			m.inspector.SetDiffLoading(true)
-			cmds = append(cmds, m.loadUncommittedDiffCmd(m.activeThreadID, wd))
-		}
-	}
-	if act.loadBranchDiff {
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			baseRef := ""
-			if m.inspector.gitStatus != nil {
-				baseRef = m.inspector.gitStatus.BaseBranch
-			}
-			m.inspector.SetDiffLoading(true)
-			cmds = append(cmds, m.loadBranchDiffCmd(m.activeThreadID, wd, baseRef))
-		}
-	}
-	if act.loadRecentCommits {
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			m.inspector.SetDiffLoading(true)
-			cmds = append(cmds, m.loadRecentCommitsCmd(m.activeThreadID, wd))
-		}
-	}
-	if act.loadCommitDiff != "" {
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			m.inspector.SetDiffLoading(true)
-			cmds = append(cmds, m.loadCommitDiffCmd(m.activeThreadID, wd, act.loadCommitDiff))
-		}
-	}
 	if act.loadGitStatus {
 		if wd := m.activeWorkspaceDir(); wd != "" {
 			cmds = append(cmds, m.loadGitStatusCmd(wd))
 		}
-	}
-	if act.requestRollback != nil && m.activeThreadID != "" {
-		m.openRollbackModal(*act.requestRollback)
 	}
 	if act.answerWorkflowAsk != nil {
 		cmds = append(cmds, m.answerWorkflowAskCmd(*act.answerWorkflowAsk))
@@ -961,6 +901,7 @@ func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, te
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	if id != m.activeThreadID {
 		m.activeProj = nil
+		m.diff, m.commits = nil, nil
 		m.timeline.SetProjection(nil)
 		m.inspector.SetProjection(nil, nil)
 		m.composer.StashIfNonEmpty()
@@ -1094,8 +1035,7 @@ func (m *Model) enterDraftMode() {
 	m.activeThreadID = ""
 	m.activeProj = nil
 	m.editingQueuedRunID = ""
-	m.diffMaximized = false
-	m.inspector.SetMaximized(false)
+	m.diff, m.commits = nil, nil
 	m.inspector.SetProjection(nil, nil)
 	m.inspector.SetTab(inspectorTabDetails)
 	m.timeline.SetProjection(nil)
@@ -1266,56 +1206,6 @@ func (m *Model) openContext(view inspectorTab) tea.Cmd {
 	cmd := m.setFocus(FocusInspector)
 	m.recalculateLayout()
 	return cmd
-}
-
-func (m Model) toggleDiffPanel() (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
-		return m, nil
-	}
-	if m.showInspector && m.inspector.tab == inspectorTabDiff {
-		m.showInspector = m.width >= contextDockWidth
-		m.inspector.SetTab(inspectorTabDetails)
-		m.diffMaximized = false
-		m.inspector.SetMaximized(false)
-		m.recalculateLayout()
-		return m, m.setFocus(FocusComposer)
-	}
-	return m, tea.Batch(m.openContext(inspectorTabDiff), m.loadCurrentDiffSourceCmd())
-}
-
-func (m Model) loadCurrentDiffSourceCmd() tea.Cmd {
-	switch m.inspector.diffSource {
-	case diffSourceTurn:
-		if m.activeThreadID == "" {
-			return nil
-		}
-		if cp, ok := m.inspector.SelectedCheckpoint(); ok {
-			m.inspector.SetDiffLoading(true)
-			return m.loadCheckpointDiffCmd(m.activeThreadID, cp.ID)
-		}
-		m.inspector.SetDiffLoading(true)
-		return m.loadThreadDiffCmd(m.activeThreadID)
-	case diffSourceUncommitted:
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			m.inspector.SetDiffLoading(true)
-			return m.loadUncommittedDiffCmd(m.activeThreadID, wd)
-		}
-	case diffSourceBranch:
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			baseRef := ""
-			if m.inspector.gitStatus != nil {
-				baseRef = m.inspector.gitStatus.BaseBranch
-			}
-			m.inspector.SetDiffLoading(true)
-			return m.loadBranchDiffCmd(m.activeThreadID, wd, baseRef)
-		}
-	case diffSourceCommits:
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			m.inspector.SetDiffLoading(true)
-			return m.loadRecentCommitsCmd(m.activeThreadID, wd)
-		}
-	}
-	return nil
 }
 
 func (m Model) openNewThreadModal(title string, worktree bool, branch string, baseRef string) (Model, tea.Cmd) {
@@ -1492,8 +1382,6 @@ func (m *Model) updateComposerPillRects(composerY, composerH int, queued []queue
 func (m *Model) setFocus(pane FocusPane) tea.Cmd {
 	if pane != FocusInspector && m.contextOverlaid() {
 		m.showInspector = m.activeThreadID != "" && m.width >= contextDockWidth
-		m.diffMaximized = false
-		m.inspector.SetMaximized(false)
 		m.recalculateLayout()
 	}
 	m.focus = pane
@@ -1504,10 +1392,10 @@ func (m *Model) setFocus(pane FocusPane) tea.Cmd {
 
 func (m *Model) cycleFocus(delta int) tea.Cmd {
 	ring := []FocusPane{FocusComposer}
-	if m.timeline.PendingRequest() != nil && !m.diffMaximized {
+	if m.timeline.PendingRequest() != nil {
 		ring = append(ring, FocusRuntimeRequest)
 	}
-	if m.timelineRect.h > 0 && !m.diffMaximized {
+	if m.timelineRect.h > 0 {
 		ring = append(ring, FocusTimeline)
 	}
 	if m.inspectorRect.w > 0 {
@@ -1742,7 +1630,7 @@ func (m Model) renderFooterBar(width int) string {
 	var legend string
 	switch m.focus {
 	case FocusInspector:
-		legend = "1–4 views   [ ] diff source   z maximize   Esc back   ? help"
+		legend = "1–3 views   Esc back   ? help"
 	case FocusRuntimeRequest:
 		legend = "1-9 instant pick · ←/→/↑/↓ select · Space toggle · f feedback · d deny · Enter confirm · Esc dismiss"
 	case FocusTimeline:

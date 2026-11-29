@@ -47,6 +47,8 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleLeaderKey(key)
 	case key == keymap.LeaderKey:
 		return m.arm(chordLeader, leaderTimeout)
+	case m.diff != nil:
+		return m.handleDiffKey(msg)
 	}
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
@@ -98,6 +100,8 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.overlay != OverlayNone:
 		return m.handleOverlayKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	case m.diff != nil:
+		return m.closeDiff(), nil
 	case m.composer.Value() != "":
 		m.editingQueuedRunID = ""
 		m.composer.Reset()

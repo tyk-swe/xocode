@@ -25,7 +25,7 @@ const helpKeyColumn = 24
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadFork,
-		keymap.RunStop, keymap.DiffThread, keymap.DiffToggle, keymap.DiffMaximize:
+		keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.Rollback:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
@@ -81,39 +81,8 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			},
 		})
 	}
-	items = append(items, m.checkpointItems()...)
 	commands, cmd := dialog.NewSelect(m.theme.Palette, "Commands", dialog.Medium, items)
 	return m.pushDialog(commands), cmd
-}
-
-func (m Model) checkpointItems() []dialog.Item[intent] {
-	if m.activeProj == nil {
-		return nil
-	}
-	items := make([]dialog.Item[intent], 0, len(m.activeProj.Checkpoints))
-	for _, cp := range m.activeProj.Checkpoints {
-		items = append(items, dialog.Item[intent]{
-			Category:    "Checkpoints",
-			Title:       fmt.Sprintf("Checkpoint #%d (%s)", cp.OrdinalWithinScope, cp.CommitSHA[:min(len(cp.CommitSHA), 7)]),
-			Description: string(cp.Ref),
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.showCheckpointDiff(cp.ID)
-			},
-		})
-	}
-	return items
-}
-
-func (m Model) showCheckpointDiff(id domain.CheckpointID) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
-		return m, nil
-	}
-	m.openContext(inspectorTabDiff)
-	m.inspector.SetDiffSource(diffSourceTurn)
-	m.inspector.SelectCheckpointByID(id)
-	m.inspector.SetDiffLoading(true)
-	m.recalculateLayout()
-	return m, m.loadCheckpointDiffCmd(m.activeThreadID, id)
 }
 
 func (m Model) openHelp() (Model, tea.Cmd) {
@@ -171,9 +140,9 @@ var paneHelp = []struct {
 	{title: "Transcript and context", rows: [][2]string{
 		{"n, p, j, k, enter", "Select and toggle a work group or open a turn diff"},
 		{"1, 2, 3 on a plan", "Implement, implement in a worktree, refine"},
-		{"1 to 4 in context", "Changes, context, subagents, workflows"},
-		{"s, [, ] in diff", "Switch the diff source"},
-		{"z, r in diff", "Maximize, roll back from here"},
+		{"1 to 3 in context", "Context, subagents, workflows"},
+		{"n, p and ], [ in diff", "Move between files and hunks"},
+		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
 }
 
@@ -301,30 +270,21 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			Title:          sc.Raw,
 		})
 
-	case keymap.DiffToggle:
-		return m.toggleDiffPanel()
-
-	case keymap.DiffThread:
+	case keymap.DiffOpen:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread for diff")
 		}
 		if len(sc.Args) > 0 {
-			if cp, ok := m.resolveCheckpointArg(sc.Args[0]); ok {
-				return m.showCheckpointDiff(cp.ID)
+			cp, ok := m.resolveCheckpointArg(sc.Args[0])
+			if !ok {
+				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
 			}
+			return m.showDiff(diffSource{kind: diffTurn, checkpoint: cp.ID})
 		}
-		m.openContext(inspectorTabDiff)
-		m.inspector.SetDiffSource(diffSourceTurn)
-		m.recalculateLayout()
-		m.inspector.SetDiffLoading(true)
-		return m, m.loadThreadDiffCmd(m.activeThreadID)
-
-	case keymap.DiffMaximize:
-		m.openContext(inspectorTabDiff)
-		m.diffMaximized = !m.diffMaximized
-		m.inspector.SetMaximized(m.diffMaximized)
-		m.recalculateLayout()
-		return m, m.setFocus(FocusInspector)
+		if m.diff != nil {
+			return m.closeDiff(), nil
+		}
+		return m.showDiff(m.defaultDiffSource())
 
 	case keymap.Rollback:
 		if m.activeThreadID == "" || m.activeProj == nil || len(m.activeProj.Checkpoints) == 0 {

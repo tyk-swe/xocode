@@ -1,0 +1,117 @@
+package diffview
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+func patch(path, hunks string) string {
+	return fmt.Sprintf("diff --git a/%[1]s b/%[1]s\n--- a/%[1]s\n+++ b/%[1]s\n%[2]s", path, hunks)
+}
+
+func view(t *testing.T, result checkpoint.DiffResult, width, height int) View {
+	t.Helper()
+	files, err := Files(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(ui.Dark()).Resize(width, height).WithFiles(files)
+}
+
+func rows(v View) []string {
+	return strings.Split(ansi.Strip(v.Render()), "\n")
+}
+
+func TestRowsAreNumberedFromTheSideTheyBelongTo(t *testing.T) {
+	v := view(t, checkpoint.DiffResult{Patch: patch("m.go", "@@ -7,3 +9,3 @@\n keep\n-beta\n+BETA\n tail\n")}, 80, 8)
+	var got []string
+	for _, row := range rows(v)[2:6] {
+		got = append(got, strings.Join(strings.Fields(row), " "))
+	}
+	if want := []string{"9 keep", "8 - beta", "10 + BETA", "11 tail"}; !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+}
+
+func TestTruncatedDiffKeepsCompleteFiles(t *testing.T) {
+	cut := patch("b.go", "@@ -1,40 +1,40 @@\n-partial\n... (diff truncated)\n")
+	v := view(t, checkpoint.DiffResult{
+		Truncated: true,
+		Patch:     patch("a.go", "@@ -1 +1 @@\n-before\n+complete\n") + cut,
+		Files: []checkpoint.FileDiffStat{
+			{Path: "a.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			{Path: "b.go", Status: checkpoint.FileModified, Insertions: 40, Deletions: 40},
+		},
+	}, 80, 20)
+	got := strings.Join(rows(v), "\n")
+	for _, want := range []string{"complete", "b.go", "Not shown because the diff was truncated"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "partial") {
+		t.Errorf("a cut file must not be shown as if it were complete:\n%s", got)
+	}
+}
+
+func TestFileContentCannotDriveTheTerminal(t *testing.T) {
+	v := view(t, checkpoint.DiffResult{Patch: patch("e.txt", "@@ -0,0 +1 @@\n+\x1b]0;owned\x07\x1b[2Jtext\n")}, 80, 8)
+	got := v.Render()
+	if strings.Contains(got, "\x1b]") || strings.Contains(got, "\x1b[2J") || !strings.Contains(ansi.Strip(got), "+ text") {
+		t.Fatalf("expected escapes removed and the text kept: %q", got)
+	}
+}
+
+func TestNavigationMovesBetweenFilesAndHunks(t *testing.T) {
+	long := "@@ -1,6 +1,6 @@\n a\n b\n c\n d\n e\n-f\n+F\n@@ -40 +40 @@\n-late\n+LATE\n"
+	result := checkpoint.DiffResult{Patch: patch("first.go", long) + patch("second.go", long)}
+	top := func(v View) string { return rows(v)[0] }
+	press := func(v View, key string) View {
+		t.Helper()
+		next, ok := v.Key(key)
+		if !ok {
+			t.Fatalf("key %q was not handled", key)
+		}
+		return next
+	}
+
+	narrow := view(t, result, 80, 5)
+	if got := top(press(narrow, "n")); !strings.Contains(got, "second.go") {
+		t.Fatalf("n must scroll to the next file, top row %q", got)
+	}
+	if got := top(press(press(narrow, "n"), "p")); !strings.Contains(got, "first.go") {
+		t.Fatalf("p must scroll back to the previous file, top row %q", got)
+	}
+	hunk := press(press(narrow, "]"), "]")
+	if got := top(hunk); !strings.Contains(got, "@@ -40") {
+		t.Fatalf("] must scroll to the next hunk, top row %q", got)
+	}
+	if got := top(press(hunk, "[")); !strings.Contains(got, "@@ -1,6") {
+		t.Fatalf("[ must scroll to the previous hunk, top row %q", got)
+	}
+	single := press(press(narrow, "s"), "n")
+	for range 40 {
+		single = press(single, "j")
+	}
+	if got := strings.Join(rows(single), "\n"); strings.Contains(got, "first.go") || !strings.Contains(got, "LATE") {
+		t.Fatalf("single file mode must show only the chosen file:\n%s", got)
+	}
+
+	wide := view(t, result, 120, 5)
+	if got := rows(wide)[1]; !strings.Contains(got, "second.go") {
+		t.Fatalf("a wide terminal must list the files, got %q", got)
+	}
+	if got := top(wide.Click(2, 1)); !strings.Contains(got, "M second.go  +2 -2") {
+		t.Fatalf("clicking a listed file must show it, top row %q", got)
+	}
+	if got := rows(press(wide, "b"))[1]; strings.Contains(got, "second.go") {
+		t.Fatalf("b must hide the file list, got %q", got)
+	}
+}

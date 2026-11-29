@@ -15,77 +15,35 @@ import (
 type inspectorTab int
 
 const (
-	inspectorTabDiff inspectorTab = iota
-	inspectorTabDetails
+	inspectorTabDetails inspectorTab = iota
 	inspectorTabSubagents
 	inspectorTabWorkflows
-
-	inspectorTabCheckpoints = inspectorTabDiff
-	inspectorTabInfo        = inspectorTabDetails
 )
 
 var inspectorTabLabels = []string{
-	"Changes",
 	"Context",
 	"Subagents",
 	"Workflows",
 }
 
-type diffSourceMode int
-
-const (
-	diffSourceTurn diffSourceMode = iota
-	diffSourceUncommitted
-	diffSourceBranch
-	diffSourceCommits
-	diffSourceCount
-)
-
-var diffSourceLabels = []string{
-	"Turn changes",
-	"Uncommitted",
-	"Branch vs base",
-	"Commits",
-}
-
 type inspectorAction struct {
-	loadCheckpointDiff *domain.CheckpointID
-	loadThreadDiff     bool
-	loadUncommitted    bool
-	loadBranchDiff     bool
-	loadRecentCommits  bool
-	loadCommitDiff     string
-	loadGitStatus      bool
-	toggleMaximize     bool
-	requestRollback    *domain.Checkpoint
-	answerWorkflowAsk  *AnswerWorkflowAskInput
-	resumeWorkflow     *domain.WorkflowRunID
+	loadGitStatus     bool
+	answerWorkflowAsk *AnswerWorkflowAskInput
+	resumeWorkflow    *domain.WorkflowRunID
 }
 
 type inspectorModel struct {
-	theme     Theme
-	width     int
-	height    int
-	focused   bool
-	maximized bool
-	tab       inspectorTab
+	theme   Theme
+	width   int
+	height  int
+	focused bool
+	tab     inspectorTab
 
 	projection *domain.ThreadProjection
 	provider   *provider.ProbeResult
 	workflows  []WorkflowOverview
 	gitStatus  *checkpoint.WorkspaceGitStatus
 	gitErr     string
-
-	// Diff tab state (4 modes)
-	sourceListOpen   bool
-	diffSource       diffSourceMode
-	checkpointCursor int
-	commits          []checkpoint.GitCommitSummary
-	commitCursor     int
-	diffResult       *checkpoint.DiffResult
-	diffLoading      bool
-	diffErr          string
-	diffViewport     viewport.Model
 
 	// Scrollable viewports for Details, Subagents, Workflows
 	detailsViewport   viewport.Model
@@ -106,8 +64,6 @@ func newInspectorModel(theme Theme) inspectorModel {
 	return inspectorModel{
 		theme:             theme,
 		tab:               inspectorTabDetails,
-		diffSource:        diffSourceTurn,
-		diffViewport:      newVP(),
 		detailsViewport:   newVP(),
 		subagentsViewport: newVP(),
 		workflowsViewport: newVP(),
@@ -128,28 +84,13 @@ func (in *inspectorModel) SetFocused(focused bool) {
 	in.focused = focused
 }
 
-func (in *inspectorModel) SetMaximized(maximized bool) {
-	in.maximized = maximized
-}
-
 func (in *inspectorModel) SetTab(tab inspectorTab) {
-	if tab < inspectorTabDiff || tab > inspectorTabWorkflows {
+	if tab < inspectorTabDetails || tab > inspectorTabWorkflows {
 		return
 	}
 	in.tab = tab
-	in.sourceListOpen = false
 	in.resizeViewports()
 	in.refreshAllContents()
-}
-
-func (in *inspectorModel) SetDiffSource(src diffSourceMode) {
-	if src < 0 || src >= diffSourceCount {
-		return
-	}
-	in.diffSource = src
-	in.sourceListOpen = false
-	in.resizeViewports()
-	in.refreshDiffContent()
 }
 
 func (in *inspectorModel) SetProjection(p *domain.ThreadProjection, prov *provider.ProbeResult) {
@@ -160,16 +101,8 @@ func (in *inspectorModel) SetProjection(p *domain.ThreadProjection, prov *provid
 	in.projection = p
 	in.provider = prov
 	if p == nil || p.Thread.ID != prevThread {
-		in.checkpointCursor = 0
-		in.commitCursor = 0
-		in.commits = nil
-		in.diffResult = nil
-		in.diffErr = ""
-		in.diffLoading = false
 		in.gitStatus = nil
 		in.gitErr = ""
-	} else if len(p.Checkpoints) > 0 && in.checkpointCursor >= len(p.Checkpoints) {
-		in.checkpointCursor = len(p.Checkpoints) - 1
 	}
 	in.resizeViewports()
 	in.refreshAllContents()
@@ -187,21 +120,6 @@ func (in *inspectorModel) SetGitStatus(status checkpoint.WorkspaceGitStatus, err
 	in.refreshDetailsContent()
 }
 
-func (in *inspectorModel) SetRecentCommits(commits []checkpoint.GitCommitSummary, err error) {
-	if err != nil {
-		in.commits = nil
-		in.diffErr = err.Error()
-		in.diffLoading = false
-	} else {
-		in.commits = append([]checkpoint.GitCommitSummary(nil), commits...)
-		if in.commitCursor >= len(in.commits) {
-			in.commitCursor = max(len(in.commits)-1, 0)
-		}
-	}
-	in.resizeViewports()
-	in.refreshDiffContent()
-}
-
 func (in *inspectorModel) SetWorkflows(workflows []WorkflowOverview) {
 	in.workflows = append([]WorkflowOverview(nil), workflows...)
 	if in.workflowCursor >= len(in.workflows) {
@@ -211,60 +129,9 @@ func (in *inspectorModel) SetWorkflows(workflows []WorkflowOverview) {
 	in.refreshWorkflowsContent()
 }
 
-func (in *inspectorModel) SetDiffLoading(loading bool) {
-	in.diffLoading = loading
-	if loading {
-		in.diffErr = ""
-	}
-	in.refreshDiffContent()
-}
-
-func (in *inspectorModel) SetDiffResult(diff *checkpoint.DiffResult, err error) {
-	in.diffLoading = false
-	if err != nil {
-		in.diffErr = err.Error()
-		in.diffResult = nil
-	} else {
-		in.diffErr = ""
-		in.diffResult = diff
-	}
-	in.refreshDiffContent()
-	in.diffViewport.GotoTop()
-}
-
-func (in *inspectorModel) SelectedCheckpoint() (domain.Checkpoint, bool) {
-	if in.projection == nil || len(in.projection.Checkpoints) == 0 {
-		return domain.Checkpoint{}, false
-	}
-	idx := clampInt(in.checkpointCursor, 0, len(in.projection.Checkpoints)-1)
-	return in.projection.Checkpoints[idx], true
-}
-
-func (in *inspectorModel) SelectCheckpointByID(id domain.CheckpointID) bool {
-	if in.projection == nil {
-		return false
-	}
-	for i, cp := range in.projection.Checkpoints {
-		if cp.ID == id {
-			in.checkpointCursor = i
-			return true
-		}
-	}
-	return false
-}
-
-func (in *inspectorModel) SelectedCommit() (checkpoint.GitCommitSummary, bool) {
-	if len(in.commits) == 0 {
-		return checkpoint.GitCommitSummary{}, false
-	}
-	return in.commits[clampInt(in.commitCursor, 0, len(in.commits)-1)], true
-}
-
 func (in *inspectorModel) UpdateMouse(msg tea.MouseMsg) tea.Cmd {
 	var cmd tea.Cmd
 	switch in.tab {
-	case inspectorTabDiff:
-		in.diffViewport, cmd = in.diffViewport.Update(msg)
 	case inspectorTabDetails:
 		in.detailsViewport, cmd = in.detailsViewport.Update(msg)
 	case inspectorTabSubagents:
@@ -277,10 +144,7 @@ func (in *inspectorModel) UpdateMouse(msg tea.MouseMsg) tea.Cmd {
 
 func (in *inspectorModel) selectView(view inspectorTab) inspectorAction {
 	in.SetTab(view)
-	switch view {
-	case inspectorTabDiff:
-		return in.actionForCurrentDiffSource()
-	case inspectorTabDetails:
+	if view == inspectorTabDetails {
 		return inspectorAction{loadGitStatus: true}
 	}
 	return inspectorAction{}
@@ -290,42 +154,21 @@ func (in *inspectorModel) Click(y int) inspectorAction {
 	if idx := y - in.navigationTop(); idx >= 0 && idx < len(inspectorTabLabels) {
 		return in.selectView(inspectorTab(idx))
 	}
-	source := y - in.bodyTop()
-	if in.tab == inspectorTabDiff && source >= 0 && source < in.sourceRows() {
-		if in.sourceRows() == 1 {
-			in.sourceListOpen = true
-			in.resizeViewports()
-			return inspectorAction{}
-		}
-		in.SetDiffSource(diffSourceMode(source))
-		return in.actionForCurrentDiffSource()
-	}
 	return inspectorAction{}
 }
 
 func (in *inspectorModel) Update(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
-	key := msg.String()
-	switch key {
-	case "1", "2", "3", "4":
+	views := inspectorTab(len(inspectorTabLabels))
+	switch key := msg.String(); key {
+	case "1", "2", "3":
 		return in.selectView(inspectorTab(key[0] - '1')), nil
-	case "z":
-		if in.tab == inspectorTabDiff {
-			return inspectorAction{toggleMaximize: true}, nil
-		}
-	}
-
-	if in.tab != inspectorTabDiff {
-		switch msg.String() {
-		case "[":
-			return in.selectView((in.tab + inspectorTab(len(inspectorTabLabels)) - 1) % inspectorTab(len(inspectorTabLabels))), nil
-		case "]":
-			return in.selectView((in.tab + 1) % inspectorTab(len(inspectorTabLabels))), nil
-		}
+	case "[":
+		return in.selectView((in.tab + views - 1) % views), nil
+	case "]":
+		return in.selectView((in.tab + 1) % views), nil
 	}
 
 	switch in.tab {
-	case inspectorTabDiff:
-		return in.updateDiffTab(msg)
 	case inspectorTabDetails:
 		return in.updateScrollViewport(&in.detailsViewport, msg)
 	case inspectorTabSubagents:
@@ -335,112 +178,6 @@ func (in *inspectorModel) Update(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd)
 	default:
 		return inspectorAction{}, nil
 	}
-}
-
-func (in *inspectorModel) actionForCurrentDiffSource() inspectorAction {
-	switch in.diffSource {
-	case diffSourceTurn:
-		if cp, ok := in.SelectedCheckpoint(); ok {
-			id := cp.ID
-			return inspectorAction{loadCheckpointDiff: &id}
-		}
-		return inspectorAction{loadThreadDiff: true}
-	case diffSourceUncommitted:
-		return inspectorAction{loadUncommitted: true}
-	case diffSourceBranch:
-		return inspectorAction{loadBranchDiff: true}
-	case diffSourceCommits:
-		if len(in.commits) == 0 {
-			return inspectorAction{loadRecentCommits: true}
-		}
-		if c, ok := in.SelectedCommit(); ok {
-			return inspectorAction{loadCommitDiff: c.SHA}
-		}
-		return inspectorAction{loadRecentCommits: true}
-	}
-	return inspectorAction{}
-}
-
-func (in *inspectorModel) updateDiffTab(msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
-	switch msg.String() {
-	case "s", "]":
-		in.SetDiffSource((in.diffSource + 1) % diffSourceCount)
-		return in.actionForCurrentDiffSource(), nil
-	case "[":
-		in.SetDiffSource((in.diffSource + diffSourceCount - 1) % diffSourceCount)
-		return in.actionForCurrentDiffSource(), nil
-	case "pgdown", "d":
-		in.diffViewport.HalfPageDown()
-		return inspectorAction{}, nil
-	case "pgup", "u", "ctrl+u":
-		in.diffViewport.HalfPageUp()
-		return inspectorAction{}, nil
-	case "g":
-		in.diffViewport.GotoTop()
-		return inspectorAction{}, nil
-	case "G":
-		in.diffViewport.GotoBottom()
-		return inspectorAction{}, nil
-	}
-
-	switch in.diffSource {
-	case diffSourceTurn:
-		switch msg.String() {
-		case "up", "k":
-			if in.projection != nil && in.checkpointCursor > 0 {
-				in.checkpointCursor--
-				id := in.projection.Checkpoints[in.checkpointCursor].ID
-				return inspectorAction{loadCheckpointDiff: &id}, nil
-			}
-		case "down", "j":
-			if in.projection != nil && in.checkpointCursor < len(in.projection.Checkpoints)-1 {
-				in.checkpointCursor++
-				id := in.projection.Checkpoints[in.checkpointCursor].ID
-				return inspectorAction{loadCheckpointDiff: &id}, nil
-			}
-		case "enter":
-			if cp, ok := in.SelectedCheckpoint(); ok {
-				id := cp.ID
-				return inspectorAction{loadCheckpointDiff: &id}, nil
-			}
-			return inspectorAction{loadThreadDiff: true}, nil
-		case "t":
-			return inspectorAction{loadThreadDiff: true}, nil
-		case "r":
-			if cp, ok := in.SelectedCheckpoint(); ok {
-				return inspectorAction{requestRollback: &cp}, nil
-			}
-		}
-
-	case diffSourceCommits:
-		switch msg.String() {
-		case "up", "k":
-			if in.commitCursor > 0 {
-				in.commitCursor--
-				return inspectorAction{loadCommitDiff: in.commits[in.commitCursor].SHA}, nil
-			}
-		case "down", "j":
-			if in.commitCursor < len(in.commits)-1 {
-				in.commitCursor++
-				return inspectorAction{loadCommitDiff: in.commits[in.commitCursor].SHA}, nil
-			}
-		case "enter":
-			if c, ok := in.SelectedCommit(); ok {
-				return inspectorAction{loadCommitDiff: c.SHA}, nil
-			}
-			return inspectorAction{loadRecentCommits: true}, nil
-		}
-
-	case diffSourceUncommitted, diffSourceBranch:
-		switch msg.String() {
-		case "enter":
-			return in.actionForCurrentDiffSource(), nil
-		}
-	}
-
-	var cmd tea.Cmd
-	in.diffViewport, cmd = in.diffViewport.Update(msg)
-	return inspectorAction{}, cmd
 }
 
 func (in *inspectorModel) updateScrollViewport(vp *viewport.Model, msg tea.KeyPressMsg) (inspectorAction, tea.Cmd) {
@@ -523,19 +260,6 @@ func (in *inspectorModel) updateWorkflows(msg tea.KeyPressMsg) (inspectorAction,
 func (in *inspectorModel) resizeViewports() {
 	innerW := max(in.width-4, 8)
 	tabVPH := max(in.navigationTop()-in.bodyTop(), 1)
-	listRows := 1
-	switch in.diffSource {
-	case diffSourceTurn:
-		if in.projection != nil && len(in.projection.Checkpoints) > 0 {
-			listRows = min(len(in.projection.Checkpoints), in.maxDiffItems()) + 2
-		}
-	case diffSourceCommits:
-		if len(in.commits) > 0 {
-			listRows = min(len(in.commits), in.maxDiffItems()) + 2
-		}
-	}
-	in.diffViewport.SetWidth(innerW)
-	in.diffViewport.SetHeight(max(tabVPH-in.sourceRows()-listRows, 1))
 	in.detailsViewport.SetWidth(innerW)
 	in.detailsViewport.SetHeight(tabVPH)
 	in.subagentsViewport.SetWidth(innerW)
@@ -545,47 +269,9 @@ func (in *inspectorModel) resizeViewports() {
 }
 
 func (in *inspectorModel) refreshAllContents() {
-	in.refreshDiffContent()
 	in.refreshDetailsContent()
 	in.refreshSubagentsContent()
 	in.refreshWorkflowsContent()
-}
-
-func (in *inspectorModel) refreshDiffContent() {
-	w := max(in.diffViewport.Width()-1, 8)
-	switch {
-	case in.diffLoading:
-		in.diffViewport.SetContent(in.theme.Muted.Render("Loading diff..."))
-	case in.diffErr != "":
-		in.diffViewport.SetContent(in.theme.ErrorCard.Width(w + in.theme.ErrorCard.GetHorizontalBorderSize()).Render(wrapTextPreserveIndent(in.diffErr, max(w-4, 8))))
-	case in.diffResult == nil:
-		in.diffViewport.SetContent(in.theme.Subtle.Render("Press Enter to load diff · s to switch source · z to maximize."))
-	default:
-		var lines []string
-		d := in.diffResult
-		if len(d.Files) == 0 && strings.TrimSpace(d.Patch) == "" {
-			in.diffViewport.SetContent(in.theme.Muted.Render("No changes in this view."))
-			return
-		}
-		statHeader := fmt.Sprintf("%d file(s)  %s %s",
-			len(d.Files),
-			in.theme.DiffAdd.Render(fmt.Sprintf("+%d", d.TotalInsertions)),
-			in.theme.DiffDel.Render(fmt.Sprintf("-%d", d.TotalDeletions)),
-		)
-		lines = append(lines, truncateString(statHeader, w))
-		for _, f := range d.Files {
-			stat := fmt.Sprintf(" %s %s (+%d -%d)", shortFileStatus(f.Status), f.Path, f.Insertions, f.Deletions)
-			lines = append(lines, in.theme.Muted.Render(truncateString(stat, w)))
-		}
-		if d.Patch != "" {
-			lines = append(lines, "")
-			lines = append(lines, in.theme.RenderUnifiedDiff(d.Patch, w))
-		}
-		if d.Truncated {
-			lines = append(lines, in.theme.PillWaiting.Render("diff truncated"))
-		}
-		in.diffViewport.SetContent(strings.Join(lines, "\n"))
-	}
 }
 
 func (in *inspectorModel) refreshDetailsContent() {
@@ -604,26 +290,11 @@ func (in *inspectorModel) refreshWorkflowsContent() {
 }
 
 func (in inspectorModel) navigationTop() int {
-	rows := in.height - len(inspectorTabLabels)
-	if rows > int(diffSourceCount) {
-		return rows - 1
-	}
-	return rows
+	return in.height - len(inspectorTabLabels) - 1
 }
 
 func (in inspectorModel) bodyTop() int {
-	return clampInt(in.navigationTop()-int(diffSourceCount)-1, 0, 3)
-}
-
-func (in inspectorModel) sourceRows() int {
-	if in.height >= 21 || in.sourceListOpen {
-		return int(diffSourceCount)
-	}
-	return 1
-}
-
-func (in inspectorModel) maxDiffItems() int {
-	return min(4, max(in.navigationTop()-in.bodyTop()-in.sourceRows()-4, 1))
+	return clampInt(in.navigationTop()-5, 0, 3)
 }
 
 func (in inspectorModel) View() string {
@@ -644,8 +315,6 @@ func (in inspectorModel) View() string {
 	switch in.tab {
 	case inspectorTabDetails:
 		body = in.detailsViewport.View()
-	case inspectorTabDiff:
-		body = in.viewDiffTab(innerW)
 	case inspectorTabSubagents:
 		body = in.subagentsViewport.View()
 	case inspectorTabWorkflows:
@@ -670,97 +339,6 @@ func (in inspectorModel) View() string {
 	for i, line := range lines {
 		lines[i] = "  " + truncateString(line, innerW)
 	}
-	return strings.Join(lines, "\n")
-}
-
-func (in inspectorModel) diffSourceList() []string {
-	if in.sourceRows() == 1 {
-		return []string{in.theme.Bold.Render(diffSourceLabels[in.diffSource] + " ▾")}
-	}
-	var lines []string
-	for i, label := range diffSourceLabels {
-		if diffSourceMode(i) == in.diffSource {
-			lines = append(lines, in.theme.Bold.Render("▸ "+label))
-		} else {
-			lines = append(lines, in.theme.Muted.Render("  "+label))
-		}
-	}
-	return lines
-}
-
-func (in inspectorModel) viewDiffTab(innerW int) string {
-	lines := in.diffSourceList()
-
-	switch in.diffSource {
-	case diffSourceTurn:
-		if in.projection == nil {
-			lines = append(lines, in.theme.Muted.Render("No active thread."))
-		} else {
-			cps := in.projection.Checkpoints
-			if len(cps) == 0 {
-				lines = append(lines, in.theme.Muted.Render("No checkpoints yet · s source · t thread diff"))
-			} else {
-				lines = append(lines, in.theme.SectionHeader.Render(fmt.Sprintf("CHECKPOINTS (%d)", len(cps))))
-				maxList := in.maxDiffItems()
-				start := scrollWindowStart(in.checkpointCursor, len(cps), maxList)
-				end := min(start+maxList, len(cps))
-				for i := start; i < end; i++ {
-					cp := cps[i]
-					sha := cp.CommitSHA
-					if len(sha) > 7 {
-						sha = sha[:7]
-					}
-					label := fmt.Sprintf("#%d %s", cp.OrdinalWithinScope, sha)
-					if cp.FilesTotal != nil {
-						label += fmt.Sprintf(" (%df +%d/-%d)", cp.FilesTotal.Count, cp.FilesTotal.Additions, cp.FilesTotal.Deletions)
-					}
-					label = truncateString(label, max(innerW-4, 6))
-					if i == in.checkpointCursor {
-						lines = append(lines, in.theme.OptionActive.Width(innerW).Render("▸ "+label))
-					} else {
-						lines = append(lines, in.theme.Muted.Render("  "+label))
-					}
-				}
-				lines = append(lines, in.theme.Subtle.Render(truncateString("s/[/] source · r Edit from here · t full · z max", innerW)))
-			}
-		}
-
-	case diffSourceCommits:
-		if len(in.commits) == 0 {
-			lines = append(lines, in.theme.Muted.Render("No recent commits loaded · Enter refresh"))
-		} else {
-			lines = append(lines, in.theme.SectionHeader.Render(fmt.Sprintf("COMMITS (%d)", len(in.commits))))
-			maxList := in.maxDiffItems()
-			start := scrollWindowStart(in.commitCursor, len(in.commits), maxList)
-			end := min(start+maxList, len(in.commits))
-			for i := start; i < end; i++ {
-				c := in.commits[i]
-				label := truncateString(fmt.Sprintf("%s %s", c.ShortSHA, c.Subject), max(innerW-4, 6))
-				if i == in.commitCursor {
-					lines = append(lines, in.theme.OptionActive.Width(innerW).Render("▸ "+label))
-				} else {
-					lines = append(lines, in.theme.Muted.Render("  "+label))
-				}
-			}
-			lines = append(lines, in.theme.Subtle.Render(truncateString("↑/↓ commit · s/[/] source · z max", innerW)))
-		}
-
-	case diffSourceUncommitted:
-		lines = append(lines, in.theme.Subtle.Render(truncateString("Working tree changes · Enter refresh · s/[/] source · z max", innerW)))
-
-	case diffSourceBranch:
-		base := "base"
-		if in.gitStatus != nil && in.gitStatus.BaseBranch != "" {
-			base = in.gitStatus.BaseBranch
-		}
-		lines = append(lines, in.theme.Subtle.Render(truncateString(fmt.Sprintf("Branch vs %s · Enter refresh · s/[/] source · z max", base), innerW)))
-	}
-
-	if !in.sourceListOpen {
-		space := max(0, in.navigationTop()-in.bodyTop()-1)
-		lines = lines[:min(len(lines), space)]
-	}
-	lines = append(lines, clipLinesToWidth(in.diffViewport.View(), innerW))
 	return strings.Join(lines, "\n")
 }
 
@@ -1014,21 +592,6 @@ func firstPendingWorkflowAsk(asks []domain.WorkflowAsk) *domain.WorkflowAsk {
 		}
 	}
 	return nil
-}
-
-func shortFileStatus(st checkpoint.FileChangeStatus) string {
-	switch st {
-	case checkpoint.FileAdded:
-		return "A"
-	case checkpoint.FileDeleted:
-		return "D"
-	case checkpoint.FileRenamed:
-		return "R"
-	case checkpoint.FileCopied:
-		return "C"
-	default:
-		return "M"
-	}
 }
 
 func yesNo(b bool) string {

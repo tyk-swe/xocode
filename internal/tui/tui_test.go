@@ -77,6 +77,10 @@ type fakeBackend struct {
 	subs []chan Event
 }
 
+func onePatch(path, hunks string) string {
+	return fmt.Sprintf("diff --git a/%[1]s b/%[1]s\n--- a/%[1]s\n+++ b/%[1]s\n%[2]s", path, hunks)
+}
+
 func newFakeBackend() *fakeBackend {
 	now := time.Now().UTC()
 	proj1 := domain.Project{
@@ -418,7 +422,7 @@ func newFakeBackend() *fakeBackend {
 				ToRef:           "refs/xocode/checkpoints/thr_1/0",
 				Files:           []checkpoint.FileDiffStat{{Path: "internal/tui/backend.go", Status: checkpoint.FileAdded, Insertions: 10}},
 				TotalInsertions: 10,
-				Patch:           "diff --git a/internal/tui/backend.go b/internal/tui/backend.go\n@@ -0,0 +1,3 @@\n+package tui\n+// backend\n",
+				Patch:           "diff --git a/internal/tui/backend.go b/internal/tui/backend.go\nnew file mode 100644\n--- /dev/null\n+++ b/internal/tui/backend.go\n@@ -0,0 +1,2 @@\n+package tui\n+// backend\n",
 			},
 			cp2ID: {
 				FromRef:         "refs/xocode/checkpoints/thr_1/0",
@@ -426,7 +430,7 @@ func newFakeBackend() *fakeBackend {
 				Files:           []checkpoint.FileDiffStat{{Path: "internal/tui/app.go", Status: checkpoint.FileModified, Insertions: 45, Deletions: 12}},
 				TotalInsertions: 45,
 				TotalDeletions:  12,
-				Patch:           "diff --git a/internal/tui/app.go b/internal/tui/app.go\n@@ -10,3 +10,4 @@\n-oldLine()\n+newLine()\n+extraLine()\n",
+				Patch:           onePatch("internal/tui/app.go", "@@ -10 +10,2 @@\n-oldLine()\n+newLine()\n+extraLine()\n"),
 			},
 		},
 		thrDiffs: map[domain.ThreadID]*checkpoint.DiffResult{
@@ -436,7 +440,7 @@ func newFakeBackend() *fakeBackend {
 				Files:           []checkpoint.FileDiffStat{{Path: "internal/tui/app.go", Status: checkpoint.FileModified, Insertions: 45, Deletions: 12}},
 				TotalInsertions: 45,
 				TotalDeletions:  12,
-				Patch:           "diff --git a/internal/tui/app.go b/internal/tui/app.go\n@@ -1,2 +1,2 @@\n-before\n+after\n",
+				Patch:           onePatch("internal/tui/app.go", "@@ -1 +1 @@\n-before\n+after\n"),
 			},
 		},
 	}
@@ -1160,12 +1164,12 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 			t.Errorf("title or context missing at %dx%d:\n%s", sz[0], sz[1], v)
 		}
 	}
-	m = leader(t, m, 'd')
-	if !strings.Contains(screen(m), "Turn changes") {
-		t.Fatal("changes did not open on a narrow terminal")
+	m = leader(t, m, 'b')
+	if !strings.Contains(screen(m), "Workspace") {
+		t.Fatalf("the context pane did not open on a narrow terminal:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyTab))
-	if m.Focus() != FocusComposer || strings.Contains(screen(m), "Turn changes") {
+	if m.Focus() != FocusComposer || strings.Contains(screen(m), "Workspace") {
 		t.Fatal("moving focus to the composer left the drawer covering the conversation")
 	}
 
@@ -1340,14 +1344,14 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 		t.Fatalf("expected provider switch to codex/gpt-5-codex, got %+v", fb.providerSwitches)
 	}
 
-	// /diff opens inspector and loads thread diff
+	// /diff opens the diff viewer on the whole thread
 	m = typeText(t, m, "/diff")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.diffThreadHits) == 0 {
 		t.Fatalf("expected /diff to invoke DiffThread")
 	}
-	if !strings.Contains(screen(m), "+after") {
-		t.Errorf("expected unified diff content in inspector view")
+	if !strings.Contains(screen(m), "+ after") {
+		t.Errorf("expected the thread diff in the diff viewer, got:\n%s", screen(m))
 	}
 
 	// /help opens help overlay and Esc closes it
@@ -1400,7 +1404,7 @@ func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
 
 	proj := *m.ActiveProjection()
 	proj.RuntimeRequests = []domain.RuntimeRequest{approvalReq}
-	m, _ = m.applyThreadProjection(proj, false)
+	m, _ = m.applyThreadProjection(proj)
 
 	if m.Focus() != FocusRuntimeRequest {
 		t.Fatalf("expected auto-focus on pending runtime request, got %v", m.Focus())
@@ -1449,7 +1453,7 @@ func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
 	}
 	proj2 := *m.ActiveProjection()
 	proj2.RuntimeRequests = []domain.RuntimeRequest{questionReq}
-	m, _ = m.applyThreadProjection(proj2, false)
+	m, _ = m.applyThreadProjection(proj2)
 
 	if !strings.Contains(screen(m), "AGENT QUESTION") || !strings.Contains(screen(m), "SQLite WAL") {
 		t.Errorf("expected inline structured question card in timeline")
@@ -1468,58 +1472,137 @@ func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
 	}
 }
 
-func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
+func TestDiffViewerShowsEachSourceAndFollowsNewTurns(t *testing.T) {
+	fb := newFakeBackend()
+	fb.uncommittedDiff = checkpoint.DiffResult{Patch: onePatch("dirty.go", "@@ -1 +1 @@\n-clean\n+dirtyLine\n")}
+	fb.branchDiff = checkpoint.DiffResult{Patch: onePatch("branch.go", "@@ -1 +1 @@\n-base\n+branchLine\n")}
+	fb.recentCommits = []checkpoint.GitCommitSummary{{SHA: "deadbeef1234", ShortSHA: "deadbee", Subject: "feat: add diff panel"}}
+	fb.commitDiffs = map[string]checkpoint.DiffResult{
+		"deadbeef1234": {Patch: onePatch("commit.go", "@@ -1 +1 @@\n-parent\n+commitLine\n")},
+	}
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	expect := func(parts ...string) {
+		t.Helper()
+		view := screen(m)
+		assertStrictFrameBounds(t, "diff", view, 140, 36)
+		for _, part := range parts {
+			if !strings.Contains(view, part) {
+				t.Fatalf("expected %q in the diff viewer, got:\n%s", part, view)
+			}
+		}
+	}
+	choose := func(source string) {
+		t.Helper()
+		m = sendKey(t, m, typed('d'))
+		m = typeText(t, m, source)
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
+
+	m = leader(t, m, 'd')
+	expect("All turns", "internal/tui/app.go", "- before", "+ after")
+	if strings.Contains(screen(m), "Ask anything") {
+		t.Fatalf("expected the diff viewer to replace the conversation, got:\n%s", screen(m))
+	}
+	choose("uncommitted")
+	expect("Uncommitted changes", "+ dirtyLine")
+	choose("branch changes")
+	expect("+ branchLine")
+	choose("diff panel")
+	expect("Commit deadbeef", "+ commitLine")
+	choose("turn 1")
+	expect("Turn 1", "+ newLine()")
+
+	choose("all turns")
+	fb.mu.Lock()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{Patch: onePatch("later.go", "@@ -1 +1 @@\n-old\n+laterLine\n")}
+	fb.threads["thr_1"].Checkpoints = append(fb.threads["thr_1"].Checkpoints, domain.Checkpoint{ID: "chk_3", ThreadID: "thr_1", OrdinalWithinScope: 2})
+	fb.mu.Unlock()
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+	expect("+ laterLine")
+
+	m = sendKey(t, m, typed('q'))
+	if !strings.Contains(screen(m), "Ask anything") || strings.Contains(screen(m), "+ laterLine") {
+		t.Fatalf("expected q to return to the conversation, got:\n%s", screen(m))
+	}
+}
+
+func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
+	openTurn := func() {
+		t.Helper()
+		if m.composer.Value() != "" {
+			m = sendKey(t, m, press('c', tea.ModCtrl))
+		}
+		m = typeText(t, m, "/diff chk_2")
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
 
 	m = leader(t, m, 'd')
-	if !m.showInspector || m.Focus() != FocusInspector {
-		t.Fatalf("expected Ctrl+D to open and focus Inspector, got show=%v focus=%v", m.showInspector, m.Focus())
-	}
-	if len(fb.diffCheckpointHits) == 0 {
-		t.Fatalf("expected checkpoint diff load when opening Inspector")
-	}
-
-	// Move down to checkpoint #1, verify diff updates, then press 'r' to rollback.
-	m = sendKey(t, m, press(tea.KeyDown))
-	if !strings.Contains(screen(m), "+newLine()") {
-		t.Errorf("expected checkpoint #1 unified diff patch in inspector")
-	}
-
 	m = sendKey(t, m, typed('r'))
-	if m.Overlay() != OverlayRollbackConfirm {
-		t.Fatalf("expected OverlayRollbackConfirm, got %v", m.Overlay())
+	if m.Overlay() != OverlayNone {
+		t.Fatalf("a diff spanning several turns has no single rollback point, got overlay %v", m.Overlay())
 	}
-	if !strings.Contains(screen(m), "Edit from here?") || !strings.Contains(screen(m), "Revert and keep changes") {
-		t.Errorf("expected T3 Code Edit from here rollback confirmation dialog")
-	}
+	m = sendKey(t, m, press(tea.KeyEscape))
 
-	// Default choice is "Revert and keep changes" (RestoreFiles: false), restoring the prompt to composer.
+	openTurn()
+	m = sendKey(t, m, typed('r'))
+	if !strings.Contains(screen(m), "Edit from here?") {
+		t.Fatalf("expected the rollback confirmation, got:\n%s", screen(m))
+	}
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_2" || fb.rollbackInputs[0].RestoreFiles {
-		t.Fatalf("expected default rollback to keep files (RestoreFiles: false), got: %+v", fb.rollbackInputs)
+		t.Fatalf("expected the default rollback to keep files, got %+v", fb.rollbackInputs)
+	}
+	if view := screen(m); !strings.Contains(view, "Ask anything") && !strings.Contains(view, "Build the Bubble Tea TUI layout.") {
+		t.Fatalf("expected rollback to return to the conversation, got:\n%s", view)
 	}
 	if !strings.Contains(m.composer.Value(), "Build the Bubble Tea TUI layout.") {
 		t.Errorf("expected original prompt restored to composer, got %q", m.composer.Value())
 	}
 
-	// Verify capability-driven refusal when provider cannot roll back conversation.
-	m = typeText(t, m, "") // no-op
+	fb.mu.Lock()
+	fb.threads["thr_1"].Thread.WorktreePath = ""
+	fb.mu.Unlock()
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+	openTurn()
+	m = sendKey(t, m, typed('r'))
+	if !strings.Contains(screen(m), "disabled outside isolated worktrees") {
+		t.Errorf("expected clear disabled reason when thread is not in an isolated worktree")
+	}
+	m = sendKey(t, m, typed('2'))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.rollbackInputs) != 2 || fb.rollbackInputs[1].RestoreFiles {
+		t.Fatalf("reverting files must stay blocked outside an isolated worktree, got %+v", fb.rollbackInputs)
+	}
+
 	_ = fb.SwitchProvider(context.Background(), "thr_1", domain.ModelSelection{InstanceID: "acp-local", Model: "acp-default"})
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
-	m.setFocus(FocusInspector)
+	openTurn()
 	m = sendKey(t, m, typed('r'))
 	if !strings.Contains(screen(m), "Provider does not support conversation rollback") {
 		t.Errorf("expected honest capability warning when provider cannot roll back conversation")
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 {
+	if len(fb.rollbackInputs) != 2 {
 		t.Fatalf("rollback must be blocked when provider lacks conversation rollback capability")
 	}
+}
 
-	// Switch to Info (2), Subagents (3), Workflows (4) tabs and verify content + Ask answering.
-	m = sendKey(t, m, typed('2'))
+func TestContextPaneShowsUsageSubagentsAndWorkflows(t *testing.T) {
+	fb := newFakeBackend()
+	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/tui", Upstream: "origin/feat/tui"}
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	m = leader(t, m, 'b')
+	if !strings.Contains(screen(m), "origin/feat/tui") {
+		t.Errorf("expected live Git workspace status in the context pane, got:\n%s", screen(m))
+	}
+
+	m = sendKey(t, m, typed('1'))
 	if !strings.Contains(screen(m), "Token usage") {
 		t.Errorf("missing reported token usage in thread context")
 	}
@@ -1528,12 +1611,12 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 		t.Errorf("missing provider capabilities after scrolling through context")
 	}
 
-	m = sendKey(t, m, typed('3'))
+	m = sendKey(t, m, typed('2'))
 	if !strings.Contains(screen(m), "Verifier Agent") {
 		t.Errorf("expected subagent listed on Subagents tab")
 	}
 
-	m = sendKey(t, m, typed('4'))
+	m = sendKey(t, m, typed('3'))
 	wfView := screen(m)
 	if !strings.Contains(wfView, "Release Verification") || !strings.Contains(wfView, "Ship release v1.0.0?") {
 		t.Errorf("expected workflow run & open ask on Workflows tab")
@@ -2101,7 +2184,7 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	}
 	proj := *m.ActiveProjection()
 	proj.RuntimeRequests = []domain.RuntimeRequest{multiQ}
-	m, _ = m.applyThreadProjection(proj, false)
+	m, _ = m.applyThreadProjection(proj)
 	if !strings.Contains(screen(m), "[1]") || !strings.Contains(screen(m), "[2]") {
 		t.Errorf("expected [1]/[2] keycap badges on question options")
 	}
@@ -2125,7 +2208,7 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	}
 	proj2 := *m.ActiveProjection()
 	proj2.RuntimeRequests = []domain.RuntimeRequest{pendingApp}
-	m, _ = m.applyThreadProjection(proj2, false)
+	m, _ = m.applyThreadProjection(proj2)
 	m.setFocus(FocusComposer)
 	m = typeText(t, m, "Use a dry-run flag instead")
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -2138,135 +2221,19 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	}
 }
 
-func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
-	fb := newFakeBackend()
-	fb.uncommittedDiff = checkpoint.DiffResult{
-		Files:           []checkpoint.FileDiffStat{{Path: "dirty.go", Status: checkpoint.FileModified, Insertions: 3, Deletions: 1}},
-		TotalInsertions: 3,
-		TotalDeletions:  1,
-		Patch:           "diff --git a/dirty.go b/dirty.go\n+dirtyLine\n",
-	}
-	fb.branchDiff = checkpoint.DiffResult{
-		Files:           []checkpoint.FileDiffStat{{Path: "branch.go", Status: checkpoint.FileAdded, Insertions: 7}},
-		TotalInsertions: 7,
-		Patch:           "diff --git a/branch.go b/branch.go\n+branchLine\n",
-	}
-	fb.recentCommits = []checkpoint.GitCommitSummary{
-		{SHA: "deadbeef1234", ShortSHA: "deadbee", Subject: "feat: add diff panel"},
-	}
-	fb.commitDiffs = map[string]checkpoint.DiffResult{
-		"deadbeef1234": {
-			Files:           []checkpoint.FileDiffStat{{Path: "commit.go", Status: checkpoint.FileModified, Insertions: 2}},
-			TotalInsertions: 2,
-			Patch:           "diff --git a/commit.go b/commit.go\n+commitLine\n",
-		},
-	}
-	fb.gitStatus = checkpoint.WorkspaceGitStatus{
-		RepoRoot:         "/repo/xocode",
-		Branch:           "feat/tui",
-		BaseBranch:       "main",
-		Upstream:         "origin/feat/tui",
-		Ahead:            2,
-		Behind:           1,
-		UncommittedFiles: 1,
-		Additions:        3,
-		Deletions:        1,
-		IsWorktree:       true,
-	}
-
-	m := bootModel(t, fb, 140, 36)
-	defer m.Close()
-
-	// Ctrl+D opens Diff panel AND immediately focuses Inspector so 's'/'z'/'2' work without F6.
-	m = leader(t, m, 'd')
-	if !m.showInspector || m.inspector.tab != inspectorTabDiff || m.Focus() != FocusInspector {
-		t.Fatalf("expected Ctrl+D to open Diff tab and focus Inspector, got show=%v tab=%v focus=%v", m.showInspector, m.inspector.tab, m.Focus())
-	}
-
-	// Pressing 's' immediately operates on the Diff panel without needing F6.
-	m = sendKey(t, m, typed('s')) // Uncommitted
-	if fb.uncommittedDiffHits == 0 || !strings.Contains(screen(m), "+dirtyLine") {
-		t.Fatalf("expected Uncommitted diff mode to load and render dirty diff immediately after Ctrl+D")
-	}
-
-	m = leader(t, m, 'd')
-	if !strings.Contains(screen(m), "Token usage") || strings.Contains(screen(m), "+dirtyLine") || m.Focus() != FocusComposer {
-		t.Fatalf("closing Changes did not restore the docked context and composer:\n%s", screen(m))
-	}
-
-	// Reopen with Ctrl+D and cycle remaining diff modes without manually setting focus.
-	m = leader(t, m, 'd')
-	if !m.showInspector || m.Focus() != FocusInspector {
-		t.Fatalf("expected Ctrl+D reopen to focus Inspector")
-	}
-	m = sendKey(t, m, typed('s')) // Branch vs base
-	if fb.branchDiffHits == 0 || !strings.Contains(screen(m), "+branchLine") {
-		t.Fatalf("expected Branch vs base diff mode to load and render branch diff")
-	}
-	m = sendKey(t, m, typed('s')) // Commits
-	if fb.recentCommitsHits == 0 || len(fb.commitDiffHits) == 0 || !strings.Contains(screen(m), "+commitLine") {
-		t.Fatalf("expected Commits diff mode to load commits and commit diff")
-	}
-
-	// Maximize diff ('z') expands inspector to full canvas width, 'z' restores.
-	m = sendKey(t, m, typed('z'))
-	if !m.diffMaximized || m.inspector.width != 140 {
-		t.Fatalf("expected z to maximize diff to full width 140, got max=%v w=%d", m.diffMaximized, m.inspector.width)
-	}
-	assertStrictFrameBounds(t, "maximized-diff", screen(m), 140, 36)
-	m = sendKey(t, m, typed('z'))
-	if m.diffMaximized {
-		t.Fatalf("expected second z to restore diff panel")
-	}
-
-	// Details tab shows live Git status (branch, upstream, ahead/behind, dirty).
-	m = sendKey(t, m, typed('2'))
-	detailsView := screen(m)
-	if !strings.Contains(detailsView, "Workspace") || !strings.Contains(detailsView, "origin/feat/tui") {
-		t.Errorf("expected live Git workspace status on Details tab")
-	}
-
-	// Worktree gating on "Edit from here": non-worktree thread disables "Revert files too".
-	m = sendKey(t, m, typed('1'))
-	m = sendKey(t, m, typed('s')) // back to Turn changes
-	fb.mu.Lock()
-	fb.threads["thr_1"].Thread.WorktreePath = ""
-	fb.mu.Unlock()
-	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
-	m.setFocus(FocusInspector)
-	m = sendKey(t, m, typed('r'))
-	modalView := screen(m)
-	if !strings.Contains(modalView, "disabled outside isolated worktrees") {
-		t.Errorf("expected clear disabled reason when thread is not in an isolated worktree")
-	}
-	// Pressing '2' cannot select Revert files too when not in an isolated worktree.
-	m = sendKey(t, m, typed('2'))
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].RestoreFiles {
-		t.Fatalf("Revert files too must stay blocked outside isolated worktree, got %+v", fb.rollbackInputs)
-	}
-}
-
-func TestCompactChangesShowsDiffAndAllSources(t *testing.T) {
+func TestDiffViewerFitsShortTerminals(t *testing.T) {
 	m := bootModel(t, newFakeBackend(), 44, 12)
 	defer m.Close()
 	m = leader(t, m, 'd')
-	if !strings.Contains(screen(m), "file(s)") {
-		t.Fatalf("checkpoint diff is hidden on a short terminal:\n%s", screen(m))
+	view := screen(m)
+	assertStrictFrameBounds(t, "short-diff", view, 44, 12)
+	if !strings.Contains(view, "+ after") || !strings.Contains(view, "esc back") {
+		t.Fatalf("expected the diff and a way back on a short terminal, got:\n%s", view)
 	}
-	for _, label := range []string{"Turn changes", "Commits"} {
-		view := screen(m)
-		rows := strings.Split(view, "\n")
-		y := slices.IndexFunc(rows, func(line string) bool { return strings.Contains(line, label) })
-		if y < 0 {
-			t.Fatalf("cannot select %q on a short terminal:\n%s", label, view)
-		}
-		x := ansi.StringWidth(rows[y][:strings.Index(rows[y], label)])
-		next, cmd := m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
-		m = runCmd(t, next.(Model), cmd)
-	}
-	if !strings.Contains(screen(m), "No recent commits") {
-		t.Fatalf("clicking Commits did not switch the diff source:\n%s", screen(m))
+	m = sendKey(t, m, typed('d'))
+	assertStrictFrameBounds(t, "short-diff-sources", screen(m), 44, 12)
+	if !strings.Contains(screen(m), "Uncommitted changes") {
+		t.Fatalf("expected the source dialog on a short terminal, got:\n%s", screen(m))
 	}
 }
 
@@ -2323,7 +2290,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = leader(t, m, 'd')
+	m = leader(t, m, 'b')
 	contextClick := tea.MouseClickMsg{
 		X:      m.inspectorRect.x + 10,
 		Y:      m.inspectorRect.y + m.inspector.navigationTop() + 1,
@@ -2331,8 +2298,8 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	next, cmd := m.Update(contextClick)
 	m = runCmd(t, next.(Model), cmd)
-	if m.Focus() != FocusInspector || m.inspector.tab != inspectorTabDetails {
-		t.Fatalf("clicking Context selected focus=%v view=%v", m.Focus(), m.inspector.tab)
+	if m.Focus() != FocusInspector || m.inspector.tab != inspectorTabSubagents {
+		t.Fatalf("clicking Subagents selected focus=%v view=%v", m.Focus(), m.inspector.tab)
 	}
 
 	// Mouse wheel over sidebar/inspector/timeline routes cleanly without panicking.
