@@ -33,8 +33,8 @@ var slashCatalog = []slashSpec{
 	{name: "plan", usage: "/plan", desc: "Toggle Plan mode (default <-> plan)"},
 	{name: "effort", usage: "/effort [level]", desc: "Open effort picker or set reasoning effort"},
 	{name: "fast", usage: "/fast [on|off]", desc: "Toggle fast mode"},
-	{name: "mode", usage: "/mode <runtime|plan|default>", desc: "Switch permissions or interaction mode", needsArgs: true},
-	{name: "provider", usage: "/provider <instance> [model]", desc: "Switch provider (native or handoff)", needsArgs: true},
+	{name: "mode", usage: "/mode [runtime|plan|default]", desc: "Open permissions picker or switch mode"},
+	{name: "provider", usage: "/provider [instance] [model]", desc: "Open provider picker or switch provider"},
 	{name: "fork", usage: "/fork [title]", desc: "Fork active thread from latest stable point"},
 	{name: "rollback", usage: "/rollback [checkpoint]", desc: "Open Edit from here rollback modal"},
 	{name: "diff", usage: "/diff [checkpoint]", desc: "Open right Diff panel"},
@@ -80,13 +80,20 @@ func matchingSlashSpecs(input string) []slashSpec {
 		return nil
 	}
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-	out := make([]slashSpec, 0, len(slashCatalog))
+	exact := make([]slashSpec, 0, 1)
+	rest := make([]slashSpec, 0, len(slashCatalog))
 	for _, spec := range slashCatalog {
-		if prefix == "" || strings.HasPrefix(spec.name, prefix) {
-			out = append(out, spec)
+		if prefix == "" {
+			rest = append(rest, spec)
+			continue
+		}
+		if spec.name == prefix {
+			exact = append(exact, spec)
+		} else if strings.HasPrefix(spec.name, prefix) {
+			rest = append(rest, spec)
 		}
 	}
-	return out
+	return append(exact, rest...)
 }
 
 type queuedRunSummary struct {
@@ -552,27 +559,28 @@ func (c *composerModel) View(ctx composerRenderCtx) string {
 	return clampRenderedBox(rendered, c.width, c.height)
 }
 
-func (c composerModel) ModelPillWidth(ctx composerRenderCtx) int {
-	prov := strings.TrimSpace(ctx.ProviderLabel)
-	if prov == "" {
-		prov = "provider"
-	}
-	mod := strings.TrimSpace(ctx.ModelLabel)
-	if mod == "" {
-		mod = "default"
-	}
-	pillText := fmt.Sprintf("[%s] %s", prov, mod)
-	if eff := strings.TrimSpace(ctx.EffortLabel); eff != "" && eff != "default" {
-		pillText += " · " + eff
-	}
-	if ctx.FastMode {
-		pillText += " ⚡"
-	}
-	return visualWidth(c.theme.ComposerPill.Render(pillText))
+type composerPillSpans struct {
+	model    paneRect
+	perm     paneRect
+	plan     paneRect
+	worktree paneRect
 }
 
-func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) string {
+func (c composerModel) buildLeftPills(ctx composerRenderCtx) ([]string, composerPillSpans) {
 	var leftParts []string
+	var spans composerPillSpans
+	curX := 0
+
+	appendPart := func(rendered string) paneRect {
+		if len(leftParts) > 0 {
+			curX++
+		}
+		w := visualWidth(rendered)
+		rect := paneRect{x: curX, y: 0, w: w, h: 1}
+		leftParts = append(leftParts, rendered)
+		curX += w
+		return rect
+	}
 
 	prov := strings.TrimSpace(ctx.ProviderLabel)
 	if prov == "" {
@@ -589,40 +597,55 @@ func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) st
 	if ctx.FastMode {
 		pillText += " ⚡"
 	}
-	modelPill := c.theme.ComposerPill.Render(pillText)
-	c.modelPillWidth = visualWidth(modelPill)
-	leftParts = append(leftParts, modelPill)
+	pillText += " ▾"
+	spans.model = appendPart(c.theme.ComposerPill.Render(pillText))
 
 	if ctx.RuntimeMode != "" && ctx.RuntimeMode != ctx.DefaultRuntimeMode {
 		spec := permissionSpecForMode(ctx.RuntimeMode)
 		if spec.dangerous {
-			leftParts = append(leftParts, c.theme.ComposerPermWarnPill.Render(spec.label))
+			spans.perm = appendPart(c.theme.ComposerPermWarnPill.Render(spec.label))
 		} else {
-			leftParts = append(leftParts, c.theme.ComposerPillActive.Render(spec.label))
+			spans.perm = appendPart(c.theme.ComposerPillActive.Render(spec.label))
 		}
 	}
 
 	if ctx.InteractionMode == domain.InteractionModePlan {
-		leftParts = append(leftParts, c.theme.ComposerPlanPill.Render("Plan"))
+		spans.plan = appendPart(c.theme.ComposerPlanPill.Render("Plan"))
 	}
 
 	if ctx.DraftMode {
 		if ctx.UseWorktree {
-			leftParts = append(leftParts, c.theme.PillWorktree.Render("⎇ New worktree"))
+			spans.worktree = appendPart(c.theme.PillWorktree.Render("⎇ New worktree"))
 		} else {
-			leftParts = append(leftParts, c.theme.ComposerPillInactive.Render("Local"))
+			spans.worktree = appendPart(c.theme.ComposerPillInactive.Render("Local"))
 		}
 	}
 
 	if ctx.EditingQueuedRunID != "" {
-		leftParts = append(leftParts, c.theme.PillQueued.Render("Editing queued"))
+		appendPart(c.theme.PillQueued.Render("Editing queued"))
 	}
 
 	if ctx.PendingApproval {
-		leftParts = append(leftParts, c.theme.PillApproval.Render("Approval · Ctrl+A"))
+		appendPart(c.theme.PillApproval.Render("Approval · Ctrl+A"))
 	} else if ctx.PendingInput {
-		leftParts = append(leftParts, c.theme.PillInput.Render("Input · Ctrl+A"))
+		appendPart(c.theme.PillInput.Render("Input · Ctrl+A"))
 	}
+
+	return leftParts, spans
+}
+
+func (c composerModel) PillSpans(ctx composerRenderCtx) composerPillSpans {
+	_, spans := c.buildLeftPills(ctx)
+	return spans
+}
+
+func (c composerModel) ModelPillWidth(ctx composerRenderCtx) int {
+	return c.PillSpans(ctx).model.w
+}
+
+func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) string {
+	leftParts, spans := c.buildLeftPills(ctx)
+	c.modelPillWidth = spans.model.w
 
 	hasText := strings.TrimSpace(c.input.Value()) != ""
 	isRunning := ctx.Shell != nil && ctx.Shell.ActiveRunID != nil

@@ -205,15 +205,14 @@ func keySpecial(t tea.KeyType) tea.KeyMsg {
 }
 
 func applyKeys(m modelPickerModel, msgs ...tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
-	var res *modelPickerResult
-	var closed bool
+	var act modelPickerAction
 	for _, msg := range msgs {
-		m, res, closed = m.Update(msg)
-		if closed {
-			return m, res, true
+		m, act = m.Update(msg)
+		if act.Closed {
+			return m, act.Result, true
 		}
 	}
-	return m, res, closed
+	return m, act.Result, act.Closed
 }
 
 func newFullTrueColorTheme() Theme {
@@ -275,7 +274,8 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 			t.Fatalf("expected initial options preserved, got %#v", opts)
 		}
 
-		_, res, closed := p.Update(keySpecial(tea.KeyEnter))
+		_, act := p.Update(keySpecial(tea.KeyEnter))
+		res, closed := act.Result, act.Closed
 		if !closed || res == nil {
 			t.Fatalf("expected confirm on Enter, got res=%v closed=%v", res, closed)
 		}
@@ -305,7 +305,7 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 		}
 	})
 
-	t.Run("esc cancels without applying", func(t *testing.T) {
+	t.Run("esc clears search query first then cancels on second esc", func(t *testing.T) {
 		t.Parallel()
 		p := newModelPickerModel(DefaultTheme())
 		p.Open(
@@ -316,11 +316,21 @@ func TestModelPickerOpenAndInitialFocus(t *testing.T) {
 			pickerFocusModels,
 		)
 		p, res, closed := applyKeys(p, append(keyRunes("custom"), keySpecial(tea.KeyEsc))...)
-		if !closed {
-			t.Fatalf("expected Esc to close picker")
+		if closed {
+			t.Fatalf("expected first Esc to clear filter instead of closing picker")
+		}
+		if p.searchQuery != "" {
+			t.Fatalf("expected search query cleared on first Esc, got %q", p.searchQuery)
 		}
 		if res != nil {
 			t.Fatalf("expected nil result on Esc, got %+v", res)
+		}
+		p, res, closed = applyKeys(p, keySpecial(tea.KeyEsc))
+		if !closed {
+			t.Fatalf("expected second Esc to close picker")
+		}
+		if res != nil {
+			t.Fatalf("expected nil result on second Esc, got %+v", res)
 		}
 		_ = p
 	})
@@ -336,12 +346,18 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		"synth-claude",
 		domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"},
 		domain.RuntimeModeAuto,
-		pickerFocusProviders,
+		pickerFocusEffort,
 	)
 
-	p, res, closed := applyKeys(p, keySpecial(tea.KeyDown))
+	// Edit effort on synth-claude, then switch to synth-codex and confirm edits do not leak.
+	p, _, _ = applyKeys(p, keySpecial(tea.KeyDown), keySpecial(tea.KeySpace), keySpecial(tea.KeyLeft), keySpecial(tea.KeyLeft))
+	if p.Focus() != pickerFocusProviders {
+		t.Fatalf("expected focus on Providers, got %v", p.Focus())
+	}
+
+	p, res, closed := applyKeys(p, keySpecial(tea.KeyRight))
 	if closed || res != nil {
-		t.Fatalf("unexpected close on provider down")
+		t.Fatalf("unexpected close on provider right")
 	}
 
 	prov, ok := p.SelectedProvider()
@@ -355,9 +371,19 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		t.Fatalf("expected unsupported Auto mode reconciled to Supervised on synth-codex, got %q", p.SelectedRuntimeMode())
 	}
 
-	p, res, closed = p.Update(keySpecial(tea.KeyEnter))
+	// Enter on Providers advances to Models instead of closing immediately.
+	p, act := p.Update(keySpecial(tea.KeyEnter))
+	if act.Closed || act.Result != nil {
+		t.Fatalf("expected Enter on Providers to move to Models instead of closing")
+	}
+	if p.Focus() != pickerFocusModels {
+		t.Fatalf("expected focus on Models after Enter on Providers, got %v", p.Focus())
+	}
+
+	p, act = p.Update(keySpecial(tea.KeyEnter))
+	res, closed = act.Result, act.Closed
 	if !closed || res == nil {
-		t.Fatalf("expected confirm after provider switch")
+		t.Fatalf("expected confirm after Enter on Models")
 	}
 	if !res.ProviderChanged {
 		t.Fatalf("expected ProviderChanged=true")
@@ -366,7 +392,7 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		t.Fatalf("unexpected switched result: %+v", res)
 	}
 	if res.Options["effort"] != "low" || res.Options["serviceTier"] != "default" {
-		t.Fatalf("expected codex default options, got %#v", res.Options)
+		t.Fatalf("expected codex default options without leaking claude edits, got %#v", res.Options)
 	}
 }
 
@@ -424,7 +450,8 @@ func TestModelPickerFilteringCustomSlugAndBackspace(t *testing.T) {
 			t.Fatalf("unexpected custom row label: %q", rows[0].label)
 		}
 
-		_, res, closed := p.Update(keySpecial(tea.KeyEnter))
+		_, act := p.Update(keySpecial(tea.KeyEnter))
+		res, closed := act.Result, act.Closed
 		if !closed || res == nil {
 			t.Fatalf("expected custom slug confirmation")
 		}
@@ -468,7 +495,8 @@ func TestModelPickerLegacyShowMoreToggle(t *testing.T) {
 		t.Fatalf("expected cursor on first revealed legacy model sc-legacy-alpha, got %q", p.SelectedModel())
 	}
 
-	_, res, closed = p.Update(keySpecial(tea.KeyEnter))
+	_, act := p.Update(keySpecial(tea.KeyEnter))
+	res, closed = act.Result, act.Closed
 	if !closed || res == nil || res.Model != "sc-legacy-alpha" {
 		t.Fatalf("expected confirming legacy model sc-legacy-alpha, got res=%+v closed=%v", res, closed)
 	}
@@ -596,11 +624,11 @@ func TestModelPickerEffortTraitsAndSpeedOptions(t *testing.T) {
 			pickerFocusModels,
 		)
 
-		p, _, _ = p.Update(keySpecial(tea.KeyTab))
+		p, _ = p.Update(keySpecial(tea.KeyTab))
 		if p.Focus() != pickerFocusPermissions {
 			t.Fatalf("expected Tab on optionless model to skip Effort and Speed straight to Permissions, got %v", p.Focus())
 		}
-		p, _, _ = p.Update(keySpecial(tea.KeyShiftTab))
+		p, _ = p.Update(keySpecial(tea.KeyShiftTab))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected Shift+Tab back to Models, got %v", p.Focus())
 		}
@@ -686,19 +714,19 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 			pickerFocusModels,
 		)
 
-		p, _, _ = p.Update(keySpecial(tea.KeyLeft))
+		p, _ = p.Update(keySpecial(tea.KeyLeft))
 		if p.Focus() != pickerFocusProviders {
 			t.Fatalf("expected Left from Models to focus Providers, got %v", p.Focus())
 		}
-		p, _, _ = p.Update(keySpecial(tea.KeyRight))
+		p, _ = p.Update(keySpecial(tea.KeyDown))
 		if p.Focus() != pickerFocusModels {
-			t.Fatalf("expected Right from Providers to focus Models, got %v", p.Focus())
+			t.Fatalf("expected Down from Providers to focus Models, got %v", p.Focus())
 		}
-		p, _, _ = p.Update(keySpecial(tea.KeyRight))
+		p, _ = p.Update(keySpecial(tea.KeyRight))
 		if p.Focus() != pickerFocusEffort {
 			t.Fatalf("expected Right from Models to focus Effort, got %v", p.Focus())
 		}
-		p, _, _ = p.Update(keySpecial(tea.KeyLeft))
+		p, _ = p.Update(keySpecial(tea.KeyLeft))
 		if p.Focus() != pickerFocusModels {
 			t.Fatalf("expected Left from Effort to return to Models, got %v", p.Focus())
 		}
@@ -707,9 +735,17 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 		if p.Focus() != pickerFocusPermissions {
 			t.Fatalf("expected focus on Permissions, got %v", p.Focus())
 		}
-		p, _, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+		p, _ = p.Update(keySpecial(tea.KeyUp))
+		if p.Focus() != pickerFocusSpeed {
+			t.Fatalf("expected Up from Permissions to land on Speed when available, got %v", p.Focus())
+		}
+		p, _ = p.Update(keySpecial(tea.KeyUp))
+		if p.Focus() != pickerFocusEffort {
+			t.Fatalf("expected Up from Speed to land on Effort, got %v", p.Focus())
+		}
+		p, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 		if p.Focus() != pickerFocusModels {
-			t.Fatalf("expected '/' from Permissions to jump to Models search, got %v", p.Focus())
+			t.Fatalf("expected '/' from Effort to jump to Models search, got %v", p.Focus())
 		}
 	})
 
@@ -718,8 +754,8 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 		p := newModelPickerModel(DefaultTheme())
 		p.Open(nil, "", domain.ModelSelection{}, domain.RuntimeModeApprovalRequired, pickerFocusModels)
 
-		p, res, closed := p.Update(keySpecial(tea.KeyEnter))
-		if closed || res != nil {
+		p, act := p.Update(keySpecial(tea.KeyEnter))
+		if act.Closed || act.Result != nil {
 			t.Fatalf("expected Enter with no providers not to confirm")
 		}
 		out := p.View(80, 24)
@@ -728,8 +764,8 @@ func TestModelPickerColumnArrowsSlashShortcutAndEmptyProviders(t *testing.T) {
 				t.Fatalf("line %d overflowed width 80", i)
 			}
 		}
-		_, res, closed = p.Update(keySpecial(tea.KeyEsc))
-		if !closed || res != nil {
+		_, act = p.Update(keySpecial(tea.KeyEsc))
+		if !act.Closed || act.Result != nil {
 			t.Fatalf("expected Esc to close empty picker")
 		}
 	})
@@ -876,5 +912,174 @@ func TestModelPickerResolvesAliasAndPreservesCustomOptions(t *testing.T) {
 	}
 	if res2.Model != "custom/private-model" || res2.Options["effort"] != "high" || res2.Options["fastMode"] != true {
 		t.Fatalf("expected custom model options preserved on unrelated permission change, got model=%q opts=%+v", res2.Model, res2.Options)
+	}
+}
+
+func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
+	t.Parallel()
+	providers := syntheticPickerProviders()
+
+	clickAt := func(r paneRect) tea.MouseMsg {
+		return tea.MouseMsg{
+			X:      r.x + max(r.w/2, 0),
+			Y:      r.y,
+			Action: tea.MouseActionPress,
+			Button: tea.MouseButtonLeft,
+		}
+	}
+
+	p := newModelPickerModel(DefaultTheme())
+	p.Open(
+		providers,
+		"synth-claude",
+		domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"},
+		domain.RuntimeModeApprovalRequired,
+		pickerFocusModels,
+	)
+
+	const screenW, screenH = 120, 32
+
+	// Clicking outside the modal closes without applying.
+	outside, act := p.HandleMouse(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, screenW, screenH)
+	if !act.Closed || act.Result != nil {
+		t.Fatalf("expected clicking outside modal to close without result, got %+v", act)
+	}
+	_ = outside
+
+	// Click provider tab for synth-codex -> switches provider and focuses Models.
+	layout := p.computeLayout(screenW, screenH)
+	var codexRect paneRect
+	for _, hit := range layout.providerRects {
+		if hit.idx == 1 {
+			codexRect = hit.rect
+		}
+	}
+	if codexRect.w == 0 {
+		t.Fatalf("expected provider chip rect for synth-codex")
+	}
+	p, act = p.HandleMouse(clickAt(codexRect), screenW, screenH)
+	if act.Closed {
+		t.Fatalf("expected clicking provider chip to keep modal open")
+	}
+	prov, _ := p.SelectedProvider()
+	if prov.InstanceID != "synth-codex" || p.Focus() != pickerFocusModels {
+		t.Fatalf("expected synth-codex selected and focus on Models, got prov=%s focus=%v", prov.InstanceID, p.Focus())
+	}
+
+	// Click back to synth-claude, select second model row, toggle Ultracode trait, click Fast speed, click Auto-edits, click Apply.
+	layout = p.computeLayout(screenW, screenH)
+	p, _ = p.HandleMouse(clickAt(layout.providerRects[0].rect), screenW, screenH)
+
+	layout = p.computeLayout(screenW, screenH)
+	if len(layout.modelRects) < 3 {
+		t.Fatalf("expected at least 3 model rows, got %d", len(layout.modelRects))
+	}
+	// Click Show more (legacy) row to expand legacy models.
+	p, act = p.HandleMouse(clickAt(layout.modelRects[2].rect), screenW, screenH)
+	if act.Closed || !p.showLegacy {
+		t.Fatalf("expected clicking Show more row to expand legacy rows without closing")
+	}
+
+	// Wheel scroll down over model list moves cursor cleanly.
+	layout = p.computeLayout(screenW, screenH)
+	prevCursor := p.modelCursor
+	p, _ = p.HandleMouse(tea.MouseMsg{
+		X:      layout.modelListRect.x + 1,
+		Y:      layout.modelListRect.y + 1,
+		Button: tea.MouseButtonWheelDown,
+	}, screenW, screenH)
+	if p.modelCursor != prevCursor+1 {
+		t.Fatalf("expected wheel down to advance model cursor from %d to %d, got %d", prevCursor, prevCursor+1, p.modelCursor)
+	}
+
+	// Click first model row (sc-primary) once to select, then click trait, speed, permission, and Apply button.
+	layout = p.computeLayout(screenW, screenH)
+	p, _ = p.HandleMouse(clickAt(layout.modelRects[0].rect), screenW, screenH)
+	if p.SelectedModel() != "sc-primary" {
+		t.Fatalf("expected sc-primary selected on click, got %q", p.SelectedModel())
+	}
+
+	layout = p.computeLayout(screenW, screenH)
+	// Click High effort (index 2) and Ultracode (index 4).
+	p, _ = p.HandleMouse(clickAt(layout.traitRects[2].rect), screenW, screenH)
+	p, _ = p.HandleMouse(clickAt(layout.traitRects[4].rect), screenW, screenH)
+	// Click Fast speed segment (index 1).
+	p, _ = p.HandleMouse(clickAt(layout.speedRects[1].rect), screenW, screenH)
+	// Click Auto-accept edits permission segment (index 1).
+	p, _ = p.HandleMouse(clickAt(layout.permRects[1].rect), screenW, screenH)
+
+	layout = p.computeLayout(screenW, screenH)
+	_, act = p.HandleMouse(clickAt(layout.applyRect), screenW, screenH)
+	if !act.Closed || act.Result == nil {
+		t.Fatalf("expected Apply button click to confirm and close")
+	}
+	if act.Result.Model != "sc-primary" ||
+		act.Result.Options["effort"] != "high" ||
+		act.Result.Options["ultracode"] != true ||
+		act.Result.Options["fastMode"] != true ||
+		act.Result.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("unexpected Apply result: %+v", act.Result)
+	}
+}
+
+func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) {
+	t.Parallel()
+	providers := syntheticPickerProviders()
+	providers[2].Error = "acp-cli not found on PATH"
+
+	p := newModelPickerModel(DefaultTheme())
+	p.Open(
+		providers,
+		"synth-claude",
+		domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"},
+		domain.RuntimeModeApprovalRequired,
+		pickerFocusModels,
+	)
+	p.SetRuntimeState(true, true)
+
+	// Header shows Discovering... while live discovery is in flight.
+	if !strings.Contains(ansi.Strip(p.View(100, 28)), "Discovering…") {
+		t.Fatalf("expected Discovering indicator while discovering=true")
+	}
+
+	// Ctrl+R triggers RefreshRequested without closing.
+	p, act := p.Update(keySpecial(tea.KeyCtrlR))
+	if act.Closed || !act.RefreshRequested {
+		t.Fatalf("expected Ctrl+R to request refresh without closing, got %+v", act)
+	}
+
+	// UpdateProviders while open merges newly discovered models and preserves selection.
+	updated := cloneProbeResults(providers)
+	updated[0].Models = append([]provider.ModelInfo{{
+		ID:          "sc-live-new",
+		DisplayName: "Synth Live New",
+	}}, updated[0].Models...)
+	p.UpdateProviders(updated, false)
+	if p.SelectedModel() != "sc-primary" {
+		t.Fatalf("expected UpdateProviders to preserve selected model sc-primary, got %q", p.SelectedModel())
+	}
+	if !strings.Contains(ansi.Strip(p.View(100, 28)), "Synth Live New") {
+		t.Fatalf("expected newly discovered model visible immediately after UpdateProviders")
+	}
+
+	// Active run blocks cross-provider switch with clear warning, but still allows same-provider model change.
+	p, _ = p.Update(keySpecial(tea.KeyLeft))
+	p, _ = p.Update(keySpecial(tea.KeyRight)) // switch to synth-codex
+	p, _ = p.Update(keySpecial(tea.KeyEnter)) // move to Models
+	p, act = p.Update(keySpecial(tea.KeyEnter))
+	if act.Closed || act.Result != nil {
+		t.Fatalf("expected cross-provider switch blocked while active run is in progress")
+	}
+	if !strings.Contains(strings.ToLower(p.statusNotice), "active") {
+		t.Fatalf("expected active-run warning in statusNotice, got %q", p.statusNotice)
+	}
+
+	// Switch to unavailable provider synth-acp and verify diagnostic detail is displayed when activeRun is false.
+	p.SetRuntimeState(false, false)
+	p, _ = p.Update(keySpecial(tea.KeyLeft))
+	p, _ = p.Update(keySpecial(tea.KeyRight))
+	plain := ansi.Strip(p.View(100, 28))
+	if !strings.Contains(plain, "acp-cli not found on PATH") {
+		t.Fatalf("expected offline provider diagnostic in preview line:\n%s", plain)
 	}
 }

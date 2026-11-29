@@ -1057,7 +1057,7 @@ func (t timelineModel) buildTimelineBody(contentW int) (string, []timelineEntry,
 	}
 
 	if len(blocks) == 0 {
-		return t.renderCenteredHint("Send a message to start the conversation.", "Thread ready · Alt+M model · Shift+Tab plan · Ctrl+D diff", contentW), entries, actionablePlanMD
+		return t.renderCenteredHint("Send a message to start the conversation.", "Thread ready · Ctrl+O model · Shift+Tab plan · Ctrl+D diff", contentW), entries, actionablePlanMD
 	}
 	return strings.Join(blocks, "\n\n"), entries, actionablePlanMD
 }
@@ -1074,7 +1074,7 @@ func (t timelineModel) renderDraftCanvas(contentW int) string {
 	if t.draftModel != "" {
 		metaParts = append(metaParts, t.draftModel)
 	}
-	sub := strings.Join(metaParts, " · ") + "\nAlt+M model & permissions · Alt+W worktree · Shift+Tab plan · Ctrl+K palette"
+	sub := strings.Join(metaParts, " · ") + "\nCtrl+O / Alt+M model & permissions · Alt+W worktree · Shift+Tab plan · Ctrl+K palette"
 	return t.renderCenteredHint("Send a message to start the conversation.", sub, contentW)
 }
 

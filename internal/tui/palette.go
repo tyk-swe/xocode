@@ -63,7 +63,7 @@ func (p *paletteModel) Open(
 		{Kind: paletteKindAction, Title: "New Draft Thread", Subtitle: "Start typing immediately (Ctrl+N)", ActionID: "new_draft_thread"},
 		{Kind: paletteKindAction, Title: "New Thread Modal", Subtitle: "Configure project, branch, base ref (Ctrl+Shift+N)", ActionID: "new_thread"},
 		{Kind: paletteKindAction, Title: "New Thread in Worktree", Subtitle: "Create thread with isolated git worktree", ActionID: "new_worktree_thread"},
-		{Kind: paletteKindAction, Title: "Model, Effort & Permissions Picker", Subtitle: "Switch provider, model, reasoning, speed, permissions (Alt+M)", ActionID: "open_model_picker"},
+		{Kind: paletteKindAction, Title: "Model & Provider Picker", Subtitle: "Switch provider, model, reasoning, speed, permissions (Ctrl+O / Alt+M)", ActionID: "open_model_picker"},
 		{Kind: paletteKindAction, Title: "Toggle Plan Mode", Subtitle: "Switch between Default and Plan mode (Shift+Tab)", ActionID: "toggle_plan_mode"},
 		{Kind: paletteKindAction, Title: "Toggle Diff Panel", Subtitle: "Show or hide right Diff/Inspector panel (Ctrl+D)", ActionID: "toggle_inspector"},
 		{Kind: paletteKindAction, Title: "Maximize / Restore Diff Panel", Subtitle: "Toggle full-width Diff view (z)", ActionID: "toggle_diff_maximize"},
@@ -109,14 +109,25 @@ func (p *paletteModel) Open(
 	}
 
 	for _, prov := range providers {
+		sub := prov.DisplayName
+		if !prov.Available {
+			if sub != "" {
+				sub += " (off)"
+			} else {
+				sub = "(off)"
+			}
+		}
 		items = append(items, paletteItem{
 			Kind:       paletteKindProvider,
 			Title:      fmt.Sprintf("Switch Provider: %s", prov.InstanceID),
-			Subtitle:   prov.DisplayName,
+			Subtitle:   sub,
 			ProviderID: prov.InstanceID,
 			ModelID:    prov.DefaultModel,
 		})
 		for _, mod := range prov.Models {
+			if mod.IsLegacy {
+				continue
+			}
 			label := mod.DisplayName
 			if label == "" {
 				label = mod.ID

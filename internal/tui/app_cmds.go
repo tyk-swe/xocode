@@ -35,6 +35,13 @@ type draftState struct {
 	BaseRef         string
 }
 
+type sessionModelSelection struct {
+	ProviderID  domain.ProviderInstanceID
+	Model       string
+	Options     map[string]any
+	RuntimeMode domain.RuntimeMode
+}
+
 type sidebarUndoAction struct {
 	kind      string
 	threadID  domain.ThreadID

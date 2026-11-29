@@ -31,18 +31,33 @@ const (
 	ntFieldCount
 )
 
+type newThreadDefaults struct {
+	ProviderID      domain.ProviderInstanceID
+	Model           string
+	Options         map[string]any
+	RuntimeMode     domain.RuntimeMode
+	InteractionMode domain.InteractionMode
+	Title           string
+	UseWorktree     bool
+	Branch          string
+	BaseRef         string
+}
+
 type newThreadModal struct {
 	theme Theme
 
 	projects  []domain.Project
 	providers []provider.ProbeResult
 
+	initialProvider domain.ProviderInstanceID
+	initialModel    string
+
 	focusIdx           newThreadField
 	projectIdx         int
 	providerIdx        int
 	modelIdx           int
 	effortIdx          int
-	fastMode           bool
+	speedIdx           int
 	runtimeModeIdx     int
 	interactionModeIdx int
 	useWorktree        bool
@@ -80,13 +95,10 @@ func (m *newThreadModal) Open(
 	projects []domain.Project,
 	providers []provider.ProbeResult,
 	defaultProjectID domain.ProjectID,
-	prefillTitle string,
-	worktree bool,
-	branch string,
-	baseRef string,
+	defs newThreadDefaults,
 ) tea.Cmd {
 	m.projects = append([]domain.Project(nil), projects...)
-	m.providers = append([]provider.ProbeResult(nil), providers...)
+	m.providers = cloneProbeResults(providers)
 	m.focusIdx = ntFieldTitle
 	m.projectIdx = 0
 	for i, p := range m.projects {
@@ -95,59 +107,159 @@ func (m *newThreadModal) Open(
 			break
 		}
 	}
+
+	m.initialProvider = defs.ProviderID
+	m.initialModel = strings.TrimSpace(defs.Model)
 	m.providerIdx = 0
-	for i, p := range m.providers {
-		if p.Available {
-			m.providerIdx = i
-			break
-		}
-	}
-	m.modelIdx = 0
-	m.effortIdx = 0
-	m.fastMode = false
-	m.runtimeModeIdx = 0
-	m.interactionModeIdx = 0
-	m.useWorktree = worktree
-	if !worktree && len(m.projects) > 0 && m.projects[m.projectIdx].DefaultUseWorktree {
-		m.useWorktree = true
-	}
-
-	m.titleInput.SetValue(prefillTitle)
-	m.branchInput.SetValue(branch)
-	m.baseRefInput.SetValue(baseRef)
-	m.syncProviderDefaults()
-	return m.focusField(m.focusIdx)
-}
-
-func (m *newThreadModal) syncProviderDefaults() {
-	m.modelIdx = 0
-	m.effortIdx = 0
-	m.fastMode = false
-	m.runtimeModeIdx = 0
-	m.interactionModeIdx = 0
-	if p, ok := m.selectedProvider(); ok && p.DefaultModel != "" {
-		for i, mod := range p.Models {
-			if mod.ID == p.DefaultModel {
-				m.modelIdx = i
+	matchedProvider := false
+	if defs.ProviderID != "" {
+		for i, p := range m.providers {
+			if p.InstanceID == defs.ProviderID {
+				m.providerIdx = i
+				matchedProvider = true
 				break
 			}
 		}
 	}
-	m.syncModelEffortDefault()
+	if !matchedProvider {
+		for i, p := range m.providers {
+			if p.Available {
+				m.providerIdx = i
+				break
+			}
+		}
+	}
+
+	m.modelIdx = 0
+	m.effortIdx = 0
+	m.speedIdx = 0
+	m.runtimeModeIdx = 0
+	m.interactionModeIdx = 0
+	m.useWorktree = defs.UseWorktree
+	if !defs.UseWorktree && len(m.projects) > 0 && m.projects[m.projectIdx].DefaultUseWorktree {
+		m.useWorktree = true
+	}
+
+	m.titleInput.SetValue(defs.Title)
+	m.branchInput.SetValue(defs.Branch)
+	m.baseRefInput.SetValue(defs.BaseRef)
+	m.syncProviderDefaultsWithSelection(defs.Model, defs.Options, defs.RuntimeMode, defs.InteractionMode)
+	return m.focusField(m.focusIdx)
 }
 
-func (m *newThreadModal) syncModelEffortDefault() {
-	choices := m.availableEfforts()
+func (m *newThreadModal) syncProviderDefaults() {
+	m.syncProviderDefaultsWithSelection("", nil, "", "")
+}
+
+func (m *newThreadModal) syncProviderDefaultsWithSelection(
+	preferredModel string,
+	preferredOpts map[string]any,
+	preferredRuntime domain.RuntimeMode,
+	preferredInteraction domain.InteractionMode,
+) {
+	m.modelIdx = 0
 	m.effortIdx = 0
-	if mod, ok := m.selectedModelInfo(); ok {
-		for _, opt := range mod.Options {
-			if isReasoningOption(opt) {
-				def := defaultChoiceID(opt.Choices)
-				for i, c := range choices {
-					if strings.EqualFold(c, def) {
-						m.effortIdx = i
-						return
+	m.speedIdx = 0
+	m.runtimeModeIdx = 0
+	m.interactionModeIdx = 0
+
+	models := m.availableModelInfos()
+	if p, ok := m.selectedProvider(); ok {
+		targetModel := strings.TrimSpace(preferredModel)
+		if targetModel != "" {
+			if canonical, found := resolveCatalogModelMatch(p.Models, targetModel); found {
+				targetModel = canonical.ID
+			}
+		}
+		if targetModel == "" {
+			targetModel = strings.TrimSpace(p.DefaultModel)
+		}
+		matchedModel := false
+		if targetModel != "" {
+			for i, mod := range models {
+				if strings.EqualFold(mod.ID, targetModel) {
+					m.modelIdx = i
+					matchedModel = true
+					break
+				}
+			}
+		}
+		if !matchedModel {
+			for i, mod := range models {
+				if mod.IsDefault {
+					m.modelIdx = i
+					break
+				}
+			}
+		}
+	}
+
+	m.syncModelOptionDefaults(preferredOpts)
+
+	if domain.ValidRuntimeMode(preferredRuntime) {
+		for i, mode := range m.availableRuntimeModes() {
+			if mode == preferredRuntime {
+				m.runtimeModeIdx = i
+				break
+			}
+		}
+	}
+	if domain.ValidInteractionMode(preferredInteraction) {
+		for i, mode := range m.availableInteractionModes() {
+			if mode == preferredInteraction {
+				m.interactionModeIdx = i
+				break
+			}
+		}
+	}
+}
+
+func (m *newThreadModal) syncModelOptionDefaults(preferredOpts map[string]any) {
+	m.effortIdx = 0
+	if opt := m.effortDescriptor(); opt != nil {
+		chosen := defaultChoiceID(opt.Choices)
+		if v, ok := lookupOptionString(preferredOpts, *opt); ok && hasChoice(opt.Choices, v) {
+			chosen = canonicalChoiceID(opt.Choices, v)
+		}
+		for i, ch := range opt.Choices {
+			if strings.EqualFold(ch.ID, chosen) {
+				m.effortIdx = i
+				break
+			}
+		}
+	}
+
+	m.speedIdx = 0
+	segs := m.availableSpeedSegments()
+	if len(segs) > 0 {
+		opt := m.speedDescriptor()
+		matched := false
+		if opt != nil && len(preferredOpts) > 0 {
+			if opt.Kind == provider.ModelOptionBoolean {
+				if b, ok := preferredOpts[opt.ID].(bool); ok {
+					for i, seg := range segs {
+						if seg.isBool && seg.boolVal == b {
+							m.speedIdx = i
+							matched = true
+							break
+						}
 					}
+				}
+			} else if v, ok := lookupOptionString(preferredOpts, *opt); ok {
+				for i, seg := range segs {
+					if !seg.isBool && strings.EqualFold(seg.choiceID, v) {
+						m.speedIdx = i
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			for i, seg := range segs {
+				if seg.isDefault {
+					m.speedIdx = i
+					break
 				}
 			}
 		}
@@ -161,58 +273,118 @@ func (m *newThreadModal) selectedProvider() (provider.ProbeResult, bool) {
 	return m.providers[clampInt(m.providerIdx, 0, len(m.providers)-1)], true
 }
 
-func (m *newThreadModal) availableModels() []string {
+func (m *newThreadModal) availableModelInfos() []provider.ModelInfo {
 	p, ok := m.selectedProvider()
 	if !ok {
-		return []string{"default"}
+		return []provider.ModelInfo{{ID: "default", DisplayName: "default"}}
 	}
-	out := make([]string, 0, len(p.Models)+1)
+	keepLegacyID := ""
+	if p.InstanceID == m.initialProvider && m.initialModel != "" {
+		if canonical, found := resolveCatalogModelMatch(p.Models, m.initialModel); found {
+			keepLegacyID = canonical.ID
+		} else {
+			keepLegacyID = m.initialModel
+		}
+	}
+
+	out := make([]provider.ModelInfo, 0, len(p.Models)+1)
+	seen := make(map[string]struct{}, len(p.Models)+1)
 	for _, mod := range p.Models {
-		if mod.ID != "" {
-			out = append(out, mod.ID)
+		id := strings.TrimSpace(mod.ID)
+		if id == "" {
+			continue
+		}
+		if mod.IsLegacy && !strings.EqualFold(id, keepLegacyID) {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		entry := mod
+		if strings.TrimSpace(entry.DisplayName) == "" {
+			entry.DisplayName = id
+		}
+		out = append(out, entry)
+	}
+	if keepLegacyID != "" {
+		if _, exists := seen[strings.ToLower(keepLegacyID)]; !exists {
+			out = append([]provider.ModelInfo{{ID: keepLegacyID, DisplayName: keepLegacyID, IsCustom: true}}, out...)
 		}
 	}
 	if len(out) == 0 {
-		if p.DefaultModel != "" {
-			out = append(out, p.DefaultModel)
+		if def := strings.TrimSpace(p.DefaultModel); def != "" {
+			out = append(out, provider.ModelInfo{ID: def, DisplayName: def, IsDefault: true})
 		} else {
-			out = append(out, "default")
+			out = append(out, provider.ModelInfo{ID: "default", DisplayName: "default"})
 		}
 	}
 	return out
 }
 
 func (m *newThreadModal) selectedModelInfo() (provider.ModelInfo, bool) {
-	p, ok := m.selectedProvider()
-	if !ok {
-		return provider.ModelInfo{}, false
-	}
-	models := m.availableModels()
+	models := m.availableModelInfos()
 	if len(models) == 0 {
 		return provider.ModelInfo{}, false
 	}
-	id := models[clampInt(m.modelIdx, 0, len(models)-1)]
-	for _, mod := range p.Models {
-		if strings.EqualFold(mod.ID, id) {
-			return mod, true
-		}
-	}
-	return provider.ModelInfo{ID: id, DisplayName: id}, true
+	return models[clampInt(m.modelIdx, 0, len(models)-1)], true
 }
 
-func (m *newThreadModal) availableEfforts() []string {
-	if mod, ok := m.selectedModelInfo(); ok {
-		for _, opt := range mod.Options {
-			if isReasoningOption(opt) && len(opt.Choices) > 0 {
-				out := make([]string, 0, len(opt.Choices))
-				for _, ch := range opt.Choices {
-					out = append(out, ch.ID)
-				}
-				return out
-			}
+func (m *newThreadModal) effortDescriptor() *provider.ModelOptionDescriptor {
+	mod, ok := m.selectedModelInfo()
+	if !ok {
+		return nil
+	}
+	for i := range mod.Options {
+		opt := mod.Options[i]
+		if isReasoningOption(opt) && opt.Kind == provider.ModelOptionSelect && len(opt.Choices) > 0 {
+			cp := opt
+			return &cp
 		}
 	}
-	return []string{"default", "low", "medium", "high"}
+	return nil
+}
+
+func (m *newThreadModal) speedDescriptor() *provider.ModelOptionDescriptor {
+	mod, ok := m.selectedModelInfo()
+	if !ok {
+		return nil
+	}
+	for i := range mod.Options {
+		if isSpeedOption(mod.Options[i]) {
+			cp := mod.Options[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (m *newThreadModal) availableSpeedSegments() []speedSegment {
+	opt := m.speedDescriptor()
+	if opt == nil {
+		return nil
+	}
+	if opt.Kind == provider.ModelOptionBoolean {
+		return []speedSegment{
+			{optionID: opt.ID, isBool: true, boolVal: false, label: "Standard", isDefault: !opt.DefaultBool},
+			{optionID: opt.ID, isBool: true, boolVal: true, label: "⚡ Fast", isDefault: opt.DefaultBool},
+		}
+	}
+	if opt.Kind == provider.ModelOptionSelect && len(opt.Choices) > 0 {
+		segs := make([]speedSegment, 0, len(opt.Choices))
+		for _, ch := range opt.Choices {
+			segs = append(segs, speedSegment{
+				optionID:  opt.ID,
+				isBool:    false,
+				choiceID:  ch.ID,
+				label:     formatSpeedChoiceLabel(ch),
+				isDefault: ch.IsDefault,
+			})
+		}
+		return segs
+	}
+	return nil
 }
 
 func (m *newThreadModal) availableRuntimeModes() []domain.RuntimeMode {
@@ -233,6 +405,12 @@ func (m *newThreadModal) availableInteractionModes() []domain.InteractionMode {
 
 func (m *newThreadModal) isFieldVisible(f newThreadField) bool {
 	if (f == ntFieldBranch || f == ntFieldBaseRef) && !m.useWorktree {
+		return false
+	}
+	if f == ntFieldEffort && m.effortDescriptor() == nil {
+		return false
+	}
+	if f == ntFieldFastMode && len(m.availableSpeedSegments()) == 0 {
 		return false
 	}
 	return true
@@ -320,31 +498,35 @@ func (m *newThreadModal) Update(msg tea.KeyMsg) (submit *CreateThreadInput, canc
 			}
 		}
 	case ntFieldModel:
-		models := m.availableModels()
+		models := m.availableModelInfos()
 		if len(models) > 0 {
 			switch msg.String() {
 			case "left", "h":
 				m.modelIdx = (m.modelIdx + len(models) - 1) % len(models)
-				m.syncModelEffortDefault()
+				m.syncModelOptionDefaults(nil)
 			case "right", "l", " ":
 				m.modelIdx = (m.modelIdx + 1) % len(models)
-				m.syncModelEffortDefault()
+				m.syncModelOptionDefaults(nil)
 			}
 		}
 	case ntFieldEffort:
-		efforts := m.availableEfforts()
-		if len(efforts) > 0 {
+		if opt := m.effortDescriptor(); opt != nil && len(opt.Choices) > 0 {
 			switch msg.String() {
 			case "left", "h":
-				m.effortIdx = (m.effortIdx + len(efforts) - 1) % len(efforts)
+				m.effortIdx = (m.effortIdx + len(opt.Choices) - 1) % len(opt.Choices)
 			case "right", "l", " ":
-				m.effortIdx = (m.effortIdx + 1) % len(efforts)
+				m.effortIdx = (m.effortIdx + 1) % len(opt.Choices)
 			}
 		}
 	case ntFieldFastMode:
-		switch msg.String() {
-		case "left", "right", "h", "l", " ":
-			m.fastMode = !m.fastMode
+		segs := m.availableSpeedSegments()
+		if len(segs) > 0 {
+			switch msg.String() {
+			case "left", "h":
+				m.speedIdx = (m.speedIdx + len(segs) - 1) % len(segs)
+			case "right", "l", " ":
+				m.speedIdx = (m.speedIdx + 1) % len(segs)
+			}
 		}
 	case ntFieldRuntimeMode:
 		modes := m.availableRuntimeModes()
@@ -390,19 +572,25 @@ func (m *newThreadModal) buildInput() CreateThreadInput {
 	if p, ok := m.selectedProvider(); ok {
 		instID = p.InstanceID
 	}
-	models := m.availableModels()
-	modelID := models[clampInt(m.modelIdx, 0, len(models)-1)]
+	modelID := "default"
+	if mod, ok := m.selectedModelInfo(); ok {
+		modelID = mod.ID
+	}
 
 	opts := make(map[string]any)
-	efforts := m.availableEfforts()
-	if len(efforts) > 0 {
-		eff := efforts[clampInt(m.effortIdx, 0, len(efforts)-1)]
-		if eff != "" && eff != "default" {
-			opts["reasoningEffort"] = eff
+	if opt := m.effortDescriptor(); opt != nil && len(opt.Choices) > 0 {
+		ch := opt.Choices[clampInt(m.effortIdx, 0, len(opt.Choices)-1)]
+		if ch.ID != "" {
+			opts[opt.ID] = ch.ID
 		}
 	}
-	if m.fastMode {
-		opts["fastMode"] = true
+	if segs := m.availableSpeedSegments(); len(segs) > 0 {
+		seg := segs[clampInt(m.speedIdx, 0, len(segs)-1)]
+		if seg.isBool {
+			opts[seg.optionID] = seg.boolVal
+		} else {
+			opts[seg.optionID] = seg.choiceID
+		}
 	}
 	if len(opts) == 0 {
 		opts = nil
@@ -466,13 +654,27 @@ func (m newThreadModal) View(maxWidth, maxHeight int) string {
 		}
 	}
 
-	models := m.availableModels()
-	modelLabel := models[clampInt(m.modelIdx, 0, len(models)-1)]
-	efforts := m.availableEfforts()
-	effortLabel := efforts[clampInt(m.effortIdx, 0, len(efforts)-1)]
-	fastLabel := "Standard"
-	if m.fastMode {
-		fastLabel = "⚡ Fast"
+	modelLabel := "default"
+	if mod, ok := m.selectedModelInfo(); ok {
+		modelLabel = mod.DisplayName
+		if modelLabel == "" {
+			modelLabel = mod.ID
+		}
+		if mod.ContextWindow > 0 {
+			modelLabel += " (" + formatContextWindow(mod.ContextWindow) + ")"
+		}
+	}
+	effortLabel := ""
+	if opt := m.effortDescriptor(); opt != nil && len(opt.Choices) > 0 {
+		ch := opt.Choices[clampInt(m.effortIdx, 0, len(opt.Choices)-1)]
+		effortLabel = ch.Label
+		if effortLabel == "" {
+			effortLabel = ch.ID
+		}
+	}
+	speedLabel := ""
+	if segs := m.availableSpeedSegments(); len(segs) > 0 {
+		speedLabel = segs[clampInt(m.speedIdx, 0, len(segs)-1)].label
 	}
 	rModes := m.availableRuntimeModes()
 	rModeLabel := permissionSpecForMode(rModes[clampInt(m.runtimeModeIdx, 0, len(rModes)-1)]).label
@@ -496,12 +698,18 @@ func (m newThreadModal) View(maxWidth, maxHeight int) string {
 		m.renderRow(ntFieldTitle, "Title", m.titleInput.View(), innerW),
 		m.renderRow(ntFieldProvider, "Provider", "◀ "+provLabel+" ▶", innerW),
 		m.renderRow(ntFieldModel, "Model", "◀ "+modelLabel+" ▶", innerW),
-		m.renderRow(ntFieldEffort, "Effort", "◀ "+effortLabel+" ▶", innerW),
-		m.renderRow(ntFieldFastMode, "Speed", "◀ "+fastLabel+" ▶", innerW),
+	}
+	if effortLabel != "" {
+		rows = append(rows, m.renderRow(ntFieldEffort, "Effort", "◀ "+effortLabel+" ▶", innerW))
+	}
+	if speedLabel != "" {
+		rows = append(rows, m.renderRow(ntFieldFastMode, "Speed", "◀ "+speedLabel+" ▶", innerW))
+	}
+	rows = append(rows,
 		m.renderRow(ntFieldRuntimeMode, "Permissions", "◀ "+rModeLabel+" ▶", innerW),
 		m.renderRow(ntFieldInteractionMode, "Mode", "◀ "+iModeLabel+" ▶", innerW),
 		m.renderRow(ntFieldWorktree, "Workspace", wtLabel, innerW),
-	}
+	)
 	if m.useWorktree {
 		rows = append(rows,
 			m.renderRow(ntFieldBranch, "Branch", m.branchInput.View(), innerW),
@@ -856,7 +1064,7 @@ func (h helpModal) buildContent(innerW int) string {
 		"",
 		h.theme.SectionHeader.Render("Composer & Runtime"),
 		row("Shift+Tab", "Toggle Plan mode (default <-> plan)"),
-		row("Alt+M / Ctrl+Shift+M", "Open unified Model / Effort / Permissions picker"),
+		row("Ctrl+O / Alt+M", "Open unified Model / Provider / Permissions picker"),
 		row("Alt+E / Alt+A", "Open picker straight to Effort / Permissions"),
 		row("Alt+W", "Toggle Local vs New Worktree (draft mode)"),
 		row("Alt+Enter / Ctrl+Enter", "Send alternate follow-up (Steer <-> Queue)"),
