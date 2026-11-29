@@ -287,6 +287,108 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	}
 }
 
+func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	env.mockAdapter.EnqueueScript(mock.TurnScript{
+		WaitForSteer: true,
+		TextDeltas:   []string{"first run"},
+	})
+	env.mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas:   []string{"recovered queued instruction"},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+
+	thread := env.createThread("Steer Decline Recovery", false)
+	tid := thread.Thread.ID
+
+	first, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:        "run one",
+	})
+	if err != nil || first.RunID == nil {
+		t.Fatalf("SendMessage 1: %v", err)
+	}
+	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return CommandPolicy{}.HasRunningProviderTurn(&p, CommandPolicy{}.ActiveRun(&p))
+	})
+	if err != nil {
+		t.Fatalf("wait for running provider turn: %v", err)
+	}
+
+	queued, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:   domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:          "must not disappear",
+		ExplicitQueue: true,
+	})
+	if err != nil || queued.RunID == nil {
+		t.Fatalf("SendMessage queued: %v", err)
+	}
+
+	if _, err := env.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
+		QueuedRunID: *queued.RunID,
+		TargetRunID: *first.RunID,
+	}); err != nil {
+		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
+	}
+
+	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		for _, r := range p.Runs {
+			if r.ID == *first.RunID && r.Status == domain.RunStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("wait for first run completion: %v", err)
+	}
+
+	// Verify handleProviderTurnSteer declines once the target run is terminal, and that
+	// reporting the terminal steer failure preserves and delivers the message on a fresh run.
+	msgID := queued.MessageID
+	eff := domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: tid,
+		Request: domain.OutboxEffectRequest{
+			Type:      domain.EffectProviderTurnSteer,
+			RunID:     first.RunID,
+			MessageID: &msgID,
+		},
+	}
+	steerErr := env.engine.worker.handleProviderTurnSteer(ctx, eff)
+	if !errors.Is(steerErr, provider.ErrSteerDeclined) {
+		t.Fatalf("expected ErrSteerDeclined for completed run, got %v", steerErr)
+	}
+	env.engine.worker.reportTerminalEffectFailure(ctx, eff, steerErr)
+	env.engine.worker.Wake()
+
+	proj, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		for _, r := range p.Runs {
+			if r.ID != *first.RunID && r.ID != *queued.RunID && r.UserMessageID == msgID && r.Status == domain.RunStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected declined promoted steer message to be recovered and completed: %v", err)
+	}
+
+	userItemCount := 0
+	for _, it := range proj.TurnItems {
+		if it.Type == domain.TurnItemUserMessage && it.MessageID != nil && *it.MessageID == msgID {
+			userItemCount++
+		}
+	}
+	if userItemCount != 1 {
+		t.Fatalf("expected exactly 1 user TurnItem for recovered message, got %d", userItemCount)
+	}
+}
+
 func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

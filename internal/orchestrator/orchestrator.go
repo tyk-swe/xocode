@@ -1912,8 +1912,12 @@ func (e *Engine) buildStartRunEvents(
 	}
 
 	mid := msgID
+	itemID := findUserTurnItemIDForMessage(proj, msgID)
+	if itemID == "" {
+		itemID = domain.NewTurnItemID()
+	}
 	item := domain.TurnItem{
-		ID:             domain.NewTurnItemID(),
+		ID:             itemID,
 		Type:           domain.TurnItemUserMessage,
 		ThreadID:       proj.Thread.ID,
 		RunID:          &runID,
@@ -2023,8 +2027,12 @@ func (e *Engine) buildQueuedRunEvents(
 	}
 
 	mid := msgID
+	itemID := findUserTurnItemIDForMessage(proj, msgID)
+	if itemID == "" {
+		itemID = domain.NewTurnItemID()
+	}
 	item := domain.TurnItem{
-		ID:             domain.NewTurnItemID(),
+		ID:             itemID,
 		Type:           domain.TurnItemUserMessage,
 		ThreadID:       proj.Thread.ID,
 		RunID:          &runID,
@@ -3737,7 +3745,104 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		})
 		return err
 	}
+	if outcome.Type == domain.EffectProviderTurnSteer && outcome.SteerDeclined && outcome.MessageID != nil {
+		return e.requeueDeclinedSteer(ctx, outcome)
+	}
 	return nil
+}
+
+func findUserTurnItemIDForMessage(proj *domain.ThreadProjection, msgID domain.MessageID) domain.TurnItemID {
+	for _, it := range proj.TurnItems {
+		if it.Type == domain.TurnItemUserMessage && it.MessageID != nil && *it.MessageID == msgID {
+			return it.ID
+		}
+	}
+	return ""
+}
+
+func (e *Engine) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome) error {
+	unlock := e.lockThread(outcome.ThreadID)
+	defer unlock()
+
+	cmdID := domain.CommandID(fmt.Sprintf("cmd_steer_requeue_%s", outcome.EffectID))
+	if _, dup, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil || dup {
+		return err
+	}
+
+	proj, ok, err := e.store.Projections().Get(ctx, outcome.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		return err
+	}
+	msg := findMessage(&proj, *outcome.MessageID)
+	if msg == nil {
+		return nil
+	}
+
+	modelSel := proj.Thread.ModelSelection
+	if modelSel.InstanceID == "" {
+		modelSel.InstanceID = proj.Thread.ProviderInstanceID
+	}
+	now := e.now()
+
+	var (
+		events  []domain.DomainEvent
+		effects []domain.PendingOutboxEffect
+	)
+	if e.policy.ActiveRun(&proj) == nil && !e.policy.HasPendingCheckpoint(&proj) {
+		evs, effs, _, err := e.buildStartRunEvents(
+			&proj,
+			cmdID,
+			msg.ID,
+			msg.Text,
+			msg.Attachments,
+			modelSel,
+			msg.CreatedBy,
+			msg.CreationSource,
+			msg.SenderThreadID,
+			false,
+			now,
+		)
+		if err != nil {
+			return err
+		}
+		events = evs
+		effects = effs
+	} else {
+		evs, _, err := e.buildQueuedRunEvents(
+			&proj,
+			msg.ID,
+			msg.Text,
+			msg.Attachments,
+			modelSel,
+			msg.CreatedBy,
+			msg.CreationSource,
+			msg.SenderThreadID,
+			false,
+			false,
+			now,
+		)
+		if err != nil {
+			return err
+		}
+		events = evs
+	}
+
+	receipt := domain.CommandReceipt{
+		CommandID:     cmdID,
+		AggregateKind: domain.AggregateThread,
+		AggregateID:   string(outcome.ThreadID),
+		CommandType:   domain.CmdMessageDispatch,
+		AcceptedAt:    now,
+		Status:        domain.ReceiptAccepted,
+	}
+	_, err = e.sink.Commit(ctx, CommitInput{
+		CommandID:   &cmdID,
+		Receipt:     &receipt,
+		Events:      events,
+		Projections: []domain.ThreadProjection{proj},
+		Effects:     effects,
+	})
+	return err
 }
 
 func (e *Engine) recordProviderSessionAttached(ctx context.Context, threadID domain.ThreadID, ps domain.ProviderSession) error {

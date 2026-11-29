@@ -23,14 +23,16 @@ const (
 
 // EffectOutcome represents structured feedback from an EffectWorker execution back into the Engine.
 type EffectOutcome struct {
-	EffectID  domain.EffectID
-	ThreadID  domain.ThreadID
-	Type      domain.OutboxEffectType
-	Succeeded bool
-	RunID     *domain.RunID
-	AttemptID *domain.RunAttemptID
-	Error     string
-	Failure   *domain.ProviderFailure
+	EffectID      domain.EffectID
+	ThreadID      domain.ThreadID
+	Type          domain.OutboxEffectType
+	Succeeded     bool
+	RunID         *domain.RunID
+	AttemptID     *domain.RunAttemptID
+	MessageID     *domain.MessageID
+	SteerDeclined bool
+	Error         string
+	Failure       *domain.ProviderFailure
 }
 
 // EffectWorker executes persisted SQLite outbox effects across per-thread ordered FIFO lanes.
@@ -200,14 +202,18 @@ func (w *EffectWorker) reportTerminalEffectFailure(ctx context.Context, eff doma
 		return
 	}
 	failure := classifyFailure(execErr)
+	steerDeclined := eff.Request.Type == domain.EffectProviderTurnSteer &&
+		(errors.Is(execErr, provider.ErrSteerDeclined) || errors.Is(execErr, provider.ErrSessionStopped))
 	_ = w.engine.RecordEffectOutcome(ctx, EffectOutcome{
-		EffectID:  eff.ID,
-		ThreadID:  eff.ThreadID,
-		Type:      eff.Request.Type,
-		Succeeded: false,
-		RunID:     eff.Request.RunID,
-		Error:     execErr.Error(),
-		Failure:   &failure,
+		EffectID:      eff.ID,
+		ThreadID:      eff.ThreadID,
+		Type:          eff.Request.Type,
+		Succeeded:     false,
+		RunID:         eff.Request.RunID,
+		MessageID:     eff.Request.MessageID,
+		SteerDeclined: steerDeclined,
+		Error:         execErr.Error(),
+		Failure:       &failure,
 	})
 }
 

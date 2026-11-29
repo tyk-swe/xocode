@@ -374,6 +374,14 @@ func parseClaudeOptions(raw map[string]any) parsedClaudeOptions {
 	return out
 }
 
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
 	settings := make(map[string]any)
 	if opts.hasFastMode && opts.fastMode {
@@ -399,17 +407,19 @@ func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
 
 // Session implements provider.SessionHandle for one live Claude CLI session.
 type Session struct {
-	adapter       *Adapter
-	sessionID     domain.ProviderSessionID
-	threadID      domain.ThreadID
-	cwd           string
-	model         string
-	effort        string
-	fastMode      bool
-	ultracode     bool
-	runtimePolicy provider.RuntimePolicy
-	nativeSessID  string
-	forkOnLaunch  bool
+	adapter               *Adapter
+	sessionID             domain.ProviderSessionID
+	threadID              domain.ThreadID
+	cwd                   string
+	model                 string
+	effort                string
+	fastMode              bool
+	ultracode             bool
+	thinking              *bool
+	showThinkingSummaries *bool
+	runtimePolicy         provider.RuntimePolicy
+	nativeSessID          string
+	forkOnLaunch          bool
 
 	mu             sync.Mutex
 	providerSess   domain.ProviderSession
@@ -636,6 +646,8 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	s.effort = parsedOpts.effort
 	s.fastMode = parsedOpts.fastMode
 	s.ultracode = parsedOpts.ultracode
+	s.thinking = cloneBoolPtr(parsedOpts.thinking)
+	s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.Cwd = cwd
 	s.providerSess.Model = model
@@ -682,6 +694,17 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			} else {
 				flagUpdates["ultracode"] = nil
 			}
+		}
+		if parsedOpts.thinking != nil && (s.thinking == nil || *parsedOpts.thinking != *s.thinking) {
+			flagUpdates["alwaysThinkingEnabled"] = *parsedOpts.thinking
+			if *parsedOpts.thinking {
+				flagUpdates["showThinkingSummaries"] = true
+			} else if parsedOpts.showThinkingSummaries == nil {
+				flagUpdates["showThinkingSummaries"] = false
+			}
+		}
+		if parsedOpts.showThinkingSummaries != nil && (s.showThinkingSummaries == nil || *parsedOpts.showThinkingSummaries != *s.showThinkingSummaries) {
+			flagUpdates["showThinkingSummaries"] = *parsedOpts.showThinkingSummaries
 		}
 		if len(flagUpdates) == 0 {
 			flagUpdates = nil
@@ -741,6 +764,12 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			}
 			if parsedOpts.hasUltracode {
 				s.ultracode = parsedOpts.ultracode
+			}
+			if parsedOpts.thinking != nil {
+				s.thinking = cloneBoolPtr(parsedOpts.thinking)
+			}
+			if parsedOpts.showThinkingSummaries != nil {
+				s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
 			}
 			s.mu.Unlock()
 		}

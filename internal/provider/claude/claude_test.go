@@ -1450,9 +1450,9 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 	defer sess.Close(ctx)
 	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
 
-	// Turn 1: ultrathink + fastMode=true on launch.
+	// Turn 1: ultrathink + fastMode=true + thinking=true on launch.
 	in1 := makeTurnInput(threadID, pt, "fix parser", policy, "synth-model")
-	in1.ModelSelection.Options = map[string]any{"effort": "ultrathink", "fastMode": true}
+	in1.ModelSelection.Options = map[string]any{"effort": "ultrathink", "fastMode": true, "thinking": true}
 	if err := sess.StartTurn(ctx, in1); err != nil {
 		t.Fatalf("StartTurn 1: %v", err)
 	}
@@ -1468,18 +1468,18 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 	if strings.Contains(turn1Out, "--effort") {
 		t.Fatalf("ultrathink must not pass --effort CLI flag: %q", turn1Out)
 	}
-	if !strings.Contains(turn1Out, "--settings") || !strings.Contains(turn1Out, `"fastMode":true`) {
-		t.Fatalf("expected --settings with fastMode:true: %q", turn1Out)
+	if !strings.Contains(turn1Out, "--settings") || !strings.Contains(turn1Out, `"fastMode":true`) || !strings.Contains(turn1Out, `"alwaysThinkingEnabled":true`) {
+		t.Fatalf("expected --settings with fastMode:true and alwaysThinkingEnabled:true: %q", turn1Out)
 	}
 	if !strings.Contains(turn1Out, "|prompt=Ultrathink:\nfix parser") {
 		t.Fatalf("expected Ultrathink prefix on prompt: %q", turn1Out)
 	}
 
-	// Turn 2: switch effort -> high, fastMode -> false, ultracode -> true mid-session via apply_flag_settings.
+	// Turn 2: switch effort -> high, fastMode -> false, ultracode -> true, thinking -> false mid-session via apply_flag_settings.
 	in2 := makeTurnInput(threadID, pt, "follow up", policy, "synth-model")
 	in2.RunOrdinal = 2
 	in2.ProviderTurnOrdinal = 2
-	in2.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": false, "ultracode": true}
+	in2.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": false, "ultracode": true, "thinking": false}
 	if err := sess.StartTurn(ctx, in2); err != nil {
 		t.Fatalf("StartTurn 2: %v", err)
 	}
@@ -1492,8 +1492,8 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(turn2Out, `"effortLevel":"high"`) || !strings.Contains(turn2Out, `"fastMode":null`) || !strings.Contains(turn2Out, `"ultracode":true`) {
-		t.Fatalf("expected apply_flag_settings update, got %q", turn2Out)
+	if !strings.Contains(turn2Out, `"effortLevel":"high"`) || !strings.Contains(turn2Out, `"fastMode":null`) || !strings.Contains(turn2Out, `"ultracode":true`) || !strings.Contains(turn2Out, `"alwaysThinkingEnabled":false`) {
+		t.Fatalf("expected apply_flag_settings update including alwaysThinkingEnabled:false, got %q", turn2Out)
 	}
 	if !strings.Contains(turn2Out, "|prompt=follow up") {
 		t.Fatalf("turn 2 prompt should not have Ultrathink prefix: %q", turn2Out)
