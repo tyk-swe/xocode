@@ -680,6 +680,8 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		flagUpdates = make(map[string]any)
 		if IsValidCLIEffort(parsedOpts.effort) && parsedOpts.effort != s.effort {
 			flagUpdates["effortLevel"] = parsedOpts.effort
+		} else if parsedOpts.effort == "" && IsValidCLIEffort(s.effort) {
+			flagUpdates["effortLevel"] = nil
 		}
 		if parsedOpts.hasFastMode && parsedOpts.fastMode != s.fastMode {
 			if parsedOpts.fastMode {
@@ -740,9 +742,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		nativeSessionID = input.ProviderThread.NativeThreadRef.NativeID
 	}
 	effectiveEffort := parsedOpts.effort
-	if effectiveEffort == "" {
-		effectiveEffort = s.effort
-	}
 	s.mu.Unlock()
 
 	if needModelSwitch && existingClient != nil && existingClient == client {
@@ -756,9 +755,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if len(flagUpdates) > 0 && existingClient != nil && existingClient == client {
 		if err := existingClient.ApplyFlagSettings(ctx, flagUpdates); err == nil {
 			s.mu.Lock()
-			if IsValidCLIEffort(parsedOpts.effort) {
-				s.effort = parsedOpts.effort
-			}
+			s.effort = parsedOpts.effort
 			if parsedOpts.hasFastMode {
 				s.fastMode = parsedOpts.fastMode
 			}
@@ -773,7 +770,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			}
 			s.mu.Unlock()
 		}
-	} else if existingClient != nil && existingClient == client && IsUltrathinkEffort(parsedOpts.effort) {
+	} else if existingClient != nil && existingClient == client {
 		s.mu.Lock()
 		s.effort = parsedOpts.effort
 		s.mu.Unlock()

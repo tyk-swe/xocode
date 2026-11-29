@@ -543,7 +543,7 @@ func TestHelperProcess(t *testing.T) {
 					"session_id": "sess_opts",
 					"result":     fmt.Sprintf("settings=%s|prompt=%s", string(encoded), secondText),
 				})
-				return
+				appliedSettings = nil
 			}
 		}
 	}
@@ -1497,6 +1497,72 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 	}
 	if !strings.Contains(turn2Out, "|prompt=follow up") {
 		t.Fatalf("turn 2 prompt should not have Ultrathink prefix: %q", turn2Out)
+	}
+
+	// Turn 3: reset effort to default (empty options) must clear effortLevel via apply_flag_settings
+	// and must not re-apply remembered Ultrathink prefix on subsequent turns.
+	in3 := makeTurnInput(threadID, pt, "default effort turn", policy, "synth-model")
+	in3.RunOrdinal = 3
+	in3.ProviderTurnOrdinal = 3
+	in3.ModelSelection.Options = nil
+	if err := sess.StartTurn(ctx, in3); err != nil {
+		t.Fatalf("StartTurn 3: %v", err)
+	}
+	var turn3Out string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			turn3Out = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if !strings.Contains(turn3Out, `"effortLevel":null`) {
+		t.Fatalf("expected effortLevel:null when resetting effort to default, got %q", turn3Out)
+	}
+	if !strings.Contains(turn3Out, "|prompt=default effort turn") {
+		t.Fatalf("turn 3 prompt should not have Ultrathink prefix: %q", turn3Out)
+	}
+
+	// Turn 4 -> Turn 5: ultrathink followed directly by empty effort must clear remembered ultrathink.
+	in4 := makeTurnInput(threadID, pt, "deep thought", policy, "synth-model")
+	in4.RunOrdinal = 4
+	in4.ProviderTurnOrdinal = 4
+	in4.ModelSelection.Options = map[string]any{"effort": "ultrathink"}
+	if err := sess.StartTurn(ctx, in4); err != nil {
+		t.Fatalf("StartTurn 4: %v", err)
+	}
+	var turn4Out string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			turn4Out = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if !strings.Contains(turn4Out, "|prompt=Ultrathink:\ndeep thought") {
+		t.Fatalf("turn 4 prompt should include Ultrathink prefix: %q", turn4Out)
+	}
+
+	in5 := makeTurnInput(threadID, pt, "plain turn", policy, "synth-model")
+	in5.RunOrdinal = 5
+	in5.ProviderTurnOrdinal = 5
+	in5.ModelSelection.Options = nil
+	if err := sess.StartTurn(ctx, in5); err != nil {
+		t.Fatalf("StartTurn 5: %v", err)
+	}
+	var turn5Out string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			turn5Out = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if strings.Contains(turn5Out, "Ultrathink:") || !strings.Contains(turn5Out, "|prompt=plain turn") {
+		t.Fatalf("turn 5 after resetting ultrathink to default must not prefix Ultrathink: %q", turn5Out)
 	}
 }
 

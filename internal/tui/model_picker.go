@@ -1955,6 +1955,19 @@ func lookupOptionString(opts map[string]any, desc provider.ModelOptionDescriptor
 			return strings.TrimSpace(v), true
 		}
 	}
+	if isSpeedOption(desc) {
+		if fast, ok := opts["fastMode"].(bool); ok {
+			if fast {
+				for _, candidate := range []string{"priority", "fast"} {
+					if hasChoice(desc.Choices, candidate) {
+						return candidate, true
+					}
+				}
+			} else if hasChoice(desc.Choices, "default") {
+				return "default", true
+			}
+		}
+	}
 	return "", false
 }
 

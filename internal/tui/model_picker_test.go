@@ -799,3 +799,32 @@ func TestModelPickerViewInvariantsWideAndNarrow(t *testing.T) {
 		})
 	}
 }
+
+func TestModelPickerTranslatesFastModeForCodexServiceTier(t *testing.T) {
+	provs := syntheticPickerProviders()
+	p := newModelPickerModel(DefaultTheme())
+	p.Open(
+		provs,
+		"synth-codex",
+		domain.ModelSelection{
+			InstanceID: "synth-codex",
+			Model:      "cx-nova",
+			Options:    map[string]any{"effort": "medium", "fastMode": true},
+		},
+		domain.RuntimeModeApprovalRequired,
+		pickerFocusPermissions,
+	)
+
+	// Confirming an unrelated permission change must preserve Fast (serviceTier=priority).
+	_, res, closed := applyKeys(
+		p,
+		keySpecial(tea.KeyRight),
+		keySpecial(tea.KeyEnter),
+	)
+	if !closed || res == nil {
+		t.Fatalf("expected modelPickerResult on Enter")
+	}
+	if res.Options["serviceTier"] != "priority" {
+		t.Fatalf("expected fastMode=true translated to serviceTier=priority when opening Codex picker, got %+v", res.Options)
+	}
+}
