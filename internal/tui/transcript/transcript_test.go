@@ -259,3 +259,17 @@ func TestProviderTextCannotInjectEscapesOrSpinners(t *testing.T) {
 		t.Errorf("provider output reached the terminal unescaped")
 	}
 }
+
+func TestCallsStillStreamingTheirArgumentsShowAPlaceholder(t *testing.T) {
+	pending := func(id string, kind domain.TurnItemType, tool string) domain.TurnItem {
+		return item(id, kind, func(it *domain.TurnItem) {
+			it.Status, it.ToolName = domain.TurnItemStatusRunning, tool
+		})
+	}
+	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		pending("c1", domain.TurnItemCommandExecution, "Bash"),
+		pending("w1", domain.TurnItemWebSearch, "WebSearch"),
+		pending("r1", domain.TurnItemFileRead, "Read"),
+	}}, 80, 30)
+	assertShows(t, plain(m), []string{"$ …", `Web search "…"`, "Read …"}, []string{"$ Bash"})
+}

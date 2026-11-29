@@ -11,7 +11,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
-const emptyHint = "Send a message to start the conversation."
+const (
+	emptyHint = "Send a message to start the conversation."
+	awaited   = "…"
+)
 
 type Source struct {
 	Projection   domain.ThreadProjection
@@ -242,9 +245,9 @@ func (b builder) call(item domain.TurnItem) Call {
 	call := Call{State: b.state(item), Output: ui.SanitizeText(strings.TrimRight(item.Output, "\n"))}
 	switch item.Type {
 	case domain.TurnItemFileRead:
-		call.Icon, call.Label = "→", "Read "+b.path(cmp.Or(item.FileName, item.Command, item.Title))
+		call.Icon, call.Label = "→", "Read "+b.path(cmp.Or(item.FileName, item.Command, item.Title, awaited))
 	case domain.TurnItemFileSearch:
-		query := ui.Sanitize(cmp.Or(item.Pattern, item.Command, item.Title))
+		query := ui.Sanitize(cmp.Or(item.Pattern, item.Command, item.Title, awaited))
 		call.Icon, call.Label = "✱", fmt.Sprintf("%s %q", ui.Sanitize(cmp.Or(item.ToolName, "Search")), query)
 		if matches := len(item.FileResults); matches > 0 {
 			call.Label += fmt.Sprintf(" (%d matches)", matches)
@@ -255,7 +258,7 @@ func (b builder) call(item domain.TurnItem) Call {
 			call.Output = cmp.Or(call.Output, strings.Join(lines, "\n"))
 		}
 	case domain.TurnItemWebSearch:
-		query := ui.Sanitize(cmp.Or(item.Pattern, item.Command, item.Title))
+		query := ui.Sanitize(cmp.Or(item.Pattern, item.Command, item.Title, awaited))
 		call.Icon, call.Label = "◈", fmt.Sprintf("Web search %q", query)
 		if strings.Contains(strings.ToLower(item.ToolName), "fetch") {
 			call.Icon, call.Label = "%", ui.Sanitize(item.ToolName)+" "+query
@@ -306,7 +309,7 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 		return Tool{Call: b.call(item)}, true
 	case domain.TurnItemCommandExecution:
 		shell := Shell{
-			Command: ui.SanitizeText(cmp.Or(item.Command, item.Title, item.ToolName)),
+			Command: ui.SanitizeText(cmp.Or(item.Command, item.Title, awaited)),
 			Output:  ui.SanitizeText(strings.TrimRight(item.Output, "\n")),
 			State:   b.state(item),
 		}
