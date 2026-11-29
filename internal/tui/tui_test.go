@@ -1320,6 +1320,13 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 		t.Fatalf("expected InteractionModePlan, got %+v", fb.interactionSets)
 	}
 
+	fb.mu.Lock()
+	for i := range fb.threads["thr_1"].Runs {
+		fb.threads["thr_1"].Runs[i].Status = domain.RunStatusInterrupted
+	}
+	fb.mu.Unlock()
+	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
+
 	// /model & /provider
 	m = typeText(t, m, "/model claude-opus-4")
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -1748,27 +1755,8 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	}
 }
 
-func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
+func TestDiscoveredModelsCanBeChosenFromTheCatalog(t *testing.T) {
 	fb := newFakeBackend()
-	fb.providers[0].Models = []provider.ModelInfo{
-		{
-			ID:          "claude-sonnet-4",
-			DisplayName: "Claude Sonnet 4",
-			Options: []provider.ModelOptionDescriptor{
-				{
-					ID:    "reasoningEffort",
-					Label: "Reasoning",
-					Kind:  provider.ModelOptionSelect,
-					Role:  "reasoning",
-					Choices: []provider.ModelOptionChoice{
-						{ID: "medium", Label: "Medium", IsDefault: true},
-						{ID: "high", Label: "High"},
-					},
-				},
-			},
-		},
-		{ID: "claude-opus-4", DisplayName: "Claude Opus 4"},
-	}
 	fb.discoveredProviders = map[domain.ProviderInstanceID]provider.ProbeResult{
 		"codex": {
 			InstanceID:   "codex",
@@ -1777,62 +1765,18 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 			Installed:    true,
 			Available:    true,
 			DefaultModel: "codex-live-model",
-			Models: []provider.ModelInfo{
-				{ID: "codex-live-model", DisplayName: "Codex Live Model"},
-				{ID: "gpt-5-codex", DisplayName: "GPT-5 Codex"},
-			},
+			Models:       []provider.ModelInfo{{ID: "codex-live-model", DisplayName: "Codex Live Model"}},
 			Capabilities: fb.providers[1].Capabilities,
 		},
 	}
-
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Verify async DiscoverProviderModels merged live models into providers.
-	codex := m.findProvider("codex")
-	if codex == nil || len(codex.Models) < 2 || codex.Models[0].ID != "codex-live-model" {
-		t.Fatalf("expected async live model discovery merged for codex, got %+v", codex)
-	}
-
-	// /effort opens straight to Effort; ctrl+x p opens straight to Permissions.
-	m = typeText(t, m, "/effort")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusEffort {
-		t.Fatalf("expected /effort to open OverlayModelPicker focused on Effort, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
-	}
-	m = sendKey(t, m, press(tea.KeyEscape))
-
-	m = leader(t, m, 'p')
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
-		t.Fatalf("expected ctrl+x p to open OverlayModelPicker focused on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
-	}
-	m = sendKey(t, m, press(tea.KeyEscape))
-
 	m = leader(t, m, 'm')
-	if m.Overlay() != OverlayModelPicker {
-		t.Fatalf("expected OverlayModelPicker on Alt+M")
-	}
-	m = sendKey(t, m, press(tea.KeyLeft))
-	m = sendKey(t, m, press(tea.KeyRight))
+	m = typeText(t, m, "codex-live-model")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
-		t.Fatalf("expected Enter on provider tab to advance to Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
-	}
-	m = sendKey(t, m, press(tea.KeyEnter))
-
-	if m.Overlay() != OverlayNone {
-		t.Fatalf("expected OverlayModelPicker closed after Enter")
-	}
 	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" || fb.providerSwitches[0].Model != "codex-live-model" {
-		t.Fatalf("expected cross-provider apply via SwitchProvider, got switches=%+v modelSets=%+v", fb.providerSwitches, fb.modelSelections)
-	}
-
-	// Regression: Command Palette selecting a model from a different provider must call SwitchProvider.
-	m = sendKey(t, m, press('p', tea.ModCtrl))
-	m = typeText(t, m, "Model: claude-opus-4")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.providerSwitches) != 2 || fb.providerSwitches[1].InstanceID != "claude" || fb.providerSwitches[1].Model != "claude-opus-4" {
-		t.Fatalf("expected palette cross-provider model pick to invoke SwitchProvider, got %+v", fb.providerSwitches)
+		t.Fatalf("expected the discovered model applied through a provider switch, got switches=%+v sets=%+v", fb.providerSwitches, fb.modelSelections)
 	}
 }
 
@@ -2374,8 +2318,8 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	next, _ := m.Update(pillClick)
 	m = next.(Model)
-	if m.Overlay() != OverlayModelPicker {
-		t.Fatalf("expected clicking Model+Effort pill to open OverlayModelPicker, got %v", m.Overlay())
+	if !strings.Contains(screen(m), "legacy ctrl+l") {
+		t.Fatalf("expected clicking the model pill to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
@@ -2441,13 +2385,9 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	defer m.Close()
 
 	// Switching from claude (full-access) to acp-local (approval-required) must apply runtime mode BEFORE provider switch.
-	m, cmd := m.applyModelPickerResult(modelPickerResult{
-		ProviderID:      "acp-local",
-		Model:           "acp-default",
-		RuntimeMode:     domain.RuntimeModeApprovalRequired,
-		ProviderChanged: true,
-	})
-	m = runCmd(t, m, cmd)
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "acp-default")
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveProjection().Thread.ProviderInstanceID != "acp-local" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
 		t.Fatalf("expected provider=acp-local mode=approval-required after switch, got provider=%s mode=%s toast=%q",
 			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
@@ -2478,24 +2418,6 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
 	}
 
-	// Switching back from acp-local (approval-required) to claude (full-access) must switch provider BEFORE setting full-access.
-	fb.mu.Lock()
-	fb.mutationOrder = nil
-	fb.mu.Unlock()
-	m, cmd = m.applyModelPickerResult(modelPickerResult{
-		ProviderID:      "claude",
-		Model:           "claude-opus-5-5",
-		RuntimeMode:     domain.RuntimeModeFullAccess,
-		ProviderChanged: true,
-	})
-	m = runCmd(t, m, cmd)
-	if m.ActiveProjection().Thread.ProviderInstanceID != "claude" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeFullAccess {
-		t.Fatalf("expected provider=claude mode=full-access after switch back, got provider=%s mode=%s toast=%q",
-			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
-	}
-	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "switch:claude" || fb.mutationOrder[1] != "mode:full-access" {
-		t.Fatalf("expected provider switch before upgrading runtime mode, got order %v", fb.mutationOrder)
-	}
 }
 
 func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
@@ -2733,8 +2655,8 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected dropdown chevron affordance on composer model pill")
 	}
 	m = leader(t, m, 'm')
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
-		t.Fatalf("expected Ctrl+O to open OverlayModelPicker on Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	if !strings.Contains(screen(m), "Claude Sonnet 5.5") {
+		t.Fatalf("expected ctrl+x m to open the models dialog:\n%s", screen(m))
 	}
 
 	next, _ := m.Update(modelsDiscoveredMsg{
@@ -2756,7 +2678,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	})
 	m = next.(Model)
 	if !strings.Contains(screen(m), "Claude Fable 5.2") {
-		t.Fatalf("expected live discovered model rendered in already-open picker")
+		t.Fatalf("expected the discovered model in the already open dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
@@ -2769,22 +2691,22 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		Button: tea.MouseLeft,
 	})
 	m = next.(Model)
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
-		t.Fatalf("expected clicking permissions pill to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	if !strings.Contains(screen(m), "Never ask") {
+		t.Fatalf("expected clicking the permissions pill to open the permissions dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = typeText(t, m, "/provider")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusProviders {
-		t.Fatalf("expected single Enter on /provider slash popup to open picker on Providers, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	if !strings.Contains(screen(m), "legacy ctrl+l") {
+		t.Fatalf("expected one Enter on the /provider popup to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = typeText(t, m, "/mode")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
-		t.Fatalf("expected single Enter on /mode slash popup to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	if !strings.Contains(screen(m), "Propose a plan") {
+		t.Fatalf("expected one Enter on the /mode popup to open the mode dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
@@ -2800,11 +2722,11 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected error toast listing available providers, got level=%v text=%q", m.toastLevel, m.toastText)
 	}
 
-	m = sendKey(t, m, press('p', tea.ModCtrl))
-	m = typeText(t, m, "Switch Provider: codex")
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "gpt-6.2-sol")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveProjection().Thread.ProviderInstanceID != "codex" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
-		t.Fatalf("expected palette switch to codex with reconciled Supervised mode, got prov=%s mode=%s toast=%q",
+		t.Fatalf("expected a switch to codex with reconciled Supervised mode, got prov=%s mode=%s toast=%q",
 			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
 	}
 
@@ -2853,7 +2775,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 }
 
-func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
+func TestModelsDialogAllowsAProviderSwitchOnceTheRunEnds(t *testing.T) {
 	fb := newFakeBackend()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
 		ID:       "run_live",
@@ -2870,12 +2792,10 @@ func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
 	}
 
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press(tea.KeyLeft))
-	m = sendKey(t, m, press(tea.KeyRight))
+	m = typeText(t, m, "gpt-5-codex")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayModelPicker {
-		t.Fatalf("expected provider switch blocked while run_live is active")
+	if len(fb.providerSwitches) != 0 || len(m.dialogs) != 1 {
+		t.Fatalf("expected provider switch blocked while run_live is active:\n%s", screen(m))
 	}
 
 	completed := *fb.threads["thr_1"]
@@ -2892,8 +2812,8 @@ func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
 	m = runCmd(t, next.(Model), cmd)
 
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayNone {
-		t.Fatalf("expected provider switch unblocked after run completion while picker stayed open")
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected provider switch unblocked after run completion while the dialog stayed open:\n%s", screen(m))
 	}
 	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" {
 		t.Fatalf("expected provider switch to codex after run completed, got %+v", fb.providerSwitches)

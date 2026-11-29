@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -36,7 +37,6 @@ const (
 	OverlayNone OverlayKind = iota
 	OverlayNewThread
 	OverlayRollbackConfirm
-	OverlayModelPicker
 )
 
 type toastKind int
@@ -111,6 +111,7 @@ type Model struct {
 	undo                *threadUndo
 	unread              map[domain.ThreadID]bool
 	showArchived        bool
+	showLegacyModels    bool
 	groupThreads        bool
 	now                 func() time.Time
 
@@ -136,16 +137,15 @@ type Model struct {
 	workflows       []WorkflowOverview
 
 	// Child pane & overlay models
-	timeline    timelineModel
-	inspector   inspectorModel
-	composer    composerModel
-	newModal    newThreadModal
-	rollback    rollbackModal
-	modelPicker modelPickerModel
-	dialogs     []dialog.Dialog[intent]
-	chord       chord
-	chordID     int
-	after       func(time.Duration, tea.Msg) tea.Cmd
+	timeline  timelineModel
+	inspector inspectorModel
+	composer  composerModel
+	newModal  newThreadModal
+	rollback  rollbackModal
+	dialogs   []dialog.Dialog[intent]
+	chord     chord
+	chordID   int
+	after     func(time.Duration, tea.Msg) tea.Cmd
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -184,7 +184,6 @@ func NewModel(backend Backend, opts ...Option) Model {
 		inspector:         newInspectorModel(theme),
 		composer:          newComposerModel(theme),
 		newModal:          newNewThreadModal(theme),
-		modelPicker:       newModelPickerModel(theme),
 		after:             afterDelay,
 		now:               time.Now,
 	}
@@ -327,9 +326,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
 		m.inspector.SetProjection(m.activeProj, m.activeProvider())
-		if m.overlay == OverlayModelPicker {
-			m.modelPicker.UpdateProviders(m.providers, m.discoveringModels)
-		}
 		m.recalculateLayout()
 		return m, nil
 
@@ -340,9 +336,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDraftProviderDefaults()
 			m.inspector.SetProjection(m.activeProj, m.activeProvider())
 			m.recalculateLayout()
-		}
-		if m.overlay == OverlayModelPicker {
-			m.modelPicker.UpdateProviders(m.providers, false)
 		}
 		return m, nil
 
@@ -504,9 +497,6 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 
 	m.timeline.SetProjection(m.activeProj)
 	m.inspector.SetProjection(m.activeProj, m.activeProvider())
-	if m.overlay == OverlayModelPicker {
-		m.modelPicker.SetRuntimeState(m.activeRunInProgress(), m.discoveringModels)
-	}
 	if threadChanged {
 		m.showInspector = m.width >= contextDockWidth
 		m.diffMaximized = false
@@ -621,11 +611,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if len(m.dialogs) > 0 {
 		return m.updateDialog(msg)
 	}
-	if m.overlay == OverlayModelPicker {
-		nextPicker, act := m.modelPicker.HandleMouse(msg, m.width, m.height)
-		m.modelPicker = nextPicker
-		return m.handleModelPickerAction(act)
-	}
 	if m.overlay != OverlayNone {
 		return m, nil
 	}
@@ -658,9 +643,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case m.composerRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			switch {
 			case m.modelPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
-				return m.openModelPicker(pickerFocusModels)
+				return m.openModels()
 			case m.permPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
-				return m.openModelPicker(pickerFocusPermissions)
+				return m.openPermissions()
 			case m.planPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
 				return m.togglePlanMode()
 			case m.worktreePillRect.contains(msg.Mouse().X, msg.Mouse().Y) && m.draftMode:
@@ -696,11 +681,6 @@ func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmd, m.createThreadCmd(*submit))
 		}
 		return m, cmd
-
-	case OverlayModelPicker:
-		nextPicker, act := m.modelPicker.Update(msg)
-		m.modelPicker = nextPicker
-		return m.handleModelPickerAction(act)
 
 	case OverlayRollbackConfirm:
 		res, closed := m.rollback.Update(msg)
@@ -838,8 +818,6 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.overlay == OverlayNewThread:
 		cmd = m.newModal.updateTextField(msg)
-	case m.overlay == OverlayModelPicker:
-		m.modelPicker.paste(msg.Content)
 	case m.overlay != OverlayNone:
 	case m.focus == FocusRuntimeRequest:
 		cmd = m.timeline.requestWidget.paste(msg)
@@ -1123,9 +1101,6 @@ func (m *Model) enterDraftMode() {
 	m.timeline.SetProjection(nil)
 	m.composer.SeedHistory(nil)
 	m.resetDraftStateForProject(preservedProjectID)
-	if m.overlay == OverlayModelPicker {
-		m.modelPicker.SetRuntimeState(false, m.discoveringModels)
-	}
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		m.composer.SetWorkspaceRoot(wd)
 	}
@@ -1226,57 +1201,6 @@ func (m Model) activeRunInProgress() bool {
 	return !m.draftMode && m.activeShell() != nil && m.activeShell().ActiveRunID != nil
 }
 
-func (m Model) openModelPicker(initialFocus modelPickerFocus) (Model, tea.Cmd) {
-	provID, sel, rtMode, _ := m.currentSelectionSnapshot()
-
-	m.modelPicker.Open(m.providers, provID, sel, rtMode, initialFocus)
-	m.modelPicker.SetRuntimeState(m.activeRunInProgress(), m.discoveringModels)
-	m.overlay = OverlayModelPicker
-	return m, nil
-}
-
-func (m Model) handleModelPickerAction(act modelPickerAction) (tea.Model, tea.Cmd) {
-	if act.Closed {
-		m.overlay = OverlayNone
-	}
-	if act.RefreshRequested {
-		m.discoveringModels = true
-		return m, m.discoverModelsCmd()
-	}
-	if act.Result != nil {
-		return m.applyModelPickerResult(*act.Result)
-	}
-	return m, nil
-}
-
-func (m Model) applyModelPickerResult(res modelPickerResult) (Model, tea.Cmd) {
-	sel := domain.ModelSelection{
-		InstanceID: res.ProviderID,
-		Model:      res.Model,
-		Options:    cloneOptionMap(res.Options),
-	}
-	m.rememberSessionSelection(res.ProviderID, res.Model, res.Options, res.RuntimeMode)
-
-	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
-		m.draft.ProviderID = res.ProviderID
-		m.draft.Model = res.Model
-		m.draft.Options = cloneOptionMap(res.Options)
-		m.draft.RuntimeMode = res.RuntimeMode
-		m.recalculateLayout()
-		return m, m.setToast(toastSuccess, "Draft set to "+m.formatProviderModelLabel(res.ProviderID, res.Model))
-	}
-
-	switchProvider := res.ProviderChanged || res.ProviderID != m.activeProj.Thread.ProviderInstanceID
-	changeRuntimeMode := res.RuntimeMode != "" && res.RuntimeMode != m.activeProj.Thread.RuntimeMode
-	runtimeModeBeforeSwitch := false
-	if switchProvider && changeRuntimeMode {
-		if target := m.findProvider(res.ProviderID); target != nil && !target.Capabilities.SupportsRuntimeMode(m.activeProj.Thread.RuntimeMode) {
-			runtimeModeBeforeSwitch = true
-		}
-	}
-	return m, m.applyModelPickerCmd(m.activeThreadID, sel, switchProvider, changeRuntimeMode, res.RuntimeMode, runtimeModeBeforeSwitch)
-}
-
 func (m Model) reconcileModeForProvider(provID domain.ProviderInstanceID, preferred domain.RuntimeMode) domain.RuntimeMode {
 	if !domain.ValidRuntimeMode(preferred) {
 		preferred = domain.DefaultRuntimeMode
@@ -1296,35 +1220,20 @@ func (m Model) reconcileModeForProvider(provID domain.ProviderInstanceID, prefer
 	return domain.DefaultRuntimeMode
 }
 
-func (m Model) applyProviderAndModelSelection(
-	provID domain.ProviderInstanceID,
-	modelID string,
-	preserveOptions bool,
-) (Model, tea.Cmd) {
-	curProvID, curSel, curMode, _ := m.currentSelectionSnapshot()
-	if provID == "" {
-		provID = curProvID
+func (m Model) selectProviderModel(instance domain.ProviderInstanceID, modelID string) (Model, tea.Cmd) {
+	current, _, _, _ := m.currentSelectionSnapshot()
+	instance = cmp.Or(instance, current)
+	modelID = strings.TrimSpace(modelID)
+	target := m.findProvider(instance)
+	if target == nil {
+		return m.applySelection(selectionChange{instance: instance, model: modelID})
 	}
-	resolvedModel := strings.TrimSpace(modelID)
-	if target := m.findProvider(provID); target != nil {
-		if resolvedModel == "" {
-			resolvedModel = strings.TrimSpace(target.DefaultModel)
-		} else if matched, ok := resolveCatalogModelMatch(target.Models, resolvedModel); ok {
-			resolvedModel = matched.ID
-		}
+	modelID = cmp.Or(modelID, strings.TrimSpace(target.DefaultModel))
+	model, known := m.catalogModel(instance, modelID)
+	if !known {
+		model = provider.ModelInfo{ID: modelID}
 	}
-	var opts map[string]any
-	if preserveOptions && provID == curProvID {
-		opts = cloneOptionMap(curSel.Options)
-	}
-	nextMode := m.reconcileModeForProvider(provID, curMode)
-	return m.applyModelPickerResult(modelPickerResult{
-		ProviderID:      provID,
-		Model:           resolvedModel,
-		Options:         opts,
-		RuntimeMode:     nextMode,
-		ProviderChanged: provID != curProvID,
-	})
+	return m.applySelection(selectionChange{instance: instance, model: model.ID, options: m.optionsFor(instance, model)})
 }
 
 func (m Model) togglePlanMode() (Model, tea.Cmd) {

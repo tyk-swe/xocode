@@ -24,11 +24,11 @@ const (
 )
 
 func (m Model) openThreads() (Model, tea.Cmd) {
-	return m.openList("Threads", dialog.Large, Model.threadItems, m.threadActions()...)
+	return m.openList("Threads", dialog.Large, listSource{items: Model.threadItems}, m.threadActions()...)
 }
 
 func (m Model) openOpen() (Model, tea.Cmd) {
-	return m.openList("Open", dialog.Large, Model.openItems)
+	return m.openList("Open", dialog.Large, listSource{items: Model.openItems})
 }
 
 func (m Model) threadActions() []dialog.Action[intent] {

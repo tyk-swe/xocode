@@ -788,3 +788,18 @@ func fuzzyScore(query, target string) (int, bool) {
 	}
 	return 0, false
 }
+
+func scrollWindowStart(cursor, total, visible int) int {
+	if visible <= 0 || total <= visible {
+		return 0
+	}
+	if cursor < visible {
+		return 0
+	}
+	start := cursor - visible + 1
+	maxStart := total - visible
+	if start > maxStart {
+		return maxStart
+	}
+	return start
+}

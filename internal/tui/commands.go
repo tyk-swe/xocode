@@ -81,49 +81,9 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			},
 		})
 	}
-	items = append(items, m.providerItems()...)
 	items = append(items, m.checkpointItems()...)
 	commands, cmd := dialog.NewSelect(m.theme.Palette, "Commands", dialog.Medium, items)
 	return m.pushDialog(commands), cmd
-}
-
-func (m Model) providerItems() []dialog.Item[intent] {
-	currentProvider, selection, _, _ := m.currentSelectionSnapshot()
-	var items []dialog.Item[intent]
-	for _, prov := range m.providers {
-		description := prov.DisplayName
-		if !prov.Available {
-			description = strings.TrimSpace(description + " (off)")
-		}
-		items = append(items, dialog.Item[intent]{
-			Category:    "Providers",
-			Title:       fmt.Sprintf("Switch Provider: %s", prov.InstanceID),
-			Description: description,
-			Current:     prov.InstanceID == currentProvider,
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.applyProviderAndModelSelection(prov.InstanceID, prov.DefaultModel, false)
-			},
-		})
-		for _, model := range prov.Models {
-			if model.IsLegacy {
-				continue
-			}
-			label := model.DisplayName
-			if label == "" {
-				label = model.ID
-			}
-			items = append(items, dialog.Item[intent]{
-				Category:    "Models",
-				Title:       fmt.Sprintf("Model: %s", model.ID),
-				Description: fmt.Sprintf("%s · %s", prov.InstanceID, label),
-				Current:     prov.InstanceID == currentProvider && model.ID == selection.Model,
-				Intent: func(m Model) (Model, tea.Cmd) {
-					return m.applyProviderAndModelSelection(prov.InstanceID, model.ID, true)
-				},
-			})
-		}
-	}
-	return items
 }
 
 func (m Model) checkpointItems() []dialog.Item[intent] {
@@ -291,16 +251,19 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.setFastMode(sc.Args)
 
 	case keymap.PermissionsOpen:
-		return m.openModelPicker(pickerFocusPermissions)
+		if len(sc.Args) > 0 {
+			return m.setMode(sc.Args)
+		}
+		return m.openPermissions()
 
 	case keymap.ModeSet:
 		return m.setMode(sc.Args)
 
 	case keymap.ModelsOpen:
 		if len(sc.Args) == 0 {
-			return m.openModelPicker(pickerFocusModels)
+			return m.openModels()
 		}
-		return m.applyProviderAndModelSelection("", sc.Args[0], true)
+		return m.selectProviderModel("", sc.Args[0])
 
 	case keymap.ProvidersOpen:
 		return m.setProvider(sc.Args)
@@ -478,7 +441,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 func (m Model) setEffort(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
-		return m.openModelPicker(pickerFocusEffort)
+		return m.openEffort()
 	}
 	effort := strings.ToLower(strings.TrimSpace(args[0]))
 	return m.updateModelOptions("Reasoning effort: "+effort, func(options map[string]any) {
@@ -526,11 +489,17 @@ func (m Model) reasoningOption(providerID domain.ProviderInstanceID, modelID str
 }
 
 func (m Model) setFastMode(args []string) (Model, tea.Cmd) {
-	_, selection, _, _ := m.currentSelectionSnapshot()
-	fast := !isFastModeEnabled(selection.Options)
-	if len(args) > 0 {
-		arg := strings.ToLower(args[0])
-		fast = arg == "on" || arg == "true" || arg == "1" || arg == "fast"
+	if len(args) == 0 {
+		return m.openSpeed()
+	}
+	var fast bool
+	switch arg := strings.ToLower(args[0]); arg {
+	case "on", "true", "1", "fast":
+		fast = true
+	case "off", "false", "0", "standard":
+		fast = false
+	default:
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown speed %q (use on or off)", arg))
 	}
 	return m.updateModelOptions("Fast mode: "+yesNo(fast), func(options map[string]any) {
 		applyFastSlashOption(options, fast)
@@ -556,58 +525,66 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 
 func (m Model) setMode(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
-		return m.openModelPicker(pickerFocusPermissions)
+		return m.openMode()
 	}
 	arg := strings.ToLower(args[0])
-	if arg == string(domain.InteractionModeDefault) || arg == string(domain.InteractionModePlan) {
-		im := domain.InteractionMode(arg)
-		if m.draftMode || m.activeThreadID == "" {
-			m.draft.InteractionMode = im
-			m.recalculateLayout()
-			return m, m.setToast(toastInfo, "Mode set to "+string(im))
-		}
-		if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(im) {
-			return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", im))
-		}
-		return m, m.setInteractionModeCmd(m.activeThreadID, im)
+	if interaction := domain.InteractionMode(arg); interaction == domain.InteractionModeDefault || interaction == domain.InteractionModePlan {
+		return m.setInteraction(interaction)
 	}
-	rm := normalizeRuntimeModeArg(arg)
-	if !domain.ValidRuntimeMode(rm) {
+	mode := normalizeRuntimeModeArg(arg)
+	if !domain.ValidRuntimeMode(mode) {
 		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, plan, default)", arg))
 	}
+	return m.setPermissions(mode)
+}
+
+func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
+	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", mode))
+	}
 	if m.draftMode || m.activeThreadID == "" {
-		if p := m.findProvider(m.draft.ProviderID); p != nil && !p.Capabilities.SupportsRuntimeMode(rm) {
-			return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", rm))
-		}
-		m.draft.RuntimeMode = rm
-		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, rm)
+		m.draft.InteractionMode = mode
 		m.recalculateLayout()
-		return m, m.setToast(toastInfo, "Permissions set to "+permissionSpecForMode(rm).label)
+		return m, m.setToast(toastInfo, "Mode set to "+string(mode))
 	}
-	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsRuntimeMode(rm) {
-		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", rm))
+	return m, m.setInteractionModeCmd(m.activeThreadID, mode)
+}
+
+func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
+	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsRuntimeMode(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", mode))
 	}
-	m.rememberSessionSelection(m.activeProj.Thread.ProviderInstanceID, m.activeProj.Thread.ModelSelection.Model, m.activeProj.Thread.ModelSelection.Options, rm)
-	return m, m.setRuntimeModeCmd(m.activeThreadID, rm)
+	if m.draftMode || m.activeThreadID == "" {
+		m.draft.RuntimeMode = mode
+		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, mode)
+		m.recalculateLayout()
+		return m, m.setToast(toastInfo, "Permissions set to "+permissionSpecForMode(mode).label)
+	}
+	thread := m.activeProj.Thread
+	m.rememberSessionSelection(thread.ProviderInstanceID, thread.ModelSelection.Model, thread.ModelSelection.Options, mode)
+	if mode == thread.RuntimeMode {
+		return m, nil
+	}
+	return m, m.setRuntimeModeCmd(m.activeThreadID, mode)
 }
 
 func (m Model) setProvider(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
-		return m.openModelPicker(pickerFocusProviders)
+		return m.openModels()
 	}
-	instID := domain.ProviderInstanceID(args[0])
-	if len(m.providers) > 0 && m.findProvider(instID) == nil {
-		avail := make([]string, 0, len(m.providers))
+	instance := domain.ProviderInstanceID(args[0])
+	if len(m.providers) > 0 && m.findProvider(instance) == nil {
+		available := make([]string, 0, len(m.providers))
 		for _, p := range m.providers {
-			avail = append(avail, string(p.InstanceID))
+			available = append(available, string(p.InstanceID))
 		}
-		return m, m.setToast(toastError, fmt.Sprintf("Unknown provider %q (available: %s)", instID, strings.Join(avail, ", ")))
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown provider %q (available: %s)", instance, strings.Join(available, ", ")))
 	}
 	modelID := ""
 	if len(args) > 1 {
 		modelID = args[1]
 	}
-	return m.applyProviderAndModelSelection(instID, modelID, false)
+	return m.selectProviderModel(instance, modelID)
 }
 
 func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {

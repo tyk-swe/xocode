@@ -32,6 +32,8 @@ type Item[I any] struct {
 	MarkerColor color.Color
 	Suggested   bool
 	Current     bool
+	Disabled    bool
+	SearchOnly  bool
 	Intent      I
 }
 
@@ -46,6 +48,8 @@ type Select[I any] struct {
 	palette ui.Palette
 	title   string
 	width   int
+	base    []Item[I]
+	typed   func(query string) []Item[I]
 	items   []Item[I]
 	actions []Action[I]
 	armed   confirmation
@@ -58,17 +62,17 @@ type Select[I any] struct {
 type confirmation struct{ action, item string }
 
 type row struct {
-	header string
-	item   int
+	header   string
+	item     int
+	disabled bool
 }
 
-func (r row) selectable() bool { return r.item >= 0 }
+func (r row) selectable() bool { return r.item >= 0 && !r.disabled }
 
 func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I], actions ...Action[I]) (Select[I], tea.Cmd) {
 	input := newInput(palette, "Search")
 	cmd := input.Focus()
-	s := Select[I]{palette: palette, title: title, width: width, items: items, actions: actions, input: input}
-	s.rows = s.buildRows("")
+	s := Select[I]{palette: palette, title: title, width: width, base: items, actions: actions, input: input}.rebuild()
 	s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Current })
 	if s.cursor < 0 || slices.ContainsFunc(items, func(item Item[I]) bool { return item.Suggested }) {
 		s.cursor = s.nextSelectable(-1, 1)
@@ -78,8 +82,8 @@ func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[
 
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	selected, previous := s.selectedKey(), s.cursor
-	s.items = items
-	s.rows = s.buildRows(strings.TrimSpace(s.input.Value()))
+	s.base = items
+	s = s.rebuild()
 	if selected != "" {
 		if s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Key == selected }); s.cursor >= 0 {
 			return s
@@ -88,6 +92,11 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	if s.cursor = s.nextSelectable(previous-1, 1); s.cursor < 0 {
 		s.cursor = s.nextSelectable(len(s.rows), -1)
 	}
+	return s
+}
+
+func (s Select[I]) WithQueryItems(typed func(query string) []Item[I]) Select[I] {
+	s.typed = typed
 	return s
 }
 
@@ -102,35 +111,62 @@ func (s Select[I]) selectedKey() string {
 	return s.items[s.rows[s.cursor].item].Key
 }
 
-func (s Select[I]) buildRows(query string) []row {
-	if query != "" {
-		return s.matchRows(query)
+func (s Select[I]) rebuild() Select[I] {
+	query := strings.TrimSpace(s.input.Value())
+	s.items = s.base
+	if query == "" {
+		s.rows = s.groupedRows()
+		return s
 	}
-	var rows []row
-	group := func(title string, indexes []int) {
-		if len(indexes) == 0 {
-			return
-		}
-		if title != "" {
-			if len(rows) > 0 {
-				rows = append(rows, row{item: -1})
+	rows := s.matchRows(query)
+	if s.typed != nil {
+		if extra := s.typed(query); len(extra) > 0 {
+			s.items = append(slices.Clip(s.base), extra...)
+			indexes := make([]int, len(extra))
+			for i := range extra {
+				indexes[i] = len(s.base) + i
 			}
-			rows = append(rows, row{header: title, item: -1})
-		}
-		for _, i := range indexes {
-			rows = append(rows, row{item: i})
+			rows = s.appendGroup(rows, extra[0].Category, indexes)
 		}
 	}
-	group(suggestedCategory, s.indexesWhere(func(item Item[I]) bool { return item.Suggested }))
+	s.rows = rows
+	return s
+}
+
+func (s Select[I]) groupedRows() []row {
+	listed := func(match func(Item[I]) bool) []int {
+		return s.indexesWhere(func(item Item[I]) bool { return !item.SearchOnly && match(item) })
+	}
+	rows := s.appendGroup(nil, suggestedCategory, listed(func(item Item[I]) bool { return item.Suggested }))
 	var seen []string
 	for _, item := range s.items {
 		if slices.Contains(seen, item.Category) {
 			continue
 		}
 		seen = append(seen, item.Category)
-		group(item.Category, s.indexesWhere(func(other Item[I]) bool { return other.Category == item.Category }))
+		rows = s.appendGroup(rows, item.Category, listed(func(other Item[I]) bool { return other.Category == item.Category }))
 	}
 	return rows
+}
+
+func (s Select[I]) appendGroup(rows []row, title string, indexes []int) []row {
+	if len(indexes) == 0 {
+		return rows
+	}
+	if title != "" {
+		if len(rows) > 0 {
+			rows = append(rows, row{item: -1})
+		}
+		rows = append(rows, row{header: title, item: -1})
+	}
+	for _, i := range indexes {
+		rows = append(rows, s.itemRow(i))
+	}
+	return rows
+}
+
+func (s Select[I]) itemRow(index int) row {
+	return row{item: index, disabled: s.items[index].Disabled}
 }
 
 func (s Select[I]) indexesWhere(match func(Item[I]) bool) []int {
@@ -144,23 +180,34 @@ func (s Select[I]) indexesWhere(match func(Item[I]) bool) []int {
 }
 
 func (s Select[I]) matchRows(query string) []row {
+	words := strings.Fields(strings.ToLower(query))
 	titles := make([]string, len(s.items))
-	everything := make([]string, len(s.items))
+	var inTitle, elsewhere []int
 	for i, item := range s.items {
 		titles[i] = item.Title
-		everything[i] = strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " ")
-	}
-	var rows []row
-	matched := make(map[int]bool, len(s.items))
-	for _, matches := range []fuzzy.Matches{fuzzy.Find(query, titles), fuzzy.Find(query, everything)} {
-		for _, match := range matches {
-			if !matched[match.Index] {
-				matched[match.Index] = true
-				rows = append(rows, row{item: match.Index})
-			}
+		switch {
+		case containsAll(item.Title, words):
+			inTitle = append(inTitle, i)
+		case containsAll(strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " "), words):
+			elsewhere = append(elsewhere, i)
 		}
 	}
+	ranked := append(inTitle, elsewhere...)
+	for _, match := range fuzzy.Find(query, titles) {
+		if !slices.Contains(ranked, match.Index) {
+			ranked = append(ranked, match.Index)
+		}
+	}
+	rows := make([]row, len(ranked))
+	for position, i := range ranked {
+		rows[position] = s.itemRow(i)
+	}
 	return rows
+}
+
+func containsAll(text string, words []string) bool {
+	lower := strings.ToLower(text)
+	return !slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(lower, word) })
 }
 
 func (s Select[I]) nextSelectable(from, step int) int {
@@ -327,7 +374,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 	input, cmd := s.input.Update(msg)
 	s.input = input
 	if query := input.Value(); query != before {
-		s.rows = s.buildRows(strings.TrimSpace(query))
+		s = s.rebuild()
 		s.cursor, s.offset = s.nextSelectable(-1, 1), 0
 	}
 	return s, cmd, Result[I]{}
@@ -368,13 +415,16 @@ func (s Select[I]) Panel(screen Size) Panel {
 }
 
 func (s Select[I]) renderRow(r row, selected bool, width int) string {
-	if !r.selectable() {
+	if r.item < 0 {
 		title := ansi.Truncate(r.header, max(width-2*inset, 0), "…")
 		return strings.Repeat(" ", inset) + lipgloss.NewStyle().Foreground(s.palette.Muted).Bold(true).Render(title)
 	}
 	item := s.items[r.item]
 	text := lipgloss.NewStyle().Foreground(s.palette.Text)
 	muted := lipgloss.NewStyle().Foreground(s.palette.Muted)
+	if item.Disabled {
+		text = muted
+	}
 	bar := " "
 	if selected {
 		text = text.Background(s.palette.Selected)

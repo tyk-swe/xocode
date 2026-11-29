@@ -358,6 +358,15 @@ func (m *newThreadModal) speedDescriptor() *provider.ModelOptionDescriptor {
 	return nil
 }
 
+type speedSegment struct {
+	optionID  string
+	isBool    bool
+	boolVal   bool
+	choiceID  string
+	label     string
+	isDefault bool
+}
+
 func (m *newThreadModal) availableSpeedSegments() []speedSegment {
 	opt := m.speedDescriptor()
 	if opt == nil {
@@ -899,4 +908,31 @@ func clampRenderedBox(rendered string, maxWidth, maxHeight int) string {
 		lines = lines[:maxHeight]
 	}
 	return strings.Join(lines, "\n")
+}
+
+func cloneProbeResults(providers []provider.ProbeResult) []provider.ProbeResult {
+	cloned := make([]provider.ProbeResult, len(providers))
+	for i, p := range providers {
+		cp := p
+		if len(p.Models) > 0 {
+			cp.Models = make([]provider.ModelInfo, len(p.Models))
+			for j, mod := range p.Models {
+				cp.Models[j] = provider.CloneModelInfo(mod)
+			}
+		}
+		if len(p.Capabilities.RuntimePolicy.SupportedRuntimeModes) > 0 {
+			cp.Capabilities.RuntimePolicy.SupportedRuntimeModes = append(
+				[]domain.RuntimeMode(nil),
+				p.Capabilities.RuntimePolicy.SupportedRuntimeModes...,
+			)
+		}
+		if len(p.Capabilities.RuntimePolicy.SupportedInteractionModes) > 0 {
+			cp.Capabilities.RuntimePolicy.SupportedInteractionModes = append(
+				[]domain.InteractionMode(nil),
+				p.Capabilities.RuntimePolicy.SupportedInteractionModes...,
+			)
+		}
+		cloned[i] = cp
+	}
+	return cloned
 }

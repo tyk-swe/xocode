@@ -177,8 +177,6 @@ func (m Model) render() string {
 	switch m.overlay {
 	case OverlayNewThread:
 		overlay = m.newModal.View(w, h)
-	case OverlayModelPicker:
-		overlay = m.modelPicker.View(w, h)
 	case OverlayRollbackConfirm:
 		overlay = m.rollback.View(w, h)
 	}

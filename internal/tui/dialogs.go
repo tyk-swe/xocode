@@ -17,9 +17,29 @@ func (m Model) pushDialog(d dialog.Dialog[intent]) Model {
 	return m
 }
 
+func (m Model) popDialog() Model {
+	if len(m.dialogs) > 0 {
+		m.dialogs = slices.Clip(m.dialogs[:len(m.dialogs)-1])
+	}
+	return m
+}
+
+type listSource struct {
+	items func(Model) []dialog.Item[intent]
+	typed func(Model, string) []dialog.Item[intent]
+}
+
 type listDialog struct {
 	dialog.Select[intent]
-	items func(Model) []dialog.Item[intent]
+	source listSource
+}
+
+func (l listDialog) sync(m Model) listDialog {
+	if typed := l.source.typed; typed != nil {
+		l.Select = l.WithQueryItems(func(query string) []dialog.Item[intent] { return typed(m, query) })
+	}
+	l.Select = l.WithItems(l.source.items(m))
+	return l
 }
 
 func (l listDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
@@ -30,19 +50,16 @@ func (l listDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 	return l, cmd, result
 }
 
-func (m Model) openList(
-	title string, width int, items func(Model) []dialog.Item[intent], actions ...dialog.Action[intent],
-) (Model, tea.Cmd) {
-	list, cmd := dialog.NewSelect(m.theme.Palette, title, width, items(m), actions...)
-	return m.pushDialog(listDialog{Select: list, items: items}), cmd
+func (m Model) openList(title string, width int, source listSource, actions ...dialog.Action[intent]) (Model, tea.Cmd) {
+	list, cmd := dialog.NewSelect(m.theme.Palette, title, width, source.items(m), actions...)
+	return m.pushDialog(listDialog{Select: list, source: source}.sync(m)), cmd
 }
 
 func (m Model) refreshDialogs() Model {
 	dialogs := slices.Clone(m.dialogs)
 	for i, d := range dialogs {
 		if list, ok := d.(listDialog); ok {
-			list.Select = list.WithItems(list.items(m))
-			dialogs[i] = list
+			dialogs[i] = list.sync(m)
 		}
 	}
 	m.dialogs = dialogs
