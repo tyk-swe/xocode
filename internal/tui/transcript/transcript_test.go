@@ -66,21 +66,26 @@ func TestReadsAndSearchesCollapseUntilClicked(t *testing.T) {
 	read := func(id, path string) domain.TurnItem {
 		return item(id, domain.TurnItemFileRead, func(it *domain.TurnItem) { it.FileName = path })
 	}
+	failed := read("r2", "/repo/b.go")
+	failed.Status, failed.Output = domain.TurnItemStatusFailed, "permission denied"
 	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
 		read("r1", "/repo/internal/a.go"),
-		read("r2", "/repo/b.go"),
-		item("s1", domain.TurnItemFileSearch, func(it *domain.TurnItem) { it.ToolName, it.Pattern = "Grep", "Decide" }),
+		failed,
+		item("s1", domain.TurnItemFileSearch, func(it *domain.TurnItem) {
+			it.ToolName, it.Pattern = "Grep", "Decide"
+			it.FileResults = []domain.FileSearchResult{{FileName: "/repo/decide.go", Line: 7, Preview: "func Decide()"}}
+		}),
 		item("c1", domain.TurnItemCommandExecution, func(it *domain.TurnItem) { it.Command, it.Output = "go test ./...", "ok" }),
 		read("r3", "/repo/single.go"),
 	}}, 80, 30)
 
-	assertShows(t, plain(m), []string{"Explored: 2 reads, 1 search", "$ go test ./...", "Read single.go"}, []string{"Read internal/a.go", "/repo/"})
+	assertShows(t, plain(m), []string{"Explored: 2 reads, 1 search", "$ go test ./...", "Read single.go"}, []string{"Read internal/a.go", "permission denied", "func Decide()", "/repo/"})
 
 	m, action := m.Click(rowOf(t, m, "Explored:"))
 	if action != nil {
 		t.Fatalf("expanding a group should not ask the caller to act, got %#v", action)
 	}
-	assertShows(t, plain(m), []string{"Read internal/a.go", "Read b.go", `Grep "Decide"`}, nil)
+	assertShows(t, plain(m), []string{"Read internal/a.go", "Read b.go", "permission denied", `Grep "Decide" (1 match)`, "decide.go:7 func Decide()"}, nil)
 
 	m, _ = m.Click(rowOf(t, m, "Explored:"))
 	assertShows(t, plain(m), nil, []string{"Read internal/a.go"})

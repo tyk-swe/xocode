@@ -254,7 +254,7 @@ func (b builder) call(item domain.TurnItem) Call {
 		query := ui.Sanitize(cmp.Or(item.Pattern, item.Command, item.Title, awaited))
 		call.Icon, call.Label = "✱", fmt.Sprintf("%s %q", ui.Sanitize(cmp.Or(item.ToolName, "Search")), query)
 		if matches := len(item.FileResults); matches > 0 {
-			call.Label += fmt.Sprintf(" (%d matches)", matches)
+			call.Label += " (" + plural(matches, "match", "matches") + ")"
 			lines := make([]string, matches)
 			for i, result := range item.FileResults {
 				lines[i] = ui.Sanitize(fmt.Sprintf("%s:%d %s", b.path(result.FileName), result.Line, result.Preview))

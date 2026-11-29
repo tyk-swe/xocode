@@ -227,6 +227,9 @@ func (r renderer) explored(group Explored, width int, open bool) drawing {
 	if open {
 		for _, call := range group.Calls {
 			lines = append(lines, "  "+r.row(call.State, call.Icon, call.Label, width-2))
+			if call.Output != "" {
+				lines = append(lines, prefixed(r.details(call.Output, width-2), "  ")...)
+			}
 		}
 	}
 	return drawing{lines: lines, expandable: true}
