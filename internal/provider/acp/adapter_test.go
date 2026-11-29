@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -978,5 +980,62 @@ func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
 	var refused *provider.AdapterError
 	if err := sess.StartTurn(ctx, missing); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
 		t.Fatalf("an unreadable image should refuse the prompt, got %v", err)
+	}
+}
+
+func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tools := &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", Bridge: []string{"/opt/xocode", "mcp-bridge"}}
+	want := []MCPServer{{
+		Name:    provider.ToolServerName,
+		Command: "/opt/xocode",
+		Args:    []string{"mcp-bridge"},
+		Env: []EnvVariable{
+			{Name: provider.ToolServerURLEnv, Value: tools.URL},
+			{Name: provider.ToolServerTokenEnv, Value: tools.Token},
+		},
+	}}
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%t", resumed), func(t *testing.T) {
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+			sess, err := newTestACPAdapter(t, "echo_mcp").OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer func() { _ = sess.Close(context.Background()) }()
+			var thread domain.ProviderThread
+			if resumed {
+				saved := domain.ProviderThread{
+					ID:              domain.NewProviderThreadID(),
+					NativeThreadRef: &domain.ProviderRef{NativeID: "sess-saved", Strength: domain.NativeRefStrong},
+				}
+				thread, err = sess.ResumeThread(ctx, provider.ResumeThreadInput{ThreadID: threadID, ProviderThread: saved, RuntimePolicy: &policy, Tools: tools})
+			} else {
+				thread, err = sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+			}
+			if err != nil {
+				t.Fatalf("prepare thread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, startInput(threadID, thread, "delegate this")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			var echoed strings.Builder
+			for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+				return ev.Type == provider.EventTurnTerminal
+			}) {
+				if ev.Type == provider.EventTextDelta {
+					echoed.WriteString(ev.Delta)
+				}
+			}
+			var got []MCPServer
+			if err := json.Unmarshal([]byte(echoed.String()), &got); err != nil {
+				t.Fatalf("decode the servers the agent received from %q: %v", echoed.String(), err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("tool servers = %+v, want %+v", got, want)
+			}
+		})
 	}
 }

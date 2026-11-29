@@ -484,6 +484,8 @@ type Session struct {
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
 	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
 	attached       map[string]struct{}
+	tools          *provider.ToolServer
+	toolConfig     string
 	closed         bool
 
 	coalescer    *TextDeltaCoalescer
@@ -558,6 +560,7 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 		s.providerSess.Model = model
 	}
 	s.runtimePolicy = input.RuntimePolicy
+	s.tools = input.Tools
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
@@ -588,6 +591,7 @@ func (s *Session) ResumeThread(_ context.Context, input provider.ResumeThreadInp
 	if s.closed {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
+	s.tools = input.Tools
 	pt := input.ProviderThread
 	pt.ProviderSessionID = &s.sessionID
 	pt.Status = domain.ProviderThreadIdle
@@ -657,6 +661,14 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		IncludePartials: includePartials,
 	}
 
+	if s.tools != nil {
+		path, err := writeToolConfig(*s.tools)
+		if err != nil {
+			return nil, err
+		}
+		opts.ToolConfig = path
+	}
+
 	clientCtx, cancel := context.WithCancel(context.Background())
 	client, err := StartClient(clientCtx, opts, ClientHooks{
 		OnFrame:          s.handleFrame,
@@ -665,9 +677,17 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	})
 	if err != nil {
 		cancel()
+		removeToolConfig(opts.ToolConfig)
 		return nil, err
 	}
+	if opts.ToolConfig != "" {
+		go func() {
+			<-client.Done()
+			removeToolConfig(opts.ToolConfig)
+		}()
+	}
 	s.client = client
+	s.toolConfig = opts.ToolConfig
 	s.clientCancel = cancel
 	s.model = model
 	s.appliedModel = model
@@ -983,6 +1003,7 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	s.mu.Lock()
 	s.nativeSessID = nativeID
 	s.providerThread = &tracked
+	s.tools = input.Tools
 	s.mu.Unlock()
 
 	return forked, nil
@@ -1016,6 +1037,9 @@ func (s *Session) Close(_ context.Context) error {
 		if client != nil {
 			_ = client.Close()
 		}
+		s.mu.Lock()
+		removeToolConfig(s.toolConfig)
+		s.mu.Unlock()
 
 		// Settle any active turn that did not get a terminal result before Close.
 		s.settleMu.Lock()

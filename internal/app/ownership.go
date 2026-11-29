@@ -70,6 +70,7 @@ func startEngine(
 	st *store.Store,
 	workflows *workflow.Runner,
 	sharedRead bool,
+	serveOwned func() error,
 ) (*flock.Flock, orchestrator.RecoverySummary, error) {
 	if sharedRead {
 		summary, err := recoverUnownedHome(ctx, eng, st, workflows)
@@ -80,6 +81,9 @@ func startEngine(
 		return nil, orchestrator.RecoverySummary{}, err
 	}
 	if err := settleLeftovers(ctx, st, workflows); err != nil {
+		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
+	}
+	if err := serveOwned(); err != nil {
 		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
 	}
 	summary, err := eng.Start(ctx)

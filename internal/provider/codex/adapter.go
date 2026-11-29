@@ -228,6 +228,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		activeByAppID:   make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread: make(map[string]*activeTurnState),
 		ownThreads:      make(map[string]struct{}),
+		toolThreads:     make(map[string]struct{}),
 		pendingReqs:     make(map[domain.RuntimeRequestID]*pendingRequest),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
@@ -428,6 +429,7 @@ type Session struct {
 	activeByAppID   map[domain.ProviderTurnID]*activeTurnState
 	pendingByThread map[string]*activeTurnState
 	ownThreads      map[string]struct{}
+	toolThreads     map[string]struct{}
 	pendingReqs     map[domain.RuntimeRequestID]*pendingRequest
 	rateLimitSnap   *RateLimitSnapshot
 	closed          bool
@@ -529,9 +531,11 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		ApprovalsReviewer: reviewer,
 		Sandbox:           sandbox,
 		ServiceTier:       serviceTier,
+		Config:            toolConfig(input.Tools),
 	}, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(res.Thread.ID, input.Tools)
 	if resModel := NormalizeModel(res.Thread.Model); resModel != "" {
 		s.mu.Lock()
 		if s.model == "" {
@@ -572,6 +576,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	nativeID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 	params := ThreadResumeParams{
 		ThreadID: nativeID,
+		Config:   toolConfig(input.Tools),
 	}
 	if input.ModelSelection != nil {
 		params.Model = NormalizeModel(input.ModelSelection.Model)
@@ -587,6 +592,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	if err := s.client.Request(ctx, "thread/resume", params, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(nativeID, input.Tools)
 
 	pt := input.ProviderThread
 	pt.ProviderSessionID = &s.sessionID
@@ -918,9 +924,11 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
-	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{ThreadID: nativeThreadID}, &ThreadResumeResult{}); err != nil {
+	resume := ThreadResumeParams{ThreadID: nativeThreadID, Config: toolConfig(input.Tools)}
+	if err := s.client.Request(ctx, "thread/resume", resume, &ThreadResumeResult{}); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(nativeThreadID, input.Tools)
 
 	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
 	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
@@ -998,6 +1006,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	params := ThreadForkParams{
 		ThreadID: strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID),
+		Config:   toolConfig(input.Tools),
 	}
 	if input.ProviderTurnID != nil {
 		for _, t := range input.SourceProviderTurns {
@@ -1021,6 +1030,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	if err := s.client.Request(ctx, "thread/fork", params, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(res.Thread.ID, input.Tools)
 
 	now := time.Now().UTC()
 	targetThreadID := input.TargetThreadID

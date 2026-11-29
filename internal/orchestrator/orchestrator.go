@@ -32,6 +32,7 @@ type EngineConfig struct {
 	ProviderSetupTimeout time.Duration
 	InterruptTimeout     time.Duration
 	Attachments          AttachmentRemover
+	Tools                ToolGateway
 }
 
 // AddProjectInput configures registering a local project workspace.
@@ -138,6 +139,7 @@ type Engine struct {
 	setupTimeout       time.Duration
 	interruptTimeout   time.Duration
 	attachments        AttachmentRemover
+	tools              ToolGateway
 
 	health context.Context
 	fail   context.CancelCauseFunc
@@ -192,6 +194,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		setupTimeout:       cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout),
 		interruptTimeout:   cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout),
 		attachments:        cfg.Attachments,
+		tools:              cfg.Tools,
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
 		ctx:                ctx,
 		cancel:             cancel,

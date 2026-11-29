@@ -22,6 +22,7 @@ type managedSession struct {
 	instanceID domain.ProviderInstanceID
 	policy     provider.RuntimePolicy
 	refThreads map[domain.ThreadID]struct{}
+	tools      map[domain.ThreadID]provider.ToolServer
 	closed     bool
 }
 
@@ -135,6 +136,7 @@ func (m *SessionManager) EnsureSession(
 		instanceID: adapter.InstanceID(),
 		policy:     input.RuntimePolicy,
 		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
+		tools:      map[domain.ThreadID]provider.ToolServer{},
 	}
 
 	m.mu.Lock()
@@ -179,6 +181,7 @@ func (m *SessionManager) pumpEvents(defaultThreadID domain.ThreadID, ms *managed
 		})
 	}
 	m.markClosed(ms)
+	m.revokeTools(ms)
 }
 
 func (m *SessionManager) deliverExit(ms *managedSession, ev provider.ProviderEvent) {

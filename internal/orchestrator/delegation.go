@@ -13,7 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
-const maxRunningDelegatedTasks = 8
+const MaxRunningDelegatedTasks = 8
 
 type SpawnSubagentResult struct {
 	Receipt       domain.CommandReceipt
@@ -149,8 +149,8 @@ func (e *Engine) delegatingRun(parent *domain.ThreadProjection, cmd domain.Deleg
 		return reject("a delegated task needs a description")
 	case parent.Thread.Lineage.IsDelegatedTask():
 		return reject("a delegated task cannot delegate further work")
-	case len(parent.RunningTasks()) >= maxRunningDelegatedTasks:
-		return reject(fmt.Sprintf("thread %s already has %d delegated tasks running", parent.Thread.ID, maxRunningDelegatedTasks))
+	case len(parent.RunningTasks()) >= MaxRunningDelegatedTasks:
+		return reject(fmt.Sprintf("thread %s already has %d delegated tasks running", parent.Thread.ID, MaxRunningDelegatedTasks))
 	}
 	active := e.policy.ActiveRun(parent)
 	if active == nil || active.Status == domain.RunStatusWaiting || interruptRequested(parent, active.ID) {

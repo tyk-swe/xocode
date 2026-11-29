@@ -181,6 +181,7 @@ type EnsureThreadInput struct {
 	Title          string                `json:"title,omitempty"`
 	ModelSelection domain.ModelSelection `json:"modelSelection"`
 	RuntimePolicy  RuntimePolicy         `json:"runtimePolicy"`
+	Tools          *ToolServer           `json:"-"`
 }
 
 // ResumeThreadInput resumes an existing provider-native thread inside a live session.
@@ -189,6 +190,7 @@ type ResumeThreadInput struct {
 	ThreadID       domain.ThreadID        `json:"threadId,omitempty"`
 	ModelSelection *domain.ModelSelection `json:"modelSelection,omitempty"`
 	RuntimePolicy  *RuntimePolicy         `json:"runtimePolicy,omitempty"`
+	Tools          *ToolServer            `json:"-"`
 }
 
 // StartTurnInput starts a new provider turn on an ensured/resumed provider thread.
@@ -248,6 +250,7 @@ type RollbackThreadInput struct {
 	ProviderThread      domain.ProviderThread `json:"providerThread"`
 	Target              RollbackTarget        `json:"target"`
 	ProviderThreadTurns []domain.ProviderTurn `json:"providerThreadTurns,omitempty"`
+	Tools               *ToolServer           `json:"-"`
 }
 
 // ForkThreadInput asks the provider to natively fork a conversation thread.
@@ -258,6 +261,7 @@ type ForkThreadInput struct {
 	TargetThreadID       domain.ThreadID        `json:"targetThreadId"`
 	ModelSelection       *domain.ModelSelection `json:"modelSelection,omitempty"`
 	RuntimePolicy        *RuntimePolicy         `json:"runtimePolicy,omitempty"`
+	Tools                *ToolServer            `json:"-"`
 }
 
 // ThreadSnapshot represents a conversation snapshot read back from a provider.

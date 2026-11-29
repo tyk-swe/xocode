@@ -16,6 +16,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
@@ -1511,5 +1514,87 @@ func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 	}
 	if out, _, err := runCLI(t, homeDir, adapters, "thread", "merge-back", parent); err == nil {
 		t.Fatalf("merging back a thread that is not a fork should fail, got %q", out)
+	}
+}
+
+func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "delegating")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Delegated the research."}},
+		mock.TurnScript{TextDeltas: []string{"The child found it."}},
+		mock.TurnScript{TextDeltas: []string{"The parent used the findings."}},
+	))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "research this", "--project", repoDir, "--provider", "mock", "--model", "mock-1")
+	}()
+	var threadID string
+	var tools provider.ToolServer
+	for offered := false; !offered; time.Sleep(10 * time.Millisecond) {
+		if _, started, found := strings.Cut(stdout.String(), "thr_"); found {
+			threadID = "thr_" + strings.FieldsFunc(started, func(r rune) bool { return r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })[0]
+			tools, offered = mockAdapter.ToolServer(domain.ThreadID(threadID))
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("the running agent was never offered tools: %s%s", stdout.String(), stderr.String())
+		}
+	}
+	waitForThread(t, homeDir, adapters, threadID, "the running turn", providerTurnRunning(0))
+
+	t.Setenv(provider.ToolServerURLEnv, tools.URL)
+	t.Setenv(provider.ToolServerTokenEnv, tools.Token)
+	bridgeIn, agentOut := io.Pipe()
+	agentIn, bridgeOut := io.Pipe()
+	bridge := cli.NewRootCommand()
+	bridge.SetIn(bridgeIn)
+	bridge.SetOut(bridgeOut)
+	bridge.SetArgs([]string{app.MCPBridgeCommand})
+	bridged := make(chan error, 1)
+	go func() { bridged <- bridge.ExecuteContext(ctx) }()
+	agent, err := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil).Connect(ctx, &mcp.IOTransport{Reader: agentIn, Writer: agentOut}, nil)
+	if err != nil {
+		t.Fatalf("connect through the bridge: %v", err)
+	}
+	delegated, err := agent.CallTool(ctx, &mcp.CallToolParams{Name: "delegate_task", Arguments: map[string]any{"task": "find the cause"}})
+	if err != nil || delegated.IsError {
+		t.Fatalf("delegate_task through the bridge: %v %+v", err, delegated)
+	}
+	waitForThread(t, homeDir, adapters, threadID, "the queued task report", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2
+	})
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "wrap up", "--steer"); err != nil {
+		t.Fatalf("finish the parent turn: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v\n%s", err, stderr.String())
+	}
+	if printed := stdout.String(); !strings.Contains(printed, "The parent used the findings.") {
+		t.Fatalf("the waiting command should print the answer to the task report, got %q", printed)
+	}
+
+	if err := agent.Close(); err != nil {
+		t.Fatalf("close the agent connection: %v", err)
+	}
+	select {
+	case <-bridged:
+	case <-ctx.Done():
+		t.Fatal("the bridge should exit when its agent disconnects")
+	}
+}
+
+func TestTheBridgeRefusesToRunWithoutItsServer(t *testing.T) {
+	t.Setenv(provider.ToolServerURLEnv, "")
+	t.Setenv(provider.ToolServerTokenEnv, "")
+	_, _, err := runCLI(t, t.TempDir(), nil, app.MCPBridgeCommand)
+	if err == nil || !strings.Contains(err.Error(), provider.ToolServerTokenEnv) {
+		t.Fatalf("running the bridge by hand should explain what it needs, got %v", err)
 	}
 }

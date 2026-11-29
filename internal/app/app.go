@@ -18,6 +18,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
@@ -127,6 +128,7 @@ type App struct {
 	checkpoints *checkpoint.Store
 	registry    *provider.Registry
 	attachments attachment.Store
+	tools       *mcpserver.Server
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
@@ -230,6 +232,12 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 
+	tools, err := newToolServer(cfg.HomeDir)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
 	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{
 		Store:              st,
 		Registry:           reg,
@@ -240,6 +248,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		MaxHandoffChars:    oc.maxHandoffChars,
 		Clock:              oc.clock,
 		Attachments:        attachments,
+		Tools:              tools,
 	})
 	if err != nil {
 		_ = st.Close()
@@ -252,27 +261,27 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 	wfRunner := workflow.NewRunner(st, NewOrchestratorAgentRunner(eng, cfg), wfOpts...)
 
-	lock, summary, err := startEngine(ctx, eng, st, wfRunner, oc.sharedRead)
-	if err != nil {
-		_ = eng.Close(context.Background())
-		_ = st.Close()
-		return nil, fmt.Errorf("app: %w", err)
-	}
-
 	a := &App{
 		attachments: attachments,
 		cfg:         cfg,
 		store:       st,
 		checkpoints: cpStore,
 		registry:    reg,
+		tools:       tools,
 		engine:      eng,
 		workflows:   wfRunner,
-		recovery:    summary,
-		lock:        lock,
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
 
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
 	}
+	lock, summary, err := startEngine(ctx, eng, st, wfRunner, oc.sharedRead, a.serveTools)
+	if err != nil {
+		_ = tools.Close()
+		_ = eng.Close(context.Background())
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	a.recovery, a.lock = summary, lock
 	if lock != nil {
 		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
 			return nil, fmt.Errorf("app: %w", errors.Join(err, a.Close(context.Background())))
@@ -296,6 +305,11 @@ func (a *App) Close(ctx context.Context) error {
 		var errs []error
 		if a.inbox != nil {
 			if err := a.inbox.close(ctx, a.store); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if a.tools != nil {
+			if err := a.tools.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}

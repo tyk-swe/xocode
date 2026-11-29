@@ -410,10 +410,10 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 
 	if pending := pendingContext(&proj); pending != nil && resolvedNatively(*pending) && !fresh {
 		fork, err := w.forkPendingContext(providerCtx, *pending, forkTarget{
-			threadID: proj.Thread.ID,
-			adapter:  adapter,
-			model:    modelSel,
-			policy:   runtimePolicy,
+			thread:  proj.Thread,
+			adapter: adapter,
+			model:   modelSel,
+			policy:  runtimePolicy,
 		})
 		if err != nil {
 			return err
@@ -453,7 +453,9 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 
 	// Ensure or resume provider-native thread inside the live session.
 	if !ptResolved {
+		tools := w.engine.sessions.ToolsFor(handle, proj.Thread)
 		ensure := provider.EnsureThreadInput{
+			Tools:          tools,
 			ThreadID:       proj.Thread.ID,
 			Title:          proj.Thread.Title,
 			ModelSelection: modelSel,
@@ -467,6 +469,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 				ThreadID:       proj.Thread.ID,
 				ModelSelection: &modelSel,
 				RuntimePolicy:  &runtimePolicy,
+				Tools:          tools,
 			})
 			if errors.Is(err, provider.ErrNativeThreadUnavailable) {
 				if err := w.engine.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
@@ -1035,6 +1038,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 				ProviderTurn:  targetPTurn,
 			},
 			ProviderThreadTurns: heldTurns(&proj, pt.ID),
+			Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
 		}); err != nil {
 			// Provider rollback failed -> DO NOT touch workspace files!
 			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))

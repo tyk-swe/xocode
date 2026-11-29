@@ -10,10 +10,10 @@ import (
 )
 
 type forkTarget struct {
-	threadID domain.ThreadID
-	adapter  provider.ProviderAdapter
-	model    domain.ModelSelection
-	policy   provider.RuntimePolicy
+	thread  domain.AppThread
+	adapter provider.ProviderAdapter
+	model   domain.ModelSelection
+	policy  provider.RuntimePolicy
 }
 
 type forkOutcome struct {
@@ -66,7 +66,8 @@ func (w *EffectWorker) forkNativeThread(
 		SourceProviderThread: *sourceThread,
 		SourceProviderTurns:  providerTurnsForThread(&source, sourceThread.ID),
 		ProviderTurnID:       fromTurn,
-		TargetThreadID:       target.threadID,
+		TargetThreadID:       target.thread.ID,
+		Tools:                w.engine.sessions.ToolsFor(handle, target.thread),
 		ModelSelection:       &target.model,
 		RuntimePolicy:        &target.policy,
 	})
@@ -83,12 +84,12 @@ func (w *EffectWorker) forkSession(
 	target forkTarget,
 ) (provider.SessionHandle, bool, error) {
 	if target.adapter.Capabilities().Sessions.SupportsMultipleProviderThreadsPerSession {
-		if shared, ok := w.engine.sessions.ShareSession(sourceThreadID, target.threadID, target.adapter, target.policy); ok {
+		if shared, ok := w.engine.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy); ok {
 			return shared, false, nil
 		}
 	}
-	return w.engine.sessions.EnsureSession(ctx, target.threadID, target.adapter, provider.OpenSessionInput{
-		ThreadID:       target.threadID,
+	return w.engine.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
+		ThreadID:       target.thread.ID,
 		ModelSelection: target.model,
 		RuntimePolicy:  target.policy,
 	})

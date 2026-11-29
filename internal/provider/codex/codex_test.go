@@ -76,6 +76,7 @@ func TestHelperProcess(t *testing.T) {
 	threadSeq := 0
 	turnSeq := 0
 	loaded := make(map[string]bool)
+	var offered []string
 
 	for {
 		msg := readMsg()
@@ -92,6 +93,15 @@ func TestHelperProcess(t *testing.T) {
 			continue
 		}
 		id := *msg.ID
+
+		switch msg.Method {
+		case "thread/start", "thread/resume", "thread/fork":
+			var params struct {
+				Config json.RawMessage `json:"config"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			offered = append(offered, msg.Method+" "+string(params.Config))
+		}
 
 		switch msg.Method {
 		case "initialize":
@@ -513,6 +523,43 @@ func TestHelperProcess(t *testing.T) {
 				sendNotif("item/completed", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_answers", "type": "agentMessage", "text": strings.Join(answers, " ")},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "tool_server":
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+				})
+				elicit := func(server string, properties map[string]any) string {
+					send(map[string]any{
+						"jsonrpc": "2.0", "id": "srv_" + server + fmt.Sprint(len(properties)), "method": "mcpServer/elicitation/request",
+						"params": map[string]any{
+							"threadId": p.ThreadID, "turnId": nativeTurnID, "serverName": server, "mode": "form", "message": "Continue?",
+							"requestedSchema": map[string]any{"type": "object", "properties": properties},
+						},
+					})
+					reply := readMsg()
+					if reply == nil || reply.Error != nil {
+						return "failed"
+					}
+					var result elicitationResponse
+					_ = json.Unmarshal(reply.Result, &result)
+					return result.Action
+				}
+				report, _ := json.Marshal(map[string]any{
+					"offered": offered,
+					"answers": []string{
+						elicit("xocode", map[string]any{}),
+						elicit("xocode", map[string]any{"title": map[string]any{"type": "string"}}),
+						elicit("tickets", map[string]any{}),
+					},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_report", "type": "agentMessage", "text": string(report)},
 				})
 				sendNotif("turn/completed", map[string]any{
 					"threadId": p.ThreadID,
@@ -1793,5 +1840,82 @@ func TestAttachmentsReachTurnsAndSteers(t *testing.T) {
 	}
 	if len(steered) != 1 || steered[0].Type != "localImage" || steered[0].Path != image.Path {
 		t.Fatalf("an image-only steer should send just the image, got %+v", steered)
+	}
+}
+
+func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *testing.T) {
+	ctx := context.Background()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	for _, tools := range []*provider.ToolServer{{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret"}, nil} {
+		t.Run(fmt.Sprintf("offered=%t", tools != nil), func(t *testing.T) {
+			threadID := domain.NewThreadID()
+			sess, err := newFakeCodexAdapter(t, "tool_server").OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+			if err != nil {
+				t.Fatalf("EnsureThread: %v", err)
+			}
+			if _, err := sess.ResumeThread(ctx, provider.ResumeThreadInput{ThreadID: threadID, ProviderThread: thread, Tools: tools}); err != nil {
+				t.Fatalf("ResumeThread: %v", err)
+			}
+			if _, err := sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: thread, TargetThreadID: domain.NewThreadID(), Tools: tools}); err != nil {
+				t.Fatalf("ForkThread: %v", err)
+			}
+			turns := []domain.ProviderTurn{
+				{ID: domain.NewProviderTurnID(), ProviderThreadID: thread.ID, Ordinal: 1, NativeTurnRef: &domain.ProviderRef{NativeID: "kept"}},
+				{ID: domain.NewProviderTurnID(), ProviderThreadID: thread.ID, Ordinal: 2, NativeTurnRef: &domain.ProviderRef{NativeID: "undone"}},
+			}
+			target := provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &turns[0]}
+			if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: thread, ProviderThreadTurns: turns, Target: target, Tools: tools}); err != nil {
+				t.Fatalf("RollbackThread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			text, asked, notices := finishCodexTurn(t, sess, domain.ApprovalDecline)
+			var report struct {
+				Offered []string `json:"offered"`
+				Answers []string `json:"answers"`
+			}
+			if err := json.Unmarshal([]byte(text), &report); err != nil {
+				t.Fatalf("decode report %q: %v", text, err)
+			}
+
+			wantAnswers, wantAsked := []string{"accept", "cancel", "decline"}, 1
+			if tools == nil {
+				wantAnswers, wantAsked = []string{"decline", "cancel", "decline"}, 2
+			}
+			if !slices.Equal(report.Answers, wantAnswers) || len(asked) != wantAsked || len(notices) != 1 {
+				t.Fatalf("answers=%v asked=%v notices=%v, want answers %v and %d questions", report.Answers, asked, notices, wantAnswers, wantAsked)
+			}
+			var methods []string
+			for _, entry := range report.Offered {
+				method, raw, _ := strings.Cut(entry, " ")
+				methods = append(methods, method)
+				if tools == nil {
+					if raw != "" {
+						t.Fatalf("%s should not configure a tool server: %s", method, raw)
+					}
+					continue
+				}
+				var config map[string]struct {
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"http_headers"`
+				}
+				if err := json.Unmarshal([]byte(raw), &config); err != nil {
+					t.Fatalf("%s config %q: %v", method, raw, err)
+				}
+				server := config["mcp_servers.xocode"]
+				if server.URL != tools.URL || server.Headers["Authorization"] != tools.Authorization() {
+					t.Fatalf("%s should offer the tool server: %s", method, raw)
+				}
+			}
+			if want := []string{"thread/start", "thread/resume", "thread/fork", "thread/resume"}; !slices.Equal(methods, want) {
+				t.Fatalf("thread requests = %v, want %v", methods, want)
+			}
+		})
 	}
 }

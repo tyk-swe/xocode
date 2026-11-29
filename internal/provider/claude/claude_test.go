@@ -2398,3 +2398,110 @@ func TestAttachmentsAreSentAndOnlyThoseFilesMayBeReadUnasked(t *testing.T) {
 		t.Fatalf("a steered image should be sent inline, got %v", got.Steered)
 	}
 }
+
+func TestAgentToolsReachClaudeWithoutExposingTheToken(t *testing.T) {
+	ctx := context.Background()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	open := func(t *testing.T, mode string) (provider.SessionHandle, domain.ThreadID, *provider.ToolServer) {
+		t.Helper()
+		threadID := domain.NewThreadID()
+		sess, err := newFakeClaudeAdapter(t, mode).OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close(ctx) })
+		return sess, threadID, &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", ConfigDir: t.TempDir()}
+	}
+	source := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		Driver:          domain.DriverClaude,
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverClaude, NativeID: "sess_source", Strength: domain.NativeRefStrong},
+	}
+	prepare := map[string]func(provider.SessionHandle, domain.ThreadID, *provider.ToolServer) (domain.ProviderThread, error){
+		"new conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+		},
+		"resumed conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.ResumeThread(ctx, provider.ResumeThreadInput{ThreadID: threadID, ProviderThread: source, Tools: tools})
+		},
+		"forked conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: source, TargetThreadID: threadID, Tools: tools})
+		},
+	}
+	for name, prepareThread := range prepare {
+		t.Run(name, func(t *testing.T) {
+			sess, threadID, tools := open(t, "echo_prompt")
+			thread, err := prepareThread(sess, threadID, tools)
+			if err != nil {
+				t.Fatalf("prepare thread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			sent, _ := finishTurn(t, sess, nil)
+			_, launched, _ := strings.Cut(sent, " args=")
+			args := strings.Fields(launched)
+			flag := slices.Index(args, "--mcp-config")
+			if flag < 0 || flag+1 >= len(args) || !strings.Contains(launched, "--allowedTools mcp__xocode__*") || strings.Contains(launched, tools.Token) {
+				t.Fatalf("Claude should get the tools from a config file and may call them unasked, args: %s", launched)
+			}
+			path := args[flag+1]
+			if matched, err := filepath.Match(filepath.Join(tools.ConfigDir, provider.ToolConfigPattern), path); err != nil || !matched {
+				t.Fatalf("the config file should be one that startup cleanup removes, got %s", path)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("the config file holds a token and must be private: %v %v", info, err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var written struct {
+				Servers map[string]struct {
+					Type    string            `json:"type"`
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"headers"`
+				} `json:"mcpServers"`
+			}
+			if err := json.Unmarshal(raw, &written); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			server := written.Servers[provider.ToolServerName]
+			if server.Type != "http" || server.URL != tools.URL || server.Headers["Authorization"] != tools.Authorization() {
+				t.Fatalf("unexpected tool server config: %s", raw)
+			}
+			if err := sess.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("closing the session should remove the token file: %v", err)
+			}
+		})
+	}
+	t.Run("process exit", func(t *testing.T) {
+		sess, threadID, tools := open(t, "echo_args")
+		thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		finishTurn(t, sess, nil)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			left, err := os.ReadDir(tools.ConfigDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(left) == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("a Claude process that exited left its token file behind: %v", left)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+}

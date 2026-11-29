@@ -183,6 +183,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newConfigCmd(st),
 		newDoctorCmd(st),
 		newVersionCmd(st),
+		newMCPBridgeCmd(),
 	)
 
 	return root

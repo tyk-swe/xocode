@@ -43,6 +43,8 @@
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
   - A rollback to a point that the current provider conversation does not cover, such as one before a provider switch, starts a new conversation from the remaining history.
 - **Subagents & Durable Workflows**
+  - Claude Code, Codex and ACP agents get the `orchestrator_capabilities`, `delegate_task`, `task_status` and `task_cancel` tools from an MCP server that xocode runs on `127.0.0.1`. Agents can call them without asking for approval. Delegated threads do not get these tools.
+  - Each provider session has its own token, which stops working when the session ends. Claude Code reads it from a private file in `~/.xocode/run`, Codex receives it in its thread settings, and ACP agents start `xocode mcp-bridge` with it in the environment. Any program running as your user that can read the token can call these tools for that thread.
   - A delegated task runs in its own child thread, in the parent's checkout or in a worktree created from the parent's last commit. It never has more permissions than its parent and cannot delegate further. A thread can have 8 tasks running at a time.
   - The parent is told once when a task finishes, and continues from there. Interrupting or stopping the parent stops its tasks, tighter parent permissions reach them, and deleting the parent deletes their threads. Forks are kept. Rollback waits until the tasks have finished.
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.

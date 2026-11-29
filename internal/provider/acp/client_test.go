@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -548,6 +549,7 @@ func runFakeACPAgent(scenario string) {
 
 	var cancelMu sync.Mutex
 	var cancelCh chan struct{}
+	var offeredServers json.RawMessage
 
 	for reader.Scan() {
 		line := strings.TrimSpace(reader.Text())
@@ -584,6 +586,14 @@ func runFakeACPAgent(scenario string) {
 			}
 			cancelMu.Unlock()
 			continue
+		}
+
+		if msg.Method == MethodSessionNew || msg.Method == MethodSessionLoad {
+			var params struct {
+				MCPServers json.RawMessage `json:"mcpServers"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			offeredServers = params.MCPServers
 		}
 
 		switch msg.Method {
@@ -795,6 +805,7 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionPrompt:
+			offered := slices.Clone(offeredServers)
 			// Handle prompt asynchronously so we keep reading client responses and session/cancel!
 			idCopy := append(json.RawMessage(nil), msg.ID...)
 			paramsCopy := append(json.RawMessage(nil), msg.Params...)
@@ -804,6 +815,16 @@ func runFakeACPAgent(scenario string) {
 				text := ""
 				if len(req.Prompt) > 0 {
 					text = req.Prompt[0].Text
+				}
+
+				if scenario == "echo_mcp" {
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": string(offered)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					return
 				}
 
 				if scenario == "echo_prompt" {

@@ -81,20 +81,13 @@ func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.Instance
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
-// Capabilities returns the baseline honest capabilities for a generic ACP provider
-// before a live `initialize` handshake negotiates agent-specific optional capabilities
-// (such as `loadSession`, `session/fork`, or `mcpCapabilities`).
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return buildCapabilities(AgentCapabilities{})
 }
 
-// buildCapabilities derives honest domain.ProviderCapabilities strictly from the
-// agent's advertised ACP AgentCapabilities. Never fakes permission modes, never
-// claims rollback or steering, and enables fork/resume/MCP only when advertised.
 func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
-	hasMCP := agentCaps.MCPCapabilities != nil && (agentCaps.MCPCapabilities.Stdio || agentCaps.MCPCapabilities.HTTP || agentCaps.MCPCapabilities.SSE || agentCaps.MCPCapabilities.ACP)
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -136,7 +129,7 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 			EmitsToolStarted:             true,
 			EmitsToolCompleted:           true,
 			EmitsToolOutput:              true,
-			SupportsMCPTools:             hasMCP,
+			SupportsMCPTools:             true,
 			SupportsDynamicToolCallbacks: false,
 		},
 		Approvals: domain.ApprovalCapabilities{
@@ -405,7 +398,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		cwd = s.cwd
 	}
 
-	resp, err := s.client.NewSession(ctx, cwd, nil)
+	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
@@ -466,7 +459,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 			cwd = input.RuntimePolicy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, nil); err != nil {
+		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(input.Tools)); err != nil {
 			return domain.ProviderThread{}, classifyResumeError(err)
 		}
 		s.syncDiscoveredCatalog()
@@ -717,7 +710,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		cwd = input.RuntimePolicy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, nil)
+	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(input.Tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}

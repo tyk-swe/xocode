@@ -42,6 +42,9 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
+	if p.ServerName == provider.ToolServerName && p.asksOnlyForConfirmation() && s.offersTools(p.ThreadID) {
+		return elicitationAccepted, nil
+	}
 	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return elicitationCancelled, nil

@@ -30,6 +30,7 @@ type LaunchOptions struct {
 	ResumeSessionID string
 	ForkSession     bool
 	IncludePartials bool
+	ToolConfig      string
 }
 
 func IsValidCLIEffort(effort string) bool {
@@ -108,6 +109,9 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 		if encoded, err := json.Marshal(opts.Settings); err == nil {
 			args = append(args, "--settings", string(encoded))
 		}
+	}
+	if opts.ToolConfig != "" {
+		args = append(args, "--mcp-config", opts.ToolConfig, "--allowedTools", "mcp__"+provider.ToolServerName+"__*")
 	}
 	if mode := strings.TrimSpace(opts.PermissionMode); mode != "" {
 		args = append(args, "--permission-mode", mode)

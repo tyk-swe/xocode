@@ -98,6 +98,26 @@ type Adapter struct {
 	livePermissions bool
 	permissionErr   error
 	appliedPolicies []provider.RuntimePolicy
+	toolServers     map[domain.ThreadID]provider.ToolServer
+}
+
+func (a *Adapter) ToolServer(threadID domain.ThreadID) (provider.ToolServer, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	tools, offered := a.toolServers[threadID]
+	return tools, offered
+}
+
+func (a *Adapter) offerTools(threadID domain.ThreadID, tools *provider.ToolServer) {
+	if tools == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.toolServers == nil {
+		a.toolServers = map[domain.ThreadID]provider.ToolServer{}
+	}
+	a.toolServers[threadID] = *tools
 }
 
 // DefaultCapabilities returns full Orchestrator V2 capabilities for the mock adapter.
@@ -540,6 +560,7 @@ func (s *Session) emit(ev provider.ProviderEvent) {
 }
 
 func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
+	s.adapter.offerTools(input.ThreadID, input.Tools)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
@@ -580,6 +601,9 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
 	pt := input.ProviderThread
+	if pt.AppThreadID != nil {
+		s.adapter.offerTools(*pt.AppThreadID, input.Tools)
+	}
 	sessID := s.providerSession.ID
 	pt.ProviderSessionID = &sessID
 	pt.Status = domain.ProviderThreadIdle
@@ -1379,6 +1403,7 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	s.adapter.mu.Lock()
 	s.adapter.forks = append(s.adapter.forks, input)
 	s.adapter.mu.Unlock()
+	s.adapter.offerTools(input.TargetThreadID, input.Tools)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
