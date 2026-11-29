@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -38,9 +37,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
 		return m.draftMode
-	case keymap.InboxUndo:
-		return m.lastSidebarUndo != nil && time.Now().Before(m.lastSidebarUndo.expiresAt) &&
-			(m.focus != FocusComposer || strings.TrimSpace(m.composer.Value()) == "")
+	case keymap.ThreadUndo:
+		return m.canUndo() && (m.focus != FocusComposer || strings.TrimSpace(m.composer.Value()) == "")
 	default:
 		return true
 	}
@@ -83,38 +81,10 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			},
 		})
 	}
-	items = append(items, m.threadItems()...)
 	items = append(items, m.providerItems()...)
 	items = append(items, m.checkpointItems()...)
 	commands, cmd := dialog.NewSelect(m.theme.Palette, "Commands", dialog.Medium, items)
 	return m.pushDialog(commands), cmd
-}
-
-func (m Model) threadItems() []dialog.Item[intent] {
-	var items []dialog.Item[intent]
-	for _, th := range m.threads {
-		if !domain.IsListedThreadLineage(th.Lineage) {
-			continue
-		}
-		title := th.Title
-		if title == "" {
-			title = string(th.ID)
-		}
-		description := fmt.Sprintf("%s · %s", th.ProviderInstanceID, th.Status)
-		if th.Branch != "" {
-			description += " · ⎇ " + th.Branch
-		}
-		items = append(items, dialog.Item[intent]{
-			Category:    "Threads",
-			Title:       title,
-			Description: description,
-			Current:     th.ID == m.activeThreadID,
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.selectThread(th.ID)
-			},
-		})
-	}
-	return items
 }
 
 func (m Model) providerItems() []dialog.Item[intent] {
@@ -238,11 +208,6 @@ var paneHelp = []struct {
 	title string
 	rows  [][2]string
 }{
-	{title: "Inbox", rows: [][2]string{
-		{"p, s, u", "Pin, settle, undo within 5s"},
-		{"r, d, a, A", "Rename, delete, archive, show archived"},
-		{"g, n, N, /", "Group by project, new, new with options, filter"},
-	}},
 	{title: "Transcript and context", rows: [][2]string{
 		{"n, p, j, k, enter", "Select and toggle a work group or open a turn diff"},
 		{"1, 2, 3 on a plan", "Implement, implement in a worktree, refine"},
@@ -288,18 +253,14 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.DraftWorktree:
 		return m.toggleDraftWorktree()
 
-	case keymap.InboxToggle:
-		return m.toggleInbox()
+	case keymap.ThreadsOpen:
+		return m.openThreads()
 
-	case keymap.InboxGroup:
-		if m.sidebar.ToggleGrouping() {
-			return m, m.setToast(toastInfo, "Sidebar: Project tree view")
-		}
-		return m, m.setToast(toastInfo, "Sidebar: Inbox view")
+	case keymap.OpenProject:
+		return m.openOpen()
 
-	case keymap.InboxUndo:
-		cmd, _ := m.tryUndoSidebarAction()
-		return m, cmd
+	case keymap.ThreadUndo:
+		return m.undoThreadChange()
 
 	case keymap.ModeToggle:
 		return m.togglePlanMode()
@@ -359,30 +320,13 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw != "" {
 			return m, m.renameThreadCmd(m.activeThreadID, sc.Raw)
 		}
-		m.overlay = OverlayRenameThread
-		return m, m.renameModal.Open(m.activeThreadID, m.activeProj.Thread.Title)
+		return m.openRename(m.activeThreadID)
 
 	case keymap.ThreadPin:
-		shell := m.activeShell()
-		if shell == nil {
-			return m, m.setToast(toastError, "No active thread")
-		}
-		notice := "Pinned thread"
-		if shell.Pinned {
-			notice = "Unpinned thread"
-		}
-		return m, m.setThreadPinnedCmd(shell.ID, !shell.Pinned, notice)
+		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 
 	case keymap.ThreadSettle:
-		shell := m.activeShell()
-		if shell == nil {
-			return m, m.setToast(toastError, "No active thread")
-		}
-		notice := "Settled thread"
-		if shell.Settled {
-			notice = "Reactivated thread"
-		}
-		return m, m.setThreadSettledCmd(shell.ID, !shell.Settled, notice)
+		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
 
 	case keymap.ThreadFork:
 		if m.activeThreadID == "" {

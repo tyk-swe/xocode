@@ -13,58 +13,30 @@ import (
 )
 
 type Theme struct {
-	Palette     ui.Palette
-	Bg          color.Color
-	Surface     color.Color
-	SurfaceAlt  color.Color
-	Border      color.Color
-	BorderFocus color.Color
-	Text        color.Color
-	TextMuted   color.Color
-	TextSubtle  color.Color
-	Primary     color.Color
-	Accent      color.Color
-	Success     color.Color
-	Warning     color.Color
-	Danger      color.Color
-	Info        color.Color
-	Purple      color.Color
+	Palette    ui.Palette
+	Bg         color.Color
+	Surface    color.Color
+	SurfaceAlt color.Color
+	Border     color.Color
+	Text       color.Color
+	Primary    color.Color
+	Accent     color.Color
+	Success    color.Color
+	Warning    color.Color
 
-	HeaderBar     lipgloss.Style
 	FooterBar     lipgloss.Style
 	Pane          lipgloss.Style
-	PaneFocused   lipgloss.Style
 	PaneTitle     lipgloss.Style
-	PaneTitleDim  lipgloss.Style
 	SectionHeader lipgloss.Style
 	Muted         lipgloss.Style
 	Subtle        lipgloss.Style
 	Bold          lipgloss.Style
 
-	ProjectRow       lipgloss.Style
-	ThreadRow        lipgloss.Style
-	ThreadRowActive  lipgloss.Style
-	ThreadRowFocused lipgloss.Style
-	UnreadDot        lipgloss.Style
-
-	InboxSectionHeader lipgloss.Style
-	InboxCard          lipgloss.Style
-	InboxCardActive    lipgloss.Style
-	InboxCardSelected  lipgloss.Style
-	InboxMonogram      lipgloss.Style
-	InboxTimestamp     lipgloss.Style
-	InboxMetaLine      lipgloss.Style
-
-	PillRunning       lipgloss.Style
-	PillWaiting       lipgloss.Style
-	PillNeedsApproval lipgloss.Style
-	PillQueued        lipgloss.Style
-	PillCompleted     lipgloss.Style
-	PillError         lipgloss.Style
-	PillIdle          lipgloss.Style
-	PillWorktree      lipgloss.Style
-	PillPlan          lipgloss.Style
-	PillBadge         lipgloss.Style
+	PillWaiting  lipgloss.Style
+	PillQueued   lipgloss.Style
+	PillIdle     lipgloss.Style
+	PillWorktree lipgloss.Style
+	PillPlan     lipgloss.Style
 
 	PillApproval  lipgloss.Style
 	PillInput     lipgloss.Style
@@ -72,13 +44,9 @@ type Theme struct {
 	PillFailed    lipgloss.Style
 	PillPlanReady lipgloss.Style
 	PillDone      lipgloss.Style
-	PillSnoozed   lipgloss.Style
-	PillSettled   lipgloss.Style
 
-	ComposerPill         lipgloss.Style
 	ComposerPillActive   lipgloss.Style
 	ComposerPillInactive lipgloss.Style
-	ComposerPermWarnPill lipgloss.Style
 	PermSegment          lipgloss.Style
 	PermSegmentActive    lipgloss.Style
 	PermSegmentDanger    lipgloss.Style
@@ -103,8 +71,6 @@ type Theme struct {
 	PlanActionSecondary lipgloss.Style
 	PlanActionRefine    lipgloss.Style
 
-	TabActive    lipgloss.Style
-	TabInactive  lipgloss.Style
 	OptionNormal lipgloss.Style
 	OptionActive lipgloss.Style
 	OptionDanger lipgloss.Style
@@ -116,7 +82,6 @@ type Theme struct {
 	ModalTitle      lipgloss.Style
 	PaletteItem     lipgloss.Style
 	PaletteSelected lipgloss.Style
-	PaletteCategory lipgloss.Style
 
 	DiffAdd    lipgloss.Style
 	DiffDel    lipgloss.Style
@@ -192,36 +157,19 @@ func DefaultTheme() Theme {
 	pillWaiting := pillBase.
 		Background(surfaceAlt).
 		Foreground(textMuted)
-	pillSnoozed := pillBase.
-		Background(surface).
-		Foreground(textSubtle)
-	pillSettled := pillBase.
-		Background(surface).
-		Foreground(textSubtle)
 
 	return Theme{
-		Palette:     p,
-		Bg:          bg,
-		Surface:     surface,
-		SurfaceAlt:  surfaceAlt,
-		Border:      border,
-		BorderFocus: borderFocus,
-		Text:        text,
-		TextMuted:   textMuted,
-		TextSubtle:  textSubtle,
-		Primary:     primary,
-		Accent:      accent,
-		Success:     success,
-		Warning:     warning,
-		Danger:      danger,
-		Info:        info,
-		Purple:      purple,
+		Palette:    p,
+		Bg:         bg,
+		Surface:    surface,
+		SurfaceAlt: surfaceAlt,
+		Border:     border,
+		Text:       text,
+		Primary:    primary,
+		Accent:     accent,
+		Success:    success,
+		Warning:    warning,
 
-		HeaderBar: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(text).
-			Padding(0, 1).
-			Bold(true),
 		FooterBar: lipgloss.NewStyle().
 			Background(bg).
 			Foreground(textSubtle).
@@ -229,14 +177,8 @@ func DefaultTheme() Theme {
 		Pane: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(border),
-		PaneFocused: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(borderFocus),
 		PaneTitle: lipgloss.NewStyle().
 			Foreground(text).
-			Bold(true),
-		PaneTitleDim: lipgloss.NewStyle().
-			Foreground(textMuted).
 			Bold(true),
 		SectionHeader: lipgloss.NewStyle().
 			Foreground(textMuted).
@@ -245,60 +187,8 @@ func DefaultTheme() Theme {
 		Subtle: lipgloss.NewStyle().Foreground(textSubtle),
 		Bold:   lipgloss.NewStyle().Foreground(text).Bold(true),
 
-		ProjectRow: lipgloss.NewStyle().
-			Foreground(textMuted).
-			Bold(true),
-		ThreadRow: lipgloss.NewStyle().
-			Foreground(text).
-			Padding(0, 1),
-		ThreadRowActive: lipgloss.NewStyle().
-			Foreground(text).
-			Background(surfaceAlt).
-			Bold(true).
-			Padding(0, 1),
-		ThreadRowFocused: lipgloss.NewStyle().
-			Foreground(darkInk).
-			Background(primary).
-			Bold(true).
-			Padding(0, 1),
-		UnreadDot: lipgloss.NewStyle().
-			Foreground(accent).
-			Bold(true),
-
-		InboxSectionHeader: lipgloss.NewStyle().
-			Foreground(textSubtle).
-			Bold(true),
-		InboxCard: lipgloss.NewStyle().
-			Foreground(text).
-			Padding(0, 1),
-		InboxCardActive: lipgloss.NewStyle().
-			Foreground(text).
-			Background(surfaceAlt).
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			BorderForeground(borderFocus).
-			Padding(0, 1),
-		InboxCardSelected: lipgloss.NewStyle().
-			Foreground(text).
-			Background(p.Selected).
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			BorderForeground(primary).
-			Padding(0, 1),
-		InboxMonogram: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(primary).
-			Bold(true).
-			Padding(0, 1),
-		InboxTimestamp: lipgloss.NewStyle().
-			Foreground(textSubtle),
-		InboxMetaLine: lipgloss.NewStyle().
-			Foreground(textSubtle),
-
-		PillRunning:       pillWorking,
-		PillWaiting:       pillWaiting,
-		PillNeedsApproval: pillApproval,
-		PillQueued:        pillPlanReady,
-		PillCompleted:     pillDone,
-		PillError:         pillFailed,
+		PillWaiting: pillWaiting,
+		PillQueued:  pillPlanReady,
 		PillIdle: pillBase.
 			Background(surface).
 			Foreground(textSubtle),
@@ -306,9 +196,6 @@ func DefaultTheme() Theme {
 			Background(surfaceAlt).
 			Foreground(accent),
 		PillPlan: pillPlanReady,
-		PillBadge: pillBase.
-			Background(surfaceAlt).
-			Foreground(textMuted),
 
 		PillApproval:  pillApproval,
 		PillInput:     pillInput,
@@ -316,13 +203,7 @@ func DefaultTheme() Theme {
 		PillFailed:    pillFailed,
 		PillPlanReady: pillPlanReady,
 		PillDone:      pillDone,
-		PillSnoozed:   pillSnoozed,
-		PillSettled:   pillSettled,
 
-		ComposerPill: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(text).
-			Padding(0, 1),
 		ComposerPillActive: lipgloss.NewStyle().
 			Background(p.Selected).
 			Foreground(primary).
@@ -332,7 +213,6 @@ func DefaultTheme() Theme {
 			Background(surface).
 			Foreground(textSubtle).
 			Padding(0, 1),
-		ComposerPermWarnPill: pillApproval,
 		PermSegment: lipgloss.NewStyle().
 			Background(surface).
 			Foreground(textMuted).
@@ -414,15 +294,6 @@ func DefaultTheme() Theme {
 			Foreground(textMuted).
 			Padding(0, 1),
 
-		TabActive: lipgloss.NewStyle().
-			Foreground(darkInk).
-			Background(primary).
-			Bold(true).
-			Padding(0, 1),
-		TabInactive: lipgloss.NewStyle().
-			Foreground(textMuted).
-			Background(surface).
-			Padding(0, 1),
 		OptionNormal: lipgloss.NewStyle().
 			Foreground(text).
 			Background(surfaceAlt).
@@ -466,9 +337,6 @@ func DefaultTheme() Theme {
 			Background(primary).
 			Bold(true).
 			Padding(0, 1),
-		PaletteCategory: lipgloss.NewStyle().
-			Foreground(textSubtle).
-			Bold(true),
 
 		DiffAdd:    lipgloss.NewStyle().Foreground(p.Diff.Added),
 		DiffDel:    lipgloss.NewStyle().Foreground(p.Diff.Removed),
@@ -520,76 +388,6 @@ func DefaultTheme() Theme {
 			Foreground(border),
 		MdTableCell: lipgloss.NewStyle().
 			Foreground(p.Markdown.Text),
-	}
-}
-
-func (t Theme) ThreadStatusBadge(shell domain.ThreadShell) (string, lipgloss.Style, bool) {
-	if shell.PendingRuntimeRequest != nil {
-		if shell.PendingRuntimeRequest.Kind == domain.RequestKindUserInput {
-			return "Input", t.PillInput, true
-		}
-		return "Approval", t.PillApproval, true
-	}
-	switch shell.Status {
-	case domain.ShellStatusRunning, domain.ShellStatusStarting, domain.ShellStatusPreparing:
-		return "Working", t.PillWorking, true
-	case domain.ShellStatusFailed:
-		return "Failed", t.PillFailed, true
-	}
-	if shell.HasActionablePlan && shell.ActiveRunID == nil {
-		return "Plan Ready", t.PillPlanReady, true
-	}
-	switch shell.Status {
-	case domain.ShellStatusCompleted:
-		return "Done", t.PillDone, true
-	case domain.ShellStatusWaiting, domain.ShellStatusQueued, domain.ShellStatusInterrupted, domain.ShellStatusCancelled:
-		return "Waiting", t.PillWaiting, true
-	}
-	if shell.ArchivedAt != nil {
-		return "Settled", t.PillSettled, false
-	}
-	return "", t.PillIdle, false
-}
-
-func (t Theme) RenderInboxStatusPill(shell domain.ThreadShell) string {
-	label, style, ok := t.ThreadStatusBadge(shell)
-	if !ok && label == "" {
-		return ""
-	}
-	return style.Render(label)
-}
-
-func (t Theme) RenderStatusPill(shell domain.ThreadShell) string {
-	if shell.PendingRuntimeRequest != nil {
-		if shell.PendingRuntimeRequest.Kind == domain.RequestKindUserInput {
-			return t.PillInput.Render("Input")
-		}
-		return t.PillApproval.Render("Approval")
-	}
-	if shell.HasActionablePlan && shell.ActiveRunID == nil && shell.Status != domain.ShellStatusFailed {
-		return t.PillPlanReady.Render("Plan Ready")
-	}
-	return t.RenderShellStatus(shell.Status)
-}
-
-func (t Theme) RenderShellStatus(status domain.ShellThreadStatus) string {
-	switch status {
-	case domain.ShellStatusRunning, domain.ShellStatusStarting, domain.ShellStatusPreparing:
-		return t.PillWorking.Render(string(status))
-	case domain.ShellStatusWaiting:
-		return t.PillWaiting.Render("waiting")
-	case domain.ShellStatusQueued:
-		return t.PillQueued.Render("queued")
-	case domain.ShellStatusCompleted:
-		return t.PillDone.Render("done")
-	case domain.ShellStatusFailed:
-		return t.PillFailed.Render("failed")
-	case domain.ShellStatusInterrupted, domain.ShellStatusCancelled:
-		return t.PillWaiting.Render(string(status))
-	case domain.ShellStatusRolledBack:
-		return t.PillBadge.Render("rolled-back")
-	default:
-		return t.PillIdle.Render("idle")
 	}
 }
 

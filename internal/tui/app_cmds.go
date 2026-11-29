@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -42,13 +41,6 @@ type sessionModelSelection struct {
 	RuntimeMode domain.RuntimeMode
 }
 
-type sidebarUndoAction struct {
-	kind      string
-	threadID  domain.ThreadID
-	prevValue bool
-	expiresAt time.Time
-}
-
 type (
 	snapshotLoadedMsg struct {
 		snapshot domain.ShellSnapshot
@@ -69,6 +61,10 @@ type (
 	threadCreatedMsg struct {
 		projection domain.ThreadProjection
 		err        error
+	}
+	threadDeletedMsg struct {
+		threadID domain.ThreadID
+		err      error
 	}
 	threadForkedMsg struct {
 		projection domain.ThreadProjection
@@ -225,8 +221,7 @@ func (m Model) deleteThreadCmd(threadID domain.ThreadID) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.DeleteThread(ctx, threadID)
-		return actionResultMsg{notice: "Thread deleted", err: err, reload: true}
+		return threadDeletedMsg{threadID: threadID, err: backend.DeleteThread(ctx, threadID)}
 	}
 }
 

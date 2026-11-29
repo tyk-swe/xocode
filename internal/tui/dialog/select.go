@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"image/color"
 	"slices"
 	"strings"
 
@@ -17,16 +18,28 @@ const (
 	suggestedCategory = "Suggested"
 	searchLines       = 2
 	pageStep          = 10
+	actionGap         = 3
 )
 
 type Item[I any] struct {
+	Key         string
 	Category    string
 	Title       string
 	Description string
+	Keywords    string
 	Hint        string
+	Marker      string
+	MarkerColor color.Color
 	Suggested   bool
 	Current     bool
 	Intent      I
+}
+
+type Action[I any] struct {
+	Key     string
+	Label   string
+	Confirm bool
+	Intent  func(selected string) I
 }
 
 type Select[I any] struct {
@@ -34,11 +47,15 @@ type Select[I any] struct {
 	title   string
 	width   int
 	items   []Item[I]
+	actions []Action[I]
+	armed   confirmation
 	input   textinput.Model
 	rows    []row
 	cursor  int
 	offset  int
 }
+
+type confirmation struct{ action, item string }
 
 type row struct {
 	header string
@@ -47,23 +64,42 @@ type row struct {
 
 func (r row) selectable() bool { return r.item >= 0 }
 
-func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I]) (Select[I], tea.Cmd) {
-	input := textinput.New()
-	input.Placeholder = "Search"
-	input.Prompt = ""
-	input.CharLimit = 200
-	text := lipgloss.NewStyle().Foreground(palette.Text)
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	state := textinput.StyleState{Text: text, Placeholder: muted, Prompt: text, Suggestion: muted}
-	styles := input.Styles()
-	styles.Focused, styles.Blurred = state, state
-	styles.Cursor.Color = palette.Text
-	input.SetStyles(styles)
+func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I], actions ...Action[I]) (Select[I], tea.Cmd) {
+	input := newInput(palette, "Search")
 	cmd := input.Focus()
-	s := Select[I]{palette: palette, title: title, width: width, items: items, input: input}
+	s := Select[I]{palette: palette, title: title, width: width, items: items, actions: actions, input: input}
 	s.rows = s.buildRows("")
-	s.cursor = s.nextSelectable(-1, 1)
+	s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Current })
+	if s.cursor < 0 || slices.ContainsFunc(items, func(item Item[I]) bool { return item.Suggested }) {
+		s.cursor = s.nextSelectable(-1, 1)
+	}
 	return s, cmd
+}
+
+func (s Select[I]) WithItems(items []Item[I]) Select[I] {
+	selected, previous := s.selectedKey(), s.cursor
+	s.items = items
+	s.rows = s.buildRows(strings.TrimSpace(s.input.Value()))
+	if selected != "" {
+		if s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Key == selected }); s.cursor >= 0 {
+			return s
+		}
+	}
+	if s.cursor = s.nextSelectable(previous-1, 1); s.cursor < 0 {
+		s.cursor = s.nextSelectable(len(s.rows), -1)
+	}
+	return s
+}
+
+func (s Select[I]) rowWhere(match func(Item[I]) bool) int {
+	return slices.IndexFunc(s.rows, func(r row) bool { return r.selectable() && match(s.items[r.item]) })
+}
+
+func (s Select[I]) selectedKey() string {
+	if s.cursor < 0 || s.cursor >= len(s.rows) || !s.rows[s.cursor].selectable() {
+		return ""
+	}
+	return s.items[s.rows[s.cursor].item].Key
 }
 
 func (s Select[I]) buildRows(query string) []row {
@@ -112,7 +148,7 @@ func (s Select[I]) matchRows(query string) []row {
 	everything := make([]string, len(s.items))
 	for i, item := range s.items {
 		titles[i] = item.Title
-		everything[i] = strings.Join([]string{item.Title, item.Description, item.Category}, " ")
+		everything[i] = strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " ")
 	}
 	var rows []row
 	matched := make(map[int]bool, len(s.items))
@@ -162,8 +198,65 @@ func (s Select[I]) page(step int) Select[I] {
 
 func (s Select[I]) listHeight(screen Size) int {
 	preferred := max(screen.Height/2-6, 3)
-	available := screen.Height - headerLines - searchLines - 1
+	available := screen.Height - headerLines - searchLines - s.footerHeight(screen) - 1
 	return max(min(len(s.rows), preferred, available), 1)
+}
+
+type footerSlot struct{ line, from, to, action int }
+
+func (s Select[I]) footerSlots(width int) []footerSlot {
+	room := max(width-2*inset, 1)
+	slots := make([]footerSlot, 0, len(s.actions))
+	line, from := 0, 0
+	for i, action := range s.actions {
+		size := lipgloss.Width(action.Label + " " + action.Key)
+		if from > 0 && from+size > room {
+			line, from = line+1, 0
+		}
+		slots = append(slots, footerSlot{line: line, from: from, to: from + size, action: i})
+		from += size + actionGap
+	}
+	return slots
+}
+
+func (s Select[I]) footerHeight(screen Size) int {
+	slots := s.footerSlots(place(screen, s.width, 1).Dx())
+	if len(slots) == 0 {
+		return 0
+	}
+	return slots[len(slots)-1].line + 2
+}
+
+func (s Select[I]) footerLines(width int) []string {
+	label := lipgloss.NewStyle().Foreground(s.palette.Text).Bold(true)
+	key := lipgloss.NewStyle().Foreground(s.palette.Muted)
+	var lines []string
+	for _, slot := range s.footerSlots(width) {
+		action := s.actions[slot.action]
+		if slot.line == len(lines) {
+			lines = append(lines, strings.Repeat(" ", inset))
+		} else {
+			lines[slot.line] += strings.Repeat(" ", actionGap)
+		}
+		lines[slot.line] += label.Render(action.Label) + " " + key.Render(action.Key)
+	}
+	return lines
+}
+
+func (s Select[I]) perform(action Action[I]) (Select[I], Result[I]) {
+	selected := s.selectedKey()
+	if action.Confirm {
+		wanted := confirmation{action: action.Key, item: selected}
+		if selected == "" {
+			return s, Result[I]{}
+		}
+		if s.armed != wanted {
+			s.armed = wanted
+			return s, Result[I]{}
+		}
+	}
+	s.armed = confirmation{}
+	return s, Result[I]{Chosen: true, Intent: action.Intent(selected)}
 }
 
 func (s Select[I]) visibleFrom(height int) int {
@@ -184,6 +277,11 @@ func (s Select[I]) visibleFrom(height int) int {
 func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
+		if i := slices.IndexFunc(s.actions, func(a Action[I]) bool { return a.Key == msg.String() }); i >= 0 {
+			next, result := s.perform(s.actions[i])
+			return next, nil, result
+		}
+		s.armed = confirmation{}
 		switch msg.String() {
 		case "esc", "ctrl+c":
 			return s, nil, Result[I]{Close: true}
@@ -209,8 +307,19 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, Result[I]{Close: true}
 		}
 		height := s.listHeight(screen)
-		if line := msg.Y - area.Min.Y - headerLines - searchLines; msg.Button == tea.MouseLeft && line >= 0 && line < height {
+		line := msg.Y - area.Min.Y - headerLines - searchLines
+		if msg.Button != tea.MouseLeft || line < 0 {
+			return s, nil, Result[I]{}
+		}
+		if line < height {
 			return s, nil, s.choose(s.visibleFrom(height) + line)
+		}
+		column := msg.X - area.Min.X - inset
+		for _, slot := range s.footerSlots(area.Dx()) {
+			if slot.line == line-height-1 && column >= slot.from && column < slot.to {
+				next, result := s.perform(s.actions[slot.action])
+				return next, nil, result
+			}
 		}
 		return s, nil, Result[I]{}
 	}
@@ -238,7 +347,7 @@ func (s Select[I]) choose(index int) Result[I] {
 
 func (s Select[I]) Panel(screen Size) Panel {
 	height := s.listHeight(screen)
-	area := place(screen, s.width, headerLines+searchLines+height+1)
+	area := place(screen, s.width, headerLines+searchLines+height+s.footerHeight(screen)+1)
 	width := area.Dx()
 	input := s.input
 	input.SetWidth(max(width-2*inset-1, 1))
@@ -251,6 +360,9 @@ func (s Select[I]) Panel(screen Size) Panel {
 	from := s.visibleFrom(height)
 	for i := from; i < min(from+height, len(s.rows)); i++ {
 		lines = append(lines, s.renderRow(s.rows[i], i == s.cursor, width))
+	}
+	if footer := s.footerLines(width); len(footer) > 0 {
+		lines = append(append(lines, ""), footer...)
 	}
 	return Panel{Content: strings.Join(lines, "\n"), Area: area}
 }
@@ -269,9 +381,16 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 		muted = lipgloss.NewStyle().Foreground(s.palette.Secondary).Background(s.palette.Selected)
 		bar = text.Foreground(s.palette.Build).Render("┃")
 	}
-	marker := " "
-	if item.Current {
+	marker, markerStyle := " ", text
+	switch {
+	case item.Marker != "":
+		marker, markerStyle = item.Marker, text.Foreground(item.MarkerColor)
+	case item.Current:
 		marker = "▪"
+	}
+	if selected && s.armed.item == item.Key && s.armed.action != "" {
+		item.Title, item.Description, item.Hint = "Press "+s.armed.action+" again to confirm", "", ""
+		text = text.Foreground(s.palette.Error)
 	}
 
 	room := max(width-2*inset, 0)
@@ -285,7 +404,7 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 		description = " " + ansi.Truncate(item.Description, left, "…")
 	}
 	gap := max(width-2*inset-lipgloss.Width(title)-lipgloss.Width(description)-lipgloss.Width(hint), 0)
-	body := text.Render(marker+" "+title) + muted.Render(description+strings.Repeat(" ", gap)+hint) +
+	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)+hint) +
 		text.Render(strings.Repeat(" ", inset-1))
 	return " " + bar + body
 }

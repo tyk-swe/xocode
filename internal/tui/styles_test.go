@@ -4,14 +4,11 @@ import (
 	"bytes"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-
-	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func assertBalancedCSI(t *testing.T, s string) {
@@ -69,13 +66,13 @@ func TestTruncateStringANSISafe(t *testing.T) {
 		assertBalancedCSI(t, short)
 	})
 
-	t.Run("inspector tab bar never blanks or corrupts escape sequences", func(t *testing.T) {
+	t.Run("adjacent styled labels never blank or corrupt escape sequences", func(t *testing.T) {
 		t.Parallel()
 		tabs := strings.Join([]string{
-			theme.TabActive.Render("Checkpoints"),
-			theme.TabInactive.Render("Info"),
-			theme.TabInactive.Render("Subagents"),
-			theme.TabInactive.Render("Workflows"),
+			theme.PaneTitle.Render("Checkpoints"),
+			theme.Muted.Render("Info"),
+			theme.Muted.Render("Subagents"),
+			theme.Muted.Render("Workflows"),
 		}, " ")
 
 		for _, width := range []int{46, 34, 24, 16, 10, 4, 1} {
@@ -181,115 +178,6 @@ func TestAlignLeftRightAndWidthHelpers(t *testing.T) {
 			assertBalancedCSI(t, line)
 		}
 	})
-}
-
-func TestThreadStatusBadgePriorityHierarchy(t *testing.T) {
-	t.Parallel()
-	theme := DefaultTheme()
-	now := time.Now().UTC()
-	runID := domain.RunID("run_1")
-
-	cases := []struct {
-		name      string
-		shell     domain.ThreadShell
-		wantLabel string
-	}{
-		{
-			name: "approval beats running and failed",
-			shell: domain.ThreadShell{
-				Status:            domain.ShellStatusRunning,
-				HasActionablePlan: true,
-				PendingRuntimeRequest: &domain.PendingRuntimeRequestSummary{
-					ID:   "req_1",
-					Kind: domain.RequestKindCommand,
-				},
-			},
-			wantLabel: "Approval",
-		},
-		{
-			name: "input beats running",
-			shell: domain.ThreadShell{
-				Status: domain.ShellStatusRunning,
-				PendingRuntimeRequest: &domain.PendingRuntimeRequestSummary{
-					ID:   "req_2",
-					Kind: domain.RequestKindUserInput,
-				},
-			},
-			wantLabel: "Input",
-		},
-		{
-			name: "working beats plan ready",
-			shell: domain.ThreadShell{
-				Status:            domain.ShellStatusRunning,
-				ActiveRunID:       &runID,
-				HasActionablePlan: true,
-			},
-			wantLabel: "Working",
-		},
-		{
-			name: "failed beats plan ready",
-			shell: domain.ThreadShell{
-				Status:            domain.ShellStatusFailed,
-				HasActionablePlan: true,
-			},
-			wantLabel: "Failed",
-		},
-		{
-			name: "plan ready beats completed",
-			shell: domain.ThreadShell{
-				Status:            domain.ShellStatusCompleted,
-				InteractionMode:   domain.InteractionModePlan,
-				HasActionablePlan: true,
-			},
-			wantLabel: "Plan Ready",
-		},
-		{
-			name: "completed renders Done",
-			shell: domain.ThreadShell{
-				Status: domain.ShellStatusCompleted,
-			},
-			wantLabel: "Done",
-		},
-		{
-			name: "waiting renders Waiting",
-			shell: domain.ThreadShell{
-				Status: domain.ShellStatusWaiting,
-			},
-			wantLabel: "Waiting",
-		},
-		{
-			name: "archived idle renders Settled",
-			shell: domain.ThreadShell{
-				Status:     domain.ShellStatusIdle,
-				ArchivedAt: &now,
-			},
-			wantLabel: "Settled",
-		},
-		{
-			name: "plain idle has no badge",
-			shell: domain.ThreadShell{
-				Status: domain.ShellStatusIdle,
-			},
-			wantLabel: "",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			label, _, _ := theme.ThreadStatusBadge(tc.shell)
-			if label != tc.wantLabel {
-				t.Fatalf("expected label %q, got %q", tc.wantLabel, label)
-			}
-			rendered := ansi.Strip(theme.RenderInboxStatusPill(tc.shell))
-			if tc.wantLabel == "" && rendered != "" {
-				t.Fatalf("expected empty pill for idle, got %q", rendered)
-			}
-			if tc.wantLabel != "" && !strings.Contains(rendered, tc.wantLabel) {
-				t.Fatalf("expected rendered pill to contain %q, got %q", tc.wantLabel, rendered)
-			}
-		})
-	}
 }
 
 func TestWrapTextPreserveIndent(t *testing.T) {

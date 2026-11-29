@@ -26,7 +26,6 @@ type FocusPane int
 const (
 	FocusComposer FocusPane = iota
 	FocusTimeline
-	FocusSidebar
 	FocusInspector
 	FocusRuntimeRequest
 )
@@ -38,8 +37,6 @@ const (
 	OverlayNewThread
 	OverlayRollbackConfirm
 	OverlayModelPicker
-	OverlayRenameThread
-	OverlayDeleteConfirm
 )
 
 type toastKind int
@@ -93,10 +90,8 @@ type Model struct {
 
 	width               int
 	height              int
-	showSidebar         bool
 	showInspector       bool
 	diffMaximized       bool
-	inboxReturnFocus    FocusPane
 	focus               FocusPane
 	overlay             OverlayKind
 	toastText           string
@@ -113,13 +108,16 @@ type Model struct {
 	draft               draftState
 	lastPickedSelection *sessionModelSelection
 	editingQueuedRunID  domain.RunID
-	lastSidebarUndo     *sidebarUndoAction
+	undo                *threadUndo
+	unread              map[domain.ThreadID]bool
+	showArchived        bool
+	groupThreads        bool
+	now                 func() time.Time
 
 	// Mouse hit-testing regions
 	wordmarkRect     paneRect
 	popupRect        paneRect
 	queueRect        paneRect
-	sidebarRect      paneRect
 	timelineRect     paneRect
 	inspectorRect    paneRect
 	composerRect     paneRect
@@ -138,14 +136,11 @@ type Model struct {
 	workflows       []WorkflowOverview
 
 	// Child pane & overlay models
-	sidebar     sidebarModel
 	timeline    timelineModel
 	inspector   inspectorModel
 	composer    composerModel
 	newModal    newThreadModal
 	rollback    rollbackModal
-	renameModal renameThreadModal
-	deleteModal deleteConfirmModal
 	modelPicker modelPickerModel
 	dialogs     []dialog.Dialog[intent]
 	chord       chord
@@ -185,14 +180,13 @@ func NewModel(backend Backend, opts ...Option) Model {
 		discoveringModels: backend != nil,
 		focus:             FocusComposer,
 		overlay:           OverlayNone,
-		sidebar:           newSidebarModel(theme),
 		timeline:          newTimelineModel(theme),
 		inspector:         newInspectorModel(theme),
 		composer:          newComposerModel(theme),
 		newModal:          newNewThreadModal(theme),
-		renameModal:       newRenameThreadModal(theme),
 		modelPicker:       newModelPickerModel(theme),
 		after:             afterDelay,
+		now:               time.Now,
 	}
 	m.resetDraftState()
 	m.recalculateLayout()
@@ -262,6 +256,16 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.dispatch(msg)
+	updated, ok := next.(Model)
+	if !ok {
+		return next, cmd
+	}
+	updated, spin := updated.refreshDialogs().syncSpinner()
+	return updated, tea.Batch(cmd, spin)
+}
+
+func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
@@ -281,11 +285,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.timeline.HasActiveRun() {
+		if m.spinnerNeeded() {
 			cmd := m.timeline.UpdateSpinner(msg)
 			return m, cmd
 		}
-		m.spinnerActive = false
 		return m, nil
 
 	case snapshotLoadedMsg:
@@ -296,11 +299,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.projects = msg.snapshot.Projects
 		m.threads = msg.snapshot.Threads
 		m.archivedThreads = msg.snapshot.ArchivedThreads
-		m.sidebar.SetData(m.projects, m.threads, m.archivedThreads)
 
 		var cmds []tea.Cmd
 		if m.activeThreadID != "" {
-			m.sidebar.SetActiveThread(m.activeThreadID)
+			m.markSeen(m.activeThreadID)
 			m.loadingThread = true
 			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
 		} else if !m.draftMode {
@@ -361,10 +363,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		toastCmd := m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
-		shell := domain.BuildThreadShell(msg.projection)
-		m.threads = upsertShell(m.threads, shell)
-		m.sidebar.UpsertThread(shell, false)
-		m.sidebar.SetActiveThread(shell.ID)
 		m, projCmd := m.applyThreadProjection(msg.projection, false)
 		focusCmd := m.setFocus(FocusComposer)
 		return m, tea.Batch(toastCmd, projCmd, focusCmd)
@@ -376,10 +374,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
 		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
-		shell := domain.BuildThreadShell(msg.projection)
-		m.threads = upsertShell(m.threads, shell)
-		m.sidebar.UpsertThread(shell, false)
-		m.sidebar.SetActiveThread(shell.ID)
 		m, projCmd := m.applyThreadProjection(msg.projection, false)
 		return m, tea.Batch(toastCmd, projCmd)
 
@@ -392,9 +386,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
 		if msg.projection.Thread.ID != "" {
-			shell := domain.BuildThreadShell(msg.projection)
-			m.threads = upsertShell(m.threads, shell)
-			m.sidebar.UpsertThread(shell, false)
+			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
 			if msg.projection.Thread.ID == m.activeThreadID {
 				var projCmd tea.Cmd
 				m, projCmd = m.applyThreadProjection(msg.projection, false)
@@ -438,6 +430,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.inspector.SetGitStatus(msg.status, msg.err)
 		}
 		return m, nil
+
+	case threadDeletedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, msg.err.Error())
+		}
+		cmds := []tea.Cmd{m.setToast(toastSuccess, "Thread deleted"), m.loadSnapshotCmd()}
+		m.removeThread(msg.threadID)
+		if m.activeThreadID == msg.threadID {
+			m.enterDraftMode()
+			cmds = append(cmds, m.setFocus(FocusComposer))
+		}
+		return m, tea.Batch(cmds...)
 
 	case actionResultMsg:
 		if msg.err != nil {
@@ -495,10 +499,8 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 	m.activeThreadID = proj.Thread.ID
 	m.draftMode = false
 
-	shell := domain.BuildThreadShell(proj)
-	m.threads = upsertShell(m.threads, shell)
-	m.sidebar.UpsertThread(shell, false)
-	m.sidebar.SetActiveThread(proj.Thread.ID)
+	m.upsertThread(domain.BuildThreadShell(proj), false)
+	m.markSeen(proj.Thread.ID)
 
 	m.timeline.SetProjection(m.activeProj)
 	m.inspector.SetProjection(m.activeProj, m.activeProvider())
@@ -518,15 +520,8 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 	m.recalculateLayout()
 
 	var cmds []tea.Cmd
-	if m.timeline.HasActiveRun() && !m.spinnerActive {
-		m.spinnerActive = true
-		cmds = append(cmds, m.timeline.SpinnerTick())
-	} else if !m.timeline.HasActiveRun() {
-		m.spinnerActive = false
-	}
-
 	hasPending := m.timeline.PendingRequest() != nil
-	if hasPending && !hadPending && !m.showSidebar && strings.TrimSpace(m.composer.Value()) == "" && m.overlay == OverlayNone {
+	if hasPending && !hadPending && len(m.dialogs) == 0 && strings.TrimSpace(m.composer.Value()) == "" && m.overlay == OverlayNone {
 		cmds = append(cmds, m.setFocus(FocusRuntimeRequest))
 	} else if !hasPending && m.focus == FocusRuntimeRequest {
 		cmds = append(cmds, m.setFocus(FocusComposer))
@@ -550,19 +545,14 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 	switch ev.Type {
 	case EventThreadUpdated:
 		if ev.Projection != nil {
-			shell := domain.BuildThreadShell(*ev.Projection)
-			markUnread := ev.Projection.Thread.ID != m.activeThreadID
-			m.threads = upsertShell(m.threads, shell)
-			m.sidebar.UpsertThread(shell, markUnread)
+			m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
 			if ev.Projection.Thread.ID == m.activeThreadID {
 				return m.applyThreadProjection(*ev.Projection, false)
 			}
 			return m, nil
 		}
 		if ev.Shell != nil {
-			markUnread := ev.Shell.ID != m.activeThreadID
-			m.threads = upsertShell(m.threads, *ev.Shell)
-			m.sidebar.UpsertThread(*ev.Shell, markUnread)
+			m.upsertThread(*ev.Shell, true)
 		}
 		if ev.ThreadID != "" && ev.ThreadID == m.activeThreadID {
 			return m, m.loadThreadCmd(ev.ThreadID)
@@ -570,8 +560,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		return m, nil
 
 	case EventThreadDeleted:
-		m.threads = removeShellByID(m.threads, ev.ThreadID)
-		m.sidebar.RemoveThread(ev.ThreadID)
+		m.removeThread(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
 			m.enterDraftMode()
 			return m, m.setFocus(FocusComposer)
@@ -580,9 +569,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 
 	case EventShellUpdated:
 		if ev.Shell != nil {
-			markUnread := ev.Shell.ID != m.activeThreadID
-			m.threads = upsertShell(m.threads, *ev.Shell)
-			m.sidebar.UpsertThread(*ev.Shell, markUnread)
+			m.upsertThread(*ev.Shell, true)
 			return m, nil
 		}
 		return m, m.loadSnapshotCmd()
@@ -643,13 +630,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.showSidebar && !m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y) {
-		if isLeftClick(msg) {
-			return m.toggleInbox()
-		}
-		return m, nil
-	}
-	if m.contextOverlaid() && !m.showSidebar && !m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y) {
+	if m.contextOverlaid() && !m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 		if isLeftClick(msg) {
 			m.showInspector = false
 			m.recalculateLayout()
@@ -659,13 +640,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 	if isVerticalWheel(msg) {
 		switch {
-		case m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			if msg.Mouse().Button == tea.MouseWheelUp {
-				m.sidebar.Scroll(-1)
-			} else {
-				m.sidebar.Scroll(1)
-			}
-			return m, nil
 		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			return m, m.inspector.UpdateMouse(msg)
 		case m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y):
@@ -676,22 +650,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	if isLeftClick(msg) {
 		switch {
-		case m.sidebarRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			focusCmd := m.setFocus(FocusSidebar)
-			relY := msg.Mouse().Y - m.sidebarRect.y
-			if row, idx, ok := m.sidebar.RowAtRelativeY(relY); ok {
-				m.sidebar.cursor = idx
-				switch row.kind {
-				case sidebarRowSettledShelf:
-					m.sidebar.ToggleSettledShelf()
-					return m, focusCmd
-				case sidebarRowThread:
-					nextM, selCmd := m.selectThread(row.thread.ID)
-					return nextM, tea.Batch(focusCmd, selCmd)
-				}
-			}
-			return m, focusCmd
-
 		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			focusCmd := m.setFocus(FocusInspector)
 			act := m.inspector.Click(msg.Mouse().Y - m.inspectorRect.y)
@@ -770,25 +728,6 @@ func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case OverlayRenameThread:
-		title, submitted, closed, cmd := m.renameModal.Update(msg)
-		if closed {
-			m.overlay = OverlayNone
-		}
-		if submitted {
-			return m, tea.Batch(cmd, m.renameThreadCmd(m.renameModal.threadID, title))
-		}
-		return m, cmd
-
-	case OverlayDeleteConfirm:
-		confirmed, closed := m.deleteModal.Update(msg)
-		if closed {
-			m.overlay = OverlayNone
-		}
-		if confirmed {
-			return m, m.deleteThreadCmd(m.deleteModal.threadID)
-		}
-		return m, nil
 	}
 	return m, nil
 }
@@ -899,149 +838,15 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.overlay == OverlayNewThread:
 		cmd = m.newModal.updateTextField(msg)
-	case m.overlay == OverlayRenameThread:
-		m.renameModal.input, cmd = m.renameModal.input.Update(msg)
 	case m.overlay == OverlayModelPicker:
 		m.modelPicker.paste(msg.Content)
 	case m.overlay != OverlayNone:
-	case m.showSidebar:
-		if m.sidebar.filtering {
-			cmd = m.sidebar.UpdateFilter(msg)
-		}
 	case m.focus == FocusRuntimeRequest:
 		cmd = m.timeline.requestWidget.paste(msg)
 	case m.focus == FocusComposer:
 		return m.updateComposer(msg)
 	}
 	return m, cmd
-}
-
-func (m Model) handleSidebarKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if m.sidebar.filtering {
-		switch msg.String() {
-		case "esc":
-			return m.toggleInbox()
-		case "enter":
-			m.sidebar.filtering = false
-			m.sidebar.filterInput.Blur()
-			if th, ok := m.sidebar.SelectedThread(); ok {
-				return m.selectThread(th.ID)
-			}
-			return m, nil
-		default:
-			return m, m.sidebar.UpdateFilter(msg)
-		}
-	}
-
-	switch msg.String() {
-	case "/":
-		return m, m.sidebar.StartFilter()
-	case "up", "k":
-		m.sidebar.Move(-1)
-		return m, nil
-	case "down", "j":
-		m.sidebar.Move(1)
-		return m, nil
-	case "enter", "space":
-		if row, ok := m.sidebar.SelectedRow(); ok {
-			if row.kind == sidebarRowSettledShelf {
-				m.sidebar.ToggleSettledShelf()
-				return m, nil
-			}
-			if row.kind == sidebarRowThread && msg.String() == "enter" {
-				return m.selectThread(row.thread.ID)
-			}
-		}
-		return m, nil
-	case "n":
-		m.enterDraftMode()
-		focusCmd := m.setFocus(FocusComposer)
-		return m, focusCmd
-	case "N":
-		return m.openNewThreadModal("", false, "", "")
-	case "p":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			nextPinned := !th.Pinned
-			m.lastSidebarUndo = &sidebarUndoAction{
-				kind:      "pin",
-				threadID:  th.ID,
-				prevValue: th.Pinned,
-				expiresAt: time.Now().Add(5 * time.Second),
-			}
-			notice := "Pinned thread · u or Ctrl+Z to undo"
-			if !nextPinned {
-				notice = "Unpinned thread · u or Ctrl+Z to undo"
-			}
-			return m, m.setThreadPinnedCmd(th.ID, nextPinned, notice)
-		}
-		return m, nil
-	case "s":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			nextSettled := !th.Settled
-			m.lastSidebarUndo = &sidebarUndoAction{
-				kind:      "settle",
-				threadID:  th.ID,
-				prevValue: th.Settled,
-				expiresAt: time.Now().Add(5 * time.Second),
-			}
-			notice := "Settled thread · u or Ctrl+Z to undo"
-			if !nextSettled {
-				notice = "Reactivated thread · u or Ctrl+Z to undo"
-			}
-			return m, m.setThreadSettledCmd(th.ID, nextSettled, notice)
-		}
-		return m, nil
-	case "u", "ctrl+z":
-		if cmd, ok := m.tryUndoSidebarAction(); ok {
-			return m, cmd
-		}
-		return m, m.setToast(toastInfo, "Nothing to undo")
-	case "r":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			m.overlay = OverlayRenameThread
-			return m, m.renameModal.Open(th.ID, th.Title)
-		}
-		return m, nil
-	case "a":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			arch := th.ArchivedAt == nil
-			m.lastSidebarUndo = &sidebarUndoAction{
-				kind:      "archive",
-				threadID:  th.ID,
-				prevValue: !arch,
-				expiresAt: time.Now().Add(5 * time.Second),
-			}
-			notice := "Archived thread · u or Ctrl+Z to undo"
-			if !arch {
-				notice = "Unarchived thread · u or Ctrl+Z to undo"
-			}
-			return m, m.archiveThreadCmd(th.ID, arch, notice)
-		}
-		return m, nil
-	case "A":
-		m.sidebar.showArchived = !m.sidebar.showArchived
-		m.sidebar.rebuildRows()
-		return m, nil
-	case "g":
-		grouped := m.sidebar.ToggleGrouping()
-		if grouped {
-			return m, m.setToast(toastInfo, "Sidebar: Project tree view")
-		}
-		return m, m.setToast(toastInfo, "Sidebar: Inbox view")
-	case "d":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			m.deleteModal = deleteConfirmModal{
-				theme:       m.theme,
-				threadID:    th.ID,
-				threadTitle: th.Title,
-			}
-			m.overlay = OverlayDeleteConfirm
-		}
-		return m, nil
-	case "esc":
-		return m.toggleInbox()
-	}
-	return m, nil
 }
 
 func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1176,8 +981,6 @@ func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, te
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
-	m.showSidebar = false
-	m.sidebar.ClearFilter()
 	if id != m.activeThreadID {
 		m.activeProj = nil
 		m.timeline.SetProjection(nil)
@@ -1187,7 +990,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.draftMode = false
 	m.activeThreadID = id
 	m.recalculateLayout()
-	m.sidebar.SetActiveThread(id)
+	m.markSeen(id)
 	m.loadingThread = true
 	focusCmd := m.setFocus(FocusComposer)
 	return m, tea.Batch(m.loadThreadCmd(id), m.markThreadReadCmd(id), focusCmd)
@@ -1291,11 +1094,20 @@ func (m *Model) syncDraftProviderDefaults() {
 	}
 }
 
+func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
+	m.enterDraftMode()
+	m.resetDraftStateForProject(projectID)
+	m.recalculateLayout()
+	cmds := []tea.Cmd{m.setFocus(FocusComposer), m.loadWorkflowsCmd(projectID)}
+	if wd := m.activeWorkspaceDir(); wd != "" {
+		m.composer.SetWorkspaceRoot(wd)
+		cmds = append(cmds, m.loadGitStatusCmd(wd))
+	}
+	return m, tea.Batch(cmds...)
+}
+
 func (m *Model) enterDraftMode() {
 	preservedProjectID := m.activeProjectID()
-	m.showSidebar = false
-	m.sidebar.ClearFilter()
-	m.sidebar.SetActiveThread("")
 	m.showInspector = false
 	m.loadingThread = false
 	m.toastText = ""
@@ -1539,23 +1351,6 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 	return m, m.setInteractionModeCmd(m.activeThreadID, next)
 }
 
-func (m Model) toggleInbox() (Model, tea.Cmd) {
-	if m.showSidebar {
-		m.showSidebar = false
-		m.sidebar.ClearFilter()
-		m.recalculateLayout()
-		if m.inboxReturnFocus == FocusInspector && !m.showInspector ||
-			m.inboxReturnFocus == FocusRuntimeRequest && m.timeline.PendingRequest() == nil {
-			return m, m.setFocus(FocusComposer)
-		}
-		return m, m.setFocus(m.inboxReturnFocus)
-	}
-	m.showSidebar = true
-	m.inboxReturnFocus = m.focus
-	m.recalculateLayout()
-	return m, m.setFocus(FocusSidebar)
-}
-
 func (m *Model) openContext(view inspectorTab) tea.Cmd {
 	m.showInspector = true
 	m.inspector.SetTab(view)
@@ -1693,24 +1488,6 @@ func (m Model) executePlanAction(kind timelinePlanActionKind, planMD string) (Mo
 	return m, nil
 }
 
-func (m *Model) tryUndoSidebarAction() (tea.Cmd, bool) {
-	if m.lastSidebarUndo == nil || time.Now().After(m.lastSidebarUndo.expiresAt) {
-		m.lastSidebarUndo = nil
-		return nil, false
-	}
-	undo := *m.lastSidebarUndo
-	m.lastSidebarUndo = nil
-	switch undo.kind {
-	case "pin":
-		return m.setThreadPinnedCmd(undo.threadID, undo.prevValue, "Undid pin change"), true
-	case "settle":
-		return m.setThreadSettledCmd(undo.threadID, undo.prevValue, "Undid settle change"), true
-	case "archive":
-		return m.archiveThreadCmd(undo.threadID, undo.prevValue, "Undid archive change"), true
-	}
-	return nil, false
-}
-
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
 	caps := m.activeCapabilities()
 	canSteer := caps == nil || caps.Turns.SupportsActiveSteering
@@ -1804,14 +1581,13 @@ func (m *Model) updateComposerPillRects(composerY, composerH int, queued []queue
 }
 
 func (m *Model) setFocus(pane FocusPane) tea.Cmd {
-	if pane != FocusInspector && pane != FocusSidebar && m.contextOverlaid() {
+	if pane != FocusInspector && m.contextOverlaid() {
 		m.showInspector = m.activeThreadID != "" && m.width >= contextDockWidth
 		m.diffMaximized = false
 		m.inspector.SetMaximized(false)
 		m.recalculateLayout()
 	}
 	m.focus = pane
-	m.sidebar.SetFocused(pane == FocusSidebar)
 	m.timeline.SetFocused(pane == FocusTimeline, pane == FocusRuntimeRequest)
 	m.inspector.SetFocused(pane == FocusInspector)
 	return m.composer.SetFocused(pane == FocusComposer)
@@ -1824,9 +1600,6 @@ func (m *Model) cycleFocus(delta int) tea.Cmd {
 	}
 	if m.timelineRect.h > 0 && !m.diffMaximized {
 		ring = append(ring, FocusTimeline)
-	}
-	if m.showSidebar && m.sidebar.width > 4 && !m.diffMaximized {
-		ring = append(ring, FocusSidebar)
 	}
 	if m.inspectorRect.w > 0 {
 		ring = append(ring, FocusInspector)
@@ -2059,8 +1832,6 @@ func (m Model) renderToastBar(width int) string {
 func (m Model) renderFooterBar(width int) string {
 	var legend string
 	switch m.focus {
-	case FocusSidebar:
-		legend = "↑/↓ nav · Enter open · p pin · s settle · u undo · r rename · d delete · n draft · N modal · g view · / filter · ? help"
 	case FocusInspector:
 		legend = "1–4 views   [ ] diff source   z maximize   Esc back   ? help"
 	case FocusRuntimeRequest:

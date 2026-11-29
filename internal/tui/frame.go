@@ -63,12 +63,6 @@ func (m *Model) recalculateLayout() {
 	}
 	m.inspector.SetSize(m.inspectorRect.w, m.inspectorRect.h)
 
-	m.sidebarRect = paneRect{}
-	if m.showSidebar {
-		m.sidebarRect = centeredRect(min(w-2, 72), min(h-2, 28), w, h)
-		m.sidebar.SetSize(m.sidebarRect.w, m.sidebarRect.h)
-	}
-
 	margin := 2
 	if w < 60 {
 		margin = 1
@@ -179,9 +173,6 @@ func (m Model) render() string {
 		m.inspectorRect.draw(buf, m.inspector.View(), m.theme.Surface)
 	}
 	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
-	if m.showSidebar {
-		m.sidebarRect.draw(buf, m.sidebar.View(), m.theme.SurfaceAlt)
-	}
 	var overlay string
 	switch m.overlay {
 	case OverlayNewThread:
@@ -190,10 +181,6 @@ func (m Model) render() string {
 		overlay = m.modelPicker.View(w, h)
 	case OverlayRollbackConfirm:
 		overlay = m.rollback.View(w, h)
-	case OverlayRenameThread:
-		overlay = m.renameModal.View(w, h)
-	case OverlayDeleteConfirm:
-		overlay = m.deleteModal.View(w, h)
 	}
 	paintBackground(buf, buf.Bounds(), m.theme.Bg)
 	if overlay != "" || len(m.dialogs) > 0 {

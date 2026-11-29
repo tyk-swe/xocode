@@ -16,9 +16,9 @@ const (
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
 	ThreadFork       ID = "thread.fork"
-	InboxToggle      ID = "inbox.toggle"
-	InboxGroup       ID = "inbox.group"
-	InboxUndo        ID = "inbox.undo"
+	ThreadsOpen      ID = "threads.open"
+	OpenProject      ID = "open.open"
+	ThreadUndo       ID = "thread.undo"
 	RunStop          ID = "run.stop"
 	RunSteer         ID = "run.steer"
 	RunQueue         ID = "run.queue"
@@ -114,13 +114,13 @@ var commands = []Command{
 	{ID: ThreadNew, Category: CategoryThread, Title: "New thread", Leader: "n", Hint: "new", Slash: "new", Args: "[title]", Suggested: true},
 	{ID: ThreadNewModal, Category: CategoryThread, Title: "New thread with options", Slash: "new-modal", Args: "[title]"},
 	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch]"},
-	{ID: InboxToggle, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
-	{ID: InboxGroup, Category: CategoryThread, Title: "Group inbox by status or project"},
+	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
+	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
-	{ID: InboxUndo, Category: CategoryThread, Title: "Undo inbox action", Keys: []string{"ctrl+z"}, Hidden: true},
+	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 
 	{ID: RunStop, Category: CategoryPrompt, Title: "Stop run", Slash: "stop", Args: "[reason]"},
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},

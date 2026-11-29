@@ -1122,19 +1122,19 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		t.Fatalf("opening Home selected a saved thread")
 	}
 	if !strings.Contains(screen(m), "draft in progress") {
-		t.Fatal("loading the inbox removed text entered on Home")
+		t.Fatal("loading the threads removed text entered on Home")
 	}
 	m = leader(t, m, 'l')
 	inbox := screen(m)
 	if !strings.Contains(inbox, "Implement TUI") || !strings.Contains(inbox, "Fix SQLite WAL lock") || strings.Contains(inbox, "Hidden Subagent Thread") {
-		t.Fatalf("inbox shows unexpected threads:\n%s", inbox)
+		t.Fatalf("threads dialog shows unexpected threads:\n%s", inbox)
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if !strings.Contains(screen(m), "draft in progress") || strings.Contains(screen(m), "Fix SQLite WAL lock") {
-		t.Fatal("closing the inbox did not restore the Home draft")
+		t.Fatal("closing the threads dialog did not restore the Home draft")
 	}
 	m = leader(t, m, 'l')
-	m = typeText(t, m, "/SQLite")
+	m = typeText(t, m, "SQLite")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveThreadID() != "thr_2" {
 		t.Fatalf("expected thread switch to thr_2, got %q", m.ActiveThreadID())
@@ -1152,8 +1152,8 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		if strings.TrimSpace(v) == "" {
 			t.Fatalf("empty view at size %dx%d", sz[0], sz[1])
 		}
-		if sz[0] < 90 && (m.showSidebar || m.showInspector) {
-			t.Errorf("expected sidebar & inspector auto-collapsed at narrow width %d", sz[0])
+		if sz[0] < 90 && m.showInspector {
+			t.Errorf("expected inspector auto-collapsed at narrow width %d", sz[0])
 		}
 		assertStrictFrameBounds(t, "conversation", v, sz[0], sz[1])
 		if !strings.Contains(v, "Fix SQLite WAL lock") || (sz[0] >= 108) != strings.Contains(v, "Thread details") {
@@ -1556,21 +1556,23 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 		t.Errorf("expected tool stdout visible after Ctrl+E expand")
 	}
 
-	// Command Palette (Ctrl+K): fuzzy filter to thr_2 ("SQLite") and jump.
 	m = sendKey(t, m, press('p', tea.ModCtrl))
 	if !strings.Contains(screen(m), "Suggested") {
 		t.Fatalf("expected the commands dialog, got:\n%s", screen(m))
 	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('o', tea.ModCtrl))
 	m = typeText(t, m, "SQLite")
 	if !strings.Contains(screen(m), "Fix SQLite WAL lock") {
-		t.Errorf("expected palette fuzzy filter to match Fix SQLite WAL lock")
+		t.Errorf("expected the open dialog filter to match Fix SQLite WAL lock")
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if strings.Contains(screen(m), "esc") && strings.Contains(screen(m), "Commands") {
-		t.Fatalf("expected the commands dialog closed after Enter")
+	if strings.Contains(screen(m), "Projects") {
+		t.Fatalf("expected the open dialog closed after Enter:\n%s", screen(m))
 	}
 	if m.ActiveThreadID() != "thr_2" {
-		t.Fatalf("expected palette jump to thr_2, got %q", m.ActiveThreadID())
+		t.Fatalf("expected open dialog jump to thr_2, got %q", m.ActiveThreadID())
 	}
 
 	// New Thread Modal (/new-modal) with title + worktree + base ref + safe Enter.
@@ -1622,10 +1624,11 @@ func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
 
 	search()
 	m = clickOn(t, m, "Rename thread")
-	if m.Overlay() != OverlayRenameThread {
-		t.Fatalf("clicking a command must run it, got:\n%s", screen(m))
+	m = typeText(t, m, " v2")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if fb.renamedThreads["thr_1"] != "Implement TUI v2" {
+		t.Fatalf("clicking a command must run it, got %+v:\n%s", fb.renamedThreads, screen(m))
 	}
-	m = sendKey(t, m, press(tea.KeyEscape))
 
 	for name, dismiss := range map[string]tea.Msg{
 		"ctrl+c":                 press('c', tea.ModCtrl),
@@ -1661,11 +1664,11 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 		m = runCmd(t, next.(Model), cmd)
 	}
 
-	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = sendKey(t, m, press('o', tea.ModCtrl))
 	paste("SQLite")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveThreadID() != "thr_2" {
-		t.Fatalf("expected pasted palette filter to select thr_2, got %q", m.ActiveThreadID())
+		t.Fatalf("expected pasted dialog filter to select thr_2, got %q", m.ActiveThreadID())
 	}
 
 	paste("first line\nsecond line")
@@ -1833,17 +1836,11 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 	}
 }
 
-func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
+func TestThreadsDialogManagesThreads(t *testing.T) {
 	fb := newFakeBackend()
-	now := time.Now().UTC()
-	// Make thr_2 running so it appears under WORKING, and add a settled thread.
-	fb.threads["thr_2"].Runs = []domain.Run{{
-		ID:       "run_w_1",
-		ThreadID: "thr_2",
-		Ordinal:  1,
-		Status:   domain.RunStatusRunning,
-	}}
-	settledAt := now.Add(-time.Hour)
+	clock := time.Now()
+	fb.threads["thr_2"].Runs = []domain.Run{{ID: "run_w_1", ThreadID: "thr_2", Ordinal: 1, Status: domain.RunStatusRunning}}
+	settledAt := clock.Add(-time.Hour)
 	fb.threads["thr_3"] = &domain.ThreadProjection{
 		Thread: domain.AppThread{
 			ID:                 "thr_3",
@@ -1852,83 +1849,96 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 			ProviderInstanceID: "claude",
 			Lineage:            domain.ThreadLineage{RootThreadID: "thr_3"},
 			SettledAt:          &settledAt,
-			CreatedAt:          now.Add(-2 * time.Hour),
+			CreatedAt:          settledAt,
 			UpdatedAt:          settledAt,
 		},
 		UpdatedAt: settledAt,
 	}
 
-	m := bootModel(t, fb, 140, 36)
+	m := bootModel(t, fb, 140, 40)
 	defer m.Close()
+	m.now = func() time.Time { return clock }
+	ctrl := func(code rune) { m = sendKey(t, m, press(code, tea.ModCtrl)) }
+	line := func(label string) int {
+		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(row string) bool { return strings.Contains(row, label) })
+	}
+	pinned := func() bool { return fb.threads["thr_1"].Thread.PinnedAt != nil }
+	settled := func() bool { return fb.threads["thr_1"].Thread.SettledAt != nil }
 
 	m = leader(t, m, 'l')
-	view := screen(m)
-	for _, want := range []string{"INBOX", "ACTIVE", "WORKING", "Settled (1)"} {
-		if !strings.Contains(view, want) {
-			t.Errorf("expected Inbox section %q in sidebar view:\n%s", want, view)
-		}
+	if header, row := line("Settled"), line("Finished Cleanup"); header < 0 || row <= header || line("Working") < 0 {
+		t.Fatalf("expected the settled thread under Settled and a working thread:\n%s", screen(m))
 	}
 
-	// Focus sidebar: pin thr_1 ('p'), verify PINNED section, then undo ('u').
-	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, typed('p'))
-	if !strings.Contains(screen(m), "PINNED") {
-		t.Errorf("expected PINNED section after pressing p")
+	ctrl('f')
+	if !pinned() || line("Pinned") < 0 {
+		t.Fatalf("expected the current thread pinned:\n%s", screen(m))
 	}
-	m = sendKey(t, m, typed('u'))
-	if len(fb.pinnedCalls) != 2 {
-		t.Fatalf("expected pin + undo to invoke SetThreadPinned twice, got %d", len(fb.pinnedCalls))
+	ctrl('z')
+	if pinned() {
+		t.Fatal("expected undo to unpin")
 	}
 
-	// Settle thr_1 ('s'), then undo with Ctrl+Z.
-	m = sendKey(t, m, typed('s'))
-	if len(fb.settledCalls) != 1 {
-		t.Fatalf("expected settle call, got %d", len(fb.settledCalls))
+	ctrl('s')
+	if !settled() {
+		t.Fatal("expected the selected thread settled")
 	}
-	m = sendKey(t, m, press('z', tea.ModCtrl))
-	if len(fb.settledCalls) != 2 {
-		t.Fatalf("expected Ctrl+Z undo to reactivate settled thread, got %d", len(fb.settledCalls))
-	}
-
-	// Rename modal ('r').
-	m = sendKey(t, m, typed('r'))
-	if m.Overlay() != OverlayRenameThread {
-		t.Fatalf("expected OverlayRenameThread on r")
-	}
-	m.renameModal.input.SetValue("Renamed Inbox Thread")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if fb.renamedThreads["thr_1"] != "Renamed Inbox Thread" {
-		t.Fatalf("expected RenameThread recorded, got %+v", fb.renamedThreads)
+	ctrl('s')
+	if settled() {
+		t.Fatalf("the selection must follow a thread that moves between groups:\n%s", screen(m))
 	}
 
-	// Delete requires confirmation ('d' -> OverlayDeleteConfirm, Esc cancels, Enter deletes).
-	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, typed('d'))
-	if m.Overlay() != OverlayDeleteConfirm {
-		t.Fatalf("expected OverlayDeleteConfirm on d, never instant delete")
+	ctrl('f')
+	clock = clock.Add(time.Minute)
+	ctrl('z')
+	if !pinned() {
+		t.Fatal("expected undo to expire")
 	}
+
+	ctrl('d')
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyUp))
+	ctrl('d')
 	if len(fb.deletedThreads) != 0 {
-		t.Fatalf("thread must not be deleted before confirmation")
-	}
-	m = sendKey(t, m, press(tea.KeyEscape))
-	if m.Overlay() != OverlayNone || len(fb.deletedThreads) != 0 {
-		t.Fatalf("Esc must cancel delete confirmation without deleting")
-	}
-	m = sendKey(t, m, typed('d'))
-	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.deletedThreads) != 1 {
-		t.Fatalf("expected confirmed delete to invoke DeleteThread")
+		t.Fatalf("delete needs two presses in a row, deleted %v", fb.deletedThreads)
 	}
 
-	// Toggle grouping ('g') to Project tree and select thread -> MarkThreadRead called.
-	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, typed('g'))
-	if !strings.Contains(screen(m), "PROJECTS") {
-		t.Errorf("expected PROJECTS header after g grouping toggle")
-	}
+	ctrl('r')
+	m = typeText(t, m, " renamed")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.readThreads) == 0 {
-		t.Errorf("expected selecting thread in sidebar to call MarkThreadRead")
+	if fb.renamedThreads["thr_1"] != "Implement TUI renamed" || line("Implement TUI renamed") < 0 {
+		t.Fatalf("expected a rename that returns to the list, got %+v:\n%s", fb.renamedThreads, screen(m))
+	}
+
+	ctrl('d')
+	if len(fb.deletedThreads) != 0 {
+		t.Fatalf("the first press must only ask, deleted %v", fb.deletedThreads)
+	}
+	ctrl('d')
+	if !slices.Equal(fb.deletedThreads, []domain.ThreadID{"thr_1"}) || !m.IsDraftMode() || line("Implement TUI renamed") >= 0 {
+		t.Fatalf("expected the active thread deleted and a draft behind the list, got %v:\n%s", fb.deletedThreads, screen(m))
+	}
+
+	m = typeText(t, m, "Finished")
+	ctrl('a')
+	if !slices.Contains(fb.archivedThreads, domain.ThreadID("thr_3")) || line("Finished Cleanup") >= 0 {
+		t.Fatalf("expected the archived thread hidden:\n%s", screen(m))
+	}
+	ctrl('l')
+	if header, row := line("Archived"), line("Finished Cleanup"); header < 0 || row <= header {
+		t.Fatalf("expected archived threads listed on request:\n%s", screen(m))
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = leader(t, m, 'l')
+	ctrl('g')
+	if line("Today") >= 0 || line("xocode") < 0 {
+		t.Fatalf("expected threads grouped by project:\n%s", screen(m))
+	}
+	m = typeText(t, m, "SQLite")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != "thr_2" || !slices.Contains(fb.readThreads, domain.ThreadID("thr_2")) {
+		t.Fatalf("expected opening a thread to mark it read, got %q %v", m.ActiveThreadID(), fb.readThreads)
 	}
 }
 
@@ -2382,7 +2392,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 
 	// Mouse wheel over sidebar/inspector/timeline routes cleanly without panicking.
-	for _, r := range []paneRect{m.sidebarRect, m.timelineRect, m.inspectorRect} {
+	for _, r := range []paneRect{m.timelineRect, m.inspectorRect} {
 		next, _ = m.Update(tea.MouseWheelMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseWheelDown})
 		m = next.(Model)
 	}
@@ -3000,7 +3010,7 @@ func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
 	}
 	m = expire(m, *expiry)
 	m = typeText(t, m, "l")
-	if m.composer.Value() != "l" || m.showSidebar {
+	if m.composer.Value() != "l" || strings.Contains(screen(m), "delete ctrl+d") {
 		t.Fatalf("a key after the leader timed out must be typed, got %q", m.composer.Value())
 	}
 
@@ -3010,8 +3020,8 @@ func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
 	m = sendKey(t, m, press('x', tea.ModCtrl))
 	m = expire(m, stale)
 	m = sendKey(t, m, typed('l'))
-	if !m.showSidebar || m.composer.Value() != "l" {
-		t.Fatalf("an older timer must not cancel a newer leader, got sidebar=%v draft=%q", m.showSidebar, m.composer.Value())
+	if !strings.Contains(screen(m), "delete ctrl+d") || m.composer.Value() != "l" {
+		t.Fatalf("an older timer must not cancel a newer leader, got draft=%q:\n%s", m.composer.Value(), screen(m))
 	}
 }
 
@@ -3093,5 +3103,25 @@ func TestTranscriptScrollKeysWorkFromTheComposer(t *testing.T) {
 	m = typeText(t, m, "x")
 	if m.composer.Value() != "xabc" || !strings.Contains(screen(m), last) {
 		t.Fatalf("home must move the cursor when there is text, got %q", m.composer.Value())
+	}
+}
+
+func TestOpenDialogStartsADraftInTheChosenProject(t *testing.T) {
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "sidecar", WorkspaceRoot: t.TempDir()})
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/open")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "sidecar")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !m.IsDraftMode() {
+		t.Fatalf("expected a draft after choosing a project:\n%s", screen(m))
+	}
+	m = typeText(t, m, "start here")
+	sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
+		t.Fatalf("expected the new thread in the chosen project, got %+v", fb.createdInputs)
 	}
 }

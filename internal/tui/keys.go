@@ -47,8 +47,6 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleLeaderKey(key)
 	case key == keymap.LeaderKey:
 		return m.arm(chordLeader, leaderTimeout)
-	case m.showSidebar && key != "?":
-		return m.handleSidebarKey(msg)
 	}
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
@@ -85,8 +83,6 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case FocusRuntimeRequest:
 		act, cmd := m.timeline.requestWidget.Update(msg)
 		return m.applyRequestAction(act, cmd)
-	case FocusSidebar:
-		return m.handleSidebarKey(msg)
 	case FocusTimeline:
 		return m.handleTimelineKey(msg)
 	case FocusInspector:
@@ -102,8 +98,6 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.overlay != OverlayNone:
 		return m.handleOverlayKey(tea.KeyPressMsg{Code: tea.KeyEscape})
-	case m.showSidebar:
-		return m.toggleInbox()
 	case m.composer.Value() != "":
 		m.editingQueuedRunID = ""
 		m.composer.Reset()
@@ -147,8 +141,6 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 	switch m.focus {
 	case FocusTimeline, FocusInspector:
 		return true
-	case FocusSidebar:
-		return !m.sidebar.filtering
 	case FocusComposer:
 		return strings.TrimSpace(m.composer.Value()) == ""
 	default:
