@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aymanbagabas/go-udiff"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -1280,8 +1281,8 @@ func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) s
 			lines = append(lines, t.theme.Muted.Render(truncateString(fmt.Sprintf("  %s %s", fc.Operation, fc.Path), bodyW)))
 		}
 	}
-	if item.DiffStr != "" {
-		lines = append(lines, t.theme.RenderUnifiedDiff(item.DiffStr, bodyW))
+	if patch := itemPatch(item); patch != "" {
+		lines = append(lines, t.theme.RenderUnifiedDiff(patch, bodyW))
 	}
 	if item.Output != "" {
 		lines = append(lines, wrapTextPreserveIndent(strings.TrimRight(item.Output, "\n"), bodyW))
@@ -1634,4 +1635,15 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+func itemPatch(item domain.TurnItem) string {
+	if item.DiffStr != "" {
+		return item.DiffStr
+	}
+	var patch strings.Builder
+	for _, e := range item.Edits {
+		patch.WriteString(udiff.Unified(e.Path, e.Path, e.Old, e.New))
+	}
+	return patch.String()
 }

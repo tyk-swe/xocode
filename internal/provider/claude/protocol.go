@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aymanbagabas/go-udiff"
 )
 
 // DriverName is the canonical provider driver identifier for Claude Code.
@@ -318,6 +320,39 @@ type UserMessage struct {
 	ParentToolUseID *string            `json:"parent_tool_use_id,omitempty"`
 	Message         UserMessagePayload `json:"message"`
 	ToolUseResult   json.RawMessage    `json:"tool_use_result,omitempty"`
+}
+
+type fileEditResult struct {
+	Type            string `json:"type"`
+	FilePath        string `json:"filePath"`
+	Content         string `json:"content"`
+	StructuredPatch []struct {
+		OldStart int      `json:"oldStart"`
+		OldLines int      `json:"oldLines"`
+		NewStart int      `json:"newStart"`
+		NewLines int      `json:"newLines"`
+		Lines    []string `json:"lines"`
+	} `json:"structuredPatch"`
+}
+
+// FilePatch returns the unified diff of a file edit result, or "" for any other tool result.
+func (u *UserMessage) FilePatch() string {
+	var res fileEditResult
+	if json.Unmarshal(u.ToolUseResult, &res) != nil || res.FilePath == "" {
+		return ""
+	}
+	if res.Type == "create" {
+		return udiff.Unified("/dev/null", res.FilePath, "", res.Content)
+	}
+	if len(res.StructuredPatch) == 0 {
+		return ""
+	}
+	var patch strings.Builder
+	fmt.Fprintf(&patch, "--- %s\n+++ %s\n", res.FilePath, res.FilePath)
+	for _, h := range res.StructuredPatch {
+		fmt.Fprintf(&patch, "@@ -%d,%d +%d,%d @@\n%s\n", h.OldStart, h.OldLines, h.NewStart, h.NewLines, strings.Join(h.Lines, "\n"))
+	}
+	return patch.String()
 }
 
 // ContentBlocks decodes UserMessage.Message.Content if it is a JSON array of ContentBlocks.

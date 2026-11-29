@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -239,6 +240,7 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 		reasoningOrdinals []int
 		planOrdinals      []int
 		lastUsage         domain.TokenUsage
+		edits             []domain.TextEdit
 		typeByTitle       = map[string]domain.TurnItemType{}
 	)
 	for _, ev := range events {
@@ -259,6 +261,9 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 		case provider.EventTurnItemUpdated:
 			if ev.TurnItem != nil {
 				typeByTitle[ev.TurnItem.Title] = ev.TurnItem.Type
+				if ev.TurnItem.Type == domain.TurnItemFileChange {
+					edits = ev.TurnItem.Edits
+				}
 				switch ev.TurnItem.Type {
 				case domain.TurnItemCommandExecution:
 					if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
@@ -314,6 +319,9 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	}
 	if !gotToolDone {
 		t.Fatalf("expected completed command tool item with output")
+	}
+	if want := []domain.TextEdit{{Path: "/repo/main.go", Old: "beta", New: "BETA"}}; !slices.Equal(edits, want) {
+		t.Fatalf("a repeated diff update must report each edit once with both sides, got %+v", edits)
 	}
 	if typeByTitle["read"] != domain.TurnItemFileRead || typeByTitle["search"] != domain.TurnItemFileSearch || typeByTitle["fetch"] != domain.TurnItemWebSearch {
 		t.Fatalf("read, search and fetch tools must stay distinct, got %v", typeByTitle)

@@ -185,6 +185,41 @@ func TestHelperProcess(t *testing.T) {
 				},
 			},
 		})
+		for _, edit := range []struct {
+			id, name      string
+			input, result map[string]any
+		}{
+			{
+				id: "toolu_edit_1", name: "Edit",
+				input: map[string]any{"file_path": "/repo/main.go", "old_string": "beta", "new_string": "BETA"},
+				result: map[string]any{"filePath": "/repo/main.go", "structuredPatch": []map[string]any{
+					{"oldStart": 7, "oldLines": 2, "newStart": 7, "newLines": 2, "lines": []string{" alpha", "-beta", "+BETA"}},
+				}},
+			},
+			{
+				id: "toolu_write_1", name: "Write",
+				input:  map[string]any{"file_path": "/repo/new.txt", "content": "hi\n"},
+				result: map[string]any{"type": "create", "filePath": "/repo/new.txt", "content": "hi\n", "structuredPatch": []any{}},
+			},
+		} {
+			writeLine(map[string]any{
+				"type":       "assistant",
+				"session_id": "sess_claude_001",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": []map[string]any{{"type": "tool_use", "id": edit.id, "name": edit.name, "input": edit.input}},
+				},
+			})
+			writeLine(map[string]any{
+				"type":       "user",
+				"session_id": "sess_claude_001",
+				"message": map[string]any{
+					"role":    "user",
+					"content": []map[string]any{{"type": "tool_result", "tool_use_id": edit.id, "content": "ok"}},
+				},
+				"tool_use_result": edit.result,
+			})
+		}
 		// Assistant text deltas
 		writeLine(map[string]any{
 			"type":       "stream_event",
@@ -792,6 +827,8 @@ func TestStreamToolsAndTokenUsage(t *testing.T) {
 		gotTokens       *domain.TokenUsage
 		termEv          *provider.ProviderEvent
 		readItem        domain.TurnItem
+		editPreviews    []domain.TextEdit
+		appliedEdits    []domain.TurnItem
 		assistantOrds   []int
 		reasoningOrds   []int
 	)
@@ -814,6 +851,12 @@ loop:
 					switch ev.TurnItem.Type {
 					case domain.TurnItemFileRead:
 						readItem = *ev.TurnItem
+					case domain.TurnItemFileChange:
+						if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+							appliedEdits = append(appliedEdits, *ev.TurnItem)
+						} else {
+							editPreviews = append(editPreviews, ev.TurnItem.Edits...)
+						}
 					case domain.TurnItemReasoning:
 						reasoningOrds = append(reasoningOrds, ev.TurnItem.Ordinal)
 						if !ev.TurnItem.Streaming {
@@ -860,6 +903,22 @@ loop:
 	}
 	if readItem.FileName != "/repo/main.go" || readItem.Status != domain.TurnItemStatusCompleted {
 		t.Fatalf("expected Read to be reported as a completed file read, got %+v", readItem)
+	}
+	wantPreviews := []domain.TextEdit{{Path: "/repo/main.go", Old: "beta", New: "BETA"}, {Path: "/repo/new.txt", New: "hi\n"}}
+	if !slices.Equal(editPreviews, wantPreviews) {
+		t.Fatalf("expected pending edits to carry their text, got %+v", editPreviews)
+	}
+	wantPatches := []string{
+		"--- /repo/main.go\n+++ /repo/main.go\n@@ -7,2 +7,2 @@\n alpha\n-beta\n+BETA\n",
+		"--- /dev/null\n+++ /repo/new.txt\n@@ -0,0 +1 @@\n+hi\n",
+	}
+	if len(appliedEdits) != len(wantPatches) {
+		t.Fatalf("expected %d applied edits, got %+v", len(wantPatches), appliedEdits)
+	}
+	for i, want := range wantPatches {
+		if appliedEdits[i].DiffStr != want || appliedEdits[i].Edits != nil {
+			t.Fatalf("applied edit %d must carry the reported patch in place of the preview: %+v", i, appliedEdits[i])
+		}
 	}
 	if gotTokens == nil || gotTokens.InputTokens != 140 || gotTokens.OutputTokens != 25 || gotTokens.CachedInputTokens != 40 {
 		t.Fatalf("context usage must describe the latest main model call, not turn totals or subagents: %+v", gotTokens)

@@ -811,6 +811,12 @@ type WebSearchResult struct {
 }
 
 // TurnItem is the unified timeline item persisted on a thread projection.
+type TextEdit struct {
+	Path string `json:"path"`
+	Old  string `json:"old,omitempty"`
+	New  string `json:"new,omitempty"`
+}
+
 type TurnItem struct {
 	ID               TurnItemID        `json:"id"`
 	Type             TurnItemType      `json:"type"`
@@ -851,6 +857,7 @@ type TurnItem struct {
 	Additions   int                `json:"additions,omitempty"`
 	Deletions   int                `json:"deletions,omitempty"`
 	DiffStr     string             `json:"diffStr,omitempty"`
+	Edits       []TextEdit         `json:"edits,omitempty"`
 	FileChanges []FileChangeDetail `json:"fileChanges,omitempty"`
 	Pattern     string             `json:"pattern,omitempty"`
 	FileResults []FileSearchResult `json:"fileResults,omitempty"`

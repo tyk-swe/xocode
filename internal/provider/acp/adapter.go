@@ -2015,11 +2015,16 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		}
 	}
 
-	var diffParts []string
+	var edits []domain.TextEdit
 	for _, d := range st.Diffs {
-		if d.Path != "" {
-			diffParts = append(diffParts, fmt.Sprintf("--- %s\n+++ %s\n%s", d.Path, d.Path, d.NewText))
+		if d.Path == "" {
+			continue
 		}
+		edit := domain.TextEdit{Path: d.Path, New: d.NewText}
+		if d.OldText != nil {
+			edit.Old = *d.OldText
+		}
+		edits = append(edits, edit)
 	}
 
 	toolName := st.Name
@@ -2049,7 +2054,7 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		Output:      st.Output,
 		FileName:    fileName,
 		FileChanges: fileChanges,
-		DiffStr:     strings.Join(diffParts, "\n"),
+		Edits:       edits,
 		CompletedAt: completedAt,
 		UpdatedAt:   now,
 	}

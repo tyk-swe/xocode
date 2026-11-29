@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -291,6 +292,9 @@ type activeToolState struct {
 	command   string
 	fileName  string
 	pattern   string
+	edits     []domain.TextEdit
+	output    string
+	patch     string
 	settled   bool
 }
 
@@ -1422,12 +1426,15 @@ func (s *Session) handleUserMessage(msg *UserMessage) {
 	if turn == nil || turn.settled.Load() {
 		return
 	}
-	for _, blk := range msg.ContentBlocks() {
-		if blk.Type != "tool_result" || blk.ToolUseID == "" {
-			continue
-		}
-		output := ExtractToolResultText(blk.Content)
-		s.completeTool(turn, blk.ToolUseID, output, blk.IsError)
+	results := slices.DeleteFunc(msg.ContentBlocks(), func(blk ContentBlock) bool {
+		return blk.Type != "tool_result" || blk.ToolUseID == ""
+	})
+	patch := ""
+	if len(results) == 1 {
+		patch = msg.FilePatch()
+	}
+	for _, blk := range results {
+		s.completeTool(turn, blk.ToolUseID, ExtractToolResultText(blk.Content), patch, blk.IsError)
 	}
 }
 
@@ -2075,46 +2082,16 @@ func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolNam
 	if pat, ok := inputMap["pattern"].(string); ok && pat != "" {
 		state.pattern = pat
 	}
+	if edits := claudeEdits(toolName, rawInput); edits != nil {
+		state.edits = edits
+	}
 	stCopy := *state
 	s.mu.Unlock()
 
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	now := time.Now().UTC()
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem: &domain.TurnItem{
-			ID:               stCopy.itemID,
-			Type:             stCopy.itemType,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			NodeID:           &stCopy.nodeID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			NativeItemRef: &domain.ProviderRef{
-				Driver:   domain.DriverClaude,
-				NativeID: stCopy.nativeID,
-				Strength: domain.NativeRefStrong,
-			},
-			Ordinal:   stCopy.ordinal,
-			Status:    domain.TurnItemStatusRunning,
-			ToolName:  stCopy.toolName,
-			Command:   stCopy.command,
-			FileName:  stCopy.fileName,
-			Pattern:   stCopy.pattern,
-			Input:     stCopy.input,
-			StartedAt: &stCopy.startedAt,
-			UpdatedAt: now,
-		},
-	})
+	s.emit(toolItemEvent(turn, stCopy, domain.TurnItemStatusRunning, nil))
 }
 
-func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output string, isError bool) {
+func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output, patch string, isError bool) {
 	s.mu.Lock()
 	state, ok := turn.openTools[nativeToolID]
 	if !ok {
@@ -2129,6 +2106,11 @@ func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output strin
 		turn.openTools[nativeToolID] = state
 	}
 	state.settled = true
+	state.output = output
+	if patch != "" && state.itemType == domain.TurnItemFileChange {
+		state.patch = patch
+		state.edits = nil
+	}
 	stCopy := *state
 	s.mu.Unlock()
 
@@ -2137,41 +2119,7 @@ func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output strin
 	if isError {
 		status = domain.TurnItemStatusFailed
 	}
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem: &domain.TurnItem{
-			ID:               stCopy.itemID,
-			Type:             stCopy.itemType,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			NodeID:           &stCopy.nodeID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			NativeItemRef: &domain.ProviderRef{
-				Driver:   domain.DriverClaude,
-				NativeID: stCopy.nativeID,
-				Strength: domain.NativeRefStrong,
-			},
-			Ordinal:     stCopy.ordinal,
-			Status:      status,
-			ToolName:    stCopy.toolName,
-			Command:     stCopy.command,
-			FileName:    stCopy.fileName,
-			Pattern:     stCopy.pattern,
-			Input:       stCopy.input,
-			Output:      output,
-			StartedAt:   &stCopy.startedAt,
-			CompletedAt: &now,
-			UpdatedAt:   now,
-		},
-	})
+	s.emit(toolItemEvent(turn, stCopy, status, &now))
 }
 
 func (s *Session) settleOpenTools(turn *activeTurnState, terminalStatus domain.TurnItemStatus) {
@@ -2186,41 +2134,48 @@ func (s *Session) settleOpenTools(turn *activeTurnState, terminalStatus domain.T
 	s.mu.Unlock()
 
 	now := time.Now().UTC()
+	for _, st := range toSettle {
+		s.emit(toolItemEvent(turn, st, terminalStatus, &now))
+	}
+}
+
+func toolItemEvent(turn *activeTurnState, state activeToolState, status domain.TurnItemStatus, completedAt *time.Time) provider.ProviderEvent {
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
 	turnID := turn.providerTurnID
-	for _, st := range toSettle {
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
+	return provider.ProviderEvent{
+		Type:             provider.EventTurnItemUpdated,
+		ThreadID:         turn.input.ThreadID,
+		RunID:            &runID,
+		ProviderThreadID: &ptID,
+		ProviderTurnID:   &turnID,
+		TurnItem: &domain.TurnItem{
+			ID:               state.itemID,
+			Type:             state.itemType,
 			ThreadID:         turn.input.ThreadID,
 			RunID:            &runID,
+			NodeID:           &state.nodeID,
 			ProviderThreadID: &ptID,
 			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               st.itemID,
-				Type:             st.itemType,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverClaude,
-					NativeID: st.nativeID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     st.ordinal,
-				Status:      terminalStatus,
-				ToolName:    st.toolName,
-				Command:     st.command,
-				FileName:    st.fileName,
-				Pattern:     st.pattern,
-				Input:       st.input,
-				StartedAt:   &st.startedAt,
-				CompletedAt: &now,
-				UpdatedAt:   now,
+			NativeItemRef: &domain.ProviderRef{
+				Driver:   domain.DriverClaude,
+				NativeID: state.nativeID,
+				Strength: domain.NativeRefStrong,
 			},
-		})
+			Ordinal:     state.ordinal,
+			Status:      status,
+			ToolName:    state.toolName,
+			Command:     state.command,
+			FileName:    state.fileName,
+			Pattern:     state.pattern,
+			Input:       state.input,
+			Output:      state.output,
+			Edits:       state.edits,
+			DiffStr:     state.patch,
+			StartedAt:   &state.startedAt,
+			CompletedAt: completedAt,
+			UpdatedAt:   time.Now().UTC(),
+		},
 	}
 }
 
@@ -2413,6 +2368,36 @@ func turnItemTypeForClaudeTool(toolName string) domain.TurnItemType {
 		return domain.TurnItemWebSearch
 	default:
 		return domain.TurnItemDynamicTool
+	}
+}
+
+func claudeEdits(toolName string, rawInput json.RawMessage) []domain.TextEdit {
+	var in struct {
+		FilePath  string `json:"file_path"`
+		OldString string `json:"old_string"`
+		NewString string `json:"new_string"`
+		Content   string `json:"content"`
+		Edits     []struct {
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+		} `json:"edits"`
+	}
+	if json.Unmarshal(rawInput, &in) != nil || in.FilePath == "" {
+		return nil
+	}
+	switch toolName {
+	case "Edit":
+		return []domain.TextEdit{{Path: in.FilePath, Old: in.OldString, New: in.NewString}}
+	case "MultiEdit":
+		edits := make([]domain.TextEdit, 0, len(in.Edits))
+		for _, e := range in.Edits {
+			edits = append(edits, domain.TextEdit{Path: in.FilePath, Old: e.OldString, New: e.NewString})
+		}
+		return edits
+	case "Write":
+		return []domain.TextEdit{{Path: in.FilePath, New: in.Content}}
+	default:
+		return nil
 	}
 }
 

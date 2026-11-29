@@ -823,6 +823,18 @@ func runFakeACPAgent(scenario string) {
 						"status":        "in_progress",
 						"rawInput":      map[string]any{"command": "go test ./..."},
 					})
+					for _, update := range []string{"tool_call", "tool_call_update"} {
+						sendUpdate(req.SessionID, map[string]any{
+							"sessionUpdate": update,
+							"toolCallId":    "tc-edit",
+							"title":         "edit",
+							"kind":          "edit",
+							"status":        "completed",
+							"content": []map[string]any{
+								{"type": "diff", "path": "/repo/main.go", "oldText": "beta", "newText": "BETA"},
+							},
+						})
+					}
 					for id, kind := range map[string]string{"tc-read": "read", "tc-search": "search", "tc-fetch": "fetch"} {
 						sendUpdate(req.SessionID, map[string]any{
 							"sessionUpdate": "tool_call",
