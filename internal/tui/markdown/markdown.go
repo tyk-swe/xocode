@@ -1,12 +1,15 @@
-package tui
+package markdown
 
 import (
+	"image/color"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type tableAlign int
@@ -17,15 +20,54 @@ const (
 	tableAlignRight
 )
 
-func renderMarkdown(text string, maxWidth int) string {
-	return renderMarkdownWithTheme(text, maxWidth, DefaultTheme())
+type Renderer struct {
+	palette     ui.Palette
+	muted       lipgloss.Style
+	checked     lipgloss.Style
+	heading     lipgloss.Style
+	bold        lipgloss.Style
+	italic      lipgloss.Style
+	strike      lipgloss.Style
+	inlineCode  lipgloss.Style
+	linkText    lipgloss.Style
+	linkURL     lipgloss.Style
+	fileChip    lipgloss.Style
+	blockquote  lipgloss.Style
+	codeBlock   lipgloss.Style
+	codeLang    lipgloss.Style
+	tableHeader lipgloss.Style
+	border      lipgloss.Style
+	tableCell   lipgloss.Style
 }
 
-func renderMarkdownWithTheme(text string, maxWidth int, theme Theme) string {
-	return renderMarkdownBlocks(text, maxWidth, theme, nil)
+func New(palette ui.Palette) Renderer {
+	colored := func(c color.Color) lipgloss.Style { return lipgloss.NewStyle().Foreground(c) }
+	return Renderer{
+		palette:     palette,
+		muted:       colored(palette.Muted),
+		checked:     colored(palette.Success),
+		heading:     colored(palette.Markdown.Heading).Bold(true),
+		bold:        colored(palette.Markdown.Strong).Bold(true),
+		italic:      colored(palette.Markdown.Emphasis).Italic(true),
+		strike:      colored(palette.Muted).Strikethrough(true),
+		inlineCode:  colored(palette.Markdown.Code),
+		linkText:    colored(palette.Markdown.LinkText).Underline(true),
+		linkURL:     colored(palette.Markdown.Link),
+		fileChip:    colored(palette.Markdown.Code),
+		blockquote:  colored(palette.Markdown.Emphasis).Italic(true),
+		codeBlock:   colored(palette.Markdown.Text),
+		codeLang:    colored(palette.Muted).Bold(true),
+		tableHeader: colored(palette.Markdown.Heading).Bold(true),
+		border:      colored(palette.Border),
+		tableCell:   colored(palette.Markdown.Text),
+	}
 }
 
-func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *lipgloss.Style) string {
+func (r Renderer) Render(text string, width int) string {
+	return renderMarkdownBlocks(text, width, r, nil)
+}
+
+func renderMarkdownBlocks(text string, maxWidth int, md Renderer, proseStyle *lipgloss.Style) string {
 	if maxWidth <= 0 || strings.TrimSpace(text) == "" {
 		return ""
 	}
@@ -56,18 +98,18 @@ func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *li
 				codeLines = append(codeLines, rawLines[i])
 				i++
 			}
-			out = append(out, renderFencedCodeBlock(lang, codeLines, maxWidth, theme)...)
+			out = append(out, renderFencedCodeBlock(lang, codeLines, maxWidth, md)...)
 			continue
 		}
 
 		if isHorizontalRule(trimmed) {
-			out = append(out, theme.MdRule.Render(strings.Repeat("─", maxWidth)))
+			out = append(out, md.muted.Render(strings.Repeat("─", maxWidth)))
 			i++
 			continue
 		}
 
-		if level, headingText, ok := parseHeading(line); ok {
-			out = append(out, renderHeading(level, headingText, maxWidth, theme)...)
+		if _, headingText, ok := parseHeading(line); ok {
+			out = append(out, renderHeading(headingText, maxWidth, md)...)
 			i++
 			continue
 		}
@@ -78,7 +120,7 @@ func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *li
 				quoteLines = append(quoteLines, stripBlockquotePrefix(rawLines[i]))
 				i++
 			}
-			out = append(out, renderBlockquote(quoteLines, maxWidth, theme)...)
+			out = append(out, renderBlockquote(quoteLines, maxWidth, md)...)
 			continue
 		}
 
@@ -95,18 +137,18 @@ func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *li
 					bodyRows = append(bodyRows, splitTableRow(rawLines[i]))
 					i++
 				}
-				out = append(out, renderTable(headerCells, aligns, bodyRows, maxWidth, theme)...)
+				out = append(out, renderTable(headerCells, aligns, bodyRows, maxWidth, md)...)
 				continue
 			}
 		}
 
 		if item, ok := parseListItem(line); ok {
-			out = append(out, renderListItem(item, maxWidth, theme, proseStyle)...)
+			out = append(out, renderListItem(item, maxWidth, md, proseStyle)...)
 			i++
 			continue
 		}
 
-		out = append(out, renderParagraphLine(line, maxWidth, theme, proseStyle)...)
+		out = append(out, renderParagraphLine(line, maxWidth, md, proseStyle)...)
 		i++
 	}
 
@@ -116,7 +158,7 @@ func renderMarkdownBlocks(text string, maxWidth int, theme Theme, proseStyle *li
 	return strings.Join(out, "\n")
 }
 
-func wrapTextPreserveIndent(text string, width int) string {
+func Wrap(text string, width int) string {
 	if width <= 0 {
 		return ""
 	}
@@ -140,7 +182,7 @@ func wrapLinePreserveIndent(line string, width int) []string {
 	if body == "" {
 		return []string{""}
 	}
-	indentW := visualWidth(indent)
+	indentW := ansi.StringWidth(indent)
 	if indentW >= width {
 		if width >= 8 {
 			indent = strings.Repeat(" ", width/4)
@@ -151,14 +193,14 @@ func wrapLinePreserveIndent(line string, width int) []string {
 		}
 	}
 	avail := width - indentW
-	if visualWidth(body) <= avail {
+	if ansi.StringWidth(body) <= avail {
 		return []string{indent + body}
 	}
 	wrapped := wrapStyledLines(body, avail)
 	res := make([]string, 0, len(wrapped))
 	for _, wline := range wrapped {
 		full := indent + wline
-		if visualWidth(full) > width {
+		if ansi.StringWidth(full) > width {
 			full = clipHardToWidth(full, width)
 		}
 		res = append(res, full)
@@ -191,7 +233,7 @@ func wrapStyledLines(s string, width int) []string {
 	if s == "" {
 		return []string{""}
 	}
-	if !strings.Contains(s, "\n") && visualWidth(s) <= width {
+	if !strings.Contains(s, "\n") && ansi.StringWidth(s) <= width {
 		return []string{s}
 	}
 
@@ -279,7 +321,7 @@ func wrapStyledLines(s string, width int) []string {
 				flushLine()
 			}
 			line.WriteString(clipHardToWidth(cluster, width))
-			lineW = visualWidth(line.String())
+			lineW = ansi.StringWidth(line.String())
 			continue
 		}
 
@@ -315,7 +357,7 @@ func wrapStyledLines(s string, width int) []string {
 	balanced := rebalanceSGRLines(lines)
 	out := make([]string, 0, len(balanced))
 	for _, l := range balanced {
-		if visualWidth(l) > width {
+		if ansi.StringWidth(l) > width {
 			l = clipHardToWidth(l, width)
 		}
 		out = append(out, l)
@@ -327,7 +369,7 @@ func clipHardToWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	if visualWidth(s) <= width {
+	if ansi.StringWidth(s) <= width {
 		return s
 	}
 	return ansi.Truncate(s, width, "")
@@ -431,108 +473,51 @@ func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
 	return strings.TrimSpace(rest[count:]) == ""
 }
 
-func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, theme Theme) []string {
+func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, md Renderer) []string {
 	out := make([]string, 0, len(codeLines)+2)
 	if maxWidth < 4 {
 		for _, cl := range codeLines {
-			out = append(out, wrapStyledLines(theme.MdCodeBlock.Render(cl), maxWidth)...)
+			out = append(out, wrapStyledLines(md.codeBlock.Render(cl), maxWidth)...)
 		}
 		return out
 	}
 
 	barTarget := min(maxWidth, 40)
 	if lang != "" {
-		badge := theme.MdCodeLang.Render(" " + lang + " ")
-		prefix := theme.MdTableBorder.Render("╭─ ") + badge + " "
-		prefixW := visualWidth(prefix)
+		badge := md.codeLang.Render(" " + lang + " ")
+		prefix := md.border.Render("╭─ ") + badge + " "
+		prefixW := ansi.StringWidth(prefix)
 		if prefixW >= maxWidth {
-			out = append(out, truncateString(prefix, maxWidth))
+			out = append(out, truncate(prefix, maxWidth))
 		} else {
 			rem := max(barTarget-prefixW, 0)
 			if prefixW+rem > maxWidth {
 				rem = maxWidth - prefixW
 			}
-			out = append(out, prefix+theme.MdTableBorder.Render(strings.Repeat("─", rem)))
+			out = append(out, prefix+md.border.Render(strings.Repeat("─", rem)))
 		}
 	} else {
-		out = append(out, theme.MdTableBorder.Render("╭"+strings.Repeat("─", max(barTarget-1, 0))))
+		out = append(out, md.border.Render("╭"+strings.Repeat("─", max(barTarget-1, 0))))
 	}
 
-	gutter := theme.MdTableBorder.Render("│ ")
+	gutter := md.border.Render("│ ")
 	codeWidth := max(maxWidth-2, 1)
 	tabSize := 4
 	if codeWidth < 36 {
 		tabSize = 2
 	}
 
-	for _, cl := range codeLines {
-		expanded := strings.ReplaceAll(cl, "\t", strings.Repeat(" ", tabSize))
-		if expanded == "" {
-			out = append(out, gutter)
-			continue
-		}
-		wrapped := wrapPlainCodeLine(expanded, codeWidth)
-		for _, seg := range wrapped {
-			out = append(out, gutter+theme.MdCodeBlock.Render(seg))
+	source := strings.ReplaceAll(strings.Join(codeLines, "\n"), "\t", strings.Repeat(" ", tabSize))
+	if len(codeLines) > 0 {
+		for _, line := range md.palette.Highlight(source, lang) {
+			for _, row := range ui.Wrap(line, codeWidth) {
+				out = append(out, gutter+ui.Render(row, md.codeBlock))
+			}
 		}
 	}
 
-	out = append(out, theme.MdTableBorder.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
+	out = append(out, md.border.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
 	return out
-}
-
-func wrapPlainCodeLine(line string, width int) []string {
-	if width <= 0 {
-		return []string{""}
-	}
-	if visualWidth(line) <= width {
-		return []string{line}
-	}
-	indent, body := splitLeadingIndent(line, 2)
-	indentW := visualWidth(indent)
-	if indentW >= width/2 || body == "" {
-		return hardWrapPlain(line, width)
-	}
-	bodyLines := hardWrapPlain(body, width-indentW)
-	res := make([]string, len(bodyLines))
-	for i, bl := range bodyLines {
-		res[i] = indent + bl
-	}
-	return res
-}
-
-func hardWrapPlain(s string, width int) []string {
-	if width <= 0 {
-		return []string{""}
-	}
-	if s == "" {
-		return []string{""}
-	}
-	var lines []string
-	var cur strings.Builder
-	curW := 0
-	for len(s) > 0 {
-		cluster, w := ansi.FirstGraphemeCluster(s, ansi.GraphemeWidth)
-		if cluster == "" {
-			break
-		}
-		s = s[len(cluster):]
-		if curW > 0 && curW+w > width {
-			lines = append(lines, cur.String())
-			cur.Reset()
-			curW = 0
-		}
-		if w > width && curW == 0 {
-			lines = append(lines, clipHardToWidth(cluster, width))
-			continue
-		}
-		cur.WriteString(cluster)
-		curW += w
-	}
-	if cur.Len() > 0 || len(lines) == 0 {
-		lines = append(lines, cur.String())
-	}
-	return lines
 }
 
 func isHorizontalRule(trimmed string) bool {
@@ -585,15 +570,8 @@ func parseHeading(line string) (int, string, bool) {
 	return level, content, true
 }
 
-func renderHeading(level int, content string, maxWidth int, theme Theme) []string {
-	style := theme.MdH3
-	switch level {
-	case 1:
-		style = theme.MdH1
-	case 2:
-		style = theme.MdH2
-	}
-	rendered := renderInlineMarkdown(content, theme, &style)
+func renderHeading(content string, maxWidth int, md Renderer) []string {
+	rendered := renderInlineMarkdown(content, md, &md.heading)
 	return wrapStyledLines(rendered, maxWidth)
 }
 
@@ -620,14 +598,14 @@ func stripBlockquotePrefix(line string) string {
 	return rest
 }
 
-func renderBlockquote(quoteLines []string, maxWidth int, theme Theme) []string {
+func renderBlockquote(quoteLines []string, maxWidth int, md Renderer) []string {
 	if maxWidth <= 2 {
-		return wrapStyledLines(theme.MdBlockquote.Render(strings.Join(quoteLines, " ")), maxWidth)
+		return wrapStyledLines(md.blockquote.Render(strings.Join(quoteLines, " ")), maxWidth)
 	}
 	innerWidth := maxWidth - 2
-	quoteStyle := theme.MdBlockquote
-	inner := renderMarkdownBlocks(strings.Join(quoteLines, "\n"), innerWidth, theme, &quoteStyle)
-	bar := theme.MdTableBorder.Render("│ ")
+	quoteStyle := md.blockquote
+	inner := renderMarkdownBlocks(strings.Join(quoteLines, "\n"), innerWidth, md, &quoteStyle)
+	bar := md.border.Render("│ ")
 	if inner == "" {
 		return []string{bar}
 	}
@@ -689,22 +667,22 @@ func parseListItem(line string) (parsedListItem, bool) {
 	return parsedListItem{}, false
 }
 
-func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *lipgloss.Style) []string {
+func renderListItem(item parsedListItem, maxWidth int, md Renderer, proseStyle *lipgloss.Style) []string {
 	indent := item.indent
-	indentW := visualWidth(indent)
+	indentW := ansi.StringWidth(indent)
 
 	var rawMarker string
 	var styledMarker string
 	switch {
 	case item.ordered:
 		rawMarker = item.marker + " "
-		styledMarker = theme.Muted.Render(item.marker) + " "
+		styledMarker = md.muted.Render(item.marker) + " "
 	case item.task == 1:
 		rawMarker = "☐ "
-		styledMarker = theme.Subtle.Render("☐") + " "
+		styledMarker = md.muted.Render("☐") + " "
 	case item.task == 2:
 		rawMarker = "☑ "
-		styledMarker = theme.DiffAdd.Render("☑") + " "
+		styledMarker = md.checked.Render("☑") + " "
 	default:
 		depth := indentW / 2
 		bullet := "•"
@@ -716,13 +694,13 @@ func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *
 		}
 		rawMarker = bullet + " "
 		if depth == 0 {
-			styledMarker = theme.Muted.Render(bullet) + " "
+			styledMarker = md.muted.Render(bullet) + " "
 		} else {
-			styledMarker = theme.Subtle.Render(bullet) + " "
+			styledMarker = md.muted.Render(bullet) + " "
 		}
 	}
 
-	markerW := visualWidth(rawMarker)
+	markerW := ansi.StringWidth(rawMarker)
 	if indentW+markerW+1 >= maxWidth {
 		maxIndent := max(maxWidth-markerW-2, 0)
 		indent = strings.Repeat(" ", maxIndent)
@@ -731,7 +709,7 @@ func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *
 	prefixW := indentW + markerW
 	bodyWidth := max(maxWidth-prefixW, 1)
 
-	renderedBody := renderInlineMarkdown(item.body, theme, proseStyle)
+	renderedBody := renderInlineMarkdown(item.body, md, proseStyle)
 	wrapped := wrapStyledLines(renderedBody, bodyWidth)
 	hanging := strings.Repeat(" ", prefixW)
 
@@ -743,7 +721,7 @@ func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *
 		} else {
 			line = hanging + wline
 		}
-		if visualWidth(line) > maxWidth {
+		if ansi.StringWidth(line) > maxWidth {
 			line = clipHardToWidth(line, maxWidth)
 		}
 		out[i] = line
@@ -751,9 +729,9 @@ func renderListItem(item parsedListItem, maxWidth int, theme Theme, proseStyle *
 	return out
 }
 
-func renderParagraphLine(line string, maxWidth int, theme Theme, proseStyle *lipgloss.Style) []string {
+func renderParagraphLine(line string, maxWidth int, md Renderer, proseStyle *lipgloss.Style) []string {
 	indent, body := splitLeadingIndent(line, 2)
-	indentW := visualWidth(indent)
+	indentW := ansi.StringWidth(indent)
 	if indentW >= maxWidth {
 		if maxWidth >= 8 {
 			indent = strings.Repeat(" ", maxWidth/4)
@@ -764,12 +742,12 @@ func renderParagraphLine(line string, maxWidth int, theme Theme, proseStyle *lip
 		}
 	}
 	avail := max(maxWidth-indentW, 1)
-	rendered := renderInlineMarkdown(body, theme, proseStyle)
+	rendered := renderInlineMarkdown(body, md, proseStyle)
 	wrapped := wrapStyledLines(rendered, avail)
 	out := make([]string, len(wrapped))
 	for i, wline := range wrapped {
 		full := indent + wline
-		if visualWidth(full) > maxWidth {
+		if ansi.StringWidth(full) > maxWidth {
 			full = clipHardToWidth(full, maxWidth)
 		}
 		out[i] = full
@@ -843,7 +821,7 @@ func splitTableRow(line string) []string {
 	return cells
 }
 
-func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int, theme Theme) []string {
+func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int, md Renderer) []string {
 	cols := max(len(header), len(aligns))
 	for _, r := range rows {
 		if len(r) > cols {
@@ -857,7 +835,7 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 	sepOverhead := (cols - 1) * 3
 	avail := maxWidth - sepOverhead
 	if avail < cols*3 {
-		return renderCompactStackedTable(header, rows, maxWidth, theme)
+		return renderCompactStackedTable(header, rows, maxWidth, md)
 	}
 
 	padRow := func(r []string) []string {
@@ -866,28 +844,28 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 		return padded
 	}
 
-	headerStyle := theme.MdTableHeader
-	cellStyle := theme.MdTableCell
+	headerStyle := md.tableHeader
+	cellStyle := md.tableCell
 
 	styledHeader := make([]string, cols)
 	for c, val := range padRow(header) {
-		styledHeader[c] = renderInlineMarkdown(val, theme, &headerStyle)
+		styledHeader[c] = renderInlineMarkdown(val, md, &headerStyle)
 	}
 
 	styledRows := make([][]string, len(rows))
 	for ri, r := range rows {
 		sr := make([]string, cols)
 		for c, val := range padRow(r) {
-			sr[c] = renderInlineMarkdown(val, theme, &cellStyle)
+			sr[c] = renderInlineMarkdown(val, md, &cellStyle)
 		}
 		styledRows[ri] = sr
 	}
 
 	colW := make([]int, cols)
 	for c := range cols {
-		w := max(visualWidth(styledHeader[c]), 1)
+		w := max(ansi.StringWidth(styledHeader[c]), 1)
 		for _, sr := range styledRows {
-			if cw := visualWidth(sr[c]); cw > w {
+			if cw := ansi.StringWidth(sr[c]); cw > w {
 				w = cw
 			}
 		}
@@ -919,7 +897,7 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 		return tableAlignLeft
 	}
 
-	sep := theme.MdTableBorder.Render(" │ ")
+	sep := md.border.Render(" │ ")
 	renderStyledRow := func(cells []string) []string {
 		wrappedCols := make([][]string, cols)
 		height := 1
@@ -940,7 +918,7 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 				parts[c] = alignTableCell(seg, colW[c], colAlign(c))
 			}
 			rowLine := strings.Join(parts, sep)
-			if visualWidth(rowLine) > maxWidth {
+			if ansi.StringWidth(rowLine) > maxWidth {
 				rowLine = clipHardToWidth(rowLine, maxWidth)
 			}
 			lines[lineIdx] = rowLine
@@ -955,7 +933,7 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 	for c := range cols {
 		dividerParts[c] = strings.Repeat("─", colW[c])
 	}
-	out = append(out, theme.MdTableBorder.Render(strings.Join(dividerParts, "─┼─")))
+	out = append(out, md.border.Render(strings.Join(dividerParts, "─┼─")))
 
 	for _, sr := range styledRows {
 		out = append(out, renderStyledRow(sr)...)
@@ -963,21 +941,21 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 	return out
 }
 
-func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, theme Theme) []string {
+func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, md Renderer) []string {
 	out := make([]string, 0, len(rows)*max(len(header), 1))
-	headerStyle := theme.MdTableHeader
+	headerStyle := md.tableHeader
 	for ri, row := range rows {
 		if ri > 0 {
-			out = append(out, theme.MdRule.Render(strings.Repeat("─", min(maxWidth, 16))))
+			out = append(out, md.muted.Render(strings.Repeat("─", min(maxWidth, 16))))
 		}
 		for ci, val := range row {
 			label := ""
 			if ci < len(header) {
 				label = strings.TrimSpace(header[ci])
 			}
-			line := renderInlineMarkdown(val, theme, nil)
+			line := renderInlineMarkdown(val, md, nil)
 			if label != "" {
-				line = renderInlineMarkdown(label, theme, &headerStyle) + theme.Subtle.Render(": ") + line
+				line = renderInlineMarkdown(label, md, &headerStyle) + md.muted.Render(": ") + line
 			}
 			out = append(out, wrapStyledLines(line, maxWidth)...)
 		}
@@ -986,7 +964,7 @@ func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, t
 }
 
 func alignTableCell(s string, width int, align tableAlign) string {
-	w := visualWidth(s)
+	w := ansi.StringWidth(s)
 	if w >= width {
 		return clipHardToWidth(s, width)
 	}
@@ -1003,7 +981,7 @@ func alignTableCell(s string, width int, align tableAlign) string {
 	}
 }
 
-func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) string {
+func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) string {
 	if s == "" {
 		return ""
 	}
@@ -1014,7 +992,7 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if plain.Len() == 0 {
 			return
 		}
-		text := styleBareFilePaths(plain.String(), theme, baseStyle)
+		text := styleBareFilePaths(plain.String(), md, baseStyle)
 		out.WriteString(text)
 		plain.Reset()
 	}
@@ -1042,9 +1020,9 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 					inner = inner[1 : len(inner)-1]
 				}
 				if looksLikeFilePath(inner) {
-					out.WriteString(theme.MdFileChip.Render(inner))
+					out.WriteString(md.fileChip.Render(inner))
 				} else {
-					out.WriteString(theme.MdInlineCode.Render(inner))
+					out.WriteString(md.inlineCode.Render(inner))
 				}
 				i += ticks + closeIdx + ticks
 				continue
@@ -1056,13 +1034,13 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 				flushPlain()
 				switch {
 				case target == "" || target == label:
-					out.WriteString(theme.MdLinkText.Render(label))
+					out.WriteString(md.linkText.Render(label))
 				case looksLikeFilePath(target):
-					out.WriteString(theme.MdFileChip.Render(label))
+					out.WriteString(md.fileChip.Render(label))
 				default:
-					out.WriteString(theme.MdLinkText.Render(label))
+					out.WriteString(md.linkText.Render(label))
 					out.WriteString(" ")
-					out.WriteString(theme.MdLinkURL.Render("(" + target + ")"))
+					out.WriteString(md.linkURL.Render("(" + target + ")"))
 				}
 				i = nextIdx
 				continue
@@ -1072,8 +1050,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if strings.HasPrefix(s[i:], "***") {
 			if closeIdx := findClosingDelimiter(s, i+3, "***", false); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdBold.Italic(true)
-				out.WriteString(renderInlineMarkdown(s[i+3:closeIdx], theme, &style))
+				style := md.bold.Italic(true)
+				out.WriteString(renderInlineMarkdown(s[i+3:closeIdx], md, &style))
 				i = closeIdx + 3
 				continue
 			}
@@ -1082,8 +1060,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if strings.HasPrefix(s[i:], "**") {
 			if closeIdx := findClosingDelimiter(s, i+2, "**", false); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdBold
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], theme, &style))
+				style := md.bold
+				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
 				i = closeIdx + 2
 				continue
 			}
@@ -1092,8 +1070,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if strings.HasPrefix(s[i:], "__") && isWordBoundaryBefore(s, i) {
 			if closeIdx := findClosingDelimiter(s, i+2, "__", true); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdBold
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], theme, &style))
+				style := md.bold
+				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
 				i = closeIdx + 2
 				continue
 			}
@@ -1102,8 +1080,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if strings.HasPrefix(s[i:], "~~") {
 			if closeIdx := findClosingDelimiter(s, i+2, "~~", false); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdStrike
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], theme, &style))
+				style := md.strike
+				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
 				i = closeIdx + 2
 				continue
 			}
@@ -1112,8 +1090,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if ch == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' {
 			if closeIdx := findClosingSingle(s, i+1, '*', false); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdItalic
-				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], theme, &style))
+				style := md.italic
+				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], md, &style))
 				i = closeIdx + 1
 				continue
 			}
@@ -1122,8 +1100,8 @@ func renderInlineMarkdown(s string, theme Theme, baseStyle *lipgloss.Style) stri
 		if ch == '_' && isWordBoundaryBefore(s, i) && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '_' {
 			if closeIdx := findClosingSingle(s, i+1, '_', true); closeIdx >= 0 {
 				flushPlain()
-				style := theme.MdItalic
-				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], theme, &style))
+				style := md.italic
+				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], md, &style))
 				i = closeIdx + 1
 				continue
 			}
@@ -1248,7 +1226,7 @@ func isWordBoundaryAfter(s string, idx int) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
-func styleBareFilePaths(text string, theme Theme, baseStyle *lipgloss.Style) string {
+func styleBareFilePaths(text string, md Renderer, baseStyle *lipgloss.Style) string {
 	renderPlain := func(seg string) string {
 		if seg == "" {
 			return ""
@@ -1278,7 +1256,7 @@ func styleBareFilePaths(text string, theme Theme, baseStyle *lipgloss.Style) str
 		lead, core, trail := trimTokenPunctuation(tok)
 		if strings.Contains(core, "/") && looksLikeFilePath(core) {
 			out.WriteString(renderPlain(lead))
-			out.WriteString(theme.MdFileChip.Render(core))
+			out.WriteString(md.fileChip.Render(core))
 			out.WriteString(renderPlain(trail))
 			continue
 		}
@@ -1357,4 +1335,11 @@ func isLineRangeSuffix(s string) bool {
 		}
 	}
 	return true
+}
+
+func truncate(text string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(text, width, "…")
 }

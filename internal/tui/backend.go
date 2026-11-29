@@ -167,8 +167,13 @@ type modelConfig struct {
 	ctx            context.Context
 	initialProject domain.ProjectID
 	initialThread  domain.ThreadID
-	theme          Theme
-	hasTheme       bool
+	version        string
+}
+
+func WithVersion(version string) Option {
+	return func(c *modelConfig) {
+		c.version = version
+	}
 }
 
 // WithContext sets the base context used by backend calls.
@@ -191,13 +196,5 @@ func WithInitialProject(projectID domain.ProjectID) Option {
 func WithInitialThread(threadID domain.ThreadID) Option {
 	return func(c *modelConfig) {
 		c.initialThread = threadID
-	}
-}
-
-// WithTheme overrides the default dark terminal theme.
-func WithTheme(theme Theme) Option {
-	return func(c *modelConfig) {
-		c.theme = theme
-		c.hasTheme = true
 	}
 }

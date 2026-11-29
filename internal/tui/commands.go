@@ -1,0 +1,533 @@
+package tui
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+type intent func(Model) (Model, tea.Cmd)
+
+const helpKeyColumn = 24
+
+func (m Model) enabled(id keymap.ID) bool {
+	switch id {
+	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadFork,
+		keymap.RunStop, keymap.DiffOpen:
+		return m.activeThreadID != ""
+	case keymap.Rollback:
+		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
+	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
+		return len(m.queuedRuns()) > 0
+	case keymap.InputAlternate:
+		return m.activeRunInProgress()
+	case keymap.DraftWorktree:
+		return m.draftMode
+	case keymap.SidebarToggle:
+		return m.activeThreadID != "" && m.diff == nil
+	case keymap.SubagentsOpen:
+		return m.activeProj != nil && len(m.activeProj.Subagents) > 0
+	case keymap.WorkflowsOpen:
+		return m.activeProjectID() != ""
+	case keymap.ThreadUndo:
+		return m.canUndo() && m.composer.Empty()
+	default:
+		return true
+	}
+}
+
+func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
+	command, ok := keymap.ForKey(scope, key)
+	movesCursor := (key == "home" || key == "end") && m.composer.Value() != ""
+	if !ok || !m.enabled(command.ID) || movesCursor || key == "?" && !m.canOpenHelpWithQuestionMark() {
+		return "", false
+	}
+	return command.ID, true
+}
+
+func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
+	if sc.Name == "" {
+		return m.run(keymap.HelpOpen, sc)
+	}
+	command, ok := keymap.ForSlash(sc.Name)
+	if !ok {
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown command /%s (type /help)", sc.Name))
+	}
+	return m.run(command.ID, sc)
+}
+
+func (m Model) openCommands() (Model, tea.Cmd) {
+	var items []dialog.Item[intent]
+	for _, command := range keymap.Commands() {
+		if command.Hidden || !m.enabled(command.ID) {
+			continue
+		}
+		hint := cmp.Or(command.Shortcut(), command.Usage())
+		items = append(items, dialog.Item[intent]{
+			Category:  command.Category,
+			Title:     command.Title,
+			Hint:      hint,
+			Suggested: command.Suggested,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.run(command.ID, SlashCommand{})
+			},
+		})
+	}
+	commands, cmd := dialog.NewSelect(m.palette, "Commands", dialog.Medium, items)
+	return m.pushDialog(commands), cmd
+}
+
+func (m Model) openHelp() (Model, tea.Cmd) {
+	return m.pushDialog(dialog.NewText[intent](m.palette, "Help", dialog.Large, helpBody(m.palette))), nil
+}
+
+func helpBody(palette ui.Palette) func(width int) []string {
+	heading := lipgloss.NewStyle().Foreground(palette.Muted).Bold(true)
+	keys := lipgloss.NewStyle().Foreground(palette.Text)
+	description := lipgloss.NewStyle().Foreground(palette.Muted)
+	return func(width int) []string {
+		row := func(left, right string) string {
+			left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
+			return keys.Render(ansi.Truncate(left, width, "…")) +
+				description.Render(ansi.Truncate(right, max(width-lipgloss.Width(left), 0), "…"))
+		}
+		lines := []string{description.Render(ansi.Truncate("Press ctrl+p to search every command", width, "…"))}
+		commands := keymap.Commands()
+		for _, category := range []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp} {
+			lines = append(lines, "", heading.Render(category))
+			for _, command := range commands {
+				if command.Category != category {
+					continue
+				}
+				keys := command.Keys[:min(len(command.Keys), 2)]
+				if command.Leader != "" {
+					keys = []string{keymap.LeaderKey + " " + command.Leader}
+				}
+				left, right := strings.Join(keys, ", "), command.Title
+				switch {
+				case left == "":
+					left = command.Usage()
+				case command.Slash != "":
+					right += "  " + command.Usage()
+				}
+				if left != "" {
+					lines = append(lines, row(left, right))
+				}
+			}
+		}
+		for _, section := range paneHelp {
+			lines = append(lines, "", heading.Render(section.title))
+			for _, binding := range section.rows {
+				lines = append(lines, row(binding[0], binding[1]))
+			}
+		}
+		return lines
+	}
+}
+
+var paneHelp = []struct {
+	title string
+	rows  [][2]string
+}{
+	{title: "Transcript and context", rows: [][2]string{
+		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
+		{"←→, enter on a prompt", "Choose an answer and confirm it"},
+		{"n, p and ], [ in diff", "Move between files and hunks"},
+		{"d, r in diff", "Choose the source, roll back a turn"},
+	}},
+}
+
+func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
+	switch id {
+	case keymap.AppQuit:
+		m.Close()
+		return m, tea.Quit
+
+	case keymap.CommandsOpen:
+		return m.openCommands()
+
+	case keymap.HelpOpen:
+		return m.openHelp()
+
+	case keymap.ThreadNew:
+		return m.newThread(sc.Raw)
+
+	case keymap.ThreadWorktree:
+		switch args := strings.Fields(sc.Raw); len(args) {
+		case 0:
+			return m.openWorktree()
+		case 1:
+			return m.useWorktree(args[0], "")
+		case 2:
+			return m.useWorktree(args[0], args[1])
+		default:
+			return m, m.setToast(toastError, "Usage: /worktree [branch] [base]")
+		}
+
+	case keymap.DraftWorktree:
+		return m.toggleDraftWorktree()
+
+	case keymap.ThreadsOpen:
+		return m.openThreads()
+
+	case keymap.OpenProject:
+		return m.openOpen()
+
+	case keymap.ThreadUndo:
+		return m.undoThreadChange()
+
+	case keymap.ModeToggle:
+		return m.togglePlanMode()
+
+	case keymap.EffortOpen:
+		return m.setEffort(sc.Args)
+
+	case keymap.EffortCycle:
+		return m.cycleEffort()
+
+	case keymap.ScrollPageUp:
+		m.timeline = m.timeline.PageUp()
+		return m, nil
+
+	case keymap.ScrollPageDown:
+		m.timeline = m.timeline.PageDown()
+		return m, nil
+
+	case keymap.ScrollTop:
+		m.timeline = m.timeline.Top()
+		return m, nil
+
+	case keymap.ScrollBottom:
+		m.timeline = m.timeline.Bottom()
+		return m, nil
+
+	case keymap.SpeedSet:
+		return m.setFastMode(sc.Args)
+
+	case keymap.PermissionsOpen:
+		if len(sc.Args) > 0 {
+			return m.setMode(sc.Args)
+		}
+		return m.openPermissions()
+
+	case keymap.ModeSet:
+		return m.setMode(sc.Args)
+
+	case keymap.ModelsOpen:
+		if len(sc.Args) == 0 {
+			return m.openModels()
+		}
+		return m.selectProviderModel("", sc.Args[0])
+
+	case keymap.ProvidersOpen:
+		return m.setProvider(sc.Args)
+
+	case keymap.ModelsRefresh:
+		m.discoveringModels = true
+		return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
+
+	case keymap.StateRefresh:
+		m.discoveringModels = true
+		return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd(), m.discoverModelsCmd())
+
+	case keymap.ThreadRename:
+		if m.activeThreadID == "" || m.activeProj == nil {
+			return m, m.setToast(toastError, "No active thread to rename")
+		}
+		if sc.Raw != "" {
+			return m, m.renameThreadCmd(m.activeThreadID, sc.Raw)
+		}
+		return m.openRename(m.activeThreadID)
+
+	case keymap.ThreadPin:
+		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
+
+	case keymap.ThreadSettle:
+		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
+
+	case keymap.ThreadFork:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to fork")
+		}
+		return m, m.forkThreadCmd(ForkThreadInput{
+			SourceThreadID: m.activeThreadID,
+			SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+			Title:          sc.Raw,
+		}, "")
+
+	case keymap.DiffOpen:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread for diff")
+		}
+		if len(sc.Args) > 0 {
+			cp, ok := m.resolveCheckpointArg(sc.Args[0])
+			if !ok {
+				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
+			}
+			return m.showDiff(diffSource{kind: diffTurn, checkpoint: cp.ID})
+		}
+		if m.diff != nil {
+			return m.closeDiff(), nil
+		}
+		return m.showDiff(m.defaultDiffSource())
+
+	case keymap.Rollback:
+		if m.activeThreadID == "" || m.activeProj == nil || len(m.activeProj.Checkpoints) == 0 {
+			return m, m.setToast(toastError, "No checkpoints available to roll back")
+		}
+		if len(sc.Args) > 0 {
+			cp, ok := m.resolveCheckpointArg(sc.Args[0])
+			if !ok {
+				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
+			}
+			return m.openRollback(cp)
+		}
+		turns := keptRuns(m.activeProj)
+		if len(turns) == 0 {
+			return m, m.setToast(toastError, "No turns to revert")
+		}
+		return m.revertTurn(turns[len(turns)-1].Ordinal)
+
+	case keymap.TranscriptExpand:
+		m.timeline = m.timeline.ToggleAll()
+		return m, nil
+
+	case keymap.SidebarToggle:
+		m = m.toggleSidebar()
+		if dir := m.activeWorkspaceDir(); m.sidebarVisible() && dir != "" {
+			return m, m.loadGitStatusCmd(dir)
+		}
+		return m, nil
+
+	case keymap.SubagentsOpen:
+		return m.openSubagents()
+
+	case keymap.StatusOpen:
+		return m.openStatus()
+
+	case keymap.WorkflowsOpen:
+		return m.showWorkflows(sc.Args)
+
+	case keymap.RunStop:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		reason := sc.Raw
+		if reason == "" {
+			reason = "Stopped by user"
+		}
+		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
+			return m, m.interruptActiveRunCmd(reason)
+		}
+		return m, m.stopThreadCmd(m.activeThreadID, reason)
+
+	case keymap.RunSteer:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		if sc.Raw == "" {
+			return m, m.setToast(toastError, "Usage: /steer <instruction>")
+		}
+		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
+			return m, m.setToast(toastError, "Active provider does not support steering")
+		}
+		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchSteerActive)
+
+	case keymap.RunQueue:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		if sc.Raw == "" {
+			return m, m.setToast(toastError, "Usage: /queue <message>")
+		}
+		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchQueueAfterActive)
+
+	case keymap.QueuePromote:
+		return m.promoteOldestQueuedRun()
+
+	case keymap.QueueEdit:
+		return m.startEditLatestQueuedRun()
+
+	case keymap.QueueCancel:
+		return m.cancelLatestQueuedRun()
+
+	case keymap.InputStash:
+		next, notice := m.composer.Stash()
+		m = m.withComposer(next)
+		return m, m.setToast(toastInfo, notice)
+
+	case keymap.InputNewline:
+		return m.withComposer(m.composer.Newline()), nil
+
+	case keymap.InputAlternate:
+		draft := m.composer.Draft()
+		if draft.Empty() || !m.activeRunInProgress() {
+			return m, nil
+		}
+		mode := m.alternateFollowUpMode()
+		m = m.withComposer(m.composer.Record(draft).Reset())
+		return m.dispatchUserMessage(draft, mode)
+	}
+	return m, nil
+}
+
+func (m Model) setEffort(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openEffort()
+	}
+	effort := strings.ToLower(strings.TrimSpace(args[0]))
+	return m.updateModelOptions("Reasoning effort: "+effort, func(options map[string]any) {
+		applyEffortSlashOption(options, effort)
+	})
+}
+
+func (m Model) cycleEffort() (Model, tea.Cmd) {
+	providerID, selection, _, _ := m.currentSelectionSnapshot()
+	option, ok := m.reasoningOption(providerID, selection.Model)
+	if !ok {
+		return m, m.setToast(toastInfo, cmp.Or(selection.Model, "This model")+" has no reasoning effort setting")
+	}
+	current, ok := lookupOptionString(selection.Options, option)
+	if !ok {
+		current = defaultChoiceID(option.Choices)
+	}
+	at := slices.IndexFunc(option.Choices, func(choice provider.ModelOptionChoice) bool {
+		return strings.EqualFold(choice.ID, current)
+	})
+	next := option.Choices[(at+1)%len(option.Choices)].ID
+	return m.updateModelOptions("Reasoning effort: "+next, func(options map[string]any) {
+		delete(options, "effort")
+		delete(options, "reasoningEffort")
+		options[option.ID] = next
+	})
+}
+
+func (m Model) reasoningOption(providerID domain.ProviderInstanceID, modelID string) (provider.ModelOptionDescriptor, bool) {
+	instance := m.findProvider(providerID)
+	if instance == nil {
+		return provider.ModelOptionDescriptor{}, false
+	}
+	for _, model := range instance.Models {
+		if !modelMatchesExactly(model, modelID) {
+			continue
+		}
+		for _, option := range model.Options {
+			if isReasoningOption(option) && option.Kind == provider.ModelOptionSelect && len(option.Choices) > 0 {
+				return option, true
+			}
+		}
+	}
+	return provider.ModelOptionDescriptor{}, false
+}
+
+func (m Model) setFastMode(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openSpeed()
+	}
+	var fast bool
+	switch arg := strings.ToLower(args[0]); arg {
+	case "on", "true", "1", "fast":
+		fast = true
+	case "off", "false", "0", "standard":
+		fast = false
+	default:
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown speed %q (use on or off)", arg))
+	}
+	return m.updateModelOptions("Fast mode: "+yesNo(fast), func(options map[string]any) {
+		applyFastSlashOption(options, fast)
+	})
+}
+
+func (m Model) updateModelOptions(notice string, change func(map[string]any)) (Model, tea.Cmd) {
+	_, selection, _, _ := m.currentSelectionSnapshot()
+	options := make(map[string]any, len(selection.Options)+1)
+	maps.Copy(options, selection.Options)
+	change(options)
+	selection.Options = options
+	if m.draftMode || m.activeProj == nil {
+		m.draft.Options = options
+		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, options, m.draft.RuntimeMode)
+		m.recalculateLayout()
+		return m, m.setToast(toastSuccess, notice)
+	}
+	thread := m.activeProj.Thread
+	m.rememberSessionSelection(thread.ProviderInstanceID, selection.Model, options, thread.RuntimeMode)
+	return m, m.setModelSelectionCmd(m.activeThreadID, selection, notice)
+}
+
+func (m Model) setMode(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openMode()
+	}
+	arg := strings.ToLower(args[0])
+	if interaction := domain.InteractionMode(arg); interaction == domain.InteractionModeDefault || interaction == domain.InteractionModePlan {
+		return m.setInteraction(interaction)
+	}
+	mode := normalizeRuntimeModeArg(arg)
+	if !domain.ValidRuntimeMode(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, plan, default)", arg))
+	}
+	return m.setPermissions(mode)
+}
+
+func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
+	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", mode))
+	}
+	if m.draftMode || m.activeThreadID == "" {
+		m.draft.InteractionMode = mode
+		m.recalculateLayout()
+		return m, nil
+	}
+	return m, m.setInteractionModeCmd(m.activeThreadID, mode)
+}
+
+func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
+	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsRuntimeMode(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", mode))
+	}
+	if m.draftMode || m.activeThreadID == "" {
+		m.draft.RuntimeMode = mode
+		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, mode)
+		m.recalculateLayout()
+		return m, nil
+	}
+	thread := m.activeProj.Thread
+	m.rememberSessionSelection(thread.ProviderInstanceID, thread.ModelSelection.Model, thread.ModelSelection.Options, mode)
+	if mode == thread.RuntimeMode {
+		return m, nil
+	}
+	return m, m.setRuntimeModeCmd(m.activeThreadID, mode)
+}
+
+func (m Model) setProvider(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openModels()
+	}
+	instance := domain.ProviderInstanceID(args[0])
+	if len(m.providers) > 0 && m.findProvider(instance) == nil {
+		available := make([]string, 0, len(m.providers))
+		for _, p := range m.providers {
+			available = append(available, string(p.InstanceID))
+		}
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown provider %q (available: %s)", instance, strings.Join(available, ", ")))
+	}
+	modelID := ""
+	if len(args) > 1 {
+		modelID = args[1]
+	}
+	return m.selectProviderModel(instance, modelID)
+}

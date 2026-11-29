@@ -363,18 +363,19 @@ doneWaiting:
 	}
 
 	var sized tea.Model
-	sized, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	sized, _ = m.Update(tea.WindowSizeMsg{Width: 160, Height: 36})
 	m = sized.(tui.Model)
 	runBatch(initCmd)
 
 	if !m.IsDraftMode() || m.ActiveThreadID() != "" {
 		t.Fatal("expected Home on launch with a saved thread")
 	}
-	inbox, _ := m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
-	if !strings.Contains(ansi.Strip(inbox.View().Content), createdProj.Thread.Title) {
-		t.Fatal("created thread is missing from the inbox")
+	leader, _ := m.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
+	threads, _ := leader.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if !strings.Contains(ansi.Strip(threads.View().Content), createdProj.Thread.Title) {
+		t.Fatal("created thread is missing from the threads dialog")
 	}
-	selected, load := inbox.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	selected, load := threads.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = selected.(tui.Model)
 	runBatch(load)
 

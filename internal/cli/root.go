@@ -135,6 +135,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				tuiOpts = append(tuiOpts, tui.WithInitialProject(proj.ID))
 			}
 
+			tuiOpts = append(tuiOpts, tui.WithVersion(Version))
 			runner := st.cfg.tuiRunner
 			if runner == nil {
 				runner = tui.Run

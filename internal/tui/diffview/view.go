@@ -1,0 +1,278 @@
+package diffview
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+const (
+	listMinWidth = 100
+	listWidth    = 36
+	listGap      = 1
+)
+
+type View struct {
+	palette    ui.Palette
+	files      []File
+	width      int
+	height     int
+	selected   int
+	offset     int
+	single     bool
+	listHidden bool
+	body       []string
+	fileStarts []int
+	hunkStarts []int
+}
+
+func New(palette ui.Palette) View {
+	return View{palette: palette}
+}
+
+func (v View) WithFiles(files []File) View {
+	path := v.selectedPath()
+	v.files = files
+	v.selected = max(slices.IndexFunc(files, func(file File) bool { return file.Path == path }), 0)
+	return v.layout()
+}
+
+func (v View) Resize(width, height int) View {
+	if width == v.width && height == v.height {
+		return v
+	}
+	v.width, v.height = width, height
+	return v.layout()
+}
+
+func (v View) Totals() (files, added, removed int) {
+	for _, file := range v.files {
+		added += file.Added
+		removed += file.Removed
+	}
+	return len(v.files), added, removed
+}
+
+func (v View) Key(key string) (View, bool) {
+	switch key {
+	case "j", "down":
+		return v.Scroll(1), true
+	case "k", "up":
+		return v.Scroll(-1), true
+	case "pgdown":
+		return v.Scroll(v.height), true
+	case "pgup":
+		return v.Scroll(-v.height), true
+	case "ctrl+d":
+		return v.Scroll(v.height / 2), true
+	case "ctrl+u":
+		return v.Scroll(-v.height / 2), true
+	case "g", "home":
+		return v.Scroll(-len(v.body)), true
+	case "G", "end":
+		return v.Scroll(len(v.body)), true
+	case "n":
+		return v.selectFile(v.selected + 1), true
+	case "p":
+		return v.selectFile(v.selected - 1), true
+	case "]":
+		return v.nextHunk(), true
+	case "[":
+		return v.previousHunk(), true
+	case "s":
+		v.single = !v.single
+		return v.layout(), true
+	case "b":
+		v.listHidden = !v.listHidden
+		return v.layout(), true
+	default:
+		return v, false
+	}
+}
+
+func (v View) Scroll(delta int) View {
+	v.offset = v.clampOffset(v.offset + delta)
+	if !v.single {
+		for i, start := range v.fileStarts {
+			if start <= v.offset {
+				v.selected = i
+			}
+		}
+	}
+	return v
+}
+
+func (v View) Click(x, y int) View {
+	if x >= v.listColumns() || y < 0 || y >= v.height {
+		return v
+	}
+	if i := v.listStart() + y; i < len(v.files) {
+		return v.selectFile(i)
+	}
+	return v
+}
+
+func (v View) selectedPath() string {
+	if v.selected >= len(v.files) {
+		return ""
+	}
+	return v.files[v.selected].Path
+}
+
+func (v View) selectFile(i int) View {
+	if len(v.files) == 0 {
+		return v
+	}
+	v.selected = min(max(i, 0), len(v.files)-1)
+	if v.single {
+		v.offset = 0
+		return v.layout()
+	}
+	v.offset = v.clampOffset(v.fileStarts[v.selected])
+	return v
+}
+
+func (v View) nextHunk() View {
+	for _, start := range v.hunkStarts {
+		if start > v.offset && v.clampOffset(start) > v.offset {
+			return v.Scroll(start - v.offset)
+		}
+	}
+	return v
+}
+
+func (v View) previousHunk() View {
+	for _, start := range slices.Backward(v.hunkStarts) {
+		if start < v.offset {
+			return v.Scroll(start - v.offset)
+		}
+	}
+	return v
+}
+
+func (v View) clampOffset(offset int) int {
+	return min(max(offset, 0), max(len(v.body)-v.height, 0))
+}
+
+func (v View) listColumns() int {
+	if v.width < listMinWidth || v.listHidden {
+		return 0
+	}
+	return listWidth
+}
+
+func (v View) bodyWidth() int {
+	if columns := v.listColumns(); columns > 0 {
+		return max(v.width-columns-listGap, 1)
+	}
+	return max(v.width, 1)
+}
+
+func (v View) layout() View {
+	var body []string
+	var fileStarts, hunkStarts []int
+	width := v.bodyWidth()
+	for i, file := range v.files {
+		if v.single && i != v.selected {
+			fileStarts = append(fileStarts, 0)
+			continue
+		}
+		if len(body) > 0 {
+			body = append(body, "")
+		}
+		start := len(body)
+		fileStarts = append(fileStarts, start)
+		body = append(body, v.fileHeader(file, width))
+		lines, hunks := Hunks(v.palette, file, width)
+		for _, hunk := range hunks {
+			hunkStarts = append(hunkStarts, start+1+hunk)
+		}
+		body = append(body, lines...)
+	}
+	v.body, v.fileStarts, v.hunkStarts = body, fileStarts, hunkStarts
+	v.offset = v.clampOffset(v.offset)
+	return v
+}
+
+func (v View) fileHeader(file File, width int) string {
+	title := file.Path
+	if file.PreviousPath != "" {
+		title = file.PreviousPath + " -> " + file.Path
+	}
+	header := " " + v.statusMark(file.Status, lipgloss.NewStyle()) + " " +
+		lipgloss.NewStyle().Foreground(v.palette.Text).Bold(true).Render(ui.Sanitize(title)) +
+		"  " + v.counts(file, lipgloss.NewStyle())
+	return ansi.Truncate(header, width, "…")
+}
+
+func (v View) statusMark(status checkpoint.FileChangeStatus, base lipgloss.Style) string {
+	letter, color := "M", v.palette.Warning
+	switch status {
+	case checkpoint.FileAdded:
+		letter, color = "A", v.palette.Success
+	case checkpoint.FileDeleted:
+		letter, color = "D", v.palette.Error
+	case checkpoint.FileRenamed:
+		letter = "R"
+	case checkpoint.FileCopied:
+		letter = "C"
+	}
+	return base.Foreground(color).Render(letter)
+}
+
+func (v View) counts(file File, base lipgloss.Style) string {
+	var parts []string
+	if file.Added > 0 {
+		parts = append(parts, base.Foreground(v.palette.Diff.Added).Render(fmt.Sprintf("+%d", file.Added)))
+	}
+	if file.Removed > 0 {
+		parts = append(parts, base.Foreground(v.palette.Diff.Removed).Render(fmt.Sprintf("-%d", file.Removed)))
+	}
+	return strings.Join(parts, base.Render(" "))
+}
+
+func (v View) listStart() int {
+	return min(max(v.selected-v.height/2, 0), max(len(v.files)-v.height, 0))
+}
+
+func (v View) listRow(i int) string {
+	base := lipgloss.NewStyle().Background(v.palette.Panel)
+	if i == v.selected {
+		base = base.Background(v.palette.Selected)
+	}
+	if i >= len(v.files) {
+		return lipgloss.NewStyle().Background(v.palette.Panel).Render(strings.Repeat(" ", listWidth))
+	}
+	file := v.files[i]
+	counts := v.counts(file, base)
+	room := max(listWidth-ansi.StringWidth(counts)-5, 1)
+	name := ui.Sanitize(file.Path)
+	if overflow := ansi.StringWidth(name) - room; overflow > 0 {
+		name = ansi.TruncateLeft(name, overflow+1, "…")
+	}
+	gap := strings.Repeat(" ", max(room-ansi.StringWidth(name), 0)+1)
+	return base.Render(" ") + v.statusMark(file.Status, base) + base.Render(" ") +
+		base.Foreground(v.palette.Text).Render(name) + base.Render(gap) + counts + base.Render(" ")
+}
+
+func (v View) Render() string {
+	rows := make([]string, max(v.height, 0))
+	width := v.bodyWidth()
+	for y := range rows {
+		line := ""
+		if i := v.offset + y; i < len(v.body) {
+			line = v.body[i]
+		}
+		if v.listColumns() > 0 {
+			line = v.listRow(v.listStart()+y) + strings.Repeat(" ", listGap) + ansi.Truncate(line, width, "")
+		}
+		rows[y] = line
+	}
+	return strings.Join(rows, "\n")
+}

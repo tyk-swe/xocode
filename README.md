@@ -16,10 +16,12 @@
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
 - **Terminal workspace**
-  - A centered Home prompt starts a thread in the selected project. The searchable inbox groups threads by status or project. It shows pending requests and supports pinning, settling, and renaming threads.
-  - Keyboard-first **Unified Model, Provider, Effort, Speed, and Permissions Picker** (`Ctrl+O` / `Alt+M`) with a vertical provider list, live search, mouse support, dynamic capability-driven effort and speed options, and honest 4-mode permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`).
-  - Clean timeline with foldable work groups, inline turn diff summaries, proposed plan cards, `1`-`9` quick answers for agent questions, prompt history recall, prompt stashing, and queued-run controls (promote to steer, edit, or cancel).
-  - Multi-source Diff view (`Ctrl+D`) covering turn checkpoints, uncommitted changes, branch diffs against base, and recent commits alongside a lightweight Thread Details and Git status inspector.
+  - A layout adapted from [OpenCode](https://github.com/anomalyco/opencode), without tabs. Home is the draft for a new thread, and a searchable dialog switches between threads grouped by date or project, where you can pin, settle, archive, rename, and delete them.
+  - The transcript folds file reads and searches into one row, shows file edits as syntax highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.
+  - A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns and opens over it on narrower ones.
+  - Approvals, agent questions, and ready plans take the place of the composer until you answer them. The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
+  - A full screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits.
+  - Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
 - **Hidden-Ref Git Checkpoints & Worktrees**
   - Captures workspace snapshots into `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE` without mutating your Git index, stash, or branches.
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
@@ -75,7 +77,7 @@ Global flags available on every command:
 xocode [path]
 ```
 
-Opens Home and selects `[path]` or the current Git repository or registered project. Send a prompt to create a thread, or press `Ctrl+B` to open a saved conversation. At 108 columns and wider, thread context docks beside the transcript. On smaller terminals, choose **Open Thread Context** from the command palette.
+Opens Home for `[path]`, or for the current Git repository or registered project. Send a prompt to create a thread, press `Ctrl+X` then `L` to open a saved one, or press `Ctrl+P` to search every command.
 
 ### Projects
 
@@ -147,46 +149,75 @@ xocode version
 
 ### Keybindings
 
+`Ctrl+X` is the leader key. Press it, let go, then press the second key within two seconds. Dialogs, prompts, and most labels also respond to the mouse.
+
 | Keybinding | Action |
 | --- | --- |
-| `Ctrl+K` / `Ctrl+P` | Open fuzzy command palette |
-| `Ctrl+O` / `Alt+M` | Open Unified Model, Provider, Effort, Speed, and Permissions picker (`Ctrl+Shift+M` also supported) |
-| `Alt+E` | Open picker focused on Reasoning Effort |
-| `Alt+A` | Open picker focused on Permissions |
-| `Ctrl+N` | Start a new thread |
-| `Ctrl+B` | Open the inbox. Press `/` to filter, `Enter` to open, or `Esc` to return |
-| `Ctrl+D` | Toggle multi-source Diff panel (Turn / Uncommitted / Branch / Commits) |
-| `1` through `4` with context focused | Open Changes, Context, Subagents, or Workflows |
-| `Ctrl+E` | Expand or collapse folded work groups and tool-call outputs |
-| `Ctrl+A` | Focus pending approval or structured question card (`1`-`9` quick answers) |
-| `Ctrl+S` | Stash or restore composer draft |
-| `Alt+Up` | Pull latest queued message into the composer for editing |
-| `Tab` / `Shift+Tab` | Move focus or complete a composer suggestion. Shift+Tab toggles Plan in the composer |
-| `Enter` / `Alt+Enter` | Send a prompt / use the alternate queue or steer action while running |
-| `Ctrl+J` | Insert a newline |
-| `Ctrl+C` / `Ctrl+Q` | Interrupt active run / Quit |
-| `?` | Toggle help overlay |
+| `Ctrl+P` | Search every command |
+| `Ctrl+O` | Open a thread or project |
+| `Ctrl+X` `N` | Start a new thread |
+| `Ctrl+X` `L` | Switch thread |
+| `Ctrl+X` `M` | Switch model |
+| `Ctrl+X` `A` | Switch mode |
+| `Ctrl+X` `P` | Change permissions |
+| `Ctrl+X` `B` | Toggle the sidebar |
+| `Ctrl+X` `D` | View the diff |
+| `Ctrl+X` `S` | View provider and workspace status |
+| `Ctrl+X` `E` | Expand or collapse tool output |
+| `Ctrl+X` `U` | Undo the last turn |
+| `Ctrl+X` `Q` | Quit |
+| `Shift+Tab` | Toggle between Build and Plan mode |
+| `Ctrl+T` | Cycle reasoning effort |
+| `Ctrl+R` | Rename the thread |
+| `Ctrl+Z` | With an empty prompt, undo the last pin, settle, or archive change |
+| `Enter` | Send the prompt |
+| `Ctrl+X` `Enter` | While a run is active, use the other follow-up action (steer or queue) |
+| `Ctrl+J`, `Alt+Enter`, `Shift+Enter`, `Ctrl+Enter` | Insert a newline (the last two need a terminal with extended keys) |
+| `Esc` `Esc` | Interrupt the active run |
+| `Ctrl+C` | Clear the prompt, then interrupt the run, then quit once idle |
+| `Up` / `Down` | Recall earlier prompts |
+| `Ctrl+S` | Stash or restore the prompt |
+| `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
+| `PgUp` / `PgDn` | Scroll the transcript |
+| `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
+| `?` | With an empty prompt, show help |
+
+### Dialog, Prompt, and Diff Keys
+
+| Where | Keys |
+| --- | --- |
+| Threads | `Ctrl+F` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Ctrl+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
+| Models | `Ctrl+T` effort, `Ctrl+L` show legacy models, `Ctrl+R` refresh |
+| Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
+| Diff viewer | `J` / `K` scroll, `N` / `P` file, `]` / `[` hunk, `S` single file, `B` file list, `D` source, `R` roll back a turn, `Q` or `Esc` close |
 
 ### Composer Slash Commands
 
 | Slash Command | Description |
 | --- | --- |
-| `/new [title]` | Open new thread flow (or create with title) |
-| `/mode [runtime\|interaction]` | Open permissions picker or switch runtime permission mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`) or interaction mode (`default`, `plan`) |
-| `/model [model-id]` | Open the Unified Model Picker or switch model directly on the active thread |
-| `/provider [instance] [model]` | Open provider picker or switch provider mid-thread (native or portable context handoff) |
-| `/rename <title>` | Rename the active thread |
-| `/pin` / `/settle` | Pin or settle the active thread in the inbox |
-| `/fork [title]` | Fork active thread from latest stable point |
-| `/rollback [checkpoint-id\|ordinal]` | Open coordinated conversation + workspace rollback dialog |
-| `/diff [checkpoint-id\|ordinal]` | Open diff viewer for turn changes, uncommitted edits, branch diff, or commits |
-| `/worktree [branch]` | Create a new thread with Git worktree isolation enabled |
-| `/stop [reason]` | Interrupt active run or stop thread |
-| `/steer <instruction>` | Steer an actively running turn mid-flight |
-| `/queue <message>` | Explicitly queue a follow-up turn after the active run |
-| `/workflow [resume\|list]` | Open Workflows or resume a workflow |
-| `/help` | Show shortcuts and slash commands |
-| `/quit` | Exit xocode |
+| `/new [title]` | Start a new thread, optionally with a title |
+| `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
+| `/threads`, `/sessions` | Switch thread |
+| `/open` | Open a thread or project |
+| `/rename [title]` | Rename the thread |
+| `/pin`, `/settle` | Pin or settle the thread |
+| `/fork [title]` | Fork the thread from its latest stable point |
+| `/models [model-id]` | Pick a model, or switch to the one you name |
+| `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
+| `/effort [level]` | Change reasoning effort |
+| `/speed [on\|off]`, `/fast` | Change speed |
+| `/permissions` | Change permissions |
+| `/mode [mode]` | Switch mode, or set `supervised`, `auto-edits`, `auto`, `full`, `plan`, or `default` |
+| `/plan` | Toggle Plan mode |
+| `/diff [checkpoint-id\|ordinal]` | View the diff |
+| `/undo [checkpoint-id\|ordinal]` | Undo the last turn, or roll back to a checkpoint |
+| `/status` | View provider and workspace status |
+| `/workflows [resume\|list]` | Open workflows or resume one |
+| `/stop [reason]` | Interrupt the run or stop the thread |
+| `/steer <instruction>` | Steer the running turn |
+| `/queue <message>` | Queue a follow-up after the running turn |
+| `/help` | Show shortcuts and commands |
+| `/quit`, `/exit` | Quit xocode |
 
 ## Configuration & Custom ACP Agents
 
@@ -296,7 +327,7 @@ xocode workflow answer <run-id> <ask-id> --choice approve --resume
 cmd/xocode/main.go          Thin binary entrypoint with SIGINT/SIGTERM handling
 internal/app/               Embedded runtime wiring, OrchestratorAgentRunner, TUIBackend, Doctor
 internal/cli/               Cobra command tree and human/JSON formatters
-internal/tui/               Bubble Tea Home, conversation, inbox, and context views
+internal/tui/               Bubble Tea terminal UI: transcript, composer, dialogs, prompts, diff viewer
 internal/orchestrator/      Pure V2 command policy, EventSink, per-thread EffectWorker, Crash Recovery
 internal/store/             Pure-Go SQLite WAL storage (events, projections, receipts, outbox, workflows)
 internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/...), diffs, rollback, worktrees

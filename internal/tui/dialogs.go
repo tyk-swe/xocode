@@ -1,0 +1,114 @@
+package tui
+
+import (
+	"slices"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
+)
+
+func (m Model) screenSize() dialog.Size {
+	return dialog.Size{Width: m.width, Height: m.height}
+}
+
+func (m Model) pushDialog(d dialog.Dialog[intent]) Model {
+	m.dialogs = append(slices.Clip(m.dialogs), d)
+	return m
+}
+
+func (m Model) popDialog() Model {
+	if len(m.dialogs) > 0 {
+		m.dialogs = slices.Clip(m.dialogs[:len(m.dialogs)-1])
+	}
+	return m
+}
+
+type listSource struct {
+	items func(Model) []dialog.Item[intent]
+	typed func(Model, string) []dialog.Item[intent]
+	note  func(Model) string
+}
+
+type listDialog struct {
+	dialog.Select[intent]
+	source listSource
+}
+
+func (l listDialog) sync(m Model) listDialog {
+	m.dialogs = nil
+	if typed := l.source.typed; typed != nil {
+		l.Select = l.WithQueryItems(func(query string) []dialog.Item[intent] { return typed(m, query) })
+	}
+	if note := l.source.note; note != nil {
+		l.Select = l.WithNote(note(m))
+	}
+	l.Select = l.WithItems(l.source.items(m))
+	return l
+}
+
+func (l listDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
+	next, cmd, result := l.Select.Update(msg, screen)
+	if updated, ok := next.(dialog.Select[intent]); ok {
+		l.Select = updated
+	}
+	return l, cmd, result
+}
+
+func (m Model) openList(title string, width int, source listSource, actions ...dialog.Action[intent]) (Model, tea.Cmd) {
+	list, cmd := dialog.NewSelect(m.palette, title, width, source.items(m), actions...)
+	return m.pushDialog(listDialog{Select: list, source: source}.sync(m)), cmd
+}
+
+type textDialog struct {
+	dialog.Text[intent]
+	body func(Model, int) []string
+}
+
+func (t textDialog) sync(m Model) textDialog {
+	m.dialogs = nil
+	body := t.body
+	t.Text = t.WithBody(func(width int) []string { return body(m, width) })
+	return t
+}
+
+func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
+	next, cmd, result := t.Text.Update(msg, screen)
+	if updated, ok := next.(dialog.Text[intent]); ok {
+		t.Text = updated
+	}
+	return t, cmd, result
+}
+
+func (m Model) openText(title string, width int, body func(Model, int) []string) Model {
+	text := dialog.NewText[intent](m.palette, title, width, nil)
+	return m.pushDialog(textDialog{Text: text, body: body}.sync(m))
+}
+
+func (m Model) refreshDialogs() Model {
+	dialogs := slices.Clone(m.dialogs)
+	for i, d := range dialogs {
+		switch d := d.(type) {
+		case listDialog:
+			dialogs[i] = d.sync(m)
+		case textDialog:
+			dialogs[i] = d.sync(m)
+		}
+	}
+	m.dialogs = dialogs
+	return m
+}
+
+func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
+	top := len(m.dialogs) - 1
+	next, cmd, result := m.dialogs[top].Update(msg, m.screenSize())
+	m.dialogs = slices.Clip(m.dialogs[:top])
+	if !result.Close {
+		m = m.pushDialog(next)
+	}
+	if !result.Chosen {
+		return m, cmd
+	}
+	m, chosen := result.Intent(m)
+	return m, tea.Batch(cmd, chosen)
+}

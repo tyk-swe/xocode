@@ -1,9 +1,9 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -21,32 +21,6 @@ type paneRect struct {
 
 func (r paneRect) contains(px, py int) bool {
 	return r.w > 0 && r.h > 0 && px >= r.x && px < r.x+r.w && py >= r.y && py < r.y+r.h
-}
-
-type draftState struct {
-	ProjectID       domain.ProjectID
-	ProviderID      domain.ProviderInstanceID
-	Model           string
-	Options         map[string]any
-	RuntimeMode     domain.RuntimeMode
-	InteractionMode domain.InteractionMode
-	UseWorktree     bool
-	Branch          string
-	BaseRef         string
-}
-
-type sessionModelSelection struct {
-	ProviderID  domain.ProviderInstanceID
-	Model       string
-	Options     map[string]any
-	RuntimeMode domain.RuntimeMode
-}
-
-type sidebarUndoAction struct {
-	kind      string
-	threadID  domain.ThreadID
-	prevValue bool
-	expiresAt time.Time
 }
 
 type (
@@ -69,8 +43,14 @@ type (
 	threadCreatedMsg struct {
 		projection domain.ThreadProjection
 		err        error
+		lost       restore
+	}
+	threadDeletedMsg struct {
+		threadID domain.ThreadID
+		err      error
 	}
 	threadForkedMsg struct {
+		prompt     string
 		projection domain.ThreadProjection
 		err        error
 	}
@@ -78,14 +58,22 @@ type (
 		projection domain.ThreadProjection
 		notice     string
 		err        error
+		lost       restore
+	}
+	modifiedFilesMsg struct {
+		threadID domain.ThreadID
+		revision string
+		files    []checkpoint.FileDiffStat
+		err      error
 	}
 	workflowsLoadedMsg struct {
+		projectID domain.ProjectID
 		workflows []WorkflowOverview
 		err       error
 	}
 	diffLoadedMsg struct {
 		threadID domain.ThreadID
-		source   diffSourceMode
+		source   diffSource
 		diff     *checkpoint.DiffResult
 		err      error
 	}
@@ -103,9 +91,7 @@ type (
 		notice string
 		err    error
 		reload bool
-	}
-	toastDismissMsg struct {
-		id int
+		lost   restore
 	}
 	subscribedMsg struct {
 		ch    <-chan Event
@@ -162,21 +148,21 @@ func (m Model) markThreadReadCmd(threadID domain.ThreadID) tea.Cmd {
 	}
 }
 
-func (m Model) createThreadCmd(input CreateThreadInput) tea.Cmd {
+func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, err: err}
+		return threadCreatedMsg{projection: proj, err: err, lost: lost}
 	}
 }
 
-func (m Model) forkThreadCmd(input ForkThreadInput) tea.Cmd {
+func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.ForkThread(ctx, input)
-		return threadForkedMsg{projection: proj, err: err}
+		return threadForkedMsg{projection: proj, prompt: prompt, err: err}
 	}
 }
 
@@ -225,26 +211,15 @@ func (m Model) deleteThreadCmd(threadID domain.ThreadID) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.DeleteThread(ctx, threadID)
-		return actionResultMsg{notice: "Thread deleted", err: err, reload: true}
+		return threadDeletedMsg{threadID: threadID, err: backend.DeleteThread(ctx, threadID)}
 	}
 }
 
-func (m Model) sendMessageCmd(input SendMessageInput) tea.Cmd {
+func (m Model) sendMessageCmd(input SendMessageInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SendMessage(ctx, input)
-		notice := ""
-		if err == nil {
-			switch input.DispatchMode {
-			case domain.DispatchQueueAfterActive:
-				notice = "Message queued"
-			case domain.DispatchSteerActive:
-				notice = "Steer sent to active run"
-			}
-		}
-		return actionResultMsg{notice: notice, err: err, reload: false}
+		return actionResultMsg{err: backend.SendMessage(ctx, input), lost: lost}
 	}
 }
 
@@ -257,12 +232,12 @@ func (m Model) cancelQueuedRunCmd(threadID domain.ThreadID, runID domain.RunID) 
 	}
 }
 
-func (m Model) editQueuedRunCmd(input EditQueuedRunInput) tea.Cmd {
+func (m Model) editQueuedRunCmd(input EditQueuedRunInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.EditQueuedRun(ctx, input)
-		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err}
+		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: lost}
 	}
 }
 
@@ -306,8 +281,7 @@ func (m Model) setRuntimeModeCmd(threadID domain.ThreadID, mode domain.RuntimeMo
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SetRuntimeMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Permissions set to %s", permissionSpecForMode(mode).label), err: err, reload: true}
+		return actionResultMsg{err: backend.SetRuntimeMode(ctx, threadID, mode), reload: true}
 	}
 }
 
@@ -315,26 +289,27 @@ func (m Model) setInteractionModeCmd(threadID domain.ThreadID, mode domain.Inter
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.SetInteractionMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Interaction mode set to %s", mode), err: err, reload: true}
+		return actionResultMsg{err: backend.SetInteractionMode(ctx, threadID, mode), reload: true}
 	}
 }
 
-func (m Model) implementPlanCmd(threadID domain.ThreadID, leavePlanMode bool, prompt string) tea.Cmd {
+func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		if leavePlanMode {
-			if err := backend.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault); err != nil {
-				return actionResultMsg{err: err, reload: true}
-			}
+		err := backend.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault)
+		if err != nil {
+			return actionResultMsg{err: err, lost: restore{plan: plan}}
 		}
-		err := backend.SendMessage(ctx, SendMessageInput{
+		sendErr := backend.SendMessage(ctx, SendMessageInput{
 			ThreadID:     threadID,
 			Text:         prompt,
 			DispatchMode: domain.DispatchStartImmediately,
 		})
-		return actionResultMsg{err: err, reload: true}
+		if sendErr != nil {
+			sendErr = errors.Join(sendErr, backend.SetInteractionMode(ctx, threadID, domain.InteractionModePlan))
+		}
+		return actionResultMsg{err: sendErr, reload: true, lost: restore{plan: plan}}
 	}
 }
 
@@ -352,82 +327,57 @@ func applyFastSlashOption(opts map[string]any, fast bool) {
 	opts["fastMode"] = fast
 }
 
-func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
+func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, notice string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		err := backend.SetModelSelection(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Model set to %s", sel.Model), err: err, reload: true}
+		return actionResultMsg{notice: notice, err: err, reload: true}
 	}
 }
 
-func (m Model) switchProviderCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
+func withNotice(cmd tea.Cmd, notice string) tea.Cmd {
+	if notice == "" {
+		return cmd
+	}
 	return func() tea.Msg {
-		err := backend.SwitchProvider(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Switched provider to %s", sel.InstanceID), err: err, reload: true}
+		msg := cmd()
+		if result, ok := msg.(actionResultMsg); ok && result.err == nil {
+			result.notice = notice
+			return result
+		}
+		return msg
 	}
 }
 
-func (m Model) applyModelPickerCmd(
-	threadID domain.ThreadID,
-	sel domain.ModelSelection,
-	switchProvider bool,
-	changeRuntimeMode bool,
-	runtimeMode domain.RuntimeMode,
-	runtimeModeBeforeSwitch bool,
-) tea.Cmd {
+func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, switchProvider bool, mode domain.RuntimeMode) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		if switchProvider && changeRuntimeMode {
-			if runtimeModeBeforeSwitch {
-				if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
-					return actionResultMsg{err: err, reload: true}
-				}
-				if err := backend.SwitchProvider(ctx, threadID, sel); err != nil {
-					return actionResultMsg{err: err, reload: true}
-				}
-			} else {
-				if err := backend.SwitchProvider(ctx, threadID, sel); err != nil {
-					return actionResultMsg{err: err, reload: true}
-				}
-				if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
-					return actionResultMsg{err: err, reload: true}
-				}
-			}
-			return actionResultMsg{
-				notice: fmt.Sprintf("Switched provider to %s (%s)", sel.InstanceID, permissionSpecForMode(runtimeMode).label),
-				reload: true,
+		if mode != "" {
+			if err := backend.SetRuntimeMode(ctx, threadID, mode); err != nil {
+				return actionResultMsg{err: err, reload: true}
 			}
 		}
 		if switchProvider {
-			err := backend.SwitchProvider(ctx, threadID, sel)
-			return actionResultMsg{notice: fmt.Sprintf("Switched provider to %s", sel.InstanceID), err: err, reload: true}
+			return selectionResult(backend.SwitchProvider(ctx, threadID, sel), fmt.Sprintf("Switched provider to %s", sel.InstanceID), mode)
 		}
-		if err := backend.SetModelSelection(ctx, threadID, sel); err != nil {
-			return actionResultMsg{err: err, reload: true}
-		}
-		if changeRuntimeMode {
-			if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
-				return actionResultMsg{err: err, reload: true}
-			}
-			return actionResultMsg{
-				notice: fmt.Sprintf("Model set to %s (%s)", sel.Model, permissionSpecForMode(runtimeMode).label),
-				reload: true,
-			}
-		}
-		return actionResultMsg{notice: fmt.Sprintf("Model set to %s", sel.Model), reload: true}
+		return selectionResult(backend.SetModelSelection(ctx, threadID, sel), "Model set to "+sel.Model, mode)
 	}
+}
+
+func selectionResult(err error, notice string, mode domain.RuntimeMode) actionResultMsg {
+	if mode != "" {
+		return actionResultMsg{notice: fmt.Sprintf("%s (%s)", notice, permissionSpecForMode(mode).label), err: err, reload: true}
+	}
+	return actionResultMsg{notice: notice, err: err, reload: true}
 }
 
 func (m Model) respondRuntimeRequestCmd(input RespondRuntimeRequestInput) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.RespondRuntimeRequest(ctx, input)
-		return actionResultMsg{notice: "Response submitted", err: err, reload: true}
+		return actionResultMsg{err: backend.RespondRuntimeRequest(ctx, input), reload: true}
 	}
 }
 
@@ -435,44 +385,7 @@ func (m Model) dismissRuntimeRequestCmd(threadID domain.ThreadID, reqID domain.R
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.DismissRuntimeRequest(ctx, threadID, reqID)
-		return actionResultMsg{notice: "Request dismissed", err: err, reload: true}
-	}
-}
-
-func (m Model) loadCheckpointDiffCmd(threadID domain.ThreadID, cpID domain.CheckpointID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffCheckpoint(ctx, threadID, cpID)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceTurn, diff: diff, err: err}
-	}
-}
-
-func (m Model) loadThreadDiffCmd(threadID domain.ThreadID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffThread(ctx, threadID)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceTurn, diff: diff, err: err}
-	}
-}
-
-func (m Model) loadUncommittedDiffCmd(threadID domain.ThreadID, workdir string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.UncommittedDiff(ctx, workdir)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceUncommitted, diff: &diff, err: err}
-	}
-}
-
-func (m Model) loadBranchDiffCmd(threadID domain.ThreadID, workdir, baseRef string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.BranchDiff(ctx, workdir, baseRef)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceBranch, diff: &diff, err: err}
+		return actionResultMsg{err: backend.DismissRuntimeRequest(ctx, threadID, reqID), reload: true}
 	}
 }
 
@@ -482,15 +395,6 @@ func (m Model) loadRecentCommitsCmd(threadID domain.ThreadID, workdir string) te
 	return func() tea.Msg {
 		commits, err := backend.RecentCommits(ctx, workdir, 50)
 		return commitsLoadedMsg{threadID: threadID, commits: commits, err: err}
-	}
-}
-
-func (m Model) loadCommitDiffCmd(threadID domain.ThreadID, workdir, sha string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.CommitDiff(ctx, workdir, sha)
-		return diffLoadedMsg{threadID: threadID, source: diffSourceCommits, diff: &diff, err: err}
 	}
 }
 
@@ -507,12 +411,7 @@ func (m Model) rollbackCheckpointCmd(input RollbackCheckpointInput) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
-		err := backend.RollbackCheckpoint(ctx, input)
-		notice := "Reverted conversation (files kept)"
-		if input.RestoreFiles {
-			notice = "Coordinated rollback (conversation + files) requested"
-		}
-		return actionResultMsg{notice: notice, err: err, reload: true}
+		return actionResultMsg{err: backend.RollbackCheckpoint(ctx, input), reload: true}
 	}
 }
 
@@ -521,7 +420,20 @@ func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {
 	ctx := m.ctx
 	return func() tea.Msg {
 		wfs, err := backend.ListWorkflows(ctx, projectID)
-		return workflowsLoadedMsg{workflows: wfs, err: err}
+		return workflowsLoadedMsg{projectID: projectID, workflows: wfs, err: err}
+	}
+}
+
+func (m Model) loadModifiedFilesCmd(threadID domain.ThreadID, revision string) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		diff, err := backend.DiffThread(ctx, threadID)
+		msg := modifiedFilesMsg{threadID: threadID, revision: revision, err: err}
+		if diff != nil {
+			msg.files = diff.Files
+		}
+		return msg
 	}
 }
 
