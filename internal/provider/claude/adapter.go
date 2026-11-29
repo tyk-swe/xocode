@@ -1822,11 +1822,12 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			NativeID: req.RequestID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: s.toolItemID(turn, toolUseID),
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.sessionID,
@@ -2022,6 +2023,17 @@ func (s *Session) emitProposedPlan(turn *activeTurnState, markdown string) {
 			UpdatedAt:        now,
 		},
 	})
+}
+
+func (s *Session) toolItemID(turn *activeTurnState, nativeToolID string) *domain.TurnItemID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, ok := turn.openTools[nativeToolID]
+	if !ok {
+		return nil
+	}
+	id := state.itemID
+	return &id
 }
 
 func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolName string, rawInput json.RawMessage) {

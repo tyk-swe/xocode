@@ -1957,10 +1957,22 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 
 // --- Server-Initiated Request Handlers (Approvals & User Input) ---
 
+func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain.TurnItemID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, ok := turn.itemsByNative[nativeItemID]
+	if !ok {
+		return nil
+	}
+	id := state.itemID
+	return &id
+}
+
 func (s *Session) awaitApproval(
 	ctx context.Context,
 	turn *activeTurnState,
 	nativeReqID string,
+	nativeItemID string,
 	kind domain.RequestKind,
 	prompt string,
 	reason string,
@@ -1990,11 +2002,12 @@ func (s *Session) awaitApproval(
 			NativeID: nativeReqID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: s.toolItemID(turn, nativeItemID),
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.sessionID,
@@ -2122,7 +2135,7 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 		nativeID = p.ItemID
 	}
 	prompt := FormatCommandApprovalPrompt(p.Command, p.CWD, p.NetworkApprovalContext)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2142,7 +2155,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	kinds := turn.fileChangeKinds[p.ItemID]
 	s.mu.Unlock()
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, kinds)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2167,7 +2180,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 		}
 	}
 	prompt := FormatPermissionsApprovalPrompt(p.Permissions)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, kind, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, kind, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2201,7 +2214,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 		nativeID = p.CallID
 	}
 	prompt := FormatCommandApprovalPrompt(strings.Join(p.Command, " "), p.CWD, nil)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2218,7 +2231,7 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, nil)
-	decision, err := s.awaitApproval(ctx, turn, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}

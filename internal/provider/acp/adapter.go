@@ -1231,6 +1231,17 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 	}
 }
 
+func (ts *turnState) toolItemID(toolCallID string) *domain.TurnItemID {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	tracked, ok := ts.tools[toolCallID]
+	if !ok {
+		return nil
+	}
+	id := tracked.itemID
+	return &id
+}
+
 func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
@@ -1243,13 +1254,15 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	s.mu.Unlock()
 
 	var (
-		threadID = s.threadID
-		runID    *domain.RunID
-		ptID     *domain.ProviderThreadID
-		turnID   *domain.ProviderTurnID
-		nodeID   domain.NodeID
+		threadID   = s.threadID
+		runID      *domain.RunID
+		ptID       *domain.ProviderThreadID
+		turnID     *domain.ProviderTurnID
+		nodeID     domain.NodeID
+		toolItemID *domain.TurnItemID
 	)
 	if ts != nil {
+		toolItemID = ts.toolItemID(req.ToolCall.ToolCallID)
 		r := ts.runID
 		p := ts.providerThreadID
 		t := ts.providerTurnID
@@ -1279,11 +1292,12 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 			NativeID: req.ToolCall.ToolCallID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: toolItemID,
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.id,

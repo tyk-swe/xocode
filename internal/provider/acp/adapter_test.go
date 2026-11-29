@@ -347,7 +347,11 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	}
 
 	var permReq *domain.RuntimeRequest
+	var toolItemID domain.TurnItemID
 	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution {
+			toolItemID = ev.TurnItem.ID
+		}
 		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 			permReq = ev.RuntimeRequest
 			return true
@@ -356,6 +360,9 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	})
 	if permReq == nil || permReq.Kind != domain.RequestKindCommand {
 		t.Fatalf("expected pending command approval request, got %+v", permReq)
+	}
+	if permReq.ToolItemID == nil || *permReq.ToolItemID != toolItemID {
+		t.Fatalf("approval must point at the command timeline item %q, got %v", toolItemID, permReq.ToolItemID)
 	}
 	dec := domain.ApprovalAccept
 	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{

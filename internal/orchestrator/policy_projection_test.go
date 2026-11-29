@@ -136,3 +136,37 @@ func TestApplyEventDeterministicReplay(t *testing.T) {
 		t.Fatalf("replay was not deterministic")
 	}
 }
+
+func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
+	first := time.Now().UTC().Truncate(time.Millisecond)
+	later := first.Add(4 * time.Second)
+	tid := domain.NewThreadID()
+	reported := first.Add(-time.Second)
+
+	update := func(item domain.TurnItem, at time.Time) domain.DomainEvent {
+		ev, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, tid, TurnItemUpdatedPayload{Item: item}, at)
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+		return ev
+	}
+	thought := domain.TurnItem{ID: domain.NewTurnItemID(), Type: domain.TurnItemReasoning, ThreadID: tid, Status: domain.TurnItemStatusRunning}
+	finished := thought
+	finished.Status = domain.TurnItemStatusCompleted
+	finished.CompletedAt = &later
+	command := domain.TurnItem{ID: domain.NewTurnItemID(), Type: domain.TurnItemCommandExecution, ThreadID: tid, StartedAt: &reported}
+
+	var proj domain.ThreadProjection
+	for _, ev := range []domain.DomainEvent{update(thought, first), update(finished, later), update(command, later)} {
+		if err := ApplyEvent(&proj, ev); err != nil {
+			t.Fatalf("ApplyEvent: %v", err)
+		}
+	}
+
+	if got := proj.TurnItems[0].StartedAt; got == nil || !got.Equal(first) {
+		t.Fatalf("expected the item to keep the time it first appeared %v, got %v", first, got)
+	}
+	if got := proj.TurnItems[1].StartedAt; got == nil || !got.Equal(reported) {
+		t.Fatalf("expected the provider start time %v to win, got %v", reported, got)
+	}
+}

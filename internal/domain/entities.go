@@ -528,6 +528,7 @@ type RuntimeRequest struct {
 	NodeID             NodeID                           `json:"nodeId"`
 	ProviderTurnID     *ProviderTurnID                  `json:"providerTurnId,omitempty"`
 	NativeRequestRef   *ProviderRef                     `json:"nativeRequestRef,omitempty"`
+	ToolItemID         *TurnItemID                      `json:"toolItemId,omitempty"`
 	Kind               RequestKind                      `json:"kind"`
 	Status             RuntimeRequestStatus             `json:"status"`
 	Prompt             string                           `json:"prompt,omitempty"`

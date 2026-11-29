@@ -331,6 +331,18 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
 				})
 
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turnId":   nativeTurnID,
+					"item": map[string]any{
+						"type":    "commandExecution",
+						"id":      "itm_cmd_req",
+						"command": "git status",
+						"cwd":     p.CWD,
+						"status":  "inProgress",
+					},
+				})
+
 				// Server-initiated command approval request (string RPC ID)
 				send(map[string]any{
 					"jsonrpc": "2.0",
@@ -749,6 +761,7 @@ func TestApprovalsAndUserInput(t *testing.T) {
 	}
 
 	var gotCmd, gotFile, gotQuestion bool
+	var commandItemID domain.TurnItemID
 	timeout := time.After(5 * time.Second)
 	for {
 		select {
@@ -761,6 +774,9 @@ func TestApprovalsAndUserInput(t *testing.T) {
 				switch req.Kind {
 				case domain.RequestKindCommand:
 					gotCmd = true
+					if req.ToolItemID == nil || *req.ToolItemID != commandItemID {
+						t.Fatalf("approval must point at the command timeline item %q, got %v", commandItemID, req.ToolItemID)
+					}
 					d := domain.ApprovalAccept
 					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &d}); err != nil {
 						t.Fatalf("respond cmd approval: %v", err)
@@ -780,6 +796,9 @@ func TestApprovalsAndUserInput(t *testing.T) {
 						t.Fatalf("respond question: %v", err)
 					}
 				}
+			}
+			if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution {
+				commandItemID = ev.TurnItem.ID
 			}
 			if ev.Type == provider.EventTurnTerminal {
 				if !gotCmd || !gotFile || !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {

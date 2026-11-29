@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 // ToolCallScript describes a deterministic tool call emitted during a mock turn.
 type ToolCallScript struct {
+	ItemID       domain.TurnItemID
 	Type         domain.TurnItemType // defaults to TurnItemCommandExecution
 	ToolName     string
 	Command      string
@@ -24,11 +26,12 @@ type ToolCallScript struct {
 
 // ApprovalScript pauses the mock turn until RespondToRuntimeRequest is received.
 type ApprovalScript struct {
-	RequestID domain.RuntimeRequestID
-	Kind      domain.RequestKind
-	Prompt    string
-	Reason    string
-	Options   []domain.ApprovalOption
+	RequestID  domain.RuntimeRequestID
+	ToolItemID *domain.TurnItemID
+	Kind       domain.RequestKind
+	Prompt     string
+	Reason     string
+	Options    []domain.ApprovalOption
 }
 
 // QuestionScript pauses the mock turn until RespondToRuntimeRequest provides answers.
@@ -771,6 +774,7 @@ func (s *Session) runTurn(
 			RunID:          &runID,
 			NodeID:         input.RootNodeID,
 			ProviderTurnID: &turnID,
+			ToolItemID:     script.Approval.ToolItemID,
 			Kind:           kind,
 			Status:         domain.RuntimeRequestPending,
 			Prompt:         script.Approval.Prompt,
@@ -902,7 +906,7 @@ func (s *Session) runTurn(
 			emitInterrupted()
 			return
 		}
-		itemID := domain.NewTurnItemID()
+		itemID := cmp.Or(tc.ItemID, domain.NewTurnItemID())
 		itemType := tc.Type
 		if itemType == "" {
 			itemType = domain.TurnItemCommandExecution

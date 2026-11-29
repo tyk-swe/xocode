@@ -858,6 +858,7 @@ func TestApprovalAndAskUserQuestion(t *testing.T) {
 	}
 
 	var gotApproval, gotQuestion bool
+	var bashItemID domain.TurnItemID
 	var termEv *provider.ProviderEvent
 	timeout := time.After(5 * time.Second)
 loop:
@@ -872,6 +873,9 @@ loop:
 				switch req.Kind {
 				case domain.RequestKindCommand:
 					gotApproval = true
+					if req.ToolItemID == nil || *req.ToolItemID != bashItemID {
+						t.Fatalf("approval must point at the Bash timeline item %q, got %v", bashItemID, req.ToolItemID)
+					}
 					d := domain.ApprovalAccept
 					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
 						RequestID: req.ID,
@@ -891,6 +895,9 @@ loop:
 						t.Fatalf("RespondToRuntimeRequest question: %v", err)
 					}
 				}
+			}
+			if ev.TurnItem != nil && ev.TurnItem.ToolName == "Bash" {
+				bashItemID = ev.TurnItem.ID
 			}
 			if ev.Type == provider.EventTurnTerminal {
 				cp := ev
