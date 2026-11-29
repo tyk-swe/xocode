@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type Theme struct {
@@ -142,22 +143,23 @@ type Theme struct {
 }
 
 func DefaultTheme() Theme {
-	bg := lipgloss.Color("#101010")
-	surface := lipgloss.Color("#181818")
-	surfaceAlt := lipgloss.Color("#222222")
-	border := lipgloss.Color("#393939")
-	borderFocus := lipgloss.Color("#60A5FA")
-	text := lipgloss.Color("#E6E6E6")
-	textMuted := lipgloss.Color("#A9A9A9")
-	textSubtle := lipgloss.Color("#828282")
-	primary := lipgloss.Color("#60A5FA")
-	accent := lipgloss.Color("#38BDF8")
-	success := lipgloss.Color("#34D399")
-	warning := lipgloss.Color("#F59E0B")
-	danger := lipgloss.Color("#F87171")
-	info := lipgloss.Color("#818CF8")
-	purple := lipgloss.Color("#A78BFA")
-	darkInk := lipgloss.Color("#090B10")
+	p := ui.Dark()
+	bg := p.Screen
+	surface := p.Panel
+	surfaceAlt := p.Element
+	border := p.Border
+	borderFocus := p.Build
+	text := p.Text
+	textMuted := p.Muted
+	textSubtle := p.Muted
+	primary := p.Build
+	accent := p.Build
+	success := p.Success
+	warning := p.Warning
+	danger := p.Error
+	info := p.Secondary
+	purple := p.Plan
+	darkInk := p.Screen
 
 	pillBase := lipgloss.NewStyle().
 		Padding(0, 1).
@@ -169,22 +171,22 @@ func DefaultTheme() Theme {
 		Padding(0, 1)
 
 	pillApproval := pillBase.
-		Background(lipgloss.Color("#3B1E08")).
+		Background(surfaceAlt).
 		Foreground(warning)
 	pillInput := pillBase.
-		Background(lipgloss.Color("#1E1B4B")).
+		Background(surfaceAlt).
 		Foreground(info)
 	pillWorking := pillBase.
-		Background(lipgloss.Color("#0C2A44")).
+		Background(p.Selected).
 		Foreground(accent)
 	pillFailed := pillBase.
-		Background(lipgloss.Color("#3B1115")).
+		Background(p.Diff.RemovedBg).
 		Foreground(danger)
 	pillPlanReady := pillBase.
-		Background(lipgloss.Color("#2E1065")).
+		Background(surfaceAlt).
 		Foreground(purple)
 	pillDone := pillBase.
-		Background(lipgloss.Color("#052E24")).
+		Background(surfaceAlt).
 		Foreground(success)
 	pillWaiting := pillBase.
 		Background(surfaceAlt).
@@ -275,7 +277,7 @@ func DefaultTheme() Theme {
 			Padding(0, 1),
 		InboxCardSelected: lipgloss.NewStyle().
 			Foreground(text).
-			Background(lipgloss.Color("#1E2638")).
+			Background(p.Selected).
 			Border(lipgloss.NormalBorder(), false, false, false, true).
 			BorderForeground(primary).
 			Padding(0, 1),
@@ -299,7 +301,7 @@ func DefaultTheme() Theme {
 			Background(surface).
 			Foreground(textSubtle),
 		PillWorktree: pillBase.
-			Background(lipgloss.Color("#0F2937")).
+			Background(surfaceAlt).
 			Foreground(accent),
 		PillPlan: pillPlanReady,
 		PillBadge: pillBase.
@@ -320,7 +322,7 @@ func DefaultTheme() Theme {
 			Foreground(text).
 			Padding(0, 1),
 		ComposerPillActive: lipgloss.NewStyle().
-			Background(lipgloss.Color("#1D2D4A")).
+			Background(p.Selected).
 			Foreground(primary).
 			Bold(true).
 			Padding(0, 1),
@@ -339,7 +341,7 @@ func DefaultTheme() Theme {
 			Bold(true).
 			Padding(0, 1),
 		PermSegmentDanger: lipgloss.NewStyle().
-			Background(lipgloss.Color("#3B1E08")).
+			Background(surfaceAlt).
 			Foreground(warning).
 			Bold(true).
 			Padding(0, 1),
@@ -434,15 +436,15 @@ func DefaultTheme() Theme {
 			Bold(true).
 			Padding(0, 1),
 		ToastInfo: lipgloss.NewStyle().
-			Background(lipgloss.Color("#172554")).
+			Background(p.Selected).
 			Foreground(text).
 			Padding(0, 1),
 		ToastSuccess: lipgloss.NewStyle().
-			Background(lipgloss.Color("#052E24")).
+			Background(surfaceAlt).
 			Foreground(success).
 			Padding(0, 1),
 		ToastError: lipgloss.NewStyle().
-			Background(lipgloss.Color("#3B1115")).
+			Background(p.Diff.RemovedBg).
 			Foreground(danger).
 			Padding(0, 1),
 
@@ -466,59 +468,56 @@ func DefaultTheme() Theme {
 			Foreground(textSubtle).
 			Bold(true),
 
-		DiffAdd:    lipgloss.NewStyle().Foreground(success),
-		DiffDel:    lipgloss.NewStyle().Foreground(danger),
-		DiffHunk:   lipgloss.NewStyle().Foreground(accent).Bold(true),
+		DiffAdd:    lipgloss.NewStyle().Foreground(p.Diff.Added),
+		DiffDel:    lipgloss.NewStyle().Foreground(p.Diff.Removed),
+		DiffHunk:   lipgloss.NewStyle().Foreground(p.Diff.Hunk).Bold(true),
 		DiffHeader: lipgloss.NewStyle().Foreground(primary).Bold(true),
 		DiffCtx:    lipgloss.NewStyle().Foreground(textMuted),
 
 		MdH1: lipgloss.NewStyle().
-			Foreground(text).
+			Foreground(p.Markdown.Heading).
 			Bold(true),
 		MdH2: lipgloss.NewStyle().
-			Foreground(primary).
+			Foreground(p.Markdown.Heading).
 			Bold(true),
 		MdH3: lipgloss.NewStyle().
-			Foreground(accent).
+			Foreground(p.Markdown.Heading).
 			Bold(true),
 		MdBold: lipgloss.NewStyle().
-			Foreground(text).
+			Foreground(p.Markdown.Strong).
 			Bold(true),
 		MdItalic: lipgloss.NewStyle().
-			Foreground(text).
+			Foreground(p.Markdown.Emphasis).
 			Italic(true),
 		MdStrike: lipgloss.NewStyle().
-			Foreground(textSubtle).
+			Foreground(textMuted).
 			Strikethrough(true),
 		MdInlineCode: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(accent),
+			Foreground(p.Markdown.Code),
 		MdLinkText: lipgloss.NewStyle().
-			Foreground(primary).
+			Foreground(p.Markdown.LinkText).
 			Underline(true),
 		MdLinkURL: lipgloss.NewStyle().
-			Foreground(textSubtle),
+			Foreground(p.Markdown.Link),
 		MdFileChip: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(lipgloss.Color("#C7D2FE")),
+			Foreground(p.Markdown.Code),
 		MdBlockquote: lipgloss.NewStyle().
-			Foreground(textMuted).
+			Foreground(p.Markdown.Emphasis).
 			Italic(true),
 		MdRule: lipgloss.NewStyle().
-			Foreground(border),
-		MdCodeBlock: lipgloss.NewStyle().
 			Foreground(textMuted),
+		MdCodeBlock: lipgloss.NewStyle().
+			Foreground(p.Markdown.Text),
 		MdCodeLang: lipgloss.NewStyle().
-			Background(surfaceAlt).
 			Foreground(textMuted).
 			Bold(true),
 		MdTableHeader: lipgloss.NewStyle().
-			Foreground(text).
+			Foreground(p.Markdown.Heading).
 			Bold(true),
 		MdTableBorder: lipgloss.NewStyle().
 			Foreground(border),
 		MdTableCell: lipgloss.NewStyle().
-			Foreground(text),
+			Foreground(p.Markdown.Text),
 	}
 }
 
