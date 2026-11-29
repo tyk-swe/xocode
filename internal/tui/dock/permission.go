@@ -177,13 +177,15 @@ func (p Permission) head(width int) sheet {
 }
 
 func (p Permission) unshown(text string) string {
-	text = ui.RelativeText(p.root, text)
-	subject := p.subject()
-	missing := func(word string) bool { return !strings.Contains(subject, strings.Trim(word, ":")) }
-	if subject != "" && !slices.ContainsFunc(strings.Fields(text), missing) {
-		return ""
+	shown := strings.Fields(p.subject())
+	missing := func(word string) bool {
+		return !slices.Contains(shown, strings.TrimSuffix(word, ":")) && !slices.Contains(shown, word)
 	}
-	return text
+	repeated := func(line string) bool {
+		return line == "cwd "+strings.TrimSuffix(p.root, "/") || !slices.ContainsFunc(strings.Fields(line), missing)
+	}
+	lines := strings.Split(ui.RelativeText(p.root, text), "\n")
+	return strings.Join(slices.DeleteFunc(lines, repeated), "\n")
 }
 
 func (p Permission) subject() string {

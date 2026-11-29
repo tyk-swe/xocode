@@ -1454,6 +1454,21 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		t.Fatalf("expected the edited file to be named once, got %d:\n%s", got, view)
 	}
 	assertScreen(t, m, []string{"← Edit internal/greet.go", "goodbye", "Writes outside the sandbox"}, []string{m.activeWorkspaceDir() + "/internal", "Edit: internal"})
+
+	commandID := domain.TurnItemID("itm_cmd")
+	command := `/bin/bash -lc "cat greet.go"`
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: commandID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: command}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &commandID, Prompt: command + "\ncwd " + m.activeWorkspaceDir() + "\nnetwork https example.com",
+		}}
+	})
+	_, prompt, _ := strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, command); got != 1 {
+		t.Fatalf("expected the command to be shown once in the prompt, got %d:\n%s", got, prompt)
+	}
+	assertScreen(t, m, []string{"network https example.com"}, []string{"cwd "})
 }
 
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
