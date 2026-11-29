@@ -116,6 +116,10 @@ type RPCError struct {
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
+func (e *RPCError) rejectsMethod(method string) bool {
+	return e.Code == -32601 || e.Code == -32600 && strings.Contains(e.Message, "unknown variant `"+method+"`")
+}
+
 func (e *RPCError) Error() string {
 	if e == nil {
 		return ""

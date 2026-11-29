@@ -942,6 +942,10 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
+	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{ThreadID: nativeThreadID}, &ThreadResumeResult{}); err != nil {
+		return provider.ThreadSnapshot{}, wrapRPCError(err)
+	}
+
 	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
 	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
 	var res ThreadRevertResult
@@ -951,7 +955,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}, &res)
 	if err != nil {
 		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+		if errors.As(err, &rpcErr) && rpcErr.rejectsMethod("thread/rollback") {
 			beforeTurnID := ""
 			for _, t := range turnsToRemove {
 				if t.NativeTurnRef != nil && t.NativeTurnRef.NativeID != "" {
