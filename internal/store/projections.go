@@ -20,6 +20,8 @@ type ProjectionStore struct {
 // ThreadListFilter filters thread shell queries.
 type ThreadListFilter struct {
 	ProjectID        domain.ProjectID
+	ThreadID         domain.ThreadID
+	Busy             bool
 	ParentThreadID   domain.ThreadID
 	RootThreadID     domain.ThreadID
 	WorktreePath     string
@@ -191,6 +193,14 @@ func (s *ProjectionStore) ListShells(
 	if filter.RootThreadID != "" {
 		where = append(where, "root_thread_id = ?")
 		args = append(args, string(filter.RootThreadID))
+	}
+	if filter.ThreadID != "" {
+		where = append(where, "thread_id = ?")
+		args = append(args, string(filter.ThreadID))
+	}
+	if filter.Busy {
+		where = append(where, "(json_extract(shell_json, '$.activeRunId') IS NOT NULL OR "+
+			"json_extract(shell_json, '$.queuedRunCount') > COALESCE(json_extract(shell_json, '$.heldQueuedRunCount'), 0))")
 	}
 	if filter.WorktreePath != "" {
 		where = append(where, "worktree_path = ?")

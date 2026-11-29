@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +44,10 @@ func TestHelperProcess(t *testing.T) {
 		}
 		fmt.Println("2.1.305 (Claude Code)")
 		return
+	}
+
+	if path := os.Getenv("XOCODE_FAKE_PID_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
 
 	mode := os.Getenv("XOCODE_CLAUDE_FAKE_MODE")
@@ -1257,7 +1264,8 @@ loop:
 }
 
 func TestSteerTurn(t *testing.T) {
-	adapter := newFakeClaudeAdapter(t, "steer")
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	adapter := newFakeClaudeAdapter(t, "steer", "XOCODE_FAKE_PID_FILE="+pidFile)
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
@@ -1268,9 +1276,11 @@ func TestSteerTurn(t *testing.T) {
 	defer sess.Close(ctx)
 	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
 	in := makeTurnInput(threadID, pt, "initial", policy, "")
-	if err := sess.StartTurn(ctx, in); err != nil {
+	startCtx, startReturned := context.WithCancel(ctx)
+	if err := sess.StartTurn(startCtx, in); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
+	startReturned()
 
 	// Wait for session init before steering.
 	var turnID domain.ProviderTurnID
@@ -1289,6 +1299,7 @@ func TestSteerTurn(t *testing.T) {
 		}
 	}
 doSteer:
+	assertOwnProcessGroup(t, pidFile)
 	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
 		ThreadID:       threadID,
 		RunID:          in.RunID,
@@ -1322,6 +1333,24 @@ doSteer:
 		case <-timeout:
 			t.Fatal("timed out waiting for steer completion")
 		}
+	}
+}
+
+func assertOwnProcessGroup(t *testing.T, pidFile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	pid, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read provider pid: %v", err)
+	}
+	group, err := exec.Command("ps", "-o", "pgid=", "-p", string(pid)).Output()
+	if err != nil {
+		t.Fatalf("read process group: %v", err)
+	}
+	if strings.TrimSpace(string(group)) != string(pid) {
+		t.Fatalf("provider process %s is in group %s, so Ctrl-C in the terminal would reach it", pid, strings.TrimSpace(string(group)))
 	}
 }
 

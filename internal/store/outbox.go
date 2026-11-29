@@ -123,6 +123,20 @@ func (s *OutboxStore) ListByThread(
 	return scanOutboxRows(rows)
 }
 
+func (s *OutboxStore) HasUnsettled(ctx context.Context, threadID *domain.ThreadID) (bool, error) {
+	query := `SELECT 1 FROM outbox_effects WHERE status IN ('pending', 'running')`
+	var args []any
+	if threadID != nil {
+		query += ` AND thread_id = ?`
+		args = append(args, string(*threadID))
+	}
+	var unsettled bool
+	if err := s.exec.QueryRowContext(ctx, "SELECT EXISTS("+query+")", args...).Scan(&unsettled); err != nil {
+		return false, fmt.Errorf("outbox check unsettled: %w", err)
+	}
+	return unsettled, nil
+}
+
 // ClaimNext atomically leases the earliest claimable pending effect while enforcing strict
 // per-thread FIFO lane ordering: no thread may have two effects running concurrently, nor
 // may a later pending effect bypass an earlier pending effect (e.g. backoff retry or checkpoint).

@@ -91,6 +91,7 @@ type Adapter struct {
 
 	respondErr    error
 	interruptHook func(context.Context) error
+	openHook      func(context.Context) error
 	rollbackHook  func(context.Context) error
 
 	livePermissions bool
@@ -240,6 +241,10 @@ func WithInterruptHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.interruptHook = hook }
 }
 
+func WithOpenHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.openHook = hook }
+}
+
 func WithRollbackHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.rollbackHook = hook }
 }
@@ -387,7 +392,12 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	}, nil
 }
 
-func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	if a.openHook != nil {
+		if err := a.openHook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now().UTC()
 	sessID := input.ProviderSessionID
 	if sessID == "" {
@@ -609,12 +619,11 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	go s.runTurn(ctx, input, turnID, script, intCh, strCh)
+	go s.runTurn(input, turnID, script, intCh, strCh)
 	return nil
 }
 
 func (s *Session) runTurn(
-	ctx context.Context,
 	input provider.StartTurnInput,
 	turnID domain.ProviderTurnID,
 	script TurnScript,
@@ -686,8 +695,6 @@ func (s *Session) runTurn(
 		select {
 		case <-intCh:
 			return true
-		case <-ctx.Done():
-			return true
 		case <-s.done:
 			return true
 		default:
@@ -705,8 +712,6 @@ func (s *Session) runTurn(
 		case <-t.C:
 			return true
 		case <-intCh:
-			return false
-		case <-ctx.Done():
 			return false
 		case <-s.done:
 			return false
@@ -880,9 +885,6 @@ func (s *Session) runTurn(
 		case <-intCh:
 			emitInterrupted()
 			return
-		case <-ctx.Done():
-			emitInterrupted()
-			return
 		case <-s.done:
 			return
 		}
@@ -948,9 +950,6 @@ func (s *Session) runTurn(
 				Timestamp:         resolvedAt,
 			})
 		case <-intCh:
-			emitInterrupted()
-			return
-		case <-ctx.Done():
 			emitInterrupted()
 			return
 		case <-s.done:
@@ -1109,9 +1108,6 @@ func (s *Session) runTurn(
 		case <-intCh:
 			emitInterrupted()
 			return
-		case <-ctx.Done():
-			emitInterrupted()
-			return
 		case <-s.done:
 			return
 		}
@@ -1121,9 +1117,6 @@ func (s *Session) runTurn(
 	if script.WaitForInterrupt {
 		select {
 		case <-intCh:
-			emitInterrupted()
-			return
-		case <-ctx.Done():
 			emitInterrupted()
 			return
 		case <-s.done:

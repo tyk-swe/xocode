@@ -20,14 +20,16 @@ import (
 
 // EngineConfig configures an embedded Orchestrator V2 Engine.
 type EngineConfig struct {
-	Store              *store.Store
-	Registry           *provider.Registry
-	Checkpoints        *checkpoint.Store
-	WorkerCount        int
-	WorkerPollInterval time.Duration
-	DisableCheckpoints bool
-	MaxHandoffChars    int
-	Clock              func() time.Time
+	Store                *store.Store
+	Registry             *provider.Registry
+	Checkpoints          *checkpoint.Store
+	WorkerCount          int
+	WorkerPollInterval   time.Duration
+	DisableCheckpoints   bool
+	MaxHandoffChars      int
+	Clock                func() time.Time
+	StallTimeout         time.Duration
+	ProviderSetupTimeout time.Duration
 }
 
 // AddProjectInput configures registering a local project workspace.
@@ -139,6 +141,8 @@ type Engine struct {
 	sessions           *SessionManager
 	worker             *EffectWorker
 	clock              func() time.Time
+	stallTimeout       time.Duration
+	setupTimeout       time.Duration
 
 	health context.Context
 	fail   context.CancelCauseFunc
@@ -188,6 +192,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		maxHandoffChars:    maxHandoff,
 		sink:               NewEventSink(cfg.Store),
 		clock:              clock,
+		stallTimeout:       cmp.Or(cfg.StallTimeout, defaultStallTimeout),
+		setupTimeout:       cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout),
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
 		ctx:                ctx,
 		cancel:             cancel,

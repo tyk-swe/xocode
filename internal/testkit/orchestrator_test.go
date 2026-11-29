@@ -2162,3 +2162,59 @@ func sessionOf(t *testing.T, proj domain.ThreadProjection, runID domain.RunID) d
 	}
 	return *session
 }
+
+func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(func(c *orchestrator.EngineConfig) {
+		c.StallTimeout = 100 * time.Millisecond
+	}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	healthy := h.CreateThread("Slow").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"slow ", "reply"}, DelayPerStep: 250 * time.Millisecond})
+	slow := *h.Send(healthy, "take your time").RunID
+	if err := h.Engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("a slow turn is not a stall: %v", err)
+	}
+	proj, _, err := h.Engine.GetThreadProjection(ctx, healthy)
+	if err != nil || runByID(proj, slow).Status != domain.RunStatusCompleted {
+		t.Fatalf("waiting should last until the run completes, got %s (err=%v)", runByID(proj, slow).Status, err)
+	}
+
+	loseEffects(t, h, domain.EffectProviderTurnStart)
+	stuck := h.CreateThread("Stuck").Thread.ID
+	h.Send(stuck, "never delivered")
+	err = h.Engine.WaitIdle(ctx)
+	if !errors.Is(err, orchestrator.ErrStalled) || !strings.Contains(err.Error(), string(stuck)) {
+		t.Fatalf("want a stall naming the stuck thread, got %v", err)
+	}
+}
+
+func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffectType) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(context.Background(),
+		"CREATE TRIGGER lose_effects AFTER INSERT ON outbox_effects WHEN NEW.effect_type = '"+string(effectType)+
+			"' BEGIN DELETE FROM outbox_effects WHERE seq = NEW.seq; END",
+	); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+}
+
+func TestScenario8_ProviderSetupThatHangsFailsTheRun(t *testing.T) {
+	hung := mock.New(mock.WithInstanceID("hung"), mock.WithOpenHook(func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	h := NewScenarioHarness(t, WithAdapters(hung), WithDisableCheckpoints(true), WithEngineConfig(func(c *orchestrator.EngineConfig) {
+		c.ProviderSetupTimeout = 100 * time.Millisecond
+	}))
+	threadID := h.CreateThread("Hung", onInstance(hung)).Thread.ID
+	run := h.WaitForRun(threadID, *h.Send(threadID, "hello").RunID)
+	if run.Status != domain.RunStatusFailed {
+		t.Fatalf("a provider that never starts should fail the run, got %s", run.Status)
+	}
+}

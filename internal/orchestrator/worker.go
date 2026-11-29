@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	defaultWorkerCount        = 4
-	defaultWorkerPollInterval = 40 * time.Millisecond
-	maxEffectRetryAttempts    = 3
+	defaultWorkerCount          = 4
+	defaultWorkerPollInterval   = 40 * time.Millisecond
+	defaultProviderSetupTimeout = 2 * time.Minute
+	maxEffectRetryAttempts      = 3
 )
 
 // EffectOutcome represents structured feedback from an EffectWorker execution back into the Engine.
@@ -375,6 +376,9 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		Cwd:             cwd,
 	}
 
+	providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelProvider()
+
 	var (
 		appContext    []provider.AppContextNote
 		pt            domain.ProviderThread
@@ -397,7 +401,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 			if !found {
 				break
 			}
-			fork, err := w.forkNativeThread(ctx, source, pendingXfr.SourcePoint.RunID, forkTarget{
+			fork, err := w.forkNativeThread(providerCtx, source, pendingXfr.SourcePoint.RunID, forkTarget{
 				threadID: proj.Thread.ID,
 				adapter:  adapter,
 				model:    modelSel,
@@ -438,7 +442,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		if existingPT := activeProviderThread(&proj, modelSel.InstanceID); existingPT != nil && existingPT.NativeThreadRef != nil {
 			existingNative = existingPT.NativeThreadRef.NativeID
 		}
-		handle, isNewSession, err = w.engine.sessions.EnsureSession(ctx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		handle, isNewSession, err = w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 			ThreadID:            proj.Thread.ID,
 			ModelSelection:      modelSel,
 			RuntimePolicy:       runtimePolicy,
@@ -458,14 +462,14 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if !ptResolved {
 		existingPT := activeProviderThread(&proj, modelSel.InstanceID)
 		if existingPT != nil && !run.FreshContext {
-			pt, err = handle.ResumeThread(ctx, provider.ResumeThreadInput{
+			pt, err = handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
 				ProviderThread: *existingPT,
 				ThreadID:       proj.Thread.ID,
 				ModelSelection: &modelSel,
 				RuntimePolicy:  &runtimePolicy,
 			})
 			if err != nil {
-				pt, err = handle.EnsureThread(ctx, provider.EnsureThreadInput{
+				pt, err = handle.EnsureThread(providerCtx, provider.EnsureThreadInput{
 					ThreadID:               proj.Thread.ID,
 					Title:                  proj.Thread.Title,
 					ModelSelection:         modelSel,
@@ -474,7 +478,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 				})
 			}
 		} else {
-			pt, err = handle.EnsureThread(ctx, provider.EnsureThreadInput{
+			pt, err = handle.EnsureThread(providerCtx, provider.EnsureThreadInput{
 				ThreadID:             proj.Thread.ID,
 				Title:                proj.Thread.Title,
 				ModelSelection:       modelSel,
@@ -524,10 +528,7 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		AppContext:     appContext,
 	}
 
-	if err := handle.StartTurn(ctx, startInput); err != nil {
-		return err
-	}
-	return nil
+	return handle.StartTurn(providerCtx, startInput)
 }
 
 func (w *EffectWorker) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEffect) error {
@@ -950,7 +951,9 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		InteractionMode: proj.Thread.InteractionMode,
 		Cwd:             cwd,
 	}
-	handle, _, err := w.engine.sessions.EnsureSession(ctx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+	providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelProvider()
+	handle, _, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 		ThreadID:       proj.Thread.ID,
 		ModelSelection: proj.Thread.ModelSelection,
 		RuntimePolicy:  runtimePolicy,

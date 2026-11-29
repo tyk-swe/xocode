@@ -106,6 +106,14 @@ func decodeRelayed(request store.RelayRequest) (domain.Command, error) {
 		decode = decodeCommand[domain.ThreadStopCommand]
 	case domain.CmdWorkflowCancel:
 		decode = decodeCommand[domain.WorkflowCancelCommand]
+	case domain.CmdQueueResume:
+		decode = decodeCommand[domain.QueueResumeCommand]
+	case domain.CmdQueuedRunStart:
+		decode = decodeCommand[domain.QueuedRunStartCommand]
+	case domain.CmdQueuedRunReorder:
+		decode = decodeCommand[domain.QueuedRunReorderCommand]
+	case domain.CmdQueuedRunCancel:
+		decode = decodeCommand[domain.QueuedRunCancelCommand]
 	default:
 		return nil, fmt.Errorf("%q commands cannot be relayed", request.CommandType)
 	}
@@ -294,17 +302,21 @@ func (a *App) abandonRelayed(
 func (a *App) WaitForSentMessage(
 	ctx context.Context,
 	threadID domain.ThreadID,
-	sent orchestrator.SendMessageResult,
+	messageID domain.MessageID,
 ) (domain.Run, domain.ThreadProjection, error) {
-	if !a.IsReader() {
-		run, err := a.engine.WaitForRun(ctx, threadID, *sent.RunID)
-		if err != nil {
-			return run, domain.ThreadProjection{}, err
-		}
-		proj, err := a.loadThreadProjection(ctx, threadID)
-		return run, proj, err
+	if a.IsReader() {
+		return a.waitForRelayedMessage(ctx, threadID, messageID)
 	}
-	return a.waitForRelayedMessage(ctx, threadID, sent.MessageID)
+	drainErr := a.Drain(ctx)
+	proj, err := a.loadThreadProjection(context.WithoutCancel(ctx), threadID)
+	if err != nil {
+		return domain.Run{}, domain.ThreadProjection{}, errors.Join(drainErr, err)
+	}
+	run, found := runOfMessage(proj, messageID)
+	if !found && drainErr == nil {
+		drainErr = fmt.Errorf("message %s was not attached to a run", messageID)
+	}
+	return run, proj, drainErr
 }
 
 func (a *App) waitForRelayedMessage(
@@ -342,7 +354,9 @@ func (a *App) waitForRelayedMessage(
 		}
 		select {
 		case <-ctx.Done():
-			return domain.Run{}, proj, ctx.Err()
+			return domain.Run{}, proj, fmt.Errorf(
+				"stopped waiting while the process using this home keeps working: %w", ctx.Err(),
+			)
 		case <-ticker.C:
 		}
 	}
@@ -363,9 +377,6 @@ func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (dom
 }
 
 func ownerGone(dbPath string) bool {
-	lock, err := claimDatabase(dbPath)
-	if err != nil {
-		return false
-	}
-	return lock.Unlock() == nil
+	release, unowned, err := borrowDatabase(dbPath)
+	return err == nil && unowned && release() == nil
 }

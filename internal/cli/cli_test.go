@@ -3,12 +3,15 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1133,5 +1136,269 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Tests passed.") {
 		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
+	}
+}
+
+func unsettledEffects(t *testing.T, homeDir string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(homeDir, "state.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open state database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM outbox_effects WHERE status IN ('pending', 'running')").Scan(&count); err != nil {
+		t.Fatalf("count unfinished effects: %v", err)
+	}
+	return count
+}
+
+func showThread(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, threadID string) domain.ThreadProjection {
+	t.Helper()
+	out, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID, "--json")
+	if err != nil {
+		t.Fatalf("thread show: %v", err)
+	}
+	var proj domain.ThreadProjection
+	if err := json.Unmarshal([]byte(out), &proj); err != nil {
+		t.Fatalf("decode thread: %v\n%s", err, out)
+	}
+	return proj
+}
+
+func waitForThread(
+	t *testing.T,
+	homeDir string,
+	adapters []provider.ProviderAdapter,
+	threadID, want string,
+	ready func(domain.ThreadProjection) bool,
+) domain.ThreadProjection {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		proj := showThread(t, homeDir, adapters, threadID)
+		if ready(proj) {
+			return proj
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s, runs %+v", want, proj.Runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func providerTurnRunning(runIndex int) func(domain.ThreadProjection) bool {
+	return func(p domain.ThreadProjection) bool {
+		return len(p.Runs) > runIndex && slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			attempt := p.Runs[runIndex].ActiveAttemptID
+			return turn.Status == domain.ProviderTurnRunning &&
+				turn.RunAttemptID != nil && attempt != nil && *turn.RunAttemptID == *attempt
+		})
+	}
+}
+
+func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "drained")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		TextDeltas:   []string{"Done."},
+		DelayPerStep: 50 * time.Millisecond,
+	}))}
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := runCLI(t, homeDir, adapters, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if left := unsettledEffects(t, homeDir); left != 0 {
+			t.Fatalf("%v exited with %d effects unfinished", args, left)
+		}
+		return out
+	}
+
+	started := run("thread", "start", "first", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree")
+	if !strings.Contains(started, "status: completed") || !strings.Contains(started, "Done.") {
+		t.Fatalf("start should print the finished run and its reply, got %q", started)
+	}
+	threadID := strings.Fields(started)[1]
+	sent := run("thread", "send", threadID, "second")
+	if !strings.Contains(sent, "status: completed") || !strings.Contains(sent, "Done.") {
+		t.Fatalf("send should print the finished run and its reply, got %q", sent)
+	}
+	run("checkpoint", "rollback", threadID, "1")
+	if proj := showThread(t, homeDir, adapters, threadID); proj.Runs[1].Status != domain.RunStatusRolledBack {
+		t.Fatalf("expected the second run rolled back, got %s", proj.Runs[1].Status)
+	}
+	var forked struct {
+		ThreadID string `json:"threadId"`
+	}
+	if err := json.Unmarshal([]byte(run("thread", "fork", threadID, "--json")), &forked); err != nil {
+		t.Fatalf("decode fork: %v", err)
+	}
+	run("thread", "delete", forked.ThreadID)
+	worktree := showThread(t, homeDir, adapters, threadID).Thread.WorktreePath
+	run("thread", "delete", threadID)
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleting the last thread should have removed its worktree before exiting, got %v", err)
+	}
+}
+
+func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "queued")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := runCLI(t, homeDir, adapters, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	threadID := strings.Fields(run(
+		"thread", "start", "first", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
+	))[1]
+	queue := func() []string {
+		t.Helper()
+		var entries []struct {
+			RunID string `json:"runId"`
+			Text  string `json:"text"`
+			Held  bool   `json:"held"`
+		}
+		if err := json.Unmarshal([]byte(run("thread", "queue", "list", threadID, "--json")), &entries); err != nil {
+			t.Fatalf("decode queue: %v", err)
+		}
+		described := make([]string, len(entries))
+		for i, entry := range entries {
+			described[i] = fmt.Sprintf("%s held=%v %s", entry.Text, entry.Held, entry.RunID)
+		}
+		return described
+	}
+	expectQueue := func(want ...string) []string {
+		t.Helper()
+		got := queue()
+		runIDs := make([]string, len(got))
+		prefixes := make([]string, len(got))
+		for i, entry := range got {
+			cut := strings.LastIndex(entry, " ")
+			prefixes[i], runIDs[i] = entry[:cut], entry[cut+1:]
+		}
+		if !slices.Equal(prefixes, want) {
+			t.Fatalf("queue = %q, want %q", prefixes, want)
+		}
+		return runIDs
+	}
+	send := func(args ...string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			var out, errOut lockedBuffer
+			done <- executeCLI(ctx, homeDir, adapters, &out, &errOut, append([]string{"thread", "send", threadID}, args...)...)
+		}()
+		return done
+	}
+	expectFailure := func(done <-chan error, parts ...string) {
+		t.Helper()
+		err := <-done
+		for _, part := range parts {
+			if err == nil || !strings.Contains(err.Error(), part) {
+				t.Fatalf("send error = %v, want it to mention %q", err, part)
+			}
+		}
+	}
+
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	looping := send("loop")
+	waitForThread(t, homeDir, adapters, threadID, "the running turn", providerTurnRunning(1))
+	alpha := send("alpha", "--queue")
+	waitForThread(t, homeDir, adapters, threadID, "alpha", func(p domain.ThreadProjection) bool { return len(p.Runs) == 3 })
+	beta := send("beta", "--queue")
+	waitForThread(t, homeDir, adapters, threadID, "beta", func(p domain.ThreadProjection) bool { return len(p.Runs) == 4 })
+	runIDs := expectQueue("alpha held=false", "beta held=false")
+	run("thread", "queue", "move", threadID, runIDs[1], "--before", runIDs[0])
+	expectQueue("beta held=false", "alpha held=false")
+	run("thread", "stop", threadID)
+	expectFailure(looping, "ended with status interrupted")
+	resumeHint := "thread queue resume " + threadID
+	expectFailure(alpha, "held in the queue", resumeHint)
+	expectFailure(beta, "held in the queue", resumeHint)
+
+	runIDs = expectQueue("beta held=true", "alpha held=true")
+	run("thread", "queue", "cancel", threadID, runIDs[1])
+	expectQueue("beta held=true")
+
+	mockAdapter.EnqueueScript(mock.TurnScript{StartTurnErr: errors.New("provider unavailable")})
+	expectFailure(send("gamma"), "held in the queue", resumeHint)
+	runIDs = expectQueue("gamma held=true")
+
+	started := run("thread", "queue", "start", threadID, runIDs[0])
+	if !strings.Contains(started, "status: completed") {
+		t.Fatalf("queue start should wait for the run, got %q", started)
+	}
+	expectQueue()
+
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	looping = send("loop again")
+	waitForThread(t, homeDir, adapters, threadID, "the second loop", providerTurnRunning(5))
+	delta := send("delta", "--queue")
+	waitForThread(t, homeDir, adapters, threadID, "delta", func(p domain.ThreadProjection) bool { return len(p.Runs) == 7 })
+	run("thread", "stop", threadID)
+	expectFailure(looping, "ended with status interrupted")
+	expectFailure(delta, "held in the queue")
+	resumed := run("thread", "queue", "resume", threadID)
+	if !strings.Contains(resumed, "status: completed") {
+		t.Fatalf("queue resume should wait for the released run, got %q", resumed)
+	}
+	expectQueue()
+	if left := unsettledEffects(t, homeDir); left != 0 {
+		t.Fatalf("%d effects left unfinished", left)
+	}
+}
+
+func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "interrupted")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
+	)}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	commandCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(commandCtx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "loop", "--project", repoDir, "--provider", "mock", "--model", "mock-1")
+	}()
+	for !strings.Contains(stdout.String(), " started\n") {
+		select {
+		case err := <-done:
+			t.Fatalf("start ended before it was interrupted: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("the run was never announced: %q", stdout.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	threadID := strings.Fields(stdout.String())[1]
+	waitForThread(t, homeDir, adapters, threadID, "the running turn", providerTurnRunning(0))
+
+	interrupt()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("an interrupted command should say so, got %v", err)
+	}
+	proj := showThread(t, homeDir, adapters, threadID)
+	if proj.Runs[0].Status != domain.RunStatusInterrupted || proj.ProviderTurns[0].Status != domain.ProviderTurnInterrupted {
+		t.Fatalf("the provider turn should have been interrupted, got run=%s turn=%s",
+			proj.Runs[0].Status, proj.ProviderTurns[0].Status)
+	}
+	if left := unsettledEffects(t, homeDir); left != 0 {
+		t.Fatalf("%d effects left unfinished", left)
 	}
 }

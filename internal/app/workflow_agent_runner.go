@@ -1,9 +1,11 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,8 +136,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	}
 	runID := proj.Runs[len(proj.Runs)-1].ID
 
-	finalRun, waitErr := r.engine.WaitForRun(ctx, proj.Thread.ID, runID)
-	if waitErr != nil {
+	if waitErr := r.engine.WaitThreadSettled(ctx, proj.Thread.ID); waitErr != nil {
 		// Propagate cancellation/timeout to the underlying thread cleanly.
 		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _ = r.engine.StopThread(stopCtx, domain.ThreadStopCommand{
@@ -151,10 +152,17 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		return workflow.AgentStepResult{ThreadID: proj.Thread.ID}, waitErr
 	}
 
-	finalProj, ok, err := r.engine.GetThreadProjection(context.Background(), proj.Thread.ID)
+	finalProj, ok, err := r.engine.GetThreadProjection(context.WithoutCancel(ctx), proj.Thread.ID)
 	if err != nil || !ok {
-		finalProj = proj
+		return workflow.AgentStepResult{ThreadID: proj.Thread.ID},
+			fmt.Errorf("workflow agent step %q: read result: %w", req.StepID, cmp.Or(err, orchestrator.ErrThreadNotFound))
 	}
+	finalRunIndex := slices.IndexFunc(finalProj.Runs, func(run domain.Run) bool { return run.ID == runID })
+	if finalRunIndex < 0 {
+		return workflow.AgentStepResult{ThreadID: proj.Thread.ID},
+			fmt.Errorf("workflow agent step %q: initial run disappeared", req.StepID)
+	}
+	finalRun := finalProj.Runs[finalRunIndex]
 
 	output := extractRunAssistantOutput(&finalProj, runID, finalRun)
 	res := workflow.AgentStepResult{
@@ -168,7 +176,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	}
 
 	if finalRun.Status != domain.RunStatusCompleted {
-		detail := extractRunErrorDetail(&finalProj, runID, finalRun)
+		detail := RunFailureDetail(finalProj, finalRun)
 		if detail != "" {
 			return res, fmt.Errorf("agent step %q ended with status %s: %s", req.StepID, finalRun.Status, detail)
 		}
@@ -222,10 +230,10 @@ func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID
 	return ""
 }
 
-func extractRunErrorDetail(proj *domain.ThreadProjection, runID domain.RunID, run domain.Run) string {
+func RunFailureDetail(proj domain.ThreadProjection, run domain.Run) string {
 	for i := len(proj.TurnItems) - 1; i >= 0; i-- {
 		it := proj.TurnItems[i]
-		if it.RunID != nil && *it.RunID != runID {
+		if it.RunID != nil && *it.RunID != run.ID {
 			continue
 		}
 		if it.Type == domain.TurnItemError {

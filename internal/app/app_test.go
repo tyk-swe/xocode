@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -812,7 +813,7 @@ func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
 	if err != nil || sent.RunID == nil || sent.DispatchMode.Type != domain.DispatchStartImmediately {
 		t.Fatalf("send through the owner: %+v (err=%v)", sent, err)
 	}
-	run, _, err := second.WaitForSentMessage(ctx, created.Thread.ID, sent)
+	run, _, err := second.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID)
 	if err != nil || run.Status != domain.RunStatusCompleted {
 		t.Fatalf("wait for the relayed run: %s (err=%v)", run.Status, err)
 	}
@@ -901,4 +902,55 @@ func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
 		t.Fatalf("an owner that exits should be reported, got %v", err)
 	}
 	expectExpired(patient, orphaned.CommandID)
+}
+
+func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	open := func(opts ...app.Option) error {
+		opened, err := app.Open(ctx, append([]app.Option{app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter)}, opts...)...)
+		if err != nil {
+			return err
+		}
+		return opened.Close(ctx)
+	}
+	if err := open(); err != nil {
+		t.Fatalf("create the home: %v", err)
+	}
+
+	stop := make(chan struct{})
+	readerFailures := make(chan error, 2)
+	var readers sync.WaitGroup
+	for range cap(readerFailures) {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := open(app.WithSharedRead()); err != nil {
+					readerFailures <- err
+					return
+				}
+			}
+		})
+	}
+	var writerFailure error
+	for range 20 {
+		if writerFailure = open(); writerFailure != nil {
+			break
+		}
+	}
+	close(stop)
+	readers.Wait()
+	close(readerFailures)
+	if writerFailure != nil {
+		t.Fatalf("a process that runs work was turned away by readers: %v", writerFailure)
+	}
+	for err := range readerFailures {
+		t.Fatalf("reader: %v", err)
+	}
 }

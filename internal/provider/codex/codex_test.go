@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +37,10 @@ func TestHelperProcess(t *testing.T) {
 	if slices.Contains(args, "--version") {
 		fmt.Println("codex-cli 0.156.0")
 		return
+	}
+
+	if path := os.Getenv("XOCODE_FAKE_PID_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
 
 	mode := os.Getenv("XOCODE_CODEX_FAKE_MODE")
@@ -1070,8 +1077,28 @@ func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
 	}
 }
 
+func assertOwnProcessGroup(t *testing.T, pidFile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	pid, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read provider pid: %v", err)
+	}
+	group, err := exec.Command("ps", "-o", "pgid=", "-p", string(pid)).Output()
+	if err != nil {
+		t.Fatalf("read process group: %v", err)
+	}
+	if strings.TrimSpace(string(group)) != string(pid) {
+		t.Fatalf("provider process %s is in group %s, so Ctrl-C in the terminal would reach it", pid, strings.TrimSpace(string(group)))
+	}
+}
+
 func TestSteerForkAndRollback(t *testing.T) {
 	// 1) Steer + Fork + Rollback (thread/rollback)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("XOCODE_FAKE_PID_FILE", pidFile)
 	adapter := newFakeCodexAdapter(t, "steer")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1087,9 +1114,12 @@ func TestSteerForkAndRollback(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 	in := makeCodexTurnInput(threadID, pt, "initial", policy, "")
-	if err := sess.StartTurn(ctx, in); err != nil {
+	startCtx, startReturned := context.WithCancel(ctx)
+	if err := sess.StartTurn(startCtx, in); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
+	startReturned()
+	assertOwnProcessGroup(t, pidFile)
 
 	var turnID domain.ProviderTurnID
 	timeout := time.After(5 * time.Second)

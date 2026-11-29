@@ -25,6 +25,10 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 			}
 			defer func() { _ = a.Close(context.Background()) }()
 
+			if err := st.drain(ctx, a, cmd.ErrOrStderr()); err != nil {
+				return err
+			}
+
 			report, err := a.Doctor(ctx, fixFlag)
 			if err != nil {
 				return err

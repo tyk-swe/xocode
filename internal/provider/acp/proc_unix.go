@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-func configureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-}
-
 func exitSignal(exitErr *exec.ExitError) string {
 	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		return status.Signal().String()

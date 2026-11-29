@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -130,7 +131,8 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 			}
 
 			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
-			run, runErr := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+			run, startErr := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+			runErr := errors.Join(startErr, a.Drain(ctx))
 			stopWatching()
 			detail, _, _ := a.Workflows().GetRun(context.Background(), run.ID)
 
@@ -381,20 +383,21 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				Reason: reason,
 			})
 			if err != nil {
-				return err
+				return errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr()))
 			}
 
 			var resumedRun *domain.WorkflowRun
 			var resumeErr error
+			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
 			if resumeFlag {
-				stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
 				r, rerr := a.Workflows().Resume(ctx, runID)
-				stopWatching()
 				if r.ID != "" {
 					resumedRun = &r
 				}
 				resumeErr = rerr
 			}
+			resumeErr = errors.Join(resumeErr, a.Drain(ctx))
+			stopWatching()
 
 			if st.asJSON {
 				payload := map[string]any{
@@ -441,7 +444,8 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 
 			runID := domain.WorkflowRunID(args[0])
 			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
-			run, runErr := a.Workflows().Resume(ctx, runID)
+			run, resumeErr := a.Workflows().Resume(ctx, runID)
+			runErr := errors.Join(resumeErr, a.Drain(ctx))
 			stopWatching()
 			detail, _, _ := a.Workflows().GetRun(context.Background(), runID)
 
@@ -484,7 +488,7 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 
 			runID := domain.WorkflowRunID(args[0])
 			run, err := a.CancelWorkflow(ctx, runID, reason)
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 

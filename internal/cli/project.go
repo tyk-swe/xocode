@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 func newProjectCmd(st *rootState) *cobra.Command {
@@ -42,7 +42,7 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 			defer func() { _ = a.Close(context.Background()) }()
 
 			proj, created, err := a.EnsureProject(ctx, args[0])
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 			if strings.TrimSpace(title) != "" && proj.Title != strings.TrimSpace(title) {
@@ -138,7 +138,8 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 				}
 			}
 
-			if err := a.Engine().RemoveProject(ctx, proj.ID); err != nil {
+			removeErr := a.Engine().RemoveProject(ctx, proj.ID)
+			if err := errors.Join(removeErr, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 			if st.asJSON {
@@ -152,6 +153,3 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 		},
 	}
 }
-
-// Keep orchestrator import referenced cleanly if future project helpers expand.
-var _ = orchestrator.ErrProjectNotFound

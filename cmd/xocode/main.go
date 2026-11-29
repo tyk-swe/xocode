@@ -13,6 +13,7 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop)
 
 	if err := cli.Execute(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

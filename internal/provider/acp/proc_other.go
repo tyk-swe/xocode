@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-func configureProcessGroup(_ *exec.Cmd) {}
-
 func exitSignal(_ *exec.ExitError) string {
 	return ""
 }

@@ -89,6 +89,7 @@ type ThreadShell struct {
 	LatestRunID            *RunID                        `json:"latestRunId,omitempty"`
 	ActiveRunID            *RunID                        `json:"activeRunId,omitempty"`
 	QueuedRunCount         int                           `json:"queuedRunCount"`
+	HeldQueuedRunCount     int                           `json:"heldQueuedRunCount,omitempty"`
 	Status                 ShellThreadStatus             `json:"status"`
 	LastError              string                        `json:"lastError,omitempty"`
 	LastErrorClass         ProviderFailureClass          `json:"lastErrorClass,omitempty"`
@@ -205,6 +206,9 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 		if r.Status == RunStatusQueued {
 			shell.QueuedRunCount++
+			if r.QueueHeld {
+				shell.HeldQueuedRunCount++
+			}
 		}
 	}
 	if latestRun != nil {

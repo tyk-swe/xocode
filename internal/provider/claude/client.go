@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
@@ -65,6 +67,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	if len(opts.Env) > 0 {
 		cmd.Env = opts.Env
 	}
+	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

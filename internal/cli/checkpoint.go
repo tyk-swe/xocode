@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -216,19 +218,19 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 				RestoreFiles: !noFilesFlag,
 			}, orchestrator.WithForceRollback(forceFlag))
 			if err != nil {
-				return err
+				return errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr()))
 			}
 
-			// Wait for the asynchronous outbox rollback effect to finish so CLI returns
-			// the true coordinated outcome.
-			finalProj, err := a.Engine().WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
-				return p.Thread.RollbackRequestID == nil
-			})
-			if err != nil {
-				return err
+			drainErr := st.drain(ctx, a, cmd.ErrOrStderr())
+			finalProj, found, err := a.Engine().GetThreadProjection(context.WithoutCancel(ctx), tid)
+			if err != nil || !found {
+				return errors.Join(drainErr, cmp.Or(err, orchestrator.ErrThreadNotFound))
 			}
 			if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == cmdID {
-				return fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message)
+				return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message))
+			}
+			if drainErr != nil {
+				return drainErr
 			}
 
 			if st.asJSON {

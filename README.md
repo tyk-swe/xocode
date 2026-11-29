@@ -64,7 +64,7 @@ xocode .
 
 # 2. Or drive xocode headlessly from the CLI
 xocode project add /path/to/repo
-xocode thread start "Add unit tests for parser" --project /path/to/repo --provider claude --worktree --wait
+xocode thread start "Add unit tests for parser" --project /path/to/repo --provider claude --worktree
 xocode thread list
 xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id>
@@ -82,12 +82,17 @@ These commands also work from a second terminal, which hands them to the running
 
 - `thread approve` and `thread answer`
 - `thread stop`
-- `thread send` with `--steer` or `--queue`, including `--wait` and the model flags
+- `thread send` with `--steer` or `--queue`, including the model flags
+- `thread queue resume`, `start`, `move` and `cancel` (`thread queue list` only reads)
 - `workflow cancel`
 
 The TUI, every other command that changes state, and `doctor --fix` fail while another process is using the home. To run a second instance, pass a different `--home`.
 
+There is no background daemon, so a command that changes state stays open until the work it started has finished. `thread start` with a prompt and `thread send` wait for their run and print the reply. The old `--wait` flag is still accepted and has no effect. Both exit with an error when the run fails, is interrupted or ends up held in the queue, and a held run comes with the command that resumes it. A command also exits with an error if nothing can finish the remaining work, and starting a provider session times out after two minutes.
+
 A command that is waiting on a run prints each pending approval or question to stderr, along with the exact command that answers it.
+
+Press `Ctrl+C` once to stop the threads a command is waiting on, and again to kill the command. In a second terminal it only stops waiting, because the running process owns the work.
 
 The handoff goes through the SQLite database in the home and has no authentication of its own. Anyone who can write to the home can answer approvals and send prompts, so keep it private to your user.
 
@@ -114,10 +119,10 @@ xocode thread start [prompt] [--project <id|path>] [--provider <id>] [--model <i
                              [--effort <low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                              [--mode <runtime-mode>] [--interaction <default|plan>]
                              [--worktree] [--branch <name>] [--base <ref>]
-                             [--title <title>] [--wait]
+                             [--title <title>]
 xocode thread send <thread-id> <message> [--model <id>]
                                          [--effort <low|medium|high|xhigh|max|ultra|ultrathink>]
-                                         [--fast] [--steer] [--queue] [--wait]
+                                         [--fast] [--steer] [--queue]
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread fork <thread-id> [--run <run-id>] [--checkpoint <cp-id>]
@@ -128,6 +133,11 @@ xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSess
                                                [--option <index|label>] [--feedback <text>]
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
 xocode thread delete <thread-id> [--force]
+xocode thread queue list <thread-id>
+xocode thread queue resume <thread-id>
+xocode thread queue start <thread-id> <run-id>
+xocode thread queue move <thread-id> <run-id> [--before <run-id>]
+xocode thread queue cancel <thread-id> <run-id>
 ```
 
 ### Checkpoints

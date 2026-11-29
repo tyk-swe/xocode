@@ -153,6 +153,15 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	return nil
 }
 
+func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
+	sqlTx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("store: begin read tx: %w", err)
+	}
+	defer func() { _ = sqlTx.Rollback() }()
+	return fn(&Tx{tx: sqlTx})
+}
+
 // Sub-store accessors on *Store (non-transactional / auto-commit).
 func (s *Store) Events() *EventStore            { return &EventStore{exec: s.db} }
 func (s *Store) Projections() *ProjectionStore  { return &ProjectionStore{exec: s.db} }
