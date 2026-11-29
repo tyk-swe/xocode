@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -15,25 +15,36 @@ import (
 type sidebarRowKind int
 
 const (
-	sidebarRowProject sidebarRowKind = iota
+	sidebarRowSection sidebarRowKind = iota
+	sidebarRowProject
 	sidebarRowThread
+	sidebarRowSettledShelf
 )
 
 type sidebarRow struct {
-	kind    sidebarRowKind
-	project domain.Project
-	thread  domain.ThreadShell
+	kind         sidebarRowKind
+	sectionTitle string
+	settledCount int
+	project      domain.Project
+	thread       domain.ThreadShell
 }
 
-// sidebarModel manages the left project/thread tree, filtering, unread markers, and navigation.
+type sidebarRowHit struct {
+	rowIdx    int
+	startLine int
+	endLine   int
+}
+
 type sidebarModel struct {
-	theme        Theme
-	width        int
-	height       int
-	focused      bool
-	filtering    bool
-	showArchived bool
-	filterInput  textinput.Model
+	theme          Theme
+	width          int
+	height         int
+	focused        bool
+	filtering      bool
+	showArchived   bool
+	showSettled    bool
+	groupByProject bool
+	filterInput    textinput.Model
 
 	projects       []domain.Project
 	threads        []domain.ThreadShell
@@ -61,8 +72,8 @@ func newSidebarModel(theme Theme) sidebarModel {
 func (s *sidebarModel) SetSize(width, height int) {
 	s.width = max(width, 0)
 	s.height = max(height, 0)
-	inner := max(s.width-6, 4)
-	s.filterInput.Width = inner
+	s.filterInput.Width = max(s.width-6, 4)
+	s.ensureCursorVisible()
 }
 
 func (s *sidebarModel) SetFocused(focused bool) {
@@ -71,6 +82,18 @@ func (s *sidebarModel) SetFocused(focused bool) {
 		s.filtering = false
 		s.filterInput.Blur()
 	}
+}
+
+func (s *sidebarModel) ToggleGrouping() bool {
+	s.groupByProject = !s.groupByProject
+	s.rebuildRows()
+	return s.groupByProject
+}
+
+func (s *sidebarModel) ToggleSettledShelf() bool {
+	s.showSettled = !s.showSettled
+	s.rebuildRows()
+	return s.showSettled
 }
 
 func (s *sidebarModel) SetData(projects []domain.Project, threads []domain.ThreadShell, archived []domain.ThreadShell) {
@@ -120,6 +143,13 @@ func (s *sidebarModel) SetActiveThread(threadID domain.ThreadID) {
 	}
 }
 
+func (s *sidebarModel) SelectedRow() (sidebarRow, bool) {
+	if s.cursor >= 0 && s.cursor < len(s.rows) {
+		return s.rows[s.cursor], true
+	}
+	return sidebarRow{}, false
+}
+
 func (s *sidebarModel) SelectedThread() (domain.ThreadShell, bool) {
 	if s.cursor >= 0 && s.cursor < len(s.rows) && s.rows[s.cursor].kind == sidebarRowThread {
 		return s.rows[s.cursor].thread, true
@@ -148,25 +178,204 @@ func (s *sidebarModel) ClearFilter() {
 	s.rebuildRows()
 }
 
+func (s *sidebarModel) projectLookup() map[domain.ProjectID]domain.Project {
+	out := make(map[domain.ProjectID]domain.Project, len(s.projects))
+	for _, p := range s.projects {
+		out[p.ID] = p
+	}
+	return out
+}
+
+func (s *sidebarModel) projectFor(id domain.ProjectID, lookup map[domain.ProjectID]domain.Project) domain.Project {
+	if p, ok := lookup[id]; ok {
+		return p
+	}
+	return domain.Project{ID: id, Title: string(id)}
+}
+
+func isWorkingInboxThread(th domain.ThreadShell) bool {
+	if th.PendingRuntimeRequest != nil {
+		return false
+	}
+	if th.ActiveRunID != nil {
+		return true
+	}
+	switch th.Status {
+	case domain.ShellStatusRunning, domain.ShellStatusStarting, domain.ShellStatusPreparing, domain.ShellStatusWaiting:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSelectableSidebarRow(kind sidebarRowKind) bool {
+	return kind == sidebarRowThread || kind == sidebarRowSettledShelf
+}
+
 func (s *sidebarModel) rebuildRows() {
 	query := strings.ToLower(strings.TrimSpace(s.filterInput.Value()))
 	var prevSelectedID domain.ThreadID
-	if t, ok := s.SelectedThread(); ok {
-		prevSelectedID = t.ID
+	wasOnSettledShelf := false
+	if row, ok := s.SelectedRow(); ok {
+		if row.kind == sidebarRowThread {
+			prevSelectedID = row.thread.ID
+		} else if row.kind == sidebarRowSettledShelf {
+			wasOnSettledShelf = true
+		}
 	}
 
-	sourceThreads := s.threads
+	lookup := s.projectLookup()
+	if s.groupByProject {
+		s.rows = s.buildProjectRows(query, lookup)
+	} else {
+		s.rows = s.buildInboxRows(query, lookup)
+	}
+
+	s.cursor = -1
+	if wasOnSettledShelf {
+		for i, row := range s.rows {
+			if row.kind == sidebarRowSettledShelf {
+				s.cursor = i
+				break
+			}
+		}
+	}
+	targetID := prevSelectedID
+	if targetID == "" {
+		targetID = s.activeThreadID
+	}
+	if s.cursor < 0 && targetID != "" {
+		for i, row := range s.rows {
+			if row.kind == sidebarRowThread && row.thread.ID == targetID {
+				s.cursor = i
+				break
+			}
+		}
+	}
+	if s.cursor < 0 {
+		for i, row := range s.rows {
+			if isSelectableSidebarRow(row.kind) {
+				s.cursor = i
+				break
+			}
+		}
+	}
+	if s.cursor < 0 && len(s.rows) > 0 {
+		s.cursor = 0
+	}
+	s.ensureCursorVisible()
+}
+
+func (s *sidebarModel) buildInboxRows(query string, lookup map[domain.ProjectID]domain.Project) []sidebarRow {
+	var pinned, active, working, settled, archived []domain.ThreadShell
+
+	for _, th := range s.threads {
+		if !domain.IsListedThreadLineage(th.Lineage) {
+			continue
+		}
+		proj := s.projectFor(th.ProjectID, lookup)
+		if query != "" && !matchesThreadQuery(th, proj.Title, query) {
+			continue
+		}
+		switch {
+		case th.Settled:
+			settled = append(settled, th)
+		case th.Pinned:
+			pinned = append(pinned, th)
+		case isWorkingInboxThread(th):
+			working = append(working, th)
+		default:
+			active = append(active, th)
+		}
+	}
+
 	if s.showArchived {
-		sourceThreads = append(append([]domain.ThreadShell(nil), s.threads...), s.archived...)
+		for _, th := range s.archived {
+			if !domain.IsListedThreadLineage(th.Lineage) {
+				continue
+			}
+			proj := s.projectFor(th.ProjectID, lookup)
+			if query != "" && !matchesThreadQuery(th, proj.Title, query) {
+				continue
+			}
+			archived = append(archived, th)
+		}
 	}
 
-	// Group listed threads by project ID.
+	sortByPinned := func(list []domain.ThreadShell) {
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].PinnedAt != nil && list[j].PinnedAt != nil && !list[i].PinnedAt.Equal(*list[j].PinnedAt) {
+				return list[i].PinnedAt.After(*list[j].PinnedAt)
+			}
+			return list[i].UpdatedAt.After(list[j].UpdatedAt)
+		})
+	}
+	sortByUpdated := func(list []domain.ThreadShell) {
+		sort.SliceStable(list, func(i, j int) bool {
+			return list[i].UpdatedAt.After(list[j].UpdatedAt)
+		})
+	}
+
+	sortByPinned(pinned)
+	sortByUpdated(active)
+	sortByUpdated(working)
+	sortByUpdated(settled)
+	sortByUpdated(archived)
+
+	rows := make([]sidebarRow, 0, len(pinned)+len(active)+len(working)+len(settled)+len(archived)+6)
+	appendSection := func(title string, list []domain.ThreadShell) {
+		if len(list) == 0 {
+			return
+		}
+		rows = append(rows, sidebarRow{kind: sidebarRowSection, sectionTitle: title})
+		for _, th := range list {
+			rows = append(rows, sidebarRow{
+				kind:    sidebarRowThread,
+				project: s.projectFor(th.ProjectID, lookup),
+				thread:  th,
+			})
+		}
+	}
+
+	appendSection("PINNED", pinned)
+	appendSection("ACTIVE", active)
+	appendSection("WORKING", working)
+
+	if len(settled) > 0 {
+		rows = append(rows, sidebarRow{
+			kind:         sidebarRowSettledShelf,
+			settledCount: len(settled),
+		})
+		if s.showSettled || query != "" {
+			for _, th := range settled {
+				rows = append(rows, sidebarRow{
+					kind:    sidebarRowThread,
+					project: s.projectFor(th.ProjectID, lookup),
+					thread:  th,
+				})
+			}
+		}
+	}
+
+	if len(archived) > 0 {
+		appendSection("ARCHIVED", archived)
+	}
+	return rows
+}
+
+func (s *sidebarModel) buildProjectRows(query string, lookup map[domain.ProjectID]domain.Project) []sidebarRow {
+	sourceThreads := append([]domain.ThreadShell(nil), s.threads...)
+	if s.showArchived {
+		sourceThreads = append(sourceThreads, s.archived...)
+	}
+
 	byProject := make(map[domain.ProjectID][]domain.ThreadShell)
 	for _, th := range sourceThreads {
 		if !domain.IsListedThreadLineage(th.Lineage) {
 			continue
 		}
-		if query != "" && !matchesThreadQuery(th, query) {
+		proj := s.projectFor(th.ProjectID, lookup)
+		if query != "" && !matchesThreadQuery(th, proj.Title, query) {
 			continue
 		}
 		byProject[th.ProjectID] = append(byProject[th.ProjectID], th)
@@ -174,6 +383,9 @@ func (s *sidebarModel) rebuildRows() {
 	for pid := range byProject {
 		list := byProject[pid]
 		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].Pinned != list[j].Pinned {
+				return list[i].Pinned
+			}
 			return list[i].UpdatedAt.After(list[j].UpdatedAt)
 		})
 		byProject[pid] = list
@@ -194,7 +406,6 @@ func (s *sidebarModel) rebuildRows() {
 		}
 	}
 
-	// Include orphan threads whose project wasn't in s.projects.
 	var orphanPIDs []domain.ProjectID
 	for pid := range byProject {
 		if !seenProjects[pid] {
@@ -209,35 +420,7 @@ func (s *sidebarModel) rebuildRows() {
 			rows = append(rows, sidebarRow{kind: sidebarRowThread, project: placeholder, thread: th})
 		}
 	}
-
-	s.rows = rows
-
-	// Restore cursor to previously selected thread, active thread, or first thread.
-	targetID := prevSelectedID
-	if targetID == "" {
-		targetID = s.activeThreadID
-	}
-	s.cursor = -1
-	if targetID != "" {
-		for i, row := range s.rows {
-			if row.kind == sidebarRowThread && row.thread.ID == targetID {
-				s.cursor = i
-				break
-			}
-		}
-	}
-	if s.cursor < 0 {
-		for i, row := range s.rows {
-			if row.kind == sidebarRowThread {
-				s.cursor = i
-				break
-			}
-		}
-	}
-	if s.cursor < 0 && len(s.rows) > 0 {
-		s.cursor = 0
-	}
-	s.ensureCursorVisible()
+	return rows
 }
 
 func (s *sidebarModel) Move(delta int) {
@@ -259,16 +442,22 @@ func (s *sidebarModel) Move(delta int) {
 			idx = len(s.rows) - 1
 			break
 		}
-		if s.rows[idx].kind == sidebarRowThread {
+		if isSelectableSidebarRow(s.rows[idx].kind) {
 			s.cursor = idx
 			s.ensureCursorVisible()
 			return
 		}
 	}
-	// If no thread found in that direction, stay on current valid thread if possible.
-	if s.cursor >= 0 && s.cursor < len(s.rows) && s.rows[s.cursor].kind == sidebarRowThread {
+	if s.cursor >= 0 && s.cursor < len(s.rows) && isSelectableSidebarRow(s.rows[s.cursor].kind) {
 		s.ensureCursorVisible()
 	}
+}
+
+func (s *sidebarModel) Scroll(delta int) {
+	if len(s.rows) == 0 {
+		return
+	}
+	s.offset = clampInt(s.offset+delta, 0, max(len(s.rows)-1, 0))
 }
 
 func (s *sidebarModel) UpdateFilter(msg tea.Msg) tea.Cmd {
@@ -278,13 +467,23 @@ func (s *sidebarModel) UpdateFilter(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-func (s *sidebarModel) visibleRowCapacity() int {
-	// Account for outer border (2), title line (1), filter line (1), footer hint (1).
-	capLines := s.height - 6
-	if capLines < 2 {
-		capLines = 2
+func (s *sidebarModel) cardHeight() int {
+	if s.height < 22 {
+		return 2
 	}
-	return capLines
+	return 3
+}
+
+func (s *sidebarModel) rowHeight(row sidebarRow) int {
+	if row.kind == sidebarRowThread {
+		return s.cardHeight()
+	}
+	return 1
+}
+
+func (s *sidebarModel) visibleLineBudget() int {
+	// Outer border (2) + header line (1) + filter/action line (1).
+	return max(s.height-4, 2)
 }
 
 func (s *sidebarModel) ensureCursorVisible() {
@@ -292,18 +491,35 @@ func (s *sidebarModel) ensureCursorVisible() {
 		s.offset = 0
 		return
 	}
-	// Each thread takes ~2 lines and each project header takes 1 line.
-	// Keep cursor within a conservative row window.
-	maxItems := max(s.visibleRowCapacity()/2, 2)
 	if s.cursor < s.offset {
 		s.offset = s.cursor
 	}
-	if s.cursor >= s.offset+maxItems {
-		s.offset = s.cursor - maxItems + 1
+	budget := s.visibleLineBudget()
+	for s.offset < s.cursor {
+		used := 0
+		for i := s.offset; i <= s.cursor && i < len(s.rows); i++ {
+			used += s.rowHeight(s.rows[i])
+		}
+		if used <= budget {
+			break
+		}
+		s.offset++
 	}
 	if s.offset < 0 {
 		s.offset = 0
 	}
+}
+
+func (s sidebarModel) RowAtRelativeY(relY int) (sidebarRow, int, bool) {
+	_, hits := s.renderLinesWithHits()
+	// Account for top border (1 line).
+	contentY := relY - 1
+	for _, h := range hits {
+		if contentY >= h.startLine && contentY <= h.endLine && h.rowIdx >= 0 && h.rowIdx < len(s.rows) {
+			return s.rows[h.rowIdx], h.rowIdx, true
+		}
+	}
+	return sidebarRow{}, -1, false
 }
 
 func (s sidebarModel) View() string {
@@ -313,91 +529,7 @@ func (s sidebarModel) View() string {
 	innerW := max(s.width-2, 4)
 	innerH := max(s.height-2, 2)
 
-	titleStyle := s.theme.PaneTitleDim
-	if s.focused {
-		titleStyle = s.theme.PaneTitle
-	}
-	header := titleStyle.Render(fmt.Sprintf("THREADS (%d)", len(s.threads)))
-	if s.showArchived {
-		header += " " + s.theme.Subtle.Render("[+arch]")
-	}
-
-	var lines []string
-	lines = append(lines, truncateString(header, innerW))
-
-	if s.filtering || s.filterInput.Value() != "" {
-		lines = append(lines, s.filterInput.View())
-	} else {
-		lines = append(lines, s.theme.Subtle.Render("Press / to filter · n new"))
-	}
-
-	availableLines := max(innerH-len(lines)-1, 1)
-
-	if len(s.rows) == 0 {
-		lines = append(lines, s.theme.Muted.Render("No threads yet."))
-		lines = append(lines, s.theme.Subtle.Render("Press Ctrl+N to start one."))
-	} else {
-		used := 0
-		for i := s.offset; i < len(s.rows) && used < availableLines; i++ {
-			row := s.rows[i]
-			if row.kind == sidebarRowProject {
-				projTitle := "▾ " + row.project.Title
-				if projTitle == "▾ " {
-					projTitle = "▾ " + string(row.project.ID)
-				}
-				lines = append(lines, s.theme.ProjectRow.Render(truncateString(projTitle, innerW)))
-				used++
-				continue
-			}
-
-			th := row.thread
-			isSelected := i == s.cursor && s.focused
-			isActive := th.ID == s.activeThreadID
-			isUnread := s.unread[th.ID]
-
-			prefix := "  "
-			if isActive {
-				prefix = "▸ "
-			}
-			if isUnread {
-				prefix = s.theme.UnreadDot.Render("● ")
-			}
-
-			titleText := th.Title
-			if strings.TrimSpace(titleText) == "" {
-				titleText = string(th.ID)
-			}
-
-			titleBudget := max(innerW-4, 6)
-			line1 := prefix + truncateString(titleText, titleBudget)
-
-			rowStyle := s.theme.ThreadRow
-			if isSelected {
-				rowStyle = s.theme.ThreadRowFocused
-			} else if isActive {
-				rowStyle = s.theme.ThreadRowActive
-			}
-			lines = append(lines, rowStyle.Width(innerW).Render(line1))
-			used++
-
-			if used < availableLines {
-				metaParts := []string{s.theme.RenderStatusPill(th)}
-				if th.QueuedRunCount > 0 {
-					metaParts = append(metaParts, s.theme.PillQueued.Render(fmt.Sprintf("+%dq", th.QueuedRunCount)))
-				}
-				if th.Branch != "" {
-					metaParts = append(metaParts, s.theme.PillWorktree.Render("⎇ "+truncateString(th.Branch, 12)))
-				} else if th.ProviderInstanceID != "" {
-					metaParts = append(metaParts, s.theme.Subtle.Render(string(th.ProviderInstanceID)))
-				}
-				meta := "  " + strings.Join(metaParts, " ")
-				lines = append(lines, meta)
-				used++
-			}
-		}
-	}
-
-	// Pad or trim to innerH so borders align cleanly.
+	lines, _ := s.renderLinesWithHits()
 	for len(lines) < innerH {
 		lines = append(lines, "")
 	}
@@ -405,16 +537,229 @@ func (s sidebarModel) View() string {
 		lines = lines[:innerH]
 	}
 
-	body := strings.Join(lines, "\n")
+	clipped := make([]string, len(lines))
+	for i, l := range lines {
+		clipped[i] = truncateString(l, innerW)
+	}
+
 	borderStyle := s.theme.Pane
 	if s.focused {
 		borderStyle = s.theme.PaneFocused
 	}
-	return borderStyle.Width(innerW).Height(innerH).Render(body)
+	rendered := borderStyle.Width(innerW).Height(innerH).Render(strings.Join(clipped, "\n"))
+	return clipLinesToWidth(rendered, s.width)
 }
 
-func matchesThreadQuery(th domain.ThreadShell, query string) bool {
+func (s sidebarModel) renderLinesWithHits() ([]string, []sidebarRowHit) {
+	if s.width <= 4 || s.height <= 4 {
+		return nil, nil
+	}
+	innerW := max(s.width-2, 4)
+	innerH := max(s.height-2, 2)
+
+	titleStyle := s.theme.PaneTitleDim
+	if s.focused {
+		titleStyle = s.theme.PaneTitle
+	}
+	modeTag := "INBOX"
+	if s.groupByProject {
+		modeTag = "PROJECTS"
+	}
+	leftHeader := titleStyle.Render(fmt.Sprintf("%s (%d)", modeTag, len(s.threads)))
+	var rightParts []string
+	if s.showArchived {
+		rightParts = append(rightParts, s.theme.Subtle.Render("+arch"))
+	}
+	rightHeader := strings.Join(rightParts, " ")
+
+	lines := make([]string, 0, innerH)
+	lines = append(lines, alignLeftRight(leftHeader, rightHeader, innerW))
+
+	if s.filtering || s.filterInput.Value() != "" {
+		lines = append(lines, truncateString(s.filterInput.View(), innerW))
+	} else {
+		lines = append(lines, s.theme.Subtle.Render(truncateString("/ filter · n new · g view", innerW)))
+	}
+
+	availableLines := max(innerH-len(lines), 1)
+	var hits []sidebarRowHit
+
+	if len(s.rows) == 0 {
+		lines = append(lines, s.theme.Muted.Render(truncateString("No threads yet.", innerW)))
+		if len(lines) < innerH {
+			lines = append(lines, s.theme.Subtle.Render(truncateString("Type below or press n.", innerW)))
+		}
+		return lines, hits
+	}
+
+	used := 0
+	cardLinesCount := s.cardHeight()
+	for i := s.offset; i < len(s.rows) && used < availableLines; i++ {
+		row := s.rows[i]
+		startLine := len(lines)
+		switch row.kind {
+		case sidebarRowSection:
+			lines = append(lines, s.theme.InboxSectionHeader.Render(truncateString(row.sectionTitle, innerW)))
+			used++
+		case sidebarRowProject:
+			projTitle := "▾ " + row.project.Title
+			if projTitle == "▾ " {
+				projTitle = "▾ " + string(row.project.ID)
+			}
+			lines = append(lines, s.theme.ProjectRow.Render(truncateString(projTitle, innerW)))
+			used++
+		case sidebarRowSettledShelf:
+			caret := "▸"
+			if s.showSettled || strings.TrimSpace(s.filterInput.Value()) != "" {
+				caret = "▾"
+			}
+			label := fmt.Sprintf("%s Settled (%d)", caret, row.settledCount)
+			isSelected := i == s.cursor && s.focused
+			if isSelected {
+				lines = append(lines, s.theme.ThreadRowFocused.Width(innerW).Render(truncateString(label, max(innerW-2, 4))))
+			} else {
+				lines = append(lines, s.theme.InboxSectionHeader.Render(truncateString(label, innerW)))
+			}
+			used++
+			hits = append(hits, sidebarRowHit{rowIdx: i, startLine: startLine, endLine: len(lines) - 1})
+		case sidebarRowThread:
+			remaining := availableLines - used
+			if remaining <= 0 {
+				break
+			}
+			take := min(cardLinesCount, remaining)
+			card := s.renderThreadCard(row, i == s.cursor && s.focused, innerW, take)
+			lines = append(lines, card...)
+			used += len(card)
+			hits = append(hits, sidebarRowHit{rowIdx: i, startLine: startLine, endLine: len(lines) - 1})
+		}
+	}
+
+	return lines, hits
+}
+
+func (s sidebarModel) renderThreadCard(row sidebarRow, isSelected bool, innerW int, maxLines int) []string {
+	th := row.thread
+	isActive := th.ID == s.activeThreadID
+	isUnread := s.unread[th.ID] || th.HasUnseenCompletion || th.HasUnseenFailure
+
+	cardStyle := s.theme.InboxCard
+	contentW := max(innerW-2, 4)
+	if isSelected {
+		cardStyle = s.theme.InboxCardSelected
+		contentW = max(innerW-3, 4)
+	} else if isActive {
+		cardStyle = s.theme.InboxCardActive
+		contentW = max(innerW-3, 4)
+	}
+
+	projName := strings.TrimSpace(row.project.Title)
+	if projName == "" {
+		projName = string(row.project.ID)
+	}
+	if projName == "" {
+		projName = "workspace"
+	}
+	left1 := s.theme.Muted.Render(truncateString(projName, max(contentW/2, 6)))
+	if th.Pinned {
+		left1 = s.theme.Bold.Foreground(s.theme.Warning).Render("★ ") + left1
+	} else if isUnread {
+		left1 = s.theme.UnreadDot.Render("● ") + left1
+	}
+
+	right1 := s.renderInboxCardRight(th)
+	line1 := alignLeftRight(left1, right1, contentW)
+
+	titleText := strings.TrimSpace(th.Title)
+	if titleText == "" {
+		titleText = string(th.ID)
+	}
+	titleStyle := s.theme.Muted
+	if isSelected || isActive || isUnread {
+		titleStyle = s.theme.Bold
+	}
+	line2 := titleStyle.Render(truncateString(titleText, contentW))
+
+	cardLines := []string{line1}
+	if maxLines >= 2 {
+		cardLines = append(cardLines, line2)
+	}
+	if maxLines >= 3 {
+		left3 := s.theme.InboxMetaLine.Render("local")
+		if th.Branch != "" {
+			left3 = s.theme.InboxMetaLine.Foreground(s.theme.Accent).Render("⎇ " + truncateString(th.Branch, max(contentW/2, 8)))
+		}
+		var right3Parts []string
+		if th.QueuedRunCount > 0 {
+			right3Parts = append(right3Parts, s.theme.PillQueued.Padding(0, 0).Render(fmt.Sprintf("+%dq", th.QueuedRunCount)))
+		}
+		if th.ProviderInstanceID != "" {
+			right3Parts = append(right3Parts, s.theme.InboxMetaLine.Render(string(th.ProviderInstanceID)))
+		}
+		line3 := alignLeftRight(left3, strings.Join(right3Parts, " "), contentW)
+		cardLines = append(cardLines, line3)
+	}
+
+	rendered := cardStyle.Width(innerW).Render(strings.Join(cardLines, "\n"))
+	out := strings.Split(rendered, "\n")
+	if len(out) > maxLines {
+		out = out[:maxLines]
+	}
+	for i := range out {
+		out[i] = truncateString(out[i], innerW)
+	}
+	return out
+}
+
+func (s sidebarModel) renderInboxCardRight(th domain.ThreadShell) string {
+	switch th.StatusPill() {
+	case domain.StatusPillApproval:
+		return s.theme.PillApproval.Render("Approval")
+	case domain.StatusPillInput:
+		return s.theme.PillInput.Render("Input")
+	case domain.StatusPillWorking:
+		return s.theme.PillWorking.Render("Working")
+	case domain.StatusPillFailed:
+		return s.theme.PillFailed.Render("Failed")
+	case domain.StatusPillPlanReady:
+		return s.theme.PillPlanReady.Render("Plan Ready")
+	case domain.StatusPillDone:
+		return s.theme.PillDone.Render("Done")
+	}
+	if th.ArchivedAt != nil {
+		return s.theme.PillSettled.Render("Arch")
+	}
+	if th.Settled {
+		return s.theme.PillSettled.Render("Settled")
+	}
+	return s.theme.InboxTimestamp.Render(formatRelativeTime(th.UpdatedAt))
+}
+
+func formatRelativeTime(ts time.Time) string {
+	if ts.IsZero() {
+		return ""
+	}
+	d := time.Since(ts)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
+func matchesThreadQuery(th domain.ThreadShell, projectTitle string, query string) bool {
 	if strings.Contains(strings.ToLower(th.Title), query) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(projectTitle), query) {
 		return true
 	}
 	if strings.Contains(strings.ToLower(string(th.ID)), query) {
@@ -451,6 +796,3 @@ func removeShellByID(list []domain.ThreadShell, id domain.ThreadID) []domain.Thr
 	}
 	return out
 }
-
-// Keep lipgloss referenced in case future styles expand.
-var _ = lipgloss.NewStyle

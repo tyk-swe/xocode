@@ -279,3 +279,35 @@ func TestMockAdapterSimulatedProcessExit(t *testing.T) {
 		t.Fatalf("expected session.exited(137), got %+v", last)
 	}
 }
+
+func TestMockAdapterCatalogAndOptions(t *testing.T) {
+	ctx := context.Background()
+	adapter := mock.New()
+
+	probe := adapter.Probe(ctx)
+	if len(probe.Models) != 2 {
+		t.Fatalf("expected 2 mock models, got %d", len(probe.Models))
+	}
+	if probe.DefaultModel != "mock-model-1" || !probe.Models[0].IsDefault || probe.Models[1].IsDefault {
+		t.Fatalf("unexpected mock model defaults: default=%q models=%+v", probe.DefaultModel, probe.Models)
+	}
+	for _, m := range probe.Models {
+		var hasEffort, hasFast bool
+		for _, opt := range m.Options {
+			if opt.ID == "effort" && opt.Kind == provider.ModelOptionSelect && len(opt.Choices) == 5 {
+				hasEffort = true
+			}
+			if opt.ID == "fastMode" && opt.Kind == provider.ModelOptionBoolean {
+				hasFast = true
+			}
+		}
+		if !hasEffort || !hasFast {
+			t.Fatalf("mock model %q missing effort or fastMode option: %+v", m.ID, m.Options)
+		}
+	}
+
+	cat, err := adapter.DiscoverModels(ctx)
+	if err != nil || len(cat.Models) != 2 || cat.DefaultModel != probe.DefaultModel {
+		t.Fatalf("unexpected DiscoverModels result: %+v err=%v", cat, err)
+	}
+}

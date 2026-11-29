@@ -99,6 +99,8 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+const providerModelDiscoveryTimeout = 6 * time.Second
+
 // App is the single-process embedded xocode runtime wiring config, SQLite store,
 // hidden-ref Git checkpoints, provider registry, Orchestrator V2 engine, and durable workflows.
 type App struct {
@@ -110,8 +112,33 @@ type App struct {
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
 
+	probeCacheMu sync.RWMutex
+	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
+
 	closeOnce sync.Once
 	closeErr  error
+}
+
+type CancelQueuedRunInput struct {
+	CommandID domain.CommandID
+	ThreadID  domain.ThreadID
+	RunID     domain.RunID
+}
+
+type EditQueuedRunInput struct {
+	CommandID      domain.CommandID
+	ThreadID       domain.ThreadID
+	RunID          domain.RunID
+	Text           string
+	ModelSelection *domain.ModelSelection
+	Attachments    []domain.ChatAttachment
+}
+
+type PromoteQueuedRunToSteerInput struct {
+	CommandID   domain.CommandID
+	ThreadID    domain.ThreadID
+	QueuedRunID domain.RunID
+	TargetRunID domain.RunID
 }
 
 // Open boots the single-process embedded xocode runtime:
@@ -210,6 +237,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		engine:      eng,
 		workflows:   wfRunner,
 		recovery:    summary,
+		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
 	}, nil
 }
 
@@ -241,8 +269,11 @@ func (a *App) Close(ctx context.Context) error {
 	return a.closeErr
 }
 
-// Config returns the effective configuration loaded by App.
-func (a *App) Config() config.Config { return a.cfg }
+// Config returns a copy of the effective configuration loaded by App.
+func (a *App) Config() config.Config { return cloneConfig(a.cfg) }
+
+// DefaultConfig returns a copy of the effective configuration loaded by App.
+func (a *App) DefaultConfig() config.Config { return cloneConfig(a.cfg) }
 
 // Store returns the backing SQLite store.
 func (a *App) Store() *store.Store { return a.store }
@@ -347,9 +378,241 @@ func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Proje
 	return domain.Project{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, q)
 }
 
-// ResolveModelSelection resolves provider instance ID and model using explicit overrides,
+// ResolveModelSelection resolves provider instance ID, model, and default options using explicit overrides,
 // project defaults, config defaults, provider config defaults, and finally registered adapters.
 func (a *App) ResolveModelSelection(
+	project *domain.Project,
+	providerOverride domain.ProviderInstanceID,
+	modelOverride string,
+) (domain.ModelSelection, error) {
+	return resolveModelSelection(a.cfg, a.registry, project, providerOverride, modelOverride)
+}
+
+func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	results := a.registry.ProbeAll(ctx)
+	a.probeCacheMu.RLock()
+	defer a.probeCacheMu.RUnlock()
+	for i := range results {
+		cached, ok := a.probeCache[results[i].InstanceID]
+		if !ok {
+			continue
+		}
+		if len(cached.Models) > 0 {
+			results[i].Models = cloneModelInfos(cached.Models)
+		}
+		if cached.DefaultModel != "" {
+			results[i].DefaultModel = cached.DefaultModel
+		}
+	}
+	return results
+}
+
+func (a *App) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	adapters := a.registry.List()
+	results := make([]provider.ProbeResult, len(adapters))
+	var wg sync.WaitGroup
+	for i, adapter := range adapters {
+		wg.Add(1)
+		go func(idx int, ad provider.ProviderAdapter) {
+			defer wg.Done()
+			res, _ := a.discoverAdapterModels(ctx, ad)
+			results[idx] = res
+		}(i, adapter)
+	}
+	wg.Wait()
+
+	out := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(results))
+	a.probeCacheMu.Lock()
+	for _, res := range results {
+		a.probeCache[res.InstanceID] = cloneProbeResult(res)
+		out[res.InstanceID] = cloneProbeResult(res)
+	}
+	a.probeCacheMu.Unlock()
+	return out
+}
+
+func (a *App) DiscoverProviderModelsFor(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	adapter, err := a.registry.MustGet(id)
+	if err != nil {
+		return provider.ProbeResult{}, "", err
+	}
+	res, source := a.discoverAdapterModels(ctx, adapter)
+	a.probeCacheMu.Lock()
+	a.probeCache[res.InstanceID] = cloneProbeResult(res)
+	a.probeCacheMu.Unlock()
+	return cloneProbeResult(res), source, nil
+}
+
+func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.ProviderAdapter) (provider.ProbeResult, string) {
+	res := adapter.Probe(ctx)
+	source := "fallback"
+
+	pcfg, configured := a.cfg.Providers[adapter.InstanceID()]
+	if configured && !pcfg.IsEnabled() {
+		return res, source
+	}
+
+	disc, ok := adapter.(provider.ModelDiscoverer)
+	if !ok {
+		return res, source
+	}
+
+	discCtx, cancel := context.WithTimeout(ctx, providerModelDiscoveryTimeout)
+	catalog, err := disc.DiscoverModels(discCtx)
+	cancel()
+	if err != nil {
+		return res, source
+	}
+
+	if catalog.Source != "" {
+		source = catalog.Source
+	}
+	if len(catalog.Models) > 0 {
+		res.Models = provider.MergeModelCatalog(catalog.Models, nil, pcfg.Models)
+	} else if len(pcfg.Models) > 0 {
+		res.Models = provider.MergeModelCatalog(nil, res.Models, pcfg.Models)
+	}
+	if catalog.DefaultModel != "" {
+		res.DefaultModel = catalog.DefaultModel
+	} else if res.DefaultModel == "" {
+		res.DefaultModel = provider.ResolveDefaultModel(res.Models, pcfg.DefaultModel)
+	}
+	return res, source
+}
+
+func (a *App) RenameThread(ctx context.Context, input orchestrator.RenameThreadInput) (domain.ThreadProjection, error) {
+	if _, err := a.engine.RenameThread(ctx, input); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) SetThreadPinned(ctx context.Context, input orchestrator.SetThreadPinnedInput) (domain.ThreadProjection, error) {
+	if _, err := a.engine.SetThreadPinned(ctx, input); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) SetThreadSettled(ctx context.Context, input orchestrator.SetThreadSettledInput) (domain.ThreadProjection, error) {
+	if _, err := a.engine.SetThreadSettled(ctx, input); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.MarkThreadRead(ctx, threadID); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
+func (a *App) CancelQueuedRun(ctx context.Context, input CancelQueuedRunInput) (domain.ThreadProjection, error) {
+	cmdID := input.CommandID
+	if cmdID == "" {
+		cmdID = domain.NewCommandID()
+	}
+	if _, err := a.engine.CancelQueuedRun(ctx, domain.QueuedRunCancelCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  input.ThreadID,
+			Type:      domain.CmdQueuedRunCancel,
+		},
+		RunID: input.RunID,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
+	cmdID := input.CommandID
+	if cmdID == "" {
+		cmdID = domain.NewCommandID()
+	}
+	if _, err := a.engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  input.ThreadID,
+			Type:      domain.CmdQueuedRunEdit,
+		},
+		RunID:          input.RunID,
+		Text:           input.Text,
+		ModelSelection: input.ModelSelection,
+		Attachments:    input.Attachments,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRunToSteerInput) (domain.ThreadProjection, error) {
+	cmdID := input.CommandID
+	if cmdID == "" {
+		cmdID = domain.NewCommandID()
+	}
+	if _, err := a.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  input.ThreadID,
+			Type:      domain.CmdQueuedRunPromoteToSteer,
+		},
+		QueuedRunID: input.QueuedRunID,
+		TargetRunID: input.TargetRunID,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
+	return checkpoint.InspectWorkspaceGit(ctx, workdir)
+}
+
+func (a *App) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
+	return checkpoint.UncommittedDiff(ctx, workdir)
+}
+
+func (a *App) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
+	return checkpoint.BranchDiff(ctx, workdir, baseRef)
+}
+
+func (a *App) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
+	return checkpoint.RecentCommits(ctx, workdir, limit)
+}
+
+func (a *App) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
+	return checkpoint.CommitDiff(ctx, workdir, sha)
+}
+
+func (a *App) ListBranches(ctx context.Context, workdir string) ([]string, error) {
+	return checkpoint.ListBranches(ctx, workdir)
+}
+
+func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	proj, ok, err := a.engine.GetThreadProjection(ctx, threadID)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, threadID)
+	}
+	return proj, nil
+}
+
+func resolveModelSelection(
+	cfg config.Config,
+	reg *provider.Registry,
 	project *domain.Project,
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
@@ -364,20 +627,19 @@ func (a *App) ResolveModelSelection(
 		}
 	}
 	if instID == "" {
-		instID = a.cfg.Defaults.Provider
+		instID = cfg.Defaults.Provider
 	}
 	if instID != "" {
-		if _, ok := a.registry.Get(instID); !ok {
+		if _, ok := reg.Get(instID); !ok {
 			if providerOverride != "" {
 				return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", providerOverride)
 			}
-			// Fallback to first registered adapter if default is disabled or unavailable.
-			if adapters := a.registry.List(); len(adapters) > 0 {
+			if adapters := reg.List(); len(adapters) > 0 {
 				instID = adapters[0].InstanceID()
 			}
 		}
 	} else {
-		if adapters := a.registry.List(); len(adapters) > 0 {
+		if adapters := reg.List(); len(adapters) > 0 {
 			instID = adapters[0].InstanceID()
 		}
 	}
@@ -386,17 +648,146 @@ func (a *App) ResolveModelSelection(
 	}
 
 	if model == "" {
-		if pcfg, ok := a.cfg.Providers[instID]; ok && pcfg.DefaultModel != "" {
+		if pcfg, ok := cfg.Providers[instID]; ok && pcfg.DefaultModel != "" {
 			model = pcfg.DefaultModel
-		} else if instID == a.cfg.Defaults.Provider && a.cfg.Defaults.Model != "" {
-			model = a.cfg.Defaults.Model
+		} else if instID == cfg.Defaults.Provider && cfg.Defaults.Model != "" {
+			model = cfg.Defaults.Model
 		}
 	}
+
+	var opts map[string]any
+	if project != nil && project.DefaultModelSelection != nil &&
+		(providerOverride == "" || providerOverride == project.DefaultModelSelection.InstanceID) &&
+		project.DefaultModelSelection.InstanceID == instID &&
+		len(project.DefaultModelSelection.Options) > 0 {
+		opts = cloneOptionsMap(project.DefaultModelSelection.Options)
+	}
+	opts = applyDefaultModelOptions(opts, cfg.Defaults)
 
 	return domain.ModelSelection{
 		InstanceID: instID,
 		Model:      model,
+		Options:    opts,
 	}, nil
+}
+
+func applyDefaultModelOptions(existing map[string]any, defaults config.DefaultsConfig) map[string]any {
+	opts := cloneOptionsMap(existing)
+	if effort := strings.TrimSpace(defaults.Effort); effort != "" && !hasEffortOption(opts) {
+		if opts == nil {
+			opts = make(map[string]any, 2)
+		}
+		opts["effort"] = effort
+	}
+	if defaults.FastMode && !hasSpeedOption(opts) {
+		if opts == nil {
+			opts = make(map[string]any, 1)
+		}
+		opts["fastMode"] = true
+	}
+	return opts
+}
+
+func hasEffortOption(opts map[string]any) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	if v, ok := opts["effort"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	if v, ok := opts["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	return false
+}
+
+func hasSpeedOption(opts map[string]any) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	if _, ok := opts["fastMode"]; ok {
+		return true
+	}
+	if v, ok := opts["serviceTier"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	return false
+}
+
+func cloneOptionsMap(src map[string]any) map[string]any {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeModelOptions(base, override map[string]any) map[string]any {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make([]provider.ModelInfo, len(models))
+	for i, m := range models {
+		out[i] = provider.CloneModelInfo(m)
+	}
+	return out
+}
+
+func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
+	cp := res
+	cp.Models = cloneModelInfos(res.Models)
+	return cp
+}
+
+func cloneConfig(cfg config.Config) config.Config {
+	out := cfg
+	if cfg.Defaults.AutoCheckpoint != nil {
+		v := *cfg.Defaults.AutoCheckpoint
+		out.Defaults.AutoCheckpoint = &v
+	}
+	if cfg.Providers != nil {
+		providers := make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig, len(cfg.Providers))
+		for id, p := range cfg.Providers {
+			pCopy := p
+			if p.Enabled != nil {
+				v := *p.Enabled
+				pCopy.Enabled = &v
+			}
+			if len(p.Args) > 0 {
+				pCopy.Args = append([]string(nil), p.Args...)
+			}
+			if len(p.Models) > 0 {
+				pCopy.Models = append([]string(nil), p.Models...)
+			}
+			if len(p.Env) > 0 {
+				envCopy := make(map[string]string, len(p.Env))
+				for k, v := range p.Env {
+					envCopy[k] = v
+				}
+				pCopy.Env = envCopy
+			}
+			providers[id] = pCopy
+		}
+		out.Providers = providers
+	}
+	return out
 }
 
 func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provider.Registry, error) {
@@ -423,6 +814,7 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 				ExtraArgs:    append([]string(nil), p.Args...),
 				Env:          envMapToSlice(p.Env),
 				DefaultModel: p.DefaultModel,
+				Models:       append([]string(nil), p.Models...),
 			})
 		case domain.DriverCodex:
 			adapter = codex.NewAdapter(codex.Config{
@@ -432,6 +824,7 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 				ExtraArgs:    append([]string(nil), p.Args...),
 				Env:          envMapToSlice(p.Env),
 				DefaultModel: p.DefaultModel,
+				Models:       append([]string(nil), p.Models...),
 			})
 		case domain.DriverACP:
 			adapter = acp.NewAdapterFromConfig(id, p)

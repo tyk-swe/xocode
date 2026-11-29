@@ -13,6 +13,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -476,5 +477,304 @@ steps:
 	// Remove project
 	if out, _, err := runCLI(t, homeDir, adapters, "project", "remove", "Demo Repo"); err != nil || !strings.Contains(out, "Removed project") {
 		t.Fatalf("project remove: out=%q err=%v", out, err)
+	}
+}
+
+func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("XOCODE_HOME", homeDir)
+
+	repoDir := filepath.Join(t.TempDir(), "repo-opts")
+	initCLITestRepo(t, repoDir)
+
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Effort = "medium"
+	cfg.Defaults.FastMode = false
+	cfg.Defaults.FollowUpBehavior = config.FollowUpBehaviorQueue
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	// 1. config show (--json and human)
+	out, _, err := runCLI(t, homeDir, adapters, "config", "show", "--json")
+	if err != nil {
+		t.Fatalf("config show --json: %v", err)
+	}
+	var cfgResp struct {
+		Defaults struct {
+			Effort           string `json:"effort"`
+			FastMode         bool   `json:"fastMode"`
+			FollowUpBehavior string `json:"followUpBehavior"`
+		} `json:"defaults"`
+		Providers map[string]config.ProviderInstanceConfig `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(out), &cfgResp); err != nil {
+		t.Fatalf("unmarshal config show: %v\n%s", err, out)
+	}
+	if cfgResp.Defaults.Effort != "medium" || cfgResp.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
+		t.Fatalf("unexpected config defaults: %+v", cfgResp.Defaults)
+	}
+	if len(cfgResp.Providers) < 2 {
+		t.Fatalf("expected built-in providers in config show, got %d", len(cfgResp.Providers))
+	}
+
+	humanCfg, _, err := runCLI(t, homeDir, adapters, "config", "show")
+	if err != nil || !strings.Contains(humanCfg, "Follow-Up Behavior: queue") {
+		t.Fatalf("config show human: out=%q err=%v", humanCfg, err)
+	}
+
+	// 2. provider add-acp with repeatable --model flags + provider list modelCount
+	out, _, err = runCLI(t, homeDir, adapters,
+		"provider", "add-acp", "acp-models",
+		"--command", "echo",
+		"--default-model", "alpha",
+		"--model", "alpha",
+		"--model", "beta",
+		"--model", "alpha",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("provider add-acp --model: %v", err)
+	}
+	var addACPResp struct {
+		Provider config.ProviderInstanceConfig `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(out), &addACPResp); err != nil {
+		t.Fatalf("unmarshal add-acp: %v\n%s", err, out)
+	}
+	if len(addACPResp.Provider.Models) != 2 || addACPResp.Provider.Models[0] != "alpha" || addACPResp.Provider.Models[1] != "beta" {
+		t.Fatalf("expected deduplicated models [alpha beta], got %v", addACPResp.Provider.Models)
+	}
+
+	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
+	if err != nil {
+		t.Fatalf("provider list --json: %v", err)
+	}
+	var listed []struct {
+		InstanceID   string `json:"instanceId"`
+		DefaultModel string `json:"defaultModel"`
+		ModelCount   int    `json:"modelCount"`
+	}
+	if err := json.Unmarshal([]byte(out), &listed); err != nil {
+		t.Fatalf("unmarshal provider list: %v\n%s", err, out)
+	}
+	foundACP := false
+	foundMock := false
+	for _, entry := range listed {
+		if entry.InstanceID == "acp-models" {
+			foundACP = true
+			if entry.DefaultModel != "alpha" || entry.ModelCount < 2 {
+				t.Fatalf("unexpected acp-models list entry: %+v", entry)
+			}
+		}
+		if entry.InstanceID == "mock" {
+			foundMock = true
+			if entry.DefaultModel == "" || entry.ModelCount < 2 {
+				t.Fatalf("unexpected mock list entry: %+v", entry)
+			}
+		}
+	}
+	if !foundACP || !foundMock {
+		t.Fatalf("expected acp-models and mock in provider list, got %+v", listed)
+	}
+
+	// 3. provider models (single provider live + all providers fallback)
+	out, _, err = runCLI(t, homeDir, adapters, "provider", "models", "mock", "--json")
+	if err != nil {
+		t.Fatalf("provider models mock --json: %v", err)
+	}
+	var modelsResp []struct {
+		InstanceID   string               `json:"instanceId"`
+		DefaultModel string               `json:"defaultModel"`
+		Models       []provider.ModelInfo `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(out), &modelsResp); err != nil || len(modelsResp) != 1 {
+		t.Fatalf("unmarshal provider models: %v\n%s", err, out)
+	}
+	if modelsResp[0].InstanceID != "mock" || modelsResp[0].DefaultModel == "" || len(modelsResp[0].Models) < 2 {
+		t.Fatalf("unexpected mock models payload: %+v", modelsResp[0])
+	}
+
+	humanModels, _, err := runCLI(t, homeDir, adapters, "provider", "models", "mock")
+	if err != nil {
+		t.Fatalf("provider models mock human: %v", err)
+	}
+	if !strings.Contains(humanModels, "* "+modelsResp[0].DefaultModel) || !strings.Contains(humanModels, "200k") || !strings.Contains(humanModels, "fast") {
+		t.Fatalf("expected default marker, context window, and fast badge in human models output:\n%s", humanModels)
+	}
+
+	fallbackModels, _, err := runCLI(t, homeDir, adapters, "provider", "models", "--live=false", "--json")
+	if err != nil {
+		t.Fatalf("provider models --live=false --json: %v", err)
+	}
+	var allModels []struct {
+		InstanceID string `json:"instanceId"`
+		Source     string `json:"source"`
+	}
+	if err := json.Unmarshal([]byte(fallbackModels), &allModels); err != nil || len(allModels) < 3 {
+		t.Fatalf("expected all registered providers in fallback models output: %s (err=%v)", fallbackModels, err)
+	}
+	for _, entry := range allModels {
+		if entry.Source != "fallback" {
+			t.Fatalf("expected fallback source when --live=false, got %+v", entry)
+		}
+	}
+
+	// 4. thread start --effort --fast and validation
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "start", "Bad effort", "--project", repoDir, "--provider", "mock", "--effort", "invalid-tier"); err == nil {
+		t.Fatalf("expected error for invalid --effort")
+	}
+
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas:   []string{"First turn with effort and fast"},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "start", "Start with options",
+		"--project", repoDir,
+		"--provider", "mock",
+		"--model", "mock-model-1",
+		"--effort", "high",
+		"--fast",
+		"--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread start with effort/fast: %v", err)
+	}
+	var startResp struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &startResp); err != nil {
+		t.Fatalf("unmarshal thread start: %v\n%s", err, out)
+	}
+	if startResp.Thread.ModelSelection.Options["effort"] != "high" || startResp.Thread.ModelSelection.Options["fastMode"] != true {
+		t.Fatalf("expected effort=high and fastMode=true on created thread, got %+v", startResp.Thread.ModelSelection.Options)
+	}
+
+	// 5. thread send --model --effort --fast=false updates thread selection and dispatches turn
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas:   []string{"Second turn with updated model"},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "send", string(startResp.Thread.ID), "Switch model and effort",
+		"--model", "mock-model-2",
+		"--effort", "xhigh",
+		"--fast=false",
+		"--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread send with model/effort/fast: %v", err)
+	}
+	var sendResp struct {
+		Projection domain.ThreadProjection `json:"projection"`
+	}
+	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
+		t.Fatalf("unmarshal thread send: %v\n%s", err, out)
+	}
+	gotSel := sendResp.Projection.Thread.ModelSelection
+	if gotSel.Model != "mock-model-2" || gotSel.Options["effort"] != "xhigh" || gotSel.Options["fastMode"] != false {
+		t.Fatalf("expected updated model/options on thread projection, got %+v", gotSel)
+	}
+}
+
+func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initCLITestRepo(t, repoDir)
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	// Start a thread via CLI, then seed serviceTier="default" as saved by the TUI picker.
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"init"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "Initial prompt",
+		"--project", repoDir,
+		"--provider", "mock",
+		"--model", "mock-model-1",
+		"--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	var startResp struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &startResp); err != nil {
+		t.Fatalf("unmarshal startResp: %v", err)
+	}
+
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
+		InstanceID: "mock",
+		Model:      "mock-model-1",
+		Options:    map[string]any{"effort": "medium", "serviceTier": "default"},
+	}); err != nil {
+		t.Fatalf("SetModelSelection: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	// thread send --fast must clear competing serviceTier="default" and set fastMode=true.
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast on"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "send", string(startResp.Thread.ID), "Enable fast",
+		"--fast", "--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread send --fast: %v", err)
+	}
+	var sendResp struct {
+		Projection domain.ThreadProjection `json:"projection"`
+	}
+	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
+		t.Fatalf("unmarshal sendResp: %v", err)
+	}
+	opts := sendResp.Projection.Thread.ModelSelection.Options
+	if opts["fastMode"] != true {
+		t.Fatalf("expected fastMode=true, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected competing serviceTier removed by --fast, got %+v", opts)
+	}
+
+	// Seed serviceTier="priority", then verify --fast=false clears it too.
+	a, err = app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open 2: %v", err)
+	}
+	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
+		InstanceID: "mock",
+		Model:      "mock-model-1",
+		Options:    map[string]any{"effort": "medium", "serviceTier": "priority"},
+	}); err != nil {
+		t.Fatalf("SetModelSelection 2: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast off"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "send", string(startResp.Thread.ID), "Disable fast",
+		"--fast=false", "--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread send --fast=false: %v", err)
+	}
+	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
+		t.Fatalf("unmarshal sendResp 2: %v", err)
+	}
+	opts = sendResp.Projection.Thread.ModelSelection.Options
+	if opts["fastMode"] != false {
+		t.Fatalf("expected fastMode=false, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected competing serviceTier removed by --fast=false, got %+v", opts)
 	}
 }

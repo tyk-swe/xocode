@@ -39,6 +39,69 @@ func TestLoadFromDirMissingReturnsDefaults(t *testing.T) {
 	if _, ok := cfg.Providers["codex"]; !ok {
 		t.Fatal("expected default codex provider")
 	}
+	if cfg.Defaults.Model == "" {
+		t.Fatal("expected non-empty default model")
+	}
+	defaultProv, ok := cfg.Providers[cfg.Defaults.Provider]
+	if !ok {
+		t.Fatalf("default provider %q missing from Providers map", cfg.Defaults.Provider)
+	}
+	if cfg.Defaults.Model != defaultProv.DefaultModel {
+		t.Fatalf("Defaults.Model (%q) must agree with default provider's DefaultModel (%q)", cfg.Defaults.Model, defaultProv.DefaultModel)
+	}
+	for id, prov := range cfg.Providers {
+		if prov.DefaultModel == "" {
+			t.Fatalf("built-in provider %q must have non-empty DefaultModel", id)
+		}
+	}
+	if cfg.Defaults.FollowUpBehavior != FollowUpBehaviorSteer {
+		t.Fatalf("Defaults.FollowUpBehavior = %q, want %q", cfg.Defaults.FollowUpBehavior, FollowUpBehaviorSteer)
+	}
+}
+
+func TestDefaultsEffortFastModeAndFollowUpBehavior(t *testing.T) {
+	dir := t.TempDir()
+
+	// Backward compatibility: older config.toml without new fields loads cleanly.
+	legacyTOML := `[defaults]
+provider = "claude"
+model = "custom-model"
+runtime_mode = "approval-required"
+interaction_mode = "default"
+`
+	if err := os.WriteFile(ConfigPath(dir), []byte(legacyTOML), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	legacyLoaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir(legacy): %v", err)
+	}
+	if legacyLoaded.Defaults.FollowUpBehavior != FollowUpBehaviorSteer || legacyLoaded.Defaults.Effort != "" || legacyLoaded.Defaults.FastMode {
+		t.Fatalf("unexpected legacy defaults: %+v", legacyLoaded.Defaults)
+	}
+	if sel := legacyLoaded.DefaultModelSelection(); sel.Options != nil {
+		t.Fatalf("expected nil Options when effort/fastMode unset, got %+v", sel.Options)
+	}
+
+	// Round-trip save/load with new fields populated.
+	cfg := DefaultConfig(dir)
+	cfg.Defaults.Effort = "high"
+	cfg.Defaults.FastMode = true
+	cfg.Defaults.FollowUpBehavior = FollowUpBehaviorQueue
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if loaded.Defaults.Effort != "high" || !loaded.Defaults.FastMode || loaded.Defaults.FollowUpBehavior != FollowUpBehaviorQueue {
+		t.Fatalf("unexpected round-tripped defaults: %+v", loaded.Defaults)
+	}
+	sel := loaded.DefaultModelSelection()
+	if sel.Options["effort"] != "high" || sel.Options["fastMode"] != true {
+		t.Fatalf("expected DefaultModelSelection to propagate effort & fastMode, got %+v", sel.Options)
+	}
 }
 
 func TestSaveAndLoadWithCustomACPProvider(t *testing.T) {
@@ -109,6 +172,12 @@ driver = "acp"
 			name: "custom missing driver",
 			toml: `[providers.unknown]
 command = "foo"
+`,
+		},
+		{
+			name: "invalid follow up behavior",
+			toml: `[defaults]
+follow_up_behavior = "interrupt-everything"
 `,
 		},
 	}

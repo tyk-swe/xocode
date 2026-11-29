@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Project represents a local repository or folder managed by xocode.
 type Project struct {
@@ -98,8 +101,15 @@ type AppThread struct {
 	RollbackFailure        *RollbackFailure      `json:"rollbackFailure,omitempty"`
 	CreatedAt              time.Time             `json:"createdAt"`
 	UpdatedAt              time.Time             `json:"updatedAt"`
+	PinnedAt               *time.Time            `json:"pinnedAt,omitempty"`
+	SettledAt              *time.Time            `json:"settledAt,omitempty"`
+	LastReadAt             *time.Time            `json:"lastReadAt,omitempty"`
 	ArchivedAt             *time.Time            `json:"archivedAt,omitempty"`
 	DeletedAt              *time.Time            `json:"deletedAt,omitempty"`
+}
+
+func (t AppThread) IsIsolatedWorktree() bool {
+	return strings.TrimSpace(t.WorktreePath) != ""
 }
 
 type RollbackFailure struct {

@@ -6,16 +6,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// FocusPane identifies which pane currently owns keyboard input.
 type FocusPane int
 
 const (
@@ -26,7 +27,6 @@ const (
 	FocusRuntimeRequest
 )
 
-// OverlayKind identifies which modal overlay (if any) is currently open.
 type OverlayKind int
 
 const (
@@ -35,6 +35,9 @@ const (
 	OverlayNewThread
 	OverlayHelp
 	OverlayRollbackConfirm
+	OverlayModelPicker
+	OverlayRenameThread
+	OverlayDeleteConfirm
 )
 
 type toastKind int
@@ -45,55 +48,6 @@ const (
 	toastError
 )
 
-// Internal tea.Msg types produced by async backend commands.
-type (
-	snapshotLoadedMsg struct {
-		snapshot domain.ShellSnapshot
-		err      error
-	}
-	providersLoadedMsg struct {
-		providers []provider.ProbeResult
-		err       error
-	}
-	threadLoadedMsg struct {
-		projection domain.ThreadProjection
-		err        error
-	}
-	threadCreatedMsg struct {
-		projection domain.ThreadProjection
-		err        error
-	}
-	threadForkedMsg struct {
-		projection domain.ThreadProjection
-		err        error
-	}
-	workflowsLoadedMsg struct {
-		workflows []WorkflowOverview
-		err       error
-	}
-	diffLoadedMsg struct {
-		threadID domain.ThreadID
-		diff     *checkpoint.DiffResult
-		err      error
-	}
-	actionResultMsg struct {
-		notice string
-		err    error
-		reload bool
-	}
-	subscribedMsg struct {
-		ch    <-chan Event
-		unsub func()
-		err   error
-	}
-	backendEventMsg struct {
-		event Event
-		ok    bool
-	}
-)
-
-// subState holds the live subscription channel behind a pointer so Bubble Tea value copies
-// share a single cleanup handle cleanly.
 type subState struct {
 	mu    sync.Mutex
 	ch    <-chan Event
@@ -126,30 +80,45 @@ func (s *subState) channel() <-chan Event {
 	return s.ch
 }
 
-// Model is the root Bubble Tea model for the xocode interactive TUI.
 type Model struct {
-	backend Backend
-	ctx     context.Context
-	theme   Theme
-	sub     *subState
+	backend       Backend
+	ctx           context.Context
+	theme         Theme
+	sub           *subState
+	defaultConfig config.Config
 
 	initialProject domain.ProjectID
 	initialThread  domain.ThreadID
 
-	// Terminal dimensions & responsive pane toggles
 	width               int
 	height              int
 	showSidebar         bool
 	showInspector       bool
+	diffMaximized       bool
 	userToggledSidebar  bool
 	userToggledInspect  bool
 	focus               FocusPane
 	overlay             OverlayKind
 	toastText           string
 	toastLevel          toastKind
+	toastID             int
 	loadingSnapshot     bool
 	loadingThread       bool
 	subscriptionStarted bool
+	spinnerActive       bool
+
+	// Draft thread & queue editing state
+	draftMode          bool
+	draft              draftState
+	editingQueuedRunID domain.RunID
+	lastSidebarUndo    *sidebarUndoAction
+
+	// Mouse hit-testing regions
+	sidebarRect   paneRect
+	timelineRect  paneRect
+	inspectorRect paneRect
+	composerRect  paneRect
+	modelPillRect paneRect
 
 	// Domain state
 	projects        []domain.Project
@@ -161,16 +130,19 @@ type Model struct {
 	workflows       []WorkflowOverview
 
 	// Child pane & overlay models
-	sidebar   sidebarModel
-	timeline  timelineModel
-	inspector inspectorModel
-	composer  composerModel
-	newModal  newThreadModal
-	rollback  rollbackModal
-	palette   paletteModel
+	sidebar     sidebarModel
+	timeline    timelineModel
+	inspector   inspectorModel
+	composer    composerModel
+	newModal    newThreadModal
+	rollback    rollbackModal
+	renameModal renameThreadModal
+	deleteModal deleteConfirmModal
+	helpModal   helpModal
+	modelPicker modelPickerModel
+	palette     paletteModel
 }
 
-// NewModel creates a new Bubble Tea Model wired to the given Backend.
 func NewModel(backend Backend, opts ...Option) Model {
 	cfg := modelConfig{
 		ctx: context.Background(),
@@ -185,17 +157,23 @@ func NewModel(backend Backend, opts ...Option) Model {
 		theme = cfg.theme
 	}
 
+	defCfg := config.DefaultConfig("")
+	if backend != nil {
+		defCfg = backend.DefaultConfig()
+	}
+
 	m := Model{
 		backend:        backend,
 		ctx:            cfg.ctx,
 		theme:          theme,
 		sub:            &subState{},
+		defaultConfig:  defCfg,
 		initialProject: cfg.initialProject,
 		initialThread:  cfg.initialThread,
 		width:          120,
 		height:         36,
 		showSidebar:    true,
-		showInspector:  true,
+		showInspector:  false,
 		focus:          FocusComposer,
 		overlay:        OverlayNone,
 		sidebar:        newSidebarModel(theme),
@@ -203,13 +181,16 @@ func NewModel(backend Backend, opts ...Option) Model {
 		inspector:      newInspectorModel(theme),
 		composer:       newComposerModel(theme),
 		newModal:       newNewThreadModal(theme),
+		renameModal:    newRenameThreadModal(theme),
+		helpModal:      newHelpModal(theme),
+		modelPicker:    newModelPickerModel(theme),
 		palette:        newPaletteModel(theme),
 	}
+	m.resetDraftState()
 	m.recalculateLayout()
 	return m
 }
 
-// Run launches the interactive full-screen Bubble Tea program until exit or context cancellation.
 func Run(ctx context.Context, backend Backend, opts ...Option) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -228,34 +209,32 @@ func Run(ctx context.Context, backend Backend, opts ...Option) error {
 	return err
 }
 
-// Close releases any active backend event subscription.
 func (m Model) Close() {
 	if m.sub != nil {
 		m.sub.close()
 	}
 }
 
-// ActiveThreadID returns the currently selected thread ID, if any.
 func (m Model) ActiveThreadID() domain.ThreadID {
 	return m.activeThreadID
 }
 
-// ActiveProjection returns the currently loaded thread projection, if any.
 func (m Model) ActiveProjection() *domain.ThreadProjection {
 	return m.activeProj
 }
 
-// Focus returns the currently focused pane.
 func (m Model) Focus() FocusPane {
 	return m.focus
 }
 
-// Overlay returns the currently active overlay.
 func (m Model) Overlay() OverlayKind {
 	return m.overlay
 }
 
-// Init kicks off initial snapshot, provider probe, and live event subscription commands.
+func (m Model) IsDraftMode() bool {
+	return m.draftMode
+}
+
 func (m Model) Init() tea.Cmd {
 	if m.backend == nil {
 		return nil
@@ -263,22 +242,36 @@ func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		m.loadSnapshotCmd(),
 		m.loadProvidersCmd(),
+		m.discoverModelsCmd(),
 		m.subscribeCmd(),
 	)
 }
 
-// Update processes Bubble Tea messages, keyboard/mouse input, and backend events.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
 		return m, nil
 
+	case toastDismissMsg:
+		if msg.id == m.toastID {
+			m.toastText = ""
+			m.recalculateLayout()
+		}
+		return m, nil
+
+	case spinner.TickMsg:
+		if m.timeline.HasActiveRun() {
+			cmd := m.timeline.UpdateSpinner(msg)
+			return m, cmd
+		}
+		m.spinnerActive = false
+		return m, nil
+
 	case snapshotLoadedMsg:
 		m.loadingSnapshot = false
 		if msg.err != nil {
-			m.setToast(toastError, "Failed to load state: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 		}
 		m.projects = msg.snapshot.Projects
 		m.threads = msg.snapshot.Threads
@@ -286,108 +279,168 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sidebar.SetData(m.projects, m.threads, m.archivedThreads)
 
 		var cmds []tea.Cmd
-		// Choose initial or preserved active thread.
 		targetThread := m.activeThreadID
 		if targetThread == "" && m.initialThread != "" {
 			targetThread = m.initialThread
 		}
-		if targetThread == "" {
+		if targetThread == "" && !m.draftMode {
 			if first, ok := m.sidebar.FirstThread(); ok {
 				targetThread = first.ID
 			}
 		}
 		if targetThread != "" {
+			m.draftMode = false
 			m.activeThreadID = targetThread
 			m.sidebar.SetActiveThread(targetThread)
 			m.loadingThread = true
 			cmds = append(cmds, m.loadThreadCmd(targetThread))
+		} else {
+			m.enterDraftMode()
+			cmds = append(cmds, m.setFocus(FocusComposer))
 		}
 		if pid := m.activeProjectID(); pid != "" {
 			cmds = append(cmds, m.loadWorkflowsCmd(pid))
+		}
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.composer.SetWorkspaceRoot(wd)
+			cmds = append(cmds, m.loadGitStatusCmd(wd))
 		}
 		return m, tea.Batch(cmds...)
 
 	case providersLoadedMsg:
 		if msg.err != nil {
-			m.setToast(toastError, "Provider probe failed: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Provider probe failed: "+msg.err.Error())
 		}
 		m.providers = msg.providers
+		m.syncDraftProviderDefaults()
 		m.inspector.SetProjection(m.activeProj, m.activeProvider())
+		if m.draftMode {
+			m.syncTimelineDraftContext()
+		}
+		return m, nil
+
+	case modelsDiscoveredMsg:
+		if len(msg.discovered) > 0 {
+			m.providers = mergeDiscoveredProviders(m.providers, msg.discovered)
+			m.syncDraftProviderDefaults()
+			m.inspector.SetProjection(m.activeProj, m.activeProvider())
+			if m.draftMode {
+				m.syncTimelineDraftContext()
+			}
+		}
 		return m, nil
 
 	case threadLoadedMsg:
 		m.loadingThread = false
 		if msg.err != nil {
-			m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
 		}
 		return m.applyThreadProjection(msg.projection, true)
 
 	case threadCreatedMsg:
 		if msg.err != nil {
-			m.setToast(toastError, "Create thread failed: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
-		m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
+		toastCmd := m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
+		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
 		shell := domain.BuildThreadShell(msg.projection)
 		m.threads = upsertShell(m.threads, shell)
 		m.sidebar.UpsertThread(shell, false)
 		m.sidebar.SetActiveThread(shell.ID)
-		m, cmd := m.applyThreadProjection(msg.projection, false)
+		m, projCmd := m.applyThreadProjection(msg.projection, false)
 		focusCmd := m.setFocus(FocusComposer)
-		return m, tea.Batch(cmd, focusCmd)
+		return m, tea.Batch(toastCmd, projCmd, focusCmd)
 
 	case threadForkedMsg:
 		if msg.err != nil {
-			m.setToast(toastError, "Fork failed: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Fork failed: "+msg.err.Error())
 		}
-		m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
+		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
+		m.draftMode = false
 		m.activeThreadID = msg.projection.Thread.ID
 		shell := domain.BuildThreadShell(msg.projection)
 		m.threads = upsertShell(m.threads, shell)
 		m.sidebar.UpsertThread(shell, false)
 		m.sidebar.SetActiveThread(shell.ID)
-		m, cmd := m.applyThreadProjection(msg.projection, false)
-		return m, cmd
+		m, projCmd := m.applyThreadProjection(msg.projection, false)
+		return m, tea.Batch(toastCmd, projCmd)
+
+	case threadMutatedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, msg.err.Error())
+		}
+		var cmds []tea.Cmd
+		if msg.notice != "" {
+			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
+		}
+		if msg.projection.Thread.ID != "" {
+			shell := domain.BuildThreadShell(msg.projection)
+			m.threads = upsertShell(m.threads, shell)
+			m.sidebar.UpsertThread(shell, false)
+			if msg.projection.Thread.ID == m.activeThreadID {
+				var projCmd tea.Cmd
+				m, projCmd = m.applyThreadProjection(msg.projection, false)
+				cmds = append(cmds, projCmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	case workflowsLoadedMsg:
 		if msg.err != nil {
-			m.setToast(toastError, "Failed to load workflows: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Failed to load workflows: "+msg.err.Error())
 		}
 		m.workflows = msg.workflows
 		m.inspector.SetWorkflows(m.workflows)
 		return m, nil
 
 	case diffLoadedMsg:
-		if msg.threadID == m.activeThreadID {
+		if msg.threadID == m.activeThreadID && msg.source == m.inspector.diffSource {
 			m.inspector.SetDiffResult(msg.diff, msg.err)
 		}
 		if msg.err != nil {
-			m.setToast(toastError, "Diff failed: "+msg.err.Error())
+			return m, m.setToast(toastError, "Diff failed: "+msg.err.Error())
+		}
+		return m, nil
+
+	case commitsLoadedMsg:
+		if msg.threadID == m.activeThreadID {
+			m.inspector.SetRecentCommits(msg.commits, msg.err)
+			if msg.err == nil && len(msg.commits) > 0 && m.inspector.diffSource == diffSourceCommits {
+				m.inspector.SetDiffLoading(true)
+				return m, m.loadCommitDiffCmd(msg.threadID, m.activeWorkspaceDir(), msg.commits[0].SHA)
+			}
+		}
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Commits failed: "+msg.err.Error())
+		}
+		return m, nil
+
+	case gitStatusLoadedMsg:
+		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
+			m.inspector.SetGitStatus(msg.status, msg.err)
 		}
 		return m, nil
 
 	case actionResultMsg:
 		if msg.err != nil {
-			m.setToast(toastError, msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, msg.err.Error())
 		}
+		var cmds []tea.Cmd
 		if msg.notice != "" {
-			m.setToast(toastSuccess, msg.notice)
+			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
-		if msg.reload && m.activeThreadID != "" {
-			return m, tea.Batch(m.loadSnapshotCmd(), m.loadThreadCmd(m.activeThreadID))
+		if msg.reload {
+			cmds = append(cmds, m.loadSnapshotCmd())
+			if m.activeThreadID != "" {
+				cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+			}
 		}
-		return m, nil
+		return m, tea.Batch(cmds...)
 
 	case subscribedMsg:
 		if msg.err != nil {
-			m.setToast(toastError, "Event stream unavailable: "+msg.err.Error())
-			return m, nil
+			return m, m.setToast(toastError, "Event stream unavailable: "+msg.err.Error())
 		}
 		m.subscriptionStarted = true
 		m.sub.set(msg.ch, msg.unsub)
@@ -402,16 +455,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(nextWait, evCmd)
 
 	case tea.MouseMsg:
-		if m.overlay == OverlayNone {
-			return m, m.timeline.UpdateViewport(msg)
-		}
-		return m, nil
+		return m.handleMouseMsg(msg)
 
 	case tea.KeyMsg:
 		return m.handleKeyMsg(msg)
 	}
 
-	// Pass non-key messages (e.g., cursor blink ticks) to active text inputs.
 	if m.overlay == OverlayNone && m.focus == FocusComposer {
 		return m, m.composer.Update(msg)
 	}
@@ -420,9 +469,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff bool) (Model, tea.Cmd) {
 	hadPending := m.timeline.PendingRequest() != nil
+	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	pCopy := proj
 	m.activeProj = &pCopy
 	m.activeThreadID = proj.Thread.ID
+	m.draftMode = false
 
 	shell := domain.BuildThreadShell(proj)
 	m.threads = upsertShell(m.threads, shell)
@@ -431,9 +482,23 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 
 	m.timeline.SetProjection(m.activeProj)
 	m.inspector.SetProjection(m.activeProj, m.activeProvider())
+	if threadChanged {
+		m.editingQueuedRunID = ""
+		m.composer.SeedHistory(extractUserPrompts(&pCopy))
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.composer.SetWorkspaceRoot(wd)
+		}
+	}
 	m.recalculateLayout()
 
 	var cmds []tea.Cmd
+	if m.timeline.HasActiveRun() && !m.spinnerActive {
+		m.spinnerActive = true
+		cmds = append(cmds, m.timeline.SpinnerTick())
+	} else if !m.timeline.HasActiveRun() {
+		m.spinnerActive = false
+	}
+
 	hasPending := m.timeline.PendingRequest() != nil
 	if hasPending && !hadPending && strings.TrimSpace(m.composer.Value()) == "" && m.overlay == OverlayNone {
 		cmds = append(cmds, m.setFocus(FocusRuntimeRequest))
@@ -441,10 +506,12 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 		cmds = append(cmds, m.setFocus(FocusComposer))
 	}
 
-	if autoLoadDiff && m.showInspector && m.inspector.tab == inspectorTabCheckpoints && len(proj.Checkpoints) > 0 {
-		if cp, ok := m.inspector.SelectedCheckpoint(); ok {
-			m.inspector.SetDiffLoading(true)
-			cmds = append(cmds, m.loadCheckpointDiffCmd(proj.Thread.ID, cp.ID))
+	if autoLoadDiff && m.showInspector && m.inspector.tab == inspectorTabDiff {
+		cmds = append(cmds, m.loadCurrentDiffSourceCmd())
+	}
+	if threadChanged {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			cmds = append(cmds, m.loadGitStatusCmd(wd))
 		}
 	}
 	if proj.Thread.ProjectID != "" {
@@ -482,13 +549,14 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if m.activeThreadID == ev.ThreadID {
 			m.activeThreadID = ""
 			m.activeProj = nil
-			m.timeline.SetProjection(nil)
 			m.inspector.SetProjection(nil, nil)
 			if first, ok := m.sidebar.FirstThread(); ok {
 				m.activeThreadID = first.ID
 				m.sidebar.SetActiveThread(first.ID)
 				return m, m.loadThreadCmd(first.ID)
 			}
+			m.enterDraftMode()
+			return m, m.setFocus(FocusComposer)
 		}
 		return m, nil
 
@@ -524,29 +592,115 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 
 	case EventNotice:
 		if ev.Err != nil {
-			m.setToast(toastError, ev.Err.Error())
+			return m, m.setToast(toastError, ev.Err.Error())
 		} else if ev.Message != "" {
-			m.setToast(toastInfo, ev.Message)
+			return m, m.setToast(toastInfo, ev.Message)
 		}
 		return m, nil
 	}
 	return m, nil
 }
 
+func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.overlay == OverlayHelp {
+		if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+			var cmd tea.Cmd
+			m.helpModal.viewport, cmd = m.helpModal.viewport.Update(msg)
+			return m, cmd
+		}
+		return m, nil
+	}
+	if m.overlay != OverlayNone {
+		return m, nil
+	}
+
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		switch {
+		case m.sidebarRect.contains(msg.X, msg.Y):
+			if msg.Button == tea.MouseButtonWheelUp {
+				m.sidebar.Scroll(-1)
+			} else {
+				m.sidebar.Scroll(1)
+			}
+			return m, nil
+		case m.inspectorRect.contains(msg.X, msg.Y):
+			return m, m.inspector.UpdateMouse(msg)
+		case m.timelineRect.contains(msg.X, msg.Y):
+			return m, m.timeline.UpdateViewport(msg)
+		}
+		return m, nil
+	}
+
+	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		switch {
+		case m.sidebarRect.contains(msg.X, msg.Y):
+			focusCmd := m.setFocus(FocusSidebar)
+			relY := msg.Y - m.sidebarRect.y
+			if row, idx, ok := m.sidebar.RowAtRelativeY(relY); ok {
+				m.sidebar.cursor = idx
+				switch row.kind {
+				case sidebarRowSettledShelf:
+					m.sidebar.ToggleSettledShelf()
+					return m, focusCmd
+				case sidebarRowThread:
+					nextM, selCmd := m.selectThread(row.thread.ID)
+					return nextM, tea.Batch(focusCmd, selCmd)
+				}
+			}
+			return m, focusCmd
+
+		case m.inspectorRect.contains(msg.X, msg.Y):
+			focusCmd := m.setFocus(FocusInspector)
+			relY := msg.Y - m.inspectorRect.y
+			relX := msg.X - m.inspectorRect.x
+			if relY == 1 {
+				if tab, ok := m.inspector.TabAtRelativeX(relX); ok {
+					m.inspector.SetTab(tab)
+					if tab == inspectorTabDiff {
+						return m, tea.Batch(focusCmd, m.loadCurrentDiffSourceCmd())
+					}
+					if tab == inspectorTabDetails {
+						if wd := m.activeWorkspaceDir(); wd != "" {
+							return m, tea.Batch(focusCmd, m.loadGitStatusCmd(wd))
+						}
+					}
+				}
+			}
+			return m, focusCmd
+
+		case m.composerRect.contains(msg.X, msg.Y):
+			if m.modelPillRect.contains(msg.X, msg.Y) {
+				return m.openModelPicker(pickerFocusModels)
+			}
+			return m, m.setFocus(FocusComposer)
+
+		case m.timelineRect.contains(msg.X, msg.Y):
+			if m.timeline.requestWidget.HasPending() {
+				reqView := m.timeline.requestWidget.View(max(m.timelineRect.w-2, 10), m.focus == FocusRuntimeRequest)
+				reqH := lipgloss.Height(reqView)
+				if msg.Y >= m.timelineRect.y+m.timelineRect.h-reqH-1 {
+					return m, m.setFocus(FocusRuntimeRequest)
+				}
+			}
+			return m, m.setFocus(FocusTimeline)
+		}
+	}
+
+	return m, nil
+}
+
 func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Always allow hard quit.
-	if msg.String() == "ctrl+q" {
+	key := msg.String()
+	if key == "ctrl+q" {
 		m.Close()
 		return m, tea.Quit
 	}
 
-	// Route to active modal overlay first.
 	if m.overlay != OverlayNone {
 		return m.handleOverlayKey(msg)
 	}
 
-	// Global shortcuts
-	switch msg.String() {
+	switch key {
 	case "ctrl+c":
 		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
 			return m, m.interruptActiveRunCmd("Interrupted by user (Ctrl+C)")
@@ -556,13 +710,20 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "ctrl+k", "ctrl+p":
 		m.overlay = OverlayPalette
-		cmd := m.palette.Open(m.threads, m.providers, m.activeProj)
-		return m, cmd
+		return m, m.palette.Open(m.threads, m.providers, m.activeProj)
 
 	case "ctrl+n":
-		return m.openNewThreadModal("", false, "")
+		m.enterDraftMode()
+		focusCmd := m.setFocus(FocusComposer)
+		toastCmd := m.setToast(toastInfo, "New draft thread · type below and press Enter")
+		return m, tea.Batch(focusCmd, toastCmd)
+
+	case "ctrl+shift+n":
+		return m.openNewThreadModal("", false, "", "")
 
 	case "ctrl+b":
+		m.diffMaximized = false
+		m.inspector.SetMaximized(false)
 		m.showSidebar = !m.showSidebar
 		m.userToggledSidebar = true
 		if m.showSidebar && m.width < 120 {
@@ -574,32 +735,15 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.recalculateLayout()
 		return m, nil
 
-	case "ctrl+i":
-		m.showInspector = !m.showInspector
-		m.userToggledInspect = true
-		if m.showInspector && m.width < 120 {
-			m.showSidebar = false
-		}
-		if !m.showInspector && m.focus == FocusInspector {
-			m.setFocus(FocusComposer)
-		}
-		m.recalculateLayout()
-		if m.showInspector && m.inspector.tab == inspectorTabCheckpoints && m.activeProj != nil && len(m.activeProj.Checkpoints) > 0 && m.inspector.diffResult == nil {
-			if cp, ok := m.inspector.SelectedCheckpoint(); ok {
-				m.inspector.SetDiffLoading(true)
-				return m, m.loadCheckpointDiffCmd(m.activeThreadID, cp.ID)
-			}
-		}
-		return m, nil
+	case "ctrl+d":
+		return m.toggleDiffPanel()
 
 	case "ctrl+e":
 		expanded := m.timeline.ToggleExpandTools()
 		if expanded {
-			m.setToast(toastInfo, "Expanded tool-call outputs")
-		} else {
-			m.setToast(toastInfo, "Collapsed tool-call outputs")
+			return m, m.setToast(toastInfo, "Expanded work groups and tool outputs")
 		}
-		return m, nil
+		return m, m.setToast(toastInfo, "Collapsed work groups and tool outputs")
 
 	case "ctrl+a":
 		if m.timeline.PendingRequest() != nil {
@@ -609,10 +753,58 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setFocus(FocusRuntimeRequest)
 		}
 		return m, nil
+
+	case "alt+m", "ctrl+shift+m":
+		return m.openModelPicker(pickerFocusModels)
+
+	case "alt+e":
+		return m.openModelPicker(pickerFocusEffort)
+
+	case "alt+a":
+		return m.openModelPicker(pickerFocusPermissions)
+
+	case "alt+w":
+		if m.draftMode {
+			m.draft.UseWorktree = !m.draft.UseWorktree
+			m.syncTimelineDraftContext()
+			label := "Local checkout"
+			if m.draft.UseWorktree {
+				label = "New isolated worktree"
+			}
+			return m, m.setToast(toastInfo, "Workspace mode: "+label)
+		}
+		return m, nil
+
+	case "f6":
+		return m, m.cycleFocus(1)
+
+	case "shift+f6":
+		return m, m.cycleFocus(-1)
+
+	case "ctrl+z":
+		if m.focus != FocusComposer || strings.TrimSpace(m.composer.Value()) == "" {
+			if cmd, ok := m.tryUndoSidebarAction(); ok {
+				return m, cmd
+			}
+		}
 	}
 
-	// Tab cycles focus across panes unless a multi-question runtime request is consuming Tab.
-	if msg.String() == "tab" || msg.String() == "shift+tab" {
+	if key == "?" && m.canOpenHelpWithQuestionMark() {
+		m.helpModal.Open(m.width, m.height)
+		m.overlay = OverlayHelp
+		return m, nil
+	}
+
+	if key == "shift+tab" && m.focus == FocusComposer {
+		return m.togglePlanMode()
+	}
+
+	if key == "tab" || key == "shift+tab" {
+		if key == "tab" && m.focus == FocusComposer && m.composer.HasPopup() {
+			m.composer.CompletePopup(false)
+			m.recalculateLayout()
+			return m, nil
+		}
 		if m.focus == FocusRuntimeRequest && m.timeline.requestWidget.HasPending() {
 			req := m.timeline.requestWidget.request
 			if req != nil && req.Kind == domain.RequestKindUserInput && len(req.Questions) > 1 {
@@ -621,7 +813,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		delta := 1
-		if msg.String() == "shift+tab" {
+		if key == "shift+tab" {
 			delta = -1
 		}
 		return m, m.cycleFocus(delta)
@@ -643,13 +835,27 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) canOpenHelpWithQuestionMark() bool {
+	switch m.focus {
+	case FocusTimeline, FocusInspector:
+		return true
+	case FocusSidebar:
+		return !m.sidebar.filtering
+	case FocusComposer:
+		return strings.TrimSpace(m.composer.Value()) == ""
+	default:
+		return false
+	}
+}
+
 func (m Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.overlay {
 	case OverlayHelp:
-		if msg.String() == "esc" || msg.String() == "?" || msg.String() == "enter" || msg.String() == "q" {
+		closed, cmd := m.helpModal.Update(msg)
+		if closed {
 			m.overlay = OverlayNone
 		}
-		return m, nil
+		return m, cmd
 
 	case OverlayPalette:
 		chosen, closed, cmd := m.palette.Update(msg)
@@ -674,25 +880,60 @@ func (m Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
-	case OverlayRollbackConfirm:
-		switch msg.String() {
-		case "esc", "n", "q":
+	case OverlayModelPicker:
+		nextPicker, res, closed := m.modelPicker.Update(msg)
+		m.modelPicker = nextPicker
+		if closed {
 			m.overlay = OverlayNone
-			return m, nil
-		case "enter", "y":
+		}
+		if res != nil {
+			return m.applyModelPickerResult(*res)
+		}
+		return m, nil
+
+	case OverlayRollbackConfirm:
+		res, closed := m.rollback.Update(msg)
+		if closed {
+			m.overlay = OverlayNone
+		}
+		if res != nil {
 			if !m.rollback.canRollback {
-				m.overlay = OverlayNone
-				m.setToast(toastError, "Rollback rejected: provider does not support conversation rollback")
-				return m, nil
+				return m, m.setToast(toastError, "Rollback rejected: provider does not support conversation rollback")
 			}
 			input := RollbackCheckpointInput{
 				ThreadID:     m.rollback.threadID,
 				ScopeID:      m.rollback.checkpoint.ScopeID,
 				CheckpointID: m.rollback.checkpoint.ID,
-				RestoreFiles: true,
+				RestoreFiles: res.RestoreFiles,
 			}
+			var cmds []tea.Cmd
+			cmds = append(cmds, m.rollbackCheckpointCmd(input))
+			if !res.RestoreFiles && strings.TrimSpace(res.RestorePrompt) != "" {
+				m.composer.SetValue(res.RestorePrompt)
+				cmds = append(cmds, m.setFocus(FocusComposer))
+				m.recalculateLayout()
+			}
+			return m, tea.Batch(cmds...)
+		}
+		return m, nil
+
+	case OverlayRenameThread:
+		title, submitted, closed, cmd := m.renameModal.Update(msg)
+		if closed {
 			m.overlay = OverlayNone
-			return m, m.rollbackCheckpointCmd(input)
+		}
+		if submitted {
+			return m, tea.Batch(cmd, m.renameThreadCmd(m.renameModal.threadID, title))
+		}
+		return m, cmd
+
+	case OverlayDeleteConfirm:
+		confirmed, closed := m.deleteModal.Update(msg)
+		if closed {
+			m.overlay = OverlayNone
+		}
+		if confirmed {
+			return m, m.deleteThreadCmd(m.deleteModal.threadID)
 		}
 		return m, nil
 	}
@@ -700,29 +941,140 @@ func (m Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "alt+enter", "ctrl+j":
+	key := msg.String()
+
+	if m.composer.HasPopup() {
+		switch key {
+		case "up":
+			m.composer.MovePopup(-1)
+			return m, nil
+		case "down":
+			m.composer.MovePopup(1)
+			return m, nil
+		case "esc":
+			m.composer.DismissPopup()
+			m.recalculateLayout()
+			return m, nil
+		case "enter":
+			completed, exec := m.composer.CompletePopup(true)
+			m.recalculateLayout()
+			if exec && completed != "" {
+				if sc, ok := ParseSlashCommand(completed); ok {
+					return m.executeSlashCommand(sc)
+				}
+			}
+			return m, nil
+		}
+	}
+
+	switch key {
+	case "up":
+		if m.composer.CanRecallHistory() {
+			m.composer.RecallHistory(-1)
+			m.recalculateLayout()
+			return m, nil
+		}
+	case "down":
+		if m.composer.CanRecallHistory() {
+			m.composer.RecallHistory(1)
+			m.recalculateLayout()
+			return m, nil
+		}
+
+	case "ctrl+s":
+		notice, _ := m.composer.StashOrRestore()
+		m.recalculateLayout()
+		return m, m.setToast(toastInfo, notice)
+
+	case "alt+s", "ctrl+shift+enter":
+		return m.promoteOldestQueuedRun()
+
+	case "alt+up":
+		return m.startEditLatestQueuedRun()
+
+	case "alt+x":
+		return m.cancelLatestQueuedRun()
+
+	case "ctrl+j":
 		m.composer.InsertNewline()
+		m.recalculateLayout()
 		return m, nil
+
+	case "alt+enter", "ctrl+enter":
+		text := strings.TrimSpace(m.composer.Value())
+		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil && text != "" {
+			altMode := m.alternateFollowUpMode()
+			m.composer.RecordPrompt(text)
+			m.composer.Reset()
+			m.recalculateLayout()
+			return m.dispatchUserMessage(text, altMode)
+		}
+		m.composer.InsertNewline()
+		m.recalculateLayout()
+		return m, nil
+
 	case "enter":
 		text := strings.TrimSpace(m.composer.Value())
 		if text == "" {
 			return m, nil
 		}
 		m.composer.Reset()
+		m.recalculateLayout()
+
 		if sc, ok := ParseSlashCommand(text); ok {
 			return m.executeSlashCommand(sc)
 		}
+
+		// Typing in composer + Enter while an Approval is pending declines with feedback cleanly.
+		if m.timeline.requestWidget.IsPendingApproval() {
+			req := m.timeline.requestWidget.request
+			dec := domain.ApprovalDecline
+			return m, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
+				ThreadID:  req.ThreadID,
+				RequestID: req.ID,
+				Decision:  &dec,
+				Feedback:  text,
+			})
+		}
+
+		// Submitting an edited queued run updates that queued run in place.
+		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
+			runID := m.editingQueuedRunID
+			m.editingQueuedRunID = ""
+			return m, m.editQueuedRunCmd(EditQueuedRunInput{
+				ThreadID: m.activeThreadID,
+				RunID:    runID,
+				Text:     text,
+			})
+		}
+
+		m.composer.RecordPrompt(text)
+		if m.draftMode || m.activeThreadID == "" {
+			return m.submitDraftThread(text)
+		}
 		return m.dispatchUserMessage(text, "")
+
 	case "esc":
+		if m.editingQueuedRunID != "" {
+			m.editingQueuedRunID = ""
+			m.composer.Reset()
+			m.recalculateLayout()
+			return m, m.setToast(toastInfo, "Cancelled editing queued message")
+		}
 		if strings.TrimSpace(m.composer.Value()) != "" {
 			m.composer.Reset()
+			m.recalculateLayout()
 			return m, nil
 		}
 		return m, m.setFocus(FocusTimeline)
-	default:
-		return m, m.composer.Update(msg)
 	}
+
+	prevPopupH := m.composer.PopupHeight()
+	cmd := m.composer.Update(msg)
+	if m.composer.PopupHeight() != prevPopupH {
+		m.recalculateLayout()
+	}
+	return m, cmd
 }
 
 func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -752,25 +1104,100 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		m.sidebar.Move(1)
 		return m, nil
-	case "enter":
-		if th, ok := m.sidebar.SelectedThread(); ok {
-			return m.selectThread(th.ID)
+	case "enter", " ":
+		if row, ok := m.sidebar.SelectedRow(); ok {
+			if row.kind == sidebarRowSettledShelf {
+				m.sidebar.ToggleSettledShelf()
+				return m, nil
+			}
+			if row.kind == sidebarRowThread && msg.String() == "enter" {
+				return m.selectThread(row.thread.ID)
+			}
 		}
 		return m, nil
 	case "n":
-		return m.openNewThreadModal("", false, "")
+		m.enterDraftMode()
+		focusCmd := m.setFocus(FocusComposer)
+		return m, focusCmd
+	case "N":
+		return m.openNewThreadModal("", false, "", "")
+	case "p":
+		if th, ok := m.sidebar.SelectedThread(); ok {
+			nextPinned := !th.Pinned
+			m.lastSidebarUndo = &sidebarUndoAction{
+				kind:      "pin",
+				threadID:  th.ID,
+				prevValue: th.Pinned,
+				expiresAt: time.Now().Add(5 * time.Second),
+			}
+			notice := "Pinned thread · u or Ctrl+Z to undo"
+			if !nextPinned {
+				notice = "Unpinned thread · u or Ctrl+Z to undo"
+			}
+			return m, m.setThreadPinnedCmd(th.ID, nextPinned, notice)
+		}
+		return m, nil
+	case "s":
+		if th, ok := m.sidebar.SelectedThread(); ok {
+			nextSettled := !th.Settled
+			m.lastSidebarUndo = &sidebarUndoAction{
+				kind:      "settle",
+				threadID:  th.ID,
+				prevValue: th.Settled,
+				expiresAt: time.Now().Add(5 * time.Second),
+			}
+			notice := "Settled thread · u or Ctrl+Z to undo"
+			if !nextSettled {
+				notice = "Reactivated thread · u or Ctrl+Z to undo"
+			}
+			return m, m.setThreadSettledCmd(th.ID, nextSettled, notice)
+		}
+		return m, nil
+	case "u":
+		if cmd, ok := m.tryUndoSidebarAction(); ok {
+			return m, cmd
+		}
+		return m, m.setToast(toastInfo, "Nothing to undo")
+	case "r":
+		if th, ok := m.sidebar.SelectedThread(); ok {
+			m.overlay = OverlayRenameThread
+			return m, m.renameModal.Open(th.ID, th.Title)
+		}
+		return m, nil
 	case "a":
 		if th, ok := m.sidebar.SelectedThread(); ok {
-			return m, m.archiveThreadCmd(th.ID, th.ArchivedAt == nil)
+			arch := th.ArchivedAt == nil
+			m.lastSidebarUndo = &sidebarUndoAction{
+				kind:      "archive",
+				threadID:  th.ID,
+				prevValue: !arch,
+				expiresAt: time.Now().Add(5 * time.Second),
+			}
+			notice := "Archived thread · u or Ctrl+Z to undo"
+			if !arch {
+				notice = "Unarchived thread · u or Ctrl+Z to undo"
+			}
+			return m, m.archiveThreadCmd(th.ID, arch, notice)
 		}
 		return m, nil
 	case "A":
 		m.sidebar.showArchived = !m.sidebar.showArchived
 		m.sidebar.rebuildRows()
 		return m, nil
+	case "g":
+		grouped := m.sidebar.ToggleGrouping()
+		if grouped {
+			return m, m.setToast(toastInfo, "Sidebar: Project tree view")
+		}
+		return m, m.setToast(toastInfo, "Sidebar: Inbox view")
 	case "d":
 		if th, ok := m.sidebar.SelectedThread(); ok {
-			return m, m.deleteThreadCmd(th.ID)
+			m.deleteModal = deleteConfirmModal{
+				theme:       m.theme,
+				threadID:    th.ID,
+				threadTitle: th.Title,
+			}
+			m.overlay = OverlayDeleteConfirm
 		}
 		return m, nil
 	case "esc":
@@ -786,22 +1213,63 @@ func (m Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "e":
 		m.timeline.ToggleExpandTools()
 		return m, nil
-	case "?":
-		m.overlay = OverlayHelp
-		return m, nil
-	default:
-		return m, m.timeline.UpdateViewport(msg)
 	}
+
+	act, cmd := m.timeline.HandleKey(msg)
+	var cmds []tea.Cmd
+	if cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if act.openCheckpointDiff != nil && m.activeThreadID != "" {
+		m.showInspector = true
+		m.userToggledInspect = true
+		if m.width < 120 {
+			m.showSidebar = false
+		}
+		m.inspector.SetTab(inspectorTabDiff)
+		m.inspector.SetDiffSource(diffSourceTurn)
+		m.inspector.SelectCheckpointByID(*act.openCheckpointDiff)
+		m.inspector.SetDiffLoading(true)
+		m.recalculateLayout()
+		cmds = append(cmds, m.loadCheckpointDiffCmd(m.activeThreadID, *act.openCheckpointDiff))
+	} else if act.openThreadDiff && m.activeThreadID != "" {
+		m.showInspector = true
+		m.userToggledInspect = true
+		if m.width < 120 {
+			m.showSidebar = false
+		}
+		m.inspector.SetTab(inspectorTabDiff)
+		m.inspector.SetDiffSource(diffSourceTurn)
+		m.inspector.SetDiffLoading(true)
+		m.recalculateLayout()
+		cmds = append(cmds, m.loadThreadDiffCmd(m.activeThreadID))
+	}
+	if act.planAction != planActionNone {
+		nextM, planCmd := m.executePlanAction(act.planAction, act.planMarkdown)
+		return nextM, tea.Batch(append(cmds, planCmd)...)
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m Model) handleInspectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
+		if m.diffMaximized {
+			m.diffMaximized = false
+			m.inspector.SetMaximized(false)
+			m.recalculateLayout()
+			return m, nil
+		}
 		return m, m.setFocus(FocusComposer)
 	}
 	act, cmd := m.inspector.Update(msg)
 	var cmds []tea.Cmd
 	if cmd != nil {
 		cmds = append(cmds, cmd)
+	}
+	if act.toggleMaximize {
+		m.diffMaximized = !m.diffMaximized
+		m.inspector.SetMaximized(m.diffMaximized)
+		m.recalculateLayout()
 	}
 	if act.loadCheckpointDiff != nil && m.activeThreadID != "" {
 		m.inspector.SetDiffLoading(true)
@@ -810,6 +1278,39 @@ func (m Model) handleInspectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if act.loadThreadDiff && m.activeThreadID != "" {
 		m.inspector.SetDiffLoading(true)
 		cmds = append(cmds, m.loadThreadDiffCmd(m.activeThreadID))
+	}
+	if act.loadUncommitted {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.inspector.SetDiffLoading(true)
+			cmds = append(cmds, m.loadUncommittedDiffCmd(m.activeThreadID, wd))
+		}
+	}
+	if act.loadBranchDiff {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			baseRef := ""
+			if m.inspector.gitStatus != nil {
+				baseRef = m.inspector.gitStatus.BaseBranch
+			}
+			m.inspector.SetDiffLoading(true)
+			cmds = append(cmds, m.loadBranchDiffCmd(m.activeThreadID, wd, baseRef))
+		}
+	}
+	if act.loadRecentCommits {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.inspector.SetDiffLoading(true)
+			cmds = append(cmds, m.loadRecentCommitsCmd(m.activeThreadID, wd))
+		}
+	}
+	if act.loadCommitDiff != "" {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.inspector.SetDiffLoading(true)
+			cmds = append(cmds, m.loadCommitDiffCmd(m.activeThreadID, wd, act.loadCommitDiff))
+		}
+	}
+	if act.loadGitStatus {
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			cmds = append(cmds, m.loadGitStatusCmd(wd))
+		}
 	}
 	if act.requestRollback != nil && m.activeThreadID != "" {
 		m.openRollbackModal(*act.requestRollback)
@@ -839,16 +1340,286 @@ func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, te
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
+	m.draftMode = false
 	m.activeThreadID = id
 	m.sidebar.SetActiveThread(id)
 	m.loadingThread = true
 	focusCmd := m.setFocus(FocusComposer)
-	return m, tea.Batch(m.loadThreadCmd(id), focusCmd)
+	return m, tea.Batch(m.loadThreadCmd(id), m.markThreadReadCmd(id), focusCmd)
 }
 
-func (m Model) openNewThreadModal(title string, worktree bool, branch string) (Model, tea.Cmd) {
+func (m *Model) resetDraftState() {
+	m.resetDraftStateForProject(m.activeProjectID())
+}
+
+func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
+	def := m.defaultConfig.Defaults
+	opts := make(map[string]any)
+	if def.Effort != "" {
+		opts["effort"] = def.Effort
+	}
+	if def.FastMode {
+		opts["fastMode"] = true
+	}
+	if len(opts) == 0 {
+		opts = nil
+	}
+	rtMode := def.RuntimeMode
+	if !domain.ValidRuntimeMode(rtMode) {
+		rtMode = domain.DefaultRuntimeMode
+	}
+	intMode := def.InteractionMode
+	if !domain.ValidInteractionMode(intMode) {
+		intMode = domain.DefaultInteractionMode
+	}
+	m.draft = draftState{
+		ProjectID:       projectID,
+		ProviderID:      def.Provider,
+		Model:           def.Model,
+		Options:         opts,
+		RuntimeMode:     rtMode,
+		InteractionMode: intMode,
+		UseWorktree:     def.UseWorktree,
+	}
+	if proj := m.findProject(m.draft.ProjectID); proj != nil {
+		if proj.DefaultModelSelection != nil {
+			if proj.DefaultModelSelection.InstanceID != "" {
+				m.draft.ProviderID = proj.DefaultModelSelection.InstanceID
+			}
+			if proj.DefaultModelSelection.Model != "" {
+				m.draft.Model = proj.DefaultModelSelection.Model
+			}
+			if len(proj.DefaultModelSelection.Options) > 0 {
+				m.draft.Options = cloneOptionMap(proj.DefaultModelSelection.Options)
+			}
+		}
+		if proj.DefaultRuntimeMode != "" {
+			m.draft.RuntimeMode = proj.DefaultRuntimeMode
+		}
+		if proj.DefaultUseWorktree {
+			m.draft.UseWorktree = true
+		}
+	}
+	m.syncDraftProviderDefaults()
+}
+
+func (m *Model) syncDraftProviderDefaults() {
+	if len(m.providers) == 0 {
+		return
+	}
+	prov := m.findProvider(m.draft.ProviderID)
+	if prov == nil {
+		for i := range m.providers {
+			if m.providers[i].Available {
+				prov = &m.providers[i]
+				break
+			}
+		}
+	}
+	if prov == nil {
+		prov = &m.providers[0]
+	}
+	if m.draft.ProviderID == "" || m.findProvider(m.draft.ProviderID) == nil {
+		m.draft.ProviderID = prov.InstanceID
+	}
+	if m.draft.Model == "" {
+		if prov.DefaultModel != "" {
+			m.draft.Model = prov.DefaultModel
+		} else if len(prov.Models) > 0 {
+			m.draft.Model = prov.Models[0].ID
+		}
+	}
+	if !prov.Capabilities.SupportsRuntimeMode(m.draft.RuntimeMode) && len(prov.Capabilities.RuntimePolicy.SupportedRuntimeModes) > 0 {
+		m.draft.RuntimeMode = prov.Capabilities.RuntimePolicy.SupportedRuntimeModes[0]
+	}
+}
+
+func (m *Model) enterDraftMode() {
+	preservedProjectID := m.activeProjectID()
+	m.draftMode = true
+	m.activeThreadID = ""
+	m.activeProj = nil
+	m.editingQueuedRunID = ""
+	m.diffMaximized = false
+	m.inspector.SetMaximized(false)
+	m.inspector.SetProjection(nil, nil)
+	m.resetDraftStateForProject(preservedProjectID)
+	m.syncTimelineDraftContext()
+	if wd := m.activeWorkspaceDir(); wd != "" {
+		m.composer.SetWorkspaceRoot(wd)
+	}
+	m.recalculateLayout()
+}
+
+func (m *Model) syncTimelineDraftContext() {
+	projTitle := ""
+	if p := m.findProject(m.draft.ProjectID); p != nil {
+		projTitle = p.Title
+	}
+	modelStr := string(m.draft.ProviderID)
+	if m.draft.Model != "" {
+		modelStr += " / " + m.draft.Model
+	}
+	m.timeline.SetDraftContext(m.draftMode, projTitle, m.draft.UseWorktree, modelStr)
+}
+
+func (m Model) submitDraftThread(text string) (Model, tea.Cmd) {
+	input := CreateThreadInput{
+		ProjectID: m.draft.ProjectID,
+		Title:     deriveTitleFromPrompt(text),
+		ModelSelection: domain.ModelSelection{
+			InstanceID: m.draft.ProviderID,
+			Model:      m.draft.Model,
+			Options:    cloneOptionMap(m.draft.Options),
+		},
+		RuntimeMode:     m.draft.RuntimeMode,
+		InteractionMode: m.draft.InteractionMode,
+		UseWorktree:     m.draft.UseWorktree,
+		Branch:          m.draft.Branch,
+		BaseRef:         m.draft.BaseRef,
+		InitialMessage:  text,
+	}
+	if input.ProjectID == "" {
+		input.ProjectID = m.activeProjectID()
+	}
+	return m, m.createThreadCmd(input)
+}
+
+func (m Model) openModelPicker(initialFocus modelPickerFocus) (Model, tea.Cmd) {
+	var provID domain.ProviderInstanceID
+	var sel domain.ModelSelection
+	var rtMode domain.RuntimeMode
+
+	if m.draftMode || m.activeProj == nil {
+		provID = m.draft.ProviderID
+		sel = domain.ModelSelection{
+			InstanceID: m.draft.ProviderID,
+			Model:      m.draft.Model,
+			Options:    cloneOptionMap(m.draft.Options),
+		}
+		rtMode = m.draft.RuntimeMode
+	} else {
+		th := m.activeProj.Thread
+		provID = th.ProviderInstanceID
+		sel = th.ModelSelection
+		rtMode = th.RuntimeMode
+	}
+
+	m.modelPicker.Open(m.providers, provID, sel, rtMode, initialFocus)
+	m.overlay = OverlayModelPicker
+	return m, nil
+}
+
+func (m Model) applyModelPickerResult(res modelPickerResult) (Model, tea.Cmd) {
+	sel := domain.ModelSelection{
+		InstanceID: res.ProviderID,
+		Model:      res.Model,
+		Options:    cloneOptionMap(res.Options),
+	}
+
+	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+		m.draft.ProviderID = res.ProviderID
+		m.draft.Model = res.Model
+		m.draft.Options = cloneOptionMap(res.Options)
+		m.draft.RuntimeMode = res.RuntimeMode
+		m.syncTimelineDraftContext()
+		return m, m.setToast(toastSuccess, fmt.Sprintf("Draft set to %s / %s", res.ProviderID, res.Model))
+	}
+
+	switchProvider := res.ProviderChanged || res.ProviderID != m.activeProj.Thread.ProviderInstanceID
+	changeRuntimeMode := res.RuntimeMode != "" && res.RuntimeMode != m.activeProj.Thread.RuntimeMode
+	runtimeModeBeforeSwitch := false
+	if switchProvider && changeRuntimeMode {
+		if target := m.findProvider(res.ProviderID); target != nil && !target.Capabilities.SupportsRuntimeMode(m.activeProj.Thread.RuntimeMode) {
+			runtimeModeBeforeSwitch = true
+		}
+	}
+	return m, m.applyModelPickerCmd(m.activeThreadID, sel, switchProvider, changeRuntimeMode, res.RuntimeMode, runtimeModeBeforeSwitch)
+}
+
+func (m Model) togglePlanMode() (Model, tea.Cmd) {
+	if m.draftMode || m.activeProj == nil {
+		if m.draft.InteractionMode == domain.InteractionModePlan {
+			m.draft.InteractionMode = domain.InteractionModeDefault
+		} else {
+			if p := m.findProvider(m.draft.ProviderID); p != nil && !p.Capabilities.SupportsInteractionMode(domain.InteractionModePlan) {
+				return m, m.setToast(toastError, "Selected provider does not support Plan mode")
+			}
+			m.draft.InteractionMode = domain.InteractionModePlan
+		}
+		return m, m.setToast(toastInfo, "Mode: "+string(m.draft.InteractionMode))
+	}
+
+	next := domain.InteractionModePlan
+	if m.activeProj.Thread.InteractionMode == domain.InteractionModePlan {
+		next = domain.InteractionModeDefault
+	}
+	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(next) {
+		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", next))
+	}
+	return m, m.setInteractionModeCmd(m.activeThreadID, next)
+}
+
+func (m Model) toggleDiffPanel() (Model, tea.Cmd) {
+	m.showInspector = !m.showInspector
+	m.userToggledInspect = true
+	if !m.showInspector {
+		m.diffMaximized = false
+		m.inspector.SetMaximized(false)
+		var focusCmd tea.Cmd
+		if m.focus == FocusInspector {
+			focusCmd = m.setFocus(FocusComposer)
+		}
+		m.recalculateLayout()
+		return m, focusCmd
+	}
+	if m.width < 120 {
+		m.showSidebar = false
+	}
+	m.inspector.SetTab(inspectorTabDiff)
+	focusCmd := m.setFocus(FocusInspector)
+	m.recalculateLayout()
+	return m, tea.Batch(focusCmd, m.loadCurrentDiffSourceCmd())
+}
+
+func (m Model) loadCurrentDiffSourceCmd() tea.Cmd {
+	switch m.inspector.diffSource {
+	case diffSourceTurn:
+		if m.activeThreadID == "" {
+			return nil
+		}
+		if cp, ok := m.inspector.SelectedCheckpoint(); ok {
+			m.inspector.SetDiffLoading(true)
+			return m.loadCheckpointDiffCmd(m.activeThreadID, cp.ID)
+		}
+		m.inspector.SetDiffLoading(true)
+		return m.loadThreadDiffCmd(m.activeThreadID)
+	case diffSourceUncommitted:
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.inspector.SetDiffLoading(true)
+			return m.loadUncommittedDiffCmd(m.activeThreadID, wd)
+		}
+	case diffSourceBranch:
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			baseRef := ""
+			if m.inspector.gitStatus != nil {
+				baseRef = m.inspector.gitStatus.BaseBranch
+			}
+			m.inspector.SetDiffLoading(true)
+			return m.loadBranchDiffCmd(m.activeThreadID, wd, baseRef)
+		}
+	case diffSourceCommits:
+		if wd := m.activeWorkspaceDir(); wd != "" {
+			m.inspector.SetDiffLoading(true)
+			return m.loadRecentCommitsCmd(m.activeThreadID, wd)
+		}
+	}
+	return nil
+}
+
+func (m Model) openNewThreadModal(title string, worktree bool, branch string, baseRef string) (Model, tea.Cmd) {
 	m.overlay = OverlayNewThread
-	cmd := m.newModal.Open(m.projects, m.providers, m.activeProjectID(), title, worktree, branch)
+	cmd := m.newModal.Open(m.projects, m.providers, m.activeProjectID(), title, worktree, branch, baseRef)
 	return m, cmd
 }
 
@@ -857,24 +1628,109 @@ func (m *Model) openRollbackModal(cp domain.Checkpoint) {
 	if caps := m.activeCapabilities(); caps != nil {
 		canRollback = caps.CanRollbackWithConversation()
 	}
+	isIsolated := false
+	if shell := m.activeShell(); shell != nil {
+		isIsolated = shell.IsIsolatedWorktree()
+	}
 	m.rollback = rollbackModal{
-		theme:       m.theme,
-		threadID:    m.activeThreadID,
-		checkpoint:  cp,
-		canRollback: canRollback,
+		theme:              m.theme,
+		threadID:           m.activeThreadID,
+		checkpoint:         cp,
+		canRollback:        canRollback,
+		isIsolatedWorktree: isIsolated,
+		restorePrompt:      findPromptForCheckpoint(m.activeProj, cp),
+		choice:             rollbackChoiceKeepFiles,
 	}
 	m.overlay = OverlayRollbackConfirm
 }
 
+func (m Model) executePlanAction(kind timelinePlanActionKind, planMD string) (Model, tea.Cmd) {
+	if strings.TrimSpace(planMD) == "" {
+		return m, nil
+	}
+	implPrompt := planImplementationPromptPrefix + planMD
+	switch kind {
+	case planActionImplement:
+		if m.activeThreadID == "" {
+			return m, nil
+		}
+		leavePlanMode := m.activeProj != nil && m.activeProj.Thread.InteractionMode != domain.InteractionModeDefault
+		return m, tea.Batch(
+			m.implementPlanCmd(m.activeThreadID, leavePlanMode, implPrompt),
+			m.setFocus(FocusComposer),
+		)
+
+	case planActionImplementWorktree:
+		var sel domain.ModelSelection
+		rtMode := m.defaultConfig.Defaults.RuntimeMode
+		if m.activeProj != nil {
+			sel = m.activeProj.Thread.ModelSelection
+			rtMode = m.activeProj.Thread.RuntimeMode
+		}
+		return m, m.createThreadCmd(CreateThreadInput{
+			ProjectID:       m.activeProjectID(),
+			Title:           deriveTitleFromPrompt("Implement plan: " + firstLinePreview(planMD, 40)),
+			ModelSelection:  sel,
+			RuntimeMode:     rtMode,
+			InteractionMode: domain.InteractionModeDefault,
+			UseWorktree:     true,
+			InitialMessage:  implPrompt,
+		})
+
+	case planActionRefine:
+		m.composer.SetValue("Refine plan: ")
+		m.recalculateLayout()
+		return m, m.setFocus(FocusComposer)
+	}
+	return m, nil
+}
+
+func (m *Model) tryUndoSidebarAction() (tea.Cmd, bool) {
+	if m.lastSidebarUndo == nil || time.Now().After(m.lastSidebarUndo.expiresAt) {
+		m.lastSidebarUndo = nil
+		return nil, false
+	}
+	undo := *m.lastSidebarUndo
+	m.lastSidebarUndo = nil
+	switch undo.kind {
+	case "pin":
+		return m.setThreadPinnedCmd(undo.threadID, undo.prevValue, "Undid pin change"), true
+	case "settle":
+		return m.setThreadSettledCmd(undo.threadID, undo.prevValue, "Undid settle change"), true
+	case "archive":
+		return m.archiveThreadCmd(undo.threadID, undo.prevValue, "Undid archive change"), true
+	}
+	return nil, false
+}
+
+func (m Model) defaultFollowUpMode() domain.DispatchModeType {
+	caps := m.activeCapabilities()
+	canSteer := caps == nil || caps.Turns.SupportsActiveSteering
+	if m.defaultConfig.Defaults.FollowUpBehavior == config.FollowUpBehaviorQueue || !canSteer {
+		return domain.DispatchQueueAfterActive
+	}
+	return domain.DispatchSteerActive
+}
+
+func (m Model) alternateFollowUpMode() domain.DispatchModeType {
+	if m.defaultFollowUpMode() == domain.DispatchSteerActive {
+		return domain.DispatchQueueAfterActive
+	}
+	caps := m.activeCapabilities()
+	if caps != nil && !caps.Turns.SupportsActiveSteering {
+		return domain.DispatchQueueAfterActive
+	}
+	return domain.DispatchSteerActive
+}
+
 func (m Model) dispatchUserMessage(text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
-		m.setToast(toastError, "No active thread. Press Ctrl+N or type /new to create one.")
-		return m, nil
+		return m.submitDraftThread(text)
 	}
 	mode := explicitMode
 	if mode == "" {
 		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-			mode = domain.DispatchQueueAfterActive
+			mode = m.defaultFollowUpMode()
 		} else {
 			mode = domain.DispatchStartImmediately
 		}
@@ -886,15 +1742,65 @@ func (m Model) dispatchUserMessage(text string, explicitMode domain.DispatchMode
 	})
 }
 
+func (m Model) promoteOldestQueuedRun() (Model, tea.Cmd) {
+	queued := m.queuedRuns()
+	if len(queued) == 0 || m.activeThreadID == "" {
+		return m, m.setToast(toastInfo, "No queued runs to steer")
+	}
+	var targetRunID domain.RunID
+	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
+		targetRunID = *shell.ActiveRunID
+	}
+	return m, m.promoteQueuedRunCmd(m.activeThreadID, queued[0].RunID, targetRunID)
+}
+
+func (m Model) startEditLatestQueuedRun() (Model, tea.Cmd) {
+	queued := m.queuedRuns()
+	if len(queued) == 0 || m.activeThreadID == "" {
+		return m, m.setToast(toastInfo, "No queued runs to edit")
+	}
+	latest := queued[len(queued)-1]
+	m.composer.StashIfNonEmpty()
+	m.editingQueuedRunID = latest.RunID
+	m.composer.SetValue(latest.Text)
+	m.recalculateLayout()
+	return m, m.setToast(toastInfo, "Editing latest queued message · Enter save · Esc cancel")
+}
+
+func (m Model) cancelLatestQueuedRun() (Model, tea.Cmd) {
+	queued := m.queuedRuns()
+	if len(queued) == 0 || m.activeThreadID == "" {
+		return m, m.setToast(toastInfo, "No queued runs to cancel")
+	}
+	latest := queued[len(queued)-1]
+	if m.editingQueuedRunID == latest.RunID {
+		m.editingQueuedRunID = ""
+	}
+	return m, m.cancelQueuedRunCmd(m.activeThreadID, latest.RunID)
+}
+
 func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	switch sc.Name {
 	case "new":
-		return m.openNewThreadModal(sc.Raw, false, "")
+		if sc.Raw != "" {
+			return m.openNewThreadModal(sc.Raw, false, "", "")
+		}
+		m.enterDraftMode()
+		return m, tea.Batch(m.setFocus(FocusComposer), m.setToast(toastInfo, "New draft thread ready"))
+
+	case "new-modal":
+		return m.openNewThreadModal(sc.Raw, false, "", "")
 
 	case "worktree":
-		return m.openNewThreadModal("", true, sc.Raw)
+		if m.draftMode && sc.Raw == "" {
+			m.draft.UseWorktree = !m.draft.UseWorktree
+			m.syncTimelineDraftContext()
+			return m, m.setToast(toastInfo, fmt.Sprintf("Worktree: %s", yesNo(m.draft.UseWorktree)))
+		}
+		return m.openNewThreadModal("", true, sc.Raw, "")
 
 	case "help", "":
+		m.helpModal.Open(m.width, m.height)
 		m.overlay = OverlayHelp
 		return m, nil
 
@@ -902,60 +1808,99 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		m.Close()
 		return m, tea.Quit
 
-	case "mode":
-		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread selected")
-			return m, nil
-		}
+	case "plan":
+		return m.togglePlanMode()
+
+	case "effort":
 		if len(sc.Args) == 0 {
-			if m.activeProj != nil {
-				m.setToast(toastInfo, fmt.Sprintf("Runtime: %s · Interaction: %s", m.activeProj.Thread.RuntimeMode, m.activeProj.Thread.InteractionMode))
+			return m.openModelPicker(pickerFocusEffort)
+		}
+		eff := strings.ToLower(strings.TrimSpace(sc.Args[0]))
+		if m.draftMode || m.activeProj == nil {
+			if m.draft.Options == nil {
+				m.draft.Options = make(map[string]any)
 			}
-			return m, nil
+			applyEffortSlashOption(m.draft.Options, eff)
+			return m, m.setToast(toastSuccess, "Draft reasoning effort: "+eff)
+		}
+		sel := m.activeProj.Thread.ModelSelection
+		sel.Options = cloneOptionMap(sel.Options)
+		if sel.Options == nil {
+			sel.Options = make(map[string]any)
+		}
+		applyEffortSlashOption(sel.Options, eff)
+		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
+
+	case "fast":
+		nextFast := true
+		if len(sc.Args) > 0 {
+			arg := strings.ToLower(sc.Args[0])
+			nextFast = arg == "on" || arg == "true" || arg == "1" || arg == "fast"
+		} else if m.draftMode || m.activeProj == nil {
+			nextFast = !isFastModeEnabled(m.draft.Options)
+		} else {
+			nextFast = !isFastModeEnabled(m.activeProj.Thread.ModelSelection.Options)
+		}
+		if m.draftMode || m.activeProj == nil {
+			if m.draft.Options == nil {
+				m.draft.Options = make(map[string]any)
+			}
+			applyFastSlashOption(m.draft.Options, nextFast)
+			return m, m.setToast(toastSuccess, "Draft fast mode: "+yesNo(nextFast))
+		}
+		sel := m.activeProj.Thread.ModelSelection
+		sel.Options = cloneOptionMap(sel.Options)
+		if sel.Options == nil {
+			sel.Options = make(map[string]any)
+		}
+		applyFastSlashOption(sel.Options, nextFast)
+		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
+
+	case "mode":
+		if len(sc.Args) == 0 {
+			return m.openModelPicker(pickerFocusPermissions)
 		}
 		arg := strings.ToLower(sc.Args[0])
 		if arg == string(domain.InteractionModeDefault) || arg == string(domain.InteractionModePlan) {
 			im := domain.InteractionMode(arg)
+			if m.draftMode || m.activeThreadID == "" {
+				m.draft.InteractionMode = im
+				return m, m.setToast(toastInfo, "Mode set to "+string(im))
+			}
 			if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(im) {
-				m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", im))
-				return m, nil
+				return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", im))
 			}
 			return m, m.setInteractionModeCmd(m.activeThreadID, im)
 		}
 		rm := normalizeRuntimeModeArg(arg)
 		if !domain.ValidRuntimeMode(rm) {
-			m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use approval-required, auto-accept-edits, auto, full-access, plan, default)", arg))
-			return m, nil
+			return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, plan, default)", arg))
+		}
+		if m.draftMode || m.activeThreadID == "" {
+			m.draft.RuntimeMode = rm
+			return m, m.setToast(toastInfo, "Permissions set to "+permissionSpecForMode(rm).label)
 		}
 		if caps := m.activeCapabilities(); caps != nil && !caps.SupportsRuntimeMode(rm) {
-			m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", rm))
-			return m, nil
+			return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", rm))
 		}
 		return m, m.setRuntimeModeCmd(m.activeThreadID, rm)
 
 	case "model":
-		if m.activeThreadID == "" || m.activeProj == nil {
-			m.setToast(toastError, "No active thread selected")
-			return m, nil
-		}
 		if len(sc.Args) == 0 {
-			m.setToast(toastInfo, "Current model: "+m.activeProj.Thread.ModelSelection.Model)
-			return m, nil
+			return m.openModelPicker(pickerFocusModels)
+		}
+		if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+			m.draft.Model = sc.Args[0]
+			m.syncTimelineDraftContext()
+			return m, m.setToast(toastSuccess, "Draft model set to "+sc.Args[0])
 		}
 		sel := m.activeProj.Thread.ModelSelection
 		sel.Model = sc.Args[0]
 		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
 
 	case "provider":
-		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread selected")
-			return m, nil
-		}
 		if len(sc.Args) == 0 {
-			if m.activeProj != nil {
-				m.setToast(toastInfo, "Current provider: "+string(m.activeProj.Thread.ProviderInstanceID))
-			}
-			return m, nil
+			return m.openModelPicker(pickerFocusProviders)
 		}
 		instID := domain.ProviderInstanceID(sc.Args[0])
 		modelID := ""
@@ -964,15 +1909,54 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		} else if p := m.findProvider(instID); p != nil {
 			modelID = p.DefaultModel
 		}
+		if m.draftMode || m.activeThreadID == "" {
+			m.draft.ProviderID = instID
+			if modelID != "" {
+				m.draft.Model = modelID
+			}
+			m.syncTimelineDraftContext()
+			return m, m.setToast(toastSuccess, "Draft provider set to "+string(instID))
+		}
 		return m, m.switchProviderCmd(m.activeThreadID, domain.ModelSelection{
 			InstanceID: instID,
 			Model:      modelID,
 		})
 
+	case "rename":
+		if m.activeThreadID == "" || m.activeProj == nil {
+			return m, m.setToast(toastError, "No active thread to rename")
+		}
+		if sc.Raw != "" {
+			return m, m.renameThreadCmd(m.activeThreadID, sc.Raw)
+		}
+		m.overlay = OverlayRenameThread
+		return m, m.renameModal.Open(m.activeThreadID, m.activeProj.Thread.Title)
+
+	case "pin":
+		if shell := m.activeShell(); shell != nil {
+			nextPinned := !shell.Pinned
+			notice := "Pinned thread"
+			if !nextPinned {
+				notice = "Unpinned thread"
+			}
+			return m, m.setThreadPinnedCmd(shell.ID, nextPinned, notice)
+		}
+		return m, m.setToast(toastError, "No active thread")
+
+	case "settle":
+		if shell := m.activeShell(); shell != nil {
+			nextSettled := !shell.Settled
+			notice := "Settled thread"
+			if !nextSettled {
+				notice = "Reactivated thread"
+			}
+			return m, m.setThreadSettledCmd(shell.ID, nextSettled, notice)
+		}
+		return m, m.setToast(toastError, "No active thread")
+
 	case "fork":
 		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread to fork")
-			return m, nil
+			return m, m.setToast(toastError, "No active thread to fork")
 		}
 		return m, m.forkThreadCmd(ForkThreadInput{
 			SourceThreadID: m.activeThreadID,
@@ -982,15 +1966,15 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 
 	case "diff":
 		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread for diff")
-			return m, nil
+			return m, m.setToast(toastError, "No active thread for diff")
 		}
 		m.showInspector = true
 		m.userToggledInspect = true
 		if m.width < 120 {
 			m.showSidebar = false
 		}
-		m.inspector.SetTab(inspectorTabCheckpoints)
+		m.inspector.SetTab(inspectorTabDiff)
+		m.inspector.SetDiffSource(diffSourceTurn)
 		m.recalculateLayout()
 		m.inspector.SetDiffLoading(true)
 		if len(sc.Args) > 0 {
@@ -1003,15 +1987,13 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 
 	case "rollback":
 		if m.activeThreadID == "" || m.activeProj == nil || len(m.activeProj.Checkpoints) == 0 {
-			m.setToast(toastError, "No checkpoints available to roll back")
-			return m, nil
+			return m, m.setToast(toastError, "No checkpoints available to roll back")
 		}
 		target := m.activeProj.Checkpoints[len(m.activeProj.Checkpoints)-1]
 		if len(sc.Args) > 0 {
 			cp, ok := m.resolveCheckpointArg(sc.Args[0])
 			if !ok {
-				m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
-				return m, nil
+				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
 			}
 			target = cp
 		}
@@ -1020,8 +2002,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 
 	case "stop":
 		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread")
-			return m, nil
+			return m, m.setToast(toastError, "No active thread")
 		}
 		reason := sc.Raw
 		if reason == "" {
@@ -1034,27 +2015,22 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 
 	case "steer":
 		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread")
-			return m, nil
+			return m, m.setToast(toastError, "No active thread")
 		}
 		if sc.Raw == "" {
-			m.setToast(toastError, "Usage: /steer <instruction>")
-			return m, nil
+			return m, m.setToast(toastError, "Usage: /steer <instruction>")
 		}
-		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering && !caps.Turns.SupportsSteeringByInterruptRestart {
-			m.setToast(toastError, "Active provider does not support steering")
-			return m, nil
+		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
+			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
 		return m.dispatchUserMessage(sc.Raw, domain.DispatchSteerActive)
 
 	case "queue":
 		if m.activeThreadID == "" {
-			m.setToast(toastError, "No active thread")
-			return m, nil
+			return m, m.setToast(toastError, "No active thread")
 		}
 		if sc.Raw == "" {
-			m.setToast(toastError, "Usage: /queue <message>")
-			return m, nil
+			return m, m.setToast(toastError, "Usage: /queue <message>")
 		}
 		return m.dispatchUserMessage(sc.Raw, domain.DispatchQueueAfterActive)
 
@@ -1083,8 +2059,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m, nil
 
 	default:
-		m.setToast(toastError, fmt.Sprintf("Unknown command /%s (type /help)", sc.Name))
-		return m, nil
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown command /%s (type /help)", sc.Name))
 	}
 }
 
@@ -1094,9 +2069,13 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		return m.selectThread(item.ThreadID)
 
 	case paletteKindProvider:
-		if m.activeThreadID == "" {
-			m.setToast(toastError, "Select a thread before switching provider")
-			return m, nil
+		if m.draftMode || m.activeThreadID == "" {
+			m.draft.ProviderID = item.ProviderID
+			if item.ModelID != "" {
+				m.draft.Model = item.ModelID
+			}
+			m.syncTimelineDraftContext()
+			return m, m.setToast(toastSuccess, "Draft provider: "+string(item.ProviderID))
 		}
 		return m, m.switchProviderCmd(m.activeThreadID, domain.ModelSelection{
 			InstanceID: item.ProviderID,
@@ -1104,14 +2083,22 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		})
 
 	case paletteKindModel:
-		if m.activeThreadID == "" {
-			m.setToast(toastError, "Select a thread before switching model")
-			return m, nil
+		if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+			m.draft.ProviderID = item.ProviderID
+			m.draft.Model = item.ModelID
+			m.syncTimelineDraftContext()
+			return m, m.setToast(toastSuccess, fmt.Sprintf("Draft model: %s / %s", item.ProviderID, item.ModelID))
 		}
-		return m, m.setModelSelectionCmd(m.activeThreadID, domain.ModelSelection{
-			InstanceID: item.ProviderID,
-			Model:      item.ModelID,
-		})
+		if item.ProviderID != "" && item.ProviderID != m.activeProj.Thread.ProviderInstanceID {
+			return m, m.switchProviderCmd(m.activeThreadID, domain.ModelSelection{
+				InstanceID: item.ProviderID,
+				Model:      item.ModelID,
+			})
+		}
+		sel := m.activeProj.Thread.ModelSelection
+		sel.InstanceID = item.ProviderID
+		sel.Model = item.ModelID
+		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
 
 	case paletteKindCheckpoint:
 		if m.activeThreadID == "" {
@@ -1122,7 +2109,8 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 		if m.width < 120 {
 			m.showSidebar = false
 		}
-		m.inspector.SetTab(inspectorTabCheckpoints)
+		m.inspector.SetTab(inspectorTabDiff)
+		m.inspector.SetDiffSource(diffSourceTurn)
 		m.inspector.SelectCheckpointByID(item.CheckpointID)
 		m.inspector.SetDiffLoading(true)
 		m.recalculateLayout()
@@ -1130,11 +2118,20 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 
 	case paletteKindAction:
 		switch item.ActionID {
+		case "new_draft_thread":
+			m.enterDraftMode()
+			return m, m.setFocus(FocusComposer)
 		case "new_thread":
-			return m.openNewThreadModal("", false, "")
+			return m.openNewThreadModal("", false, "", "")
 		case "new_worktree_thread":
-			return m.openNewThreadModal("", true, "")
+			return m.openNewThreadModal("", true, "", "")
+		case "open_model_picker":
+			return m.openModelPicker(pickerFocusModels)
+		case "toggle_plan_mode":
+			return m.togglePlanMode()
 		case "toggle_sidebar":
+			m.diffMaximized = false
+			m.inspector.SetMaximized(false)
 			m.showSidebar = !m.showSidebar
 			m.userToggledSidebar = true
 			if m.showSidebar && m.width < 120 {
@@ -1143,13 +2140,26 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 			m.recalculateLayout()
 			return m, nil
 		case "toggle_inspector":
-			m.showInspector = !m.showInspector
-			m.userToggledInspect = true
-			if m.showInspector && m.width < 120 {
-				m.showSidebar = false
-			}
+			return m.toggleDiffPanel()
+		case "toggle_diff_maximize":
+			m.showInspector = true
+			m.inspector.SetTab(inspectorTabDiff)
+			m.diffMaximized = !m.diffMaximized
+			m.inspector.SetMaximized(m.diffMaximized)
 			m.recalculateLayout()
-			return m, nil
+			return m, m.setFocus(FocusInspector)
+		case "toggle_sidebar_grouping":
+			grouped := m.sidebar.ToggleGrouping()
+			if grouped {
+				return m, m.setToast(toastInfo, "Sidebar: Project tree view")
+			}
+			return m, m.setToast(toastInfo, "Sidebar: Inbox view")
+		case "toggle_pin_thread":
+			return m.executeSlashCommand(SlashCommand{Name: "pin"})
+		case "toggle_settle_thread":
+			return m.executeSlashCommand(SlashCommand{Name: "settle"})
+		case "rename_thread":
+			return m.executeSlashCommand(SlashCommand{Name: "rename"})
 		case "diff_thread":
 			return m.executeSlashCommand(SlashCommand{Name: "diff"})
 		case "fork_thread":
@@ -1170,17 +2180,25 @@ func (m Model) executePaletteItem(item paletteItem) (Model, tea.Cmd) {
 			return m, m.setFocus(FocusInspector)
 		case "tab_info":
 			m.showInspector = true
-			m.inspector.SetTab(inspectorTabInfo)
+			m.inspector.SetTab(inspectorTabDetails)
 			m.recalculateLayout()
-			return m, m.setFocus(FocusInspector)
+			var cmds []tea.Cmd
+			cmds = append(cmds, m.setFocus(FocusInspector))
+			if wd := m.activeWorkspaceDir(); wd != "" {
+				cmds = append(cmds, m.loadGitStatusCmd(wd))
+			}
+			return m, tea.Batch(cmds...)
 		case "tab_subagents":
 			m.showInspector = true
 			m.inspector.SetTab(inspectorTabSubagents)
 			m.recalculateLayout()
 			return m, m.setFocus(FocusInspector)
+		case "refresh_models":
+			return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
 		case "refresh":
-			return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd())
+			return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd(), m.discoverModelsCmd())
 		case "help":
+			m.helpModal.Open(m.width, m.height)
 			m.overlay = OverlayHelp
 			return m, nil
 		case "quit":
@@ -1195,7 +2213,6 @@ func (m *Model) handleResize(width, height int) {
 	m.width = max(width, 20)
 	m.height = max(height, 10)
 
-	// Responsive auto-collapse when terminal shrinks, while respecting explicit wide defaults.
 	if m.width < 90 {
 		if !m.userToggledSidebar {
 			m.showSidebar = false
@@ -1203,7 +2220,6 @@ func (m *Model) handleResize(width, height int) {
 		if !m.userToggledInspect {
 			m.showInspector = false
 		}
-		// Never allow both sidebars open simultaneously on narrow screens.
 		if m.showSidebar && m.showInspector {
 			m.showInspector = false
 		}
@@ -1221,11 +2237,11 @@ func (m *Model) handleResize(width, height int) {
 		if !m.userToggledSidebar {
 			m.showSidebar = true
 		}
-		if !m.userToggledInspect {
-			m.showInspector = true
-		}
 	}
 
+	if m.overlay == OverlayHelp {
+		m.helpModal.Resize(m.width, m.height)
+	}
 	m.recalculateLayout()
 }
 
@@ -1240,6 +2256,10 @@ func (m *Model) recalculateLayout() {
 		toastH = 1
 	}
 
+	queued := m.queuedRuns()
+	queuedH := m.composer.QueuedBarHeight(queued)
+	popupH := m.composer.PopupHeight()
+
 	composerH := 6
 	if h < 26 {
 		composerH = 4
@@ -1247,7 +2267,29 @@ func (m *Model) recalculateLayout() {
 		composerH = 5
 	}
 
-	bodyH := max(h-headerH-footerH-toastH-composerH, 6)
+	bodyH := h - headerH - footerH - toastH - popupH - queuedH - composerH
+	if bodyH < 5 {
+		composerH = 4
+		bodyH = max(h-headerH-footerH-toastH-popupH-queuedH-composerH, 4)
+	}
+
+	bodyY := headerH + toastH
+
+	if m.diffMaximized && m.showInspector {
+		m.sidebar.SetSize(0, bodyH)
+		m.timeline.SetSize(0, bodyH)
+		m.inspector.SetSize(w, bodyH)
+		m.composer.SetSize(w, composerH)
+
+		m.sidebarRect = paneRect{}
+		m.timelineRect = paneRect{}
+		m.inspectorRect = paneRect{x: 0, y: bodyY, w: w, h: bodyH}
+		composerY := bodyY + bodyH + popupH + queuedH
+		m.composerRect = paneRect{x: 0, y: composerY, w: w, h: composerH}
+		pillW := max(m.composer.ModelPillWidth(m.buildComposerRenderCtx(queued)), 12)
+		m.modelPillRect = paneRect{x: 2, y: composerY + composerH - 2, w: pillW, h: 1}
+		return
+	}
 
 	sidebarW := 0
 	inspectorW := 0
@@ -1255,11 +2297,11 @@ func (m *Model) recalculateLayout() {
 	if m.showSidebar {
 		switch {
 		case w >= 140:
-			sidebarW = 30
+			sidebarW = 32
 		case w >= 110:
-			sidebarW = 26
+			sidebarW = 28
 		case w >= 70:
-			sidebarW = 22
+			sidebarW = 24
 		default:
 			sidebarW = max(w/3, 16)
 		}
@@ -1268,17 +2310,16 @@ func (m *Model) recalculateLayout() {
 	if m.showInspector {
 		switch {
 		case w >= 140:
-			inspectorW = 46
+			inspectorW = 48
 		case w >= 110:
-			inspectorW = 38
+			inspectorW = 40
 		case w >= 70:
-			inspectorW = 30
+			inspectorW = 32
 		default:
 			inspectorW = max(w/2, 20)
 		}
 	}
 
-	// Ensure timeline always gets at least 24 columns if possible.
 	minTimelineW := 24
 	if w-sidebarW-inspectorW < minTimelineW {
 		if inspectorW > 0 && w-sidebarW >= minTimelineW {
@@ -1301,6 +2342,26 @@ func (m *Model) recalculateLayout() {
 	m.timeline.SetSize(timelineW, bodyH)
 	m.inspector.SetSize(inspectorW, bodyH)
 	m.composer.SetSize(w, composerH)
+
+	curX := 0
+	if sidebarW > 4 {
+		m.sidebarRect = paneRect{x: curX, y: bodyY, w: sidebarW, h: bodyH}
+		curX += sidebarW
+	} else {
+		m.sidebarRect = paneRect{}
+	}
+	m.timelineRect = paneRect{x: curX, y: bodyY, w: timelineW, h: bodyH}
+	curX += timelineW
+	if inspectorW > 6 {
+		m.inspectorRect = paneRect{x: curX, y: bodyY, w: inspectorW, h: bodyH}
+	} else {
+		m.inspectorRect = paneRect{}
+	}
+
+	composerY := bodyY + bodyH + popupH + queuedH
+	m.composerRect = paneRect{x: 0, y: composerY, w: w, h: composerH}
+	pillW := max(m.composer.ModelPillWidth(m.buildComposerRenderCtx(queued)), 12)
+	m.modelPillRect = paneRect{x: 2, y: composerY + composerH - 2, w: pillW, h: 1}
 }
 
 func (m *Model) setFocus(pane FocusPane) tea.Cmd {
@@ -1313,11 +2374,13 @@ func (m *Model) setFocus(pane FocusPane) tea.Cmd {
 
 func (m *Model) cycleFocus(delta int) tea.Cmd {
 	ring := []FocusPane{FocusComposer}
-	if m.timeline.PendingRequest() != nil {
+	if m.timeline.PendingRequest() != nil && !m.diffMaximized {
 		ring = append(ring, FocusRuntimeRequest)
 	}
-	ring = append(ring, FocusTimeline)
-	if m.showSidebar && m.sidebar.width > 4 {
+	if !m.diffMaximized {
+		ring = append(ring, FocusTimeline)
+	}
+	if m.showSidebar && m.sidebar.width > 4 && !m.diffMaximized {
 		ring = append(ring, FocusSidebar)
 	}
 	if m.showInspector && m.inspector.width > 6 {
@@ -1335,10 +2398,18 @@ func (m *Model) cycleFocus(delta int) tea.Cmd {
 	return m.setFocus(next)
 }
 
-func (m *Model) setToast(level toastKind, text string) {
+func (m *Model) setToast(level toastKind, text string) tea.Cmd {
 	m.toastLevel = level
 	m.toastText = text
+	m.toastID++
+	id := m.toastID
 	m.recalculateLayout()
+	if level == toastInfo || level == toastSuccess {
+		return tea.Tick(4*time.Second, func(time.Time) tea.Msg {
+			return toastDismissMsg{id: id}
+		})
+	}
+	return nil
 }
 
 func (m Model) activeShell() *domain.ThreadShell {
@@ -1368,6 +2439,26 @@ func (m Model) activeProjectID() domain.ProjectID {
 	return ""
 }
 
+func (m Model) findProject(id domain.ProjectID) *domain.Project {
+	for i := range m.projects {
+		if m.projects[i].ID == id {
+			p := m.projects[i]
+			return &p
+		}
+	}
+	return nil
+}
+
+func (m Model) activeWorkspaceDir() string {
+	if m.activeProj != nil && strings.TrimSpace(m.activeProj.Thread.WorktreePath) != "" {
+		return m.activeProj.Thread.WorktreePath
+	}
+	if p := m.findProject(m.activeProjectID()); p != nil {
+		return p.WorkspaceRoot
+	}
+	return ""
+}
+
 func (m Model) findProvider(id domain.ProviderInstanceID) *provider.ProbeResult {
 	for i := range m.providers {
 		if m.providers[i].InstanceID == id {
@@ -1380,6 +2471,9 @@ func (m Model) findProvider(id domain.ProviderInstanceID) *provider.ProbeResult 
 
 func (m Model) activeProvider() *provider.ProbeResult {
 	if m.activeProj == nil {
+		if m.draftMode {
+			return m.findProvider(m.draft.ProviderID)
+		}
 		return nil
 	}
 	return m.findProvider(m.activeProj.Thread.ProviderInstanceID)
@@ -1395,6 +2489,40 @@ func (m Model) activeCapabilities() *domain.ProviderCapabilities {
 		return &caps
 	}
 	return nil
+}
+
+func (m Model) queuedRuns() []queuedRunSummary {
+	if m.activeProj == nil {
+		return nil
+	}
+	msgByID := make(map[domain.MessageID]string, len(m.activeProj.Messages))
+	for _, msg := range m.activeProj.Messages {
+		msgByID[msg.ID] = msg.Text
+	}
+	queuedItemTexts := make([]string, 0)
+	for _, it := range m.activeProj.TurnItems {
+		if it.Type == domain.TurnItemUserMessage && it.InputIntent == domain.InputIntentQueuedTurn {
+			queuedItemTexts = append(queuedItemTexts, it.Text)
+		}
+	}
+
+	var out []queuedRunSummary
+	qIdx := 0
+	for _, r := range m.activeProj.Runs {
+		if r.Status != domain.RunStatusQueued {
+			continue
+		}
+		text := msgByID[r.UserMessageID]
+		if text == "" && qIdx < len(queuedItemTexts) {
+			text = queuedItemTexts[qIdx]
+		}
+		qIdx++
+		out = append(out, queuedRunSummary{
+			RunID: r.ID,
+			Text:  text,
+		})
+	}
+	return out
 }
 
 func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, bool) {
@@ -1417,7 +2545,59 @@ func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, bool) {
 	return domain.Checkpoint{}, false
 }
 
-// View renders the responsive 3-pane layout, composer, status bars, and any active modal overlay.
+func (m Model) buildComposerRenderCtx(queued []queuedRunSummary) composerRenderCtx {
+	ctx := composerRenderCtx{
+		Shell:              m.activeShell(),
+		Caps:               m.activeCapabilities(),
+		DraftMode:          m.draftMode || m.activeProj == nil,
+		DefaultRuntimeMode: m.defaultConfig.Defaults.RuntimeMode,
+		DefaultFollowUp:    m.defaultConfig.Defaults.FollowUpBehavior,
+		QueuedRuns:         queued,
+		EditingQueuedRunID: m.editingQueuedRunID,
+		PendingApproval:    m.timeline.requestWidget.IsPendingApproval(),
+		PendingInput:       m.timeline.requestWidget.IsPendingQuestion(),
+	}
+
+	var provID domain.ProviderInstanceID
+	var sel domain.ModelSelection
+	if ctx.DraftMode {
+		provID = m.draft.ProviderID
+		sel = domain.ModelSelection{
+			InstanceID: m.draft.ProviderID,
+			Model:      m.draft.Model,
+			Options:    m.draft.Options,
+		}
+		ctx.RuntimeMode = m.draft.RuntimeMode
+		ctx.InteractionMode = m.draft.InteractionMode
+		ctx.UseWorktree = m.draft.UseWorktree
+	} else {
+		th := m.activeProj.Thread
+		provID = th.ProviderInstanceID
+		sel = th.ModelSelection
+		ctx.RuntimeMode = th.RuntimeMode
+		ctx.InteractionMode = th.InteractionMode
+	}
+
+	ctx.ProviderLabel = string(provID)
+	if p := m.findProvider(provID); p != nil {
+		if strings.TrimSpace(p.DisplayName) != "" {
+			ctx.ProviderLabel = p.DisplayName
+		}
+		for _, mod := range p.Models {
+			if strings.EqualFold(mod.ID, sel.Model) && strings.TrimSpace(mod.DisplayName) != "" {
+				ctx.ModelLabel = mod.DisplayName
+				break
+			}
+		}
+	}
+	if ctx.ModelLabel == "" {
+		ctx.ModelLabel = sel.Model
+	}
+	ctx.EffortLabel = extractEffortFromOptions(sel.Options)
+	ctx.FastMode = isFastModeEnabled(sel.Options)
+	return ctx
+}
+
 func (m Model) View() string {
 	w := max(m.width, 20)
 	h := max(m.height, 10)
@@ -1425,36 +2605,56 @@ func (m Model) View() string {
 	header := m.renderHeaderBar(w)
 	footer := m.renderFooterBar(w)
 
-	var panes []string
-	if m.showSidebar && m.sidebar.width > 4 {
-		panes = append(panes, m.sidebar.View())
+	var middle string
+	if m.diffMaximized && m.showInspector {
+		middle = m.inspector.View()
+	} else {
+		var panes []string
+		if m.showSidebar && m.sidebar.width > 4 {
+			panes = append(panes, m.sidebar.View())
+		}
+		panes = append(panes, m.timeline.View())
+		if m.showInspector && m.inspector.width > 6 {
+			panes = append(panes, m.inspector.View())
+		}
+		middle = lipgloss.JoinHorizontal(lipgloss.Top, panes...)
 	}
-	panes = append(panes, m.timeline.View())
-	if m.showInspector && m.inspector.width > 6 {
-		panes = append(panes, m.inspector.View())
-	}
-	middle := lipgloss.JoinHorizontal(lipgloss.Top, panes...)
 
-	shell := m.activeShell()
-	caps := m.activeCapabilities()
-	composerView := m.composer.View(shell, caps)
+	queued := m.queuedRuns()
+	popupView := m.composer.PopupView(w)
+	queuedView := m.composer.QueuedBarView(w, queued)
+	compCopy := m.composer
+	composerView := compCopy.View(m.buildComposerRenderCtx(queued))
 
 	sections := []string{header}
 	if m.toastText != "" {
 		sections = append(sections, m.renderToastBar(w))
 	}
-	sections = append(sections, middle, composerView, footer)
-	base := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	sections = append(sections, middle)
+	if popupView != "" {
+		sections = append(sections, popupView)
+	}
+	if queuedView != "" {
+		sections = append(sections, queuedView)
+	}
+	sections = append(sections, composerView, footer)
+	base := clampRenderedBox(lipgloss.JoinVertical(lipgloss.Left, sections...), w, h)
 
 	switch m.overlay {
 	case OverlayPalette:
 		return renderCenteredOverlay(base, m.palette.View(w, h), w, h)
 	case OverlayNewThread:
-		return renderCenteredOverlay(base, m.newModal.View(w), w, h)
+		return renderCenteredOverlay(base, m.newModal.View(w, h), w, h)
+	case OverlayModelPicker:
+		return renderCenteredOverlay(base, m.modelPicker.View(w, h), w, h)
 	case OverlayHelp:
-		return renderCenteredOverlay(base, renderHelpModal(m.theme, w), w, h)
+		return renderCenteredOverlay(base, m.helpModal.View(w, h), w, h)
 	case OverlayRollbackConfirm:
-		return renderCenteredOverlay(base, m.rollback.View(w), w, h)
+		return renderCenteredOverlay(base, m.rollback.View(w, h), w, h)
+	case OverlayRenameThread:
+		return renderCenteredOverlay(base, m.renameModal.View(w, h), w, h)
+	case OverlayDeleteConfirm:
+		return renderCenteredOverlay(base, m.deleteModal.View(w, h), w, h)
 	default:
 		return base
 	}
@@ -1462,25 +2662,22 @@ func (m Model) View() string {
 
 func (m Model) renderHeaderBar(width int) string {
 	leftParts := []string{"XOCODE"}
-	if pid := m.activeProjectID(); pid != "" {
-		for _, proj := range m.projects {
-			if proj.ID == pid {
-				leftParts = append(leftParts, proj.Title)
-				break
-			}
-		}
+	if p := m.findProject(m.activeProjectID()); p != nil && p.Title != "" {
+		leftParts = append(leftParts, p.Title)
 	}
-	if m.activeProj != nil {
-		th := m.activeProj.Thread
-		if th.Title != "" {
-			leftParts = append(leftParts, truncateString(th.Title, max(width/3, 12)))
-		}
+	if m.draftMode || m.activeProj == nil {
+		leftParts = append(leftParts, "New thread")
+	} else if m.activeProj.Thread.Title != "" {
+		leftParts = append(leftParts, truncateString(m.activeProj.Thread.Title, max(width/3, 12)))
 	}
 	left := strings.Join(leftParts, " · ")
 
 	var rightParts []string
 	if m.activeProj != nil {
 		th := m.activeProj.Thread
+		if th.Branch != "" {
+			rightParts = append(rightParts, "⎇ "+th.Branch)
+		}
 		if th.ProviderInstanceID != "" {
 			provStr := string(th.ProviderInstanceID)
 			if th.ModelSelection.Model != "" {
@@ -1488,15 +2685,17 @@ func (m Model) renderHeaderBar(width int) string {
 			}
 			rightParts = append(rightParts, provStr)
 		}
-		if th.Branch != "" {
-			rightParts = append(rightParts, "⎇ "+th.Branch)
+	} else if m.draftMode {
+		if m.draft.UseWorktree {
+			rightParts = append(rightParts, "⎇ worktree")
+		} else {
+			rightParts = append(rightParts, "local")
 		}
 	}
 	right := strings.Join(rightParts, "  ")
 
-	space := max(width-len([]rune(left))-len([]rune(right))-4, 1)
-	line := left + strings.Repeat(" ", space) + right
-	return m.theme.HeaderBar.Width(width).Render(truncateString(line, max(width-2, 8)))
+	line := alignLeftRight(left, right, max(width-2, 8))
+	return clipLinesToWidth(m.theme.HeaderBar.Width(width).Render(line), width)
 }
 
 func (m Model) renderToastBar(width int) string {
@@ -1507,281 +2706,70 @@ func (m Model) renderToastBar(width int) string {
 	case toastError:
 		style = m.theme.ToastError
 	}
-	return style.Width(width).Render(truncateString(m.toastText, max(width-2, 8)))
+	return clipLinesToWidth(style.Width(width).Render(truncateString(m.toastText, max(width-2, 8))), width)
 }
 
 func (m Model) renderFooterBar(width int) string {
 	var legend string
 	switch m.focus {
 	case FocusSidebar:
-		legend = "↑/↓ nav · Enter open · / filter · n new · a archive · d delete · Tab focus · Ctrl+K palette"
+		legend = "↑/↓ nav · Enter open · p pin · s settle · u undo · r rename · d delete · n draft · N modal · g view · / filter · ? help"
 	case FocusInspector:
-		legend = "1-4 tabs · ↑/↓ select · Enter diff/answer · t thread diff · r rollback · R resume · Tab focus"
+		legend = "1-4 tabs · s/[/] diff source · z maximize · r edit from here · u/d scroll · R resume · Tab/F6 focus · ? help"
 	case FocusRuntimeRequest:
-		legend = "←/→/↑/↓ select · Space toggle · f feedback · d deny · Enter confirm · Esc dismiss"
+		legend = "1-9 instant pick · ←/→/↑/↓ select · Space toggle · f feedback · d deny · Enter confirm · Esc dismiss"
 	case FocusTimeline:
-		legend = "↑/↓/PgUp/PgDn scroll · g/G top/bottom · e toggle tools · i composer · Tab focus · ? help"
+		legend = "j/k/n/p select · Enter toggle/diff · 1-3 plan actions · g/G top/bottom · e tools · i composer · ? help"
 	default:
-		legend = "Enter send · Alt+Enter newline · Ctrl+K palette · Ctrl+N new · Ctrl+B sidebar · Ctrl+I inspector · Ctrl+E tools · Tab focus · /help"
+		legend = "Enter send · Shift+Tab plan · Alt+M model · Ctrl+D diff · Ctrl+N draft · Ctrl+K palette · Ctrl+B sidebar · Ctrl+S stash · ? help"
 	}
-	return m.theme.FooterBar.Width(width).Render(truncateString(legend, max(width-2, 8)))
+	return clipLinesToWidth(m.theme.FooterBar.Width(width).Render(truncateString(legend, max(width-2, 8))), width)
 }
 
-// --- Backend async tea.Cmd helpers ---
-
-func (m Model) loadSnapshotCmd() tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		snap, err := backend.LoadSnapshot(ctx)
-		return snapshotLoadedMsg{snapshot: snap, err: err}
-	}
-}
-
-func (m Model) loadProvidersCmd() tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		provs, err := backend.ListProviders(ctx)
-		return providersLoadedMsg{providers: provs, err: err}
-	}
-}
-
-func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		proj, err := backend.GetThread(ctx, threadID)
-		return threadLoadedMsg{projection: proj, err: err}
-	}
-}
-
-func (m Model) createThreadCmd(input CreateThreadInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		proj, err := backend.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, err: err}
-	}
-}
-
-func (m Model) forkThreadCmd(input ForkThreadInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		proj, err := backend.ForkThread(ctx, input)
-		return threadForkedMsg{projection: proj, err: err}
-	}
-}
-
-func (m Model) archiveThreadCmd(threadID domain.ThreadID, archive bool) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		var err error
-		notice := "Thread archived"
-		if archive {
-			err = backend.ArchiveThread(ctx, threadID)
-		} else {
-			err = backend.UnarchiveThread(ctx, threadID)
-			notice = "Thread unarchived"
-		}
-		return actionResultMsg{notice: notice, err: err, reload: true}
-	}
-}
-
-func (m Model) deleteThreadCmd(threadID domain.ThreadID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.DeleteThread(ctx, threadID)
-		return actionResultMsg{notice: "Thread deleted", err: err, reload: true}
-	}
-}
-
-func (m Model) sendMessageCmd(input SendMessageInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SendMessage(ctx, input)
-		notice := ""
-		if err == nil {
-			switch input.DispatchMode {
-			case domain.DispatchQueueAfterActive:
-				notice = "Message queued"
-			case domain.DispatchSteerActive:
-				notice = "Steer sent to active run"
-			}
-		}
-		return actionResultMsg{notice: notice, err: err, reload: false}
-	}
-}
-
-func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	threadID := m.activeThreadID
-	var runID domain.RunID
-	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-		runID = *shell.ActiveRunID
-	}
-	return func() tea.Msg {
-		if runID == "" {
-			err := backend.StopThread(ctx, threadID, reason)
-			return actionResultMsg{notice: "Thread stopped", err: err}
-		}
-		err := backend.InterruptRun(ctx, threadID, runID, reason)
-		return actionResultMsg{notice: "Interrupt requested", err: err}
-	}
-}
-
-func (m Model) stopThreadCmd(threadID domain.ThreadID, reason string) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.StopThread(ctx, threadID, reason)
-		return actionResultMsg{notice: "Thread stopped", err: err}
-	}
-}
-
-func (m Model) setRuntimeModeCmd(threadID domain.ThreadID, mode domain.RuntimeMode) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SetRuntimeMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Runtime mode set to %s", mode), err: err, reload: true}
-	}
-}
-
-func (m Model) setInteractionModeCmd(threadID domain.ThreadID, mode domain.InteractionMode) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SetInteractionMode(ctx, threadID, mode)
-		return actionResultMsg{notice: fmt.Sprintf("Interaction mode set to %s", mode), err: err, reload: true}
-	}
-}
-
-func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SetModelSelection(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Model set to %s", sel.Model), err: err, reload: true}
-	}
-}
-
-func (m Model) switchProviderCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SwitchProvider(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Switched provider to %s", sel.InstanceID), err: err, reload: true}
-	}
-}
-
-func (m Model) respondRuntimeRequestCmd(input RespondRuntimeRequestInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.RespondRuntimeRequest(ctx, input)
-		return actionResultMsg{notice: "Response submitted", err: err, reload: true}
-	}
-}
-
-func (m Model) dismissRuntimeRequestCmd(threadID domain.ThreadID, reqID domain.RuntimeRequestID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.DismissRuntimeRequest(ctx, threadID, reqID)
-		return actionResultMsg{notice: "Request dismissed", err: err, reload: true}
-	}
-}
-
-func (m Model) loadCheckpointDiffCmd(threadID domain.ThreadID, cpID domain.CheckpointID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffCheckpoint(ctx, threadID, cpID)
-		return diffLoadedMsg{threadID: threadID, diff: diff, err: err}
-	}
-}
-
-func (m Model) loadThreadDiffCmd(threadID domain.ThreadID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		diff, err := backend.DiffThread(ctx, threadID)
-		return diffLoadedMsg{threadID: threadID, diff: diff, err: err}
-	}
-}
-
-func (m Model) rollbackCheckpointCmd(input RollbackCheckpointInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.RollbackCheckpoint(ctx, input)
-		return actionResultMsg{notice: "Coordinated rollback requested", err: err, reload: true}
-	}
-}
-
-func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		wfs, err := backend.ListWorkflows(ctx, projectID)
-		return workflowsLoadedMsg{workflows: wfs, err: err}
-	}
-}
-
-func (m Model) answerWorkflowAskCmd(input AnswerWorkflowAskInput) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.AnswerWorkflowAsk(ctx, input)
-		return actionResultMsg{notice: fmt.Sprintf("Answered workflow ask: %s", input.Choice), err: err, reload: true}
-	}
-}
-
-func (m Model) resumeWorkflowCmd(runID domain.WorkflowRunID) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.ResumeWorkflow(ctx, runID)
-		return actionResultMsg{notice: "Workflow resumed", err: err, reload: true}
-	}
-}
-
-func (m Model) subscribeCmd() tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		ch, unsub, err := backend.Subscribe(ctx)
-		return subscribedMsg{ch: ch, unsub: unsub, err: err}
-	}
-}
-
-func waitForEventCmd(ch <-chan Event) tea.Cmd {
-	if ch == nil {
+func extractUserPrompts(p *domain.ThreadProjection) []string {
+	if p == nil {
 		return nil
 	}
-	return func() tea.Msg {
-		ev, ok := <-ch
-		return backendEventMsg{event: ev, ok: ok}
+	var prompts []string
+	for _, it := range p.TurnItems {
+		if it.Type == domain.TurnItemUserMessage && strings.TrimSpace(it.Text) != "" {
+			prompts = append(prompts, it.Text)
+		}
 	}
+	if len(prompts) == 0 {
+		for _, m := range p.Messages {
+			if m.Role == domain.MessageRoleUser && strings.TrimSpace(m.Text) != "" {
+				prompts = append(prompts, m.Text)
+			}
+		}
+	}
+	return prompts
 }
 
-func normalizeRuntimeModeArg(arg string) domain.RuntimeMode {
-	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "supervised", "approval", "approval-required":
-		return domain.RuntimeModeApprovalRequired
-	case "auto-edit", "auto-accept-edits":
-		return domain.RuntimeModeAutoAcceptEdits
-	case "auto":
-		return domain.RuntimeModeAuto
-	case "full", "full-access":
-		return domain.RuntimeModeFullAccess
-	default:
-		return domain.RuntimeMode(arg)
+func findPromptForCheckpoint(p *domain.ThreadProjection, cp domain.Checkpoint) string {
+	if p == nil {
+		return ""
 	}
+	if cp.RunID != nil {
+		for _, it := range p.TurnItems {
+			if it.Type == domain.TurnItemUserMessage && it.RunID != nil && *it.RunID == *cp.RunID && strings.TrimSpace(it.Text) != "" {
+				return it.Text
+			}
+		}
+		for _, r := range p.Runs {
+			if r.ID == *cp.RunID {
+				for _, m := range p.Messages {
+					if m.ID == r.UserMessageID && strings.TrimSpace(m.Text) != "" {
+						return m.Text
+					}
+				}
+			}
+		}
+	}
+	for i := len(p.TurnItems) - 1; i >= 0; i-- {
+		if p.TurnItems[i].Type == domain.TurnItemUserMessage && strings.TrimSpace(p.TurnItems[i].Text) != "" {
+			return p.TurnItems[i].Text
+		}
+	}
+	return ""
 }

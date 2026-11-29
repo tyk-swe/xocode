@@ -69,13 +69,51 @@ func (e *AdapterError) ToProviderFailure() domain.ProviderFailure {
 	}
 }
 
-// ModelInfo describes a model advertised by a provider adapter.
+type ModelOptionKind string
+
+const (
+	ModelOptionSelect  ModelOptionKind = "select"
+	ModelOptionBoolean ModelOptionKind = "boolean"
+)
+
+type ModelOptionChoice struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	IsDefault   bool   `json:"isDefault,omitempty"`
+}
+
+type ModelOptionDescriptor struct {
+	ID          string              `json:"id"`
+	Label       string              `json:"label"`
+	Kind        ModelOptionKind     `json:"kind"`
+	Role        string              `json:"role,omitempty"`
+	Choices     []ModelOptionChoice `json:"choices,omitempty"`
+	DefaultBool bool                `json:"defaultBool,omitempty"`
+}
+
 type ModelInfo struct {
-	ID                string `json:"id"`
-	DisplayName       string `json:"displayName,omitempty"`
-	ContextWindow     int    `json:"contextWindow,omitempty"`
-	SupportsReasoning bool   `json:"supportsReasoning,omitempty"`
-	SupportsPlanMode  bool   `json:"supportsPlanMode,omitempty"`
+	ID                string                  `json:"id"`
+	DisplayName       string                  `json:"displayName,omitempty"`
+	Description       string                  `json:"description,omitempty"`
+	Aliases           []string                `json:"aliases,omitempty"`
+	ContextWindow     int                     `json:"contextWindow,omitempty"`
+	IsDefault         bool                    `json:"isDefault,omitempty"`
+	IsLegacy          bool                    `json:"isLegacy,omitempty"`
+	IsCustom          bool                    `json:"isCustom,omitempty"`
+	SupportsReasoning bool                    `json:"supportsReasoning,omitempty"`
+	SupportsPlanMode  bool                    `json:"supportsPlanMode,omitempty"`
+	Options           []ModelOptionDescriptor `json:"options,omitempty"`
+}
+
+type ModelCatalog struct {
+	Models       []ModelInfo `json:"models,omitempty"`
+	DefaultModel string      `json:"defaultModel,omitempty"`
+	Source       string      `json:"source,omitempty"`
+}
+
+type ModelDiscoverer interface {
+	DiscoverModels(ctx context.Context) (ModelCatalog, error)
 }
 
 // ProbeResult is returned by passive provider health checks (no interactive turn started).

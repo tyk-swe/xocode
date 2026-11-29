@@ -93,6 +93,60 @@ func TestHelperProcess(t *testing.T) {
 				"userAgent":      "codex-app-server/0.156.0",
 			})
 
+		case "model/list":
+			if mode == "model_list_error" {
+				sendError(id, -32603, "catalog unavailable")
+				continue
+			}
+			if mode == "model_list_timeout" {
+				time.Sleep(5 * time.Second)
+				continue
+			}
+			var p ModelListParams
+			_ = json.Unmarshal(msg.Params, &p)
+			if p.Cursor == nil {
+				next := "page-2"
+				sendResult(id, map[string]any{
+					"data": []map[string]any{
+						{
+							"id":                     "synth-codex-1",
+							"model":                  "synth-codex-1",
+							"displayName":            "Synth Codex 1",
+							"isDefault":              true,
+							"defaultReasoningEffort": "low",
+							"supportedReasoningEfforts": []map[string]any{
+								{"reasoningEffort": "low", "description": "Fast"},
+								{"reasoningEffort": "high", "description": "Deep"},
+							},
+							"serviceTiers": []map[string]any{
+								{"id": "priority", "name": "Fast"},
+							},
+						},
+						{
+							"id":     "synth-hidden",
+							"model":  "synth-hidden",
+							"hidden": true,
+						},
+					},
+					"nextCursor": next,
+				})
+				continue
+			}
+			sendResult(id, map[string]any{
+				"data": []map[string]any{
+					{
+						"id":                     "synth-codex-2",
+						"model":                  "synth-codex-2",
+						"displayName":            "Synth Codex 2",
+						"defaultReasoningEffort": "medium",
+						"supportedReasoningEfforts": []map[string]any{
+							{"reasoningEffort": "medium"},
+						},
+						"additionalSpeedTiers": []string{"fast"},
+					},
+				},
+			})
+
 		case "thread/start":
 			if !initialized {
 				sendError(id, -32600, "not initialized")
@@ -478,6 +532,21 @@ func TestHelperProcess(t *testing.T) {
 				sendNotif("item/completed", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_cwd", "type": "agentMessage", "text": fmt.Sprintf("cwd=%s model=%s", p.CWD, p.Model)},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "inspect_turn_params":
+				nowSec := time.Now().Unix()
+				encoded, _ := json.Marshal(p)
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": fmt.Sprintf("itm_tp_%d", turnSeq), "type": "agentMessage", "text": string(encoded)},
 				})
 				sendNotif("turn/completed", map[string]any{
 					"threadId": p.ThreadID,
@@ -1078,5 +1147,262 @@ func TestDefaultSentinelSymlinkCWDAndWireReplay(t *testing.T) {
 	}, failedAt, nil)
 	if classified.Class != "usage_limit" || classified.ResetAt == nil {
 		t.Fatalf("expected usage_limit with parsed prose ResetAt, got %+v", classified)
+	}
+}
+
+func TestCodexPolicyParamsNeverEmitsOnFailure(t *testing.T) {
+	// Valid AskForApproval enum variants per codex-cli 0.172.0 JSON schema (verified 2026-11-29).
+	validApproval := map[string]bool{
+		"untrusted":  true,
+		"on-request": true,
+		"granular":   true,
+		"never":      true,
+	}
+
+	policies := []provider.RuntimePolicy{
+		{RuntimeMode: domain.RuntimeModeApprovalRequired},
+		{RuntimeMode: domain.RuntimeModeAutoAcceptEdits},
+		{RuntimeMode: domain.RuntimeModeAuto},
+		{RuntimeMode: domain.RuntimeModeFullAccess},
+		{RuntimeMode: domain.RuntimeMode("unknown")},
+		{RuntimeMode: domain.RuntimeModeAutoAcceptEdits, ApprovalPolicy: domain.ApprovalPolicyOnFailure},
+	}
+
+	for _, pol := range policies {
+		approval, sandbox, reviewer := CodexPolicyParams(pol)
+		if approval == "on-failure" {
+			t.Fatalf("CodexPolicyParams(%+v) emitted rejected approvalPolicy 'on-failure'", pol)
+		}
+		if !validApproval[approval] {
+			t.Fatalf("CodexPolicyParams(%+v) emitted invalid approvalPolicy %q", pol, approval)
+		}
+		if sandbox == "" || reviewer == "" {
+			t.Fatalf("CodexPolicyParams(%+v) returned empty sandbox=%q or reviewer=%q", pol, sandbox, reviewer)
+		}
+	}
+
+	approval, sandbox, reviewer := CodexPolicyParams(provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto})
+	if approval != "on-request" || sandbox != "workspace-write" || reviewer != "auto_review" {
+		t.Fatalf("RuntimeModeAuto mismatch: approval=%q sandbox=%q reviewer=%q", approval, sandbox, reviewer)
+	}
+
+	adapter := NewAdapter(Config{})
+	if !adapter.Capabilities().SupportsRuntimeMode(domain.RuntimeModeAuto) {
+		t.Fatal("Codex capabilities must advertise RuntimeModeAuto")
+	}
+}
+
+func TestCuratedCatalogAndDiscoverModels(t *testing.T) {
+	curated := CuratedModels()
+	if len(curated) == 0 {
+		t.Fatal("expected non-empty curated Codex catalog")
+	}
+	seen := make(map[string]struct{}, len(curated))
+	defaultCount := 0
+	for _, m := range curated {
+		if m.ID == "" || m.DisplayName == "" {
+			t.Fatalf("curated model missing ID or DisplayName: %+v", m)
+		}
+		if _, dup := seen[m.ID]; dup {
+			t.Fatalf("duplicate curated model ID: %q", m.ID)
+		}
+		seen[m.ID] = struct{}{}
+		if m.IsDefault {
+			defaultCount++
+		}
+	}
+	if defaultCount != 1 {
+		t.Fatalf("expected 1 default model in curated Codex catalog, got %d", defaultCount)
+	}
+
+	adapter := newFakeCodexAdapter(t, "model_list")
+	adapter.cfg.Models = []string{"custom/codex-slug"}
+	cat, err := adapter.DiscoverModels(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverModels: %v", err)
+	}
+	if cat.Source != "live" {
+		t.Fatalf("expected Source=live, got %q", cat.Source)
+	}
+	if cat.DefaultModel != "synth-codex-1" {
+		t.Fatalf("DefaultModel = %q, want synth-codex-1", cat.DefaultModel)
+	}
+	if len(cat.Models) != 3 {
+		t.Fatalf("expected 3 models (2 non-hidden paginated + 1 custom), got %d: %+v", len(cat.Models), cat.Models)
+	}
+	for _, m := range cat.Models {
+		if m.ID == "synth-hidden" {
+			t.Fatal("hidden model must be filtered from DiscoverModels")
+		}
+	}
+	if !cat.Models[2].IsCustom || cat.Models[2].ID != "custom/codex-slug" {
+		t.Fatalf("expected custom model merged with IsCustom=true, got %+v", cat.Models[2])
+	}
+
+	// Verify deprecated additionalSpeedTiers mapped to serviceTier descriptor on second page model.
+	var hasServiceTier bool
+	for _, opt := range cat.Models[1].Options {
+		if opt.ID == "serviceTier" && len(opt.Choices) >= 2 {
+			hasServiceTier = true
+		}
+	}
+	if !hasServiceTier {
+		t.Fatalf("expected additionalSpeedTiers fallback mapped to serviceTier: %+v", cat.Models[1].Options)
+	}
+
+	// Error and timeout fallbacks.
+	errAdapter := newFakeCodexAdapter(t, "model_list_error")
+	fb, err := errAdapter.DiscoverModels(context.Background())
+	if err != nil || fb.Source != "fallback" || len(fb.Models) == 0 {
+		t.Fatalf("expected clean fallback on model/list error, got %+v err=%v", fb, err)
+	}
+
+	timeoutAdapter := newFakeCodexAdapter(t, "model_list_timeout")
+	tCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	tfb, err := timeoutAdapter.DiscoverModels(tCtx)
+	if err != nil || tfb.Source != "fallback" || len(tfb.Models) == 0 {
+		t.Fatalf("expected clean fallback on timeout, got %+v err=%v", tfb, err)
+	}
+}
+
+func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "inspect_turn_params")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	planPolicy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeAuto,
+		InteractionMode: domain.InteractionModePlan,
+		Cwd:             t.TempDir(),
+	}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: planPolicy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: planPolicy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	// Turn 1: plan mode + canonical effort + fastMode -> serviceTier=priority + auto_review.
+	in1 := makeCodexTurnInput(threadID, pt, "plan feature", planPolicy, "synth-codex-1")
+	in1.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": true}
+	if err := sess.StartTurn(ctx, in1); err != nil {
+		t.Fatalf("StartTurn 1: %v", err)
+	}
+	var raw1 string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			raw1 = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	var got1 TurnStartParams
+	if err := json.Unmarshal([]byte(raw1), &got1); err != nil {
+		t.Fatalf("unmarshal turn 1 params (%q): %v", raw1, err)
+	}
+	if got1.Effort != "high" || got1.ServiceTier != "priority" || got1.Summary != "auto" || got1.ApprovalsReviewer != "auto_review" {
+		t.Fatalf("unexpected turn 1 options: %+v", got1)
+	}
+	if got1.CollaborationMode == nil || got1.CollaborationMode.Mode != "plan" ||
+		got1.CollaborationMode.Settings["model"] != "synth-codex-1" ||
+		got1.CollaborationMode.Settings["reasoning_effort"] != "high" {
+		t.Fatalf("unexpected plan collaborationMode: %+v", got1.CollaborationMode)
+	}
+
+	// Turn 2: exit plan mode -> mode="default" with settings.model preserved + reasoningEffort fallback.
+	defaultPolicy := planPolicy
+	defaultPolicy.InteractionMode = domain.InteractionModeDefault
+	in2 := makeCodexTurnInput(threadID, pt, "implement feature", defaultPolicy, "synth-codex-1")
+	in2.RunOrdinal = 2
+	in2.ProviderTurnOrdinal = 2
+	in2.ModelSelection.Options = map[string]any{"reasoningEffort": "medium", "serviceTier": "default"}
+	if err := sess.StartTurn(ctx, in2); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	var raw2 string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			raw2 = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	var got2 TurnStartParams
+	if err := json.Unmarshal([]byte(raw2), &got2); err != nil {
+		t.Fatalf("unmarshal turn 2 params (%q): %v", raw2, err)
+	}
+	if got2.Effort != "medium" || got2.ServiceTier != "default" {
+		t.Fatalf("unexpected turn 2 options: %+v", got2)
+	}
+	if got2.CollaborationMode == nil || got2.CollaborationMode.Mode != "default" ||
+		got2.CollaborationMode.Settings["model"] != "synth-codex-1" ||
+		got2.CollaborationMode.Settings["reasoning_effort"] != "medium" {
+		t.Fatalf("expected default collaborationMode when exiting plan mode: %+v", got2.CollaborationMode)
+	}
+}
+
+func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
+	items := []ModelListItem{
+		{ID: "gpt-6.2-sol", Model: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol", IsDefault: true},
+		{ID: "gpt-6.2-astra", Model: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra"},
+		{ID: "gpt-6.1-terra", Model: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra"},
+		{ID: "gpt-6.1-sol", Model: "gpt-6.1-sol", DisplayName: "GPT-6.1 Sol"},
+		{ID: "gpt-6-astra", Model: "gpt-6-astra", DisplayName: "GPT-6 Astra"},
+		{ID: "gpt-6-luna", Model: "gpt-6-luna", DisplayName: "GPT-6 Luna"},
+		{ID: "gpt-6.3-sol", Model: "gpt-6.3-sol", DisplayName: "GPT-6.3 Sol"},
+		{ID: "gpt-7-sol", Model: "gpt-7-sol", DisplayName: "GPT-7 Sol"},
+		{ID: "gpt-6-sol", Model: "gpt-6-sol", DisplayName: "GPT-6 Sol"},
+		{ID: "gpt-5.6-sol", Model: "gpt-5.6-sol", DisplayName: "GPT-5.6 Sol"},
+		{ID: "gpt-5.6-terra", Model: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra"},
+		{ID: "gpt-5.6-luna", Model: "gpt-5.6-luna", DisplayName: "GPT-5.6 Luna"},
+	}
+
+	models, defSlug := mapCodexModelListItems(items)
+	if defSlug != "gpt-6.2-sol" {
+		t.Fatalf("defaultSlug = %q, want gpt-6.2-sol", defSlug)
+	}
+
+	wantLegacy := map[string]bool{
+		"gpt-6.2-sol":   false,
+		"gpt-6.2-astra": false,
+		"gpt-6.1-terra": false,
+		"gpt-6.1-sol":   false,
+		"gpt-6-astra":   false,
+		"gpt-6-luna":    false,
+		"gpt-6.3-sol":   false,
+		"gpt-7-sol":     false,
+		"gpt-6-sol":     true,
+		"gpt-5.6-sol":   true,
+		"gpt-5.6-terra": true,
+		"gpt-5.6-luna":  true,
+	}
+	for _, m := range models {
+		want, ok := wantLegacy[m.ID]
+		if !ok {
+			t.Fatalf("unexpected model ID %q", m.ID)
+		}
+		if m.IsLegacy != want {
+			t.Errorf("model %q IsLegacy = %v, want %v", m.ID, m.IsLegacy, want)
+		}
+	}
+
+	// Default model is never marked legacy even if its slug matches a legacy pattern.
+	defLegacyModels, _ := mapCodexModelListItems([]ModelListItem{
+		{ID: "gpt-5.6-terra", Model: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra", IsDefault: true},
+		{ID: "gpt-6-sol", Model: "gpt-6-sol", DisplayName: "GPT-6 Sol"},
+	})
+	for _, m := range defLegacyModels {
+		if m.ID == "gpt-5.6-terra" && (!m.IsDefault || m.IsLegacy) {
+			t.Fatalf("default Codex model must remain non-legacy: %+v", m)
+		}
+		if m.ID == "gpt-6-sol" && !m.IsLegacy {
+			t.Fatalf("non-default legacy Codex model must be marked legacy: %+v", m)
+		}
 	}
 }

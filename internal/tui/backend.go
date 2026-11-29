@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -90,6 +91,14 @@ type AnswerWorkflowAskInput struct {
 	Reason string
 }
 
+type EditQueuedRunInput struct {
+	ThreadID       domain.ThreadID
+	RunID          domain.RunID
+	Text           string
+	ModelSelection *domain.ModelSelection
+	Attachments    []domain.ChatAttachment
+}
+
 // Backend decouples the Bubble Tea UI from the concrete orchestrator, workflow,
 // checkpoint, and provider registry wiring in internal/app.
 type Backend interface {
@@ -97,6 +106,10 @@ type Backend interface {
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
 	GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error)
+	RenameThread(ctx context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error)
+	SetThreadPinned(ctx context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error)
+	SetThreadSettled(ctx context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error)
+	MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	ArchiveThread(ctx context.Context, threadID domain.ThreadID) error
 	UnarchiveThread(ctx context.Context, threadID domain.ThreadID) error
 	DeleteThread(ctx context.Context, threadID domain.ThreadID) error
@@ -108,8 +121,11 @@ type Backend interface {
 	SetRuntimeMode(ctx context.Context, threadID domain.ThreadID, mode domain.RuntimeMode) error
 	SetInteractionMode(ctx context.Context, threadID domain.ThreadID, mode domain.InteractionMode) error
 
-	// Messaging & turn control
+	// Messaging, queue & turn control
 	SendMessage(ctx context.Context, input SendMessageInput) error
+	CancelQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error)
+	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
+	PromoteQueuedRunToSteer(ctx context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, targetRunID domain.RunID) (domain.ThreadProjection, error)
 	InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error
 	StopThread(ctx context.Context, threadID domain.ThreadID, reason string) error
 
@@ -117,14 +133,22 @@ type Backend interface {
 	RespondRuntimeRequest(ctx context.Context, input RespondRuntimeRequestInput) error
 	DismissRuntimeRequest(ctx context.Context, threadID domain.ThreadID, requestID domain.RuntimeRequestID) error
 
-	// Checkpoints & unified diffs
+	// Checkpoints, workspace Git & unified diffs
 	ListCheckpoints(ctx context.Context, threadID domain.ThreadID) ([]domain.Checkpoint, error)
 	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error)
 	DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error)
 	RollbackCheckpoint(ctx context.Context, input RollbackCheckpointInput) error
+	InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error)
+	UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error)
+	BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error)
+	RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error)
+	CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error)
+	ListBranches(ctx context.Context, workdir string) ([]string, error)
 
-	// Providers & capabilities
+	// Providers, capabilities & defaults
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
+	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult
+	DefaultConfig() config.Config
 
 	// Durable workflows
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)

@@ -11,6 +11,9 @@ const (
 	CmdThreadUnarchive          CommandType = "thread.unarchive"
 	CmdThreadDelete             CommandType = "thread.delete"
 	CmdThreadMetadataUpdate     CommandType = "thread.metadata.update"
+	CmdThreadPinSet             CommandType = "thread.pin.set"
+	CmdThreadSettleSet          CommandType = "thread.settle.set"
+	CmdThreadReadMark           CommandType = "thread.read.mark"
 	CmdThreadRuntimeModeSet     CommandType = "thread.runtime-mode.set"
 	CmdThreadInteractionModeSet CommandType = "thread.interaction-mode.set"
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
@@ -124,6 +127,20 @@ type ThreadMetadataUpdateCommand struct {
 	Title        *string `json:"title,omitempty"`
 	Branch       *string `json:"branch,omitempty"`
 	WorktreePath *string `json:"worktreePath,omitempty"`
+}
+
+type ThreadPinSetCommand struct {
+	BaseCommand
+	Pinned bool `json:"pinned"`
+}
+
+type ThreadSettleSetCommand struct {
+	BaseCommand
+	Settled bool `json:"settled"`
+}
+
+type ThreadReadMarkCommand struct {
+	BaseCommand
 }
 
 type ThreadRuntimeModeSetCommand struct {

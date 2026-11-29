@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -85,12 +86,16 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
+		resolved.Options = mergeModelOptions(resolved.Options, modelSel.Options)
 		modelSel = resolved
 	} else if modelSel.Model == "" {
 		resolved, err := b.app.ResolveModelSelection(projRef, modelSel.InstanceID, "")
 		if err == nil {
+			resolved.Options = mergeModelOptions(resolved.Options, modelSel.Options)
 			modelSel = resolved
 		}
+	} else {
+		modelSel.Options = applyDefaultModelOptions(modelSel.Options, b.app.cfg.Defaults)
 	}
 
 	runtimeMode := input.RuntimeMode
@@ -124,6 +129,34 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 		CreationSource:  domain.CreationSourceTUI,
 		InitialMessage:  initMsg,
 	})
+}
+
+func (b *TUIBackend) RenameThread(ctx context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error) {
+	return b.app.RenameThread(ctx, orchestrator.RenameThreadInput{
+		CommandID: domain.NewCommandID(),
+		ThreadID:  threadID,
+		Title:     title,
+	})
+}
+
+func (b *TUIBackend) SetThreadPinned(ctx context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error) {
+	return b.app.SetThreadPinned(ctx, orchestrator.SetThreadPinnedInput{
+		CommandID: domain.NewCommandID(),
+		ThreadID:  threadID,
+		Pinned:    pinned,
+	})
+}
+
+func (b *TUIBackend) SetThreadSettled(ctx context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
+	return b.app.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{
+		CommandID: domain.NewCommandID(),
+		ThreadID:  threadID,
+		Settled:   settled,
+	})
+}
+
+func (b *TUIBackend) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	return b.app.MarkThreadRead(ctx, threadID)
 }
 
 func (b *TUIBackend) ArchiveThread(ctx context.Context, threadID domain.ThreadID) error {
@@ -187,6 +220,7 @@ func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) 
 func (b *TUIBackend) SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
 	if selection.Model == "" && selection.InstanceID != "" {
 		if resolved, err := b.app.ResolveModelSelection(nil, selection.InstanceID, ""); err == nil {
+			resolved.Options = mergeModelOptions(resolved.Options, selection.Options)
 			selection = resolved
 		}
 	}
@@ -256,6 +290,34 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 		CreationSource: domain.CreationSourceTUI,
 	})
 	return err
+}
+
+func (b *TUIBackend) CancelQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	return b.app.CancelQueuedRun(ctx, CancelQueuedRunInput{
+		CommandID: domain.NewCommandID(),
+		ThreadID:  threadID,
+		RunID:     runID,
+	})
+}
+
+func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
+	return b.app.EditQueuedRun(ctx, EditQueuedRunInput{
+		CommandID:      domain.NewCommandID(),
+		ThreadID:       input.ThreadID,
+		RunID:          input.RunID,
+		Text:           input.Text,
+		ModelSelection: input.ModelSelection,
+		Attachments:    input.Attachments,
+	})
+}
+
+func (b *TUIBackend) PromoteQueuedRunToSteer(ctx context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, targetRunID domain.RunID) (domain.ThreadProjection, error) {
+	return b.app.PromoteQueuedRunToSteer(ctx, PromoteQueuedRunToSteerInput{
+		CommandID:   domain.NewCommandID(),
+		ThreadID:    threadID,
+		QueuedRunID: queuedRunID,
+		TargetRunID: targetRunID,
+	})
 }
 
 func (b *TUIBackend) InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error {
@@ -363,8 +425,40 @@ func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackC
 	return err
 }
 
+func (b *TUIBackend) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
+	return b.app.InspectWorkspaceGit(ctx, workdir)
+}
+
+func (b *TUIBackend) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
+	return b.app.UncommittedDiff(ctx, workdir)
+}
+
+func (b *TUIBackend) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
+	return b.app.BranchDiff(ctx, workdir, baseRef)
+}
+
+func (b *TUIBackend) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
+	return b.app.RecentCommits(ctx, workdir, limit)
+}
+
+func (b *TUIBackend) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
+	return b.app.CommitDiff(ctx, workdir, sha)
+}
+
+func (b *TUIBackend) ListBranches(ctx context.Context, workdir string) ([]string, error) {
+	return b.app.ListBranches(ctx, workdir)
+}
+
 func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) {
-	return b.app.registry.ProbeAll(ctx), nil
+	return b.app.ProbeProviders(ctx), nil
+}
+
+func (b *TUIBackend) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+	return b.app.DiscoverProviderModels(ctx)
+}
+
+func (b *TUIBackend) DefaultConfig() config.Config {
+	return b.app.DefaultConfig()
 }
 
 func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {

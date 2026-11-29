@@ -363,6 +363,14 @@ func (o SessionConfigOption) CurrentStringValue() string {
 	return ""
 }
 
+func (o SessionConfigOption) CurrentBoolValue() (bool, bool) {
+	var b bool
+	if err := json.Unmarshal(o.CurrentValue, &b); err == nil {
+		return b, true
+	}
+	return false, false
+}
+
 // SelectChoices flattens both flat and grouped select options.
 func (o SessionConfigOption) SelectChoices() []SessionConfigSelectOption {
 	if o.Type != "select" || len(o.Options) == 0 {

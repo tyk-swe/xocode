@@ -25,6 +25,20 @@ type ThreadMetadataUpdatedPayload struct {
 	WorktreePath *string `json:"worktreePath,omitempty"`
 }
 
+type ThreadPinnedUpdatedPayload struct {
+	Pinned   bool       `json:"pinned"`
+	PinnedAt *time.Time `json:"pinnedAt,omitempty"`
+}
+
+type ThreadSettledUpdatedPayload struct {
+	Settled   bool       `json:"settled"`
+	SettledAt *time.Time `json:"settledAt,omitempty"`
+}
+
+type ThreadReadMarkedPayload struct {
+	ReadAt time.Time `json:"readAt"`
+}
+
 type ThreadRuntimeModeUpdatedPayload struct {
 	RuntimeMode domain.RuntimeMode `json:"runtimeMode"`
 }
@@ -143,6 +157,49 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
+	case domain.EventThreadPinnedUpdated:
+		var p ThreadPinnedUpdatedPayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		}
+		if p.Pinned {
+			ts := ev.OccurredAt
+			if p.PinnedAt != nil && !p.PinnedAt.IsZero() {
+				ts = *p.PinnedAt
+			}
+			proj.Thread.PinnedAt = &ts
+		} else {
+			proj.Thread.PinnedAt = nil
+		}
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadSettledUpdated:
+		var p ThreadSettledUpdatedPayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		}
+		if p.Settled {
+			ts := ev.OccurredAt
+			if p.SettledAt != nil && !p.SettledAt.IsZero() {
+				ts = *p.SettledAt
+			}
+			proj.Thread.SettledAt = &ts
+		} else {
+			proj.Thread.SettledAt = nil
+		}
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadReadMarked:
+		var p ThreadReadMarkedPayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		}
+		ts := p.ReadAt
+		if ts.IsZero() {
+			ts = ev.OccurredAt
+		}
+		proj.Thread.LastReadAt = &ts
+
 	case domain.EventThreadRuntimeModeUpdated:
 		var p ThreadRuntimeModeUpdatedPayload
 		if err := json.Unmarshal(ev.Payload, &p); err != nil {
@@ -191,6 +248,9 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			return fmt.Errorf("apply %s: %w", ev.Type, err)
 		}
 		upsertRun(proj, run)
+		if ev.Type == domain.EventRunCreated || run.Status == domain.RunStatusFailed {
+			proj.Thread.SettledAt = nil
+		}
 
 	case domain.EventRunOutputSubmitted:
 		var p RunOutputSubmittedPayload
@@ -276,6 +336,9 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			return fmt.Errorf("apply %s: %w", ev.Type, err)
 		}
 		upsertRuntimeRequest(proj, req)
+		if req.Status == domain.RuntimeRequestPending {
+			proj.Thread.SettledAt = nil
+		}
 
 	case domain.EventMessageUpdated:
 		var p MessageUpdatedPayload
@@ -290,6 +353,9 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			}
 		}
 		upsertMessage(proj, p.Message, p.AppendDelta)
+		if p.Message.Role == domain.MessageRoleUser {
+			proj.Thread.SettledAt = nil
+		}
 
 	case domain.EventTurnItemUpdated:
 		var p TurnItemUpdatedPayload
@@ -303,6 +369,9 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			}
 		}
 		upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta)
+		if p.Item.Type == domain.TurnItemError {
+			proj.Thread.SettledAt = nil
+		}
 
 	case domain.EventPlanUpdated:
 		var plan domain.PlanArtifact
@@ -401,7 +470,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		return fmt.Errorf("apply event: unknown event type %q", ev.Type)
 	}
 
-	if !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
+	if ev.Type != domain.EventThreadReadMarked && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
 		proj.UpdatedAt = ev.OccurredAt
 	}
 	RebuildVisibleTurnItems(proj)
