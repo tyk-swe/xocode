@@ -24,6 +24,15 @@ func IsWorkflowRunTerminal(s WorkflowRunStatus) bool {
 	}
 }
 
+func CanResumeWorkflowRun(s WorkflowRunStatus) bool {
+	switch s {
+	case WorkflowRunCompleted, WorkflowRunStopped, WorkflowRunCancelled:
+		return false
+	default:
+		return true
+	}
+}
+
 type WorkflowStepKind string
 
 const (

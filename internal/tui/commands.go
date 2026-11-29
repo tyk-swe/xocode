@@ -37,6 +37,12 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
 		return m.draftMode
+	case keymap.SidebarToggle:
+		return m.activeThreadID != "" && m.diff == nil
+	case keymap.SubagentsOpen:
+		return m.activeProj != nil && len(m.activeProj.Subagents) > 0
+	case keymap.WorkflowsOpen:
+		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
 		return m.canUndo() && (m.focus != FocusComposer || strings.TrimSpace(m.composer.Value()) == "")
 	default:
@@ -140,7 +146,6 @@ var paneHelp = []struct {
 	{title: "Transcript and context", rows: [][2]string{
 		{"n, p, j, k, enter", "Select and toggle a work group or open a turn diff"},
 		{"1, 2, 3 on a plan", "Implement, implement in a worktree, refine"},
-		{"1 to 3 in context", "Context, subagents, workflows"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
@@ -307,15 +312,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		}
 		return m, m.setToast(toastInfo, "Collapsed work groups and tool outputs")
 
-	case keymap.ContextOpen:
-		focus := m.openContext(inspectorTabDetails)
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			return m, tea.Batch(focus, m.loadGitStatusCmd(wd))
+	case keymap.SidebarToggle:
+		m = m.toggleSidebar()
+		if dir := m.activeWorkspaceDir(); m.sidebarVisible() && dir != "" {
+			return m, m.loadGitStatusCmd(dir)
 		}
-		return m, focus
+		return m, nil
 
 	case keymap.SubagentsOpen:
-		return m, m.openContext(inspectorTabSubagents)
+		return m.openSubagents()
+
+	case keymap.StatusOpen:
+		return m.openStatus()
 
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
@@ -545,24 +553,4 @@ func (m Model) setProvider(args []string) (Model, tea.Cmd) {
 		modelID = args[1]
 	}
 	return m.selectProviderModel(instance, modelID)
-}
-
-func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
-	m.openContext(inspectorTabWorkflows)
-	m.recalculateLayout()
-	if len(args) > 0 && strings.EqualFold(args[0], "resume") {
-		var runID domain.WorkflowRunID
-		if len(args) > 1 {
-			runID = domain.WorkflowRunID(args[1])
-		} else if len(m.workflows) > 0 {
-			runID = m.workflows[clampInt(m.inspector.workflowCursor, 0, len(m.workflows)-1)].Run.ID
-		}
-		if runID != "" {
-			return m, m.resumeWorkflowCmd(runID)
-		}
-	}
-	if pid := m.activeProjectID(); pid != "" {
-		return m, m.loadWorkflowsCmd(pid)
-	}
-	return m, nil
 }

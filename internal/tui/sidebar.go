@@ -1,0 +1,292 @@
+package tui
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/dustin/go-humanize"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+const (
+	sidebarWidth        = 42
+	sidebarDockAbove    = 120
+	sidebarInset        = 2
+	sidebarChromeLines  = 5
+	sidebarWorkflowRows = 5
+	sidebarWheelLines   = 3
+)
+
+type sidebarState int
+
+const (
+	sidebarAuto sidebarState = iota
+	sidebarHidden
+	sidebarShown
+)
+
+type sidebarSection struct {
+	title string
+	lines []string
+}
+
+type gitState struct {
+	status *checkpoint.WorkspaceGitStatus
+	err    string
+}
+
+func newGitState(status checkpoint.WorkspaceGitStatus, err error) gitState {
+	if err != nil {
+		return gitState{err: err.Error()}
+	}
+	return gitState{status: &status}
+}
+
+type modifiedFiles struct {
+	revision string
+	files    []checkpoint.FileDiffStat
+}
+
+func (m Model) sidebarVisible() bool {
+	if m.activeThreadID == "" || m.diff != nil {
+		return false
+	}
+	return m.sidebar == sidebarShown || m.sidebar == sidebarAuto && m.width > sidebarDockAbove
+}
+
+func (m Model) sidebarOverlaid() bool {
+	return m.sidebarVisible() && m.width <= sidebarDockAbove
+}
+
+func (m Model) toggleSidebar() Model {
+	wide := m.width > sidebarDockAbove
+	switch {
+	case m.sidebarVisible() && wide:
+		m.sidebar = sidebarHidden
+	case m.sidebarVisible() || wide:
+		m.sidebar = sidebarAuto
+	default:
+		m.sidebar = sidebarShown
+	}
+	m.sidebarScroll = 0
+	m.recalculateLayout()
+	return m
+}
+
+func (m Model) closeSidebarOverlay() Model {
+	m.sidebar, m.sidebarScroll = sidebarAuto, 0
+	m.recalculateLayout()
+	return m
+}
+
+func (m Model) scrollSidebar(delta int) Model {
+	body := len(m.sidebarBody(m.sidebarRect.w - 2*sidebarInset))
+	limit := max(body-max(m.sidebarRect.h-sidebarChromeLines, 1), 0)
+	m.sidebarScroll = clampInt(m.sidebarScroll+delta, 0, limit)
+	return m
+}
+
+func (m Model) sidebarView() string {
+	width := m.sidebarRect.w - 2*sidebarInset
+	body := m.sidebarBody(width)
+	height := max(m.sidebarRect.h-sidebarChromeLines, 1)
+	from := clampInt(m.sidebarScroll, 0, max(len(body)-height, 0))
+	visible := make([]string, height)
+	copy(visible, body[from:])
+	lines := slices.Concat([]string{""}, visible, []string{""}, m.sidebarFooter(width), []string{""})
+	indent := strings.Repeat(" ", sidebarInset)
+	return indent + strings.Join(lines, "\n"+indent)
+}
+
+func (m Model) sidebarBody(width int) []string {
+	heading := lipgloss.NewStyle().Foreground(m.theme.Palette.Text).Bold(true)
+	title := "Loading thread…"
+	if m.activeProj != nil {
+		title = m.activeProj.Thread.Title
+	} else if shell, ok := m.findThread(m.activeThreadID); ok {
+		title = shell.Title
+	}
+	lines := styledLines(heading, wrapPlain(title, width))
+	if m.activeProj == nil {
+		return lines
+	}
+	for _, section := range []sidebarSection{
+		m.contextSection(),
+		m.todoSection(width),
+		m.filesSection(width),
+		m.subagentSection(width),
+		m.workflowSection(width),
+	} {
+		if len(section.lines) > 0 {
+			lines = append(append(lines, "", heading.Render(section.title)), section.lines...)
+		}
+	}
+	return lines
+}
+
+func (m Model) contextSection() sidebarSection {
+	summary := m.usageSummary()
+	var lines []string
+	if summary.tokens > 0 {
+		lines = append(lines, humanize.Comma(int64(summary.tokens))+" tokens")
+	}
+	if summary.percent != nil {
+		lines = append(lines, fmt.Sprintf("%d%% used", *summary.percent))
+	}
+	if summary.cost != nil {
+		lines = append(lines, fmt.Sprintf("$%.2f spent", *summary.cost))
+	}
+	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	return sidebarSection{title: "Context", lines: styledLines(muted, lines)}
+}
+
+func (m Model) todoSection(width int) sidebarSection {
+	steps := latestTodoSteps(m.activeProj.Plans)
+	if !slices.ContainsFunc(steps, func(step domain.PlanStep) bool { return step.Status != "completed" }) {
+		return sidebarSection{}
+	}
+	var lines []string
+	for _, step := range steps {
+		marker, color := "[ ] ", m.theme.Palette.Muted
+		switch step.Status {
+		case "completed":
+			marker = "[✓] "
+		case "running":
+			marker, color = "[•] ", m.theme.Palette.Warning
+		}
+		for i, line := range wrapPlain(step.Text, width-len("[ ] ")) {
+			if i > 0 {
+				marker = "    "
+			}
+			lines = append(lines, lipgloss.NewStyle().Foreground(color).Render(marker+line))
+		}
+	}
+	return sidebarSection{title: "Todo", lines: lines}
+}
+
+func latestTodoSteps(plans []domain.PlanArtifact) []domain.PlanStep {
+	for _, plan := range slices.Backward(plans) {
+		if plan.Kind == domain.PlanKindTodoList {
+			return plan.Steps
+		}
+	}
+	return nil
+}
+
+func (m Model) filesSection(width int) sidebarSection {
+	palette := m.theme.Palette
+	var lines []string
+	for _, file := range m.modified.files {
+		stats := lipgloss.NewStyle().Foreground(palette.Diff.Added).Render(fmt.Sprintf("+%d", file.Insertions)) + " " +
+			lipgloss.NewStyle().Foreground(palette.Diff.Removed).Render(fmt.Sprintf("-%d", file.Deletions))
+		room := max(width-lipgloss.Width(stats)-1, 1)
+		path := truncateStart(oneLine(file.Path), room)
+		gap := strings.Repeat(" ", max(width-lipgloss.Width(path)-lipgloss.Width(stats), 1))
+		lines = append(lines, lipgloss.NewStyle().Foreground(palette.Muted).Render(path)+gap+stats)
+	}
+	return sidebarSection{title: "Modified Files", lines: lines}
+}
+
+func (m Model) subagentSection(width int) sidebarSection {
+	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	var lines []string
+	for _, agent := range m.activeProj.Subagents {
+		name := muted.Render(oneLine(subagentName(agent)))
+		lines = append(lines, alignLeftRight(name, m.theme.RenderSubagentStatus(agent.Status), width))
+	}
+	return sidebarSection{title: "Subagents", lines: lines}
+}
+
+func (m Model) workflowSection(width int) sidebarSection {
+	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	var lines []string
+	for _, workflow := range m.workflows[:min(len(m.workflows), sidebarWorkflowRows)] {
+		status := m.theme.RenderWorkflowStatus(workflow.Run.Status)
+		if pendingAsk(workflow) != nil {
+			status = lipgloss.NewStyle().Foreground(m.theme.Palette.Warning).Render("needs answer")
+		}
+		lines = append(lines, alignLeftRight(muted.Render(oneLine(workflowName(workflow))), status, width))
+	}
+	if hidden := len(m.workflows) - sidebarWorkflowRows; hidden > 0 {
+		lines = append(lines, muted.Render(fmt.Sprintf("%d more in /workflows", hidden)))
+	}
+	return sidebarSection{title: "Workflows", lines: lines}
+}
+
+func (m Model) sidebarFooter(width int) []string {
+	palette := m.theme.Palette
+	muted := lipgloss.NewStyle().Foreground(palette.Muted)
+	text := lipgloss.NewStyle().Foreground(palette.Text)
+	location := truncateStart(m.location(), width)
+	cut := strings.LastIndex(location, "/") + 1
+	version := lipgloss.NewStyle().Foreground(palette.Success).Render("• ") + text.Bold(true).Render("xocode")
+	return []string{
+		muted.Render(location[:cut]) + text.Render(location[cut:]),
+		version + muted.Render(strings.TrimRight(" "+m.version, " ")),
+	}
+}
+
+func (m Model) location() string {
+	dir := m.activeWorkspaceDir()
+	if rest, ok := strings.CutPrefix(dir, m.homeDir); ok && m.homeDir != "" && (rest == "" || strings.HasPrefix(rest, "/")) {
+		dir = "~" + rest
+	}
+	var branch string
+	if m.activeProj != nil {
+		branch = m.activeProj.Thread.Branch
+	}
+	if m.git.status != nil {
+		branch = cmp.Or(m.git.status.Branch, branch)
+	}
+	if dir == "" || branch == "" {
+		return oneLine(dir)
+	}
+	return oneLine(dir + ":" + branch)
+}
+
+func (m Model) refreshModifiedFiles() (Model, tea.Cmd) {
+	var revision strings.Builder
+	for _, cp := range m.turnCheckpoints() {
+		fmt.Fprintf(&revision, "%s:%s;", cp.ID, cp.Status)
+	}
+	if revision.String() == m.modified.revision {
+		return m, nil
+	}
+	m.modified.revision = revision.String()
+	if m.modified.revision == "" {
+		m.modified.files = nil
+		return m, nil
+	}
+	return m, m.loadModifiedFilesCmd(m.activeThreadID, m.modified.revision)
+}
+
+func oneLine(value string) string {
+	return ui.Sanitize(strings.Join(strings.Fields(value), " "))
+}
+
+func wrapPlain(value string, width int) []string {
+	return strings.Split(ansi.Wrap(oneLine(value), max(width, 1), ""), "\n")
+}
+
+func truncateStart(value string, width int) string {
+	if overflow := ansi.StringWidth(value) - width; overflow > 0 {
+		return ansi.TruncateLeft(value, overflow+1, "…")
+	}
+	return value
+}
+
+func styledLines(style lipgloss.Style, lines []string) []string {
+	styled := make([]string, len(lines))
+	for i, line := range lines {
+		styled[i] = style.Render(line)
+	}
+	return styled
+}

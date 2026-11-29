@@ -169,6 +169,13 @@ type modelConfig struct {
 	initialThread  domain.ThreadID
 	theme          Theme
 	hasTheme       bool
+	version        string
+}
+
+func WithVersion(version string) Option {
+	return func(c *modelConfig) {
+		c.version = version
+	}
 }
 
 // WithContext sets the base context used by backend calls.

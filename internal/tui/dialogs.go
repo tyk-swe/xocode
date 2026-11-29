@@ -27,6 +27,7 @@ func (m Model) popDialog() Model {
 type listSource struct {
 	items func(Model) []dialog.Item[intent]
 	typed func(Model, string) []dialog.Item[intent]
+	note  func(Model) string
 }
 
 type listDialog struct {
@@ -35,8 +36,12 @@ type listDialog struct {
 }
 
 func (l listDialog) sync(m Model) listDialog {
+	m.dialogs = nil
 	if typed := l.source.typed; typed != nil {
 		l.Select = l.WithQueryItems(func(query string) []dialog.Item[intent] { return typed(m, query) })
+	}
+	if note := l.source.note; note != nil {
+		l.Select = l.WithNote(note(m))
 	}
 	l.Select = l.WithItems(l.source.items(m))
 	return l
@@ -55,11 +60,39 @@ func (m Model) openList(title string, width int, source listSource, actions ...d
 	return m.pushDialog(listDialog{Select: list, source: source}.sync(m)), cmd
 }
 
+type textDialog struct {
+	dialog.Text[intent]
+	body func(Model, int) []string
+}
+
+func (t textDialog) sync(m Model) textDialog {
+	m.dialogs = nil
+	body := t.body
+	t.Text = t.WithBody(func(width int) []string { return body(m, width) })
+	return t
+}
+
+func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
+	next, cmd, result := t.Text.Update(msg, screen)
+	if updated, ok := next.(dialog.Text[intent]); ok {
+		t.Text = updated
+	}
+	return t, cmd, result
+}
+
+func (m Model) openText(title string, width int, body func(Model, int) []string) Model {
+	text := dialog.NewText[intent](m.theme.Palette, title, width, nil)
+	return m.pushDialog(textDialog{Text: text, body: body}.sync(m))
+}
+
 func (m Model) refreshDialogs() Model {
 	dialogs := slices.Clone(m.dialogs)
 	for i, d := range dialogs {
-		if list, ok := d.(listDialog); ok {
-			dialogs[i] = list.sync(m)
+		switch d := d.(type) {
+		case listDialog:
+			dialogs[i] = d.sync(m)
+		case textDialog:
+			dialogs[i] = d.sync(m)
 		}
 	}
 	m.dialogs = dialogs

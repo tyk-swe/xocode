@@ -290,3 +290,29 @@ func cloneOptionMap(options map[string]any) map[string]any {
 	}
 	return maps.Clone(options)
 }
+
+func extractEffortFromOptions(opts map[string]any) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	for _, k := range []string{"effort", "reasoningEffort"} {
+		if v, ok := opts[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func isFastModeEnabled(opts map[string]any) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	if b, ok := opts["fastMode"].(bool); ok && b {
+		return true
+	}
+	if s, ok := opts["serviceTier"].(string); ok {
+		low := strings.ToLower(strings.TrimSpace(s))
+		return low == "fast" || low == "priority" || low == "ultrafast"
+	}
+	return false
+}

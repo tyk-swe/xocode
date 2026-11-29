@@ -363,7 +363,7 @@ doneWaiting:
 	}
 
 	var sized tea.Model
-	sized, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	sized, _ = m.Update(tea.WindowSizeMsg{Width: 160, Height: 36})
 	m = sized.(tui.Model)
 	runBatch(initCmd)
 

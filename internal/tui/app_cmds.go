@@ -75,7 +75,14 @@ type (
 		notice     string
 		err        error
 	}
+	modifiedFilesMsg struct {
+		threadID domain.ThreadID
+		revision string
+		files    []checkpoint.FileDiffStat
+		err      error
+	}
 	workflowsLoadedMsg struct {
+		projectID domain.ProjectID
 		workflows []WorkflowOverview
 		err       error
 	}
@@ -456,7 +463,20 @@ func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {
 	ctx := m.ctx
 	return func() tea.Msg {
 		wfs, err := backend.ListWorkflows(ctx, projectID)
-		return workflowsLoadedMsg{workflows: wfs, err: err}
+		return workflowsLoadedMsg{projectID: projectID, workflows: wfs, err: err}
+	}
+}
+
+func (m Model) loadModifiedFilesCmd(threadID domain.ThreadID, revision string) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		diff, err := backend.DiffThread(ctx, threadID)
+		msg := modifiedFilesMsg{threadID: threadID, revision: revision, err: err}
+		if diff != nil {
+			msg.files = diff.Files
+		}
+		return msg
 	}
 }
 

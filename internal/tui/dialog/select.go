@@ -48,6 +48,7 @@ type Select[I any] struct {
 	palette ui.Palette
 	title   string
 	width   int
+	note    string
 	base    []Item[I]
 	typed   func(query string) []Item[I]
 	items   []Item[I]
@@ -98,6 +99,25 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 func (s Select[I]) WithQueryItems(typed func(query string) []Item[I]) Select[I] {
 	s.typed = typed
 	return s
+}
+
+func (s Select[I]) WithNote(note string) Select[I] {
+	s.note = note
+	return s
+}
+
+func (s Select[I]) noteLines(screen Size) []string {
+	if s.note == "" {
+		return nil
+	}
+	width := max(place(screen, s.width, 1).Dx()-2*inset, 1)
+	text := lipgloss.NewStyle().Foreground(s.palette.Text)
+	var lines []string
+	for line := range strings.SplitSeq(ansi.Wrap(s.note, width, ""), "\n") {
+		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
+	}
+	limit := max(screen.Height/3, 1)
+	return append(lines[max(len(lines)-limit, 0):], "")
 }
 
 func (s Select[I]) rowWhere(match func(Item[I]) bool) int {
@@ -245,7 +265,7 @@ func (s Select[I]) page(step int) Select[I] {
 
 func (s Select[I]) listHeight(screen Size) int {
 	preferred := max(screen.Height/2-6, 3)
-	available := screen.Height - headerLines - searchLines - s.footerHeight(screen) - 1
+	available := screen.Height - headerLines - len(s.noteLines(screen)) - searchLines - s.footerHeight(screen) - 1
 	return max(min(len(s.rows), preferred, available), 1)
 }
 
@@ -354,7 +374,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, Result[I]{Close: true}
 		}
 		height := s.listHeight(screen)
-		line := msg.Y - area.Min.Y - headerLines - searchLines
+		line := msg.Y - area.Min.Y - headerLines - len(s.noteLines(screen)) - searchLines
 		if msg.Button != tea.MouseLeft || line < 0 {
 			return s, nil, Result[I]{}
 		}
@@ -394,12 +414,13 @@ func (s Select[I]) choose(index int) Result[I] {
 
 func (s Select[I]) Panel(screen Size) Panel {
 	height := s.listHeight(screen)
-	area := place(screen, s.width, headerLines+searchLines+height+s.footerHeight(screen)+1)
+	note := s.noteLines(screen)
+	area := place(screen, s.width, headerLines+len(note)+searchLines+height+s.footerHeight(screen)+1)
 	width := area.Dx()
 	input := s.input
 	input.SetWidth(max(width-2*inset-1, 1))
 
-	lines := append(header(s.palette, s.title, width), strings.Repeat(" ", inset)+input.View(), "")
+	lines := append(append(header(s.palette, s.title, width), note...), strings.Repeat(" ", inset)+input.View(), "")
 	if len(s.rows) == 0 {
 		empty := lipgloss.NewStyle().Foreground(s.palette.Muted).Render("No results found")
 		lines = append(lines, strings.Repeat(" ", inset)+empty)

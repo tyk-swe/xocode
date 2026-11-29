@@ -50,6 +50,17 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case m.diff != nil:
 		return m.handleDiffKey(msg)
 	}
+	if m.sidebarOverlaid() {
+		switch key {
+		case "esc":
+			return m.closeSidebarOverlay(), nil
+		case "pgup":
+			return m.scrollSidebar(-m.sidebarRect.h / 2), nil
+		case "pgdown":
+			return m.scrollSidebar(m.sidebarRect.h / 2), nil
+		}
+		m = m.closeSidebarOverlay()
+	}
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
 	}
@@ -87,8 +98,6 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.applyRequestAction(act, cmd)
 	case FocusTimeline:
 		return m.handleTimelineKey(msg)
-	case FocusInspector:
-		return m.handleInspectorKey(msg)
 	}
 	return m, nil
 }
@@ -102,6 +111,8 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleOverlayKey(tea.KeyPressMsg{Code: tea.KeyEscape})
 	case m.diff != nil:
 		return m.closeDiff(), nil
+	case m.sidebarOverlaid():
+		return m.closeSidebarOverlay(), nil
 	case m.composer.Value() != "":
 		m.editingQueuedRunID = ""
 		m.composer.Reset()
@@ -143,7 +154,7 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 
 func (m Model) canOpenHelpWithQuestionMark() bool {
 	switch m.focus {
-	case FocusTimeline, FocusInspector:
+	case FocusTimeline:
 		return true
 	case FocusComposer:
 		return strings.TrimSpace(m.composer.Value()) == ""

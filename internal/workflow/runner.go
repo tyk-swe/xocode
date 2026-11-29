@@ -370,9 +370,7 @@ func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain
 	if !ok {
 		return domain.WorkflowRun{}, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
 	}
-	if run.Status == domain.WorkflowRunCompleted ||
-		run.Status == domain.WorkflowRunCancelled ||
-		run.Status == domain.WorkflowRunStopped {
+	if !domain.CanResumeWorkflowRun(run.Status) {
 		return run, fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
 	}
 

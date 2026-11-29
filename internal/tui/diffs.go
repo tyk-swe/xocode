@@ -265,7 +265,7 @@ func (m Model) diffSourceItems() []dialog.Item[intent] {
 }
 
 func (m Model) baseBranch() string {
-	if status := m.inspector.gitStatus; status != nil {
+	if status := m.git.status; status != nil {
 		return status.BaseBranch
 	}
 	return ""

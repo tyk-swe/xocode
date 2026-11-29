@@ -128,6 +128,17 @@ func newFakeBackend() *fakeBackend {
 				RequestedAt:        now.Add(-30 * time.Minute),
 			},
 		},
+		ProviderThreads: []domain.ProviderThread{
+			{
+				ID: "pthr_1",
+				ContextUsage: &domain.TokenUsage{
+					UsedTokens:   42500,
+					MaxTokens:    &maxTok,
+					TotalCostUSD: &cost,
+					UpdatedAt:    now,
+				},
+			},
+		},
 		ProviderTurns: []domain.ProviderTurn{
 			{
 				ID:               "ptrn_1",
@@ -1156,21 +1167,13 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		if strings.TrimSpace(v) == "" {
 			t.Fatalf("empty view at size %dx%d", sz[0], sz[1])
 		}
-		if sz[0] < 90 && m.showInspector {
-			t.Errorf("expected inspector auto-collapsed at narrow width %d", sz[0])
-		}
 		assertStrictFrameBounds(t, "conversation", v, sz[0], sz[1])
-		if !strings.Contains(v, "Fix SQLite WAL lock") || (sz[0] >= 108) != strings.Contains(v, "Thread details") {
-			t.Errorf("title or context missing at %dx%d:\n%s", sz[0], sz[1], v)
+		if !strings.Contains(v, "SQLite busy_timeout") {
+			t.Errorf("transcript missing at %dx%d:\n%s", sz[0], sz[1], v)
 		}
-	}
-	m = leader(t, m, 'b')
-	if !strings.Contains(screen(m), "Workspace") {
-		t.Fatalf("the context pane did not open on a narrow terminal:\n%s", screen(m))
-	}
-	m = sendKey(t, m, press(tea.KeyTab))
-	if m.Focus() != FocusComposer || strings.Contains(screen(m), "Workspace") {
-		t.Fatal("moving focus to the composer left the drawer covering the conversation")
+		if (sz[0] > 120) != strings.Contains(v, "• xocode") {
+			t.Errorf("sidebar visibility is wrong at %dx%d:\n%s", sz[0], sz[1], v)
+		}
 	}
 
 	pending := m.loadThreadCmd(m.ActiveThreadID())
@@ -1591,45 +1594,207 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	}
 }
 
-func TestContextPaneShowsUsageSubagentsAndWorkflows(t *testing.T) {
+func resize(m Model, width, height int) Model {
+	next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
+	return next.(Model)
+}
+
+func assertScreen(t *testing.T, m Model, present, absent []string) {
+	t.Helper()
+	view := screen(m)
+	for _, want := range present {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q on screen:\n%s", want, view)
+		}
+	}
+	for _, unwanted := range absent {
+		if strings.Contains(view, unwanted) {
+			t.Fatalf("expected %q to be hidden:\n%s", unwanted, view)
+		}
+	}
+}
+
+func TestSidebarSummarizesTheThread(t *testing.T) {
 	fb := newFakeBackend()
-	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/tui", Upstream: "origin/feat/tui"}
+	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/live"}
+	fb.threads["thr_1"].Plans = []domain.PlanArtifact{{
+		ID:   "plan_todo",
+		Kind: domain.PlanKindTodoList,
+		Steps: []domain.PlanStep{
+			{ID: "t1", Text: "Draft the layout", Status: "completed"},
+			{ID: "t2", Text: "Wire the sidebar", Status: "running"},
+			{ID: "t3", Text: "Write the docs", Status: "pending"},
+		},
+	}}
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
+	assertScreen(t, m, []string{
+		"Implement TUI",
+		"42,500 tokens", "21% used", "$0.04 spent",
+		"[✓] Draft the layout", "[•] Wire the sidebar", "[ ] Write the docs",
+		"internal/tui/app.go", "+45 -12",
+		"Verifier Agent",
+		"Release Verification", "needs answer",
+		"/repo/.worktrees/tui:feat/live",
+	}, nil)
+
+	m = resize(m, 160, 16)
+	assertScreen(t, m, []string{"• xocode"}, []string{"Release Verification"})
+	for range 10 {
+		next, _ := m.Update(tea.MouseWheelMsg{X: m.width - 5, Y: 4, Button: tea.MouseWheelDown})
+		m = next.(Model)
+	}
+	assertScreen(t, m, []string{"• xocode", "Release Verification"}, []string{"42,500 tokens"})
+}
+
+func TestSidebarReloadsModifiedFilesAfterANewCheckpoint(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+	assertScreen(t, m, []string{"internal/tui/app.go"}, []string{"docs/new.md"})
+
+	fb.mu.Lock()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{Files: []checkpoint.FileDiffStat{{Path: "docs/new.md", Insertions: 3}}}
+	updated := *fb.threads["thr_1"]
+	updated.Checkpoints = append(slices.Clone(updated.Checkpoints), domain.Checkpoint{
+		ID: "chk_3", ThreadID: "thr_1", OrdinalWithinScope: 2, Status: domain.CheckpointStatusReady,
+	})
+	fb.threads["thr_1"] = &updated
+	fb.mu.Unlock()
+	next, cmd := m.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_1", Projection: &updated}})
+	m = runCmd(t, next.(Model), cmd)
+
+	assertScreen(t, m, []string{"docs/new.md", "+3 -0"}, []string{"internal/tui/app.go"})
+}
+
+func TestSidebarDocksOnWideTerminalsAndOverlaysNarrowOnes(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 121, 45)
+	defer m.Close()
+	const section = "Modified Files"
+
+	assertScreen(t, m, []string{section}, nil)
 	m = leader(t, m, 'b')
-	if !strings.Contains(screen(m), "origin/feat/tui") {
-		t.Errorf("expected live Git workspace status in the context pane, got:\n%s", screen(m))
-	}
+	assertScreen(t, m, nil, []string{section})
+	m = leader(t, m, 'b')
+	assertScreen(t, m, []string{section}, nil)
 
-	m = sendKey(t, m, typed('1'))
-	if !strings.Contains(screen(m), "Token usage") {
-		t.Errorf("missing reported token usage in thread context")
-	}
-	m = sendKey(t, m, press(tea.KeyEnd))
-	if !strings.Contains(screen(m), "Capabilities") {
-		t.Errorf("missing provider capabilities after scrolling through context")
-	}
+	m = resize(m, 120, 45)
+	assertScreen(t, m, nil, []string{section})
+	m = leader(t, m, 'b')
+	assertScreen(t, m, []string{section}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, nil, []string{section})
 
-	m = sendKey(t, m, typed('2'))
-	if !strings.Contains(screen(m), "Verifier Agent") {
-		t.Errorf("expected subagent listed on Subagents tab")
-	}
+	m = leader(t, m, 'b')
+	next, _ := m.Update(tea.MouseClickMsg{X: 2, Y: 2, Button: tea.MouseLeft})
+	m = next.(Model)
+	assertScreen(t, m, nil, []string{section})
 
-	m = sendKey(t, m, typed('3'))
-	wfView := screen(m)
-	if !strings.Contains(wfView, "Release Verification") || !strings.Contains(wfView, "Ship release v1.0.0?") {
-		t.Errorf("expected workflow run & open ask on Workflows tab")
+	m = leader(t, m, 'b')
+	m = typeText(t, m, "hello")
+	assertScreen(t, m, []string{"hello"}, []string{section})
+}
+
+func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
+	fb := newFakeBackend()
+	thread := fb.threads["thr_1"]
+	thread.Thread.ModelSelection.Model = "unlisted-model"
+	thread.ProviderThreads = []domain.ProviderThread{{ID: "pthr_1", ContextUsage: &domain.TokenUsage{UsedTokens: 900}}}
+	thread.Subagents, thread.Checkpoints = nil, nil
+	thread.Plans = []domain.PlanArtifact{{
+		ID:    "plan_todo",
+		Kind:  domain.PlanKindTodoList,
+		Steps: []domain.PlanStep{{ID: "t1", Text: "Draft the layout", Status: "completed"}},
+	}}
+	fb.workflows = nil
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"900 tokens"},
+		[]string{"% used", "spent", "Todo", "Modified Files", "Subagents", "Workflows"})
+}
+
+func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
+	fb := newFakeBackend()
+	first, second := 0.25, 0.5
+	thread := fb.threads["thr_1"]
+	active := domain.ProviderThreadID("pthr_2")
+	thread.Thread.ActiveProviderThreadID = &active
+	thread.ProviderThreads = []domain.ProviderThread{
+		{ID: "pthr_1", ContextUsage: &domain.TokenUsage{UsedTokens: 10, TotalCostUSD: &first}},
+		{ID: "pthr_2", ContextUsage: &domain.TokenUsage{UsedTokens: 900, TotalCostUSD: &second}},
 	}
-	// Answer open ask (default choice "ship") and resume workflow.
+	thread.Thread.ModelSelection.Model = "windowed-model"
+	fb.providers[0].Models = []provider.ModelInfo{{ID: "windowed-model", ContextWindow: 1800}}
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"900 tokens", "50% used", "$0.75 spent"}, nil)
+}
+
+func TestWorkflowsDialogAnswersQuestionsAndResumesRuns(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 100, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0].Choice != "ship" {
-		t.Fatalf("expected workflow ask answered with 'ship', got %+v", fb.answeredAsks)
-	}
-	m = sendKey(t, m, typed('R'))
+	assertScreen(t, m, []string{"Release Verification", "needs answer"}, nil)
+	m = sendKey(t, m, press('r', tea.ModCtrl))
 	if len(fb.resumedWorkflows) != 1 || fb.resumedWorkflows[0] != "wfr_1" {
-		t.Fatalf("expected workflow wfr_1 resumed, got %+v", fb.resumedWorkflows)
+		t.Fatalf("expected the selected run resumed, got %+v", fb.resumedWorkflows)
 	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"unit-tests", "approve-deploy", "Ship release v1.0.0?", "Ship it", "Hold"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	want := AnswerWorkflowAskInput{RunID: "wfr_1", AskID: "wfa_1", Choice: "hold"}
+	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0] != want {
+		t.Fatalf("expected %+v, got %+v", want, fb.answeredAsks)
+	}
+
+	m = typeText(t, m, "/workflows resume")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.resumedWorkflows) != 2 || fb.resumedWorkflows[1] != "wfr_1" {
+		t.Fatalf("expected the newest resumable run resumed, got %+v", fb.resumedWorkflows)
+	}
+}
+
+func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	for _, run := range []domain.WorkflowRun{
+		{ID: "wfr_other", ProjectID: "prj_other", Title: "Elsewhere", Status: domain.WorkflowRunRunning},
+		{ID: "wfr_2", ProjectID: "prj_1", Title: "Nightly sweep", Status: domain.WorkflowRunRunning},
+	} {
+		next, cmd := m.Update(backendEventMsg{ok: true, event: Event{Type: EventWorkflowUpdated, Workflow: &WorkflowOverview{Run: run}}})
+		m = runCmd(t, next.(Model), cmd)
+	}
+
+	assertScreen(t, m, []string{"Nightly sweep", "Release Verification"}, []string{"Elsewhere"})
+}
+
+func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
+	fb := newFakeBackend()
+	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/live", Upstream: "origin/feat/live", Ahead: 2}
+	m := bootModel(t, fb, 100, 60)
+	defer m.Close()
+
+	m = leader(t, m, 's')
+	assertScreen(t, m, []string{"origin/feat/live (↑2 ↓0)", "42,500 tokens (21%)", "Provider capabilities", "Rollback", "/repo/.worktrees/tui"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "subagents")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Verifier Agent"}, []string{"Checking narrow terminals"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Verify styles and layout", "Checking narrow terminals"}, nil)
 }
 
 func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
@@ -2024,12 +2189,11 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 			t.Errorf("%dx%d: expected current permissions in composer", sz[0], sz[1])
 		}
 
-		// Open / slash command popup and assert strict height & header integrity.
 		m = typeText(t, m, "/mo")
 		slashView := screen(m)
 		assertStrictFrameBounds(t, fmt.Sprintf("slash-popup-%dx%d", sz[0], sz[1]), slashView, sz[0], sz[1])
-		if !strings.Contains(slashView, "Implement TUI") {
-			t.Fatalf("%dx%d: thread title lost while choosing a command", sz[0], sz[1])
+		if !strings.Contains(slashView, "/models") || !strings.Contains(slashView, "Supervised") {
+			t.Fatalf("%dx%d: expected the command list above the composer:\n%s", sz[0], sz[1], slashView)
 		}
 		m = sendKey(t, m, press(tea.KeyEscape))
 		m.composer.Reset()
@@ -2253,7 +2417,6 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 			t.Fatalf("expected toast auto-dismissed on matching toastDismissMsg")
 		}
 
-		// ? opens scrollable Help overlay from empty Composer, Sidebar, Timeline, Inspector.
 		m.setFocus(FocusComposer)
 		m = sendKey(t, m, typed('?'))
 		if !strings.Contains(screen(m), "Help") || !strings.Contains(screen(m), "Press ctrl+p") {
@@ -2290,20 +2453,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = leader(t, m, 'b')
-	contextClick := tea.MouseClickMsg{
-		X:      m.inspectorRect.x + 10,
-		Y:      m.inspectorRect.y + m.inspector.navigationTop() + 1,
-		Button: tea.MouseLeft,
-	}
-	next, cmd := m.Update(contextClick)
-	m = runCmd(t, next.(Model), cmd)
-	if m.Focus() != FocusInspector || m.inspector.tab != inspectorTabSubagents {
-		t.Fatalf("clicking Subagents selected focus=%v view=%v", m.Focus(), m.inspector.tab)
-	}
-
-	// Mouse wheel over sidebar/inspector/timeline routes cleanly without panicking.
-	for _, r := range []paneRect{m.timelineRect, m.inspectorRect} {
+	for _, r := range []paneRect{m.timelineRect, m.sidebarRect} {
 		next, _ = m.Update(tea.MouseWheelMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseWheelDown})
 		m = next.(Model)
 	}
@@ -2314,8 +2464,8 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	assertStrictFrameBounds(t, "home", screen(m), 140, 36)
 	home := screen(m)
-	if !strings.Contains(home, "ctrl+x l threads") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "Project context") {
-		t.Fatalf("unexpected Home screen after leaving context:\n%s", home)
+	if !strings.Contains(home, "ctrl+x l threads") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "• xocode") {
+		t.Fatalf("unexpected Home screen after leaving a thread:\n%s", home)
 	}
 	for y, line := range strings.Split(home, "\n") {
 		if x := strings.Index(line, "Local"); x >= 0 {

@@ -47,9 +47,6 @@ type Theme struct {
 
 	ComposerPillActive   lipgloss.Style
 	ComposerPillInactive lipgloss.Style
-	PermSegment          lipgloss.Style
-	PermSegmentActive    lipgloss.Style
-	PermSegmentDanger    lipgloss.Style
 
 	UserCard      lipgloss.Style
 	AssistantCard lipgloss.Style
@@ -80,7 +77,6 @@ type Theme struct {
 
 	ModalBox        lipgloss.Style
 	ModalTitle      lipgloss.Style
-	PaletteItem     lipgloss.Style
 	PaletteSelected lipgloss.Style
 
 	DiffAdd    lipgloss.Style
@@ -213,20 +209,6 @@ func DefaultTheme() Theme {
 			Background(surface).
 			Foreground(textSubtle).
 			Padding(0, 1),
-		PermSegment: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(textMuted).
-			Padding(0, 1),
-		PermSegmentActive: lipgloss.NewStyle().
-			Background(primary).
-			Foreground(darkInk).
-			Bold(true).
-			Padding(0, 1),
-		PermSegmentDanger: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(warning).
-			Bold(true).
-			Padding(0, 1),
 
 		UserCard: lipgloss.NewStyle().
 			Border(lipgloss.ThickBorder(), false, false, false, true).
@@ -329,9 +311,6 @@ func DefaultTheme() Theme {
 		ModalTitle: lipgloss.NewStyle().
 			Foreground(text).
 			Bold(true),
-		PaletteItem: lipgloss.NewStyle().
-			Foreground(text).
-			Padding(0, 1),
 		PaletteSelected: lipgloss.NewStyle().
 			Foreground(darkInk).
 			Background(primary).

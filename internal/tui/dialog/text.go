@@ -20,6 +20,11 @@ func NewText[I any](palette ui.Palette, title string, width int, body func(width
 	return Text[I]{palette: palette, title: title, width: width, body: body}
 }
 
+func (t Text[I]) WithBody(body func(width int) []string) Text[I] {
+	t.body = body
+	return t
+}
+
 func (t Text[I]) layout(screen Size) (lines []string, height int) {
 	width := place(screen, t.width, 1).Dx()
 	lines = t.body(max(width-2*inset, 1))

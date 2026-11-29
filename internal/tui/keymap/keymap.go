@@ -38,7 +38,8 @@ const (
 	DiffOpen         ID = "diff.open"
 	Rollback         ID = "rollback.open"
 	TranscriptExpand ID = "transcript.expand"
-	ContextOpen      ID = "context.open"
+	SidebarToggle    ID = "sidebar.toggle"
+	StatusOpen       ID = "status.open"
 	SubagentsOpen    ID = "subagents.open"
 	WorkflowsOpen    ID = "workflows.open"
 	StateRefresh     ID = "state.refresh"
@@ -142,7 +143,8 @@ var commands = []Command{
 	{ID: DraftWorktree, Category: CategoryModel, Title: "Toggle local or new worktree"},
 	{ID: ModelsRefresh, Category: CategoryModel, Title: "Refresh provider models"},
 
-	{ID: ContextOpen, Category: CategoryView, Title: "Show thread context", Leader: "b", Hint: "context"},
+	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar"},
+	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
 	{ID: Rollback, Category: CategoryView, Title: "Roll back to a checkpoint", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},

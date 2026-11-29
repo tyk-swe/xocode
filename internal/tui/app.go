@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,6 @@ type FocusPane int
 const (
 	FocusComposer FocusPane = iota
 	FocusTimeline
-	FocusInspector
 	FocusRuntimeRequest
 )
 
@@ -91,7 +91,8 @@ type Model struct {
 
 	width               int
 	height              int
-	showInspector       bool
+	sidebar             sidebarState
+	sidebarScroll       int
 	focus               FocusPane
 	overlay             OverlayKind
 	toastText           string
@@ -120,7 +121,7 @@ type Model struct {
 	popupRect        paneRect
 	queueRect        paneRect
 	timelineRect     paneRect
-	inspectorRect    paneRect
+	sidebarRect      paneRect
 	composerRect     paneRect
 	modelPillRect    paneRect
 	permPillRect     paneRect
@@ -135,19 +136,22 @@ type Model struct {
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
 	workflows       []WorkflowOverview
+	git             gitState
+	modified        modifiedFiles
+	version         string
+	homeDir         string
 
 	// Child pane & overlay models
-	timeline  timelineModel
-	inspector inspectorModel
-	composer  composerModel
-	newModal  newThreadModal
-	rollback  rollbackModal
-	diff      *diffScreen
-	commits   []checkpoint.GitCommitSummary
-	dialogs   []dialog.Dialog[intent]
-	chord     chord
-	chordID   int
-	after     func(time.Duration, tea.Msg) tea.Cmd
+	timeline timelineModel
+	composer composerModel
+	newModal newThreadModal
+	rollback rollbackModal
+	diff     *diffScreen
+	commits  []checkpoint.GitCommitSummary
+	dialogs  []dialog.Dialog[intent]
+	chord    chord
+	chordID  int
+	after    func(time.Duration, tea.Msg) tea.Cmd
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -169,7 +173,14 @@ func NewModel(backend Backend, opts ...Option) Model {
 		defCfg = backend.DefaultConfig()
 	}
 
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		homeDir = ""
+	}
+
 	m := Model{
+		version:           cfg.version,
+		homeDir:           homeDir,
 		backend:           backend,
 		ctx:               cfg.ctx,
 		theme:             theme,
@@ -183,7 +194,6 @@ func NewModel(backend Backend, opts ...Option) Model {
 		focus:             FocusComposer,
 		overlay:           OverlayNone,
 		timeline:          newTimelineModel(theme),
-		inspector:         newInspectorModel(theme),
 		composer:          newComposerModel(theme),
 		newModal:          newNewThreadModal(theme),
 		after:             afterDelay,
@@ -327,7 +337,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
-		m.inspector.SetProjection(m.activeProj, m.activeProvider())
 		m.recalculateLayout()
 		return m, nil
 
@@ -336,7 +345,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.discovered) > 0 {
 			m.providers = mergeDiscoveredProviders(m.providers, msg.discovered)
 			m.syncDraftProviderDefaults()
-			m.inspector.SetProjection(m.activeProj, m.activeProvider())
 			m.recalculateLayout()
 		}
 		return m, nil
@@ -394,8 +402,19 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load workflows: "+msg.err.Error())
 		}
-		m.workflows = msg.workflows
-		m.inspector.SetWorkflows(m.workflows)
+		if msg.projectID == m.activeProjectID() {
+			m.workflows = msg.workflows
+		}
+		return m, nil
+
+	case modifiedFilesMsg:
+		if msg.threadID != m.activeThreadID || msg.revision != m.modified.revision {
+			return m, nil
+		}
+		m.modified.files = msg.files
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Modified files failed: "+msg.err.Error())
+		}
 		return m, nil
 
 	case diffLoadedMsg:
@@ -412,7 +431,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case gitStatusLoadedMsg:
 		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
-			m.inspector.SetGitStatus(msg.status, msg.err)
+			m.git = newGitState(msg.status, msg.err)
 		}
 		return m, nil
 
@@ -491,9 +510,9 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 	m.markSeen(proj.Thread.ID)
 
 	m.timeline.SetProjection(m.activeProj)
-	m.inspector.SetProjection(m.activeProj, m.activeProvider())
 	if threadChanged {
-		m.showInspector = m.width >= contextDockWidth
+		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
+		m.git, m.modified = gitState{}, modifiedFiles{}
 		m.editingQueuedRunID = ""
 		m.composer.SeedHistory(extractUserPrompts(&pCopy))
 		if wd := m.activeWorkspaceDir(); wd != "" {
@@ -511,7 +530,8 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 	}
 
 	m, diffCmd := m.refreshDiff()
-	cmds = append(cmds, diffCmd)
+	m, modifiedCmd := m.refreshModifiedFiles()
+	cmds = append(cmds, diffCmd, modifiedCmd)
 	if threadChanged {
 		if wd := m.activeWorkspaceDir(); wd != "" {
 			cmds = append(cmds, m.loadGitStatusCmd(wd))
@@ -558,18 +578,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 
 	case EventWorkflowUpdated:
 		if ev.Workflow != nil {
-			updated := false
-			for i := range m.workflows {
-				if m.workflows[i].Run.ID == ev.Workflow.Run.ID {
-					m.workflows[i] = *ev.Workflow
-					updated = true
-					break
-				}
-			}
-			if !updated {
-				m.workflows = append(m.workflows, *ev.Workflow)
-			}
-			m.inspector.SetWorkflows(m.workflows)
+			m.upsertWorkflow(*ev.Workflow)
 			return m, nil
 		}
 		if pid := m.activeProjectID(); pid != "" {
@@ -611,19 +620,26 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.handleDiffMouse(msg)
 	}
 
-	if m.contextOverlaid() && !m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y) {
-		if isLeftClick(msg) {
-			m.showInspector = false
-			m.recalculateLayout()
-			return m, m.setFocus(FocusComposer)
+	if m.sidebarVisible() {
+		mouse := msg.Mouse()
+		inside := m.sidebarRect.contains(mouse.X, mouse.Y)
+		switch {
+		case inside && isVerticalWheel(msg):
+			if mouse.Button == tea.MouseWheelUp {
+				return m.scrollSidebar(-sidebarWheelLines), nil
+			}
+			return m.scrollSidebar(sidebarWheelLines), nil
+		case inside:
+			return m, nil
+		case m.sidebarOverlaid():
+			if isLeftClick(msg) {
+				return m.closeSidebarOverlay(), nil
+			}
+			return m, nil
 		}
-		return m, nil
 	}
 	if isVerticalWheel(msg) {
-		switch {
-		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			return m, m.inspector.UpdateMouse(msg)
-		case m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y):
+		if m.timelineRect.contains(msg.Mouse().X, msg.Mouse().Y) {
 			return m, m.timeline.UpdateViewport(msg)
 		}
 		return m, nil
@@ -631,11 +647,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	if isLeftClick(msg) {
 		switch {
-		case m.inspectorRect.contains(msg.Mouse().X, msg.Mouse().Y):
-			focusCmd := m.setFocus(FocusInspector)
-			act := m.inspector.Click(msg.Mouse().Y - m.inspectorRect.y)
-			return m.applyInspectorAction(act, focusCmd)
-
 		case m.composerRect.contains(msg.Mouse().X, msg.Mouse().Y):
 			switch {
 			case m.modelPillRect.contains(msg.Mouse().X, msg.Mouse().Y):
@@ -852,37 +863,6 @@ func (m Model) handleTimelineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m Model) handleInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if msg.String() == "esc" {
-		if m.width < contextDockWidth || m.draftMode {
-			m.showInspector = false
-			m.recalculateLayout()
-		}
-		return m, m.setFocus(FocusComposer)
-	}
-	act, cmd := m.inspector.Update(msg)
-	return m.applyInspectorAction(act, cmd)
-}
-
-func (m Model) applyInspectorAction(act inspectorAction, cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
-	if cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if act.loadGitStatus {
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			cmds = append(cmds, m.loadGitStatusCmd(wd))
-		}
-	}
-	if act.answerWorkflowAsk != nil {
-		cmds = append(cmds, m.answerWorkflowAskCmd(*act.answerWorkflowAsk))
-	}
-	if act.resumeWorkflow != nil {
-		cmds = append(cmds, m.resumeWorkflowCmd(*act.resumeWorkflow))
-	}
-	return m, tea.Batch(cmds...)
-}
-
 func (m Model) applyRequestAction(act requestAction, cmd tea.Cmd) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	if cmd != nil {
@@ -903,7 +883,8 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 		m.activeProj = nil
 		m.diff, m.commits = nil, nil
 		m.timeline.SetProjection(nil)
-		m.inspector.SetProjection(nil, nil)
+		m.git, m.modified = gitState{}, modifiedFiles{}
+		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 		m.composer.StashIfNonEmpty()
 	}
 	m.draftMode = false
@@ -1027,7 +1008,8 @@ func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
 
 func (m *Model) enterDraftMode() {
 	preservedProjectID := m.activeProjectID()
-	m.showInspector = false
+	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
+	m.git, m.modified = gitState{}, modifiedFiles{}
 	m.loadingThread = false
 	m.toastText = ""
 	m.composer.StashIfNonEmpty()
@@ -1036,8 +1018,6 @@ func (m *Model) enterDraftMode() {
 	m.activeProj = nil
 	m.editingQueuedRunID = ""
 	m.diff, m.commits = nil, nil
-	m.inspector.SetProjection(nil, nil)
-	m.inspector.SetTab(inspectorTabDetails)
 	m.timeline.SetProjection(nil)
 	m.composer.SeedHistory(nil)
 	m.resetDraftStateForProject(preservedProjectID)
@@ -1198,14 +1178,6 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", next))
 	}
 	return m, m.setInteractionModeCmd(m.activeThreadID, next)
-}
-
-func (m *Model) openContext(view inspectorTab) tea.Cmd {
-	m.showInspector = true
-	m.inspector.SetTab(view)
-	cmd := m.setFocus(FocusInspector)
-	m.recalculateLayout()
-	return cmd
 }
 
 func (m Model) openNewThreadModal(title string, worktree bool, branch string, baseRef string) (Model, tea.Cmd) {
@@ -1380,13 +1352,8 @@ func (m *Model) updateComposerPillRects(composerY, composerH int, queued []queue
 }
 
 func (m *Model) setFocus(pane FocusPane) tea.Cmd {
-	if pane != FocusInspector && m.contextOverlaid() {
-		m.showInspector = m.activeThreadID != "" && m.width >= contextDockWidth
-		m.recalculateLayout()
-	}
 	m.focus = pane
 	m.timeline.SetFocused(pane == FocusTimeline, pane == FocusRuntimeRequest)
-	m.inspector.SetFocused(pane == FocusInspector)
 	return m.composer.SetFocused(pane == FocusComposer)
 }
 
@@ -1397,9 +1364,6 @@ func (m *Model) cycleFocus(delta int) tea.Cmd {
 	}
 	if m.timelineRect.h > 0 {
 		ring = append(ring, FocusTimeline)
-	}
-	if m.inspectorRect.w > 0 {
-		ring = append(ring, FocusInspector)
 	}
 
 	curIdx := 0
@@ -1629,8 +1593,6 @@ func (m Model) renderToastBar(width int) string {
 func (m Model) renderFooterBar(width int) string {
 	var legend string
 	switch m.focus {
-	case FocusInspector:
-		legend = "1–3 views   Esc back   ? help"
 	case FocusRuntimeRequest:
 		legend = "1-9 instant pick · ←/→/↑/↓ select · Space toggle · f feedback · d deny · Enter confirm · Esc dismiss"
 	case FocusTimeline:
@@ -1694,4 +1656,18 @@ func findPromptForCheckpoint(p *domain.ThreadProjection, cp domain.Checkpoint) s
 		}
 	}
 	return ""
+}
+
+func (m *Model) upsertWorkflow(workflow WorkflowOverview) {
+	if workflow.Run.ProjectID != m.activeProjectID() {
+		return
+	}
+	i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == workflow.Run.ID })
+	if i < 0 {
+		m.workflows = append([]WorkflowOverview{workflow}, m.workflows...)
+		return
+	}
+	updated := slices.Clone(m.workflows)
+	updated[i] = workflow
+	m.workflows = updated
 }

@@ -12,10 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
-const (
-	contextDockWidth = 108
-	contextWidth     = 42
-)
+const ()
 
 func centeredRect(desiredWidth, desiredHeight, width, height int) paneRect {
 	w, h := min(desiredWidth, width), min(desiredHeight, height)
@@ -23,40 +20,27 @@ func centeredRect(desiredWidth, desiredHeight, width, height int) paneRect {
 }
 
 func (m *Model) handleResize(width, height int) {
-	w := max(width, 20)
-	if (w >= contextDockWidth) != (m.width >= contextDockWidth) {
-		m.showInspector = m.activeThreadID != "" && w >= contextDockWidth
-		if !m.showInspector && m.focus == FocusInspector {
-			m.setFocus(FocusComposer)
-		}
-	}
-	m.width, m.height = w, max(height, 10)
+	m.width, m.height = max(width, 20), max(height, 10)
 	m.recalculateLayout()
-}
-
-func (m Model) contextOverlaid() bool {
-	return m.inspectorRect.w > 0 && (m.width < contextDockWidth || m.activeThreadID == "")
 }
 
 func (m *Model) recalculateLayout() {
 	w, h := m.width, m.height
 	home := m.activeThreadID == ""
-	dock := m.showInspector && !home && w >= contextDockWidth
 	top := 0
 	if m.toastText != "" {
 		top = 1
 	}
 	bottom := h - 1
-	m.inspectorRect = paneRect{}
+	m.sidebarRect = paneRect{}
 	columnW := w
-	if m.showInspector {
-		pw := min(w, contextWidth)
-		m.inspectorRect = paneRect{x: w - pw, y: top, w: pw, h: bottom - top}
-		if dock {
+	if m.sidebarVisible() {
+		pw := min(w, sidebarWidth)
+		m.sidebarRect = paneRect{x: w - pw, w: pw, h: bottom}
+		if !m.sidebarOverlaid() {
 			columnW -= pw
 		}
 	}
-	m.inspector.SetSize(m.inspectorRect.w, m.inspectorRect.h)
 	if m.diff != nil {
 		*m = m.withDiffView(m.diff.view.Resize(w, max(h-diffChromeRows, 1)))
 	}
@@ -88,9 +72,6 @@ func (m *Model) recalculateLayout() {
 		m.composerRect = paneRect{x: x, y: cy, w: cw, h: ch}
 		m.popupRect = paneRect{x: x, y: cy + ch, w: cw, h: popupH}
 	} else {
-		if !dock {
-			top++
-		}
 		cy := bottom - ch - 1
 		popupH = min(popupH, max(cy-top-queueH-1, 1))
 		m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
@@ -150,14 +131,11 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 	if m.activeThreadID == "" {
 		m.wordmarkRect.draw(buf, m.wordmark(), nil)
 	} else {
-		if m.timelineRect.y > 0 && (m.inspectorRect.w == 0 || m.contextOverlaid()) {
-			title := "Loading thread…"
-			if shell := m.activeShell(); shell != nil {
-				title = shell.Title
-			}
-			paneRect{x: m.timelineRect.x, y: m.timelineRect.y - 1, w: m.timelineRect.w, h: 1}.draw(buf, m.theme.PaneTitle.Render(title), nil)
+		transcript := m.theme.Muted.Render("Loading thread…")
+		if m.activeProj != nil {
+			transcript = m.timeline.View()
 		}
-		m.timelineRect.draw(buf, m.timeline.View(), nil)
+		m.timelineRect.draw(buf, transcript, nil)
 		if m.queueRect.h > 0 {
 			m.queueRect.draw(buf, m.composer.QueuedBarView(m.queueRect.w, queued), m.theme.Surface)
 		}
@@ -166,9 +144,6 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 		m.popupRect.draw(buf, m.composer.PopupView(m.popupRect.w, m.popupRect.h), m.theme.Surface)
 	}
 	m.composerRect.draw(buf, m.composer.View(m.buildComposerRenderCtx(queued)), m.theme.SurfaceAlt)
-	if m.inspectorRect.w > 0 {
-		m.inspectorRect.draw(buf, m.inspector.View(), m.theme.Surface)
-	}
 	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
 }
 
@@ -188,6 +163,12 @@ func (m Model) render() string {
 		overlay = m.rollback.View(w, h)
 	}
 	paintBackground(buf, buf.Bounds(), m.theme.Bg)
+	if m.sidebarVisible() {
+		if m.sidebarOverlaid() {
+			ui.Dim(buf, buf.Bounds(), m.theme.Palette.Text)
+		}
+		m.sidebarRect.draw(buf, m.sidebarView(), m.theme.Palette.Panel)
+	}
 	if overlay != "" || len(m.dialogs) > 0 {
 		ui.Dim(buf, buf.Bounds(), m.theme.Palette.Text)
 	}
