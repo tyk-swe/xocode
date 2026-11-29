@@ -662,6 +662,29 @@ func runFakeACPAgent(scenario string) {
 						},
 					},
 				}
+			} else if scenario == "config_options_bool_thinking" {
+				res = map[string]any{
+					"sessionId": "sess-bool-1",
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"name":         "Model",
+							"category":     "model",
+							"type":         "select",
+							"currentValue": "acp-model-a",
+							"options": []map[string]any{
+								{"value": "acp-model-a", "name": "ACP Model A"},
+							},
+						},
+						{
+							"id":           "thinking",
+							"name":         "Extended Thinking",
+							"category":     "thinking",
+							"type":         "boolean",
+							"currentValue": false,
+						},
+					},
+				}
 			} else {
 				res = map[string]any{
 					"sessionId": "sess-1",
@@ -688,38 +711,63 @@ func runFakeACPAgent(scenario string) {
 			var req SetSessionConfigOptionRequest
 			_ = json.Unmarshal(msg.Params, &req)
 			valRaw, _ := json.Marshal(req.Value)
-			res := map[string]any{
-				"configOptions": []map[string]any{
-					{
-						"id":           "model",
-						"name":         "Model",
-						"category":     "model",
-						"type":         "select",
-						"currentValue": "acp-model-a",
-						"options": []map[string]any{
-							{"value": "acp-model-a", "name": "ACP Model A"},
-							{"value": "acp-model-b", "name": "ACP Model B"},
+			var res map[string]any
+			if scenario == "config_options_bool_thinking" {
+				res = map[string]any{
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"name":         "Model",
+							"category":     "model",
+							"type":         "select",
+							"currentValue": "acp-model-a",
+							"options": []map[string]any{
+								{"value": "acp-model-a", "name": "ACP Model A"},
+							},
+						},
+						{
+							"id":           "thinking",
+							"name":         "Extended Thinking",
+							"category":     "thinking",
+							"type":         "boolean",
+							"currentValue": json.RawMessage(valRaw),
 						},
 					},
-					{
-						"id":           "effort",
-						"name":         "Effort",
-						"category":     "thought_level",
-						"type":         "select",
-						"currentValue": "high",
-						"options": []map[string]any{
-							{"value": "low", "name": "Low"},
-							{"value": "medium", "name": "Medium"},
-							{"value": "high", "name": "High"},
+				}
+			} else {
+				res = map[string]any{
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"name":         "Model",
+							"category":     "model",
+							"type":         "select",
+							"currentValue": "acp-model-a",
+							"options": []map[string]any{
+								{"value": "acp-model-a", "name": "ACP Model A"},
+								{"value": "acp-model-b", "name": "ACP Model B"},
+							},
+						},
+						{
+							"id":           "effort",
+							"name":         "Effort",
+							"category":     "thought_level",
+							"type":         "select",
+							"currentValue": "high",
+							"options": []map[string]any{
+								{"value": "low", "name": "Low"},
+								{"value": "medium", "name": "Medium"},
+								{"value": "high", "name": "High"},
+							},
+						},
+						{
+							"id":           req.ConfigID,
+							"name":         req.ConfigID,
+							"type":         req.Type,
+							"currentValue": json.RawMessage(valRaw),
 						},
 					},
-					{
-						"id":           req.ConfigID,
-						"name":         req.ConfigID,
-						"type":         req.Type,
-						"currentValue": json.RawMessage(valRaw),
-					},
-				},
+				}
 			}
 			resRaw, _ := json.Marshal(res)
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})

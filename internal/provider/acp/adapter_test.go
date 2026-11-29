@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -739,5 +740,63 @@ func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
 	applied, err = sess.Client().SetThoughtLevel(ctx, "sess-cfg-1", "high")
 	if err != nil || !applied {
 		t.Fatalf("offered thought level should return (true, nil), got applied=%v err=%v", applied, err)
+	}
+}
+
+func TestAdapterBooleanThinkingOptionApplied(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "config_options_bool_thinking")
+	cat, err := adapter.DiscoverModels(ctx)
+	if err != nil {
+		t.Fatalf("DiscoverModels: %v", err)
+	}
+	if len(cat.Models) == 0 || len(cat.Models[0].Options) == 0 {
+		t.Fatalf("expected boolean thinking option descriptor, got %+v", cat.Models)
+	}
+	opt := cat.Models[0].Options[0]
+	if opt.ID != "effort" || opt.Kind != provider.ModelOptionBoolean || opt.Role != "reasoning" {
+		t.Fatalf("unexpected boolean reasoning descriptor: %+v", opt)
+	}
+
+	threadID := domain.NewThreadID()
+	sessHandle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sessHandle.Close(context.Background()) }()
+	sess := sessHandle.(*Session)
+
+	_, err = sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "acp-test",
+			Model:      "acp-model-a",
+			Options: map[string]any{
+				"effort": true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	var thinkingVal bool
+	var found bool
+	for _, cfgOpt := range sess.Client().CurrentConfigOptions() {
+		if cfgOpt.EffectiveID() == "thinking" {
+			found = true
+			if err := json.Unmarshal(cfgOpt.CurrentValue, &thinkingVal); err != nil {
+				t.Fatalf("unmarshal thinking currentValue %s: %v", string(cfgOpt.CurrentValue), err)
+			}
+		}
+	}
+	if !found || !thinkingVal {
+		t.Fatalf("expected boolean effort=true applied to ACP thinking config option, found=%v val=%v", found, thinkingVal)
 	}
 }

@@ -330,6 +330,58 @@ func (m Model) switchProviderCmd(threadID domain.ThreadID, sel domain.ModelSelec
 	}
 }
 
+func (m Model) applyModelPickerCmd(
+	threadID domain.ThreadID,
+	sel domain.ModelSelection,
+	switchProvider bool,
+	changeRuntimeMode bool,
+	runtimeMode domain.RuntimeMode,
+	runtimeModeBeforeSwitch bool,
+) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		if switchProvider && changeRuntimeMode {
+			if runtimeModeBeforeSwitch {
+				if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
+					return actionResultMsg{err: err, reload: true}
+				}
+				if err := backend.SwitchProvider(ctx, threadID, sel); err != nil {
+					return actionResultMsg{err: err, reload: true}
+				}
+			} else {
+				if err := backend.SwitchProvider(ctx, threadID, sel); err != nil {
+					return actionResultMsg{err: err, reload: true}
+				}
+				if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
+					return actionResultMsg{err: err, reload: true}
+				}
+			}
+			return actionResultMsg{
+				notice: fmt.Sprintf("Switched provider to %s (%s)", sel.InstanceID, permissionSpecForMode(runtimeMode).label),
+				reload: true,
+			}
+		}
+		if switchProvider {
+			err := backend.SwitchProvider(ctx, threadID, sel)
+			return actionResultMsg{notice: fmt.Sprintf("Switched provider to %s", sel.InstanceID), err: err, reload: true}
+		}
+		if err := backend.SetModelSelection(ctx, threadID, sel); err != nil {
+			return actionResultMsg{err: err, reload: true}
+		}
+		if changeRuntimeMode {
+			if err := backend.SetRuntimeMode(ctx, threadID, runtimeMode); err != nil {
+				return actionResultMsg{err: err, reload: true}
+			}
+			return actionResultMsg{
+				notice: fmt.Sprintf("Model set to %s (%s)", sel.Model, permissionSpecForMode(runtimeMode).label),
+				reload: true,
+			}
+		}
+		return actionResultMsg{notice: fmt.Sprintf("Model set to %s", sel.Model), reload: true}
+	}
+}
+
 func (m Model) respondRuntimeRequestCmd(input RespondRuntimeRequestInput) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx

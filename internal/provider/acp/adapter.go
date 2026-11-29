@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -832,8 +833,12 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	effort := ""
 	if v, ok := sel.Options["effort"].(string); ok && strings.TrimSpace(v) != "" {
 		effort = strings.TrimSpace(v)
+	} else if v, ok := sel.Options["effort"].(bool); ok {
+		effort = strconv.FormatBool(v)
 	} else if v, ok := sel.Options["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
 		effort = strings.TrimSpace(v)
+	} else if v, ok := sel.Options["reasoningEffort"].(bool); ok {
+		effort = strconv.FormatBool(v)
 	}
 	if effort != "" {
 		_, _ = s.client.SetThoughtLevel(ctx, nativeSessionID, effort)

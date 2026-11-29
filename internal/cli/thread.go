@@ -381,6 +381,7 @@ func applyModelOptionFlags(sel domain.ModelSelection, effort string, fastChanged
 	}
 	if fastChanged {
 		out.Options["fastMode"] = fast
+		delete(out.Options, "serviceTier")
 	}
 	return out
 }

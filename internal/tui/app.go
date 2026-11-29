@@ -1521,16 +1521,15 @@ func (m Model) applyModelPickerResult(res modelPickerResult) (Model, tea.Cmd) {
 		return m, m.setToast(toastSuccess, fmt.Sprintf("Draft set to %s / %s", res.ProviderID, res.Model))
 	}
 
-	var cmds []tea.Cmd
-	if res.ProviderChanged || res.ProviderID != m.activeProj.Thread.ProviderInstanceID {
-		cmds = append(cmds, m.switchProviderCmd(m.activeThreadID, sel))
-	} else {
-		cmds = append(cmds, m.setModelSelectionCmd(m.activeThreadID, sel))
+	switchProvider := res.ProviderChanged || res.ProviderID != m.activeProj.Thread.ProviderInstanceID
+	changeRuntimeMode := res.RuntimeMode != "" && res.RuntimeMode != m.activeProj.Thread.RuntimeMode
+	runtimeModeBeforeSwitch := false
+	if switchProvider && changeRuntimeMode {
+		if target := m.findProvider(res.ProviderID); target != nil && !target.Capabilities.SupportsRuntimeMode(m.activeProj.Thread.RuntimeMode) {
+			runtimeModeBeforeSwitch = true
+		}
 	}
-	if res.RuntimeMode != "" && res.RuntimeMode != m.activeProj.Thread.RuntimeMode {
-		cmds = append(cmds, m.setRuntimeModeCmd(m.activeThreadID, res.RuntimeMode))
-	}
-	return m, tea.Batch(cmds...)
+	return m, m.applyModelPickerCmd(m.activeThreadID, sel, switchProvider, changeRuntimeMode, res.RuntimeMode, runtimeModeBeforeSwitch)
 }
 
 func (m Model) togglePlanMode() (Model, tea.Cmd) {
@@ -1707,7 +1706,7 @@ func (m *Model) tryUndoSidebarAction() (tea.Cmd, bool) {
 
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
 	caps := m.activeCapabilities()
-	canSteer := caps == nil || caps.Turns.SupportsActiveSteering || caps.Turns.SupportsSteeringByInterruptRestart
+	canSteer := caps == nil || caps.Turns.SupportsActiveSteering
 	if m.defaultConfig.Defaults.FollowUpBehavior == config.FollowUpBehaviorQueue || !canSteer {
 		return domain.DispatchQueueAfterActive
 	}
@@ -1719,7 +1718,7 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 		return domain.DispatchQueueAfterActive
 	}
 	caps := m.activeCapabilities()
-	if caps != nil && !caps.Turns.SupportsActiveSteering && !caps.Turns.SupportsSteeringByInterruptRestart {
+	if caps != nil && !caps.Turns.SupportsActiveSteering {
 		return domain.DispatchQueueAfterActive
 	}
 	return domain.DispatchSteerActive
@@ -2038,7 +2037,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw == "" {
 			return m, m.setToast(toastError, "Usage: /steer <instruction>")
 		}
-		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering && !caps.Turns.SupportsSteeringByInterruptRestart {
+		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
 			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
 		return m.dispatchUserMessage(sc.Raw, domain.DispatchSteerActive)

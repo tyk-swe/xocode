@@ -634,7 +634,7 @@ func (c *composerModel) renderControlsStrip(ctx composerRenderCtx, width int) st
 	case isRunning && !hasText:
 		rightAction = c.theme.PillFailed.Render("■ Stop")
 	case isRunning && hasText:
-		canSteer := ctx.Caps == nil || ctx.Caps.Turns.SupportsActiveSteering || ctx.Caps.Turns.SupportsSteeringByInterruptRestart
+		canSteer := ctx.Caps == nil || ctx.Caps.Turns.SupportsActiveSteering
 		defaultSteer := ctx.DefaultFollowUp != config.FollowUpBehaviorQueue && canSteer
 		if defaultSteer {
 			rightAction = c.theme.ComposerPillActive.Render("↵ Steer") + " " + c.theme.Subtle.Render("Alt+↵ Queue")

@@ -69,6 +69,8 @@ type fakeBackend struct {
 	recentCommitsHits   int
 	commitDiffHits      []string
 	gitStatusHits       int
+	enforceSwitchMode   bool
+	mutationOrder       []string
 
 	// Subscription channels
 	subs []chan Event
@@ -583,6 +585,16 @@ func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (doma
 func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.mutationOrder = append(f.mutationOrder, "switch:"+string(selection.InstanceID))
+	if f.enforceSwitchMode {
+		if p, ok := f.threads[threadID]; ok {
+			for _, prov := range f.providers {
+				if prov.InstanceID == selection.InstanceID && !prov.Capabilities.SupportsRuntimeMode(p.Thread.RuntimeMode) {
+					return fmt.Errorf("provider %s does not support current runtime mode %s", selection.InstanceID, p.Thread.RuntimeMode)
+				}
+			}
+		}
+	}
 	f.providerSwitches = append(f.providerSwitches, selection)
 	if p, ok := f.threads[threadID]; ok {
 		p.Thread.ProviderInstanceID = selection.InstanceID
@@ -604,6 +616,16 @@ func (f *fakeBackend) SetModelSelection(_ context.Context, threadID domain.Threa
 func (f *fakeBackend) SetRuntimeMode(_ context.Context, threadID domain.ThreadID, mode domain.RuntimeMode) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.mutationOrder = append(f.mutationOrder, "mode:"+string(mode))
+	if f.enforceSwitchMode {
+		if p, ok := f.threads[threadID]; ok {
+			for _, prov := range f.providers {
+				if prov.InstanceID == p.Thread.ProviderInstanceID && !prov.Capabilities.SupportsRuntimeMode(mode) {
+					return fmt.Errorf("provider %s does not support runtime mode %s", p.Thread.ProviderInstanceID, mode)
+				}
+			}
+		}
+	}
 	f.runtimeModeSets = append(f.runtimeModeSets, mode)
 	if p, ok := f.threads[threadID]; ok {
 		p.Thread.RuntimeMode = mode
@@ -2189,5 +2211,84 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	assertStrictFrameBounds(t, "draft-with-diff-140x36", m.View(), 140, 36)
 	if !strings.Contains(draftView, "Ctrl+K palette") || strings.Contains(draftView, "Shift+Ta…") {
 		t.Fatalf("expected Draft Thread hint lines to wrap instead of truncating with ellipsis:\n%s", draftView)
+	}
+}
+
+func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwitch(t *testing.T) {
+	fb := newFakeBackend()
+	fb.enforceSwitchMode = true
+
+	// Configure acp-local to advertise SupportsSteeringByInterruptRestart=true but SupportsActiveSteering=false,
+	// and only approval-required runtime mode (matching real ACP adapter capabilities).
+	for i := range fb.providers {
+		if fb.providers[i].InstanceID == "acp-local" {
+			fb.providers[i].Capabilities.Turns.SupportsActiveSteering = false
+			fb.providers[i].Capabilities.Turns.SupportsSteeringByInterruptRestart = true
+			fb.providers[i].Capabilities.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+		}
+	}
+
+	// Start thr_1 on claude with full-access.
+	fb.threads["thr_1"].Thread.ProviderInstanceID = "claude"
+	fb.threads["thr_1"].Thread.RuntimeMode = domain.RuntimeModeFullAccess
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	// Switching from claude (full-access) to acp-local (approval-required) must apply runtime mode BEFORE provider switch.
+	m, cmd := m.applyModelPickerResult(modelPickerResult{
+		ProviderID:      "acp-local",
+		Model:           "acp-default",
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		ProviderChanged: true,
+	})
+	m = runCmd(t, m, cmd)
+	if m.ActiveProjection().Thread.ProviderInstanceID != "acp-local" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
+		t.Fatalf("expected provider=acp-local mode=approval-required after switch, got provider=%s mode=%s toast=%q",
+			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
+	}
+	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "mode:approval-required" || fb.mutationOrder[1] != "switch:acp-local" {
+		t.Fatalf("expected runtime mode applied before incompatible provider switch, got order %v", fb.mutationOrder)
+	}
+
+	// Active run on acp-local (SupportsActiveSteering=false, SupportsSteeringByInterruptRestart=true):
+	// default Enter and Alt+Enter follow-up must queue instead of sending DispatchSteerActive.
+	activeRunID := domain.RunID("run_acp_active")
+	fb.mu.Lock()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID:       activeRunID,
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusRunning,
+	})
+	fb.mu.Unlock()
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+
+	m = typeText(t, m, "follow up while running")
+	if strings.Contains(ansi.Strip(m.View()), "↵ Steer") {
+		t.Fatalf("composer must not advertise Steer when provider lacks SupportsActiveSteering")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
+		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
+	}
+
+	// Switching back from acp-local (approval-required) to claude (full-access) must switch provider BEFORE setting full-access.
+	fb.mu.Lock()
+	fb.mutationOrder = nil
+	fb.mu.Unlock()
+	m, cmd = m.applyModelPickerResult(modelPickerResult{
+		ProviderID:      "claude",
+		Model:           "claude-opus-5-5",
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		ProviderChanged: true,
+	})
+	m = runCmd(t, m, cmd)
+	if m.ActiveProjection().Thread.ProviderInstanceID != "claude" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeFullAccess {
+		t.Fatalf("expected provider=claude mode=full-access after switch back, got provider=%s mode=%s toast=%q",
+			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
+	}
+	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "switch:claude" || fb.mutationOrder[1] != "mode:full-access" {
+		t.Fatalf("expected provider switch before upgrading runtime mode, got order %v", fb.mutationOrder)
 	}
 }

@@ -680,3 +680,101 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected updated model/options on thread projection, got %+v", gotSel)
 	}
 }
+
+func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initCLITestRepo(t, repoDir)
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	// Start a thread via CLI, then seed serviceTier="default" as saved by the TUI picker.
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"init"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "Initial prompt",
+		"--project", repoDir,
+		"--provider", "mock",
+		"--model", "mock-model-1",
+		"--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	var startResp struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &startResp); err != nil {
+		t.Fatalf("unmarshal startResp: %v", err)
+	}
+
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
+		InstanceID: "mock",
+		Model:      "mock-model-1",
+		Options:    map[string]any{"effort": "medium", "serviceTier": "default"},
+	}); err != nil {
+		t.Fatalf("SetModelSelection: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	// thread send --fast must clear competing serviceTier="default" and set fastMode=true.
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast on"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "send", string(startResp.Thread.ID), "Enable fast",
+		"--fast", "--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread send --fast: %v", err)
+	}
+	var sendResp struct {
+		Projection domain.ThreadProjection `json:"projection"`
+	}
+	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
+		t.Fatalf("unmarshal sendResp: %v", err)
+	}
+	opts := sendResp.Projection.Thread.ModelSelection.Options
+	if opts["fastMode"] != true {
+		t.Fatalf("expected fastMode=true, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected competing serviceTier removed by --fast, got %+v", opts)
+	}
+
+	// Seed serviceTier="priority", then verify --fast=false clears it too.
+	a, err = app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open 2: %v", err)
+	}
+	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
+		InstanceID: "mock",
+		Model:      "mock-model-1",
+		Options:    map[string]any{"effort": "medium", "serviceTier": "priority"},
+	}); err != nil {
+		t.Fatalf("SetModelSelection 2: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast off"}, DelayPerStep: 5 * time.Millisecond})
+	out, _, err = runCLI(t, homeDir, adapters,
+		"thread", "send", string(startResp.Thread.ID), "Disable fast",
+		"--fast=false", "--wait", "--json",
+	)
+	if err != nil {
+		t.Fatalf("thread send --fast=false: %v", err)
+	}
+	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
+		t.Fatalf("unmarshal sendResp 2: %v", err)
+	}
+	opts = sendResp.Projection.Thread.ModelSelection.Options
+	if opts["fastMode"] != false {
+		t.Fatalf("expected fastMode=false, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected competing serviceTier removed by --fast=false, got %+v", opts)
+	}
+}
