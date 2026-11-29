@@ -237,19 +237,18 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	lock, summary, err := startEngine(ctx, eng, st, oc.sharedRead)
+	var wfOpts []workflow.RunnerOption
+	if oc.clock != nil {
+		wfOpts = append(wfOpts, workflow.WithClock(oc.clock))
+	}
+	wfRunner := workflow.NewRunner(st, NewOrchestratorAgentRunner(eng, cfg), wfOpts...)
+
+	lock, summary, err := startEngine(ctx, eng, st, wfRunner, oc.sharedRead)
 	if err != nil {
 		_ = eng.Close(context.Background())
 		_ = st.Close()
 		return nil, fmt.Errorf("app: %w", err)
 	}
-
-	agentRunner := NewOrchestratorAgentRunner(eng, cfg)
-	var wfOpts []workflow.RunnerOption
-	if oc.clock != nil {
-		wfOpts = append(wfOpts, workflow.WithClock(oc.clock))
-	}
-	wfRunner := workflow.NewRunner(st, agentRunner, wfOpts...)
 
 	a := &App{
 		cfg:         cfg,

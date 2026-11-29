@@ -10,6 +10,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 var ErrHomeInUse = errors.New("another xocode process is using this home")
@@ -67,17 +68,18 @@ func startEngine(
 	ctx context.Context,
 	eng *orchestrator.Engine,
 	st *store.Store,
+	workflows *workflow.Runner,
 	sharedRead bool,
 ) (*flock.Flock, orchestrator.RecoverySummary, error) {
 	if sharedRead {
-		summary, err := recoverUnownedHome(ctx, eng, st)
+		summary, err := recoverUnownedHome(ctx, eng, st, workflows)
 		return nil, summary, err
 	}
 	lock, err := claimDatabase(ctx, st.Path())
 	if err != nil {
 		return nil, orchestrator.RecoverySummary{}, err
 	}
-	if err := st.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+	if err := settleLeftovers(ctx, st, workflows); err != nil {
 		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
 	}
 	summary, err := eng.Start(ctx)
@@ -91,14 +93,22 @@ func recoverUnownedHome(
 	ctx context.Context,
 	eng *orchestrator.Engine,
 	st *store.Store,
+	workflows *workflow.Runner,
 ) (orchestrator.RecoverySummary, error) {
 	release, unowned, err := borrowDatabase(st.Path())
 	if err != nil || !unowned {
 		return orchestrator.RecoverySummary{}, err
 	}
-	if err := st.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+	if err := settleLeftovers(ctx, st, workflows); err != nil {
 		return orchestrator.RecoverySummary{}, errors.Join(err, release())
 	}
 	summary, err := eng.RecoverOnStartup(ctx)
 	return summary, errors.Join(err, release())
+}
+
+func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {
+	if err := st.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+		return err
+	}
+	return workflows.RecoverOnStartup(ctx)
 }

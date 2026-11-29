@@ -954,3 +954,129 @@ func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
 		t.Fatalf("reader: %v", err)
 	}
 }
+
+func TestWorkflowAgentStepsAreNotSentTwiceAfterACrash(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "crash")
+	initTestGitRepo(t, repoDir)
+	def, err := workflow.Parse([]byte(`
+name: review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    prompt: "Review the change"
+`), "review.yaml")
+	if err != nil {
+		t.Fatalf("parse workflow: %v", err)
+	}
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}})
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Looks good"}, WaitForSteer: true})
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+
+	paused, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+	if !errors.Is(err, workflow.ErrStepFailed) {
+		t.Fatalf("a failed agent run should pause the workflow, got %s: %v", paused.Status, err)
+	}
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := owner.Workflows().Resume(ctx, paused.ID)
+		finished <- err
+	}()
+	var running domain.ThreadProjection
+	for running.Thread.ID == "" {
+		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatalf("list threads: %v", err)
+		}
+		for _, shell := range shells {
+			proj, _, err := owner.Engine().GetThreadProjection(ctx, shell.ID)
+			if err != nil {
+				t.Fatalf("read thread: %v", err)
+			}
+			if slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+				return turn.Status == domain.ProviderTurnRunning
+			}) {
+				running = proj
+			}
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("the workflow ended before the second attempt was running: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the second attempt")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if prompts := len(adapter.StartCalls()); prompts != 2 {
+		t.Fatalf("retrying a failed agent step should send the prompt again, sent %d times", prompts)
+	}
+
+	crashedRun, _, err := owner.Store().Workflows().GetRun(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	crashedSteps, err := owner.Store().Workflows().ListSteps(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read steps: %v", err)
+	}
+	reader := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	if seen, _, err := reader.Workflows().GetRun(ctx, paused.ID); err != nil || seen.Run.Status != domain.WorkflowRunRunning {
+		t.Fatalf("reading while the owner works should leave the run alone: %s %v", seen.Run.Status, err)
+	}
+
+	if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: running.Thread.ID, Type: domain.CmdMessageDispatch},
+		Text:         "finish",
+		DispatchMode: domain.DispatchMode{Type: domain.DispatchSteerActive},
+		CreatedBy:    domain.ActorUser,
+	}); err != nil {
+		t.Fatalf("finish the running turn: %v", err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+	answered, _, err := owner.Workflows().GetRun(ctx, paused.ID)
+	if err != nil || !strings.Contains(answered.Steps[0].Output, "Looks good") {
+		t.Fatalf("second attempt should record the answer: %+v %v", answered.Steps, err)
+	}
+
+	if err := owner.Store().Workflows().UpsertRun(ctx, crashedRun); err != nil {
+		t.Fatalf("restore crashed run: %v", err)
+	}
+	for _, step := range crashedSteps {
+		if err := owner.Store().Workflows().UpsertStep(ctx, step); err != nil {
+			t.Fatalf("restore crashed step: %v", err)
+		}
+	}
+	if err := owner.Close(ctx); err != nil {
+		t.Fatalf("close owner: %v", err)
+	}
+
+	restarted := mock.New(mock.WithInstanceID("mock"))
+	lister := openRelayApp(t, ctx, homeDir, restarted, app.WithSharedRead())
+	if recovered, _, err := lister.Workflows().GetRun(ctx, paused.ID); err != nil || recovered.Run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("a run left running by a dead process should be paused: %s %v", recovered.Run.Status, err)
+	}
+	next := openRelayApp(t, ctx, homeDir, restarted)
+	resumed, err := next.Workflows().Resume(ctx, paused.ID)
+	if err != nil || resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("resume after the crash: %s %v", resumed.Status, err)
+	}
+	detail, _, err := next.Workflows().GetRun(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read resumed run: %v", err)
+	}
+	if prompts := len(restarted.StartCalls()); prompts != 0 || detail.Steps[0].Output != answered.Steps[0].Output {
+		t.Fatalf("resume should reuse the finished answer, sent the prompt %d more times and got %q", prompts, detail.Steps[0].Output)
+	}
+}
