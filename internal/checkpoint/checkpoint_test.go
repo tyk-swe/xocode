@@ -1049,3 +1049,203 @@ func TestCreateWorktreeExistingBranchAndSymlinkRepo(t *testing.T) {
 		t.Fatalf("RemoveWorktree via symlink: %v", err)
 	}
 }
+
+func TestWorkspaceGitInspectAndFourModeDiffs(t *testing.T) {
+	ctx := context.Background()
+
+	// Create a bare origin remote and local clone so origin/HEAD, upstream, ahead, and behind are real.
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	runTestGit(t, filepath.Dir(bareOrigin), "init", "--bare", "-b", "main", bareOrigin)
+
+	repo := initTestRepo(t)
+	runTestGit(t, repo, "remote", "add", "origin", bareOrigin)
+	runTestGit(t, repo, "push", "-u", "origin", "main")
+	runTestGit(t, repo, "remote", "set-head", "origin", "main")
+
+	rootCommit := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	// Create a second clone to push an upstream commit on main so main is behind origin/main later.
+	peerDir := filepath.Join(t.TempDir(), "peer")
+	runTestGit(t, filepath.Dir(peerDir), "clone", bareOrigin, peerDir)
+	runTestGit(t, peerDir, "config", "user.name", "Peer User")
+	runTestGit(t, peerDir, "config", "user.email", "peer@example.com")
+	writeTestFile(t, filepath.Join(peerDir, "upstream.txt"), "from upstream\n")
+	runTestGit(t, peerDir, "add", "upstream.txt")
+	runTestGit(t, peerDir, "commit", "-m", "upstream commit")
+	runTestGit(t, peerDir, "push", "origin", "main")
+
+	// Fetch upstream and add two local commits on main (2 ahead, 1 behind origin/main).
+	runTestGit(t, repo, "fetch", "origin")
+	writeTestFile(t, filepath.Join(repo, "local1.txt"), "local one\n")
+	runTestGit(t, repo, "add", "local1.txt")
+	runTestGit(t, repo, "commit", "-m", "local commit 1")
+	writeTestFile(t, filepath.Join(repo, "local2.txt"), "local two\n")
+	runTestGit(t, repo, "add", "local2.txt")
+	runTestGit(t, repo, "commit", "-m", "local commit 2")
+
+	// InspectWorkspaceGit on clean main with ahead/behind tracking.
+	cleanStatus, err := InspectWorkspaceGit(ctx, repo)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit(clean): %v", err)
+	}
+	if cleanStatus.Branch != "main" || cleanStatus.DetachedHEAD {
+		t.Fatalf("unexpected branch state: %+v", cleanStatus)
+	}
+	if cleanStatus.BaseBranch != "origin/main" {
+		t.Fatalf("BaseBranch = %q, want origin/main", cleanStatus.BaseBranch)
+	}
+	if cleanStatus.Upstream != "origin/main" || cleanStatus.Ahead != 2 || cleanStatus.Behind != 1 {
+		t.Fatalf("expected upstream origin/main ahead=2 behind=1, got %+v", cleanStatus)
+	}
+	if cleanStatus.IsWorktree {
+		t.Fatalf("expected main checkout IsWorktree=false")
+	}
+	if cleanStatus.UncommittedFiles != 0 || cleanStatus.Additions != 0 || cleanStatus.Deletions != 0 {
+		t.Fatalf("expected clean working tree counts, got %+v", cleanStatus)
+	}
+
+	// Create a feature branch off main and make two commits on it.
+	runTestGit(t, repo, "checkout", "-b", "feat/ux")
+	writeTestFile(t, filepath.Join(repo, "feature.txt"), "feat line 1\nfeat line 2\n")
+	runTestGit(t, repo, "add", "feature.txt")
+	runTestGit(t, repo, "commit", "-m", "feat: add feature file")
+	featCommit1 := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nline2\nfeat line 3\n")
+	runTestGit(t, repo, "add", "README.md")
+	runTestGit(t, repo, "commit", "-m", "feat: update readme")
+	featCommit2 := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	// ListBranches should list both local branches.
+	branches, err := ListBranches(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListBranches: %v", err)
+	}
+	if len(branches) != 2 || branches[0] != "feat/ux" {
+		t.Fatalf("unexpected branches: %+v", branches)
+	}
+
+	// RecentCommits with limit.
+	commits, err := RecentCommits(ctx, repo, 3)
+	if err != nil {
+		t.Fatalf("RecentCommits: %v", err)
+	}
+	if len(commits) != 3 {
+		t.Fatalf("expected 3 commits, got %d", len(commits))
+	}
+	if commits[0].SHA != featCommit2 || commits[0].Subject != "feat: update readme" || commits[0].Author != "Test User" || commits[0].CommittedAt.IsZero() {
+		t.Fatalf("unexpected newest commit: %+v", commits[0])
+	}
+	if commits[1].SHA != featCommit1 || commits[1].Subject != "feat: add feature file" {
+		t.Fatalf("unexpected second commit: %+v", commits[1])
+	}
+
+	// CommitDiff for normal commit and root commit.
+	headDiff, err := CommitDiff(ctx, repo, featCommit2)
+	if err != nil {
+		t.Fatalf("CommitDiff(head): %v", err)
+	}
+	if len(headDiff.Files) != 1 || headDiff.Files[0].Path != "README.md" || headDiff.TotalInsertions != 1 || !strings.Contains(headDiff.Patch, "+feat line 3") {
+		t.Fatalf("unexpected head CommitDiff: %+v", headDiff)
+	}
+
+	rootDiff, err := CommitDiff(ctx, repo, rootCommit)
+	if err != nil {
+		t.Fatalf("CommitDiff(root): %v", err)
+	}
+	if len(rootDiff.Files) != 2 || rootDiff.FromCommit != "" || rootDiff.ToCommit != rootCommit || !strings.Contains(rootDiff.Patch, "+hello") {
+		t.Fatalf("unexpected root CommitDiff: %+v", rootDiff)
+	}
+
+	// BranchDiff with explicit baseRef ("main") and auto-detected baseRef ("" -> origin/main).
+	branchVsMain, err := BranchDiff(ctx, repo, "main")
+	if err != nil {
+		t.Fatalf("BranchDiff(main): %v", err)
+	}
+	if len(branchVsMain.Files) != 2 || branchVsMain.TotalInsertions != 3 || !strings.Contains(branchVsMain.Patch, "+feat line 1") {
+		t.Fatalf("unexpected BranchDiff(main): %+v", branchVsMain)
+	}
+	branchAuto, err := BranchDiff(ctx, repo, "")
+	if err != nil {
+		t.Fatalf("BranchDiff(auto): %v", err)
+	}
+	// Since origin/main diverged at rootCommit, merge-base(origin/main, feat/ux) == rootCommit,
+	// so upstream.txt from origin/main MUST NOT appear in our branch diff!
+	if branchAuto.FromRef != "origin/main" || strings.Contains(branchAuto.Patch, "from upstream") {
+		t.Fatalf("expected BranchDiff(auto) to diff against merge-base without upstream noise: fromRef=%q files=%+v", branchAuto.FromRef, branchAuto.Files)
+	}
+	if len(branchAuto.Files) != 4 {
+		t.Fatalf("expected 4 files (local1, local2, feature, README) in BranchDiff(auto), got %+v", branchAuto.Files)
+	}
+
+	// Dirty working tree: staged + unstaged + deleted + untracked (plus ignored file).
+	writeTestFile(t, filepath.Join(repo, "staged_only.txt"), "staged line\n")
+	runTestGit(t, repo, "add", "staged_only.txt")
+	writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nchanged line\nfeat line 3\n")
+	if err := os.Remove(filepath.Join(repo, "local2.txt")); err != nil {
+		t.Fatalf("remove local2.txt: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "brand_new.txt"), "untracked a\nuntracked b\n")
+	writeTestFile(t, filepath.Join(repo, "skip.log"), "ignored\n")
+
+	// Snapshot .git/index bytes AND mtime before read-only inspection & uncommitted diff.
+	indexPath := filepath.Join(repo, ".git", "index")
+	beforeInfo, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("stat .git/index: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("read .git/index: %v", err)
+	}
+
+	uncommitted, err := UncommittedDiff(ctx, repo)
+	if err != nil {
+		t.Fatalf("UncommittedDiff: %v", err)
+	}
+	if len(uncommitted.Files) != 4 {
+		t.Fatalf("expected 4 uncommitted files (README.md, brand_new.txt, local2.txt, staged_only.txt), got %+v", uncommitted.Files)
+	}
+	if uncommitted.TotalInsertions != 4 || uncommitted.TotalDeletions != 2 {
+		t.Fatalf("unexpected uncommitted totals: +%d -%d (files=%+v)", uncommitted.TotalInsertions, uncommitted.TotalDeletions, uncommitted.Files)
+	}
+	if !strings.Contains(uncommitted.Patch, "+untracked a") || !strings.Contains(uncommitted.Patch, "+staged line") || strings.Contains(uncommitted.Patch, "skip.log") {
+		t.Fatalf("unexpected uncommitted patch:\n%s", uncommitted.Patch)
+	}
+
+	dirtyStatus, err := InspectWorkspaceGit(ctx, repo)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit(dirty): %v", err)
+	}
+	if dirtyStatus.UncommittedFiles != 4 || dirtyStatus.Additions != 4 || dirtyStatus.Deletions != 2 {
+		t.Fatalf("unexpected dirty WorkspaceGitStatus: %+v", dirtyStatus)
+	}
+
+	afterInfo, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("stat .git/index after: %v", err)
+	}
+	afterBytes, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("read .git/index after: %v", err)
+	}
+	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf(".git/index mtime changed: before=%v after=%v", beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf(".git/index contents were mutated by UncommittedDiff/InspectWorkspaceGit")
+	}
+
+	// Linked worktree + detached HEAD inspection.
+	wtPath := filepath.Join(t.TempDir(), "linked-wt")
+	if _, err := CreateWorktree(ctx, repo, "", "", wtPath); err != nil {
+		t.Fatalf("CreateWorktree detached: %v", err)
+	}
+	wtStatus, err := InspectWorkspaceGit(ctx, wtPath)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit(worktree): %v", err)
+	}
+	if !wtStatus.IsWorktree || !wtStatus.DetachedHEAD || wtStatus.Branch != "" {
+		t.Fatalf("expected linked detached worktree status, got %+v", wtStatus)
+	}
+}

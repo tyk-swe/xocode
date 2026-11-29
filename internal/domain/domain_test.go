@@ -169,3 +169,93 @@ func TestBuildThreadShellAndProjectionRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected decoded projection: %+v", decoded)
 	}
 }
+
+func TestThreadShellStatusPillPriorityAndUnseenState(t *testing.T) {
+	baseTime := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	tid := NewThreadID()
+	pid := NewProjectID()
+
+	makeProj := func() ThreadProjection {
+		return ThreadProjection{
+			Thread: AppThread{
+				ID:                 tid,
+				ProjectID:          pid,
+				Title:              "Status Pill Test",
+				ProviderInstanceID: DefaultInstanceIDForDriver(DriverClaude),
+				RuntimeMode:        RuntimeModeApprovalRequired,
+				InteractionMode:    InteractionModePlan,
+				Lineage:            ThreadLineage{RootThreadID: tid},
+				CreatedAt:          baseTime,
+				UpdatedAt:          baseTime,
+			},
+			UpdatedAt: baseTime,
+		}
+	}
+
+	// Priority 6: Done (unseen completion)
+	doneAt := baseTime.Add(10 * time.Second)
+	proj := makeProj()
+	proj.Runs = []Run{{ID: NewRunID(), ThreadID: tid, Ordinal: 1, Status: RunStatusCompleted, RequestedAt: baseTime, CompletedAt: &doneAt}}
+	shell := BuildThreadShell(proj)
+	if !shell.HasUnseenCompletion || shell.HasUnseenFailure {
+		t.Fatalf("expected unseen completion only, got completion=%v failure=%v", shell.HasUnseenCompletion, shell.HasUnseenFailure)
+	}
+	if shell.StatusPill() != StatusPillDone {
+		t.Fatalf("expected StatusPillDone, got %q", shell.StatusPill())
+	}
+	if shell.UsesIsolatedWorktree || shell.IsIsolatedWorktree() {
+		t.Fatalf("expected shared checkout to report UsesIsolatedWorktree=false")
+	}
+
+	// Marking read at or after completion clears Done pill.
+	proj.Thread.LastReadAt = &doneAt
+	shell = BuildThreadShell(proj)
+	if shell.HasUnseenCompletion || shell.StatusPill() != StatusPillNone {
+		t.Fatalf("expected read thread to clear Done pill, got unseen=%v pill=%q", shell.HasUnseenCompletion, shell.StatusPill())
+	}
+
+	// Priority 5: Plan Ready beats Done.
+	proj.Thread.LastReadAt = nil
+	proj.Plans = []PlanArtifact{{ID: NewPlanID(), ThreadID: tid, Kind: PlanKindProposedPlan, Status: PlanStatusActive, Markdown: "# Plan"}}
+	shell = BuildThreadShell(proj)
+	if shell.StatusPill() != StatusPillPlanReady {
+		t.Fatalf("expected StatusPillPlanReady, got %q", shell.StatusPill())
+	}
+
+	// Priority 4: Failed beats Plan Ready.
+	failAt := baseTime.Add(20 * time.Second)
+	proj.Runs = append(proj.Runs, Run{ID: NewRunID(), ThreadID: tid, Ordinal: 2, Status: RunStatusFailed, RequestedAt: failAt, CompletedAt: &failAt})
+	shell = BuildThreadShell(proj)
+	if !shell.HasUnseenFailure || shell.StatusPill() != StatusPillFailed {
+		t.Fatalf("expected StatusPillFailed, got failure=%v pill=%q", shell.HasUnseenFailure, shell.StatusPill())
+	}
+
+	// Priority 3: Working beats Failed.
+	proj.Runs = append(proj.Runs, Run{ID: NewRunID(), ThreadID: tid, Ordinal: 3, Status: RunStatusRunning, RequestedAt: baseTime.Add(30 * time.Second)})
+	shell = BuildThreadShell(proj)
+	if shell.StatusPill() != StatusPillWorking {
+		t.Fatalf("expected StatusPillWorking, got %q", shell.StatusPill())
+	}
+
+	// Priority 2: Input beats Working.
+	proj.RuntimeRequests = []RuntimeRequest{
+		{ID: NewRuntimeRequestID(), ThreadID: tid, Kind: RequestKindUserInput, Status: RuntimeRequestPending, Prompt: "Choose target?", CreatedAt: baseTime.Add(31 * time.Second)},
+	}
+	shell = BuildThreadShell(proj)
+	if shell.StatusPill() != StatusPillInput {
+		t.Fatalf("expected StatusPillInput, got %q", shell.StatusPill())
+	}
+
+	// Priority 1: Approval beats Input even when Input appears earlier in slice.
+	proj.RuntimeRequests = append(proj.RuntimeRequests, RuntimeRequest{
+		ID: NewRuntimeRequestID(), ThreadID: tid, Kind: RequestKindCommand, Status: RuntimeRequestPending, Prompt: "Run rm?", CreatedAt: baseTime.Add(32 * time.Second),
+	})
+	proj.Thread.WorktreePath = "/tmp/wt-1"
+	shell = BuildThreadShell(proj)
+	if shell.StatusPill() != StatusPillApproval {
+		t.Fatalf("expected StatusPillApproval to outrank Input, got %q", shell.StatusPill())
+	}
+	if !shell.UsesIsolatedWorktree || !shell.IsIsolatedWorktree() {
+		t.Fatalf("expected worktree thread to report UsesIsolatedWorktree=true")
+	}
+}

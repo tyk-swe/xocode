@@ -1003,6 +1003,10 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	if eff.Request.ScopeID != nil && *eff.Request.ScopeID != "" {
 		scopeID = *eff.Request.ScopeID
 	}
+	restoredRef := domain.CheckpointRef("")
+	if eff.Request.RestoreFiles {
+		restoredRef = targetCP.Ref
+	}
 	_, err = w.engine.Dispatch(ctx, domain.CheckpointRollbackCompleteCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.CommandID(fmt.Sprintf("cmd_rb_done_%s", eff.ID)),
@@ -1012,7 +1016,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		RequestID:    reqID,
 		ScopeID:      scopeID,
 		CheckpointID: targetCP.ID,
-		RestoredRef:  targetCP.Ref,
+		RestoredRef:  restoredRef,
 	})
 	return err
 }

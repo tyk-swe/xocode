@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // ThreadProjection is the materialized read-model of an AppThread and all its associated records.
 type ThreadProjection struct {
@@ -55,6 +58,18 @@ type LatestVisibleMessageSummary struct {
 	UpdatedAt time.Time   `json:"updatedAt"`
 }
 
+type ThreadStatusPill string
+
+const (
+	StatusPillNone      ThreadStatusPill = ""
+	StatusPillApproval  ThreadStatusPill = "Approval"
+	StatusPillInput     ThreadStatusPill = "Input"
+	StatusPillWorking   ThreadStatusPill = "Working"
+	StatusPillFailed    ThreadStatusPill = "Failed"
+	StatusPillPlanReady ThreadStatusPill = "Plan Ready"
+	StatusPillDone      ThreadStatusPill = "Done"
+)
+
 // ThreadShell is the lightweight projection summary rendered in sidebars and CLI list output.
 type ThreadShell struct {
 	ID                     ThreadID                      `json:"id"`
@@ -66,6 +81,7 @@ type ThreadShell struct {
 	InteractionMode        InteractionMode               `json:"interactionMode"`
 	Branch                 string                        `json:"branch,omitempty"`
 	WorktreePath           string                        `json:"worktreePath,omitempty"`
+	UsesIsolatedWorktree   bool                          `json:"usesIsolatedWorktree,omitempty"`
 	Lineage                ThreadLineage                 `json:"lineage"`
 	ForkedFrom             *ThreadForkOrigin             `json:"forkedFrom,omitempty"`
 	WorkflowOrigin         *ThreadWorkflowOrigin         `json:"workflowOrigin,omitempty"`
@@ -79,6 +95,13 @@ type ThreadShell struct {
 	PendingRuntimeRequest  *PendingRuntimeRequestSummary `json:"pendingRuntimeRequest,omitempty"`
 	LatestVisibleMessage   *LatestVisibleMessageSummary  `json:"latestVisibleMessage,omitempty"`
 	HasActionablePlan      bool                          `json:"hasActionablePlan"`
+	HasUnseenCompletion    bool                          `json:"hasUnseenCompletion,omitempty"`
+	HasUnseenFailure       bool                          `json:"hasUnseenFailure,omitempty"`
+	Pinned                 bool                          `json:"pinned,omitempty"`
+	PinnedAt               *time.Time                    `json:"pinnedAt,omitempty"`
+	Settled                bool                          `json:"settled,omitempty"`
+	SettledAt              *time.Time                    `json:"settledAt,omitempty"`
+	LastReadAt             *time.Time                    `json:"lastReadAt,omitempty"`
 	ItemCount              int                           `json:"itemCount"`
 	CheckpointCount        int                           `json:"checkpointCount"`
 	SubagentCount          int                           `json:"subagentCount"`
@@ -86,6 +109,49 @@ type ThreadShell struct {
 	UpdatedAt              time.Time                     `json:"updatedAt"`
 	ArchivedAt             *time.Time                    `json:"archivedAt,omitempty"`
 	DeletedAt              *time.Time                    `json:"deletedAt,omitempty"`
+}
+
+func (s ThreadShell) IsIsolatedWorktree() bool {
+	return s.UsesIsolatedWorktree || strings.TrimSpace(s.WorktreePath) != ""
+}
+
+func (s ThreadShell) StatusPill() ThreadStatusPill {
+	if s.PendingRuntimeRequest != nil {
+		if s.PendingRuntimeRequest.Kind == RequestKindUserInput {
+			return StatusPillInput
+		}
+		return StatusPillApproval
+	}
+	if s.ActiveRunID != nil ||
+		s.Status == ShellStatusPreparing ||
+		s.Status == ShellStatusStarting ||
+		s.Status == ShellStatusRunning ||
+		s.Status == ShellStatusWaiting {
+		return StatusPillWorking
+	}
+	if s.HasUnseenFailure {
+		return StatusPillFailed
+	}
+	if s.InteractionMode == InteractionModePlan && s.ActiveRunID == nil && s.HasActionablePlan {
+		return StatusPillPlanReady
+	}
+	if s.HasUnseenCompletion {
+		return StatusPillDone
+	}
+	return StatusPillNone
+}
+
+func runFinishedAt(r *Run, fallback time.Time) time.Time {
+	if r.CompletedAt != nil && !r.CompletedAt.IsZero() {
+		return *r.CompletedAt
+	}
+	if r.StartedAt != nil && !r.StartedAt.IsZero() {
+		return *r.StartedAt
+	}
+	if !r.RequestedAt.IsZero() {
+		return r.RequestedAt
+	}
+	return fallback
 }
 
 // BuildThreadShell derives a ThreadShell summary from a full ThreadProjection.
@@ -100,11 +166,17 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		InteractionMode:        p.Thread.InteractionMode,
 		Branch:                 p.Thread.Branch,
 		WorktreePath:           p.Thread.WorktreePath,
+		UsesIsolatedWorktree:   p.Thread.IsIsolatedWorktree(),
 		Lineage:                p.Thread.Lineage,
 		ForkedFrom:             p.Thread.ForkedFrom,
 		WorkflowOrigin:         p.Thread.WorkflowOrigin,
 		ActiveProviderThreadID: p.Thread.ActiveProviderThreadID,
 		Status:                 ShellStatusIdle,
+		Pinned:                 p.Thread.PinnedAt != nil,
+		PinnedAt:               p.Thread.PinnedAt,
+		Settled:                p.Thread.SettledAt != nil,
+		SettledAt:              p.Thread.SettledAt,
+		LastReadAt:             p.Thread.LastReadAt,
 		ItemCount:              len(p.TurnItems),
 		CheckpointCount:        len(p.Checkpoints),
 		SubagentCount:          len(p.Subagents),
@@ -115,10 +187,16 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 	}
 
 	var latestRun *Run
+	var latestFinishedRun *Run
 	for i := range p.Runs {
 		r := &p.Runs[i]
 		if latestRun == nil || r.Ordinal > latestRun.Ordinal {
 			latestRun = r
+		}
+		if r.Status == RunStatusCompleted || r.Status == RunStatusFailed {
+			if latestFinishedRun == nil || r.Ordinal > latestFinishedRun.Ordinal {
+				latestFinishedRun = r
+			}
 		}
 		if IsRunActive(r.Status) {
 			id := r.ID
@@ -136,17 +214,33 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 			shell.Status = ShellThreadStatus(latestRun.Status)
 		}
 	}
+	if latestFinishedRun != nil {
+		finishedAt := runFinishedAt(latestFinishedRun, p.UpdatedAt)
+		unseen := p.Thread.LastReadAt == nil || finishedAt.After(*p.Thread.LastReadAt)
+		if unseen {
+			if latestFinishedRun.Status == RunStatusFailed {
+				shell.HasUnseenFailure = true
+			} else if latestFinishedRun.Status == RunStatusCompleted && shell.ActiveRunID == nil {
+				shell.HasUnseenCompletion = true
+			}
+		}
+	}
 
 	for i := range p.RuntimeRequests {
 		req := &p.RuntimeRequests[i]
-		if req.Status == RuntimeRequestPending {
+		if req.Status != RuntimeRequestPending {
+			continue
+		}
+		if shell.PendingRuntimeRequest == nil || (shell.PendingRuntimeRequest.Kind == RequestKindUserInput && req.Kind != RequestKindUserInput) {
 			shell.PendingRuntimeRequest = &PendingRuntimeRequestSummary{
 				ID:        req.ID,
 				Kind:      req.Kind,
 				Prompt:    req.Prompt,
 				CreatedAt: req.CreatedAt,
 			}
-			break
+			if req.Kind != RequestKindUserInput {
+				break
+			}
 		}
 	}
 
