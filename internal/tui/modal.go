@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -990,130 +989,6 @@ func (d deleteConfirmModal) View(maxWidth, maxHeight int) string {
 		truncateString(d.theme.OptionDanger.Render("[Enter / y] Delete")+"  "+d.theme.OptionNormal.Render("[Esc / n] Cancel"), innerW),
 	}
 	rendered := d.theme.ModalBox.Padding(0, 1).Width(max(boxW, 18)).Render(strings.Join(lines, "\n"))
-	return clampRenderedBox(rendered, maxWidth, maxHeight)
-}
-
-type helpModal struct {
-	theme    Theme
-	viewport viewport.Model
-	width    int
-	height   int
-}
-
-func newHelpModal(theme Theme) helpModal {
-	vp := viewport.New(viewport.WithWidth(60), viewport.WithHeight(16))
-	vp.MouseWheelEnabled = true
-	return helpModal{
-		theme:    theme,
-		viewport: vp,
-	}
-}
-
-func (h *helpModal) Open(maxWidth, maxHeight int) {
-	h.Resize(maxWidth, maxHeight)
-	h.viewport.GotoTop()
-}
-
-func (h *helpModal) Resize(maxWidth, maxHeight int) {
-	boxW := min(max(maxWidth-4, 36), 78)
-	if boxW > maxWidth {
-		boxW = max(maxWidth, 20)
-	}
-	boxH := min(max(maxHeight-2, 8), 32)
-	if boxH > maxHeight {
-		boxH = max(maxHeight, 6)
-	}
-	h.width = boxW
-	h.height = boxH
-
-	innerW := max(boxW-6, 18)
-	vpH := max(boxH-6, 3)
-	h.viewport.SetWidth(innerW)
-	h.viewport.SetHeight(vpH)
-	h.viewport.SetContent(h.buildContent(innerW))
-}
-
-func (h *helpModal) Update(msg tea.KeyPressMsg) (closed bool, cmd tea.Cmd) {
-	switch msg.String() {
-	case "esc", "?", "q", "enter":
-		return true, nil
-	case "g":
-		h.viewport.GotoTop()
-		return false, nil
-	case "G":
-		h.viewport.GotoBottom()
-		return false, nil
-	}
-	h.viewport, cmd = h.viewport.Update(msg)
-	return false, cmd
-}
-
-func (h helpModal) buildContent(innerW int) string {
-	row := func(keys, desc string) string {
-		left := fmt.Sprintf("  %-20s ", keys)
-		rem := max(innerW-visualWidth(left), 8)
-		return h.theme.Bold.Render(left) + h.theme.Muted.Render(truncateString(desc, rem))
-	}
-
-	lines := []string{
-		h.theme.SectionHeader.Render("Navigation & Layout"),
-		row("Ctrl+K / Ctrl+P", "Command palette (fuzzy jump)"),
-		row("Ctrl+N", "Instant new draft thread"),
-		row("Ctrl+Shift+N", "Full New Thread modal (branch, base ref)"),
-		row("Ctrl+B", "Open or close the searchable inbox"),
-		row("Ctrl+D", "Open or close workspace changes"),
-		row("Tab / Shift+Tab", "Cycle pane focus (outside composer)"),
-		row("F6 / Shift+F6", "Cycle pane focus from anywhere"),
-		row("Ctrl+E", "Expand / collapse work groups & tools"),
-		row("Ctrl+A", "Focus pending approval / question"),
-		row("?", "Toggle this scrollable help overlay"),
-		row("Ctrl+C / Ctrl+Q", "Interrupt active run / Quit"),
-		"",
-		h.theme.SectionHeader.Render("Composer & Runtime"),
-		row("Shift+Tab", "Toggle Plan mode (default <-> plan)"),
-		row("Ctrl+O / Alt+M", "Open unified Model / Provider / Permissions picker"),
-		row("Alt+E / Alt+A", "Open picker straight to Effort / Permissions"),
-		row("Alt+W", "Toggle Local vs New Worktree (draft mode)"),
-		row("Alt+Enter / Ctrl+Enter", "Send alternate follow-up (Steer <-> Queue)"),
-		row("Ctrl+J", "Insert newline"),
-		row("Up / Down (empty)", "Recall previous sent prompts"),
-		row("Ctrl+S", "Stash or restore composer draft"),
-		row("Alt+S / Ctrl+Shift+Enter", "Promote oldest queued run to steer"),
-		row("Alt+Up / Alt+X", "Edit or cancel latest queued run"),
-		"",
-		h.theme.SectionHeader.Render("Inbox"),
-		row("p / s / u (Ctrl+Z)", "Pin / Settle / Undo (5s)"),
-		row("r / d / a / A", "Rename / Delete (confirm) / Archive / Show archived"),
-		row("g / n / N / /", "Inbox vs Projects / Draft / Modal / Filter"),
-		"",
-		h.theme.SectionHeader.Render("Transcript and context"),
-		row("n / p / j / k + Enter", "Select and toggle work group or open turn diff"),
-		row("1 / 2 / 3 (plan)", "Implement Plan / Worktree / Refine Plan"),
-		row("1–4 (context)", "Changes / Context / Subagents / Workflows"),
-		row("s / [ / ] (Diff)", "Switch Diff source (Turn / Uncommitted / Branch / Commits)"),
-		row("z / r (Diff)", "Maximize Diff / Edit from here rollback modal"),
-		"",
-		h.theme.SectionHeader.Render("Slash Commands"),
-	}
-	for _, spec := range slashCatalog {
-		lines = append(lines, row(spec.usage, spec.desc))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func (h helpModal) View(maxWidth, maxHeight int) string {
-	h.Resize(maxWidth, maxHeight)
-	innerW := max(h.width-6, 18)
-
-	scrollPct := fmt.Sprintf("%d%%", int(h.viewport.ScrollPercent()*100))
-	header := alignLeftRight(
-		h.theme.ModalTitle.Render("XOCODE SHORTCUTS & SLASH COMMANDS"),
-		h.theme.Subtle.Render(scrollPct),
-		innerW,
-	)
-	footer := h.theme.Subtle.Render(truncateString("↑/↓/PgUp/PgDn scroll · Esc or ? close", innerW))
-	body := strings.Join([]string{header, "", h.viewport.View(), "", footer}, "\n")
-	rendered := h.theme.ModalBox.Padding(0, 1).Width(max(h.width, 18)).Render(body)
 	return clampRenderedBox(rendered, maxWidth, maxHeight)
 }
 

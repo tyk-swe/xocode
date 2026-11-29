@@ -1070,6 +1070,18 @@ func screen(m Model) string {
 	return ansi.Strip(m.render())
 }
 
+func clickOn(t *testing.T, m Model, label string) Model {
+	t.Helper()
+	for y, line := range strings.Split(screen(m), "\n") {
+		if x := strings.Index(line, label); x >= 0 {
+			next, cmd := m.Update(tea.MouseClickMsg{X: ansi.StringWidth(line[:x]), Y: y, Button: tea.MouseLeft})
+			return runCmd(t, next.(Model), cmd)
+		}
+	}
+	t.Fatalf("%q is not on screen:\n%s", label, screen(m))
+	return m
+}
+
 func typeText(t *testing.T, m Model, s string) Model {
 	t.Helper()
 	for _, r := range s {
@@ -1329,12 +1341,12 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = typeText(t, m, "/help")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayHelp || !strings.Contains(screen(m), "XOCODE SHORTCUTS") {
-		t.Fatalf("expected OverlayHelp rendered")
+	if !strings.Contains(screen(m), helpIntro) {
+		t.Fatalf("expected the help dialog, got:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
-	if m.Overlay() != OverlayNone {
-		t.Fatalf("expected OverlayHelp closed on Esc")
+	if strings.Contains(screen(m), helpIntro) {
+		t.Fatalf("expected help closed on Esc")
 	}
 
 	// /fork creates and switches to forked thread
@@ -1540,16 +1552,16 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 
 	// Command Palette (Ctrl+K): fuzzy filter to thr_2 ("SQLite") and jump.
 	m = sendKey(t, m, press('k', tea.ModCtrl))
-	if m.Overlay() != OverlayPalette {
-		t.Fatalf("expected OverlayPalette, got %v", m.Overlay())
+	if !strings.Contains(screen(m), "Suggested") {
+		t.Fatalf("expected the commands dialog, got:\n%s", screen(m))
 	}
 	m = typeText(t, m, "SQLite")
 	if !strings.Contains(screen(m), "Fix SQLite WAL lock") {
 		t.Errorf("expected palette fuzzy filter to match Fix SQLite WAL lock")
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.Overlay() != OverlayNone {
-		t.Fatalf("expected palette closed after Enter")
+	if strings.Contains(screen(m), "esc") && strings.Contains(screen(m), "Commands") {
+		t.Fatalf("expected the commands dialog closed after Enter")
 	}
 	if m.ActiveThreadID() != "thr_2" {
 		t.Fatalf("expected palette jump to thr_2, got %q", m.ActiveThreadID())
@@ -1592,6 +1604,47 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 	}
 }
 
+func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	search := func() {
+		m = sendKey(t, m, press('p', tea.ModCtrl))
+		m = typeText(t, m, "rename thread")
+	}
+
+	search()
+	m = clickOn(t, m, "Rename thread")
+	if m.Overlay() != OverlayRenameThread {
+		t.Fatalf("clicking a command must run it, got:\n%s", screen(m))
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	for name, dismiss := range map[string]tea.Msg{
+		"ctrl+c":                 press('c', tea.ModCtrl),
+		"a click outside":        tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft},
+		"a click on the esc tag": nil,
+	} {
+		search()
+		if dismiss == nil {
+			m = clickOn(t, m, "esc")
+		} else {
+			next, cmd := m.Update(dismiss)
+			m = runCmd(t, next.(Model), cmd)
+		}
+		if strings.Contains(screen(m), "Rename thread") || m.Overlay() != OverlayNone || m.ActiveThreadID() != "thr_1" {
+			t.Fatalf("%s must only close the dialog, got:\n%s", name, screen(m))
+		}
+	}
+
+	m = sendKey(t, m, press('n', tea.ModCtrl))
+	search()
+	if strings.Contains(screen(m), "Rename thread") {
+		t.Fatalf("a draft has no thread to rename, got:\n%s", screen(m))
+	}
+}
+
 func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 140, 36)
@@ -1615,6 +1668,8 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 		t.Fatalf("expected the pasted draft to be sent unchanged, got %+v", fb.sentMessages)
 	}
 }
+
+const helpIntro = "Press ctrl+p to search every command"
 
 func assertStrictFrameBounds(t *testing.T, label, view string, width, height int) {
 	t.Helper()
@@ -2272,8 +2327,8 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 		// ? opens scrollable Help overlay from empty Composer, Sidebar, Timeline, Inspector.
 		m.setFocus(FocusComposer)
 		m = sendKey(t, m, typed('?'))
-		if m.Overlay() != OverlayHelp {
-			t.Fatalf("expected ? to open OverlayHelp from empty composer")
+		if !strings.Contains(screen(m), "Help") || !strings.Contains(screen(m), "Press ctrl+p") {
+			t.Fatalf("expected ? to open help from an empty composer, got:\n%s", screen(m))
 		}
 		assertStrictFrameBounds(t, fmt.Sprintf("help-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 		m = sendKey(t, m, press(tea.KeyDown))

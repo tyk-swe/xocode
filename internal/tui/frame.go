@@ -8,6 +8,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"charm.land/lipgloss/v2"
+
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 const (
@@ -31,9 +33,6 @@ func (m *Model) handleResize(width, height int) {
 		}
 	}
 	m.width, m.height = w, max(height, 10)
-	if m.overlay == OverlayHelp {
-		m.helpModal.Resize(m.width, m.height)
-	}
 	m.recalculateLayout()
 }
 
@@ -180,32 +179,37 @@ func (m Model) render() string {
 		m.inspectorRect.draw(buf, m.inspector.View(), m.theme.Surface)
 	}
 	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
-	if m.toastText != "" {
-		paneRect{w: w, h: 1}.draw(buf, m.renderToastBar(w), nil)
-	}
 	if m.showSidebar {
 		m.sidebarRect.draw(buf, m.sidebar.View(), m.theme.SurfaceAlt)
 	}
-	var dialog string
+	var overlay string
 	switch m.overlay {
-	case OverlayPalette:
-		dialog = m.palette.View(w, h)
 	case OverlayNewThread:
-		dialog = m.newModal.View(w, h)
+		overlay = m.newModal.View(w, h)
 	case OverlayModelPicker:
-		dialog = m.modelPicker.View(w, h)
-	case OverlayHelp:
-		dialog = m.helpModal.View(w, h)
+		overlay = m.modelPicker.View(w, h)
 	case OverlayRollbackConfirm:
-		dialog = m.rollback.View(w, h)
+		overlay = m.rollback.View(w, h)
 	case OverlayRenameThread:
-		dialog = m.renameModal.View(w, h)
+		overlay = m.renameModal.View(w, h)
 	case OverlayDeleteConfirm:
-		dialog = m.deleteModal.View(w, h)
-	}
-	if dialog != "" {
-		centeredRect(lipgloss.Width(dialog), lipgloss.Height(dialog), w, h).draw(buf, dialog, m.theme.SurfaceAlt)
+		overlay = m.deleteModal.View(w, h)
 	}
 	paintBackground(buf, buf.Bounds(), m.theme.Bg)
+	if overlay != "" || len(m.dialogs) > 0 {
+		ui.Dim(buf, buf.Bounds(), m.theme.Palette.Text)
+	}
+	if overlay != "" {
+		centeredRect(lipgloss.Width(overlay), lipgloss.Height(overlay), w, h).draw(buf, overlay, m.theme.SurfaceAlt)
+	}
+	if len(m.dialogs) > 0 {
+		panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())
+		area := panel.Area
+		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, panel.Content, m.theme.Palette.Panel)
+	}
+	if m.toastText != "" {
+		toast := paneRect{w: w, h: 1}
+		toast.draw(buf, m.renderToastBar(w), m.theme.Bg)
+	}
 	return buf.Render()
 }

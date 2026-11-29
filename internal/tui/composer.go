@@ -13,43 +13,13 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 type SlashCommand struct {
 	Name string
 	Args []string
 	Raw  string
-}
-
-type slashSpec struct {
-	name      string
-	usage     string
-	desc      string
-	needsArgs bool
-}
-
-var slashCatalog = []slashSpec{
-	{name: "model", usage: "/model [model-id]", desc: "Open model picker or switch model"},
-	{name: "plan", usage: "/plan", desc: "Toggle Plan mode (default <-> plan)"},
-	{name: "effort", usage: "/effort [level]", desc: "Open effort picker or set reasoning effort"},
-	{name: "fast", usage: "/fast [on|off]", desc: "Toggle fast mode"},
-	{name: "mode", usage: "/mode [runtime|plan|default]", desc: "Open permissions picker or switch mode"},
-	{name: "provider", usage: "/provider [instance] [model]", desc: "Open provider picker or switch provider"},
-	{name: "fork", usage: "/fork [title]", desc: "Fork active thread from latest stable point"},
-	{name: "rollback", usage: "/rollback [checkpoint]", desc: "Open Edit from here rollback modal"},
-	{name: "diff", usage: "/diff [checkpoint]", desc: "Open right Diff panel"},
-	{name: "worktree", usage: "/worktree [branch]", desc: "Toggle worktree (draft) or open worktree modal"},
-	{name: "rename", usage: "/rename [title]", desc: "Rename active thread"},
-	{name: "pin", usage: "/pin", desc: "Pin or unpin active thread"},
-	{name: "settle", usage: "/settle", desc: "Settle or reactivate active thread"},
-	{name: "stop", usage: "/stop [reason]", desc: "Interrupt active run or stop thread"},
-	{name: "steer", usage: "/steer <instruction>", desc: "Steer the currently running turn", needsArgs: true},
-	{name: "queue", usage: "/queue <message>", desc: "Queue a follow-up message after active run", needsArgs: true},
-	{name: "workflow", usage: "/workflow [resume|list]", desc: "Open Workflows or resume workflow"},
-	{name: "new", usage: "/new [title]", desc: "Start a new draft thread"},
-	{name: "new-modal", usage: "/new-modal [title]", desc: "Open full New Thread configuration modal"},
-	{name: "help", usage: "/help", desc: "Show scrollable shortcuts and slash commands"},
-	{name: "quit", usage: "/quit", desc: "Exit xocode"},
 }
 
 func ParseSlashCommand(input string) (SlashCommand, bool) {
@@ -74,23 +44,20 @@ func ParseSlashCommand(input string) (SlashCommand, bool) {
 	}, true
 }
 
-func matchingSlashSpecs(input string) []slashSpec {
+func matchingSlashSpecs(input string) []keymap.Command {
 	trimmed := strings.TrimSpace(input)
 	if !strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, " \t\n") {
 		return nil
 	}
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-	exact := make([]slashSpec, 0, 1)
-	rest := make([]slashSpec, 0, len(slashCatalog))
-	for _, spec := range slashCatalog {
-		if prefix == "" {
-			rest = append(rest, spec)
-			continue
-		}
-		if spec.name == prefix {
-			exact = append(exact, spec)
-		} else if strings.HasPrefix(spec.name, prefix) {
-			rest = append(rest, spec)
+	var exact, rest []keymap.Command
+	for _, command := range keymap.Commands() {
+		switch {
+		case command.Slash == "":
+		case command.Slash == prefix:
+			exact = append(exact, command)
+		case strings.HasPrefix(command.Slash, prefix):
+			rest = append(rest, command)
 		}
 	}
 	return append(exact, rest...)
@@ -137,7 +104,7 @@ type composerModel struct {
 	// Interactive popup state (/ commands and @ file mentions)
 	popupKind      composerPopupKind
 	popupCursor    int
-	slashMatches   []slashSpec
+	slashMatches   []keymap.Command
 	mentionMatches []string
 	mentionStart   int
 	mentionDismiss string
@@ -384,13 +351,13 @@ func (c *composerModel) CompletePopup(executeIfReady bool) (completedText string
 			return "", false
 		}
 		spec := c.slashMatches[clampInt(c.popupCursor, 0, len(c.slashMatches)-1)]
-		if executeIfReady && !spec.needsArgs {
-			cmdText := "/" + spec.name
+		if executeIfReady && !spec.NeedsArgs {
+			cmdText := "/" + spec.Slash
 			c.Reset()
 			return cmdText, true
 		}
-		next := "/" + spec.name
-		if spec.needsArgs {
+		next := "/" + spec.Slash
+		if spec.NeedsArgs {
 			next += " "
 		}
 		c.SetValue(next)
@@ -479,8 +446,8 @@ func (c composerModel) PopupView(width, height int) string {
 		title, hint = "COMMANDS", "↑↓ select · Tab complete · Enter run"
 		for i := start; i < end; i++ {
 			spec := c.slashMatches[i]
-			left := spec.usage
-			right := spec.desc
+			left := spec.Usage()
+			right := spec.Title
 			line := alignLeftRight(left, right, innerW)
 			if i == c.popupCursor {
 				rows = append(rows, c.theme.PaletteSelected.Padding(0, 0).Render(padRightVisual(truncateString(line, innerW), innerW)))
@@ -785,4 +752,36 @@ func matchWorkspaceFiles(files []string, query string, limit int) []string {
 		out[i] = matches[i].path
 	}
 	return out
+}
+
+func fuzzyScore(query, target string) (int, bool) {
+	q := []rune(strings.ToLower(query))
+	t := []rune(strings.ToLower(target))
+	if len(q) == 0 {
+		return 0, true
+	}
+	if strings.Contains(string(t), string(q)) {
+		idx := strings.Index(string(t), string(q))
+		return 1000 - idx, true
+	}
+	qi := 0
+	score := 0
+	prevMatch := -2
+	for ti, r := range t {
+		if r == q[qi] {
+			score += 10
+			if ti == prevMatch+1 {
+				score += 15
+			}
+			if ti == 0 || t[ti-1] == ' ' || t[ti-1] == '/' || t[ti-1] == '-' || t[ti-1] == '_' {
+				score += 8
+			}
+			prevMatch = ti
+			qi++
+			if qi == len(q) {
+				return score, true
+			}
+		}
+	}
+	return 0, false
 }
