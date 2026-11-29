@@ -130,6 +130,9 @@ func canUseNativeFork(input ForkStrategyInput) (string, bool) {
 	if input.FromSpecificTurn && !input.TargetCapabilities.Threads.CanForkFromTurn {
 		return "target provider cannot natively fork from a specific turn; using portable context handoff", false
 	}
+	if input.FromSpecificTurn && !input.HasNativeTurnBoundary {
+		return "the source run has no turn on the current provider thread; using portable context handoff", false
+	}
 	if input.TargetCapabilities.Identity.NativeThreadIDs != domain.NativeRefStrong {
 		return "target provider does not expose strong native thread IDs; using portable context handoff", false
 	}

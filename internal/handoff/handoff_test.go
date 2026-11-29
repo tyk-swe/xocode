@@ -157,6 +157,21 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 	if fallback.Strategy != StrategyPortableContext || fallback.Handoff == nil {
 		t.Fatalf("expected portable_context fallback when CanForkThread=false, got %+v", fallback)
 	}
+
+	elsewhere := ResolveForkStrategy(ForkStrategyInput{
+		SourceProjection:     proj,
+		SourceDriver:         domain.DriverClaude,
+		SourceInstanceID:     "claude",
+		TargetDriver:         domain.DriverClaude,
+		TargetInstanceID:     "claude",
+		TargetCapabilities:   caps,
+		SourceRun:            &proj.Runs[0],
+		SourceProviderThread: pt,
+		FromSpecificTurn:     true,
+	})
+	if elsewhere.Strategy != StrategyPortableContext || elsewhere.Handoff == nil {
+		t.Fatalf("a fork turn outside the provider thread must not fork it natively, got %+v", elsewhere)
+	}
 }
 
 func TestResolveProviderSwitchStrategy(t *testing.T) {
