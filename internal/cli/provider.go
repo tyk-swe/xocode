@@ -54,7 +54,7 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
@@ -117,7 +117,7 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
@@ -165,7 +165,7 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
