@@ -85,7 +85,6 @@ type Model struct {
 	scanFrame           int
 	drafts              int
 
-	// Draft thread & queue editing state
 	draftMode           bool
 	draft               draftState
 	lastPickedSelection *sessionModelSelection
@@ -105,7 +104,6 @@ type Model struct {
 	composerRect paneRect
 	statusRect   paneRect
 
-	// Domain state
 	projects        []domain.Project
 	threads         []domain.ThreadShell
 	archivedThreads []domain.ThreadShell
@@ -118,7 +116,6 @@ type Model struct {
 	version         string
 	homeDir         string
 
-	// Child pane & overlay models
 	timeline transcript.Model
 	composer composer.Model
 	diff     *diffScreen

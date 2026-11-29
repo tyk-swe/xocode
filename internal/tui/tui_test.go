@@ -1336,7 +1336,6 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 		t.Fatalf("expected provider switch to codex/gpt-5-codex, got %+v", fb.providerSwitches)
 	}
 
-	// /diff opens the diff viewer on the whole thread
 	m = typeText(t, m, "/diff")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.diffThreadHits) == 0 {
@@ -2077,7 +2076,6 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 		t.Errorf("expected the worktree and Plan mode shown on Home:\n%s", view)
 	}
 
-	// Typing and pressing Enter creates thread + dispatches initial message in one step.
 	m = typeText(t, m, "Audit SQLite migrations for locking issues")
 	m = sendKey(t, m, press(tea.KeyEnter))
 
@@ -2095,10 +2093,9 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 		t.Fatalf("expected transition out of draft mode to thr_new_1, got draft=%v id=%q", m.IsDraftMode(), m.ActiveThreadID())
 	}
 
-	// Ctrl+N on an existing thread returns immediately to Draft Thread mode.
 	m = leader(t, m, 'n')
 	if !m.IsDraftMode() {
-		t.Fatalf("expected Ctrl+N to open instant draft thread")
+		t.Fatalf("expected ctrl+x n to open a new draft")
 	}
 }
 
