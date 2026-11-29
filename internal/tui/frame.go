@@ -14,8 +14,8 @@ const (
 	contextWidth     = 42
 )
 
-func centeredRect(w, h, width, height int) paneRect {
-	w, h = min(w, width), min(h, height)
+func centeredRect(desiredWidth, desiredHeight, width, height int) paneRect {
+	w, h := min(desiredWidth, width), min(desiredHeight, height)
 	return paneRect{x: (width - w) / 2, y: (height - h) / 2, w: w, h: h}
 }
 
@@ -100,7 +100,7 @@ func (m *Model) recalculateLayout() {
 			top++
 		}
 		cy := bottom - ch - 1
-		popupH = min(popupH, max(cy-top-queueH-1, 0))
+		popupH = min(popupH, max(cy-top-queueH-1, 1))
 		m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
 		m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
 		m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
@@ -180,7 +180,7 @@ func (m Model) View() string {
 		}
 	}
 	if m.popupRect.h > 0 {
-		m.popupRect.draw(buf, m.composer.PopupView(m.popupRect.w), m.theme.Surface)
+		m.popupRect.draw(buf, m.composer.PopupView(m.popupRect.w, m.popupRect.h), m.theme.Surface)
 	}
 	m.composerRect.draw(buf, m.composer.View(m.buildComposerRenderCtx(queued)), m.theme.SurfaceAlt)
 	if m.inspectorRect.w > 0 {

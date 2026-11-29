@@ -460,24 +460,21 @@ func (c composerModel) QueuedBarHeight(queued []queuedRunSummary) int {
 	return 1
 }
 
-func (c composerModel) PopupView(width int) string {
-	h := c.PopupHeight()
-	if h == 0 || width <= 8 {
+func (c composerModel) PopupView(width, height int) string {
+	count := c.popupItemCount()
+	if count == 0 || height <= 0 || width <= 8 {
 		return ""
 	}
 	innerW := max(width-4, 8)
+	visible := max(1, height-3)
+	start := scrollWindowStart(c.popupCursor, count, visible)
+	end := min(start+visible, count)
+	var title, hint string
 	var rows []string
-	maxVisible := min(c.popupItemCount(), 6)
 
 	switch c.popupKind {
 	case composerPopupSlash:
-		rows = append(rows, alignLeftRight(
-			c.theme.SectionHeader.Render("COMMANDS"),
-			c.theme.Subtle.Render("↑↓ select · Tab complete · Enter run"),
-			innerW,
-		))
-		start := scrollWindowStart(c.popupCursor, len(c.slashMatches), maxVisible)
-		end := min(start+maxVisible, len(c.slashMatches))
+		title, hint = "COMMANDS", "↑↓ select · Tab complete · Enter run"
 		for i := start; i < end; i++ {
 			spec := c.slashMatches[i]
 			left := spec.usage
@@ -492,13 +489,7 @@ func (c composerModel) PopupView(width int) string {
 		}
 
 	case composerPopupMention:
-		rows = append(rows, alignLeftRight(
-			c.theme.SectionHeader.Render("WORKSPACE FILES"),
-			c.theme.Subtle.Render("↑↓ select · Tab/Enter insert"),
-			innerW,
-		))
-		start := scrollWindowStart(c.popupCursor, len(c.mentionMatches), maxVisible)
-		end := min(start+maxVisible, len(c.mentionMatches))
+		title, hint = "WORKSPACE FILES", "↑↓ select · Tab/Enter insert"
 		for i := start; i < end; i++ {
 			path := "@" + c.mentionMatches[i]
 			if i == c.popupCursor {
@@ -509,8 +500,13 @@ func (c composerModel) PopupView(width int) string {
 		}
 	}
 
-	rendered := c.theme.Pane.Padding(0, 1).Width(max(width-2, 6)).Render(strings.Join(rows, "\n"))
-	return clampRenderedBox(rendered, width, h)
+	items := strings.Join(rows, "\n")
+	if height <= 3 {
+		return items
+	}
+	header := alignLeftRight(c.theme.SectionHeader.Render(title), c.theme.Subtle.Render(hint), innerW)
+	rendered := c.theme.Pane.Padding(0, 1).Width(max(width-2, 6)).Render(header + "\n" + items)
+	return clampRenderedBox(rendered, width, height)
 }
 
 func (c composerModel) QueuedBarView(width int, queued []queuedRunSummary) string {

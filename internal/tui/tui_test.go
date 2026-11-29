@@ -1826,6 +1826,38 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 	}
 }
 
+func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
+	workspace := t.TempDir()
+	for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
+		if err := os.WriteFile(filepath.Join(workspace, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, route := range []string{"home", "conversation"} {
+		for _, prefix := range []string{"/", "@"} {
+			t.Run(route+prefix, func(t *testing.T) {
+				fb := newFakeBackend()
+				fb.projects[0].WorkspaceRoot = workspace
+				fb.threads["thr_1"].Thread.WorktreePath = workspace
+				opts := []Option{WithInitialProject(fb.projects[0].ID)}
+				if route == "conversation" {
+					opts = append(opts, WithInitialThread("thr_1"))
+				}
+				m := bootWithOptions(t, fb, 44, 12, opts...)
+				defer m.Close()
+				m = typeText(t, m, prefix)
+				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyUp})
+				menu := ansi.Strip(m.View())
+				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+				choice := strings.TrimSpace(m.composer.Value())
+				if choice == prefix || !strings.Contains(menu, choice) {
+					t.Fatalf("completed %q without showing the choice:\n%s", choice, menu)
+				}
+			})
+		}
+	}
+}
+
 func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	wsDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("hello"), 0o644); err != nil {
