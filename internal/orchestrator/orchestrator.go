@@ -1291,8 +1291,8 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		runtimeMode = domain.DefaultRuntimeMode
 	}
 	interactionMode := srcProj.Thread.InteractionMode
-	if !targetAdapter.Capabilities().SupportsInteractionMode(interactionMode) {
-		interactionMode = domain.DefaultInteractionMode
+	if err := e.policy.ValidateInteractionMode(interactionMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
+		return ForkThreadResult{}, err
 	}
 
 	forkOrigin := &domain.ThreadForkOrigin{
@@ -1501,6 +1501,9 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 
 	// Verify target provider supports current runtime mode (never silently emulate unsupported modes).
 	if err := e.policy.ValidateRuntimeMode(proj.Thread.RuntimeMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
+		return SwitchProviderResult{}, err
+	}
+	if err := e.policy.ValidateInteractionMode(proj.Thread.InteractionMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
 		return SwitchProviderResult{}, err
 	}
 
@@ -2550,8 +2553,8 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	}
 
 	targetInstanceID := proj.Thread.ProviderInstanceID
-	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
-		targetInstanceID = input.ModelSelection.InstanceID
+	if selection := input.ModelSelection; selection != nil && selection.InstanceID != "" && selection.InstanceID != targetInstanceID {
+		return domain.CommandReceipt{}, fmt.Errorf("%w: moving from provider %s to %s needs a provider switch", ErrCommandRejected, targetInstanceID, selection.InstanceID)
 	}
 	adapter, err := e.registry.MustGet(targetInstanceID)
 	if err != nil {
@@ -2560,6 +2563,7 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	caps := adapter.Capabilities()
 
 	now := e.now()
+	before := proj.Thread
 	var events []domain.DomainEvent
 	var effects []domain.PendingOutboxEffect
 
@@ -2620,6 +2624,8 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 			},
 		})
 	}
+
+	effects = append(effects, e.tighteningEffects(cmdID, before, &proj)...)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmdID,

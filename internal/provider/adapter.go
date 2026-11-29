@@ -143,6 +143,10 @@ type RuntimePolicy struct {
 	ExtraRoots      []string               `json:"extraRoots,omitempty"`
 }
 
+type PermissionApplier interface {
+	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
+}
+
 // TurnMessage carries the user/system prompt payload passed to StartTurn or SteerTurn.
 type TurnMessage struct {
 	MessageID      domain.MessageID        `json:"messageId"`

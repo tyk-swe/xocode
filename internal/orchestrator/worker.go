@@ -264,6 +264,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleApplyModelSelection(ctx, eff)
 	case domain.EffectProviderApplyThreadTitle:
 		return nil
+	case domain.EffectProviderApplyPermissionMode:
+		return w.handleApplyPermissionMode(ctx, eff)
 	case domain.EffectRuntimeRequestRespond:
 		return w.handleRuntimeRequestRespond(ctx, eff)
 	case domain.EffectCheckpointCapture:
@@ -390,59 +392,29 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if pendingXfr != nil && pendingXfr.Resolution != nil {
 		switch pendingXfr.Resolution.Strategy {
 		case string(handoff.StrategyNativeFork):
-			// Attempt native fork on the source adapter/session.
-			srcProj, srcFound, srcErr := w.engine.GetThreadProjection(ctx, pendingXfr.SourceThreadID)
-			if srcErr == nil && srcFound {
-				var srcPT *domain.ProviderThread
-				if srcProj.Thread.ActiveProviderThreadID != nil {
-					srcPT = findProviderThread(&srcProj, *srcProj.Thread.ActiveProviderThreadID)
-				}
-				if srcPT != nil {
-					// Reuse live source session when available so adapters with per-session state (e.g. MockAdapter)
-					// see the source thread's messages immediately.
-					var forkHandle provider.SessionHandle
-					if sh, live := w.engine.sessions.GetByThread(srcProj.Thread.ID); live && sh.InstanceID() == adapter.InstanceID() {
-						forkHandle = sh
-					} else {
-						forkHandle, isNewSession, err = w.engine.sessions.EnsureSession(ctx, proj.Thread.ID, adapter, provider.OpenSessionInput{
-							ThreadID:       proj.Thread.ID,
-							ModelSelection: modelSel,
-							RuntimePolicy:  runtimePolicy,
-						})
-						if err != nil {
-							return err
-						}
-					}
-
-					forkInput := provider.ForkThreadInput{
-						SourceProviderThread: *srcPT,
-						SourceProviderTurns:  providerTurnsForThread(&srcProj, srcPT.ID),
-						TargetThreadID:       proj.Thread.ID,
-						ModelSelection:       &modelSel,
-						RuntimePolicy:        &runtimePolicy,
-					}
-					if runID := pendingXfr.SourcePoint.RunID; runID != nil && adapter.Capabilities().Threads.CanForkFromTurn {
-						forkInput.ProviderTurnID = nativeTurnOfRun(&srcProj, *runID, srcPT.ID)
-					}
-					if forkedPT, ferr := forkHandle.ForkThread(ctx, forkInput); ferr == nil {
-						pt = forkedPT
-						ptResolved = true
-						id := pendingXfr.ID
-						consumedXfrID = &id
-						if adapter.Capabilities().Sessions.SupportsMultipleProviderThreadsPerSession {
-							if bound, ok := w.engine.sessions.BindThreadToSession(proj.Thread.ID, forkHandle.SessionID()); ok {
-								handle = bound
-							}
-						}
-					} else {
-						// Graceful fallback to portable handoff if native fork fails at runtime.
-						fb := handoff.BuildHandoff(&srcProj, handoff.DefaultMaxHandoffChars)
-						appContext = append(appContext, handoff.FormatAppContextNote(fb))
-						id := pendingXfr.ID
-						consumedXfrID = &id
-					}
-				}
+			source, found, err := w.engine.GetThreadProjection(ctx, pendingXfr.SourceThreadID)
+			if err != nil {
+				return err
 			}
+			if !found {
+				break
+			}
+			fork, err := w.forkNativeThread(ctx, source, pendingXfr.SourcePoint.RunID, forkTarget{
+				threadID: proj.Thread.ID,
+				adapter:  adapter,
+				model:    modelSel,
+				policy:   runtimePolicy,
+			})
+			if err != nil {
+				return err
+			}
+			if fork.providerThread != nil {
+				pt, ptResolved = *fork.providerThread, true
+			}
+			handle, isNewSession = fork.handle, fork.newSession
+			appContext = append(appContext, fork.appContext...)
+			id := pendingXfr.ID
+			consumedXfrID = &id
 
 		case string(handoff.StrategyPortableContext):
 			var h *domain.ContextHandoff

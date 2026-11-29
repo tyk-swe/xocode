@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1544,4 +1545,231 @@ func rejectEvents(t *testing.T, h *ScenarioHarness, trigger, condition string) f
 	exec("CREATE TRIGGER " + trigger + " BEFORE INSERT ON events WHEN " + condition +
 		" BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
 	return func() { t.Helper(); exec("DROP TRIGGER " + trigger) }
+}
+
+func TestScenario6_NativeForkRunsInItsOwnSessionWhenSessionsHoldOneThread(t *testing.T) {
+	caps := mock.DefaultCapabilities()
+	caps.Sessions.SupportsMultipleProviderThreadsPerSession = false
+	adapter := mock.New(mock.WithInstanceID("solo"), mock.WithCapabilities(caps))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	source := h.CreateThread("Source", onInstance(adapter)).Thread.ID
+	first := *h.Send(source, "first").RunID
+	h.WaitForRun(source, first)
+
+	fork := forkLatest(h, source)
+	forkRun := *h.Send(fork, "on the fork").RunID
+	h.WaitForRun(fork, forkRun)
+	again := *h.Send(source, "back on the source").RunID
+	h.WaitForRun(source, again)
+
+	sourceProj := h.WaitFor(source, "source runs", func(domain.ThreadProjection) bool { return true })
+	forkProj := h.WaitFor(fork, "fork run", func(domain.ThreadProjection) bool { return true })
+	forkAttempt := activeAttempt(forkProj, forkRun)
+	sourceSession := sessionOf(t, sourceProj, first)
+	forkSession := sessionOf(t, forkProj, forkRun)
+	if forkSession == sourceSession {
+		t.Fatalf("fork ran in the source session %s", sourceSession)
+	}
+	if resumed := sessionOf(t, sourceProj, again); resumed != sourceSession {
+		t.Fatalf("source moved from session %s to %s after the fork", sourceSession, resumed)
+	}
+	for _, providerThread := range forkProj.ProviderThreads {
+		if providerThread.ID == forkAttempt.ProviderThreadID &&
+			(providerThread.ProviderSessionID == nil || *providerThread.ProviderSessionID != forkSession) {
+			t.Fatalf("provider fork was made outside the session that runs it: %+v", providerThread)
+		}
+	}
+}
+
+func TestScenario6_ForkIsNotForkedNativelyPastItsForkPoint(t *testing.T) {
+	caps := mock.DefaultCapabilities()
+	caps.Threads.CanForkFromTurn = false
+	adapter := mock.New(mock.WithInstanceID("head-only"), mock.WithCapabilities(caps))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	source := h.CreateThread("Source", onInstance(adapter)).Thread.ID
+	h.WaitForRun(source, *h.Send(source, "before the fork point").RunID)
+	fork := forkLatest(h, source)
+	h.WaitForRun(source, *h.Send(source, "after the fork point").RunID)
+
+	h.WaitForRun(fork, *h.Send(fork, "on the fork").RunID)
+
+	if forks := adapter.ForkCalls(); len(forks) != 0 {
+		t.Fatalf("provider forked at its head, past the fork point: %+v", forks)
+	}
+	starts := adapter.StartCalls()
+	context := fmt.Sprint(starts[len(starts)-1].AppContext)
+	if !strings.Contains(context, "before the fork point") || strings.Contains(context, "after the fork point") {
+		t.Fatalf("fork context = %s, want history up to the fork point only", context)
+	}
+}
+
+func TestScenario4_PermissionChangeAppliesFromTheNextTurn(t *testing.T) {
+	for name, switchesInSession := range map[string]bool{"new session": false, "same session": true} {
+		t.Run(name, func(t *testing.T) {
+			caps := mock.DefaultCapabilities()
+			caps.Sessions.SupportsRuntimeModeSwitchInSession = switchesInSession
+			adapter := mock.New(mock.WithInstanceID("modes"), mock.WithCapabilities(caps))
+			h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+			thread := h.CreateThread("Permissions", onInstance(adapter), withFullAccess).Thread.ID
+			first := *h.Send(thread, "first").RunID
+			h.WaitForRun(thread, first)
+
+			setRuntimeMode(h, thread, domain.RuntimeModeApprovalRequired)
+			second := *h.Send(thread, "second").RunID
+			h.WaitForRun(thread, second)
+
+			proj := h.WaitFor(thread, "both runs", func(domain.ThreadProjection) bool { return true })
+			if sameSession := sessionOf(t, proj, first) == sessionOf(t, proj, second); sameSession != switchesInSession {
+				t.Fatalf("session reused = %v, want %v", sameSession, switchesInSession)
+			}
+			starts := adapter.StartCalls()
+			if mode := starts[len(starts)-1].RuntimePolicy.RuntimeMode; mode != domain.RuntimeModeApprovalRequired {
+				t.Fatalf("second turn ran with %s", mode)
+			}
+		})
+	}
+}
+
+func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing.T) {
+	plan := domain.InteractionModePlan
+	supervised := domain.RuntimeModeApprovalRequired
+	full := domain.RuntimeModeFullAccess
+	cases := []struct {
+		name    string
+		from    domain.RuntimeMode
+		options []mock.Option
+		change  orchestrator.UpdateRuntimePolicyInput
+		notice  string
+		applied int
+	}{
+		{"live", full, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+			"now apply to the running turn", 1},
+		{"live plan", full, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{InteractionMode: &plan},
+			"now apply to the running turn", 1},
+		{"next turn", full, nil, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+			"apply from the next turn", 0},
+		{"rejected", full, []mock.Option{mock.WithLivePermissions(errors.New("refused"))}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+			"could not be applied", 1},
+		{"loosened", supervised, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &full},
+			"", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := mock.New(append(tc.options,
+				mock.WithInstanceID("running"),
+				mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
+			)...)
+			h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+			thread := h.CreateThread("Tighten", onInstance(adapter), func(in *orchestrator.CreateThreadInput) {
+				in.RuntimeMode = tc.from
+			}).Thread.ID
+			run := *h.Send(thread, "keep working").RunID
+			waitForRunningRun(h, thread, run)
+
+			change := tc.change
+			change.ThreadID = thread
+			if _, err := h.Engine.UpdateRuntimePolicy(context.Background(), change); err != nil {
+				t.Fatalf("UpdateRuntimePolicy: %v", err)
+			}
+			if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: thread},
+				RunID:       run,
+			}); err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+			h.WaitForRun(thread, run)
+			waitForSettledEffects(t, h, thread)
+
+			proj := h.WaitFor(thread, "settled", func(domain.ThreadProjection) bool { return true })
+			var notices []string
+			for _, item := range proj.TurnItems {
+				if item.Type == domain.TurnItemSystemNotice {
+					notices = append(notices, item.Text)
+				}
+			}
+			if tc.notice == "" && len(notices) != 0 {
+				t.Fatalf("unexpected notices %q", notices)
+			}
+			if tc.notice != "" && (len(notices) != 1 || !strings.Contains(notices[0], tc.notice)) {
+				t.Fatalf("notices = %q, want one containing %q", notices, tc.notice)
+			}
+			applied := adapter.AppliedPolicies()
+			if len(applied) != tc.applied {
+				t.Fatalf("applied policies = %+v, want %d", applied, tc.applied)
+			}
+			for _, policy := range applied {
+				if policy.RuntimeMode != supervised && policy.InteractionMode != plan {
+					t.Fatalf("applied policy was not tighter: %+v", policy)
+				}
+			}
+		})
+	}
+}
+
+func TestScenario4_ModeChangesCannotBypassProviderLimits(t *testing.T) {
+	noPlan := mock.DefaultCapabilities()
+	noPlan.RuntimePolicy.SupportedInteractionModes = []domain.InteractionMode{domain.InteractionModeDefault}
+	planner := mock.New(mock.WithInstanceID("planner"))
+	builder := mock.New(mock.WithInstanceID("builder"), mock.WithCapabilities(noPlan))
+	h := NewScenarioHarness(t, WithAdapters(planner, builder), WithDisableCheckpoints(true))
+	thread := h.CreateThread("Planning", onInstance(planner), func(in *orchestrator.CreateThreadInput) {
+		in.InteractionMode = domain.InteractionModePlan
+	}).Thread.ID
+	h.WaitForRun(thread, *h.Send(thread, "plan it").RunID)
+	ctx := context.Background()
+	other := domain.ModelSelection{InstanceID: builder.InstanceID(), Model: "mock-model-1"}
+
+	_, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: thread, ModelSelection: &other})
+	if !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("changing provider through the model selection = %v, want rejection", err)
+	}
+	_, err = h.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread}, ModelSelection: other,
+	})
+	if !errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
+		t.Fatalf("switching a plan thread to a provider without plan mode = %v", err)
+	}
+	_, err = h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: thread},
+		SourceThreadID: thread,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+		ModelSelection: &other,
+	})
+	if !errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
+		t.Fatalf("forking a plan thread to a provider without plan mode = %v", err)
+	}
+}
+
+func withFullAccess(in *orchestrator.CreateThreadInput) {
+	in.RuntimeMode = domain.RuntimeModeFullAccess
+}
+
+func setRuntimeMode(h *ScenarioHarness, threadID domain.ThreadID, mode domain.RuntimeMode) {
+	h.T.Helper()
+	input := orchestrator.UpdateRuntimePolicyInput{ThreadID: threadID, RuntimeMode: &mode}
+	if _, err := h.Engine.UpdateRuntimePolicy(context.Background(), input); err != nil {
+		h.T.Fatalf("UpdateRuntimePolicy: %v", err)
+	}
+}
+
+func forkLatest(h *ScenarioHarness, source domain.ThreadID) domain.ThreadID {
+	h.T.Helper()
+	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: source},
+		SourceThreadID: source,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+	})
+	if err != nil {
+		h.T.Fatalf("ForkThread: %v", err)
+	}
+	return fork.TargetThreadID
+}
+
+func sessionOf(t *testing.T, proj domain.ThreadProjection, runID domain.RunID) domain.ProviderSessionID {
+	t.Helper()
+	session := activeAttempt(proj, runID).ProviderSessionID
+	if session == nil {
+		t.Fatalf("run %s recorded no provider session", runID)
+	}
+	return *session
 }

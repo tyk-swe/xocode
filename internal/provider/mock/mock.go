@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,10 @@ type Adapter struct {
 
 	respondErr   error
 	interruptErr error
+
+	livePermissions bool
+	permissionErr   error
+	appliedPolicies []provider.RuntimePolicy
 }
 
 // DefaultCapabilities returns full Orchestrator V2 capabilities for the mock adapter.
@@ -232,6 +237,27 @@ func WithRespondError(err error) Option {
 
 func WithInterruptError(err error) Option {
 	return func(a *Adapter) { a.interruptErr = err }
+}
+
+func WithLivePermissions(err error) Option {
+	return func(a *Adapter) {
+		a.livePermissions, a.permissionErr = true, err
+	}
+}
+
+func (a *Adapter) AppliedPolicies() []provider.RuntimePolicy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.appliedPolicies)
+}
+
+type liveSession struct{ *Session }
+
+func (s liveSession) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
+	s.adapter.mu.Lock()
+	defer s.adapter.mu.Unlock()
+	s.adapter.appliedPolicies = append(s.adapter.appliedPolicies, policy)
+	return s.adapter.permissionErr
 }
 
 func WithProbeResult(res provider.ProbeResult) Option {
@@ -398,6 +424,9 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		Timestamp:         now,
 		ProviderSession:   &ps,
 	})
+	if a.livePermissions {
+		return liveSession{s}, nil
+	}
 	return s, nil
 }
 

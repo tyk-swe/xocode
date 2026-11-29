@@ -446,6 +446,33 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	if !strings.Contains(declineText.String(), "outcome:cancelled") {
 		t.Fatalf("expected outcome:cancelled on decline fallback, got %q", declineText.String())
 	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_allow_always")); err != nil {
+		t.Fatalf("StartTurn(ask_permission_allow_always): %v", err)
+	}
+	var permReq3 *domain.RuntimeRequest
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			permReq3 = ev.RuntimeRequest
+			return true
+		}
+		return false
+	})
+	forSession := domain.ApprovalAcceptForSession
+	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: permReq3.ID, Decision: &forSession}); err != nil {
+		t.Fatalf("RespondToRuntimeRequest(for session): %v", err)
+	}
+	var sessionText strings.Builder
+	for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	}) {
+		if ev.Type == provider.EventTextDelta {
+			sessionText.WriteString(ev.Delta)
+		}
+	}
+	if !strings.Contains(sessionText.String(), "approved:once_opt") {
+		t.Fatalf("allow for session chose %q, want the one-time option", sessionText.String())
+	}
 }
 
 func TestAdapterInterruptAndToolSettlement(t *testing.T) {

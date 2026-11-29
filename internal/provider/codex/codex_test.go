@@ -461,6 +461,75 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "subagent_and_mcp_requests":
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+				})
+				ask := func(requestID, method string, params map[string]any) string {
+					send(map[string]any{"jsonrpc": "2.0", "id": requestID, "method": method, "params": params})
+					reply := readMsg()
+					if reply == nil || !reply.IsResponse() {
+						return "no reply"
+					}
+					if reply.Error != nil {
+						return "error"
+					}
+					var result map[string]any
+					_ = json.Unmarshal(reply.Result, &result)
+					if action, ok := result["action"]; ok {
+						return fmt.Sprint(action)
+					}
+					return fmt.Sprint(result["decision"])
+				}
+				elicit := func(requestID string, properties map[string]any) string {
+					return ask(requestID, "mcpServer/elicitation/request", map[string]any{
+						"threadId": p.ThreadID, "turnId": nil, "serverName": "tickets", "mode": "form", "message": "Create a ticket?",
+						"requestedSchema": map[string]any{"type": "object", "properties": properties},
+					})
+				}
+				answers := []string{
+					ask("srv_child", "item/commandExecution/requestApproval", map[string]any{
+						"threadId": "codex_child_thread", "turnId": "codex_child_turn", "itemId": "itm_child", "command": "go test ./...",
+					}),
+					elicit("srv_confirm", map[string]any{}),
+					elicit("srv_form", map[string]any{"title": map[string]any{"type": "string"}}),
+				}
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_answers", "type": "agentMessage", "text": strings.Join(answers, " ")},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "request_for_idle_thread":
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+				})
+				outcome := "first"
+				if turnSeq > 1 {
+					ask := func(threadID, turnID string) string {
+						send(map[string]any{
+							"jsonrpc": "2.0", "id": "srv_" + threadID, "method": "item/commandExecution/requestApproval",
+							"params": map[string]any{"threadId": threadID, "turnId": turnID, "itemId": "itm_" + threadID, "command": "rm -rf build"},
+						})
+						if reply := readMsg(); reply != nil && reply.Error == nil {
+							return "attached"
+						}
+						return "refused"
+					}
+					outcome = ask("codex_child_thread", "codex_child_turn") + " " + ask("codex_thr_1", "codex_turn_1")
+				}
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": fmt.Sprintf("itm_stale_%d", turnSeq), "type": "agentMessage", "text": outcome},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
 			case "early_interrupt":
 				// Return startedAt=null so client MUST wait for turn/started before sending turn/interrupt!
 				sendResult(id, map[string]any{
@@ -850,6 +919,111 @@ func TestApprovalsAndUserInput(t *testing.T) {
 		case <-timeout:
 			t.Fatal("timed out waiting for approvals and questions")
 		}
+	}
+}
+
+func finishCodexTurn(t *testing.T, sess provider.SessionHandle, decide domain.ApprovalDecision) (text string, asked []domain.RequestKind, notices []string) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed early")
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				asked = append(asked, ev.RuntimeRequest.Kind)
+				response := provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &decide}
+				if err := sess.RespondToRuntimeRequest(context.Background(), response); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			if ev.Message != nil && !ev.Message.Streaming && ev.Message.Role == domain.MessageRoleAssistant {
+				text = ev.Message.Text
+			}
+			if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemSystemNotice {
+				notices = append(notices, ev.TurnItem.Text)
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				return text, asked, notices
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+}
+
+func TestSubagentAndMCPRequestsReachTheUser(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     domain.RuntimeMode
+		decision domain.ApprovalDecision
+		answers  string
+		asked    []domain.RequestKind
+	}{
+		{"approved", domain.RuntimeModeApprovalRequired, domain.ApprovalAccept, "accept accept cancel",
+			[]domain.RequestKind{domain.RequestKindCommand, domain.RequestKindMCPElicitation}},
+		{"declined", domain.RuntimeModeApprovalRequired, domain.ApprovalDecline, "decline decline cancel",
+			[]domain.RequestKind{domain.RequestKindCommand, domain.RequestKindMCPElicitation}},
+		{"full access", domain.RuntimeModeFullAccess, domain.ApprovalAccept, "accept accept cancel",
+			[]domain.RequestKind{domain.RequestKindCommand}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := newFakeCodexAdapter(t, "subagent_and_mcp_requests")
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: tc.mode, Cwd: t.TempDir()}
+			sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("EnsureThread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "delegate", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			answers, asked, notices := finishCodexTurn(t, sess, tc.decision)
+			if answers != tc.answers {
+				t.Errorf("Codex received %q, want %q", answers, tc.answers)
+			}
+			if !slices.Equal(asked, tc.asked) {
+				t.Errorf("user was asked %v, want %v", asked, tc.asked)
+			}
+			if len(notices) != 1 || !strings.Contains(notices[0], "tickets") {
+				t.Errorf("expected a notice naming the server whose form was cancelled, got %q", notices)
+			}
+		})
+	}
+}
+
+func TestOnlyUnknownThreadsBorrowTheRunningTurn(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "request_for_idle_thread")
+	ctx := context.Background()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: domain.NewThreadID(), RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	var outcome string
+	var asked []domain.RequestKind
+	for range 2 {
+		threadID := domain.NewThreadID()
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "work", policy, "")); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		outcome, asked, _ = finishCodexTurn(t, sess, domain.ApprovalAccept)
+	}
+	if outcome != "attached refused" || len(asked) != 1 {
+		t.Fatalf("subagent and finished thread requests were %q and the user was asked %v", outcome, asked)
 	}
 }
 

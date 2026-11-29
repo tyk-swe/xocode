@@ -226,6 +226,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		activeByNative:  make(map[string]*activeTurnState),
 		activeByAppID:   make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread: make(map[string]*activeTurnState),
+		ownThreads:      make(map[string]struct{}),
 		pendingReqs:     make(map[domain.RuntimeRequestID]*pendingRequest),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
@@ -425,6 +426,7 @@ type Session struct {
 	activeByNative  map[string]*activeTurnState
 	activeByAppID   map[domain.ProviderTurnID]*activeTurnState
 	pendingByThread map[string]*activeTurnState
+	ownThreads      map[string]struct{}
 	pendingReqs     map[domain.RuntimeRequestID]*pendingRequest
 	rateLimitSnap   *RateLimitSnapshot
 	closed          bool
@@ -639,6 +641,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return provider.ErrSessionStopped
 	}
 	s.pendingByThread[nativeThreadID] = turn
+	s.ownThreads[nativeThreadID] = struct{}{}
 	s.activeByAppID[turnID] = turn
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.UpdatedAt = now
@@ -1145,6 +1148,7 @@ func (s *Session) registerHandlers(c *Client) {
 	c.HandleServerRequest("item/tool/requestUserInput", s.onUserInputRequest)
 	c.HandleServerRequest("execCommandApproval", s.onLegacyExecApprovalRequest)
 	c.HandleServerRequest("applyPatchApproval", s.onLegacyApplyPatchApprovalRequest)
+	c.HandleServerRequest("mcpServer/elicitation/request", s.onElicitationRequest)
 }
 
 func (s *Session) findActiveTurn(threadID, nativeTurnID string) *activeTurnState {
@@ -2009,6 +2013,7 @@ func (s *Session) awaitApproval(
 	kind domain.RequestKind,
 	prompt string,
 	reason string,
+	options []domain.ApprovalOption,
 ) (domain.ApprovalDecision, error) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
@@ -2017,12 +2022,6 @@ func (s *Session) awaitApproval(
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
 	turnID := turn.providerTurnID
-
-	options := []domain.ApprovalOption{
-		{Decision: domain.ApprovalAccept, Label: "Allow once"},
-		{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
-		{Decision: domain.ApprovalDecline, Label: "Decline"},
-	}
 
 	rtReq := domain.RuntimeRequest{
 		ID:             reqID,
@@ -2154,12 +2153,18 @@ func (s *Session) awaitApproval(
 	}
 }
 
+var nativeApprovalOptions = []domain.ApprovalOption{
+	{Decision: domain.ApprovalAccept, Label: "Allow once"},
+	{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+	{Decision: domain.ApprovalDecline, Label: "Decline"},
+}
+
 func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
 	var p CommandExecutionRequestApprovalParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2168,7 +2173,7 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 		nativeID = p.ItemID
 	}
 	prompt := FormatCommandApprovalPrompt(p.Command, p.CWD, p.NetworkApprovalContext)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2180,7 +2185,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2188,7 +2193,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	kinds := turn.fileChangeKinds[p.ItemID]
 	s.mu.Unlock()
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, kinds)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2200,7 +2205,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2213,7 +2218,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 		}
 	}
 	prompt := FormatPermissionsApprovalPrompt(p.Permissions)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, kind, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, kind, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2238,7 +2243,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ConversationID, "")
+	turn := s.findRequestTurn(p.ConversationID, "")
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
@@ -2247,7 +2252,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 		nativeID = p.CallID
 	}
 	prompt := FormatCommandApprovalPrompt(strings.Join(p.Command, " "), p.CWD, nil)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2259,12 +2264,12 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ConversationID, "")
+	turn := s.findRequestTurn(p.ConversationID, "")
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, nil)
-	decision, err := s.awaitApproval(ctx, turn, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2276,7 +2281,7 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}

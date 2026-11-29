@@ -15,6 +15,9 @@
   - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml`)
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
+  - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
+  - Allowing a Claude Code request for the session never writes persistent settings, and it cannot leave Plan mode or turn on full access.
+  - Confirmation requests from Codex MCP servers show up as approvals. Requests that need typed input are cancelled with a notice.
 - **Terminal workspace**
   - A layout adapted from [OpenCode](https://github.com/anomalyco/opencode), without tabs. Home is the draft for a new thread, and a searchable dialog switches between threads grouped by date or project, where you can pin, settle, archive, rename, and delete them.
   - The transcript folds file reads and searches into one row, shows file edits as syntax highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.

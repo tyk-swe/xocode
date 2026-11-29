@@ -20,7 +20,7 @@ const (
 type managedSession struct {
 	handle     provider.SessionHandle
 	instanceID domain.ProviderInstanceID
-	cwd        string
+	policy     provider.RuntimePolicy
 	refThreads map[domain.ThreadID]struct{}
 	closed     bool
 }
@@ -68,16 +68,23 @@ func (m *SessionManager) GetBySession(sessionID domain.ProviderSessionID) (provi
 	return ms.handle, true
 }
 
-// BindThreadToSession associates threadID with an existing live session (used when a
-// provider supports multiple threads per session, such as native forks).
-func (m *SessionManager) BindThreadToSession(threadID domain.ThreadID, sessionID domain.ProviderSessionID) (provider.SessionHandle, bool) {
+func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provider.RuntimePolicy) bool {
+	if ms.closed || ms.instanceID != adapter.InstanceID() || ms.policy.Cwd != policy.Cwd {
+		return false
+	}
+	return adapter.Capabilities().Sessions.SupportsRuntimeModeSwitchInSession ||
+		(ms.policy.RuntimeMode == policy.RuntimeMode && ms.policy.InteractionMode == policy.InteractionMode)
+}
+
+func (m *SessionManager) ShareSession(
+	sourceThreadID, threadID domain.ThreadID,
+	adapter provider.ProviderAdapter,
+	policy provider.RuntimePolicy,
+) (provider.SessionHandle, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
-		return nil, false
-	}
-	ms, ok := m.bySession[sessionID]
-	if !ok || ms == nil || ms.closed {
+	ms := m.byThread[sourceThreadID]
+	if m.closed || ms == nil || !ms.serves(adapter, policy) {
 		return nil, false
 	}
 	if prev, had := m.byThread[threadID]; had && prev != ms {
@@ -102,9 +109,7 @@ func (m *SessionManager) EnsureSession(
 		return nil, false, ErrEngineClosed
 	}
 	existing := m.byThread[threadID]
-	if existing != nil && !existing.closed &&
-		existing.instanceID == adapter.InstanceID() &&
-		existing.cwd == input.RuntimePolicy.Cwd {
+	if existing != nil && existing.serves(adapter, input.RuntimePolicy) {
 		h := existing.handle
 		m.mu.RUnlock()
 		return h, false, nil
@@ -128,7 +133,7 @@ func (m *SessionManager) EnsureSession(
 	ms := &managedSession{
 		handle:     handle,
 		instanceID: adapter.InstanceID(),
-		cwd:        input.RuntimePolicy.Cwd,
+		policy:     input.RuntimePolicy,
 		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
 	}
 

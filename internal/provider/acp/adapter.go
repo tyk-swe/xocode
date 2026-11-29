@@ -1930,9 +1930,6 @@ func mapApprovalInputToACPResponse(pending *pendingPermission, input provider.Re
 		return SelectedPermissionResponse(nativeID)
 	}
 	if dec == domain.ApprovalAcceptForSession {
-		if nativeID, ok := pending.decisionToOptID[domain.ApprovalAcceptAlways]; ok {
-			return SelectedPermissionResponse(nativeID)
-		}
 		if nativeID, ok := pending.decisionToOptID[domain.ApprovalAccept]; ok {
 			return SelectedPermissionResponse(nativeID)
 		}

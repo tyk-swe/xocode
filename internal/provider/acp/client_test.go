@@ -943,6 +943,24 @@ func runFakeACPAgent(scenario string) {
 					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
+				case "ask_permission_allow_always":
+					reply := callClient(MethodSessionRequestPermission, map[string]any{
+						"sessionId": req.SessionID,
+						"toolCall":  map[string]any{"toolCallId": "tc-perm-3", "title": "Write file", "kind": "edit"},
+						"options": []map[string]any{
+							{"optionId": "persist_opt", "name": "Always allow", "kind": "allow_always"},
+							{"optionId": "once_opt", "name": "Allow once", "kind": "allow_once"},
+						},
+					})
+					var permResp RequestPermissionResponse
+					_ = json.Unmarshal(reply.Result, &permResp)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "approved:" + permResp.Outcome.OptionID},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
 				case "slow_wait_cancel":
 					ch := make(chan struct{})
 					cancelMu.Lock()

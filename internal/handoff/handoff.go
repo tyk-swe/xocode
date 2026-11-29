@@ -68,7 +68,7 @@ func ResolveForkStrategy(input ForkStrategyInput) StrategyResolution {
 		throughRunID = &id
 	}
 
-	budget := effectiveBudget(input.MaxChars, input.TargetCapabilities)
+	budget := EffectiveBudget(input.MaxChars, input.TargetCapabilities)
 
 	if reason, ok := canUseNativeFork(input); ok {
 		return StrategyResolution{
@@ -88,7 +88,7 @@ func ResolveForkStrategy(input ForkStrategyInput) StrategyResolution {
 // ResolveProviderSwitchStrategy decides how to carry context when switching providers mid-thread.
 // Switching across different drivers or provider instances always uses a bounded portable handoff.
 func ResolveProviderSwitchStrategy(input ProviderSwitchStrategyInput) StrategyResolution {
-	budget := effectiveBudget(input.MaxChars, input.TargetCapabilities)
+	budget := EffectiveBudget(input.MaxChars, input.TargetCapabilities)
 
 	sameProvider := input.SourceDriver != "" &&
 		input.SourceDriver == input.TargetDriver &&
@@ -161,7 +161,7 @@ func hasStrongNativeThreadRef(pt *domain.ProviderThread) bool {
 		strings.TrimSpace(pt.NativeThreadRef.NativeID) != ""
 }
 
-func effectiveBudget(requested int, caps domain.ProviderCapabilities) int {
+func EffectiveBudget(requested int, caps domain.ProviderCapabilities) int {
 	budget := requested
 	if budget <= 0 {
 		budget = DefaultMaxHandoffChars

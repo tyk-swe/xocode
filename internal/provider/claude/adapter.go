@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -263,6 +264,8 @@ func PermissionModeForPolicy(policy provider.RuntimePolicy) string {
 	}
 }
 
+const pendingForkKey = "forkSession"
+
 type pendingRequest struct {
 	request    domain.RuntimeRequest
 	turnItem   domain.TurnItem
@@ -469,7 +472,6 @@ type Session struct {
 	showThinkingSummaries *bool
 	runtimePolicy         provider.RuntimePolicy
 	nativeSessID          string
-	forkOnLaunch          bool
 
 	mu             sync.Mutex
 	providerSess   domain.ProviderSession
@@ -639,13 +641,6 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	if resumeID == "" && input.ProviderThread.NativeThreadRef != nil {
 		resumeID = strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 	}
-	forkSession := s.forkOnLaunch
-	if !forkSession && input.ProviderThread.Metadata != nil {
-		if flag, ok := input.ProviderThread.Metadata["forkSession"].(bool); ok && flag {
-			forkSession = true
-		}
-	}
-	s.forkOnLaunch = false
 
 	includePartials := true
 	if s.adapter.cfg.IncludePartials != nil {
@@ -675,7 +670,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		Settings:           buildLaunchSettings(parsedOpts),
 		PermissionMode:     PermissionModeForPolicy(input.RuntimePolicy),
 		ResumeSessionID:    resumeID,
-		ForkSession:        forkSession,
+		ForkSession:        awaitsFork(input.ProviderThread, resumeID),
 		AppendSystemPrompt: strings.Join(sysNotes, "\n\n"),
 		IncludePartials:    includePartials,
 	}
@@ -774,6 +769,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			Err:                 err,
 		}
 	}
+	s.runtimePolicy = input.RuntimePolicy
 
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
@@ -983,12 +979,7 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	srcID := input.SourceProviderThread.ID
 	nativeID := strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID)
 
-	s.mu.Lock()
-	s.nativeSessID = nativeID
-	s.forkOnLaunch = true
-	s.mu.Unlock()
-
-	return domain.ProviderThread{
+	forked := domain.ProviderThread{
 		ID:                 domain.NewProviderThreadID(),
 		Driver:             domain.DriverClaude,
 		ProviderInstanceID: s.adapter.cfg.InstanceID,
@@ -1003,12 +994,23 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 		ForkedFrom: &domain.ProviderThreadForkOrigin{
 			ProviderThreadID: srcID,
 		},
-		Metadata: map[string]any{
-			"forkSession": true,
-		},
+		Metadata:  map[string]any{pendingForkKey: true},
 		CreatedAt: now,
 		UpdatedAt: now,
-	}, nil
+	}
+	tracked := forked
+
+	s.mu.Lock()
+	s.nativeSessID = nativeID
+	s.providerThread = &tracked
+	s.mu.Unlock()
+
+	return forked, nil
+}
+
+func awaitsFork(pt domain.ProviderThread, resumeID string) bool {
+	pending, _ := pt.Metadata[pendingForkKey].(bool)
+	return pending && pt.NativeThreadRef != nil && strings.TrimSpace(pt.NativeThreadRef.NativeID) == resumeID
 }
 
 func (s *Session) ReadThreadSnapshot(_ context.Context, _ domain.ProviderThread) (provider.ThreadSnapshot, error) {
@@ -1217,6 +1219,9 @@ func (s *Session) recordNativeSessionID(nativeID string) {
 				NativeID: nativeID,
 				Strength: domain.NativeRefStrong,
 			}
+			metadata := maps.Clone(s.providerThread.Metadata)
+			delete(metadata, pendingForkKey)
+			s.providerThread.Metadata = metadata
 			s.providerThread.UpdatedAt = time.Now().UTC()
 			cp := *s.providerThread
 			ptCopy = &cp
@@ -1932,8 +1937,11 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 				UpdatedInput: req.Request.Input,
 				ToolUseID:    req.Request.ToolUseID,
 			}
-			if (decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways) && len(req.Request.PermissionSuggestions) > 0 {
+			switch decision {
+			case domain.ApprovalAcceptAlways:
 				permRes.UpdatedPermissions = req.Request.PermissionSuggestions
+			case domain.ApprovalAcceptForSession:
+				permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn))
 			}
 			_ = s.client.RespondControlSuccess(req.RequestID, permRes)
 

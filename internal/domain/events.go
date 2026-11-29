@@ -103,6 +103,7 @@ const (
 	EffectProviderSessionDetach       OutboxEffectType = "provider-session.detach"
 	EffectProviderApplyModelSelection OutboxEffectType = "provider-session.apply-model-selection"
 	EffectProviderApplyThreadTitle    OutboxEffectType = "provider-session.apply-thread-title"
+	EffectProviderApplyPermissionMode OutboxEffectType = "provider-session.apply-permission-mode"
 	EffectProviderTurnStart           OutboxEffectType = "provider-turn.start"
 	EffectProviderTurnInterrupt       OutboxEffectType = "provider-turn.interrupt"
 	EffectProviderTurnSteer           OutboxEffectType = "provider-turn.steer"
@@ -120,6 +121,7 @@ const (
 var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderApplyModelSelection,
 	EffectProviderApplyThreadTitle,
+	EffectProviderApplyPermissionMode,
 	EffectProviderTurnStart,
 	EffectProviderTurnInterrupt,
 	EffectProviderTurnSteer,

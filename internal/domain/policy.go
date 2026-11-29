@@ -59,6 +59,18 @@ func IsRuntimeModeAbove(mode, ceiling RuntimeMode) bool {
 	return mr > cr
 }
 
+func StricterRuntimeMode(a, b RuntimeMode) RuntimeMode {
+	if IsRuntimeModeAbove(a, b) {
+		return b
+	}
+	return a
+}
+
+func TightensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, toInteraction InteractionMode) bool {
+	return IsRuntimeModeAbove(fromRuntime, toRuntime) ||
+		(fromInteraction != InteractionModePlan && toInteraction == InteractionModePlan)
+}
+
 // InteractionMode controls whether the agent runs normally or in planning mode.
 type InteractionMode string
 

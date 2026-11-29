@@ -534,6 +534,48 @@ func TestHelperProcess(t *testing.T) {
 			"result":           "You have hit your 5-hour usage limit.",
 		})
 
+	case "permission_grant":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_grant"})
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_grant",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "Write",
+				"tool_use_id": "toolu_grant",
+				"input":       map[string]any{"file_path": "notes.txt"},
+				"permission_suggestions": []map[string]any{
+					{"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+					{"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+					{"type": "addRules", "behavior": "allow", "destination": "projectSettings", "rules": []map[string]any{{"toolName": "Write"}}},
+				},
+			},
+		})
+		reply := readFrame()
+		body, _ := reply["response"].(map[string]any)
+		inner, _ := body["response"].(map[string]any)
+		granted, _ := json.Marshal(inner["updatedPermissions"])
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_grant", "result": string(granted)})
+
+	case "permission_switch":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_switch"})
+		control := readFrame()
+		request, _ := control["request"].(map[string]any)
+		writeLine(map[string]any{
+			"type":     "control_response",
+			"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+		})
+		writeLine(map[string]any{
+			"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_switch",
+			"result": fmt.Sprintf("%v %v", request["subtype"], request["mode"]),
+		})
+
 	case "echo_args":
 		if readFrame() == nil {
 			return
@@ -1425,17 +1467,134 @@ func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 		t.Fatalf("StartTurn on fork: %v", err)
 	}
 
-	var resultText string
-	for ev := range sess.Events() {
-		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
-			resultText = ev.Message.Text
-		}
-		if ev.Type == provider.EventTurnTerminal {
-			break
-		}
-	}
+	resultText, persisted := finishTurn(t, sess, nil)
 	if !strings.Contains(resultText, "--resume sess_parent_99") || !strings.Contains(resultText, "--fork-session") {
 		t.Fatalf("expected --resume sess_parent_99 --fork-session, got %q", resultText)
+	}
+	if persisted.NativeThreadRef == nil || persisted.NativeThreadRef.NativeID != "sess_args" {
+		t.Fatalf("the fork's own native session was not recorded: %+v", persisted)
+	}
+
+	relaunched, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer relaunched.Close(ctx)
+	if err := relaunched.StartTurn(ctx, makeTurnInput(threadID, persisted, "after a restart", policy, "")); err != nil {
+		t.Fatalf("StartTurn after restart: %v", err)
+	}
+	resumed, _ := finishTurn(t, relaunched, nil)
+	if !strings.Contains(resumed, "--resume sess_args") || strings.Contains(resumed, "--fork-session") {
+		t.Fatalf("a restarted fork must resume its own session without forking again, got %q", resumed)
+	}
+}
+
+func finishTurn(t *testing.T, sess provider.SessionHandle, decide *domain.ApprovalDecision) (string, domain.ProviderThread) {
+	t.Helper()
+	var text string
+	var thread domain.ProviderThread
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type == provider.EventThreadUpdated && ev.ProviderThread != nil {
+				thread = *ev.ProviderThread
+			}
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				text = ev.Message.Text
+			}
+			if decide != nil && ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil &&
+				ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				response := provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: decide}
+				if err := sess.RespondToRuntimeRequest(context.Background(), response); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				return text, thread
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+}
+
+func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     domain.InteractionMode
+		decision domain.ApprovalDecision
+		want     []string
+		refused  []string
+	}{
+		{"for session", domain.InteractionModeDefault, domain.ApprovalAcceptForSession,
+			[]string{`"toolName":"Write"`, `"mode":"acceptEdits"`}, []string{"projectSettings", "bypassPermissions"}},
+		{"for session while planning", domain.InteractionModePlan, domain.ApprovalAcceptForSession,
+			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
+		{"once", domain.InteractionModeDefault, domain.ApprovalAccept,
+			[]string{"null"}, []string{"toolName", "setMode"}},
+		{"always", domain.InteractionModeDefault, domain.ApprovalAcceptAlways,
+			[]string{"projectSettings"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := newFakeClaudeAdapter(t, "permission_grant")
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: tc.mode, Cwd: t.TempDir()}
+			sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "write notes", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			granted, _ := finishTurn(t, sess, &tc.decision)
+			for _, want := range tc.want {
+				if !strings.Contains(granted, want) {
+					t.Errorf("granted %s, want it to contain %s", granted, want)
+				}
+			}
+			for _, refused := range tc.refused {
+				if strings.Contains(granted, refused) {
+					t.Errorf("granted %s, must not contain %s", granted, refused)
+				}
+			}
+		})
+	}
+}
+
+func TestPermissionModeChangesInARunningTurn(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "permission_switch")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "keep working", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	applier, ok := sess.(provider.PermissionApplier)
+	if !ok {
+		t.Fatal("a Claude session must be able to apply permissions to a running turn")
+	}
+	policy.RuntimeMode = domain.RuntimeModeApprovalRequired
+	applyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := applier.ApplyRuntimePolicy(applyCtx, policy); err != nil {
+		t.Fatalf("ApplyRuntimePolicy: %v", err)
+	}
+	if sent, _ := finishTurn(t, sess, nil); sent != "set_permission_mode default" {
+		t.Fatalf("Claude was told %q", sent)
 	}
 }
 
