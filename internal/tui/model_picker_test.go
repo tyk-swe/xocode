@@ -349,7 +349,6 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		pickerFocusEffort,
 	)
 
-	// Edit effort on synth-claude, then switch to synth-codex and confirm edits do not leak.
 	p, _, _ = applyKeys(p, keySpecial(tea.KeyDown), keySpecial(tea.KeySpace), keySpecial(tea.KeyLeft), keySpecial(tea.KeyLeft))
 	if p.Focus() != pickerFocusProviders {
 		t.Fatalf("expected focus on Providers, got %v", p.Focus())
@@ -371,7 +370,6 @@ func TestModelPickerProviderSwitchingAndCapabilityReconciliation(t *testing.T) {
 		t.Fatalf("expected unsupported Auto mode reconciled to Supervised on synth-codex, got %q", p.SelectedRuntimeMode())
 	}
 
-	// Enter on Providers advances to Models instead of closing immediately.
 	p, act := p.Update(keySpecial(tea.KeyEnter))
 	if act.Closed || act.Result != nil {
 		t.Fatalf("expected Enter on Providers to move to Models instead of closing")
@@ -939,14 +937,12 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 
 	const screenW, screenH = 120, 32
 
-	// Clicking outside the modal closes without applying.
 	outside, act := p.HandleMouse(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, screenW, screenH)
 	if !act.Closed || act.Result != nil {
 		t.Fatalf("expected clicking outside modal to close without result, got %+v", act)
 	}
 	_ = outside
 
-	// Click provider tab for synth-codex -> switches provider and focuses Models.
 	layout := p.computeLayout(screenW, screenH)
 	var codexRect paneRect
 	for _, hit := range layout.providerRects {
@@ -966,7 +962,6 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 		t.Fatalf("expected synth-codex selected and focus on Models, got prov=%s focus=%v", prov.InstanceID, p.Focus())
 	}
 
-	// Click back to synth-claude, select second model row, toggle Ultracode trait, click Fast speed, click Auto-edits, click Apply.
 	layout = p.computeLayout(screenW, screenH)
 	p, _ = p.HandleMouse(clickAt(layout.providerRects[0].rect), screenW, screenH)
 
@@ -974,13 +969,11 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 	if len(layout.modelRects) < 3 {
 		t.Fatalf("expected at least 3 model rows, got %d", len(layout.modelRects))
 	}
-	// Click Show more (legacy) row to expand legacy models.
 	p, act = p.HandleMouse(clickAt(layout.modelRects[2].rect), screenW, screenH)
 	if act.Closed || !p.showLegacy {
 		t.Fatalf("expected clicking Show more row to expand legacy rows without closing")
 	}
 
-	// Wheel scroll down over model list moves cursor cleanly.
 	layout = p.computeLayout(screenW, screenH)
 	prevCursor := p.modelCursor
 	p, _ = p.HandleMouse(tea.MouseMsg{
@@ -992,7 +985,6 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 		t.Fatalf("expected wheel down to advance model cursor from %d to %d, got %d", prevCursor, prevCursor+1, p.modelCursor)
 	}
 
-	// Click first model row (sc-primary) once to select, then click trait, speed, permission, and Apply button.
 	layout = p.computeLayout(screenW, screenH)
 	p, _ = p.HandleMouse(clickAt(layout.modelRects[0].rect), screenW, screenH)
 	if p.SelectedModel() != "sc-primary" {
@@ -1000,12 +992,9 @@ func TestModelPickerMouseInteractionAndOutsideCancel(t *testing.T) {
 	}
 
 	layout = p.computeLayout(screenW, screenH)
-	// Click High effort (index 2) and Ultracode (index 4).
 	p, _ = p.HandleMouse(clickAt(layout.traitRects[2].rect), screenW, screenH)
 	p, _ = p.HandleMouse(clickAt(layout.traitRects[4].rect), screenW, screenH)
-	// Click Fast speed segment (index 1).
 	p, _ = p.HandleMouse(clickAt(layout.speedRects[1].rect), screenW, screenH)
-	// Click Auto-accept edits permission segment (index 1).
 	p, _ = p.HandleMouse(clickAt(layout.permRects[1].rect), screenW, screenH)
 
 	layout = p.computeLayout(screenW, screenH)
@@ -1037,18 +1026,15 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 	)
 	p.SetRuntimeState(true, true)
 
-	// Header shows Discovering... while live discovery is in flight.
 	if !strings.Contains(ansi.Strip(p.View(100, 28)), "Discovering…") {
 		t.Fatalf("expected Discovering indicator while discovering=true")
 	}
 
-	// Ctrl+R triggers RefreshRequested without closing.
 	p, act := p.Update(keySpecial(tea.KeyCtrlR))
 	if act.Closed || !act.RefreshRequested {
 		t.Fatalf("expected Ctrl+R to request refresh without closing, got %+v", act)
 	}
 
-	// UpdateProviders while open merges newly discovered models and preserves selection.
 	updated := cloneProbeResults(providers)
 	updated[0].Models = append([]provider.ModelInfo{{
 		ID:          "sc-live-new",
@@ -1062,10 +1048,9 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 		t.Fatalf("expected newly discovered model visible immediately after UpdateProviders")
 	}
 
-	// Active run blocks cross-provider switch with clear warning, but still allows same-provider model change.
 	p, _ = p.Update(keySpecial(tea.KeyLeft))
-	p, _ = p.Update(keySpecial(tea.KeyRight)) // switch to synth-codex
-	p, _ = p.Update(keySpecial(tea.KeyEnter)) // move to Models
+	p, _ = p.Update(keySpecial(tea.KeyRight))
+	p, _ = p.Update(keySpecial(tea.KeyEnter))
 	p, act = p.Update(keySpecial(tea.KeyEnter))
 	if act.Closed || act.Result != nil {
 		t.Fatalf("expected cross-provider switch blocked while active run is in progress")
@@ -1074,7 +1059,6 @@ func TestModelPickerLiveRefreshActiveRunGuardAndOfflineDiagnostic(t *testing.T) 
 		t.Fatalf("expected active-run warning in statusNotice, got %q", p.statusNotice)
 	}
 
-	// Switch to unavailable provider synth-acp and verify diagnostic detail is displayed when activeRun is false.
 	p.SetRuntimeState(false, false)
 	p, _ = p.Update(keySpecial(tea.KeyLeft))
 	p, _ = p.Update(keySpecial(tea.KeyRight))

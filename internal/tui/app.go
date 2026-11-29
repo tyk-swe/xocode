@@ -497,6 +497,9 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, autoLoadDiff 
 
 	m.timeline.SetProjection(m.activeProj)
 	m.inspector.SetProjection(m.activeProj, m.activeProvider())
+	if m.overlay == OverlayModelPicker {
+		m.modelPicker.SetRuntimeState(m.activeRunInProgress(), m.discoveringModels)
+	}
 	if threadChanged {
 		m.editingQueuedRunID = ""
 		m.composer.SeedHistory(extractUserPrompts(&pCopy))
@@ -1472,6 +1475,9 @@ func (m *Model) enterDraftMode() {
 	m.inspector.SetProjection(nil, nil)
 	m.resetDraftStateForProject(preservedProjectID)
 	m.syncTimelineDraftContext()
+	if m.overlay == OverlayModelPicker {
+		m.modelPicker.SetRuntimeState(false, m.discoveringModels)
+	}
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		m.composer.SetWorkspaceRoot(wd)
 	}
@@ -1578,12 +1584,15 @@ func (m Model) submitDraftThread(text string) (Model, tea.Cmd) {
 	return m, m.createThreadCmd(input)
 }
 
+func (m Model) activeRunInProgress() bool {
+	return !m.draftMode && m.activeShell() != nil && m.activeShell().ActiveRunID != nil
+}
+
 func (m Model) openModelPicker(initialFocus modelPickerFocus) (Model, tea.Cmd) {
 	provID, sel, rtMode, _ := m.currentSelectionSnapshot()
-	activeRunInProgress := !m.draftMode && m.activeShell() != nil && m.activeShell().ActiveRunID != nil
 
 	m.modelPicker.Open(m.providers, provID, sel, rtMode, initialFocus)
-	m.modelPicker.SetRuntimeState(activeRunInProgress, m.discoveringModels)
+	m.modelPicker.SetRuntimeState(m.activeRunInProgress(), m.discoveringModels)
 	m.overlay = OverlayModelPicker
 	return m, nil
 }

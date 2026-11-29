@@ -1517,7 +1517,6 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected Enter on Title field to advance instead of submitting immediately")
 	}
-	// Tab through Model -> Permissions -> Mode -> Workspace (4 tabs; optionless model hides Effort/Speed).
 	for i := 0; i < 4; i++ {
 		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	}
@@ -1669,18 +1668,17 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Alt+M opens Model Picker, switch provider tab from claude -> codex, Enter to Models, Enter to apply.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
 	if m.Overlay() != OverlayModelPicker {
 		t.Fatalf("expected OverlayModelPicker on Alt+M")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})  // focus provider tabs
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight}) // select codex
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter}) // advance to Models
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
 		t.Fatalf("expected Enter on provider tab to advance to Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter}) // apply
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 
 	if m.Overlay() != OverlayNone {
 		t.Fatalf("expected OverlayModelPicker closed after Enter")
@@ -2534,7 +2532,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// 1. Ctrl+O opens the picker cleanly and displays the dropdown chevron in the composer pill.
 	if !strings.Contains(ansi.Strip(m.View()), "▾") {
 		t.Fatalf("expected dropdown chevron affordance on composer model pill")
 	}
@@ -2543,7 +2540,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected Ctrl+O to open OverlayModelPicker on Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
 
-	// 2. Live modelsDiscoveredMsg arriving while picker is open updates models immediately.
 	next, _ := m.Update(modelsDiscoveredMsg{
 		discovered: map[domain.ProviderInstanceID]provider.ProbeResult{
 			"claude": {
@@ -2567,7 +2563,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// 3. Clicking composer Permissions pill opens picker on Permissions.
 	if m.permPillRect.w == 0 {
 		t.Fatalf("expected non-zero permPillRect when thread is in non-default Auto mode")
 	}
@@ -2583,7 +2578,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// 4. /provider and /mode open the picker on a single Enter from the slash popup.
 	m = typeText(t, m, "/provider")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusProviders {
@@ -2598,21 +2592,18 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// 5. /model <alias> resolves canonical ID instead of setting raw alias string.
 	m = typeText(t, m, "/model sonnet")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ActiveProjection().Thread.ModelSelection.Model != "claude-sonnet-5-5" {
 		t.Fatalf("expected /model sonnet resolved to claude-sonnet-5-5, got %q", m.ActiveProjection().Thread.ModelSelection.Model)
 	}
 
-	// 6. /provider <unknown> rejects with helpful error toast listing available providers.
 	m = typeText(t, m, "/provider nonexistent")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.toastLevel != toastError || !strings.Contains(m.toastText, "available:") {
 		t.Fatalf("expected error toast listing available providers, got level=%v text=%q", m.toastLevel, m.toastText)
 	}
 
-	// 7. Command Palette cross-provider switch reconciles incompatible Auto mode before switching to Codex.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
 	m = typeText(t, m, "Switch Provider: codex")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
@@ -2621,7 +2612,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
 	}
 
-	// 8. Session draft memory carries last-picked codex/gpt-6.2-sol into Ctrl+N draft mode without mutating config.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
 	if !m.IsDraftMode() || m.draft.ProviderID != "codex" || m.draft.Model != "gpt-6.2-sol" {
 		t.Fatalf("expected Ctrl+N draft to remember last-picked codex/gpt-6.2-sol, got prov=%s model=%s", m.draft.ProviderID, m.draft.Model)
@@ -2630,7 +2620,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("session draft memory must not mutate defaultConfig")
 	}
 
-	// 9. Clicking Local/Worktree pill in draft mode toggles worktree cleanly.
 	if m.worktreePillRect.w == 0 {
 		t.Fatalf("expected non-zero worktreePillRect in draft mode")
 	}
@@ -2645,19 +2634,18 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected clicking Local pill in draft mode to toggle UseWorktree=true")
 	}
 
-	// 10. New Thread Modal inherits session selection and emits descriptor option IDs (effort + serviceTier).
 	m = typeText(t, m, "/new-modal")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected OverlayNewThread")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})   // Provider (codex)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})   // Model (gpt-6.2-sol)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})   // Effort
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight}) // high
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})   // Speed
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight}) // Fast (serviceTier=priority)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter}) // submit on non-text field
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if len(fb.createdInputs) != 1 {
 		t.Fatalf("expected 1 created thread from modal, got %d", len(fb.createdInputs))
 	}
@@ -2667,5 +2655,52 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 	if created.ModelSelection.Options["effort"] != "high" || created.ModelSelection.Options["serviceTier"] != "priority" {
 		t.Fatalf("expected modal to emit descriptor option keys effort=high and serviceTier=priority, got %+v", created.ModelSelection.Options)
+	}
+}
+
+func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID:       "run_live",
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusRunning,
+	})
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected active thread thr_1, got %q", m.ActiveThreadID())
+	}
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayModelPicker {
+		t.Fatalf("expected provider switch blocked while run_live is active")
+	}
+
+	completed := *fb.threads["thr_1"]
+	completed.Runs = append([]domain.Run(nil), completed.Runs...)
+	completed.Runs[len(completed.Runs)-1].Status = domain.RunStatusCompleted
+	next, cmd := m.Update(backendEventMsg{
+		ok: true,
+		event: Event{
+			Type:       EventThreadUpdated,
+			ThreadID:   "thr_1",
+			Projection: &completed,
+		},
+	})
+	m = runCmd(t, next.(Model), cmd)
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayNone {
+		t.Fatalf("expected provider switch unblocked after run completion while picker stayed open")
+	}
+	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" {
+		t.Fatalf("expected provider switch to codex after run completed, got %+v", fb.providerSwitches)
 	}
 }
