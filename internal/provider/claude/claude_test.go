@@ -199,6 +199,26 @@ func TestHelperProcess(t *testing.T) {
 			"event":      map[string]any{"type": "content_block_stop", "index": 2},
 		})
 		writeLine(map[string]any{
+			"type":       "stream_event",
+			"session_id": "sess_claude_001",
+			"event": map[string]any{
+				"type":  "message_delta",
+				"usage": map[string]any{"output_tokens": 25},
+			},
+		})
+		writeLine(map[string]any{
+			"type":               "stream_event",
+			"session_id":         "sess_claude_001",
+			"parent_tool_use_id": "toolu_task_1",
+			"event": map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id":    "msg_subagent",
+					"usage": map[string]any{"input_tokens": 9000, "output_tokens": 700},
+				},
+			},
+		})
+		writeLine(map[string]any{
 			"type":           "result",
 			"subtype":        "success",
 			"is_error":       false,
@@ -206,9 +226,9 @@ func TestHelperProcess(t *testing.T) {
 			"result":         "Hello world!",
 			"total_cost_usd": 0.0123,
 			"usage": map[string]any{
-				"input_tokens":            100,
-				"cache_read_input_tokens": 40,
-				"output_tokens":           25,
+				"input_tokens":            9300,
+				"cache_read_input_tokens": 120,
+				"output_tokens":           900,
 			},
 		})
 
@@ -816,7 +836,10 @@ loop:
 		t.Fatalf("unexpected tool lifecycle: start=%v done=%v out=%q", gotToolStart, gotToolDone, gotToolOutput)
 	}
 	if gotTokens == nil || gotTokens.InputTokens != 140 || gotTokens.OutputTokens != 25 || gotTokens.CachedInputTokens != 40 {
-		t.Fatalf("unexpected token usage: %+v", gotTokens)
+		t.Fatalf("context usage must describe the latest main model call, not turn totals or subagents: %+v", gotTokens)
+	}
+	if gotTokens.TotalCostUSD == nil || *gotTokens.TotalCostUSD != 0.0123 {
+		t.Fatalf("expected the reported session cost, got %v", gotTokens.TotalCostUSD)
 	}
 	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
 		t.Fatalf("expected completed terminal event, got %+v", termEv)

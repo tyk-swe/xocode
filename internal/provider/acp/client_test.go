@@ -850,7 +850,16 @@ func runFakeACPAgent(scenario string) {
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": "from ACP!"},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "usage_update",
+						"used":          1200,
+						"size":          200000,
+						"cost":          map[string]any{"amount": 0.5, "currency": "USD"},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{
+						StopReason: StopReasonEndTurn,
+						Usage:      &Usage{TotalTokens: 5000, InputTokens: 4000, OutputTokens: 1000},
+					})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "ask_permission":

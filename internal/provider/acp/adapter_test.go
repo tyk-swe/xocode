@@ -238,9 +238,12 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 		gotTerminal       bool
 		reasoningOrdinals []int
 		planOrdinals      []int
+		lastUsage         domain.TokenUsage
 	)
 	for _, ev := range events {
 		switch ev.Type {
+		case provider.EventTokenUsageUpdated:
+			lastUsage = *ev.TokenUsage
 		case provider.EventTurnStarted:
 			gotStarted = true
 		case provider.EventTextDelta:
@@ -315,6 +318,10 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	}
 	if !gotThreadMeta {
 		t.Fatalf("expected thread metadata update with availableCommands")
+	}
+	if lastUsage.UsedTokens != 1200 || lastUsage.MaxTokens == nil || *lastUsage.MaxTokens != 200000 ||
+		lastUsage.TotalCostUSD == nil || *lastUsage.TotalCostUSD != 0.5 || lastUsage.InputTokens != 4000 {
+		t.Fatalf("prompt usage must add the token breakdown without replacing the reported context, window or cost: %+v", lastUsage)
 	}
 }
 

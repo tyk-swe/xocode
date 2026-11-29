@@ -322,6 +322,7 @@ type Session struct {
 	nativeSessionID string
 	activeTurn      *turnState
 	lastTurn        *turnState
+	contextReport   *domain.TokenUsage
 	closed          bool
 	exitedEmitted   bool
 
@@ -1214,6 +1215,9 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			amt := upd.Cost.Amount
 			usage.TotalCostUSD = &amt
 		}
+		s.mu.Lock()
+		s.contextReport = usage
+		s.mu.Unlock()
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTokenUsageUpdated,
 			Driver:            domain.DriverACP,
@@ -1692,6 +1696,12 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		}
 		if resp.Usage.ThoughtTokens != nil {
 			u.ReasoningOutputTokens = int(*resp.Usage.ThoughtTokens)
+		}
+		s.mu.Lock()
+		report := s.contextReport
+		s.mu.Unlock()
+		if report != nil {
+			u.UsedTokens, u.MaxTokens, u.TotalCostUSD = report.UsedTokens, report.MaxTokens, report.TotalCostUSD
 		}
 		turnUsage = u
 		s.emit(provider.ProviderEvent{

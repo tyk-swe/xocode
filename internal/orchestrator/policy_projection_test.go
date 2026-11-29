@@ -170,3 +170,33 @@ func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
 		t.Fatalf("expected the provider start time %v to win, got %v", reported, got)
 	}
 }
+
+func TestApplyEventKeepsLastReportedContextUsage(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := domain.NewThreadID()
+	window, cost := 200000, 0.5
+	thread := domain.ProviderThread{ID: domain.NewProviderThreadID()}
+
+	var proj domain.ThreadProjection
+	apply := func(usage *domain.TokenUsage) *domain.TokenUsage {
+		updated := thread
+		updated.ContextUsage = usage
+		ev, err := domain.NewDomainEvent(domain.EventProviderThreadUpdated, tid, updated, now)
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+		if err := ApplyEvent(&proj, ev); err != nil {
+			t.Fatalf("ApplyEvent: %v", err)
+		}
+		return proj.ProviderThreads[0].ContextUsage
+	}
+
+	apply(&domain.TokenUsage{UsedTokens: 1000, MaxTokens: &window, TotalCostUSD: &cost})
+	if got := apply(nil); got == nil || got.UsedTokens != 1000 {
+		t.Fatalf("a thread update without usage must keep the last usage, got %+v", got)
+	}
+	got := apply(&domain.TokenUsage{UsedTokens: 1500})
+	if got.UsedTokens != 1500 || got.MaxTokens == nil || *got.MaxTokens != window || got.TotalCostUSD == nil || *got.TotalCostUSD != cost {
+		t.Fatalf("a usage report without window or cost must keep the last ones, got %+v", got)
+	}
+}

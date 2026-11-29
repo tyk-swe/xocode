@@ -582,11 +582,25 @@ func upsertProviderSession(proj *domain.ThreadProjection, ps domain.ProviderSess
 func upsertProviderThread(proj *domain.ThreadProjection, pt domain.ProviderThread) {
 	for i := range proj.ProviderThreads {
 		if proj.ProviderThreads[i].ID == pt.ID {
+			pt.ContextUsage = carryTokenUsage(proj.ProviderThreads[i].ContextUsage, pt.ContextUsage)
 			proj.ProviderThreads[i] = pt
 			return
 		}
 	}
 	proj.ProviderThreads = append(proj.ProviderThreads, pt)
+}
+
+func carryTokenUsage(prev, next *domain.TokenUsage) *domain.TokenUsage {
+	if prev == nil {
+		return next
+	}
+	if next == nil {
+		return prev
+	}
+	merged := *next
+	merged.MaxTokens = cmp.Or(next.MaxTokens, prev.MaxTokens)
+	merged.TotalCostUSD = cmp.Or(next.TotalCostUSD, prev.TotalCostUSD)
+	return &merged
 }
 
 func upsertProviderTurn(proj *domain.ThreadProjection, turn domain.ProviderTurn) {

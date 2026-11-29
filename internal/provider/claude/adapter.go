@@ -1244,9 +1244,9 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 	body := ev.Event
 	switch body.Type {
 	case "message_start":
-		if body.Message != nil && body.Message.Usage != nil {
+		if ev.ParentToolUseID == nil && body.Message != nil && body.Message.Usage != nil {
 			s.mu.Lock()
-			turn.currentUsage = MergeStreamUsage(turn.currentUsage, *body.Message.Usage)
+			turn.currentUsage = *body.Message.Usage
 			usageCopy := turn.currentUsage
 			s.mu.Unlock()
 			s.emitTokenUsage(turn, usageCopy, nil)
@@ -1333,7 +1333,7 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		}
 
 	case "message_delta":
-		if body.Usage != nil {
+		if ev.ParentToolUseID == nil && body.Usage != nil {
 			s.mu.Lock()
 			turn.currentUsage = MergeStreamUsage(turn.currentUsage, *body.Usage)
 			usageCopy := turn.currentUsage
@@ -1364,7 +1364,7 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.mu.Unlock()
 	}
 
-	if msg.Message.Usage != nil {
+	if msg.ParentToolUseID == nil && msg.Message.Usage != nil {
 		s.mu.Lock()
 		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *msg.Message.Usage)
 		usageCopy := turn.currentUsage
@@ -1454,10 +1454,10 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	s.activeTurn = nil
 	usageLimited := turn.usageLimited
 	rateLimitResetAt := turn.rateLimitResetAt
-	if res.Usage != nil {
-		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *res.Usage)
-	}
 	finalUsage := turn.currentUsage
+	if finalUsage == (Usage{}) && res.Usage != nil {
+		finalUsage = *res.Usage
+	}
 	hasText := turn.finalText != ""
 	var fallbackItemID domain.TurnItemID
 	if !hasText && !res.IsError && strings.TrimSpace(res.Result) != "" {
