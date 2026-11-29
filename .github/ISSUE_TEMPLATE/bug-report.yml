@@ -1,0 +1,49 @@
+name: Bug report
+description: Something behaves differently from what the documentation says.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Never paste prompts, model outputs, API keys, credentials, or
+        customer data. Suspected vulnerabilities go through
+        [SECURITY.md](https://github.com/tyk-swe/xocode/blob/main/SECURITY.md),
+        not a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: >-
+        The output from `xocode version` or the commit you built from.
+      placeholder: e.g. 0.1.0 (go1.26.0 linux/amd64)
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - Interactive TUI
+        - Headless CLI
+        - Orchestrator V2 engine / SQLite state
+        - Provider adapter (Claude / Codex / ACP)
+        - Git checkpoints / worktrees
+        - Durable YAML workflows
+        - other (name it below)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you observed.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Redact anything sensitive before pasting.
+      render: text
+    validations:
+      required: false
