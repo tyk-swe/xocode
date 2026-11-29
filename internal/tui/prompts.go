@@ -3,12 +3,12 @@ package tui
 import (
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
@@ -238,7 +238,7 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 }
 
 type restore struct {
-	draft string
+	draft composer.Draft
 	plan  string
 }
 
@@ -246,8 +246,8 @@ func (m Model) recover(lost restore) Model {
 	if lost.plan != "" {
 		m = m.hidePlan(lost.plan, false)
 	}
-	if strings.TrimSpace(lost.draft) != "" && m.composer.Empty() {
-		m = m.withComposer(m.composer.SetValue(lost.draft))
+	if !lost.draft.Empty() && m.composer.Empty() {
+		m = m.withComposer(m.composer.Restore(lost.draft))
 	}
 	return m
 }

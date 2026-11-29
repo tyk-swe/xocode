@@ -677,14 +677,17 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 
 	case "enter":
-		text := strings.TrimSpace(m.composer.Value())
+		draft := m.composer.Draft()
+		text := strings.TrimSpace(draft.Text())
 		if text == "" {
 			return m, nil
 		}
 		m = m.withComposer(m.composer.Reset())
 
-		if sc, ok := ParseSlashCommand(text); ok {
-			return m.executeSlashCommand(sc)
+		if _, command := ParseSlashCommand(strings.TrimSpace(draft.Value())); command {
+			if sc, ok := ParseSlashCommand(text); ok {
+				return m.executeSlashCommand(sc)
+			}
 		}
 
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
@@ -694,14 +697,11 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 				ThreadID: m.activeThreadID,
 				RunID:    runID,
 				Text:     text,
-			})
+			}, restore{draft: draft})
 		}
 
-		m.composer = m.composer.Record(text)
-		if m.draftMode || m.activeThreadID == "" {
-			return m.submitDraftThread(text)
-		}
-		return m.dispatchUserMessage(text, "")
+		m.composer = m.composer.Record(draft)
+		return m.dispatchUserMessage(draft, "")
 
 	case "esc":
 		return m.handleComposerEscape()
@@ -871,9 +871,9 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 	return domain.DispatchSteerActive
 }
 
-func (m Model) dispatchUserMessage(text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
-		return m.submitDraftThread(text)
+func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
+	if m.draftMode || m.activeThreadID == "" {
+		return m.submitDraftThread(draft)
 	}
 	mode := explicitMode
 	if mode == "" {
@@ -885,9 +885,9 @@ func (m Model) dispatchUserMessage(text string, explicitMode domain.DispatchMode
 	}
 	return m, m.sendMessageCmd(SendMessageInput{
 		ThreadID:     m.activeThreadID,
-		Text:         text,
+		Text:         strings.TrimSpace(draft.Text()),
 		DispatchMode: mode,
-	})
+	}, restore{draft: draft})
 }
 
 func (m *Model) setToast(level toastKind, text string) tea.Cmd {

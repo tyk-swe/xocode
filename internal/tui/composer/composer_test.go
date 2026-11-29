@@ -95,7 +95,7 @@ func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
 }
 
 func TestRecallWalksHistoryOnlyFromAnEmptyPrompt(t *testing.T) {
-	m := newModel().Record("first").Record("second").Record("/help")
+	m := newModel().Record(composer.Plain("first")).Record(composer.Plain("second")).Record(composer.Plain("/help"))
 
 	m, ok := m.Recall(-1)
 	if !ok || m.Value() != "second" {
@@ -134,5 +134,76 @@ func TestBoxGrowsWithThePromptUpToTheLimit(t *testing.T) {
 	many := len(m.SetValue(strings.Repeat("line\n", 20)).Box(60, false, meta).Lines)
 	if two != empty+1 || many != empty+2 {
 		t.Fatalf("got heights empty=%d two=%d many=%d", empty, two, many)
+	}
+}
+
+func paste(m composer.Model, content string) composer.Model {
+	m, _ = m.Update(tea.PasteMsg{Content: content})
+	return m
+}
+
+func press(m composer.Model, key tea.KeyPressMsg) composer.Model {
+	m, _ = m.Update(key)
+	return m
+}
+
+func TestLargePastesAreSummarizedAndExpandedWhenSent(t *testing.T) {
+	long := strings.Repeat("x", 151)
+	m := typeText(newModel(), "compare ")
+	m = paste(m, "one\r\ntwo\rthree\x1b")
+	m = typeText(m, " with ")
+	m = paste(m, "a\nb\nc")
+	m = typeText(m, " and ")
+	m = paste(m, long)
+	m = paste(m, " short\npaste")
+
+	want := "compare [Pasted ~3 lines] with [Pasted ~3 lines #2] and [Pasted ~1 line] short\npaste"
+	if got := m.Draft().Value(); got != want {
+		t.Fatalf("expected summaries in the editor, got %q", got)
+	}
+	sent := "compare one\ntwo\nthree with a\nb\nc and " + long + " short\npaste"
+	if got := m.Draft().Text(); got != sent {
+		t.Fatalf("expected the pasted content when sent, got %q", got)
+	}
+}
+
+func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
+	pasted := func() composer.Model { return paste(typeText(newModel(), "see "), "a\nb\nc") }
+	left := func(m composer.Model, count int) composer.Model {
+		for range count {
+			m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
+		}
+		return m
+	}
+	cases := map[string]struct {
+		model composer.Model
+		want  string
+	}{
+		"backspace":       {press(pasted(), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see "},
+		"word backward":   {press(typeText(pasted(), "  "), tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl}), "see "},
+		"delete forward":  {press(left(typeText(pasted(), "!"), len("[Pasted ~3 lines]!")), tea.KeyPressMsg{Code: tea.KeyDelete}), "see !"},
+		"plain backspace": {press(typeText(pasted(), "ok"), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see [Pasted ~3 lines]o"},
+	}
+	for name, tc := range cases {
+		if got := tc.model.Draft().Value(); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestStashAndHistoryKeepPastedContent(t *testing.T) {
+	m := paste(newModel(), "a\nb\nc")
+	m, _ = m.Stash()
+	if !m.Empty() {
+		t.Fatalf("expected an empty editor after stashing, got %q", m.Value())
+	}
+	m, _ = m.Stash()
+	if got := m.Draft().Text(); got != "a\nb\nc" {
+		t.Fatalf("a restored stash lost the paste: %q", got)
+	}
+	m = m.Record(m.Draft()).Reset()
+	m, _ = m.Recall(-1)
+	if got := m.Draft(); got.Value() != "[Pasted ~3 lines]" || got.Text() != "a\nb\nc" {
+		t.Fatalf("a recalled prompt lost the paste: %q %q", got.Value(), got.Text())
 	}
 }

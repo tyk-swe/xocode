@@ -98,11 +98,8 @@ func (m Model) Complete() Model {
 		return m.SetValue(value)
 	case popupFiles:
 		file := m.popup.files[m.popup.cursor]
-		for range utf8.RuneCountInString(m.popup.token) {
-			m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
-		}
+		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
 		m.input.InsertString("@" + file + " ")
-		m.recall = -1
 		return m.sync()
 	default:
 		return m

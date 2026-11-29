@@ -217,7 +217,7 @@ func (m Model) deleteThreadCmd(threadID domain.ThreadID) tea.Cmd {
 	}
 }
 
-func (m Model) sendMessageCmd(input SendMessageInput) tea.Cmd {
+func (m Model) sendMessageCmd(input SendMessageInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
@@ -231,7 +231,7 @@ func (m Model) sendMessageCmd(input SendMessageInput) tea.Cmd {
 				notice = "Steer sent to active run"
 			}
 		}
-		return actionResultMsg{notice: notice, err: err, lost: restore{draft: input.Text}}
+		return actionResultMsg{notice: notice, err: err, lost: lost}
 	}
 }
 
@@ -244,12 +244,12 @@ func (m Model) cancelQueuedRunCmd(threadID domain.ThreadID, runID domain.RunID) 
 	}
 }
 
-func (m Model) editQueuedRunCmd(input EditQueuedRunInput) tea.Cmd {
+func (m Model) editQueuedRunCmd(input EditQueuedRunInput, lost restore) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.EditQueuedRun(ctx, input)
-		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: restore{draft: input.Text}}
+		return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: lost}
 	}
 }
 

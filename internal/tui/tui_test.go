@@ -1531,6 +1531,26 @@ func TestFailedSubmitPutsTheTextBack(t *testing.T) {
 	}
 }
 
+func TestLargePasteIsSummarizedAndSentInFull(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	log := "/help is not a command here\nsecond line\nthird line"
+	next, _ := m.Update(tea.PasteMsg{Content: log})
+	m = next.(Model)
+	assertScreen(t, m, []string{"[Pasted ~3 lines]"}, []string{"second line"})
+
+	fb.failSend = errors.New("provider offline")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"provider offline", "[Pasted ~3 lines]"}, []string{helpIntro})
+
+	fb.failSend = nil
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) == 0 || fb.sentMessages[len(fb.sentMessages)-1].Text != log {
+		t.Fatalf("expected the pasted content to be sent as a message, got %+v", fb.sentMessages)
+	}
+}
+
 func TestDiffViewerShowsEachSourceAndFollowsNewTurns(t *testing.T) {
 	fb := newFakeBackend()
 	fb.uncommittedDiff = checkpoint.DiffResult{Patch: onePatch("dirty.go", "@@ -1 +1 @@\n-clean\n+dirtyLine\n")}

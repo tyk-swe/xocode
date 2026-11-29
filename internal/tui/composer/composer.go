@@ -25,9 +25,10 @@ type Model struct {
 	files     []string
 	popup     popup
 	dismissed string
-	history   []string
+	pastes    []paste
+	history   []Draft
 	recall    int
-	stashes   []string
+	stashes   []Draft
 }
 
 func New(palette ui.Palette) Model {
@@ -79,6 +80,18 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		m.files = scanned.files
 		return m.sync(), nil
 	}
+	switch msg := msg.(type) {
+	case tea.PasteMsg:
+		return m.paste(msg.Content)
+	case tea.KeyPressMsg:
+		if erased, ok := m.erasePaste(msg); ok {
+			return erased, nil
+		}
+	}
+	return m.edit(msg)
+}
+
+func (m Model) edit(msg tea.Msg) (Model, tea.Cmd) {
 	before := m.input.Value()
 	input, cmd := m.input.Update(msg)
 	m.input = input
@@ -97,16 +110,16 @@ func (m Model) Empty() bool {
 }
 
 func (m Model) SetValue(value string) Model {
-	m.recall, m.dismissed = -1, ""
-	return m.replace(value)
+	return m.Restore(Plain(value))
 }
 
 func (m Model) Reset() Model {
 	return m.SetValue("")
 }
 
-func (m Model) replace(value string) Model {
-	m.input.SetValue(value)
+func (m Model) replace(draft Draft) Model {
+	m.pastes = draft.pastes
+	m.input.SetValue(draft.value)
 	m.input.MoveToEnd()
 	return m.sync()
 }
@@ -117,10 +130,10 @@ func (m Model) Newline() Model {
 	return m.sync()
 }
 
-func (m Model) Record(prompt string) Model {
-	clean := strings.TrimSpace(prompt)
+func (m Model) Record(draft Draft) Model {
+	clean := Draft{value: strings.TrimSpace(draft.value), pastes: draft.pastes}
 	m.recall = -1
-	if clean == "" || strings.HasPrefix(clean, "/") || len(m.history) > 0 && m.history[len(m.history)-1] == clean {
+	if clean.Empty() || strings.HasPrefix(clean.value, "/") || len(m.history) > 0 && m.history[len(m.history)-1].Text() == clean.Text() {
 		return m
 	}
 	m.history = tail(append(slices.Clip(m.history), clean), historyLimit)
@@ -130,7 +143,7 @@ func (m Model) Record(prompt string) Model {
 func (m Model) SeedHistory(prompts []string) Model {
 	m.history = nil
 	for _, prompt := range prompts {
-		m = m.Record(prompt)
+		m = m.Record(Plain(prompt))
 	}
 	return m
 }
@@ -162,17 +175,17 @@ func (m Model) Stash() (Model, string) {
 	}
 	last := m.stashes[len(m.stashes)-1]
 	m.stashes = m.stashes[:len(m.stashes)-1]
-	return m.SetValue(last), "Draft restored"
+	return m.Restore(last), "Draft restored"
 }
 
 func (m Model) StashDraft() Model {
 	if m.Empty() {
 		return m
 	}
-	m.stashes = tail(append(slices.Clip(m.stashes), m.input.Value()), stashLimit)
+	m.stashes = tail(append(slices.Clip(m.stashes), m.Draft()), stashLimit)
 	return m.Reset()
 }
 
-func tail(values []string, limit int) []string {
+func tail(values []Draft, limit int) []Draft {
 	return values[max(len(values)-limit, 0):]
 }

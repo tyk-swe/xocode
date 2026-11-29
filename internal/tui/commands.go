@@ -13,6 +13,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -342,7 +343,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
 			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
-		return m.dispatchUserMessage(sc.Raw, domain.DispatchSteerActive)
+		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchSteerActive)
 
 	case keymap.RunQueue:
 		if m.activeThreadID == "" {
@@ -351,7 +352,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw == "" {
 			return m, m.setToast(toastError, "Usage: /queue <message>")
 		}
-		return m.dispatchUserMessage(sc.Raw, domain.DispatchQueueAfterActive)
+		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchQueueAfterActive)
 
 	case keymap.QueuePromote:
 		return m.promoteOldestQueuedRun()
@@ -371,13 +372,13 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.withComposer(m.composer.Newline()), nil
 
 	case keymap.InputAlternate:
-		text := strings.TrimSpace(m.composer.Value())
-		if text == "" || !m.activeRunInProgress() {
+		draft := m.composer.Draft()
+		if draft.Empty() || !m.activeRunInProgress() {
 			return m, nil
 		}
 		mode := m.alternateFollowUpMode()
-		m = m.withComposer(m.composer.Record(text).Reset())
-		return m.dispatchUserMessage(text, mode)
+		m = m.withComposer(m.composer.Record(draft).Reset())
+		return m.dispatchUserMessage(draft, mode)
 	}
 	return m, nil
 }

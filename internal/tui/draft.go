@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
@@ -230,7 +231,8 @@ func (m *Model) rememberSessionSelection(
 	}
 }
 
-func (m Model) submitDraftThread(text string) (Model, tea.Cmd) {
+func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
+	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
 		ProjectID: m.draft.ProjectID,
 		Title:     cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
@@ -250,5 +252,5 @@ func (m Model) submitDraftThread(text string) (Model, tea.Cmd) {
 	if input.ProjectID == "" {
 		input.ProjectID = m.activeProjectID()
 	}
-	return m, m.createThreadCmd(input, restore{draft: text})
+	return m, m.createThreadCmd(input, restore{draft: draft})
 }
