@@ -312,6 +312,38 @@ func (m Model) setInteractionModeCmd(threadID domain.ThreadID, mode domain.Inter
 	}
 }
 
+func (m Model) implementPlanCmd(threadID domain.ThreadID, leavePlanMode bool, prompt string) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		if leavePlanMode {
+			if err := backend.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault); err != nil {
+				return actionResultMsg{err: err, reload: true}
+			}
+		}
+		err := backend.SendMessage(ctx, SendMessageInput{
+			ThreadID:     threadID,
+			Text:         prompt,
+			DispatchMode: domain.DispatchStartImmediately,
+		})
+		return actionResultMsg{err: err, reload: true}
+	}
+}
+
+func applyEffortSlashOption(opts map[string]any, eff string) {
+	delete(opts, "reasoningEffort")
+	if eff == "default" {
+		delete(opts, "effort")
+		return
+	}
+	opts["effort"] = eff
+}
+
+func applyFastSlashOption(opts map[string]any, fast bool) {
+	delete(opts, "serviceTier")
+	opts["fastMode"] = fast
+}
+
 func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx

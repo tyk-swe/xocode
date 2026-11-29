@@ -1649,17 +1649,11 @@ func (m Model) executePlanAction(kind timelinePlanActionKind, planMD string) (Mo
 		if m.activeThreadID == "" {
 			return m, nil
 		}
-		var cmds []tea.Cmd
-		if m.activeProj != nil && m.activeProj.Thread.InteractionMode != domain.InteractionModeDefault {
-			cmds = append(cmds, m.setInteractionModeCmd(m.activeThreadID, domain.InteractionModeDefault))
-		}
-		cmds = append(cmds, m.sendMessageCmd(SendMessageInput{
-			ThreadID:     m.activeThreadID,
-			Text:         implPrompt,
-			DispatchMode: domain.DispatchStartImmediately,
-		}))
-		cmds = append(cmds, m.setFocus(FocusComposer))
-		return m, tea.Batch(cmds...)
+		leavePlanMode := m.activeProj != nil && m.activeProj.Thread.InteractionMode != domain.InteractionModeDefault
+		return m, tea.Batch(
+			m.implementPlanCmd(m.activeThreadID, leavePlanMode, implPrompt),
+			m.setFocus(FocusComposer),
+		)
 
 	case planActionImplementWorktree:
 		var sel domain.ModelSelection
@@ -1821,11 +1815,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			if m.draft.Options == nil {
 				m.draft.Options = make(map[string]any)
 			}
-			if eff == "default" || eff == "none" {
-				delete(m.draft.Options, "reasoningEffort")
-			} else {
-				m.draft.Options["reasoningEffort"] = eff
-			}
+			applyEffortSlashOption(m.draft.Options, eff)
 			return m, m.setToast(toastSuccess, "Draft reasoning effort: "+eff)
 		}
 		sel := m.activeProj.Thread.ModelSelection
@@ -1833,11 +1823,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		if sel.Options == nil {
 			sel.Options = make(map[string]any)
 		}
-		if eff == "default" {
-			delete(sel.Options, "reasoningEffort")
-		} else {
-			sel.Options["reasoningEffort"] = eff
-		}
+		applyEffortSlashOption(sel.Options, eff)
 		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
 
 	case "fast":
@@ -1854,11 +1840,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			if m.draft.Options == nil {
 				m.draft.Options = make(map[string]any)
 			}
-			if nextFast {
-				m.draft.Options["fastMode"] = true
-			} else {
-				delete(m.draft.Options, "fastMode")
-			}
+			applyFastSlashOption(m.draft.Options, nextFast)
 			return m, m.setToast(toastSuccess, "Draft fast mode: "+yesNo(nextFast))
 		}
 		sel := m.activeProj.Thread.ModelSelection
@@ -1866,11 +1848,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 		if sel.Options == nil {
 			sel.Options = make(map[string]any)
 		}
-		if nextFast {
-			sel.Options["fastMode"] = true
-		} else {
-			delete(sel.Options, "fastMode")
-		}
+		applyFastSlashOption(sel.Options, nextFast)
 		return m, m.setModelSelectionCmd(m.activeThreadID, sel)
 
 	case "mode":

@@ -70,6 +70,7 @@ type fakeBackend struct {
 	commitDiffHits      []string
 	gitStatusHits       int
 	enforceSwitchMode   bool
+	failInteractionMode error
 	mutationOrder       []string
 
 	// Subscription channels
@@ -636,6 +637,10 @@ func (f *fakeBackend) SetRuntimeMode(_ context.Context, threadID domain.ThreadID
 func (f *fakeBackend) SetInteractionMode(_ context.Context, threadID domain.ThreadID, mode domain.InteractionMode) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.mutationOrder = append(f.mutationOrder, "interaction:"+string(mode))
+	if f.failInteractionMode != nil {
+		return f.failInteractionMode
+	}
 	f.interactionSets = append(f.interactionSets, mode)
 	if p, ok := f.threads[threadID]; ok {
 		p.Thread.InteractionMode = mode
@@ -646,6 +651,7 @@ func (f *fakeBackend) SetInteractionMode(_ context.Context, threadID domain.Thre
 func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.mutationOrder = append(f.mutationOrder, "send")
 	f.sentMessages = append(f.sentMessages, input)
 	if p, ok := f.threads[input.ThreadID]; ok {
 		intent := domain.InputIntentTurnStart
@@ -2290,5 +2296,114 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	}
 	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "switch:claude" || fb.mutationOrder[1] != "mode:full-access" {
 		t.Fatalf("expected provider switch before upgrading runtime mode, got order %v", fb.mutationOrder)
+	}
+}
+
+func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.ModelSelection = domain.ModelSelection{
+		InstanceID: "codex",
+		Model:      "gpt-6.2-sol",
+		Options: map[string]any{
+			"effort":      "low",
+			"serviceTier": "default",
+		},
+	}
+	fb.threads["thr_1"].Thread.InteractionMode = domain.InteractionModePlan
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	// /effort high must update canonical "effort" and remove any stale "reasoningEffort".
+	m, cmd := m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"high"}})
+	m = runCmd(t, m, cmd)
+	opts := m.ActiveProjection().Thread.ModelSelection.Options
+	if opts["effort"] != "high" {
+		t.Fatalf("expected /effort high to update canonical effort key, got %+v", opts)
+	}
+	if _, hasLegacy := opts["reasoningEffort"]; hasLegacy {
+		t.Fatalf("expected /effort high to remove competing reasoningEffort key, got %+v", opts)
+	}
+
+	// /effort default must clear canonical "effort" as well.
+	m, cmd = m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"default"}})
+	m = runCmd(t, m, cmd)
+	opts = m.ActiveProjection().Thread.ModelSelection.Options
+	if _, hasEff := opts["effort"]; hasEff {
+		t.Fatalf("expected /effort default to clear canonical effort key, got %+v", opts)
+	}
+
+	// /fast on must reconcile competing serviceTier="default" and set fastMode=true.
+	m, cmd = m.executeSlashCommand(SlashCommand{Name: "fast", Args: []string{"on"}})
+	m = runCmd(t, m, cmd)
+	opts = m.ActiveProjection().Thread.ModelSelection.Options
+	if opts["fastMode"] != true {
+		t.Fatalf("expected /fast on to set fastMode=true, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected /fast on to remove competing serviceTier, got %+v", opts)
+	}
+
+	// /fast off must clear serviceTier and preserve explicit fastMode=false.
+	fb.threads["thr_1"].Thread.ModelSelection.Options["serviceTier"] = "priority"
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+	m, cmd = m.executeSlashCommand(SlashCommand{Name: "fast", Args: []string{"off"}})
+	m = runCmd(t, m, cmd)
+	opts = m.ActiveProjection().Thread.ModelSelection.Options
+	if v, ok := opts["fastMode"].(bool); !ok || v {
+		t.Fatalf("expected /fast off to preserve explicit fastMode=false, got %+v", opts)
+	}
+	if _, hasTier := opts["serviceTier"]; hasTier {
+		t.Fatalf("expected /fast off to remove competing serviceTier, got %+v", opts)
+	}
+
+	// Draft mode: /effort and /fast must also reconcile canonical effort, serviceTier, and explicit fastMode=false.
+	m.enterDraftMode()
+	m.draft.Options = map[string]any{"effort": "low", "serviceTier": "priority"}
+	m, _ = m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"xhigh"}})
+	if m.draft.Options["effort"] != "xhigh" {
+		t.Fatalf("expected draft /effort xhigh to update canonical effort, got %+v", m.draft.Options)
+	}
+	m, _ = m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"default"}})
+	if _, hasEff := m.draft.Options["effort"]; hasEff {
+		t.Fatalf("expected draft /effort default to clear effort, got %+v", m.draft.Options)
+	}
+	m, _ = m.executeSlashCommand(SlashCommand{Name: "fast", Args: []string{"off"}})
+	if v, ok := m.draft.Options["fastMode"].(bool); !ok || v {
+		t.Fatalf("expected draft /fast off to preserve explicit fastMode=false, got %+v", m.draft.Options)
+	}
+	if _, hasTier := m.draft.Options["serviceTier"]; hasTier {
+		t.Fatalf("expected draft /fast off to remove competing serviceTier, got %+v", m.draft.Options)
+	}
+
+	// Implement Plan must leave plan mode BEFORE sending the implementation prompt, and abort send if mode update fails.
+	m.draftMode = false
+	m.activeThreadID = "thr_1"
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+
+	fb.mu.Lock()
+	fb.mutationOrder = nil
+	fb.sentMessages = nil
+	fb.failInteractionMode = fmt.Errorf("mode switch failed")
+	fb.mu.Unlock()
+
+	m, cmd = m.executePlanAction(planActionImplement, "1. Ship fix")
+	m = runCmd(t, m, cmd)
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("Implement Plan must not send prompt when leaving plan mode fails, got %+v", fb.sentMessages)
+	}
+
+	fb.mu.Lock()
+	fb.mutationOrder = nil
+	fb.failInteractionMode = nil
+	fb.mu.Unlock()
+
+	m, cmd = m.executePlanAction(planActionImplement, "1. Ship fix")
+	m = runCmd(t, m, cmd)
+	if len(fb.sentMessages) != 1 {
+		t.Fatalf("expected Implement Plan to send implementation prompt, got %+v", fb.sentMessages)
+	}
+	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "interaction:default" || fb.mutationOrder[1] != "send" {
+		t.Fatalf("expected leaving plan mode strictly before sending prompt, got order %v", fb.mutationOrder)
 	}
 }

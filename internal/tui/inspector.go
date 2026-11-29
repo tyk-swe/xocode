@@ -1056,7 +1056,7 @@ func extractEffortFromOptions(opts map[string]any) string {
 	if len(opts) == 0 {
 		return ""
 	}
-	for _, k := range []string{"reasoningEffort", "effort"} {
+	for _, k := range []string{"effort", "reasoningEffort"} {
 		if v, ok := opts[k].(string); ok && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
 		}
