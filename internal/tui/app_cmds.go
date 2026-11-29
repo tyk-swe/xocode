@@ -62,6 +62,7 @@ type (
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
 	}
 	threadLoadedMsg struct {
+		threadID   domain.ThreadID
 		projection domain.ThreadProjection
 		err        error
 	}
@@ -148,7 +149,7 @@ func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {
 	ctx := m.ctx
 	return func() tea.Msg {
 		proj, err := backend.GetThread(ctx, threadID)
-		return threadLoadedMsg{projection: proj, err: err}
+		return threadLoadedMsg{threadID: threadID, projection: proj, err: err}
 	}
 }
 

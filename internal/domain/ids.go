@@ -66,6 +66,10 @@ func NewWorkflowRunID() WorkflowRunID         { return WorkflowRunID(newPrefixed
 func NewWorkflowStepID() WorkflowStepID       { return WorkflowStepID(newPrefixedID("wfs")) }
 func NewWorkflowAskID() WorkflowAskID         { return WorkflowAskID(newPrefixedID("wfa")) }
 
+func AssistantMessageItemID(id MessageID) TurnItemID {
+	return TurnItemID("asst_" + string(id))
+}
+
 func (id ProjectID) String() string          { return string(id) }
 func (id ThreadID) String() string           { return string(id) }
 func (id RunID) String() string              { return string(id) }

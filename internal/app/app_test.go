@@ -366,13 +366,24 @@ doneWaiting:
 	m = sized.(tui.Model)
 	runBatch(initCmd)
 
+	if !m.IsDraftMode() || m.ActiveThreadID() != "" {
+		t.Fatal("expected Home on launch with a saved thread")
+	}
+	inbox, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	if !strings.Contains(inbox.View(), createdProj.Thread.Title) {
+		t.Fatal("created thread is missing from the inbox")
+	}
+	selected, load := inbox.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = selected.(tui.Model)
+	runBatch(load)
+
 	if m.ActiveThreadID() != createdProj.Thread.ID {
 		t.Fatalf("expected TUI model to select thread %s, got %s", createdProj.Thread.ID, m.ActiveThreadID())
 	}
 
 	view := m.View()
-	if !strings.Contains(view, "TUI Smoke Thread") {
-		t.Fatalf("expected TUI View() to render thread title, got:\n%s", view)
+	if !strings.Contains(view, createdProj.Thread.Title) || !strings.Contains(view, "real App backend!") {
+		t.Fatalf("expected thread title and assistant reply, got:\n%s", view)
 	}
 }
 

@@ -528,12 +528,12 @@ func (m modelPickerModel) updateProviders(msg tea.KeyMsg) (modelPickerModel, mod
 			m.providerIdx--
 			m.onProviderSwitched()
 		}
-	case "right", "l", "ctrl+n":
+	case "right", "l", "down", "j", "ctrl+n":
 		if len(m.providers) > 1 && m.providerIdx < len(m.providers)-1 {
 			m.providerIdx++
 			m.onProviderSwitched()
 		}
-	case "down", "j", "enter":
+	case "enter":
 		m.focus = pickerFocusModels
 	}
 	return m, modelPickerAction{}
@@ -1520,18 +1520,18 @@ func (m modelPickerModel) computeLayout(maxWidth, maxHeight int) pickerLayout {
 
 	divider := m.theme.Subtle.Render(strings.Repeat("─", innerW))
 	headerLine, refreshSpan := m.renderHeader(innerW)
-	provLine, provSpans := m.renderProviderTabs(innerW)
+	provLines, provSpans := m.renderProviders(innerW, min(4, max(innerH-10, 1)))
 	speedLine, speedSpans, hasSpeed := m.renderSpeedBar(innerW)
 	compactPerms := innerW < 78
 	permLine, permSpans := m.renderPermissionsBar(innerW, compactPerms)
 	previewLine := m.renderStatusPreview(innerW)
 	footerLine, applySpan, cancelSpan := m.renderActionFooter(innerW)
 
-	overhead := 8
+	overhead := 7 + len(provLines)
 	if hasSpeed {
 		overhead++
 	}
-	bodyH := min(max(innerH-overhead, 4), 12)
+	bodyH := min(max(innerH-overhead, 2), 12)
 
 	hasTraits := len(m.traitRows()) > 0
 	twoCol := hasTraits && innerW >= 56
@@ -1579,7 +1579,9 @@ func (m modelPickerModel) computeLayout(maxWidth, maxHeight int) pickerLayout {
 	}
 
 	contentLines := make([]string, 0, innerH)
-	contentLines = append(contentLines, headerLine, provLine, divider)
+	contentLines = append(contentLines, headerLine)
+	contentLines = append(contentLines, provLines...)
+	contentLines = append(contentLines, divider)
 	bodyStartRow := len(contentLines)
 	contentLines = append(contentLines, bodyLines...)
 	contentLines = append(contentLines, divider)
@@ -1619,7 +1621,7 @@ func (m modelPickerModel) computeLayout(maxWidth, maxHeight int) pickerLayout {
 		for _, sp := range provSpans {
 			layout.providerRects = append(layout.providerRects, pickerIndexedRect{
 				idx:  sp.idx,
-				rect: paneRect{x: contentX + sp.rect.x, y: contentY + 1, w: sp.rect.w, h: 1},
+				rect: paneRect{x: contentX + sp.rect.x, y: contentY + 1 + sp.rect.y, w: sp.rect.w, h: 1},
 			})
 		}
 	}
@@ -1692,108 +1694,34 @@ func (m modelPickerModel) renderHeader(width int) (string, paneRect) {
 	return alignLeftRight(title, right, width), paneRect{x: width - rw, y: 0, w: rw, h: 1}
 }
 
-func (m modelPickerModel) renderProviderTabs(width int) (string, []pickerIndexedRect) {
+func (m modelPickerModel) renderProviders(width, rows int) ([]string, []pickerIndexedRect) {
 	label := m.renderSectionLabel("Providers", m.focus == pickerFocusProviders)
 	if len(m.providers) == 0 {
-		return truncateString(label+" "+m.theme.Muted.Render("(none)"), width), nil
+		return []string{label + " (none)"}, nil
 	}
-
-	activeIdx := clampInt(m.providerIdx, 0, len(m.providers)-1)
-	renderedChips := make([]string, len(m.providers))
-	chipWidths := make([]int, len(m.providers))
-	for i, p := range m.providers {
+	start := scrollWindowStart(m.providerIdx, len(m.providers), rows)
+	prefix := label + "  "
+	offset := visualWidth(prefix)
+	var lines []string
+	var hits []pickerIndexedRect
+	for i := start; i < min(len(m.providers), start+rows); i++ {
+		p := m.providers[i]
 		name := strings.TrimSpace(p.DisplayName)
 		if name == "" {
 			name = string(p.InstanceID)
 		}
-		dot := "●"
 		if !p.Available {
-			dot = "○"
+			name += " (off)"
 		}
-		text := fmt.Sprintf("%s %s", dot, name)
-		if !p.Available {
-			text += " (off)"
+		item := m.theme.Muted.Render("  " + name)
+		if i == m.providerIdx {
+			item = m.theme.Bold.Render("▸ " + name)
 		}
-		switch {
-		case i == activeIdx && m.focus == pickerFocusProviders:
-			renderedChips[i] = m.theme.OptionActive.Render(text)
-		case i == activeIdx:
-			renderedChips[i] = m.theme.ComposerPillActive.Render(text)
-		case !p.Available:
-			renderedChips[i] = m.theme.ComposerPillInactive.Render(text)
-		default:
-			renderedChips[i] = m.theme.ComposerPill.Render(text)
-		}
-		chipWidths[i] = visualWidth(renderedChips[i])
+		hits = append(hits, pickerIndexedRect{idx: i, rect: paneRect{x: offset, y: len(lines), w: width - offset, h: 1}})
+		lines = append(lines, truncateString(prefix+item, width))
+		prefix = strings.Repeat(" ", offset)
 	}
-
-	prefix := label + " "
-	prefixW := visualWidth(prefix)
-	availW := max(width-prefixW, 4)
-
-	startIdx := 0
-	endIdx := len(m.providers)
-	totalW := 0
-	for i, w := range chipWidths {
-		if i > 0 {
-			totalW++
-		}
-		totalW += w
-	}
-
-	if totalW > availW {
-		budget := max(availW-4, 4)
-		startIdx = activeIdx
-		endIdx = activeIdx + 1
-		used := chipWidths[activeIdx]
-		for {
-			expanded := false
-			if startIdx > 0 && used+1+chipWidths[startIdx-1] <= budget {
-				startIdx--
-				used += 1 + chipWidths[startIdx]
-				expanded = true
-			}
-			if endIdx < len(m.providers) && used+1+chipWidths[endIdx] <= budget {
-				used += 1 + chipWidths[endIdx]
-				endIdx++
-				expanded = true
-			}
-			if !expanded {
-				break
-			}
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString(prefix)
-	curX := prefixW
-	if startIdx > 0 {
-		ind := m.theme.Subtle.Render("‹ ")
-		b.WriteString(ind)
-		curX += visualWidth(ind)
-	}
-
-	spans := make([]pickerIndexedRect, 0, endIdx-startIdx)
-	for i := startIdx; i < endIdx; i++ {
-		if i > startIdx {
-			b.WriteByte(' ')
-			curX++
-		}
-		w := chipWidths[i]
-		b.WriteString(renderedChips[i])
-		if curX < width {
-			spans = append(spans, pickerIndexedRect{
-				idx:  i,
-				rect: paneRect{x: curX, y: 0, w: min(w, width-curX), h: 1},
-			})
-		}
-		curX += w
-	}
-	if endIdx < len(m.providers) {
-		b.WriteString(m.theme.Subtle.Render(" ›"))
-	}
-
-	return truncateString(b.String(), width), spans
+	return lines, hits
 }
 
 func (m modelPickerModel) renderModelsColumn(width, height int) ([]string, []int) {
@@ -2207,8 +2135,8 @@ func (m modelPickerModel) renderActionFooter(width int) (string, paneRect, paneR
 	hints := "Tab section · ↑↓/←→ move · Enter apply · Esc cancel"
 	compactHints := "Tab · Enter apply · Esc cancel"
 	if m.focus == pickerFocusProviders {
-		hints = "←→ provider · Enter models · Tab section · Esc cancel"
-		compactHints = "←→ provider · Enter models · Esc cancel"
+		hints = "↑↓ provider · Enter models · Tab section · Esc cancel"
+		compactHints = "↑↓ provider · Enter models · Esc cancel"
 	} else if m.focus == pickerFocusModels && m.searchQuery != "" {
 		hints = "↑↓ pick · Enter apply · Esc clear filter"
 		compactHints = "Enter apply · Esc clear"

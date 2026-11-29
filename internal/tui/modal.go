@@ -7,7 +7,6 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -1053,8 +1052,8 @@ func (h helpModal) buildContent(innerW int) string {
 		row("Ctrl+K / Ctrl+P", "Command palette (fuzzy jump)"),
 		row("Ctrl+N", "Instant new draft thread"),
 		row("Ctrl+Shift+N", "Full New Thread modal (branch, base ref)"),
-		row("Ctrl+B", "Toggle left Inbox sidebar"),
-		row("Ctrl+D", "Toggle right Diff / Inspector panel"),
+		row("Ctrl+B", "Open or close the searchable inbox"),
+		row("Ctrl+D", "Open or close workspace changes"),
 		row("Tab / Shift+Tab", "Cycle pane focus (outside composer)"),
 		row("F6 / Shift+F6", "Cycle pane focus from anywhere"),
 		row("Ctrl+E", "Expand / collapse work groups & tools"),
@@ -1074,14 +1073,15 @@ func (h helpModal) buildContent(innerW int) string {
 		row("Alt+S / Ctrl+Shift+Enter", "Promote oldest queued run to steer"),
 		row("Alt+Up / Alt+X", "Edit or cancel latest queued run"),
 		"",
-		h.theme.SectionHeader.Render("Sidebar (Inbox)"),
+		h.theme.SectionHeader.Render("Inbox"),
 		row("p / s / u (Ctrl+Z)", "Pin / Settle / Undo (5s)"),
 		row("r / d / a / A", "Rename / Delete (confirm) / Archive / Show archived"),
 		row("g / n / N / /", "Inbox vs Projects / Draft / Modal / Filter"),
 		"",
-		h.theme.SectionHeader.Render("Timeline & Diff Panel"),
+		h.theme.SectionHeader.Render("Transcript and context"),
 		row("n / p / j / k + Enter", "Select and toggle work group or open turn diff"),
 		row("1 / 2 / 3 (plan)", "Implement Plan / Worktree / Refine Plan"),
+		row("1–4 (context)", "Changes / Context / Subagents / Workflows"),
 		row("s / [ / ] (Diff)", "Switch Diff source (Turn / Uncommitted / Branch / Commits)"),
 		row("z / r (Diff)", "Maximize Diff / Edit from here rollback modal"),
 		"",
@@ -1116,21 +1116,4 @@ func clampRenderedBox(rendered string, maxWidth, maxHeight int) string {
 		lines = lines[:maxHeight]
 	}
 	return strings.Join(lines, "\n")
-}
-
-func renderCenteredOverlay(base string, overlay string, width, height int) string {
-	if width <= 0 || height <= 0 {
-		return overlay
-	}
-	_ = base
-	clamped := clampRenderedBox(overlay, width, height)
-	placed := lipgloss.Place(
-		width,
-		height,
-		lipgloss.Center,
-		lipgloss.Center,
-		clamped,
-		lipgloss.WithWhitespaceChars(" "),
-	)
-	return clampRenderedBox(placed, width, height)
 }

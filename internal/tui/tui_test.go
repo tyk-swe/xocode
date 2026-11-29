@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -1061,7 +1061,12 @@ func typeText(t *testing.T, m Model, s string) Model {
 
 func bootModel(t *testing.T, fb *fakeBackend, width, height int) Model {
 	t.Helper()
-	m := NewModel(fb)
+	return bootWithOptions(t, fb, width, height, WithInitialThread("thr_1"))
+}
+
+func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...Option) Model {
+	t.Helper()
+	m := NewModel(fb, opts...)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
 	m = next.(Model)
 	m = runCmd(t, m, m.Init())
@@ -1072,37 +1077,27 @@ func bootModel(t *testing.T, fb *fakeBackend, width, height int) Model {
 
 func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootModel(t, fb, 160, 45)
+	m := NewModel(fb)
 	defer m.Close()
-
-	if m.ActiveThreadID() != "thr_1" {
-		t.Fatalf("expected active thread thr_1, got %q", m.ActiveThreadID())
+	m = typeText(t, m, "draft in progress")
+	m = runCmd(t, m, m.Init())
+	if !m.IsDraftMode() || m.ActiveThreadID() != "" || len(fb.readThreads) > 0 {
+		t.Fatalf("opening Home selected a saved thread")
 	}
-
-	if m.showInspector {
-		t.Fatalf("expected Diff/Inspector drawer closed by default at wide width")
+	if !strings.Contains(m.View(), "draft in progress") {
+		t.Fatal("loading the inbox removed text entered on Home")
 	}
-
-	viewWide := m.View()
-	for _, want := range []string{"XOCODE", "Implement TUI", "Fix SQLite WAL lock", "feat/tui", "Build the Bubble Tea TUI layout"} {
-		if !strings.Contains(viewWide, want) {
-			t.Errorf("wide view missing expected text %q", want)
-		}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
+	inbox := m.View()
+	if !strings.Contains(inbox, "Implement TUI") || !strings.Contains(inbox, "Fix SQLite WAL lock") || strings.Contains(inbox, "Hidden Subagent Thread") {
+		t.Fatalf("inbox shows unexpected threads:\n%s", inbox)
 	}
-	if strings.Contains(viewWide, "Hidden Subagent Thread") {
-		t.Errorf("subagent child thread should be hidden from primary sidebar list")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if !strings.Contains(m.View(), "draft in progress") || strings.Contains(m.View(), "Fix SQLite WAL lock") {
+		t.Fatal("closing the inbox did not restore the Home draft")
 	}
-
-	// Opening Diff drawer via Ctrl+D shows checkpoints and restores clean state on close.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if !strings.Contains(m.View(), "CHECKPOINTS") {
-		t.Errorf("expected CHECKPOINTS visible after opening Diff drawer with Ctrl+D")
-	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-
-	// Select second thread via sidebar navigation.
-	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
+	m = typeText(t, m, "/SQLite")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ActiveThreadID() != "thr_2" {
 		t.Fatalf("expected thread switch to thr_2, got %q", m.ActiveThreadID())
@@ -1123,9 +1118,26 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		if sz[0] < 90 && (m.showSidebar || m.showInspector) {
 			t.Errorf("expected sidebar & inspector auto-collapsed at narrow width %d", sz[0])
 		}
-		if h := lipgloss.Height(v); h > sz[1]+4 {
-			t.Errorf("view height %d significantly exceeded terminal height %d at %dx%d", h, sz[1], sz[0], sz[1])
+		assertStrictFrameBounds(t, "conversation", v, sz[0], sz[1])
+		if !strings.Contains(v, "Fix SQLite WAL lock") || (sz[0] >= 108) != strings.Contains(v, "Thread details") {
+			t.Errorf("title or context missing at %dx%d:\n%s", sz[0], sz[1], v)
 		}
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !strings.Contains(m.View(), "Turn changes") {
+		t.Fatal("changes did not open on a narrow terminal")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	if m.Focus() != FocusComposer || strings.Contains(m.View(), "Turn changes") {
+		t.Fatal("moving focus to the composer left the drawer covering the conversation")
+	}
+
+	pending := m.loadThreadCmd(m.ActiveThreadID())
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = typeText(t, m, "another draft")
+	m = runCmd(t, m, pending)
+	if m.ActiveThreadID() != "" || !strings.Contains(m.View(), "another draft") {
+		t.Fatal("a late thread load displaced the Home draft")
 	}
 }
 
@@ -1177,6 +1189,26 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	}
 	if !strings.Contains(view, "streaming") {
 		t.Errorf("expected streaming pill on active assistant card")
+	}
+}
+
+func TestTranscriptPreservesAssistantBlocksAndRendersMessageFallbackOnce(t *testing.T) {
+	first, second := domain.MessageID("first"), domain.MessageID("second")
+	block := func(id domain.TurnItemID, messageID *domain.MessageID, text string) domain.TurnItem {
+		return domain.TurnItem{ID: id, Type: domain.TurnItemAssistantMessage, MessageID: messageID, Text: text, Status: domain.TurnItemStatusCompleted}
+	}
+	timeline := newTimelineModel(DefaultTheme())
+	timeline.SetSize(80, 24)
+	timeline.SetProjection(&domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		block("provider-a", &first, "Repeated line"),
+		block("provider-b", &first, "Repeated line"),
+		block("provider-c", &first, "Final paragraph"),
+		block(domain.AssistantMessageItemID(first), &first, "Repeated line\nRepeated line\nFinal paragraph"),
+		block(domain.AssistantMessageItemID(second), &second, "Repeated line"),
+	}})
+	view := timeline.View()
+	if strings.Count(view, "Repeated line") != 3 || strings.Count(view, "Final paragraph") != 1 {
+		t.Fatalf("unexpected assistant transcript:\n%s", view)
 	}
 }
 
@@ -1275,6 +1307,7 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	}
 
 	// /help opens help overlay and Esc closes it
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	m = typeText(t, m, "/help")
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Overlay() != OverlayHelp || !strings.Contains(m.View(), "XOCODE SHORTCUTS") {
@@ -1396,11 +1429,6 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	if m.showInspector {
-		t.Fatalf("expected Diff/Inspector panel closed by default even on wide terminal")
-	}
-
-	// Opening Diff with Ctrl+D opens Checkpoints/Diff tab, focuses Inspector, and loads checkpoint #0 diff.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
 	if !m.showInspector || m.Focus() != FocusInspector {
 		t.Fatalf("expected Ctrl+D to open and focus Inspector, got show=%v focus=%v", m.showInspector, m.Focus())
@@ -1448,9 +1476,12 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 
 	// Switch to Info (2), Subagents (3), Workflows (4) tabs and verify content + Ask answering.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	infoView := m.View()
-	if !strings.Contains(infoView, "TOKEN USAGE") || !strings.Contains(infoView, "CAPABILITIES") {
-		t.Errorf("expected token usage and capabilities on Info tab")
+	if !strings.Contains(m.View(), "Token usage") {
+		t.Errorf("missing reported token usage in thread context")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnd})
+	if !strings.Contains(m.View(), "Capabilities") {
+		t.Errorf("missing provider capabilities after scrolling through context")
 	}
 
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
@@ -1559,7 +1590,7 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	fb := newFakeBackend()
 	fb.threads = make(map[domain.ThreadID]*domain.ThreadProjection)
 
-	m := bootModel(t, fb, 140, 36)
+	m := bootWithOptions(t, fb, 140, 36)
 	defer m.Close()
 
 	if !m.IsDraftMode() {
@@ -1569,8 +1600,8 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 		t.Fatalf("expected FocusComposer in draft mode, got %v", m.Focus())
 	}
 	view := m.View()
-	if !strings.Contains(view, "Send a message to start the conversation.") {
-		t.Errorf("expected T3 Code draft empty-state prompt in timeline")
+	if !strings.Contains(view, "Ask anything") {
+		t.Errorf("expected a focused Home prompt")
 	}
 	if !strings.Contains(view, "Local") {
 		t.Errorf("expected Local workspace pill in draft composer")
@@ -1724,10 +1755,11 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
 	view := m.View()
 	for _, want := range []string{"INBOX", "ACTIVE", "WORKING", "Settled (1)"} {
 		if !strings.Contains(view, want) {
-			t.Errorf("expected Inbox section %q in sidebar view", want)
+			t.Errorf("expected Inbox section %q in sidebar view:\n%s", want, view)
 		}
 	}
 
@@ -1794,6 +1826,38 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 	}
 }
 
+func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
+	workspace := t.TempDir()
+	for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
+		if err := os.WriteFile(filepath.Join(workspace, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, route := range []string{"home", "conversation"} {
+		for _, prefix := range []string{"/", "@"} {
+			t.Run(route+prefix, func(t *testing.T) {
+				fb := newFakeBackend()
+				fb.projects[0].WorkspaceRoot = workspace
+				fb.threads["thr_1"].Thread.WorktreePath = workspace
+				opts := []Option{WithInitialProject(fb.projects[0].ID)}
+				if route == "conversation" {
+					opts = append(opts, WithInitialThread("thr_1"))
+				}
+				m := bootWithOptions(t, fb, 44, 12, opts...)
+				defer m.Close()
+				m = typeText(t, m, prefix)
+				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyUp})
+				menu := ansi.Strip(m.View())
+				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+				choice := strings.TrimSpace(m.composer.Value())
+				if choice == prefix || !strings.Contains(menu, choice) {
+					t.Fatalf("completed %q without showing the choice:\n%s", choice, menu)
+				}
+			})
+		}
+	}
+}
+
 func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	wsDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("hello"), 0o644); err != nil {
@@ -1813,18 +1877,16 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	for _, sz := range [][2]int{{140, 36}, {80, 24}} {
 		m := bootModel(t, fb, sz[0], sz[1])
 
-		// Permissions chip hidden when matching default, shown when overridden.
-		if strings.Contains(ansi.Strip(m.View()), "Supervised") {
-			t.Errorf("%dx%d: expected permissions chip hidden when matching default RuntimeMode", sz[0], sz[1])
+		if !strings.Contains(ansi.Strip(m.View()), "Supervised") {
+			t.Errorf("%dx%d: expected current permissions in composer", sz[0], sz[1])
 		}
 
 		// Open / slash command popup and assert strict height & header integrity.
 		m = typeText(t, m, "/mo")
 		slashView := m.View()
 		assertStrictFrameBounds(t, fmt.Sprintf("slash-popup-%dx%d", sz[0], sz[1]), slashView, sz[0], sz[1])
-		slashLines := strings.Split(slashView, "\n")
-		if !strings.Contains(ansi.Strip(slashLines[0]), "XOCODE") {
-			t.Fatalf("%dx%d: header scrolled off when / popup opened (line0=%q)", sz[0], sz[1], ansi.Strip(slashLines[0]))
+		if !strings.Contains(slashView, "Implement TUI") {
+			t.Fatalf("%dx%d: thread title lost while choosing a command", sz[0], sz[1])
 		}
 		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 		m.composer.Reset()
@@ -1836,10 +1898,6 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 		assertStrictFrameBounds(t, fmt.Sprintf("at-popup-%dx%d", sz[0], sz[1]), atView, sz[0], sz[1])
 		if !strings.Contains(atView, "pkg/engine.go") {
 			t.Fatalf("%dx%d: expected @ mention popup to list pkg/engine.go", sz[0], sz[1])
-		}
-		atLines := strings.Split(atView, "\n")
-		if !strings.Contains(ansi.Strip(atLines[0]), "XOCODE") {
-			t.Fatalf("%dx%d: header scrolled off when @ popup opened", sz[0], sz[1])
 		}
 		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 		if !strings.Contains(m.composer.Value(), "@pkg/engine.go ") {
@@ -2059,11 +2117,6 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Diff panel starts closed by default even at 140x36.
-	if m.showInspector {
-		t.Fatalf("expected Diff/Inspector panel closed by default at 140x36")
-	}
-
 	// Ctrl+D opens Diff panel AND immediately focuses Inspector so 's'/'z'/'2' work without F6.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
 	if !m.showInspector || m.inspector.tab != inspectorTabDiff || m.Focus() != FocusInspector {
@@ -2076,10 +2129,9 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 		t.Fatalf("expected Uncommitted diff mode to load and render dirty diff immediately after Ctrl+D")
 	}
 
-	// Closing with Ctrl+D hides Diff panel and restores FocusComposer.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if m.showInspector || m.Focus() != FocusComposer {
-		t.Fatalf("expected Ctrl+D close to hide Diff panel and restore FocusComposer, got show=%v focus=%v", m.showInspector, m.Focus())
+	if !strings.Contains(m.View(), "Token usage") || strings.Contains(m.View(), "+dirtyLine") || m.Focus() != FocusComposer {
+		t.Fatalf("closing Changes did not restore the docked context and composer:\n%s", m.View())
 	}
 
 	// Reopen with Ctrl+D and cycle remaining diff modes without manually setting focus.
@@ -2110,7 +2162,7 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 	// Details tab shows live Git status (branch, upstream, ahead/behind, dirty).
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	detailsView := m.View()
-	if !strings.Contains(detailsView, "GIT WORKSPACE") || !strings.Contains(detailsView, "origin/feat/tui") {
+	if !strings.Contains(detailsView, "Workspace") || !strings.Contains(detailsView, "origin/feat/tui") {
 		t.Errorf("expected live Git workspace status on Details tab")
 	}
 
@@ -2132,6 +2184,29 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("Revert files too must stay blocked outside isolated worktree, got %+v", fb.rollbackInputs)
+	}
+}
+
+func TestCompactChangesShowsDiffAndAllSources(t *testing.T) {
+	m := bootModel(t, newFakeBackend(), 44, 12)
+	defer m.Close()
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !strings.Contains(ansi.Strip(m.View()), "file(s)") {
+		t.Fatalf("checkpoint diff is hidden on a short terminal:\n%s", m.View())
+	}
+	for _, label := range []string{"Turn changes", "Commits"} {
+		view := ansi.Strip(m.View())
+		rows := strings.Split(view, "\n")
+		y := slices.IndexFunc(rows, func(line string) bool { return strings.Contains(line, label) })
+		if y < 0 {
+			t.Fatalf("cannot select %q on a short terminal:\n%s", label, view)
+		}
+		x := ansi.StringWidth(rows[y][:strings.Index(rows[y], label)])
+		next, cmd := m.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		m = runCmd(t, next.(Model), cmd)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "No recent commits") {
+		t.Fatalf("clicking Commits did not switch the diff source:\n%s", m.View())
 	}
 }
 
@@ -2173,7 +2248,6 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 		m.Close()
 	}
 
-	// Mouse hit-testing at 140x36: click Model+Effort pill -> opens OverlayModelPicker; click inspector tab -> switches tab.
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
@@ -2190,18 +2264,17 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Open inspector with Ctrl+D, then click Details tab in inspector top bar.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	tabClick := tea.MouseMsg{
+	contextClick := tea.MouseMsg{
 		X:      m.inspectorRect.x + 10,
-		Y:      m.inspectorRect.y + 1,
+		Y:      m.inspectorRect.y + m.inspector.navigationTop() + 1,
 		Action: tea.MouseActionPress,
 		Button: tea.MouseButtonLeft,
 	}
-	next, cmd := m.Update(tabClick)
+	next, cmd := m.Update(contextClick)
 	m = runCmd(t, next.(Model), cmd)
 	if m.Focus() != FocusInspector || m.inspector.tab != inspectorTabDetails {
-		t.Fatalf("expected clicking Details tab to focus Inspector Details tab, got focus=%v tab=%v", m.Focus(), m.inspector.tab)
+		t.Fatalf("clicking Context selected focus=%v view=%v", m.Focus(), m.inspector.tab)
 	}
 
 	// Mouse wheel over sidebar/inspector/timeline routes cleanly without panicking.
@@ -2210,15 +2283,25 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 		m = next.(Model)
 	}
 
-	// Draft thread hints wrap cleanly without ellipsis truncation even when Diff drawer narrows the center pane.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
 	if !m.IsDraftMode() {
 		t.Fatalf("expected Ctrl+N to enter Draft Thread mode")
 	}
-	draftView := ansi.Strip(m.View())
-	assertStrictFrameBounds(t, "draft-with-diff-140x36", m.View(), 140, 36)
-	if !strings.Contains(draftView, "Ctrl+K palette") || strings.Contains(draftView, "Shift+Ta…") {
-		t.Fatalf("expected Draft Thread hint lines to wrap instead of truncating with ellipsis:\n%s", draftView)
+	assertStrictFrameBounds(t, "home", m.View(), 140, 36)
+	home := ansi.Strip(m.View())
+	if !strings.Contains(home, "Ctrl+B inbox") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "Project context") {
+		t.Fatalf("unexpected Home screen after leaving context:\n%s", home)
+	}
+	for y, line := range strings.Split(home, "\n") {
+		if x := strings.Index(line, "Local"); x >= 0 {
+			click := tea.MouseMsg{X: ansi.StringWidth(line[:x]), Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+			next, cmd := m.Update(click)
+			m = runCmd(t, next.(Model), cmd)
+			break
+		}
+	}
+	if !strings.Contains(m.View(), "New worktree") {
+		t.Fatalf("clicking Local in the centered Home composer did not change the workspace:\n%s\n%s", home, m.View())
 	}
 }
 
@@ -2428,8 +2511,8 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	defer m.Close()
 
 	// Select thr_2 belonging to prj_2 (not projects[0]).
-	m = runCmd(t, m, m.loadThreadCmd("thr_2"))
-	m.activeThreadID = "thr_2"
+	selected, cmd := m.selectThread("thr_2")
+	m = runCmd(t, selected, cmd)
 	if m.activeProjectID() != "prj_2" {
 		t.Fatalf("expected active project prj_2, got %q", m.activeProjectID())
 	}
@@ -2716,20 +2799,16 @@ func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
 	m.draft.InteractionMode = domain.InteractionModePlan
 	m.recalculateLayout()
 
-	if m.worktreePillRect.w != 0 {
-		t.Fatalf("expected clipped worktree pill to have zero hit width on narrow terminal, got %+v", m.worktreePillRect)
+	for y, line := range strings.Split(ansi.Strip(m.View()), "\n") {
+		if x := strings.Index(line, "Send"); x >= 0 {
+			click := tea.MouseMsg{X: ansi.StringWidth(line[:x]), Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+			next, _ := m.Update(click)
+			m = next.(Model)
+			if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
+				t.Fatalf("clicking Send activated another control on a narrow terminal:\n%s", m.View())
+			}
+			return
+		}
 	}
-
-	rightEdgeClick := tea.MouseMsg{
-		X:      m.width - 4,
-		Y:      m.composerRect.y + m.composerRect.h - 2,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
-	}
-	next, _ := m.Update(rightEdgeClick)
-	m = next.(Model)
-	if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
-		t.Fatalf("expected clicking Send area on narrow terminal not to trigger clipped pills, got overlay=%v worktree=%v mode=%v",
-			m.Overlay(), m.draft.UseWorktree, m.draft.InteractionMode)
-	}
+	t.Fatalf("missing Send action on a narrow terminal:\n%s", m.View())
 }

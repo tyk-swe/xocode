@@ -76,7 +76,6 @@ type Theme struct {
 	ComposerPillActive   lipgloss.Style
 	ComposerPillInactive lipgloss.Style
 	ComposerPermWarnPill lipgloss.Style
-	ComposerPlanPill     lipgloss.Style
 	PermSegment          lipgloss.Style
 	PermSegmentActive    lipgloss.Style
 	PermSegmentDanger    lipgloss.Style
@@ -97,9 +96,6 @@ type Theme struct {
 	WorkGroupRowActive  lipgloss.Style
 	TurnDiffCard        lipgloss.Style
 	DiffToolbar         lipgloss.Style
-	DiffSourceTab       lipgloss.Style
-	DiffSourceTabActive lipgloss.Style
-	ThreadDetailsCard   lipgloss.Style
 	PlanActionPrimary   lipgloss.Style
 	PlanActionSecondary lipgloss.Style
 	PlanActionRefine    lipgloss.Style
@@ -145,14 +141,14 @@ type Theme struct {
 }
 
 func DefaultTheme() Theme {
-	bg := lipgloss.Color("#0B0D12")
-	surface := lipgloss.Color("#11141C")
-	surfaceAlt := lipgloss.Color("#181C27")
-	border := lipgloss.Color("#242938")
+	bg := lipgloss.Color("#101010")
+	surface := lipgloss.Color("#181818")
+	surfaceAlt := lipgloss.Color("#222222")
+	border := lipgloss.Color("#393939")
 	borderFocus := lipgloss.Color("#60A5FA")
-	text := lipgloss.Color("#E5E7EB")
-	textMuted := lipgloss.Color("#94A3B8")
-	textSubtle := lipgloss.Color("#64748B")
+	text := lipgloss.Color("#E6E6E6")
+	textMuted := lipgloss.Color("#A9A9A9")
+	textSubtle := lipgloss.Color("#828282")
 	primary := lipgloss.Color("#60A5FA")
 	accent := lipgloss.Color("#38BDF8")
 	success := lipgloss.Color("#34D399")
@@ -332,7 +328,6 @@ func DefaultTheme() Theme {
 			Foreground(textSubtle).
 			Padding(0, 1),
 		ComposerPermWarnPill: pillApproval,
-		ComposerPlanPill:     pillPlanReady,
 		PermSegment: lipgloss.NewStyle().
 			Background(surface).
 			Foreground(textMuted).
@@ -348,9 +343,11 @@ func DefaultTheme() Theme {
 			Bold(true).
 			Padding(0, 1),
 
-		UserCard: cardBase.
-			Background(surface).
-			BorderForeground(border),
+		UserCard: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(primary).
+			Padding(1, 1).
+			Background(surfaceAlt),
 		AssistantCard: lipgloss.NewStyle().
 			Foreground(text).
 			Padding(0, 1),
@@ -361,6 +358,8 @@ func DefaultTheme() Theme {
 			Italic(true).
 			PaddingLeft(1),
 		ToolCard: cardBase.
+			Border(lipgloss.NormalBorder(), false, false, false, true).
+			Background(surface).
 			BorderForeground(border),
 		ToolCardErr: cardBase.
 			BorderForeground(danger),
@@ -388,25 +387,13 @@ func DefaultTheme() Theme {
 		WorkGroupRowActive: lipgloss.NewStyle().
 			Foreground(accent).
 			Bold(true),
-		TurnDiffCard: cardBase.
-			Background(surface).
-			BorderForeground(border),
+		TurnDiffCard: lipgloss.NewStyle().
+			Foreground(textMuted).
+			Padding(0, 1),
 		DiffToolbar: lipgloss.NewStyle().
 			Background(surface).
 			Foreground(textMuted).
 			Padding(0, 1),
-		DiffSourceTab: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(textMuted).
-			Padding(0, 1),
-		DiffSourceTabActive: lipgloss.NewStyle().
-			Background(surfaceAlt).
-			Foreground(text).
-			Bold(true).
-			Padding(0, 1),
-		ThreadDetailsCard: cardBase.
-			Background(surface).
-			BorderForeground(border),
 		PlanActionPrimary: lipgloss.NewStyle().
 			Background(primary).
 			Foreground(darkInk).
