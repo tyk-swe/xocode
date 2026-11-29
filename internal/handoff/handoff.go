@@ -499,9 +499,9 @@ func buildHistoryEntryFromTurnItem(
 		}
 		role = domain.MessageRoleAssistant
 		line = fmt.Sprintf("[Assistant]: %s", text)
-	case domain.TurnItemCommandExecution:
+	case domain.TurnItemCommandExecution, domain.TurnItemFileRead, domain.TurnItemFileSearch:
 		cmd := strings.TrimSpace(item.Command)
-		if cmd == "" {
+		if cmd == "" && item.Type == domain.TurnItemCommandExecution {
 			cmd = strings.TrimSpace(item.ToolName)
 		}
 		if cmd == "" {
