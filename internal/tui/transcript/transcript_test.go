@@ -222,15 +222,17 @@ func TestAssistantBlocksAreKeptAndTheirCombinedCopyIsDropped(t *testing.T) {
 }
 
 func TestResolvedRequestsLeaveOneLineAndPendingOnesStayInTheDock(t *testing.T) {
-	declined := domain.ApprovalDecline
+	declined, accepted := domain.ApprovalDecline, domain.ApprovalAccept
 	request := func(id string) *domain.RuntimeRequestID {
 		value := domain.RuntimeRequestID(id)
 		return &value
 	}
 	view := plain(show(domain.ThreadProjection{
-		RuntimeRequests: []domain.RuntimeRequest{{ID: "req_1", Decision: &declined}},
+		RuntimeRequests: []domain.RuntimeRequest{{ID: "req_1", Decision: &declined}, {ID: "req_3", Decision: &accepted}},
 		TurnItems: []domain.TurnItem{
-			item("q1", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) { it.Prompt, it.RequestID = "Run rm -rf build?", request("req_1") }),
+			item("q1", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) { it.Prompt, it.RequestID = "Edit: /repo/greet.go", request("req_1") }),
+			item("q1b", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) { it.Prompt, it.RequestID = "Edit: /repo/greet.go", request("req_1") }),
+			item("q4", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) { it.Prompt, it.RequestID = "Run go test?", request("req_3") }),
 			item("q2", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) {
 				it.Prompt, it.RequestID, it.Status = "Run make deploy?", request("req_2"), domain.TurnItemStatusWaiting
 			}),
@@ -240,7 +242,10 @@ func TestResolvedRequestsLeaveOneLineAndPendingOnesStayInTheDock(t *testing.T) {
 			}),
 		},
 	}, 80, 24))
-	assertShows(t, view, []string{"Denied: Run rm -rf build?", "Answered: Which journal mode?"}, []string{"make deploy"})
+	assertShows(t, view, []string{"Denied: Edit: greet.go", "Answered: Which journal mode?"}, []string{"make deploy", "go test", "/repo"})
+	if got := strings.Count(view, "Denied:"); got != 1 {
+		t.Errorf("one request reported by two items must leave one line, got %d:\n%s", got, view)
+	}
 }
 
 func TestProviderTextCannotInjectEscapesOrSpinners(t *testing.T) {

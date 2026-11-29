@@ -34,3 +34,17 @@ func SpinnerFrame(frame int) string {
 	frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 	return string(frames[frame%len(frames)])
 }
+
+func RelativeText(root, text string) string {
+	if root = strings.TrimSuffix(root, "/"); root == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, root+"/", "")
+}
+
+func RelativePath(root, path string) string {
+	if root = strings.TrimSuffix(root, "/"); root != "" {
+		path = strings.TrimPrefix(path, root+"/")
+	}
+	return Sanitize(path)
+}

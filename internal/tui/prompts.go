@@ -88,7 +88,7 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 		if shown, ok := m.prompt.(dock.Permission); ok && shown.Key() == key {
 			return shown.Refresh(request, item), nil
 		}
-		return dock.NewPermission(m.palette, request, item), nil
+		return dock.NewPermission(m.palette, request, item, m.activeWorkspaceDir()), nil
 	}
 	key, _, ok := m.readyPlan()
 	if !ok || m.hiddenPlans[key] || !m.composer.Empty() {

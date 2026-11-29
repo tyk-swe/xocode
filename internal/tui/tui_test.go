@@ -1432,6 +1432,30 @@ func TestPermissionPromptReplacesTheComposerUntilAnswered(t *testing.T) {
 	}
 }
 
+func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	path := m.activeWorkspaceDir() + "/internal/greet.go"
+
+	toolID := domain.TurnItemID("itm_edit")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = append(p.TurnItems, domain.TurnItem{
+			ID: toolID, Type: domain.TurnItemFileChange, Ordinal: 99, Status: domain.TurnItemStatusRunning, ToolName: "Edit",
+			Edits: []domain.TextEdit{{Path: path, Old: "hello", New: "goodbye"}},
+		})
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_edit", ThreadID: "thr_1", Kind: domain.RequestKindFileChange, Status: domain.RuntimeRequestPending,
+			ToolItemID: &toolID, Prompt: "Edit: " + path, Reason: "Writes outside the sandbox",
+		}}
+	})
+	view := screen(m)
+	if got := strings.Count(view, "internal/greet.go"); got != 1 {
+		t.Fatalf("expected the edited file to be named once, got %d:\n%s", got, view)
+	}
+	assertScreen(t, m, []string{"← Edit internal/greet.go", "goodbye", "Writes outside the sandbox"}, []string{m.activeWorkspaceDir() + "/internal", "Edit: internal"})
+}
+
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)

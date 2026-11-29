@@ -26,6 +26,7 @@ type Permission struct {
 	palette  ui.Palette
 	request  domain.RuntimeRequest
 	item     *domain.TurnItem
+	root     string
 	selected int
 	scroll   int
 	full     bool
@@ -33,10 +34,10 @@ type Permission struct {
 	feedback textinput.Model
 }
 
-func NewPermission(palette ui.Palette, request domain.RuntimeRequest, item *domain.TurnItem) Permission {
+func NewPermission(palette ui.Palette, request domain.RuntimeRequest, item *domain.TurnItem, root string) Permission {
 	feedback := ui.NewInput(palette, "Tell the agent what to do instead")
 	feedback.CharLimit = feedbackCharLimit
-	return Permission{palette: palette, request: request, item: item, feedback: feedback}
+	return Permission{palette: palette, request: request, item: item, root: root, feedback: feedback}
 }
 
 func (p Permission) Refresh(request domain.RuntimeRequest, item *domain.TurnItem) Permission {
@@ -169,10 +170,51 @@ func (p Permission) head(width int) sheet {
 	sign, label, _ := strings.Cut(permissionRequired, " ")
 	s = s.add(marker.Render(sign) + " " + title.Render(label))
 	prompt := p.request.Prompt
-	if prompt == "" {
+	if prompt == "" && p.subject() == "" {
 		prompt = describe(p.request.Kind)
 	}
-	return s.text(prompt, p.palette.Text).text(p.request.Reason, p.palette.Muted)
+	return s.text(p.unshown(prompt), p.palette.Text).text(p.unshown(p.request.Reason), p.palette.Muted)
+}
+
+func (p Permission) unshown(text string) string {
+	text = ui.RelativeText(p.root, text)
+	subject := p.subject()
+	missing := func(word string) bool { return !strings.Contains(subject, strings.Trim(word, ":")) }
+	if subject != "" && !slices.ContainsFunc(strings.Fields(text), missing) {
+		return ""
+	}
+	return text
+}
+
+func (p Permission) subject() string {
+	if p.item == nil {
+		return ""
+	}
+	item := *p.item
+	if item.Command != "" {
+		return "$ " + item.Command
+	}
+	var lines []string
+	if files, err := diffview.ItemFiles(item); err == nil {
+		for _, file := range files {
+			lines = append(lines, "← "+changeVerb(item)+" "+ui.RelativePath(p.root, file.Path))
+		}
+	}
+	if len(lines) == 0 {
+		for _, change := range item.FileChanges {
+			lines = append(lines, "← "+change.Operation+" "+ui.RelativePath(p.root, change.Path))
+		}
+	}
+	switch {
+	case len(lines) > 0:
+		return strings.Join(lines, "\n")
+	case item.Type == domain.TurnItemFileRead && item.FileName != "":
+		return "→ Read " + ui.RelativePath(p.root, item.FileName)
+	case item.ToolName != "":
+		return strings.TrimSpace("⚙ " + item.ToolName + " " + compactInput(item.Input))
+	default:
+		return ""
+	}
 }
 
 func (p Permission) tail(s sheet) sheet {
@@ -218,40 +260,27 @@ func (p Permission) layout(size Size) sheet {
 }
 
 func (p Permission) body(width int) []string {
-	if p.item == nil {
+	subject := p.subject()
+	if subject == "" {
 		return nil
 	}
-	item := *p.item
 	muted := lipgloss.NewStyle().Foreground(p.palette.Muted)
 	text := lipgloss.NewStyle().Foreground(p.palette.Text)
-	if item.Command != "" {
-		return wrapped("$ "+item.Command, width, text)
-	}
-	files, err := diffview.ItemFiles(item)
-	if err == nil && len(files) > 0 {
-		var rows []string
-		for _, file := range files {
-			rows = append(rows, wrapped("← "+changeVerb(item)+" "+file.Path, width, muted)...)
-			lines, _ := diffview.Hunks(p.palette, file, width)
-			rows = append(rows, lines...)
+	if p.item.Command == "" {
+		if files, err := diffview.ItemFiles(*p.item); err == nil && len(files) > 0 {
+			var rows []string
+			for i, header := range strings.Split(subject, "\n") {
+				rows = append(rows, wrapped(header, width, muted)...)
+				lines, _ := diffview.Hunks(p.palette, files[i], width)
+				rows = append(rows, lines...)
+			}
+			return rows
 		}
-		return rows
-	}
-	if len(item.FileChanges) > 0 {
-		var rows []string
-		for _, change := range item.FileChanges {
-			rows = append(rows, wrapped("← "+change.Operation+" "+change.Path, width, muted)...)
+		if strings.HasPrefix(subject, "← ") {
+			return wrapped(subject, width, muted)
 		}
-		return rows
 	}
-	switch {
-	case item.Type == domain.TurnItemFileRead && item.FileName != "":
-		return wrapped("→ Read "+item.FileName, width, text)
-	case item.ToolName != "":
-		return wrapped(strings.TrimSpace("⚙ "+item.ToolName+" "+compactInput(item.Input)), width, text)
-	default:
-		return nil
-	}
+	return wrapped(subject, width, text)
 }
 
 func changeVerb(item domain.TurnItem) string {

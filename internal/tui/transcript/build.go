@@ -62,14 +62,14 @@ func PlanMarkdown(markdown string, steps []domain.PlanStep, explanation string) 
 }
 
 type builder struct {
-	source Source
-	runs   map[domain.RunID]domain.Run
-	plans  map[string]bool
+	source  Source
+	runs    map[domain.RunID]domain.Run
+	claimed map[string]bool
 }
 
 func Build(source Source) []Entry {
 	p := source.Projection
-	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), plans: make(map[string]bool)}
+	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool)}
 	for _, run := range p.Runs {
 		b.runs[run.ID] = run
 	}
@@ -235,10 +235,7 @@ func (b builder) explored(items []domain.TurnItem) Entry {
 }
 
 func (b builder) path(path string) string {
-	if root := strings.TrimSuffix(b.source.Root, "/"); root != "" {
-		path = strings.TrimPrefix(path, root+"/")
-	}
-	return ui.Sanitize(path)
+	return ui.RelativePath(b.source.Root, path)
 }
 
 func (b builder) call(item domain.TurnItem) Call {
@@ -380,6 +377,9 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 	if item.Status == domain.TurnItemStatusPending || item.Status == domain.TurnItemStatusRunning || item.Status == domain.TurnItemStatusWaiting {
 		return nil, false
 	}
+	if item.RequestID != nil && !b.claim("request\x00"+string(*item.RequestID)) {
+		return nil, false
+	}
 	asked := ""
 	if len(item.Questions) > 0 {
 		asked = item.Questions[0].Question
@@ -401,13 +401,13 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 	verb := "Dismissed"
 	if decision := request.Decision; decision != nil {
 		switch *decision {
-		case domain.ApprovalAccept, domain.ApprovalAcceptForSession:
-			verb = "Allowed"
+		case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
+			return nil, false
 		case domain.ApprovalDecline:
 			verb = "Denied"
 		}
 	}
-	return Notice{Text: ui.Sanitize(verb + ": " + subject)}, true
+	return Notice{Text: ui.Sanitize(verb + ": " + ui.RelativeText(b.source.Root, subject))}, true
 }
 
 func answerSummary(item domain.TurnItem, request domain.RuntimeRequest) string {
@@ -440,10 +440,14 @@ func (b builder) claimPlan(run *domain.RunID, markdown string) bool {
 	if run != nil {
 		key = string(*run) + "\x00" + markdown
 	}
-	if b.plans[key] {
+	return b.claim("plan\x00" + key)
+}
+
+func (b builder) claim(key string) bool {
+	if b.claimed[key] {
 		return false
 	}
-	b.plans[key] = true
+	b.claimed[key] = true
 	return true
 }
 
