@@ -1349,10 +1349,14 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 }
 
 func (m *Model) resetDraftState() {
+	m.resetDraftStateForProject(m.activeProjectID())
+}
+
+func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	def := m.defaultConfig.Defaults
 	opts := make(map[string]any)
 	if def.Effort != "" {
-		opts["reasoningEffort"] = def.Effort
+		opts["effort"] = def.Effort
 	}
 	if def.FastMode {
 		opts["fastMode"] = true
@@ -1369,7 +1373,7 @@ func (m *Model) resetDraftState() {
 		intMode = domain.DefaultInteractionMode
 	}
 	m.draft = draftState{
-		ProjectID:       m.activeProjectID(),
+		ProjectID:       projectID,
 		ProviderID:      def.Provider,
 		Model:           def.Model,
 		Options:         opts,
@@ -1431,6 +1435,7 @@ func (m *Model) syncDraftProviderDefaults() {
 }
 
 func (m *Model) enterDraftMode() {
+	preservedProjectID := m.activeProjectID()
 	m.draftMode = true
 	m.activeThreadID = ""
 	m.activeProj = nil
@@ -1438,7 +1443,7 @@ func (m *Model) enterDraftMode() {
 	m.diffMaximized = false
 	m.inspector.SetMaximized(false)
 	m.inspector.SetProjection(nil, nil)
-	m.resetDraftState()
+	m.resetDraftStateForProject(preservedProjectID)
 	m.syncTimelineDraftContext()
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		m.composer.SetWorkspaceRoot(wd)

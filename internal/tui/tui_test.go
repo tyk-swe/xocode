@@ -2407,3 +2407,40 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 		t.Fatalf("expected leaving plan mode strictly before sending prompt, got order %v", fb.mutationOrder)
 	}
 }
+
+func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	proj2 := domain.Project{
+		ID:                 "prj_2",
+		Title:              "second-repo",
+		WorkspaceRoot:      "/repo/second",
+		DefaultUseWorktree: true,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	fb.projects = append(fb.projects, proj2)
+	fb.threads["thr_2"].Thread.ProjectID = "prj_2"
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	// Select thr_2 belonging to prj_2 (not projects[0]).
+	m = runCmd(t, m, m.loadThreadCmd("thr_2"))
+	m.activeThreadID = "thr_2"
+	if m.activeProjectID() != "prj_2" {
+		t.Fatalf("expected active project prj_2, got %q", m.activeProjectID())
+	}
+
+	// Ctrl+N must preserve prj_2 (and its defaults) when entering Draft Thread mode.
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	if !m.IsDraftMode() || m.draft.ProjectID != "prj_2" || !m.draft.UseWorktree {
+		t.Fatalf("expected draft mode to preserve prj_2 and its defaults, got draft=%+v", m.draft)
+	}
+
+	m = typeText(t, m, "work in second repo")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
+		t.Fatalf("expected draft submission to target prj_2, got %+v", fb.createdInputs)
+	}
+}
