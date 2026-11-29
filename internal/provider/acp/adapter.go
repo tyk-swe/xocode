@@ -1971,7 +1971,11 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		itemType = domain.TurnItemCommandExecution
 	case "edit", "delete", "move":
 		itemType = domain.TurnItemFileChange
-	case "search", "fetch":
+	case "read":
+		itemType = domain.TurnItemFileRead
+	case "search":
+		itemType = domain.TurnItemFileSearch
+	case "fetch":
 		itemType = domain.TurnItemWebSearch
 	}
 

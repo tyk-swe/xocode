@@ -376,6 +376,8 @@ type activeItemState struct {
 	startedAt time.Time
 	toolName  string
 	command   string
+	fileName  string
+	pattern   string
 	input     any
 	settled   bool
 }
@@ -1341,6 +1343,30 @@ func (s *Session) onItemCompleted(params json.RawMessage) {
 	s.projectItem(turn, n.Item, true)
 }
 
+func classifyCommand(actions []CommandAction) (itemType domain.TurnItemType, fileName, pattern string) {
+	if len(actions) == 0 {
+		return domain.TurnItemCommandExecution, "", ""
+	}
+	itemType = domain.TurnItemFileRead
+	for _, action := range actions {
+		switch action.Type {
+		case "read":
+		case "search", "listFiles":
+			itemType = domain.TurnItemFileSearch
+		default:
+			return domain.TurnItemCommandExecution, "", ""
+		}
+	}
+	switch {
+	case len(actions) > 1:
+		return itemType, "", ""
+	case itemType == domain.TurnItemFileRead:
+		return itemType, actions[0].Path, ""
+	default:
+		return itemType, "", actions[0].Query
+	}
+}
+
 func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed bool) {
 	now := time.Now().UTC()
 	runID := turn.input.RunID
@@ -1403,6 +1429,7 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		s.mu.Lock()
 		st.command = item.Command
 		st.toolName = "command"
+		st.itemType, st.fileName, st.pattern = classifyCommand(item.CommandActions)
 		if completed {
 			st.settled = true
 		}
@@ -1422,7 +1449,7 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			ProviderTurnID:   &turnID,
 			TurnItem: &domain.TurnItem{
 				ID:               stCopy.itemID,
-				Type:             domain.TurnItemCommandExecution,
+				Type:             stCopy.itemType,
 				ThreadID:         turn.input.ThreadID,
 				RunID:            &runID,
 				NodeID:           &stCopy.nodeID,
@@ -1437,6 +1464,8 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 				Status:      status,
 				ToolName:    "command",
 				Command:     item.Command,
+				FileName:    stCopy.fileName,
+				Pattern:     stCopy.pattern,
 				Output:      item.AggregatedOutput,
 				ExitCode:    item.ExitCode,
 				StartedAt:   &stCopy.startedAt,
@@ -2440,6 +2469,8 @@ func (s *Session) settleOpenItems(turn *activeTurnState, status domain.TurnItemS
 				Status:      status,
 				ToolName:    st.toolName,
 				Command:     st.command,
+				FileName:    st.fileName,
+				Pattern:     st.pattern,
 				Input:       st.input,
 				StartedAt:   &st.startedAt,
 				CompletedAt: &now,

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -827,6 +828,7 @@ func isWorkGroupItem(typ domain.TurnItemType) bool {
 	case domain.TurnItemReasoning,
 		domain.TurnItemCommandExecution,
 		domain.TurnItemFileChange,
+		domain.TurnItemFileRead,
 		domain.TurnItemFileSearch,
 		domain.TurnItemWebSearch,
 		domain.TurnItemDynamicTool:
@@ -1225,6 +1227,8 @@ func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) s
 			label = "shell"
 		case domain.TurnItemFileChange:
 			label = "file_change"
+		case domain.TurnItemFileRead:
+			label = "file_read"
 		case domain.TurnItemFileSearch:
 			label = "file_search"
 		case domain.TurnItemWebSearch:
@@ -1244,8 +1248,10 @@ func (t timelineModel) renderExpandedToolItem(item domain.TurnItem, width int) s
 		} else if len(item.FileChanges) > 0 {
 			summary = fmt.Sprintf("%d file(s) changed", len(item.FileChanges))
 		}
+	case domain.TurnItemFileRead:
+		summary = cmp.Or(item.FileName, item.Command)
 	case domain.TurnItemFileSearch, domain.TurnItemWebSearch:
-		summary = item.Pattern
+		summary = cmp.Or(item.Pattern, item.Command)
 	}
 
 	statusBadge := t.theme.Subtle.Render(string(item.Status))

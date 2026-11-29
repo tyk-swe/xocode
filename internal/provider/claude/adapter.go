@@ -2405,6 +2405,8 @@ func turnItemTypeForClaudeTool(toolName string) domain.TurnItemType {
 		return domain.TurnItemCommandExecution
 	case "Edit", "Write", "MultiEdit", "NotebookEdit":
 		return domain.TurnItemFileChange
+	case "Read":
+		return domain.TurnItemFileRead
 	case "Glob", "Grep":
 		return domain.TurnItemFileSearch
 	case "WebSearch", "WebFetch":

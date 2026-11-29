@@ -165,6 +165,26 @@ func TestHelperProcess(t *testing.T) {
 				},
 			},
 		})
+		writeLine(map[string]any{
+			"type":       "assistant",
+			"session_id": "sess_claude_001",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []map[string]any{
+					{"type": "tool_use", "id": "toolu_read_1", "name": "Read", "input": map[string]any{"file_path": "/repo/main.go"}},
+				},
+			},
+		})
+		writeLine(map[string]any{
+			"type":       "user",
+			"session_id": "sess_claude_001",
+			"message": map[string]any{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "tool_result", "tool_use_id": "toolu_read_1", "content": "package main\n", "is_error": false},
+				},
+			},
+		})
 		// Assistant text deltas
 		writeLine(map[string]any{
 			"type":       "stream_event",
@@ -771,6 +791,7 @@ func TestStreamToolsAndTokenUsage(t *testing.T) {
 		gotToolOutput   string
 		gotTokens       *domain.TokenUsage
 		termEv          *provider.ProviderEvent
+		readItem        domain.TurnItem
 		assistantOrds   []int
 		reasoningOrds   []int
 	)
@@ -791,6 +812,8 @@ loop:
 			case provider.EventTurnItemUpdated:
 				if ev.TurnItem != nil {
 					switch ev.TurnItem.Type {
+					case domain.TurnItemFileRead:
+						readItem = *ev.TurnItem
 					case domain.TurnItemReasoning:
 						reasoningOrds = append(reasoningOrds, ev.TurnItem.Ordinal)
 						if !ev.TurnItem.Streaming {
@@ -834,6 +857,9 @@ loop:
 	}
 	if !gotToolStart || !gotToolDone || strings.TrimSpace(gotToolOutput) != "hi" {
 		t.Fatalf("unexpected tool lifecycle: start=%v done=%v out=%q", gotToolStart, gotToolDone, gotToolOutput)
+	}
+	if readItem.FileName != "/repo/main.go" || readItem.Status != domain.TurnItemStatusCompleted {
+		t.Fatalf("expected Read to be reported as a completed file read, got %+v", readItem)
 	}
 	if gotTokens == nil || gotTokens.InputTokens != 140 || gotTokens.OutputTokens != 25 || gotTokens.CachedInputTokens != 40 {
 		t.Fatalf("context usage must describe the latest main model call, not turn totals or subagents: %+v", gotTokens)

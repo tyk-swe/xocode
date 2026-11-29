@@ -239,6 +239,7 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 		reasoningOrdinals []int
 		planOrdinals      []int
 		lastUsage         domain.TokenUsage
+		typeByTitle       = map[string]domain.TurnItemType{}
 	)
 	for _, ev := range events {
 		switch ev.Type {
@@ -257,6 +258,7 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 			}
 		case provider.EventTurnItemUpdated:
 			if ev.TurnItem != nil {
+				typeByTitle[ev.TurnItem.Title] = ev.TurnItem.Type
 				switch ev.TurnItem.Type {
 				case domain.TurnItemCommandExecution:
 					if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
@@ -312,6 +314,9 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	}
 	if !gotToolDone {
 		t.Fatalf("expected completed command tool item with output")
+	}
+	if typeByTitle["read"] != domain.TurnItemFileRead || typeByTitle["search"] != domain.TurnItemFileSearch || typeByTitle["fetch"] != domain.TurnItemWebSearch {
+		t.Fatalf("read, search and fetch tools must stay distinct, got %v", typeByTitle)
 	}
 	if !gotPlan {
 		t.Fatalf("expected plan artifact with 2 steps")

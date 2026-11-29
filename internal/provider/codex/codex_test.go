@@ -268,6 +268,21 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_cmd1", "type": "commandExecution", "command": "go test ./...", "status": "completed", "aggregatedOutput": "PASS\n", "exitCode": exitZero},
 				})
+				readActions := []map[string]any{{"type": "read", "command": "cat main.go", "name": "main.go", "path": "/repo/main.go"}}
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_read1", "type": "commandExecution", "command": "cat main.go", "status": "completed", "commandActions": readActions},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_search1", "type": "commandExecution", "command": "rg Decide", "status": "completed",
+						"commandActions": []map[string]any{{"type": "search", "command": "rg Decide", "query": "Decide"}}},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_mixed1", "type": "commandExecution", "command": "cat main.go && make", "status": "completed",
+						"commandActions": append(readActions, map[string]any{"type": "unknown", "command": "make"})},
+				})
 				// File change item
 				sendNotif("item/completed", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
@@ -671,6 +686,7 @@ func TestStreamToolsPlanAndTokens(t *testing.T) {
 		gotText      string
 		gotTokens    *domain.TokenUsage
 		termEv       *provider.ProviderEvent
+		byCommand    = map[string]domain.TurnItem{}
 	)
 	timeout := time.After(5 * time.Second)
 loop:
@@ -691,6 +707,7 @@ loop:
 				gotTokens = ev.TokenUsage
 			case provider.EventTurnItemUpdated:
 				if ev.TurnItem != nil {
+					byCommand[ev.TurnItem.Command] = *ev.TurnItem
 					switch ev.TurnItem.Type {
 					case domain.TurnItemReasoning:
 						if !ev.TurnItem.Streaming {
@@ -723,6 +740,15 @@ loop:
 	}
 	if gotCmdDelta != "PASS\n" || !gotCmdDone {
 		t.Fatalf("unexpected command execution: delta=%q done=%v", gotCmdDelta, gotCmdDone)
+	}
+	if got := byCommand["cat main.go"]; got.Type != domain.TurnItemFileRead || got.FileName != "/repo/main.go" {
+		t.Fatalf("expected a command that only reads to be a file read, got %+v", got)
+	}
+	if got := byCommand["rg Decide"]; got.Type != domain.TurnItemFileSearch || got.Pattern != "Decide" {
+		t.Fatalf("expected a search command to be a file search, got %+v", got)
+	}
+	if got := byCommand["cat main.go && make"]; got.Type != domain.TurnItemCommandExecution {
+		t.Fatalf("a command that does more than explore must stay a command, got %q", got.Type)
 	}
 	if !strings.Contains(gotFileDiff, "+hello world") {
 		t.Fatalf("expected unified patch diff, got %q", gotFileDiff)

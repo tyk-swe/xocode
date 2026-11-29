@@ -754,6 +754,7 @@ const (
 	TurnItemApprovalRequest     TurnItemType = "approval_request"
 	TurnItemFileChange          TurnItemType = "file_change"
 	TurnItemCommandExecution    TurnItemType = "command_execution"
+	TurnItemFileRead            TurnItemType = "file_read"
 	TurnItemFileSearch          TurnItemType = "file_search"
 	TurnItemWebSearch           TurnItemType = "web_search"
 	TurnItemDynamicTool         TurnItemType = "dynamic_tool"
