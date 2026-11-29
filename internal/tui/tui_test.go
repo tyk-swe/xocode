@@ -1517,8 +1517,7 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected Enter on Title field to advance instead of submitting immediately")
 	}
-	// Tab through Model -> Effort -> Speed -> Permissions -> Mode -> Workspace (6 tabs)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 4; i++ {
 		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	}
 	// Toggle worktree on
@@ -1669,13 +1668,16 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Alt+M opens Model Picker, switch provider rail from claude -> codex and apply.
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
 	if m.Overlay() != OverlayModelPicker {
 		t.Fatalf("expected OverlayModelPicker on Alt+M")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft}) // focus provider rail
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown}) // select codex
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
+		t.Fatalf("expected Enter on provider tab to advance to Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	}
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 
 	if m.Overlay() != OverlayNone {
@@ -2442,5 +2444,292 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
 		t.Fatalf("expected draft submission to target prj_2, got %+v", fb.createdInputs)
+	}
+}
+
+func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
+	fb := newFakeBackend()
+	fb.enforceSwitchMode = true
+	fb.providers[0].Capabilities.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{
+		domain.RuntimeModeApprovalRequired,
+		domain.RuntimeModeAutoAcceptEdits,
+		domain.RuntimeModeAuto,
+		domain.RuntimeModeFullAccess,
+	}
+	fb.providers[0].Models = []provider.ModelInfo{
+		{
+			ID:          "claude-opus-5-5",
+			DisplayName: "Claude Opus 5.5",
+			Aliases:     []string{"opus"},
+			IsDefault:   true,
+			Options: []provider.ModelOptionDescriptor{
+				{
+					ID:    "effort",
+					Label: "Reasoning Effort",
+					Kind:  provider.ModelOptionSelect,
+					Role:  "reasoning",
+					Choices: []provider.ModelOptionChoice{
+						{ID: "medium", Label: "Medium", IsDefault: true},
+						{ID: "high", Label: "High"},
+					},
+				},
+				{
+					ID:          "fastMode",
+					Label:       "Fast Mode",
+					Kind:        provider.ModelOptionBoolean,
+					Role:        "speed",
+					DefaultBool: false,
+				},
+			},
+		},
+		{
+			ID:          "claude-sonnet-5-5",
+			DisplayName: "Claude Sonnet 5.5",
+			Aliases:     []string{"sonnet"},
+		},
+	}
+	fb.providers[1].Capabilities.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{
+		domain.RuntimeModeApprovalRequired,
+		domain.RuntimeModeAutoAcceptEdits,
+		domain.RuntimeModeFullAccess,
+	}
+	fb.providers[1].DefaultModel = "gpt-6.2-sol"
+	fb.providers[1].Models = []provider.ModelInfo{
+		{
+			ID:          "gpt-6.2-sol",
+			DisplayName: "GPT-6.2 Sol",
+			IsDefault:   true,
+			Options: []provider.ModelOptionDescriptor{
+				{
+					ID:    "effort",
+					Label: "Reasoning Effort",
+					Kind:  provider.ModelOptionSelect,
+					Role:  "reasoning",
+					Choices: []provider.ModelOptionChoice{
+						{ID: "low", Label: "Low", IsDefault: true},
+						{ID: "high", Label: "High"},
+					},
+				},
+				{
+					ID:    "serviceTier",
+					Label: "Service Tier",
+					Kind:  provider.ModelOptionSelect,
+					Role:  "speed",
+					Choices: []provider.ModelOptionChoice{
+						{ID: "default", Label: "Standard", IsDefault: true},
+						{ID: "priority", Label: "Fast"},
+					},
+				},
+			},
+		},
+	}
+	fb.threads["thr_1"].Thread.ModelSelection = domain.ModelSelection{
+		InstanceID: "claude",
+		Model:      "claude-opus-5-5",
+	}
+	fb.threads["thr_1"].Thread.RuntimeMode = domain.RuntimeModeAuto
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	if !strings.Contains(ansi.Strip(m.View()), "▾") {
+		t.Fatalf("expected dropdown chevron affordance on composer model pill")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
+		t.Fatalf("expected Ctrl+O to open OverlayModelPicker on Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	}
+
+	next, _ := m.Update(modelsDiscoveredMsg{
+		discovered: map[domain.ProviderInstanceID]provider.ProbeResult{
+			"claude": {
+				InstanceID:   "claude",
+				Driver:       domain.DriverClaude,
+				DisplayName:  "Claude Code",
+				Installed:    true,
+				Available:    true,
+				DefaultModel: "claude-opus-5-5",
+				Capabilities: fb.providers[0].Capabilities,
+				Models: append(append([]provider.ModelInfo(nil), fb.providers[0].Models...), provider.ModelInfo{
+					ID:          "claude-fable-5-2",
+					DisplayName: "Claude Fable 5.2",
+				}),
+			},
+		},
+	})
+	m = next.(Model)
+	if !strings.Contains(ansi.Strip(m.View()), "Claude Fable 5.2") {
+		t.Fatalf("expected live discovered model rendered in already-open picker")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	if m.permPillRect.w == 0 {
+		t.Fatalf("expected non-zero permPillRect when thread is in non-default Auto mode")
+	}
+	next, _ = m.Update(tea.MouseMsg{
+		X:      m.permPillRect.x + 1,
+		Y:      m.permPillRect.y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	m = next.(Model)
+	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
+		t.Fatalf("expected clicking permissions pill to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	m = typeText(t, m, "/provider")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusProviders {
+		t.Fatalf("expected single Enter on /provider slash popup to open picker on Providers, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	m = typeText(t, m, "/mode")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
+		t.Fatalf("expected single Enter on /mode slash popup to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	m = typeText(t, m, "/model sonnet")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.ActiveProjection().Thread.ModelSelection.Model != "claude-sonnet-5-5" {
+		t.Fatalf("expected /model sonnet resolved to claude-sonnet-5-5, got %q", m.ActiveProjection().Thread.ModelSelection.Model)
+	}
+
+	m = typeText(t, m, "/provider nonexistent")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "available:") {
+		t.Fatalf("expected error toast listing available providers, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = typeText(t, m, "Switch Provider: codex")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.ActiveProjection().Thread.ProviderInstanceID != "codex" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
+		t.Fatalf("expected palette switch to codex with reconciled Supervised mode, got prov=%s mode=%s toast=%q",
+			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
+	}
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	if !m.IsDraftMode() || m.draft.ProviderID != "codex" || m.draft.Model != "gpt-6.2-sol" {
+		t.Fatalf("expected Ctrl+N draft to remember last-picked codex/gpt-6.2-sol, got prov=%s model=%s", m.draft.ProviderID, m.draft.Model)
+	}
+	if m.defaultConfig.Defaults.Provider == "codex" {
+		t.Fatalf("session draft memory must not mutate defaultConfig")
+	}
+
+	if m.worktreePillRect.w == 0 {
+		t.Fatalf("expected non-zero worktreePillRect in draft mode")
+	}
+	next, _ = m.Update(tea.MouseMsg{
+		X:      m.worktreePillRect.x + 1,
+		Y:      m.worktreePillRect.y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	m = next.(Model)
+	if !m.draft.UseWorktree {
+		t.Fatalf("expected clicking Local pill in draft mode to toggle UseWorktree=true")
+	}
+
+	m = typeText(t, m, "/new-modal")
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayNewThread {
+		t.Fatalf("expected OverlayNewThread")
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(fb.createdInputs) != 1 {
+		t.Fatalf("expected 1 created thread from modal, got %d", len(fb.createdInputs))
+	}
+	created := fb.createdInputs[0]
+	if created.ModelSelection.InstanceID != "codex" || created.ModelSelection.Model != "gpt-6.2-sol" {
+		t.Fatalf("expected modal to inherit codex/gpt-6.2-sol, got %+v", created.ModelSelection)
+	}
+	if created.ModelSelection.Options["effort"] != "high" || created.ModelSelection.Options["serviceTier"] != "priority" {
+		t.Fatalf("expected modal to emit descriptor option keys effort=high and serviceTier=priority, got %+v", created.ModelSelection.Options)
+	}
+}
+
+func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID:       "run_live",
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusRunning,
+	})
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected active thread thr_1, got %q", m.ActiveThreadID())
+	}
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayModelPicker {
+		t.Fatalf("expected provider switch blocked while run_live is active")
+	}
+
+	completed := *fb.threads["thr_1"]
+	completed.Runs = append([]domain.Run(nil), completed.Runs...)
+	completed.Runs[len(completed.Runs)-1].Status = domain.RunStatusCompleted
+	next, cmd := m.Update(backendEventMsg{
+		ok: true,
+		event: Event{
+			Type:       EventThreadUpdated,
+			ThreadID:   "thr_1",
+			Projection: &completed,
+		},
+	})
+	m = runCmd(t, next.(Model), cmd)
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Overlay() != OverlayNone {
+		t.Fatalf("expected provider switch unblocked after run completion while picker stayed open")
+	}
+	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" {
+		t.Fatalf("expected provider switch to codex after run completed, got %+v", fb.providerSwitches)
+	}
+}
+
+func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 44, 24)
+	defer m.Close()
+
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m.draft.Model = "claude-very-long-model-name-for-narrow-strip"
+	m.draft.RuntimeMode = domain.RuntimeModeFullAccess
+	m.draft.InteractionMode = domain.InteractionModePlan
+	m.recalculateLayout()
+
+	if m.worktreePillRect.w != 0 {
+		t.Fatalf("expected clipped worktree pill to have zero hit width on narrow terminal, got %+v", m.worktreePillRect)
+	}
+
+	rightEdgeClick := tea.MouseMsg{
+		X:      m.width - 4,
+		Y:      m.composerRect.y + m.composerRect.h - 2,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	}
+	next, _ := m.Update(rightEdgeClick)
+	m = next.(Model)
+	if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("expected clicking Send area on narrow terminal not to trigger clipped pills, got overlay=%v worktree=%v mode=%v",
+			m.Overlay(), m.draft.UseWorktree, m.draft.InteractionMode)
 	}
 }

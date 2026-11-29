@@ -17,7 +17,7 @@
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
 - **T3 Code Terminal UX**
   - Inbox-style thread sidebar with **Pinned**, **Active**, **Working**, and **Settled** sections, status pills (`Approval`, `Input`, `Working`, `Failed`, `Plan Ready`, `Done`), inline rename, and pin or settle actions.
-  - Keyboard-first **Unified Model, Effort, Speed, and Permissions Picker** (`Alt+M` / `Ctrl+Shift+M`) with provider rail, live search, dynamic capability-driven effort and speed options, and honest 4-mode permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`).
+  - Keyboard-first **Unified Model, Provider, Effort, Speed, and Permissions Picker** (`Ctrl+O` / `Alt+M`) with horizontal provider tabs, live search, mouse support, dynamic capability-driven effort and speed options, and honest 4-mode permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`).
   - Clean timeline with foldable work groups, inline turn diff summaries, proposed plan cards, `1`-`9` quick answers for agent questions, prompt history recall, prompt stashing, and queued-run controls (promote to steer, edit, or cancel).
   - Multi-source Diff view (`Ctrl+D`) covering turn checkpoints, uncommitted changes, branch diffs against base, and recent commits alongside a lightweight Thread Details and Git status inspector.
 - **Hidden-Ref Git Checkpoints & Worktrees**
@@ -150,7 +150,7 @@ xocode version
 | Keybinding | Action |
 | --- | --- |
 | `Ctrl+K` / `Ctrl+P` | Open fuzzy command palette |
-| `Alt+M` / `Ctrl+Shift+M` | Open Unified Model, Effort, Speed, and Permissions picker |
+| `Ctrl+O` / `Alt+M` | Open Unified Model, Provider, Effort, Speed, and Permissions picker (`Ctrl+Shift+M` also supported) |
 | `Alt+E` | Open picker focused on Reasoning Effort |
 | `Alt+A` | Open picker focused on Permissions |
 | `Ctrl+N` | Start a new thread |
@@ -171,9 +171,9 @@ xocode version
 | Slash Command | Description |
 | --- | --- |
 | `/new [title]` | Open new thread flow (or create with title) |
-| `/mode <runtime\|interaction>` | Switch runtime permission mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`) or interaction mode (`default`, `plan`) |
+| `/mode [runtime\|interaction]` | Open permissions picker or switch runtime permission mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`) or interaction mode (`default`, `plan`) |
 | `/model [model-id]` | Open the Unified Model Picker or switch model directly on the active thread |
-| `/provider <instance> [model]` | Switch provider mid-thread (native or portable context handoff) |
+| `/provider [instance] [model]` | Open provider picker or switch provider mid-thread (native or portable context handoff) |
 | `/rename <title>` | Rename the active thread |
 | `/pin` / `/settle` | Pin or settle the active thread in the sidebar |
 | `/fork [title]` | Fork active thread from latest stable point |

@@ -31,6 +31,12 @@ type modelPickerResult struct {
 	ProviderChanged bool
 }
 
+type modelPickerAction struct {
+	Result           *modelPickerResult
+	Closed           bool
+	RefreshRequested bool
+}
+
 type permissionModeSpec struct {
 	mode        domain.RuntimeMode
 	label       string
@@ -109,13 +115,38 @@ type speedSegment struct {
 	isDefault bool
 }
 
+type pickerIndexedRect struct {
+	idx  int
+	rect paneRect
+}
+
+type pickerLayout struct {
+	modalRect     paneRect
+	refreshRect   paneRect
+	providerRects []pickerIndexedRect
+	modelListRect paneRect
+	modelRects    []pickerIndexedRect
+	traitListRect paneRect
+	traitRects    []pickerIndexedRect
+	speedRects    []pickerIndexedRect
+	permRects     []pickerIndexedRect
+	applyRect     paneRect
+	cancelRect    paneRect
+	lines         []string
+	innerW        int
+	outerW        int
+	boxH          int
+}
+
 type modelPickerModel struct {
 	theme Theme
 
-	providers        []provider.ProbeResult
-	initialProvider  domain.ProviderInstanceID
-	initialSelection domain.ModelSelection
-	initialMode      domain.RuntimeMode
+	providers           []provider.ProbeResult
+	initialProvider     domain.ProviderInstanceID
+	initialSelection    domain.ModelSelection
+	initialMode         domain.RuntimeMode
+	activeRunInProgress bool
+	discovering         bool
 
 	focus        modelPickerFocus
 	providerIdx  int
@@ -139,13 +170,7 @@ func newModelPickerModel(theme Theme) modelPickerModel {
 	}
 }
 
-func (m *modelPickerModel) Open(
-	providers []provider.ProbeResult,
-	activeProvider domain.ProviderInstanceID,
-	activeSelection domain.ModelSelection,
-	activeMode domain.RuntimeMode,
-	initialFocus modelPickerFocus,
-) {
+func cloneProbeResults(providers []provider.ProbeResult) []provider.ProbeResult {
 	cloned := make([]provider.ProbeResult, len(providers))
 	for i, p := range providers {
 		cp := p
@@ -169,13 +194,22 @@ func (m *modelPickerModel) Open(
 		}
 		cloned[i] = cp
 	}
+	return cloned
+}
 
+func (m *modelPickerModel) Open(
+	providers []provider.ProbeResult,
+	activeProvider domain.ProviderInstanceID,
+	activeSelection domain.ModelSelection,
+	activeMode domain.RuntimeMode,
+	initialFocus modelPickerFocus,
+) {
 	targetProvider := activeProvider
 	if targetProvider == "" {
 		targetProvider = activeSelection.InstanceID
 	}
 
-	m.providers = cloned
+	m.providers = cloneProbeResults(providers)
 	m.initialProvider = targetProvider
 	m.initialSelection = domain.ModelSelection{
 		InstanceID: targetProvider,
@@ -186,6 +220,8 @@ func (m *modelPickerModel) Open(
 		activeMode = domain.DefaultRuntimeMode
 	}
 	m.initialMode = activeMode
+	m.activeRunInProgress = false
+	m.discovering = false
 	m.searchQuery = ""
 	m.showLegacy = false
 	m.statusNotice = ""
@@ -207,6 +243,57 @@ func (m *modelPickerModel) Open(
 	m.syncOptionsForCurrentModel()
 	m.reconcileRuntimeMode(activeMode)
 	m.focus = m.resolveInitialFocus(initialFocus)
+}
+
+func (m *modelPickerModel) SetRuntimeState(activeRunInProgress, discovering bool) {
+	m.activeRunInProgress = activeRunInProgress
+	m.discovering = discovering
+}
+
+func (m *modelPickerModel) UpdateProviders(providers []provider.ProbeResult, discovering bool) {
+	prevProvID := domain.ProviderInstanceID("")
+	if prov, ok := m.SelectedProvider(); ok {
+		prevProvID = prov.InstanceID
+	}
+	prevModelID := m.SelectedModel()
+	prevFocus := m.focus
+
+	m.providers = cloneProbeResults(providers)
+	m.discovering = discovering
+	if prevProvID != "" {
+		m.providerIdx = m.resolveInitialProviderIndex(prevProvID)
+	} else {
+		m.providerIdx = m.resolveInitialProviderIndex(m.initialProvider)
+	}
+
+	if prov, ok := m.SelectedProvider(); ok && prevProvID == m.initialProvider && m.initialSelection.Model != "" {
+		if canonical, found := resolveCatalogModelMatch(prov.Models, m.initialSelection.Model); found {
+			m.initialSelection.Model = canonical.ID
+		}
+	}
+
+	rows := m.visibleModelRows()
+	matchedPrev := false
+	if prevModelID != "" {
+		for i, row := range rows {
+			if (row.kind == modelRowCatalog || row.kind == modelRowCustom) && strings.EqualFold(row.model.ID, prevModelID) {
+				m.modelCursor = i
+				matchedPrev = true
+				break
+			}
+		}
+	}
+	if !matchedPrev {
+		if m.searchQuery != "" {
+			m.modelCursor = clampInt(m.modelCursor, 0, max(len(rows)-1, 0))
+		} else {
+			m.selectInitialModelForProvider()
+		}
+	}
+
+	m.syncOptionsForCurrentModel()
+	m.reconcileRuntimeMode(m.selectedMode)
+	m.focus = m.resolveInitialFocus(prevFocus)
 }
 
 func (m modelPickerModel) Focus() modelPickerFocus {
@@ -246,25 +333,44 @@ func (m modelPickerModel) SelectedOptions() map[string]any {
 	return cloneOptionMap(m.optionValues)
 }
 
-func (m modelPickerModel) Update(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) activeRunBlocksSwitch() bool {
+	if !m.activeRunInProgress {
+		return false
+	}
+	prov, ok := m.SelectedProvider()
+	if !ok {
+		return false
+	}
+	return m.initialProvider != "" && prov.InstanceID != m.initialProvider
+}
+
+func (m modelPickerModel) Update(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	key := msg.String()
 	m.statusNotice = ""
 
 	switch key {
+	case "ctrl+r":
+		m.discovering = true
+		return m, modelPickerAction{RefreshRequested: true}
 	case "esc":
-		return m, nil, true
+		if m.focus == pickerFocusModels && m.searchQuery != "" {
+			m.searchQuery = ""
+			m.onSearchChanged()
+			return m, modelPickerAction{}
+		}
+		return m, modelPickerAction{Closed: true}
 	case "tab":
 		m = m.cycleFocus(1)
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "shift+tab":
 		m = m.cycleFocus(-1)
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	if key == "/" && m.focus != pickerFocusModels {
 		m = m.commitFocusedTraitIfApplicable()
 		m.focus = pickerFocusModels
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	switch m.focus {
@@ -279,31 +385,161 @@ func (m modelPickerModel) Update(msg tea.KeyMsg) (modelPickerModel, *modelPicker
 	case pickerFocusPermissions:
 		return m.updatePermissions(msg)
 	default:
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 }
 
-func (m modelPickerModel) updateProviders(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) HandleMouse(msg tea.MouseMsg, screenW, screenH int) (modelPickerModel, modelPickerAction) {
+	layout := m.computeLayout(screenW, screenH)
+
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		delta := 1
+		if msg.Button == tea.MouseButtonWheelUp {
+			delta = -1
+		}
+		if layout.modelListRect.contains(msg.X, msg.Y) {
+			rows := m.visibleModelRows()
+			if len(rows) > 0 {
+				m.focus = pickerFocusModels
+				m.modelCursor = clampInt(m.modelCursor+delta, 0, len(rows)-1)
+				m.syncOptionsForCurrentModel()
+			}
+			return m, modelPickerAction{}
+		}
+		if layout.traitListRect.contains(msg.X, msg.Y) {
+			rows := m.traitRows()
+			if len(rows) > 0 {
+				m.focus = pickerFocusEffort
+				m.traitCursor = clampInt(m.traitCursor+delta, 0, len(rows)-1)
+				if m.hasOnlySingleSelectTrait(rows) {
+					m = m.applyTraitAtCursor(rows)
+				}
+			}
+			return m, modelPickerAction{}
+		}
+		return m, modelPickerAction{}
+	}
+
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, modelPickerAction{}
+	}
+
+	m.statusNotice = ""
+
+	if !layout.modalRect.contains(msg.X, msg.Y) {
+		return m, modelPickerAction{Closed: true}
+	}
+
+	if layout.refreshRect.contains(msg.X, msg.Y) {
+		m.discovering = true
+		return m, modelPickerAction{RefreshRequested: true}
+	}
+	if layout.cancelRect.contains(msg.X, msg.Y) {
+		return m, modelPickerAction{Closed: true}
+	}
+	if layout.applyRect.contains(msg.X, msg.Y) {
+		m = m.commitFocusedTraitIfApplicable()
+		return m.confirm()
+	}
+
+	for _, hit := range layout.providerRects {
+		if hit.rect.contains(msg.X, msg.Y) {
+			if hit.idx != m.providerIdx && hit.idx >= 0 && hit.idx < len(m.providers) {
+				m.providerIdx = hit.idx
+				m.onProviderSwitched()
+			}
+			m.focus = pickerFocusModels
+			return m, modelPickerAction{}
+		}
+	}
+
+	for _, hit := range layout.modelRects {
+		if hit.rect.contains(msg.X, msg.Y) {
+			rows := m.visibleModelRows()
+			if hit.idx < 0 || hit.idx >= len(rows) {
+				return m, modelPickerAction{}
+			}
+			row := rows[hit.idx]
+			if row.kind == modelRowLegacyToggle {
+				m.focus = pickerFocusModels
+				m.modelCursor = hit.idx
+				m.toggleLegacyRows()
+				return m, modelPickerAction{}
+			}
+			if m.focus == pickerFocusModels && m.modelCursor == hit.idx {
+				return m.confirm()
+			}
+			m.focus = pickerFocusModels
+			m.modelCursor = hit.idx
+			m.syncOptionsForCurrentModel()
+			return m, modelPickerAction{}
+		}
+	}
+
+	for _, hit := range layout.traitRects {
+		if hit.rect.contains(msg.X, msg.Y) {
+			rows := m.traitRows()
+			if hit.idx < 0 || hit.idx >= len(rows) {
+				return m, modelPickerAction{}
+			}
+			m.focus = pickerFocusEffort
+			m.traitCursor = hit.idx
+			m = m.applyTraitAtCursor(rows)
+			return m, modelPickerAction{}
+		}
+	}
+
+	for _, hit := range layout.speedRects {
+		if hit.rect.contains(msg.X, msg.Y) {
+			segs := m.speedSegments()
+			if hit.idx < 0 || hit.idx >= len(segs) {
+				return m, modelPickerAction{}
+			}
+			m.focus = pickerFocusSpeed
+			m = m.applySpeedSegment(segs[hit.idx])
+			return m, modelPickerAction{}
+		}
+	}
+
+	for _, hit := range layout.permRects {
+		if hit.rect.contains(msg.X, msg.Y) {
+			if hit.idx < 0 || hit.idx >= len(permissionModeSpecs) {
+				return m, modelPickerAction{}
+			}
+			m.focus = pickerFocusPermissions
+			m.permCursor = hit.idx
+			spec := permissionModeSpecs[hit.idx]
+			if m.providerSupportsMode(spec.mode) {
+				m.selectedMode = spec.mode
+			} else {
+				m.statusNotice = fmt.Sprintf("%s is not supported by %s", spec.label, m.selectedProviderName())
+			}
+			return m, modelPickerAction{}
+		}
+	}
+
+	return m, modelPickerAction{}
+}
+
+func (m modelPickerModel) updateProviders(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	switch msg.String() {
-	case "up", "k", "ctrl+p":
+	case "left", "h", "up", "k", "ctrl+p":
 		if len(m.providers) > 1 && m.providerIdx > 0 {
 			m.providerIdx--
 			m.onProviderSwitched()
 		}
-	case "down", "j", "ctrl+n":
+	case "right", "l", "ctrl+n":
 		if len(m.providers) > 1 && m.providerIdx < len(m.providers)-1 {
 			m.providerIdx++
 			m.onProviderSwitched()
 		}
-	case "right", "l":
+	case "down", "j", "enter":
 		m.focus = pickerFocusModels
-	case "enter":
-		return m.confirm()
 	}
-	return m, nil, false
+	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	rows := m.visibleModelRows()
 	switch msg.String() {
 	case "up", "ctrl+p":
@@ -311,18 +547,18 @@ func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, *model
 			m.modelCursor--
 			m.syncOptionsForCurrentModel()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "down", "ctrl+n":
 		if len(rows) > 0 && m.modelCursor < len(rows)-1 {
 			m.modelCursor++
 			m.syncOptionsForCurrentModel()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "left":
 		if len(m.providers) > 1 {
 			m.focus = pickerFocusProviders
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "right":
 		if len(m.traitRows()) > 0 {
 			m.focus = pickerFocusEffort
@@ -331,26 +567,26 @@ func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, *model
 		} else {
 			m.focus = pickerFocusPermissions
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "backspace":
 		if m.searchQuery != "" {
 			runes := []rune(m.searchQuery)
 			m.searchQuery = string(runes[:len(runes)-1])
 			m.onSearchChanged()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "ctrl+u":
 		if m.searchQuery != "" {
 			m.searchQuery = ""
 			m.onSearchChanged()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	case "enter":
 		if len(rows) > 0 {
 			row := rows[clampInt(m.modelCursor, 0, len(rows)-1)]
 			if row.kind == modelRowLegacyToggle {
 				m.toggleLegacyRows()
-				return m, nil, false
+				return m, modelPickerAction{}
 			}
 		}
 		return m.confirm()
@@ -359,31 +595,31 @@ func (m modelPickerModel) updateModels(msg tea.KeyMsg) (modelPickerModel, *model
 			row := rows[clampInt(m.modelCursor, 0, len(rows)-1)]
 			if row.kind == modelRowLegacyToggle {
 				m.toggleLegacyRows()
-				return m, nil, false
+				return m, modelPickerAction{}
 			}
 		}
 		if m.searchQuery != "" {
 			m.searchQuery += " "
 			m.onSearchChanged()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	if msg.Type == tea.KeyRunes && !msg.Alt {
 		text := filterPrintable(string(msg.Runes))
 		if text == "" {
-			return m, nil, false
+			return m, modelPickerAction{}
 		}
 		if text == "/" && m.searchQuery == "" {
-			return m, nil, false
+			return m, modelPickerAction{}
 		}
 		m.searchQuery += text
 		m.onSearchChanged()
 	}
-	return m, nil, false
+	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	rows := m.traitRows()
 	if len(rows) == 0 {
 		if msg.String() == "enter" {
@@ -392,7 +628,7 @@ func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, *model
 		if msg.String() == "left" || msg.String() == "h" {
 			m.focus = pickerFocusModels
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	singleSelectOnly := m.hasOnlySingleSelectTrait(rows)
@@ -428,16 +664,16 @@ func (m modelPickerModel) updateEffort(msg tea.KeyMsg) (modelPickerModel, *model
 		m = m.commitFocusedTraitIfApplicable()
 		return m.confirm()
 	}
-	return m, nil, false
+	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	segs := m.speedSegments()
 	if len(segs) == 0 {
 		if msg.String() == "enter" {
 			return m.confirm()
 		}
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	curIdx := m.activeSpeedIndex(segs)
@@ -454,16 +690,20 @@ func (m modelPickerModel) updateSpeed(msg tea.KeyMsg) (modelPickerModel, *modelP
 		nextIdx := (curIdx + 1) % len(segs)
 		m = m.applySpeedSegment(segs[nextIdx])
 	case "up", "k":
-		m.focus = pickerFocusModels
+		if len(m.traitRows()) > 0 {
+			m.focus = pickerFocusEffort
+		} else {
+			m.focus = pickerFocusModels
+		}
 	case "down", "j":
 		m.focus = pickerFocusPermissions
 	case "enter":
 		return m.confirm()
 	}
-	return m, nil, false
+	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, modelPickerAction) {
 	switch msg.String() {
 	case "left", "h":
 		if m.permCursor > 0 {
@@ -480,7 +720,9 @@ func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, *
 		m.applyFocusedPermissionIfSupported()
 	case "up", "k":
 		m.snapPermCursorToSelected()
-		if len(m.traitRows()) > 0 {
+		if len(m.speedSegments()) > 0 {
+			m.focus = pickerFocusSpeed
+		} else if len(m.traitRows()) > 0 {
 			m.focus = pickerFocusEffort
 		} else {
 			m.focus = pickerFocusModels
@@ -490,25 +732,30 @@ func (m modelPickerModel) updatePermissions(msg tea.KeyMsg) (modelPickerModel, *
 		if !m.providerSupportsMode(spec.mode) {
 			provName := m.selectedProviderName()
 			m.statusNotice = fmt.Sprintf("%s is not supported by %s", spec.label, provName)
-			return m, nil, false
+			return m, modelPickerAction{}
 		}
 		m.selectedMode = spec.mode
 		return m.confirm()
 	}
-	return m, nil, false
+	return m, modelPickerAction{}
 }
 
-func (m modelPickerModel) confirm() (modelPickerModel, *modelPickerResult, bool) {
+func (m modelPickerModel) confirm() (modelPickerModel, modelPickerAction) {
 	prov, ok := m.SelectedProvider()
 	if !ok {
 		m.statusNotice = "No provider available"
-		return m, nil, false
+		return m, modelPickerAction{}
+	}
+
+	if m.activeRunBlocksSwitch() {
+		m.statusNotice = "Cannot switch provider while a run is active (stop run first)"
+		return m, modelPickerAction{}
 	}
 
 	modelID := strings.TrimSpace(m.SelectedModel())
 	if modelID == "" {
 		m.statusNotice = "Select a model or enter a custom model slug"
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	mode := m.selectedMode
@@ -519,7 +766,7 @@ func (m modelPickerModel) confirm() (modelPickerModel, *modelPickerResult, bool)
 	if !prov.Capabilities.SupportsRuntimeMode(mode) {
 		spec := permissionSpecForMode(mode)
 		m.statusNotice = fmt.Sprintf("%s is not supported by %s", spec.label, m.selectedProviderName())
-		return m, nil, false
+		return m, modelPickerAction{}
 	}
 
 	res := &modelPickerResult{
@@ -529,12 +776,13 @@ func (m modelPickerModel) confirm() (modelPickerModel, *modelPickerResult, bool)
 		RuntimeMode:     mode,
 		ProviderChanged: prov.InstanceID != m.initialProvider,
 	}
-	return m, res, true
+	return m, modelPickerAction{Result: res, Closed: true}
 }
 
 func (m *modelPickerModel) onProviderSwitched() {
 	m.searchQuery = ""
 	m.showLegacy = false
+	m.userEditedOptions = nil
 	m.selectInitialModelForProvider()
 	m.syncOptionsForCurrentModel()
 	m.reconcileRuntimeMode(m.selectedMode)
@@ -1234,6 +1482,25 @@ func (m modelPickerModel) selectedProviderName() string {
 }
 
 func (m modelPickerModel) View(maxWidth, maxHeight int) string {
+	layout := m.computeLayout(maxWidth, maxHeight)
+	normalized := make([]string, len(layout.lines))
+	for i, line := range layout.lines {
+		normalized[i] = padRightVisual(truncateString(line, layout.innerW), layout.innerW)
+	}
+
+	boxStyle := m.theme.ModalBox.Padding(0, 1)
+	rendered := boxStyle.Render(strings.Join(normalized, "\n"))
+	rendered = clipLinesToWidth(rendered, maxWidth)
+
+	lines := strings.Split(rendered, "\n")
+	if maxHeight > 0 && len(lines) > maxHeight {
+		lines = lines[:maxHeight]
+		rendered = strings.Join(lines, "\n")
+	}
+	return rendered
+}
+
+func (m modelPickerModel) computeLayout(maxWidth, maxHeight int) pickerLayout {
 	if maxWidth <= 0 {
 		maxWidth = 100
 	}
@@ -1241,227 +1508,199 @@ func (m modelPickerModel) View(maxWidth, maxHeight int) string {
 		maxHeight = 28
 	}
 
-	outerW := min(maxWidth, 108)
+	outerW := min(maxWidth, 104)
 	if maxWidth >= 90 {
-		outerW = min(maxWidth-2, 108)
+		outerW = min(maxWidth-2, 104)
 	}
 	innerW := max(outerW-4, 16)
+	outerW = innerW + 4
 
 	maxBoxH := min(maxHeight, 30)
 	innerH := max(maxBoxH-2, 6)
 
-	var contentLines []string
-	if innerW >= 88 {
-		contentLines = m.renderWideContent(innerW, innerH)
-	} else {
-		contentLines = m.renderNarrowContent(innerW, innerH)
+	divider := m.theme.Subtle.Render(strings.Repeat("─", innerW))
+	headerLine, refreshSpan := m.renderHeader(innerW)
+	provLine, provSpans := m.renderProviderTabs(innerW)
+	speedLine, speedSpans, hasSpeed := m.renderSpeedBar(innerW)
+	compactPerms := innerW < 78
+	permLine, permSpans := m.renderPermissionsBar(innerW, compactPerms)
+	previewLine := m.renderStatusPreview(innerW)
+	footerLine, applySpan, cancelSpan := m.renderActionFooter(innerW)
+
+	overhead := 8
+	if hasSpeed {
+		overhead++
 	}
+	bodyH := min(max(innerH-overhead, 4), 12)
+
+	hasTraits := len(m.traitRows()) > 0
+	twoCol := hasTraits && innerW >= 56
+	showTraitsOnly := !twoCol && hasTraits && m.focus == pickerFocusEffort
+
+	var (
+		bodyLines      []string
+		modelRowIdxMap []int
+		traitRowIdxMap []int
+		modelColX      int
+		modelColW      int
+		traitColX      int
+		traitColW      int
+	)
+
+	switch {
+	case twoCol:
+		traitColW = clampInt(innerW*38/100, 22, 34)
+		modelColW = max(innerW-traitColW-3, 24)
+		modelColX = 0
+		traitColX = modelColW + 3
+
+		modelLines, mMap := m.renderModelsColumn(modelColW, bodyH)
+		traitLines, tMap := m.renderTraitsColumn(traitColW, bodyH)
+		modelRowIdxMap = mMap
+		traitRowIdxMap = tMap
+
+		sep := m.theme.Subtle.Render(" │ ")
+		bodyLines = make([]string, bodyH)
+		for i := 0; i < bodyH; i++ {
+			left := padRightVisual(truncateString(modelLines[i], modelColW), modelColW)
+			right := padRightVisual(truncateString(traitLines[i], traitColW), traitColW)
+			bodyLines[i] = left + sep + right
+		}
+
+	case showTraitsOnly:
+		traitColX = 0
+		traitColW = innerW
+		bodyLines, traitRowIdxMap = m.renderTraitsColumn(innerW, bodyH)
+
+	default:
+		modelColX = 0
+		modelColW = innerW
+		bodyLines, modelRowIdxMap = m.renderModelsColumn(innerW, bodyH)
+	}
+
+	contentLines := make([]string, 0, innerH)
+	contentLines = append(contentLines, headerLine, provLine, divider)
+	bodyStartRow := len(contentLines)
+	contentLines = append(contentLines, bodyLines...)
+	contentLines = append(contentLines, divider)
+	speedRow := -1
+	if hasSpeed {
+		speedRow = len(contentLines)
+		contentLines = append(contentLines, speedLine)
+	}
+	permRow := len(contentLines)
+	contentLines = append(contentLines, permLine, previewLine, divider)
+	footerRow := len(contentLines)
+	contentLines = append(contentLines, footerLine)
 
 	if len(contentLines) > innerH {
 		contentLines = contentLines[:innerH]
 	}
 
-	normalized := make([]string, len(contentLines))
-	for i, line := range contentLines {
-		normalized[i] = padRightVisual(truncateString(line, innerW), innerW)
+	boxH := min(len(contentLines)+2, maxHeight)
+	modalX := max((maxWidth-outerW)/2, 0)
+	modalY := max((maxHeight-boxH)/2, 0)
+	contentX := modalX + 2
+	contentY := modalY + 1
+
+	layout := pickerLayout{
+		modalRect: paneRect{x: modalX, y: modalY, w: outerW, h: boxH},
+		lines:     contentLines,
+		innerW:    innerW,
+		outerW:    outerW,
+		boxH:      boxH,
 	}
 
-	boxStyle := m.theme.ModalBox.Padding(0, 1)
-
-	rendered := boxStyle.Render(strings.Join(normalized, "\n"))
-	rendered = clipLinesToWidth(rendered, maxWidth)
-
-	lines := strings.Split(rendered, "\n")
-	if len(lines) > maxHeight {
-		lines = lines[:maxHeight]
-		rendered = strings.Join(lines, "\n")
-	}
-	return rendered
-}
-
-func (m modelPickerModel) renderWideContent(innerW, innerH int) []string {
-	divider := m.theme.Subtle.Render(strings.Repeat("─", innerW))
-	header := m.renderHeader(innerW)
-	footerControls := m.renderWideFooterControls(innerW)
-	previewLine := m.renderPermissionPreview(innerW)
-	hintsLine := m.renderHintsFooter(innerW)
-
-	overhead := 1 + 1 + 1 + len(footerControls) + 1 + 1 + 1
-	bodyH := min(max(innerH-overhead, 4), 14)
-
-	provW := 20
-	effortW := 28
-	modelW := max(innerW-provW-effortW-6, 24)
-
-	provLines := m.renderProviderRailColumn(provW, bodyH)
-	modelLines := m.renderModelsColumn(modelW, bodyH)
-	effortLines := m.renderTraitsColumn(effortW, bodyH)
-
-	sep := m.theme.Subtle.Render(" │ ")
-	bodyLines := make([]string, bodyH)
-	for i := 0; i < bodyH; i++ {
-		left := padRightVisual(truncateString(provLines[i], provW), provW)
-		mid := padRightVisual(truncateString(modelLines[i], modelW), modelW)
-		right := padRightVisual(truncateString(effortLines[i], effortW), effortW)
-		bodyLines[i] = left + sep + mid + sep + right
+	if refreshSpan.w > 0 && 0 < len(contentLines) {
+		layout.refreshRect = paneRect{x: contentX + refreshSpan.x, y: contentY, w: refreshSpan.w, h: 1}
 	}
 
-	out := make([]string, 0, innerH)
-	out = append(out, header, divider)
-	out = append(out, bodyLines...)
-	out = append(out, divider)
-	out = append(out, footerControls...)
-	out = append(out, previewLine, divider, hintsLine)
-	return out
-}
-
-func (m modelPickerModel) renderNarrowContent(innerW, innerH int) []string {
-	divider := m.theme.Subtle.Render(strings.Repeat("─", innerW))
-	header := m.renderHeader(innerW)
-	providerStrip := m.renderProviderStrip(innerW)
-	speedLine, hasSpeed := m.renderSpeedBar(innerW, true)
-	permLine := m.renderPermissionsBar(innerW, true)
-	previewLine := m.renderPermissionPreview(innerW)
-	hintsLine := m.renderHintsFooter(innerW)
-
-	overhead := 1 + 1 + 1 + 1 + 1 + 1 + 1
-	if hasSpeed {
-		overhead++
-	}
-	bodyH := max(innerH-overhead, 3)
-
-	hasTraits := len(m.traitRows()) > 0
-	var bodyLines []string
-	if hasTraits && innerW >= 48 {
-		effortW := min(max(innerW/3, 18), 26)
-		modelW := max(innerW-effortW-3, 20)
-		modelLines := m.renderModelsColumn(modelW, bodyH)
-		effortLines := m.renderTraitsColumn(effortW, bodyH)
-		sep := m.theme.Subtle.Render(" │ ")
-		bodyLines = make([]string, bodyH)
-		for i := 0; i < bodyH; i++ {
-			left := padRightVisual(truncateString(modelLines[i], modelW), modelW)
-			right := padRightVisual(truncateString(effortLines[i], effortW), effortW)
-			bodyLines[i] = left + sep + right
+	if 1 < len(contentLines) {
+		for _, sp := range provSpans {
+			layout.providerRects = append(layout.providerRects, pickerIndexedRect{
+				idx:  sp.idx,
+				rect: paneRect{x: contentX + sp.rect.x, y: contentY + 1, w: sp.rect.w, h: 1},
+			})
 		}
-	} else {
-		bodyLines = m.renderModelsColumn(innerW, bodyH)
 	}
 
-	out := make([]string, 0, innerH)
-	out = append(out, header, providerStrip, divider)
-	out = append(out, bodyLines...)
-	out = append(out, divider)
-	if hasSpeed {
-		out = append(out, speedLine)
-	}
-	out = append(out, permLine, previewLine, hintsLine)
-	return out
-}
-
-func (m modelPickerModel) renderHeader(width int) string {
-	title := m.theme.ModalTitle.Render("MODEL & RUNTIME")
-	summaryBudget := max(width-visualWidth(title)-2, 0)
-	if summaryBudget < 8 {
-		return truncateString(title, width)
-	}
-	right := m.theme.Muted.Render(truncateString(m.activeSummaryText(), summaryBudget))
-	return alignLeftRight(title, right, width)
-}
-
-func (m modelPickerModel) activeSummaryText() string {
-	parts := make([]string, 0, 4)
-	if prov, ok := m.SelectedProvider(); ok {
-		name := prov.DisplayName
-		if name == "" {
-			name = string(prov.InstanceID)
-		}
-		parts = append(parts, name)
-	}
-	if mod, ok := m.selectedModelInfo(); ok {
-		label := mod.DisplayName
-		if label == "" {
-			label = mod.ID
-		}
-		parts = append(parts, label)
-	}
-	for _, opt := range m.traitDescriptors() {
-		if isReasoningOption(opt) && opt.Kind == provider.ModelOptionSelect {
-			if cur, ok := m.optionValues[opt.ID].(string); ok {
-				for _, ch := range opt.Choices {
-					if strings.EqualFold(ch.ID, cur) {
-						parts = append(parts, ch.Label)
-						break
-					}
-				}
+	listH := max(bodyH-1, 0)
+	if modelColW > 0 && listH > 0 {
+		layout.modelListRect = paneRect{x: contentX + modelColX, y: contentY + bodyStartRow + 1, w: modelColW, h: listH}
+		for relY, rowIdx := range modelRowIdxMap {
+			if rowIdx >= 0 && bodyStartRow+relY < len(contentLines) {
+				layout.modelRects = append(layout.modelRects, pickerIndexedRect{
+					idx:  rowIdx,
+					rect: paneRect{x: contentX + modelColX, y: contentY + bodyStartRow + relY, w: modelColW, h: 1},
+				})
 			}
-			break
 		}
 	}
-	spec := permissionSpecForMode(m.selectedMode)
-	parts = append(parts, spec.label)
-	return strings.Join(parts, " · ")
+	if traitColW > 0 && listH > 0 {
+		layout.traitListRect = paneRect{x: contentX + traitColX, y: contentY + bodyStartRow + 1, w: traitColW, h: listH}
+		for relY, rowIdx := range traitRowIdxMap {
+			if rowIdx >= 0 && bodyStartRow+relY < len(contentLines) {
+				layout.traitRects = append(layout.traitRects, pickerIndexedRect{
+					idx:  rowIdx,
+					rect: paneRect{x: contentX + traitColX, y: contentY + bodyStartRow + relY, w: traitColW, h: 1},
+				})
+			}
+		}
+	}
+
+	if speedRow >= 0 && speedRow < len(contentLines) {
+		for _, sp := range speedSpans {
+			layout.speedRects = append(layout.speedRects, pickerIndexedRect{
+				idx:  sp.idx,
+				rect: paneRect{x: contentX + sp.rect.x, y: contentY + speedRow, w: sp.rect.w, h: 1},
+			})
+		}
+	}
+
+	if permRow < len(contentLines) {
+		for _, sp := range permSpans {
+			layout.permRects = append(layout.permRects, pickerIndexedRect{
+				idx:  sp.idx,
+				rect: paneRect{x: contentX + sp.rect.x, y: contentY + permRow, w: sp.rect.w, h: 1},
+			})
+		}
+	}
+
+	if footerRow < len(contentLines) {
+		if applySpan.w > 0 {
+			layout.applyRect = paneRect{x: contentX + applySpan.x, y: contentY + footerRow, w: applySpan.w, h: 1}
+		}
+		if cancelSpan.w > 0 {
+			layout.cancelRect = paneRect{x: contentX + cancelSpan.x, y: contentY + footerRow, w: cancelSpan.w, h: 1}
+		}
+	}
+
+	return layout
 }
 
-func (m modelPickerModel) renderProviderRailColumn(width, height int) []string {
-	lines := make([]string, height)
-	header := m.renderSectionLabel("PROVIDERS", m.focus == pickerFocusProviders)
-	lines[0] = truncateString(header, width)
-
-	listH := max(height-1, 0)
-	if len(m.providers) == 0 {
-		if listH > 0 {
-			lines[1] = m.theme.Muted.Render(truncateString("No providers", width))
-		}
-		return lines
+func (m modelPickerModel) renderHeader(width int) (string, paneRect) {
+	title := m.theme.ModalTitle.Render("MODEL & PROVIDER")
+	rightText := "Ctrl+R refresh"
+	if m.discovering {
+		rightText = "Discovering…"
 	}
-
-	start := scrollWindowStart(m.providerIdx, len(m.providers), listH)
-	for i := 0; i < listH; i++ {
-		idx := start + i
-		if idx >= len(m.providers) {
-			break
-		}
-		p := m.providers[idx]
-		name := strings.TrimSpace(p.DisplayName)
-		if name == "" {
-			name = string(p.InstanceID)
-		}
-		dot := "●"
-		if !p.Available {
-			dot = "○"
-		}
-		selected := idx == clampInt(m.providerIdx, 0, len(m.providers)-1)
-		prefix := "  "
-		if selected {
-			prefix = "▸ "
-		}
-		raw := fmt.Sprintf("%s%s %s", prefix, dot, name)
-		if !p.Available {
-			raw += " (off)"
-		}
-		rowText := padRightVisual(truncateString(raw, width), width)
-		switch {
-		case selected && m.focus == pickerFocusProviders:
-			lines[i+1] = m.theme.PaletteSelected.Padding(0, 0).Render(rowText)
-		case selected:
-			lines[i+1] = m.theme.ComposerPillActive.Padding(0, 0).Render(rowText)
-		case !p.Available:
-			lines[i+1] = m.theme.Subtle.Render(rowText)
-		default:
-			lines[i+1] = m.theme.Muted.Render(rowText)
-		}
+	right := m.theme.Subtle.Render(rightText)
+	rw := visualWidth(right)
+	if visualWidth(title)+2+rw > width {
+		return truncateString(title, width), paneRect{}
 	}
-	return lines
+	return alignLeftRight(title, right, width), paneRect{x: width - rw, y: 0, w: rw, h: 1}
 }
 
-func (m modelPickerModel) renderProviderStrip(width int) string {
-	label := m.renderSectionLabel("Provider", m.focus == pickerFocusProviders)
+func (m modelPickerModel) renderProviderTabs(width int) (string, []pickerIndexedRect) {
+	label := m.renderSectionLabel("Providers", m.focus == pickerFocusProviders)
 	if len(m.providers) == 0 {
-		return truncateString(label+" "+m.theme.Muted.Render("(none)"), width)
+		return truncateString(label+" "+m.theme.Muted.Render("(none)"), width), nil
 	}
-	chips := make([]string, 0, len(m.providers))
+
 	activeIdx := clampInt(m.providerIdx, 0, len(m.providers)-1)
+	renderedChips := make([]string, len(m.providers))
+	chipWidths := make([]int, len(m.providers))
 	for i, p := range m.providers {
 		name := strings.TrimSpace(p.DisplayName)
 		if name == "" {
@@ -1472,22 +1711,97 @@ func (m modelPickerModel) renderProviderStrip(width int) string {
 			dot = "○"
 		}
 		text := fmt.Sprintf("%s %s", dot, name)
+		if !p.Available {
+			text += " (off)"
+		}
 		switch {
 		case i == activeIdx && m.focus == pickerFocusProviders:
-			chips = append(chips, m.theme.OptionActive.Render(text))
+			renderedChips[i] = m.theme.OptionActive.Render(text)
 		case i == activeIdx:
-			chips = append(chips, m.theme.ComposerPillActive.Render(text))
+			renderedChips[i] = m.theme.ComposerPillActive.Render(text)
 		case !p.Available:
-			chips = append(chips, m.theme.ComposerPillInactive.Render(text))
+			renderedChips[i] = m.theme.ComposerPillInactive.Render(text)
 		default:
-			chips = append(chips, m.theme.ComposerPill.Render(text))
+			renderedChips[i] = m.theme.ComposerPill.Render(text)
+		}
+		chipWidths[i] = visualWidth(renderedChips[i])
+	}
+
+	prefix := label + " "
+	prefixW := visualWidth(prefix)
+	availW := max(width-prefixW, 4)
+
+	startIdx := 0
+	endIdx := len(m.providers)
+	totalW := 0
+	for i, w := range chipWidths {
+		if i > 0 {
+			totalW++
+		}
+		totalW += w
+	}
+
+	if totalW > availW {
+		budget := max(availW-4, 4)
+		startIdx = activeIdx
+		endIdx = activeIdx + 1
+		used := chipWidths[activeIdx]
+		for {
+			expanded := false
+			if startIdx > 0 && used+1+chipWidths[startIdx-1] <= budget {
+				startIdx--
+				used += 1 + chipWidths[startIdx]
+				expanded = true
+			}
+			if endIdx < len(m.providers) && used+1+chipWidths[endIdx] <= budget {
+				used += 1 + chipWidths[endIdx]
+				endIdx++
+				expanded = true
+			}
+			if !expanded {
+				break
+			}
 		}
 	}
-	return truncateString(label+" "+strings.Join(chips, " "), width)
+
+	var b strings.Builder
+	b.WriteString(prefix)
+	curX := prefixW
+	if startIdx > 0 {
+		ind := m.theme.Subtle.Render("‹ ")
+		b.WriteString(ind)
+		curX += visualWidth(ind)
+	}
+
+	spans := make([]pickerIndexedRect, 0, endIdx-startIdx)
+	for i := startIdx; i < endIdx; i++ {
+		if i > startIdx {
+			b.WriteByte(' ')
+			curX++
+		}
+		w := chipWidths[i]
+		b.WriteString(renderedChips[i])
+		if curX < width {
+			spans = append(spans, pickerIndexedRect{
+				idx:  i,
+				rect: paneRect{x: curX, y: 0, w: min(w, width-curX), h: 1},
+			})
+		}
+		curX += w
+	}
+	if endIdx < len(m.providers) {
+		b.WriteString(m.theme.Subtle.Render(" ›"))
+	}
+
+	return truncateString(b.String(), width), spans
 }
 
-func (m modelPickerModel) renderModelsColumn(width, height int) []string {
+func (m modelPickerModel) renderModelsColumn(width, height int) ([]string, []int) {
 	lines := make([]string, height)
+	rowMap := make([]int, height)
+	for i := range rowMap {
+		rowMap[i] = -1
+	}
 	lines[0] = m.renderSearchLine(width)
 
 	listH := max(height-1, 0)
@@ -1496,7 +1810,7 @@ func (m modelPickerModel) renderModelsColumn(width, height int) []string {
 		if listH > 0 {
 			lines[1] = m.theme.Muted.Render(truncateString("No models available", width))
 		}
-		return lines
+		return lines, rowMap
 	}
 
 	activeProv, hasProv := m.SelectedProvider()
@@ -1511,27 +1825,24 @@ func (m modelPickerModel) renderModelsColumn(width, height int) []string {
 		row := rows[idx]
 		focused := idx == cursor
 		lines[i+1] = m.renderModelRow(row, width, focused, hasProv && activeProv.InstanceID == m.initialProvider)
+		rowMap[i+1] = idx
 	}
-	return lines
+	return lines, rowMap
 }
 
 func (m modelPickerModel) renderSearchLine(width int) string {
 	focused := m.focus == pickerFocusModels
-	prompt := "/ "
-	var body string
 	if m.searchQuery == "" {
 		if focused {
-			body = m.theme.Bold.Render(prompt) + m.theme.Subtle.Render("Search models…")
-		} else {
-			body = m.theme.Subtle.Render(prompt + "Search models…")
+			return truncateString(m.theme.Bold.Foreground(m.theme.Primary).Render("Filter: ")+m.theme.Subtle.Render("type to search models…"), width)
 		}
-	} else {
-		cursorMark := ""
-		if focused {
-			cursorMark = "▏"
-		}
-		body = m.theme.Bold.Render(prompt+m.searchQuery) + m.theme.Subtle.Render(cursorMark)
+		return truncateString(m.theme.Subtle.Render("Filter: type to search models…"), width)
 	}
+	cursorMark := ""
+	if focused {
+		cursorMark = "▏"
+	}
+	body := m.theme.Bold.Render("Filter: "+m.searchQuery) + m.theme.Subtle.Render(cursorMark)
 	return truncateString(body, width)
 }
 
@@ -1614,24 +1925,25 @@ func (m modelPickerModel) renderModelRow(row modelListRow, width int, isCursor b
 	}
 }
 
-func (m modelPickerModel) renderTraitsColumn(width, height int) []string {
+func (m modelPickerModel) renderTraitsColumn(width, height int) ([]string, []int) {
 	lines := make([]string, height)
+	rowMap := make([]int, height)
+	for i := range rowMap {
+		rowMap[i] = -1
+	}
 	descs := m.traitDescriptors()
 	title := "OPTIONS"
 	if len(descs) == 1 {
 		title = strings.ToUpper(strings.TrimSpace(descs[0].Label))
 	} else if len(descs) > 1 && isReasoningOption(descs[0]) {
-		title = "REASONING & TRAITS"
+		title = "REASONING & OPTIONS"
 	}
 	lines[0] = truncateString(m.renderSectionLabel(title, m.focus == pickerFocusEffort), width)
 
 	listH := max(height-1, 0)
 	rows := m.traitRows()
 	if len(rows) == 0 {
-		if listH > 0 {
-			lines[1] = m.theme.Subtle.Render(truncateString("No model options", width))
-		}
-		return lines
+		return lines, rowMap
 	}
 
 	type visualTraitLine struct {
@@ -1676,8 +1988,9 @@ func (m modelPickerModel) renderTraitsColumn(width, height int) []string {
 			continue
 		}
 		lines[i+1] = m.renderTraitRow(rows[vl.rowIdx], width, vl.rowIdx == cursor)
+		rowMap[i+1] = vl.rowIdx
 	}
-	return lines
+	return lines, rowMap
 }
 
 func (m modelPickerModel) renderTraitRow(row traitListRow, width int, isCursor bool) string {
@@ -1740,56 +2053,65 @@ func (m modelPickerModel) renderTraitRow(row traitListRow, width int, isCursor b
 	}
 }
 
-func (m modelPickerModel) renderWideFooterControls(width int) []string {
-	speedBar, hasSpeed := m.renderSpeedBar(width, false)
-	permBar := m.renderPermissionsBar(width, false)
-	if !hasSpeed {
-		return []string{alignLeftRight(m.theme.Subtle.Render("Speed: Standard"), permBar, width)}
-	}
-	if visualWidth(speedBar)+2+visualWidth(permBar) <= width {
-		return []string{alignLeftRight(speedBar, permBar, width)}
-	}
-	compactPerm := m.renderPermissionsBar(width, true)
-	if visualWidth(speedBar)+2+visualWidth(compactPerm) <= width {
-		return []string{alignLeftRight(speedBar, compactPerm, width)}
-	}
-	return []string{
-		truncateString(speedBar, width),
-		truncateString(compactPerm, width),
-	}
-}
-
-func (m modelPickerModel) renderSpeedBar(width int, _ bool) (string, bool) {
+func (m modelPickerModel) renderSpeedBar(width int) (string, []pickerIndexedRect, bool) {
 	segs := m.speedSegments()
 	if len(segs) == 0 {
-		return "", false
+		return "", nil, false
 	}
 	label := m.renderSectionLabel("Speed", m.focus == pickerFocusSpeed)
+	prefix := label + " "
+	var b strings.Builder
+	b.WriteString(prefix)
+	curX := visualWidth(prefix)
+
 	activeIdx := m.activeSpeedIndex(segs)
-	parts := make([]string, 0, len(segs))
+	spans := make([]pickerIndexedRect, 0, len(segs))
 	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte(' ')
+			curX++
+		}
+		var chip string
 		switch {
 		case i == activeIdx && m.focus == pickerFocusSpeed:
-			parts = append(parts, m.theme.PermSegmentActive.Render(seg.label))
+			chip = m.theme.PermSegmentActive.Render(seg.label)
 		case i == activeIdx:
-			parts = append(parts, m.theme.ComposerPillActive.Render(seg.label))
+			chip = m.theme.ComposerPillActive.Render(seg.label)
 		default:
-			parts = append(parts, m.theme.PermSegment.Render(seg.label))
+			chip = m.theme.PermSegment.Render(seg.label)
 		}
+		w := visualWidth(chip)
+		b.WriteString(chip)
+		if curX < width {
+			spans = append(spans, pickerIndexedRect{
+				idx:  i,
+				rect: paneRect{x: curX, y: 0, w: min(w, width-curX), h: 1},
+			})
+		}
+		curX += w
 	}
-	return truncateString(label+" "+strings.Join(parts, " "), width), true
+	return truncateString(b.String(), width), spans, true
 }
 
-func (m modelPickerModel) renderPermissionsBar(width int, compact bool) string {
+func (m modelPickerModel) renderPermissionsBar(width int, compact bool) (string, []pickerIndexedRect) {
 	labelText := "Permissions"
 	if compact {
 		labelText = "Perm"
 	}
 	label := m.renderSectionLabel(labelText, m.focus == pickerFocusPermissions)
+	prefix := label + " "
+	var b strings.Builder
+	b.WriteString(prefix)
+	curX := visualWidth(prefix)
+
 	cursor := clampInt(m.permCursor, 0, len(permissionModeSpecs)-1)
-	parts := make([]string, 0, len(permissionModeSpecs))
+	spans := make([]pickerIndexedRect, 0, len(permissionModeSpecs))
 
 	for i, spec := range permissionModeSpecs {
+		if i > 0 {
+			b.WriteByte(' ')
+			curX++
+		}
 		supported := m.providerSupportsMode(spec.mode)
 		segLabel := spec.label
 		if compact {
@@ -1802,29 +2124,56 @@ func (m modelPickerModel) renderPermissionsBar(width int, compact bool) string {
 		isFocused := m.focus == pickerFocusPermissions && i == cursor
 		isSelected := spec.mode == m.selectedMode
 
+		var chip string
 		switch {
 		case isFocused && !supported:
-			parts = append(parts, m.theme.PillFailed.Render(segLabel))
+			chip = m.theme.PillFailed.Render(segLabel)
 		case isFocused && spec.dangerous:
-			parts = append(parts, m.theme.PermSegmentDanger.Render(segLabel))
+			chip = m.theme.PermSegmentDanger.Render(segLabel)
 		case isFocused:
-			parts = append(parts, m.theme.PermSegmentActive.Render(segLabel))
+			chip = m.theme.PermSegmentActive.Render(segLabel)
 		case isSelected && spec.dangerous:
-			parts = append(parts, m.theme.PermSegmentDanger.Render(segLabel))
+			chip = m.theme.PermSegmentDanger.Render(segLabel)
 		case isSelected:
-			parts = append(parts, m.theme.ComposerPillActive.Render(segLabel))
+			chip = m.theme.ComposerPillActive.Render(segLabel)
 		case !supported:
-			parts = append(parts, m.theme.ComposerPillInactive.Render(segLabel))
+			chip = m.theme.ComposerPillInactive.Render(segLabel)
 		default:
-			parts = append(parts, m.theme.PermSegment.Render(segLabel))
+			chip = m.theme.PermSegment.Render(segLabel)
 		}
+		w := visualWidth(chip)
+		b.WriteString(chip)
+		if curX < width {
+			spans = append(spans, pickerIndexedRect{
+				idx:  i,
+				rect: paneRect{x: curX, y: 0, w: min(w, width-curX), h: 1},
+			})
+		}
+		curX += w
 	}
-	return truncateString(label+" "+strings.Join(parts, " "), width)
+	return truncateString(b.String(), width), spans
 }
 
-func (m modelPickerModel) renderPermissionPreview(width int) string {
+func (m modelPickerModel) renderStatusPreview(width int) string {
 	if m.statusNotice != "" {
 		return m.theme.PillFailed.Padding(0, 0).Render(truncateString("⚠ "+m.statusNotice, width))
+	}
+
+	if m.activeRunBlocksSwitch() {
+		msg := "⚠ Cannot switch provider while a run is active (stop run first)"
+		return m.theme.Muted.Foreground(m.theme.Warning).Render(truncateString(msg, width))
+	}
+
+	if prov, ok := m.SelectedProvider(); ok && !prov.Available {
+		detail := strings.TrimSpace(prov.Error)
+		if detail == "" {
+			detail = strings.TrimSpace(prov.Detail)
+		}
+		if detail == "" {
+			detail = "provider CLI unavailable"
+		}
+		msg := fmt.Sprintf("⚠ %s unavailable: %s", m.selectedProviderName(), detail)
+		return m.theme.Muted.Foreground(m.theme.Warning).Render(truncateString(msg, width))
 	}
 
 	idx := clampInt(m.permCursor, 0, len(permissionModeSpecs)-1)
@@ -1849,12 +2198,42 @@ func (m modelPickerModel) renderPermissionPreview(width int) string {
 	return m.theme.Muted.Render(truncateString(msg, width))
 }
 
-func (m modelPickerModel) renderHintsFooter(width int) string {
-	hints := "Tab section · ↑↓ select · / search · Enter apply · Esc cancel"
-	if visualWidth(hints) > width {
-		hints = "Tab next · ↑↓ pick · / find · Enter apply · Esc cancel"
+func (m modelPickerModel) renderActionFooter(width int) (string, paneRect, paneRect) {
+	applyBtn := m.theme.OptionActive.Render("Apply")
+	cancelBtn := m.theme.OptionNormal.Render("Cancel")
+	applyW := visualWidth(applyBtn)
+	cancelW := visualWidth(cancelBtn)
+
+	hints := "Tab section · ↑↓/←→ move · Enter apply · Esc cancel"
+	compactHints := "Tab · Enter apply · Esc cancel"
+	if m.focus == pickerFocusProviders {
+		hints = "←→ provider · Enter models · Tab section · Esc cancel"
+		compactHints = "←→ provider · Enter models · Esc cancel"
+	} else if m.focus == pickerFocusModels && m.searchQuery != "" {
+		hints = "↑↓ pick · Enter apply · Esc clear filter"
+		compactHints = "Enter apply · Esc clear"
 	}
-	return m.theme.Subtle.Render(truncateString(hints, width))
+
+	buttons := applyBtn + " " + cancelBtn
+	buttonsW := applyW + 1 + cancelW
+
+	if width >= buttonsW+14 {
+		leftBudget := width - buttonsW - 2
+		chosenHints := hints
+		if visualWidth(chosenHints) > leftBudget && visualWidth(compactHints) <= leftBudget {
+			chosenHints = compactHints
+		} else if visualWidth(chosenHints) > leftBudget {
+			chosenHints = "Enter apply · Esc cancel"
+		}
+		styledHints := m.theme.Subtle.Render(truncateString(chosenHints, leftBudget))
+		line := alignLeftRight(styledHints, buttons, width)
+		applyRect := paneRect{x: width - buttonsW, y: 0, w: applyW, h: 1}
+		cancelRect := paneRect{x: width - cancelW, y: 0, w: cancelW, h: 1}
+		return line, applyRect, cancelRect
+	}
+
+	shortHints := "Tab · Enter apply · Esc cancel"
+	return m.theme.Subtle.Render(truncateString(shortHints, width)), paneRect{}, paneRect{}
 }
 
 func (m modelPickerModel) renderSectionLabel(text string, focused bool) string {
