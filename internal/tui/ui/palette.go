@@ -24,6 +24,19 @@ type Palette struct {
 	Success   color.Color
 	Diff      DiffPalette
 	Markdown  MarkdownPalette
+	Syntax    SyntaxPalette
+}
+
+type SyntaxPalette struct {
+	Comment     color.Color
+	Keyword     color.Color
+	Function    color.Color
+	Variable    color.Color
+	String      color.Color
+	Number      color.Color
+	Type        color.Color
+	Operator    color.Color
+	Punctuation color.Color
 }
 
 type DiffPalette struct {
@@ -86,6 +99,17 @@ func Dark() Palette {
 			Code:     lipgloss.Color("#7fd88f"),
 			Emphasis: lipgloss.Color("#e5c07b"),
 			Strong:   lipgloss.Color("#f5a742"),
+		},
+		Syntax: SyntaxPalette{
+			Comment:     lipgloss.Color("#808080"),
+			Keyword:     lipgloss.Color("#9d7cd8"),
+			Function:    lipgloss.Color("#fab283"),
+			Variable:    lipgloss.Color("#e06c75"),
+			String:      lipgloss.Color("#7fd88f"),
+			Number:      lipgloss.Color("#f5a742"),
+			Type:        lipgloss.Color("#e5c07b"),
+			Operator:    lipgloss.Color("#56b6c2"),
+			Punctuation: lipgloss.Color("#eeeeee"),
 		},
 	}
 }

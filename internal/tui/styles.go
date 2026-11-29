@@ -13,6 +13,7 @@ import (
 )
 
 type Theme struct {
+	Palette     ui.Palette
 	Bg          color.Color
 	Surface     color.Color
 	SurfaceAlt  color.Color
@@ -199,6 +200,7 @@ func DefaultTheme() Theme {
 		Foreground(textSubtle)
 
 	return Theme{
+		Palette:     p,
 		Bg:          bg,
 		Surface:     surface,
 		SurfaceAlt:  surfaceAlt,

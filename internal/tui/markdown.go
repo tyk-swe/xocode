@@ -7,6 +7,8 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type tableAlign int
@@ -465,74 +467,17 @@ func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, theme 
 		tabSize = 2
 	}
 
-	for _, cl := range codeLines {
-		expanded := strings.ReplaceAll(cl, "\t", strings.Repeat(" ", tabSize))
-		if expanded == "" {
-			out = append(out, gutter)
-			continue
-		}
-		wrapped := wrapPlainCodeLine(expanded, codeWidth)
-		for _, seg := range wrapped {
-			out = append(out, gutter+theme.MdCodeBlock.Render(seg))
+	source := strings.ReplaceAll(strings.Join(codeLines, "\n"), "\t", strings.Repeat(" ", tabSize))
+	if len(codeLines) > 0 {
+		for _, line := range theme.Palette.Highlight(source, lang) {
+			for _, row := range ui.Wrap(line, codeWidth) {
+				out = append(out, gutter+ui.Render(row, theme.MdCodeBlock))
+			}
 		}
 	}
 
 	out = append(out, theme.MdTableBorder.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
 	return out
-}
-
-func wrapPlainCodeLine(line string, width int) []string {
-	if width <= 0 {
-		return []string{""}
-	}
-	if visualWidth(line) <= width {
-		return []string{line}
-	}
-	indent, body := splitLeadingIndent(line, 2)
-	indentW := visualWidth(indent)
-	if indentW >= width/2 || body == "" {
-		return hardWrapPlain(line, width)
-	}
-	bodyLines := hardWrapPlain(body, width-indentW)
-	res := make([]string, len(bodyLines))
-	for i, bl := range bodyLines {
-		res[i] = indent + bl
-	}
-	return res
-}
-
-func hardWrapPlain(s string, width int) []string {
-	if width <= 0 {
-		return []string{""}
-	}
-	if s == "" {
-		return []string{""}
-	}
-	var lines []string
-	var cur strings.Builder
-	curW := 0
-	for len(s) > 0 {
-		cluster, w := ansi.FirstGraphemeCluster(s, ansi.GraphemeWidth)
-		if cluster == "" {
-			break
-		}
-		s = s[len(cluster):]
-		if curW > 0 && curW+w > width {
-			lines = append(lines, cur.String())
-			cur.Reset()
-			curW = 0
-		}
-		if w > width && curW == 0 {
-			lines = append(lines, clipHardToWidth(cluster, width))
-			continue
-		}
-		cur.WriteString(cluster)
-		curW += w
-	}
-	if cur.Len() > 0 || len(lines) == 0 {
-		lines = append(lines, cur.String())
-	}
-	return lines
 }
 
 func isHorizontalRule(trimmed string) bool {
