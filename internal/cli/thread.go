@@ -40,6 +40,8 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		projectFlag     string
 		providerFlag    string
 		modelFlag       string
+		effortFlag      string
+		fastFlag        bool
 		modeFlag        string
 		interactionFlag string
 		useWorktree     bool
@@ -53,6 +55,11 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		Use:   "start [prompt]",
 		Short: "Start a new coding-agent thread (optionally with an initial prompt)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			effort, err := normalizeEffortFlag(effortFlag)
+			if err != nil {
+				return err
+			}
+
 			ctx := cmd.Context()
 			a, err := st.openApp(ctx)
 			if err != nil {
@@ -69,6 +76,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			modelSel = applyModelOptionFlags(modelSel, effort, cmd.Flags().Changed("fast"), fastFlag)
 
 			runtimeMode := domain.RuntimeMode(strings.TrimSpace(modeFlag))
 			if runtimeMode != "" && !domain.ValidRuntimeMode(runtimeMode) {
@@ -147,6 +155,12 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if proj.Thread.ModelSelection.Model != "" {
 				fmt.Fprintf(out, ", model=%s", proj.Thread.ModelSelection.Model)
 			}
+			if eff, ok := proj.Thread.ModelSelection.Options["effort"].(string); ok && strings.TrimSpace(eff) != "" {
+				fmt.Fprintf(out, ", effort=%s", eff)
+			}
+			if fast, ok := proj.Thread.ModelSelection.Options["fastMode"].(bool); ok && fast {
+				fmt.Fprintf(out, ", fast=true")
+			}
 			if proj.Thread.WorktreePath != "" {
 				fmt.Fprintf(out, ", worktree=%s", proj.Thread.WorktreePath)
 			}
@@ -165,6 +179,8 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
+	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode (approval-required, auto-accept-edits, auto, full-access)")
 	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode (default, plan)")
 	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate thread in a dedicated Git worktree")
@@ -177,9 +193,12 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 
 func newThreadSendCmd(st *rootState) *cobra.Command {
 	var (
-		steerFlag bool
-		queueFlag bool
-		waitFlag  bool
+		modelFlag  string
+		effortFlag string
+		fastFlag   bool
+		steerFlag  bool
+		queueFlag  bool
+		waitFlag   bool
 	)
 
 	cmd := &cobra.Command{
@@ -187,6 +206,11 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 		Short: "Send a message to an existing thread",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			effort, err := normalizeEffortFlag(effortFlag)
+			if err != nil {
+				return err
+			}
+
 			ctx := cmd.Context()
 			a, err := st.openApp(ctx)
 			if err != nil {
@@ -198,6 +222,35 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			text := strings.TrimSpace(strings.Join(args[1:], " "))
 			if text == "" {
 				return fmt.Errorf("message must not be empty")
+			}
+
+			var modelSelOverride *domain.ModelSelection
+			fastChanged := cmd.Flags().Changed("fast")
+			trimmedModel := strings.TrimSpace(modelFlag)
+			if trimmedModel != "" || effort != "" || fastChanged {
+				existingProj, ok, err := a.Engine().GetThreadProjection(ctx, threadID)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, threadID)
+				}
+				updatedSel := cloneModelSelection(existingProj.Thread.ModelSelection)
+				if updatedSel.InstanceID == "" {
+					updatedSel.InstanceID = existingProj.Thread.ProviderInstanceID
+				}
+				if trimmedModel != "" {
+					updatedSel.Model = trimmedModel
+				}
+				updatedSel = applyModelOptionFlags(updatedSel, effort, fastChanged, fastFlag)
+				if _, err := a.Engine().UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
+					CommandID:      domain.NewCommandID(),
+					ThreadID:       threadID,
+					ModelSelection: &updatedSel,
+				}); err != nil {
+					return err
+				}
+				modelSelOverride = &updatedSel
 			}
 
 			modeType := domain.DispatchStartImmediately
@@ -219,6 +272,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				},
 				MessageID:      domain.NewMessageID(),
 				Text:           text,
+				ModelSelection: modelSelOverride,
 				DispatchMode:   domain.DispatchMode{Type: modeType},
 				DeliveryIntent: deliveryIntent,
 				ExplicitQueue:  explicitQueue,
@@ -250,6 +304,9 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					"runId":        res.RunID,
 					"receipt":      res.Receipt,
 				}
+				if modelSelOverride != nil {
+					payload["modelSelection"] = modelSelOverride
+				}
 				if runResult != nil {
 					payload["run"] = runResult
 				}
@@ -277,10 +334,55 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&modelFlag, "model", "", "Switch model ID before dispatching this turn")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
+	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer an actively running turn instead of queuing")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
 	cmd.Flags().BoolVar(&waitFlag, "wait", false, "Wait for the resulting run to reach a terminal state")
 	return cmd
+}
+
+func normalizeEffortFlag(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink":
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid --effort %q (expected one of low, medium, high, xhigh, max, ultra, ultrathink)", raw)
+	}
+}
+
+func cloneModelSelection(sel domain.ModelSelection) domain.ModelSelection {
+	out := sel
+	if len(sel.Options) > 0 {
+		opts := make(map[string]any, len(sel.Options))
+		for k, v := range sel.Options {
+			opts[k] = v
+		}
+		out.Options = opts
+	}
+	return out
+}
+
+func applyModelOptionFlags(sel domain.ModelSelection, effort string, fastChanged bool, fast bool) domain.ModelSelection {
+	out := cloneModelSelection(sel)
+	if effort == "" && !fastChanged {
+		return out
+	}
+	if out.Options == nil {
+		out.Options = make(map[string]any, 2)
+	}
+	if effort != "" {
+		out.Options["effort"] = effort
+	}
+	if fastChanged {
+		out.Options["fastMode"] = fast
+	}
+	return out
 }
 
 func newThreadListCmd(st *rootState) *cobra.Command {

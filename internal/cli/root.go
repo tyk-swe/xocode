@@ -155,6 +155,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newCheckpointCmd(st),
 		newWorkflowCmd(st),
 		newProviderCmd(st),
+		newConfigCmd(st),
 		newDoctorCmd(st),
 		newVersionCmd(st),
 	)

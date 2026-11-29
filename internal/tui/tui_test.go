@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -707,6 +708,139 @@ func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]provider.ProbeResult(nil), f.providers...), nil
+}
+
+func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(f.providers))
+	for _, p := range f.providers {
+		out[p.InstanceID] = p
+	}
+	return out
+}
+
+func (f *fakeBackend) DefaultConfig() config.Config {
+	return config.DefaultConfig("")
+}
+
+func (f *fakeBackend) RenameThread(_ context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	p.Thread.Title = strings.TrimSpace(title)
+	return *p, nil
+}
+
+func (f *fakeBackend) SetThreadPinned(_ context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	if pinned {
+		now := time.Now().UTC()
+		p.Thread.PinnedAt = &now
+	} else {
+		p.Thread.PinnedAt = nil
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) SetThreadSettled(_ context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	if settled {
+		now := time.Now().UTC()
+		p.Thread.SettledAt = &now
+	} else {
+		p.Thread.SettledAt = nil
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) MarkThreadRead(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	now := time.Now().UTC()
+	p.Thread.LastReadAt = &now
+	return *p, nil
+}
+
+func (f *fakeBackend) CancelQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	for i := range p.Runs {
+		if p.Runs[i].ID == runID {
+			p.Runs[i].Status = domain.RunStatusCancelled
+		}
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) EditQueuedRun(_ context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[input.ThreadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", input.ThreadID)
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) PromoteQueuedRunToSteer(_ context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, _ domain.RunID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	for i := range p.Runs {
+		if p.Runs[i].ID == queuedRunID {
+			p.Runs[i].Status = domain.RunStatusCancelled
+		}
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) InspectWorkspaceGit(_ context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
+	return checkpoint.WorkspaceGitStatus{RepoRoot: workdir}, nil
+}
+
+func (f *fakeBackend) UncommittedDiff(_ context.Context, _ string) (checkpoint.DiffResult, error) {
+	return checkpoint.DiffResult{}, nil
+}
+
+func (f *fakeBackend) BranchDiff(_ context.Context, _, baseRef string) (checkpoint.DiffResult, error) {
+	return checkpoint.DiffResult{FromRef: baseRef, ToRef: "HEAD"}, nil
+}
+
+func (f *fakeBackend) RecentCommits(_ context.Context, _ string, _ int) ([]checkpoint.GitCommitSummary, error) {
+	return nil, nil
+}
+
+func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string) (checkpoint.DiffResult, error) {
+	return checkpoint.DiffResult{ToRef: sha}, nil
+}
+
+func (f *fakeBackend) ListBranches(_ context.Context, _ string) ([]string, error) {
+	return []string{"main"}, nil
 }
 
 func (f *fakeBackend) ListWorkflows(_ context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error) {

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -371,5 +373,345 @@ doneWaiting:
 	view := m.View()
 	if !strings.Contains(view, "TUI Smoke Thread") {
 		t.Fatalf("expected TUI View() to render thread title, got:\n%s", view)
+	}
+}
+
+type discoveringMockAdapter struct {
+	*mock.Adapter
+	discoverCalls atomic.Int32
+	catalog       provider.ModelCatalog
+}
+
+func (d *discoveringMockAdapter) DiscoverModels(context.Context) (provider.ModelCatalog, error) {
+	d.discoverCalls.Add(1)
+	return d.catalog, nil
+}
+
+func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Effort = "high"
+	cfg.Defaults.FastMode = true
+
+	claudeCfg := cfg.Providers["claude"]
+	claudeCfg.Command = "nonexistent-claude-test-bin"
+	claudeCfg.Models = []string{"custom-claude-slug"}
+	cfg.Providers["claude"] = claudeCfg
+
+	codexCfg := cfg.Providers["codex"]
+	codexCfg.Command = "nonexistent-codex-test-bin"
+	codexCfg.Models = []string{"custom-codex-slug"}
+	cfg.Providers["codex"] = codexCfg
+
+	liveAdapter := &discoveringMockAdapter{
+		Adapter: mock.New(mock.WithInstanceID("mock-live")),
+		catalog: provider.ModelCatalog{
+			DefaultModel: "live-model-alpha",
+			Source:       "live",
+			Models: []provider.ModelInfo{
+				{
+					ID:                "live-model-alpha",
+					DisplayName:       "Live Model Alpha",
+					ContextWindow:     512000,
+					IsDefault:         true,
+					SupportsReasoning: true,
+				},
+			},
+		},
+	}
+
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithConfig(cfg),
+		app.WithExtraAdapters(liveAdapter),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	// Verify buildRegistry forwarded configured Models into Claude and Codex adapters.
+	hasModel := func(models []provider.ModelInfo, slug string) bool {
+		for _, m := range models {
+			if m.ID == slug {
+				return true
+			}
+		}
+		return false
+	}
+	initialProbes := a.ProbeProviders(ctx)
+	probeByID := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(initialProbes))
+	for _, p := range initialProbes {
+		probeByID[p.InstanceID] = p
+	}
+	if !hasModel(probeByID["claude"].Models, "custom-claude-slug") {
+		t.Fatalf("expected claude probe to include configured custom model, got %+v", probeByID["claude"].Models)
+	}
+	if !hasModel(probeByID["codex"].Models, "custom-codex-slug") {
+		t.Fatalf("expected codex probe to include configured custom model, got %+v", probeByID["codex"].Models)
+	}
+
+	// Before discovery, ProbeProviders returns the adapter's static probe models and has not run live discovery.
+	if hasModel(probeByID["mock-live"].Models, "live-model-alpha") {
+		t.Fatalf("did not expect live-discovered model before DiscoverProviderModels")
+	}
+	if liveAdapter.discoverCalls.Load() != 0 {
+		t.Fatalf("expected zero discovery calls before DiscoverProviderModels, got %d", liveAdapter.discoverCalls.Load())
+	}
+
+	// Run concurrent live discovery and confirm cache enriches subsequent ProbeProviders calls.
+	discovered := a.DiscoverProviderModels(ctx)
+	liveRes, ok := discovered["mock-live"]
+	if !ok {
+		t.Fatalf("expected mock-live in discovered map")
+	}
+	if liveRes.DefaultModel != "live-model-alpha" || !hasModel(liveRes.Models, "live-model-alpha") {
+		t.Fatalf("expected live discovered default and model, got default=%q models=%+v", liveRes.DefaultModel, liveRes.Models)
+	}
+
+	enrichedProbes := a.ProbeProviders(ctx)
+	var enrichedLive provider.ProbeResult
+	for _, p := range enrichedProbes {
+		if p.InstanceID == "mock-live" {
+			enrichedLive = p
+		}
+	}
+	if enrichedLive.DefaultModel != "live-model-alpha" || !hasModel(enrichedLive.Models, "live-model-alpha") {
+		t.Fatalf("expected ProbeProviders to return cached discovered catalog, got default=%q models=%+v", enrichedLive.DefaultModel, enrichedLive.Models)
+	}
+	if liveAdapter.discoverCalls.Load() != 1 {
+		t.Fatalf("expected ProbeProviders to use cache without re-running discovery, calls=%d", liveAdapter.discoverCalls.Load())
+	}
+
+	// Verify DefaultConfig returns a deep copy.
+	dc1 := a.DefaultConfig()
+	dc1.Defaults.Effort = "low"
+	dc1.Providers["claude"] = config.ProviderInstanceConfig{Driver: domain.DriverClaude, DefaultModel: "mutated"}
+	dc2 := a.DefaultConfig()
+	if dc2.Defaults.Effort != "high" || dc2.Providers["claude"].DefaultModel == "mutated" {
+		t.Fatalf("expected DefaultConfig to return isolated copy, got effort=%q model=%q", dc2.Defaults.Effort, dc2.Providers["claude"].DefaultModel)
+	}
+
+	// Verify ResolveModelSelection propagates Defaults.Effort and Defaults.FastMode without overriding project options.
+	selDefault, err := a.ResolveModelSelection(nil, "mock-live", "live-model-alpha")
+	if err != nil {
+		t.Fatalf("ResolveModelSelection default: %v", err)
+	}
+	if selDefault.Options["effort"] != "high" || selDefault.Options["fastMode"] != true {
+		t.Fatalf("expected effort=high and fastMode=true propagated, got %+v", selDefault.Options)
+	}
+
+	projectWithExplicit := &domain.Project{
+		ID: "prj_explicit",
+		DefaultModelSelection: &domain.ModelSelection{
+			InstanceID: "mock-live",
+			Model:      "live-model-alpha",
+			Options: map[string]any{
+				"effort":   "low",
+				"fastMode": false,
+			},
+		},
+	}
+	selProject, err := a.ResolveModelSelection(projectWithExplicit, "", "")
+	if err != nil {
+		t.Fatalf("ResolveModelSelection project override: %v", err)
+	}
+	if selProject.Options["effort"] != "low" || selProject.Options["fastMode"] != false {
+		t.Fatalf("expected explicit project options preserved, got %+v", selProject.Options)
+	}
+}
+
+func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "gitrepo")
+	initTestGitRepo(t, repoDir)
+	runGit(t, repoDir, "checkout", "-b", "feat/work")
+	if err := os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("committed feature\n"), 0o644); err != nil {
+		t.Fatalf("write feature.txt: %v", err)
+	}
+	runGit(t, repoDir, "add", "feature.txt")
+	runGit(t, repoDir, "commit", "-m", "add feature file")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.txt"), []byte("initial\nuncommitted line\n"), 0o644); err != nil {
+		t.Fatalf("modify README.txt: %v", err)
+	}
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas:   []string{"part 1 ", "part 2"},
+		DelayPerStep: 150 * time.Millisecond,
+	})
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas:   []string{"steered done"},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mockAdapter),
+		app.WithWorkerCount(2),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	backend := a.TUIBackend()
+
+	// Exercise Git inspection & diff helpers through TUIBackend.
+	gitStatus, err := backend.InspectWorkspaceGit(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit: %v", err)
+	}
+	if gitStatus.Branch != "feat/work" || gitStatus.UncommittedFiles < 1 {
+		t.Fatalf("unexpected workspace git status: %+v", gitStatus)
+	}
+
+	uncommitted, err := backend.UncommittedDiff(ctx, repoDir)
+	if err != nil || len(uncommitted.Files) == 0 {
+		t.Fatalf("UncommittedDiff: files=%d err=%v", len(uncommitted.Files), err)
+	}
+
+	branches, err := backend.ListBranches(ctx, repoDir)
+	if err != nil || len(branches) < 2 {
+		t.Fatalf("ListBranches: branches=%v err=%v", branches, err)
+	}
+
+	commits, err := backend.RecentCommits(ctx, repoDir, 5)
+	if err != nil || len(commits) < 2 {
+		t.Fatalf("RecentCommits: len=%d err=%v", len(commits), err)
+	}
+
+	commitDiff, err := backend.CommitDiff(ctx, repoDir, commits[0].SHA)
+	if err != nil || len(commitDiff.Files) == 0 {
+		t.Fatalf("CommitDiff: files=%d err=%v", len(commitDiff.Files), err)
+	}
+
+	baseBranch := ""
+	for _, b := range branches {
+		if b != "feat/work" {
+			baseBranch = b
+			break
+		}
+	}
+	branchDiff, err := backend.BranchDiff(ctx, repoDir, baseBranch)
+	if err != nil || len(branchDiff.Files) == 0 {
+		t.Fatalf("BranchDiff(base=%q): files=%d err=%v", baseBranch, len(branchDiff.Files), err)
+	}
+
+	// Exercise inbox mutations (rename, pin, settle, mark read) and queued run controls.
+	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID: project.ID,
+		Title:     "Initial Title",
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "mock",
+			Model:      "mock-model-1",
+		},
+		InitialMessage: "Start long turn",
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	tid := created.Thread.ID
+
+	renamed, err := backend.RenameThread(ctx, tid, "Renamed In App")
+	if err != nil || renamed.Thread.Title != "Renamed In App" {
+		t.Fatalf("RenameThread: title=%q err=%v", renamed.Thread.Title, err)
+	}
+	pinned, err := backend.SetThreadPinned(ctx, tid, true)
+	if err != nil || pinned.Thread.PinnedAt == nil {
+		t.Fatalf("SetThreadPinned: pinnedAt=%v err=%v", pinned.Thread.PinnedAt, err)
+	}
+	settled, err := backend.SetThreadSettled(ctx, tid, true)
+	if err != nil || settled.Thread.SettledAt == nil {
+		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
+	}
+
+	// Queue two messages while the first turn is active, then edit one and cancel the other.
+	if err := backend.SendMessage(ctx, tui.SendMessageInput{
+		ThreadID:     tid,
+		Text:         "First queued follow-up",
+		DispatchMode: domain.DispatchQueueAfterActive,
+	}); err != nil {
+		t.Fatalf("SendMessage queue 1: %v", err)
+	}
+	if err := backend.SendMessage(ctx, tui.SendMessageInput{
+		ThreadID:     tid,
+		Text:         "Second queued follow-up",
+		DispatchMode: domain.DispatchQueueAfterActive,
+	}); err != nil {
+		t.Fatalf("SendMessage queue 2: %v", err)
+	}
+
+	proj, err := backend.GetThread(ctx, tid)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	var queuedIDs []domain.RunID
+	for _, r := range proj.Runs {
+		if r.Status == domain.RunStatusQueued {
+			queuedIDs = append(queuedIDs, r.ID)
+		}
+	}
+	if len(queuedIDs) < 2 {
+		t.Fatalf("expected 2 queued runs, got %d", len(queuedIDs))
+	}
+
+	editedProj, err := backend.EditQueuedRun(ctx, tui.EditQueuedRunInput{
+		ThreadID: tid,
+		RunID:    queuedIDs[0],
+		Text:     "Edited queued follow-up",
+	})
+	if err != nil {
+		t.Fatalf("EditQueuedRun: %v", err)
+	}
+	foundEdited := false
+	for _, msg := range editedProj.Messages {
+		if msg.Text == "Edited queued follow-up" {
+			foundEdited = true
+			break
+		}
+	}
+	if !foundEdited {
+		t.Fatalf("expected edited queued message text in projection")
+	}
+
+	cancelledProj, err := backend.CancelQueuedRun(ctx, tid, queuedIDs[1])
+	if err != nil {
+		t.Fatalf("CancelQueuedRun: %v", err)
+	}
+	cancelledFound := false
+	for _, r := range cancelledProj.Runs {
+		if r.ID == queuedIDs[1] && r.Status == domain.RunStatusCancelled {
+			cancelledFound = true
+			break
+		}
+	}
+	if !cancelledFound {
+		t.Fatalf("expected second queued run cancelled")
+	}
+
+	if _, err := backend.PromoteQueuedRunToSteer(ctx, tid, queuedIDs[0], ""); err != nil {
+		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
+	}
+
+	if _, err := a.Engine().WaitForRun(ctx, tid, created.Runs[0].ID); err != nil {
+		t.Fatalf("WaitForRun: %v", err)
+	}
+
+	readProj, err := backend.MarkThreadRead(ctx, tid)
+	if err != nil || readProj.Thread.LastReadAt == nil {
+		t.Fatalf("MarkThreadRead: lastReadAt=%v err=%v", readProj.Thread.LastReadAt, err)
 	}
 }

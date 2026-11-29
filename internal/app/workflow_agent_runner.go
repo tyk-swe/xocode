@@ -183,49 +183,7 @@ func (r *OrchestratorAgentRunner) resolveModelSelection(
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
 ) (domain.ModelSelection, error) {
-	instID := providerOverride
-	model := strings.TrimSpace(modelOverride)
-	reg := r.engine.Registry()
-
-	if instID == "" && project != nil && project.DefaultModelSelection != nil && project.DefaultModelSelection.InstanceID != "" {
-		instID = project.DefaultModelSelection.InstanceID
-		if model == "" {
-			model = project.DefaultModelSelection.Model
-		}
-	}
-	if instID == "" {
-		instID = r.cfg.Defaults.Provider
-	}
-	if instID != "" {
-		if _, ok := reg.Get(instID); !ok {
-			if providerOverride != "" {
-				return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", providerOverride)
-			}
-			if adapters := reg.List(); len(adapters) > 0 {
-				instID = adapters[0].InstanceID()
-			}
-		}
-	} else {
-		if adapters := reg.List(); len(adapters) > 0 {
-			instID = adapters[0].InstanceID()
-		}
-	}
-	if instID == "" {
-		return domain.ModelSelection{}, fmt.Errorf("no provider adapters are registered")
-	}
-
-	if model == "" {
-		if pcfg, ok := r.cfg.Providers[instID]; ok && pcfg.DefaultModel != "" {
-			model = pcfg.DefaultModel
-		} else if instID == r.cfg.Defaults.Provider && r.cfg.Defaults.Model != "" {
-			model = r.cfg.Defaults.Model
-		}
-	}
-
-	return domain.ModelSelection{
-		InstanceID: instID,
-		Model:      model,
-	}, nil
+	return resolveModelSelection(r.cfg, r.engine.Registry(), project, providerOverride, modelOverride)
 }
 
 func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID, run domain.Run) string {
