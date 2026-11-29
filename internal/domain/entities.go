@@ -1,0 +1,893 @@
+package domain
+
+import "time"
+
+// Project represents a local repository or folder managed by xocode.
+type Project struct {
+	ID                    ProjectID       `json:"id"`
+	Title                 string          `json:"title"`
+	WorkspaceRoot         string          `json:"workspaceRoot"`
+	DefaultModelSelection *ModelSelection `json:"defaultModelSelection,omitempty"`
+	DefaultRuntimeMode    RuntimeMode     `json:"defaultRuntimeMode,omitempty"`
+	DefaultUseWorktree    bool            `json:"defaultUseWorktree,omitempty"`
+	CreatedAt             time.Time       `json:"createdAt"`
+	UpdatedAt             time.Time       `json:"updatedAt"`
+	ArchivedAt            *time.Time      `json:"archivedAt,omitempty"`
+	DeletedAt             *time.Time      `json:"deletedAt,omitempty"`
+}
+
+// ThreadRelationship describes a child thread's relationship to its parent.
+type ThreadRelationship string
+
+const (
+	ThreadRelationshipFork     ThreadRelationship = "fork"
+	ThreadRelationshipSubagent ThreadRelationship = "subagent"
+)
+
+// ThreadLineage captures parent/root ancestry for forks, subagents, and workflow steps.
+type ThreadLineage struct {
+	ParentThreadID       *ThreadID           `json:"parentThreadId,omitempty"`
+	RelationshipToParent *ThreadRelationship `json:"relationshipToParent,omitempty"`
+	RootThreadID         ThreadID            `json:"rootThreadId"`
+	WorkflowStep         bool                `json:"workflowStep,omitempty"`
+}
+
+// IsListedThreadLineage reports whether the thread belongs in the primary sidebar thread list.
+// Subagents and workflow agent steps live inside their parent/workflow views.
+func IsListedThreadLineage(lineage ThreadLineage) bool {
+	if lineage.RelationshipToParent != nil && *lineage.RelationshipToParent == ThreadRelationshipSubagent {
+		return false
+	}
+	if lineage.WorkflowStep {
+		return false
+	}
+	return true
+}
+
+// ThreadWorkflowOrigin links a thread created for a workflow agent step back to its workflow run.
+type ThreadWorkflowOrigin struct {
+	RunID    WorkflowRunID `json:"runId"`
+	Workflow string        `json:"workflow"`
+	Step     string        `json:"step"`
+}
+
+// ThreadForkOrigin records where a forked thread branched from.
+type ThreadForkOrigin struct {
+	Type             string           `json:"type"` // "run" | "node" | "provider_thread" | "checkpoint"
+	ThreadID         ThreadID         `json:"threadId,omitempty"`
+	RunID            RunID            `json:"runId,omitempty"`
+	NodeID           NodeID           `json:"nodeId,omitempty"`
+	CheckpointID     CheckpointID     `json:"checkpointId,omitempty"`
+	ProviderThreadID ProviderThreadID `json:"providerThreadId,omitempty"`
+	ProviderTurnID   ProviderTurnID   `json:"providerTurnId,omitempty"`
+}
+
+// ThreadForkSourcePoint specifies the point from which a thread.fork command should branch.
+type ThreadForkSourcePoint struct {
+	Type         string       `json:"type"` // "latest_stable" | "run" | "checkpoint"
+	RunID        RunID        `json:"runId,omitempty"`
+	CheckpointID CheckpointID `json:"checkpointId,omitempty"`
+}
+
+// WorkspaceStrategy defines where a newly launched thread executes.
+type WorkspaceStrategy struct {
+	Type         string `json:"type"` // "root" | "existing_worktree" | "worktree"
+	Branch       string `json:"branch,omitempty"`
+	BaseRef      string `json:"baseRef,omitempty"`
+	WorktreePath string `json:"worktreePath,omitempty"`
+}
+
+// AppThread is xocode's primary thread aggregate.
+type AppThread struct {
+	ID                     ThreadID              `json:"id"`
+	ProjectID              ProjectID             `json:"projectId"`
+	Title                  string                `json:"title"`
+	ProviderInstanceID     ProviderInstanceID    `json:"providerInstanceId"`
+	ModelSelection         ModelSelection        `json:"modelSelection"`
+	RuntimeMode            RuntimeMode           `json:"runtimeMode"`
+	InteractionMode        InteractionMode       `json:"interactionMode"`
+	Branch                 string                `json:"branch,omitempty"`
+	WorktreePath           string                `json:"worktreePath,omitempty"`
+	ActiveProviderThreadID *ProviderThreadID     `json:"activeProviderThreadId,omitempty"`
+	Lineage                ThreadLineage         `json:"lineage"`
+	ForkedFrom             *ThreadForkOrigin     `json:"forkedFrom,omitempty"`
+	WorkflowOrigin         *ThreadWorkflowOrigin `json:"workflowOrigin,omitempty"`
+	CreatedBy              Actor                 `json:"createdBy"`
+	CreationSource         CreationSource        `json:"creationSource"`
+	RollbackRequestID      *CommandID            `json:"rollbackRequestId,omitempty"`
+	RollbackFailure        *RollbackFailure      `json:"rollbackFailure,omitempty"`
+	CreatedAt              time.Time             `json:"createdAt"`
+	UpdatedAt              time.Time             `json:"updatedAt"`
+	ArchivedAt             *time.Time            `json:"archivedAt,omitempty"`
+	DeletedAt              *time.Time            `json:"deletedAt,omitempty"`
+}
+
+type RollbackFailure struct {
+	RequestID CommandID `json:"requestId"`
+	Message   string    `json:"message"`
+}
+
+// ContextTransferType classifies cross-thread / cross-provider context transfers.
+type ContextTransferType string
+
+const (
+	ContextTransferFork            ContextTransferType = "fork"
+	ContextTransferProviderHandoff ContextTransferType = "provider_handoff"
+	ContextTransferMergeBack       ContextTransferType = "merge_back"
+	ContextTransferSubagentSpawn   ContextTransferType = "subagent_spawn"
+	ContextTransferSubagentResult  ContextTransferType = "subagent_result"
+)
+
+type ContextTransferStatus string
+
+const (
+	ContextTransferPending          ContextTransferStatus = "pending"
+	ContextTransferResolvedNative   ContextTransferStatus = "resolved_native"
+	ContextTransferResolvedPortable ContextTransferStatus = "resolved_portable"
+	ContextTransferFailed           ContextTransferStatus = "failed"
+	ContextTransferConsumed         ContextTransferStatus = "consumed"
+	ContextTransferSuperseded       ContextTransferStatus = "superseded"
+)
+
+type ContextSourcePoint struct {
+	ThreadID          ThreadID      `json:"threadId"`
+	RunID             *RunID        `json:"runId,omitempty"`
+	CheckpointID      *CheckpointID `json:"checkpointId,omitempty"`
+	TurnItemID        *TurnItemID   `json:"turnItemId,omitempty"`
+	ProviderThreadRef *ProviderRef  `json:"providerThreadRef,omitempty"`
+	ProviderTurnRef   *ProviderRef  `json:"providerTurnRef,omitempty"`
+}
+
+type ContextTransferResolution struct {
+	Strategy          string            `json:"strategy"` // "native_fork" | "portable_context" | "delta_context" | "fork_delta_context" | "checkpoint_context"
+	ProviderThreadRef *ProviderRef      `json:"providerThreadRef,omitempty"`
+	ContextHandoffID  *ContextHandoffID `json:"contextHandoffId,omitempty"`
+}
+
+type ContextTransfer struct {
+	ID                       ContextTransferID          `json:"id"`
+	Type                     ContextTransferType        `json:"type"`
+	SourceThreadID           ThreadID                   `json:"sourceThreadId"`
+	TargetThreadID           ThreadID                   `json:"targetThreadId"`
+	SourcePoint              ContextSourcePoint         `json:"sourcePoint"`
+	BasePoint                *ContextSourcePoint        `json:"basePoint,omitempty"`
+	SourceProviderInstanceID *ProviderInstanceID        `json:"sourceProviderInstanceId,omitempty"`
+	TargetProviderInstanceID *ProviderInstanceID        `json:"targetProviderInstanceId,omitempty"`
+	TargetRunID              *RunID                     `json:"targetRunId,omitempty"`
+	Status                   ContextTransferStatus      `json:"status"`
+	Resolution               *ContextTransferResolution `json:"resolution,omitempty"`
+	CreatedBy                Actor                      `json:"createdBy"`
+	Error                    string                     `json:"error,omitempty"`
+	CreatedAt                time.Time                  `json:"createdAt"`
+	UpdatedAt                time.Time                  `json:"updatedAt"`
+	ConsumedAt               *time.Time                 `json:"consumedAt,omitempty"`
+}
+
+type HistoricalMessage struct {
+	Role             MessageRole       `json:"role"`
+	Text             string            `json:"text"`
+	RunStatus        RunStatus         `json:"runStatus,omitempty"`
+	ThreadID         ThreadID          `json:"threadId"`
+	RunID            *RunID            `json:"runId,omitempty"`
+	ItemID           TurnItemID        `json:"itemId"`
+	ProviderThreadID *ProviderThreadID `json:"providerThreadId,omitempty"`
+	Status           TurnItemStatus    `json:"status"`
+	Kind             TurnItemType      `json:"kind"`
+}
+
+type ContextHandoffStrategy string
+
+const (
+	HandoffDeltaSinceTargetLastSeen ContextHandoffStrategy = "delta_since_target_last_seen"
+	HandoffForkDeltaSummary         ContextHandoffStrategy = "fork_delta_summary"
+	HandoffFullThreadSummary        ContextHandoffStrategy = "full_thread_summary"
+	HandoffCheckpointSummary        ContextHandoffStrategy = "checkpoint_summary"
+	HandoffManualContext            ContextHandoffStrategy = "manual_context"
+)
+
+type ContextHandoffStatus string
+
+const (
+	ContextHandoffPending    ContextHandoffStatus = "pending"
+	ContextHandoffReady      ContextHandoffStatus = "ready"
+	ContextHandoffFailed     ContextHandoffStatus = "failed"
+	ContextHandoffSuperseded ContextHandoffStatus = "superseded"
+)
+
+type ContextHandoffHistory struct {
+	Messages       []HistoricalMessage `json:"messages"`
+	Coverage       string              `json:"coverage"`
+	OmittedItems   int                 `json:"omittedItems"`
+	OmittedItemIDs []TurnItemID        `json:"omittedItemIds,omitempty"`
+}
+
+type ContextHandoffDelivery struct {
+	NativeThreadID string       `json:"nativeThreadId"`
+	Status         string       `json:"status"` // "pending" | "injected" | "inline"
+	ItemIDs        []TurnItemID `json:"itemIds"`
+	OmittedItemIDs []TurnItemID `json:"omittedItemIds,omitempty"`
+}
+
+type ContextHandoff struct {
+	ID                          ContextHandoffID        `json:"id"`
+	TransferID                  *ContextTransferID      `json:"transferId,omitempty"`
+	ThreadID                    ThreadID                `json:"threadId"`
+	TargetRunID                 RunID                   `json:"targetRunId"`
+	FromProviderThreadIDs       []ProviderThreadID      `json:"fromProviderThreadIds"`
+	ToProviderThreadID          ProviderThreadID        `json:"toProviderThreadId"`
+	CoveredFromOrdinal          int                     `json:"coveredFromOrdinal"`
+	CoveredToOrdinal            int                     `json:"coveredToOrdinal"`
+	Strategy                    ContextHandoffStrategy  `json:"strategy"`
+	Status                      ContextHandoffStatus    `json:"status"`
+	SummaryMessageID            *MessageID              `json:"summaryMessageId,omitempty"`
+	SummaryText                 string                  `json:"summaryText"`
+	History                     *ContextHandoffHistory  `json:"history,omitempty"`
+	Delivery                    *ContextHandoffDelivery `json:"delivery,omitempty"`
+	CreatedByProviderInstanceID *ProviderInstanceID     `json:"createdByProviderInstanceId,omitempty"`
+	CreatedAt                   time.Time               `json:"createdAt"`
+	UpdatedAt                   time.Time               `json:"updatedAt"`
+}
+
+// RunStatus represents the lifecycle state of a thread run.
+type RunStatus string
+
+const (
+	RunStatusPreparing   RunStatus = "preparing"
+	RunStatusQueued      RunStatus = "queued"
+	RunStatusStarting    RunStatus = "starting"
+	RunStatusRunning     RunStatus = "running"
+	RunStatusWaiting     RunStatus = "waiting"
+	RunStatusCompleted   RunStatus = "completed"
+	RunStatusInterrupted RunStatus = "interrupted"
+	RunStatusFailed      RunStatus = "failed"
+	RunStatusCancelled   RunStatus = "cancelled"
+	RunStatusRolledBack  RunStatus = "rolled_back"
+)
+
+func IsRunActive(s RunStatus) bool {
+	switch s {
+	case RunStatusPreparing, RunStatusStarting, RunStatusRunning, RunStatusWaiting:
+		return true
+	default:
+		return false
+	}
+}
+
+func IsRunTerminal(s RunStatus) bool {
+	switch s {
+	case RunStatusCompleted, RunStatusInterrupted, RunStatusFailed, RunStatusCancelled, RunStatusRolledBack:
+		return true
+	default:
+		return false
+	}
+}
+
+type RunOutput struct {
+	Value       any       `json:"value"`
+	SubmittedAt time.Time `json:"submittedAt"`
+}
+
+// Run represents a single user-initiated or system-initiated turn execution on a thread.
+type Run struct {
+	ID                         RunID              `json:"id"`
+	ThreadID                   ThreadID           `json:"threadId"`
+	Ordinal                    int                `json:"ordinal"`
+	ProviderInstanceID         ProviderInstanceID `json:"providerInstanceId"`
+	ModelSelection             ModelSelection     `json:"modelSelection"`
+	ProviderThreadID           *ProviderThreadID  `json:"providerThreadId,omitempty"`
+	UserMessageID              MessageID          `json:"userMessageId"`
+	RootNodeID                 *NodeID            `json:"rootNodeId,omitempty"`
+	ActiveAttemptID            *RunAttemptID      `json:"activeAttemptId,omitempty"`
+	Status                     RunStatus          `json:"status"`
+	QueuePosition              *int               `json:"queuePosition,omitempty"`
+	QueueHeld                  bool               `json:"queueHeld,omitempty"`
+	ExplicitQueue              bool               `json:"explicitQueue,omitempty"`
+	SteerWhenReadyRunID        *RunID             `json:"steerWhenReadyRunId,omitempty"`
+	CheckpointID               *CheckpointID      `json:"checkpointId,omitempty"`
+	ContextHandoffID           *ContextHandoffID  `json:"contextHandoffId,omitempty"`
+	RestartContinuationOfRunID *RunID             `json:"restartContinuationOfRunId,omitempty"`
+	ManualContinuationOfRunID  *RunID             `json:"manualContinuationOfRunId,omitempty"`
+	DelegatedTaskID            *NodeID            `json:"delegatedTaskId,omitempty"`
+	FreshContext               bool               `json:"freshContext,omitempty"`
+	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
+	Output                     *RunOutput         `json:"output,omitempty"`
+	RecoveryNote               string             `json:"recoveryNote,omitempty"`
+	RequestedAt                time.Time          `json:"requestedAt"`
+	StartedAt                  *time.Time         `json:"startedAt,omitempty"`
+	CompletedAt                *time.Time         `json:"completedAt,omitempty"`
+}
+
+type RunAttemptReason string
+
+const (
+	RunAttemptInitial          RunAttemptReason = "initial"
+	RunAttemptSteeringRestart  RunAttemptReason = "steering_restart"
+	RunAttemptRetry            RunAttemptReason = "retry"
+	RunAttemptProviderRecovery RunAttemptReason = "provider_recovery"
+)
+
+type RunAttemptStatus string
+
+const (
+	RunAttemptStatusPending     RunAttemptStatus = "pending"
+	RunAttemptStatusRunning     RunAttemptStatus = "running"
+	RunAttemptStatusCompleted   RunAttemptStatus = "completed"
+	RunAttemptStatusInterrupted RunAttemptStatus = "interrupted"
+	RunAttemptStatusFailed      RunAttemptStatus = "failed"
+	RunAttemptStatusCancelled   RunAttemptStatus = "cancelled"
+	RunAttemptStatusSuperseded  RunAttemptStatus = "superseded"
+)
+
+type StartedModes struct {
+	RuntimeMode     RuntimeMode     `json:"runtimeMode"`
+	InteractionMode InteractionMode `json:"interactionMode"`
+}
+
+type RunAttempt struct {
+	ID                 RunAttemptID       `json:"id"`
+	RunID              RunID              `json:"runId"`
+	AttemptOrdinal     int                `json:"attemptOrdinal"`
+	RootNodeID         NodeID             `json:"rootNodeId"`
+	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId"`
+	ProviderThreadID   ProviderThreadID   `json:"providerThreadId"`
+	ProviderTurnID     *ProviderTurnID    `json:"providerTurnId,omitempty"`
+	NativeThreadID     string             `json:"nativeThreadId,omitempty"`
+	Reason             RunAttemptReason   `json:"reason"`
+	Status             RunAttemptStatus   `json:"status"`
+	StartedModes       *StartedModes      `json:"startedModes,omitempty"`
+	StartedAt          *time.Time         `json:"startedAt,omitempty"`
+	CompletedAt        *time.Time         `json:"completedAt,omitempty"`
+}
+
+type ExecutionNodeKind string
+
+const (
+	NodeKindRootTurn         ExecutionNodeKind = "root_turn"
+	NodeKindAssistantMessage ExecutionNodeKind = "assistant_message"
+	NodeKindReasoning        ExecutionNodeKind = "reasoning"
+	NodeKindPlan             ExecutionNodeKind = "plan"
+	NodeKindTodoList         ExecutionNodeKind = "todo_list"
+	NodeKindToolCall         ExecutionNodeKind = "tool_call"
+	NodeKindApprovalRequest  ExecutionNodeKind = "approval_request"
+	NodeKindUserInputRequest ExecutionNodeKind = "user_input_request"
+	NodeKindSubagent         ExecutionNodeKind = "subagent"
+	NodeKindSystem           ExecutionNodeKind = "system"
+)
+
+type ExecutionNodeStatus string
+
+const (
+	NodeStatusIdle        ExecutionNodeStatus = "idle"
+	NodeStatusPending     ExecutionNodeStatus = "pending"
+	NodeStatusRunning     ExecutionNodeStatus = "running"
+	NodeStatusWaiting     ExecutionNodeStatus = "waiting"
+	NodeStatusCompleted   ExecutionNodeStatus = "completed"
+	NodeStatusInterrupted ExecutionNodeStatus = "interrupted"
+	NodeStatusFailed      ExecutionNodeStatus = "failed"
+	NodeStatusCancelled   ExecutionNodeStatus = "cancelled"
+	NodeStatusRolledBack  ExecutionNodeStatus = "rolled_back"
+)
+
+func IsWorkActive(s ExecutionNodeStatus) bool {
+	return s == NodeStatusPending || s == NodeStatusRunning || s == NodeStatusWaiting
+}
+
+type ExecutionNode struct {
+	ID                NodeID              `json:"id"`
+	ThreadID          ThreadID            `json:"threadId"`
+	RunID             *RunID              `json:"runId,omitempty"`
+	ParentNodeID      *NodeID             `json:"parentNodeId,omitempty"`
+	RootNodeID        NodeID              `json:"rootNodeId"`
+	Kind              ExecutionNodeKind   `json:"kind"`
+	Status            ExecutionNodeStatus `json:"status"`
+	CountsForRun      bool                `json:"countsForRun"`
+	ProviderThreadID  *ProviderThreadID   `json:"providerThreadId,omitempty"`
+	ProviderTurnID    *ProviderTurnID     `json:"providerTurnId,omitempty"`
+	NativeItemRef     *ProviderRef        `json:"nativeItemRef,omitempty"`
+	RuntimeRequestID  *RuntimeRequestID   `json:"runtimeRequestId,omitempty"`
+	CheckpointScopeID *CheckpointScopeID  `json:"checkpointScopeId,omitempty"`
+	StartedAt         *time.Time          `json:"startedAt,omitempty"`
+	CompletedAt       *time.Time          `json:"completedAt,omitempty"`
+}
+
+type ProviderSessionStatus string
+
+const (
+	ProviderSessionStarting ProviderSessionStatus = "starting"
+	ProviderSessionReady    ProviderSessionStatus = "ready"
+	ProviderSessionRunning  ProviderSessionStatus = "running"
+	ProviderSessionWaiting  ProviderSessionStatus = "waiting"
+	ProviderSessionStopped  ProviderSessionStatus = "stopped"
+	ProviderSessionError    ProviderSessionStatus = "error"
+)
+
+type ProviderSession struct {
+	ID                 ProviderSessionID     `json:"id"`
+	Driver             ProviderDriverKind    `json:"driver"`
+	ProviderInstanceID ProviderInstanceID    `json:"providerInstanceId"`
+	Status             ProviderSessionStatus `json:"status"`
+	Cwd                string                `json:"cwd"`
+	Model              string                `json:"model,omitempty"`
+	Capabilities       ProviderCapabilities  `json:"capabilities"`
+	CreatedAt          time.Time             `json:"createdAt"`
+	UpdatedAt          time.Time             `json:"updatedAt"`
+	LastError          string                `json:"lastError,omitempty"`
+}
+
+type ProviderSessionDetached struct {
+	ProviderSessionID ProviderSessionID `json:"providerSessionId"`
+	DetachedAt        time.Time         `json:"detachedAt"`
+	Reason            string            `json:"reason,omitempty"`
+}
+
+type ProviderThreadStatus string
+
+const (
+	ProviderThreadNotLoaded ProviderThreadStatus = "not_loaded"
+	ProviderThreadIdle      ProviderThreadStatus = "idle"
+	ProviderThreadActive    ProviderThreadStatus = "active"
+	ProviderThreadArchived  ProviderThreadStatus = "archived"
+	ProviderThreadClosed    ProviderThreadStatus = "closed"
+	ProviderThreadError     ProviderThreadStatus = "error"
+)
+
+type TokenUsage struct {
+	UsedTokens            int       `json:"usedTokens"`
+	MaxTokens             *int      `json:"maxTokens,omitempty"`
+	InputTokens           int       `json:"inputTokens,omitempty"`
+	CachedInputTokens     int       `json:"cachedInputTokens,omitempty"`
+	OutputTokens          int       `json:"outputTokens,omitempty"`
+	ReasoningOutputTokens int       `json:"reasoningOutputTokens,omitempty"`
+	TotalCostUSD          *float64  `json:"totalCostUsd,omitempty"`
+	UpdatedAt             time.Time `json:"updatedAt"`
+}
+
+type ProviderThreadForkOrigin struct {
+	ProviderThreadID ProviderThreadID `json:"providerThreadId"`
+	ProviderTurnID   *ProviderTurnID  `json:"providerTurnId,omitempty"`
+	CheckpointID     *CheckpointID    `json:"checkpointId,omitempty"`
+}
+
+type ProviderThread struct {
+	ID                        ProviderThreadID          `json:"id"`
+	Driver                    ProviderDriverKind        `json:"driver"`
+	ProviderInstanceID        ProviderInstanceID        `json:"providerInstanceId"`
+	ProviderSessionID         *ProviderSessionID        `json:"providerSessionId,omitempty"`
+	AppThreadID               *ThreadID                 `json:"appThreadId,omitempty"`
+	OwnerNodeID               *NodeID                   `json:"ownerNodeId,omitempty"`
+	NativeThreadRef           *ProviderRef              `json:"nativeThreadRef,omitempty"`
+	NativeConversationHeadRef *ProviderRef              `json:"nativeConversationHeadRef,omitempty"`
+	Status                    ProviderThreadStatus      `json:"status"`
+	FirstRunOrdinal           *int                      `json:"firstRunOrdinal,omitempty"`
+	LastRunOrdinal            *int                      `json:"lastRunOrdinal,omitempty"`
+	HandoffIDs                []ContextHandoffID        `json:"handoffIds,omitempty"`
+	ForkedFrom                *ProviderThreadForkOrigin `json:"forkedFrom,omitempty"`
+	ContextUsage              *TokenUsage               `json:"contextUsage,omitempty"`
+	Metadata                  map[string]any            `json:"metadata,omitempty"`
+	CreatedAt                 time.Time                 `json:"createdAt"`
+	UpdatedAt                 time.Time                 `json:"updatedAt"`
+}
+
+type ProviderTurnStatus string
+
+const (
+	ProviderTurnPending     ProviderTurnStatus = "pending"
+	ProviderTurnRunning     ProviderTurnStatus = "running"
+	ProviderTurnCompleted   ProviderTurnStatus = "completed"
+	ProviderTurnInterrupted ProviderTurnStatus = "interrupted"
+	ProviderTurnFailed      ProviderTurnStatus = "failed"
+	ProviderTurnCancelled   ProviderTurnStatus = "cancelled"
+)
+
+type ProviderTurn struct {
+	ID               ProviderTurnID     `json:"id"`
+	ProviderThreadID ProviderThreadID   `json:"providerThreadId"`
+	NodeID           NodeID             `json:"nodeId"`
+	RunAttemptID     *RunAttemptID      `json:"runAttemptId,omitempty"`
+	NativeTurnRef    *ProviderRef       `json:"nativeTurnRef,omitempty"`
+	NativeThreadRef  *ProviderRef       `json:"nativeThreadRef,omitempty"`
+	Ordinal          int                `json:"ordinal"`
+	Status           ProviderTurnStatus `json:"status"`
+	TokenUsage       *TokenUsage        `json:"tokenUsage,omitempty"`
+	Model            string             `json:"model,omitempty"`
+	PromptDropped    bool               `json:"promptDropped,omitempty"`
+	StartedAt        *time.Time         `json:"startedAt,omitempty"`
+	CompletedAt      *time.Time         `json:"completedAt,omitempty"`
+}
+
+type RuntimeRequestStatus string
+
+const (
+	RuntimeRequestPending   RuntimeRequestStatus = "pending"
+	RuntimeRequestResolved  RuntimeRequestStatus = "resolved"
+	RuntimeRequestExpired   RuntimeRequestStatus = "expired"
+	RuntimeRequestCancelled RuntimeRequestStatus = "cancelled"
+)
+
+type RuntimeRequestResponseCapability struct {
+	Type              string             `json:"type"` // "live" | "message" | "not_resumable"
+	ProviderSessionID *ProviderSessionID `json:"providerSessionId,omitempty"`
+	SupportsFeedback  bool               `json:"supportsFeedback,omitempty"`
+	Reason            string             `json:"reason,omitempty"`
+}
+
+type RuntimeRequest struct {
+	ID                 RuntimeRequestID                 `json:"id"`
+	ThreadID           ThreadID                         `json:"threadId"`
+	RunID              *RunID                           `json:"runId,omitempty"`
+	NodeID             NodeID                           `json:"nodeId"`
+	ProviderTurnID     *ProviderTurnID                  `json:"providerTurnId,omitempty"`
+	NativeRequestRef   *ProviderRef                     `json:"nativeRequestRef,omitempty"`
+	Kind               RequestKind                      `json:"kind"`
+	Status             RuntimeRequestStatus             `json:"status"`
+	Prompt             string                           `json:"prompt,omitempty"`
+	Reason             string                           `json:"reason,omitempty"`
+	Options            []ApprovalOption                 `json:"options,omitempty"`
+	Questions          []UserInputQuestion              `json:"questions,omitempty"`
+	ResponseCapability RuntimeRequestResponseCapability `json:"responseCapability"`
+	Decision           *ApprovalDecision                `json:"decision,omitempty"`
+	Feedback           string                           `json:"feedback,omitempty"`
+	Answers            UserInputAnswers                 `json:"answers,omitempty"`
+	CreatedAt          time.Time                        `json:"createdAt"`
+	ResolvedAt         *time.Time                       `json:"resolvedAt,omitempty"`
+}
+
+type MessageRole string
+
+const (
+	MessageRoleUser      MessageRole = "user"
+	MessageRoleAssistant MessageRole = "assistant"
+	MessageRoleSystem    MessageRole = "system"
+)
+
+type ConversationMessage struct {
+	ID             MessageID        `json:"id"`
+	ThreadID       ThreadID         `json:"threadId"`
+	RunID          *RunID           `json:"runId,omitempty"`
+	NodeID         *NodeID          `json:"nodeId,omitempty"`
+	Role           MessageRole      `json:"role"`
+	Text           string           `json:"text"`
+	Attachments    []ChatAttachment `json:"attachments,omitempty"`
+	Streaming      bool             `json:"streaming"`
+	CreatedBy      Actor            `json:"createdBy"`
+	CreationSource CreationSource   `json:"creationSource"`
+	SenderThreadID *ThreadID        `json:"senderThreadId,omitempty"`
+	CreatedAt      time.Time        `json:"createdAt"`
+	UpdatedAt      time.Time        `json:"updatedAt"`
+}
+
+type PlanArtifactKind string
+
+const (
+	PlanKindProposedPlan PlanArtifactKind = "proposed_plan"
+	PlanKindTodoList     PlanArtifactKind = "todo_list"
+)
+
+type PlanArtifactStatus string
+
+const (
+	PlanStatusDraft      PlanArtifactStatus = "draft"
+	PlanStatusActive     PlanArtifactStatus = "active"
+	PlanStatusCompleted  PlanArtifactStatus = "completed"
+	PlanStatusSuperseded PlanArtifactStatus = "superseded"
+)
+
+type PlanStep struct {
+	ID     string `json:"id"`
+	Text   string `json:"text"`
+	Status string `json:"status"` // "pending" | "running" | "completed"
+}
+
+type PlanArtifact struct {
+	ID          PlanID             `json:"id"`
+	ThreadID    ThreadID           `json:"threadId"`
+	RunID       *RunID             `json:"runId,omitempty"`
+	NodeID      NodeID             `json:"nodeId"`
+	Kind        PlanArtifactKind   `json:"kind"`
+	Status      PlanArtifactStatus `json:"status"`
+	Markdown    string             `json:"markdown,omitempty"`
+	Steps       []PlanStep         `json:"steps,omitempty"`
+	Explanation string             `json:"explanation,omitempty"`
+}
+
+type CheckpointScopeKind string
+
+const (
+	CheckpointScopeRootRun        CheckpointScopeKind = "root_run"
+	CheckpointScopeSubagent       CheckpointScopeKind = "subagent"
+	CheckpointScopeTool           CheckpointScopeKind = "tool"
+	CheckpointScopeProviderThread CheckpointScopeKind = "provider_thread"
+	CheckpointScopeManual         CheckpointScopeKind = "manual"
+)
+
+type CheckpointScope struct {
+	ID                  CheckpointScopeID   `json:"id"`
+	ThreadID            ThreadID            `json:"threadId"`
+	RunID               *RunID              `json:"runId,omitempty"`
+	NodeID              NodeID              `json:"nodeId"`
+	ParentScopeID       *CheckpointScopeID  `json:"parentScopeId,omitempty"`
+	ProviderThreadID    *ProviderThreadID   `json:"providerThreadId,omitempty"`
+	Kind                CheckpointScopeKind `json:"kind"`
+	OrdinalWithinParent int                 `json:"ordinalWithinParent"`
+	AdvancesAppRunCount bool                `json:"advancesAppRunCount"`
+	Cwd                 string              `json:"cwd"`
+	Label               string              `json:"label,omitempty"`
+	RepositoryPath      string              `json:"repositoryPath,omitempty"`
+	CreatedAt           time.Time           `json:"createdAt"`
+}
+
+type CheckpointStatus string
+
+const (
+	CheckpointStatusReady   CheckpointStatus = "ready"
+	CheckpointStatusMissing CheckpointStatus = "missing"
+	CheckpointStatusError   CheckpointStatus = "error"
+	CheckpointStatusStale   CheckpointStatus = "stale"
+)
+
+type CheckpointFileSummary struct {
+	Path      string `json:"path"`
+	Kind      string `json:"kind"` // "added" | "modified" | "deleted" | "renamed"
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+}
+
+type CheckpointFileTotals struct {
+	Count     int `json:"count"`
+	Additions int `json:"additions"`
+	Deletions int `json:"deletions"`
+}
+
+type Checkpoint struct {
+	ID                 CheckpointID            `json:"id"`
+	ThreadID           ThreadID                `json:"threadId"`
+	ScopeID            CheckpointScopeID       `json:"scopeId"`
+	RunID              *RunID                  `json:"runId,omitempty"`
+	NodeID             NodeID                  `json:"nodeId"`
+	ParentCheckpointID *CheckpointID           `json:"parentCheckpointId,omitempty"`
+	OrdinalWithinScope int                     `json:"ordinalWithinScope"`
+	AppRunOrdinal      *int                    `json:"appRunOrdinal,omitempty"`
+	Ref                CheckpointRef           `json:"ref"`
+	CommitSHA          string                  `json:"commitSha,omitempty"`
+	Status             CheckpointStatus        `json:"status"`
+	Files              []CheckpointFileSummary `json:"files,omitempty"`
+	FilesTotal         *CheckpointFileTotals   `json:"filesTotal,omitempty"`
+	CapturedAt         time.Time               `json:"capturedAt"`
+}
+
+type CheckpointRollbackRequest struct {
+	ScopeID      CheckpointScopeID `json:"scopeId"`
+	CheckpointID CheckpointID      `json:"checkpointId"`
+	RestoreFiles bool              `json:"restoreFiles"`
+	RequestedAt  time.Time         `json:"requestedAt"`
+}
+
+type SubagentOrigin string
+
+const (
+	SubagentOriginProviderNative SubagentOrigin = "provider_native"
+	SubagentOriginAppOwned       SubagentOrigin = "app_owned"
+)
+
+type SubagentStatus string
+
+const (
+	SubagentStatusIdle        SubagentStatus = "idle"
+	SubagentStatusPending     SubagentStatus = "pending"
+	SubagentStatusRunning     SubagentStatus = "running"
+	SubagentStatusWaiting     SubagentStatus = "waiting"
+	SubagentStatusCompleted   SubagentStatus = "completed"
+	SubagentStatusFailed      SubagentStatus = "failed"
+	SubagentStatusCancelled   SubagentStatus = "cancelled"
+	SubagentStatusInterrupted SubagentStatus = "interrupted"
+)
+
+type Subagent struct {
+	ID                 NodeID             `json:"id"`
+	ThreadID           ThreadID           `json:"threadId"`
+	RunID              *RunID             `json:"runId,omitempty"`
+	ParentNodeID       NodeID             `json:"parentNodeId"`
+	Origin             SubagentOrigin     `json:"origin"`
+	CreatedBy          Actor              `json:"createdBy"`
+	Driver             ProviderDriverKind `json:"driver"`
+	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId"`
+	ProviderThreadID   *ProviderThreadID  `json:"providerThreadId,omitempty"`
+	ChildThreadID      *ThreadID          `json:"childThreadId,omitempty"`
+	NativeTaskRef      *ProviderRef       `json:"nativeTaskRef,omitempty"`
+	Prompt             string             `json:"prompt"`
+	Title              string             `json:"title,omitempty"`
+	Model              string             `json:"model,omitempty"`
+	ModelSelection     *ModelSelection    `json:"modelSelection,omitempty"`
+	Status             SubagentStatus     `json:"status"`
+	Progress           string             `json:"progress,omitempty"`
+	Result             string             `json:"result,omitempty"`
+	StartedAt          *time.Time         `json:"startedAt,omitempty"`
+	CompletedAt        *time.Time         `json:"completedAt,omitempty"`
+	UpdatedAt          time.Time          `json:"updatedAt"`
+}
+
+type ProviderFailureClass string
+
+const (
+	FailureClassUsageLimit      ProviderFailureClass = "usage_limit"
+	FailureClassProviderError   ProviderFailureClass = "provider_error"
+	FailureClassTransportError  ProviderFailureClass = "transport_error"
+	FailureClassPermissionError ProviderFailureClass = "permission_error"
+	FailureClassValidationError ProviderFailureClass = "validation_error"
+	FailureClassUnknown         ProviderFailureClass = "unknown"
+)
+
+type ProviderFailure struct {
+	Class     ProviderFailureClass `json:"class"`
+	Message   string               `json:"message"`
+	Code      string               `json:"code,omitempty"`
+	Retryable *bool                `json:"retryable,omitempty"`
+	ResetAt   *time.Time           `json:"resetAt,omitempty"`
+}
+
+type ProviderRetry struct {
+	Attempt      int  `json:"attempt"`
+	MaxAttempts  *int `json:"maxAttempts,omitempty"`
+	RetryDelayMs *int `json:"retryDelayMs,omitempty"`
+}
+
+type TurnItemType string
+
+const (
+	TurnItemUserMessage         TurnItemType = "user_message"
+	TurnItemAssistantMessage    TurnItemType = "assistant_message"
+	TurnItemReasoning           TurnItemType = "reasoning"
+	TurnItemProposedPlan        TurnItemType = "proposed_plan"
+	TurnItemTodoList            TurnItemType = "todo_list"
+	TurnItemUserInputRequest    TurnItemType = "user_input_request"
+	TurnItemApprovalRequest     TurnItemType = "approval_request"
+	TurnItemFileChange          TurnItemType = "file_change"
+	TurnItemCommandExecution    TurnItemType = "command_execution"
+	TurnItemFileSearch          TurnItemType = "file_search"
+	TurnItemWebSearch           TurnItemType = "web_search"
+	TurnItemDynamicTool         TurnItemType = "dynamic_tool"
+	TurnItemCheckpoint          TurnItemType = "checkpoint"
+	TurnItemRunInterruptRequest TurnItemType = "run_interrupt_request"
+	TurnItemRunInterruptResult  TurnItemType = "run_interrupt_result"
+	TurnItemSystemNotice        TurnItemType = "system_notice"
+	TurnItemError               TurnItemType = "error"
+	TurnItemCompaction          TurnItemType = "compaction"
+	TurnItemHandoff             TurnItemType = "handoff"
+	TurnItemFork                TurnItemType = "fork"
+	TurnItemSubagent            TurnItemType = "subagent"
+)
+
+type TurnItemStatus string
+
+const (
+	TurnItemStatusIdle        TurnItemStatus = "idle"
+	TurnItemStatusPending     TurnItemStatus = "pending"
+	TurnItemStatusRunning     TurnItemStatus = "running"
+	TurnItemStatusWaiting     TurnItemStatus = "waiting"
+	TurnItemStatusCompleted   TurnItemStatus = "completed"
+	TurnItemStatusFailed      TurnItemStatus = "failed"
+	TurnItemStatusCancelled   TurnItemStatus = "cancelled"
+	TurnItemStatusInterrupted TurnItemStatus = "interrupted"
+)
+
+type UserMessageInputIntent string
+
+const (
+	InputIntentTurnStart             UserMessageInputIntent = "turn_start"
+	InputIntentQueuedTurn            UserMessageInputIntent = "queued_turn"
+	InputIntentSteer                 UserMessageInputIntent = "steer"
+	InputIntentPromotedQueuedToSteer UserMessageInputIntent = "promoted_queued_to_steer"
+)
+
+type FileChangeDetail struct {
+	Operation string `json:"operation"`
+	Path      string `json:"path"`
+	OldPath   string `json:"oldPath,omitempty"`
+}
+
+type FileSearchResult struct {
+	FileName string `json:"fileName"`
+	Line     int    `json:"line,omitempty"`
+	Column   int    `json:"column,omitempty"`
+	Preview  string `json:"preview,omitempty"`
+}
+
+type WebSearchResult struct {
+	Title   string `json:"title,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+// TurnItem is the unified timeline item persisted on a thread projection.
+type TurnItem struct {
+	ID               TurnItemID        `json:"id"`
+	Type             TurnItemType      `json:"type"`
+	ThreadID         ThreadID          `json:"threadId"`
+	RunID            *RunID            `json:"runId,omitempty"`
+	NodeID           *NodeID           `json:"nodeId,omitempty"`
+	ProviderThreadID *ProviderThreadID `json:"providerThreadId,omitempty"`
+	ProviderTurnID   *ProviderTurnID   `json:"providerTurnId,omitempty"`
+	NativeItemRef    *ProviderRef      `json:"nativeItemRef,omitempty"`
+	ParentItemID     *TurnItemID       `json:"parentItemId,omitempty"`
+	Ordinal          int               `json:"ordinal"`
+	Status           TurnItemStatus    `json:"status"`
+	Title            string            `json:"title,omitempty"`
+
+	// Message / text / reasoning / notice fields
+	MessageID      *MessageID             `json:"messageId,omitempty"`
+	Text           string                 `json:"text,omitempty"`
+	Streaming      bool                   `json:"streaming,omitempty"`
+	Attachments    []ChatAttachment       `json:"attachments,omitempty"`
+	InputIntent    UserMessageInputIntent `json:"inputIntent,omitempty"`
+	NoticeLevel    string                 `json:"noticeLevel,omitempty"` // "info" | "warning" | "error"
+	CreatedBy      Actor                  `json:"createdBy,omitempty"`
+	CreationSource CreationSource         `json:"creationSource,omitempty"`
+
+	// Plan / todo fields
+	PlanID      *PlanID    `json:"planId,omitempty"`
+	Markdown    string     `json:"markdown,omitempty"`
+	Steps       []PlanStep `json:"steps,omitempty"`
+	Explanation string     `json:"explanation,omitempty"`
+
+	// Command / tool / file change fields
+	ToolName    string             `json:"toolName,omitempty"`
+	Command     string             `json:"command,omitempty"`
+	Input       any                `json:"input,omitempty"`
+	Output      string             `json:"output,omitempty"`
+	ExitCode    *int               `json:"exitCode,omitempty"`
+	FileName    string             `json:"fileName,omitempty"`
+	Additions   int                `json:"additions,omitempty"`
+	Deletions   int                `json:"deletions,omitempty"`
+	DiffStr     string             `json:"diffStr,omitempty"`
+	FileChanges []FileChangeDetail `json:"fileChanges,omitempty"`
+	Pattern     string             `json:"pattern,omitempty"`
+	FileResults []FileSearchResult `json:"fileResults,omitempty"`
+	WebResults  []WebSearchResult  `json:"webResults,omitempty"`
+
+	// Runtime request fields (approval_request / user_input_request)
+	RequestID   *RuntimeRequestID   `json:"requestId,omitempty"`
+	RequestKind RequestKind         `json:"requestKind,omitempty"`
+	Prompt      string              `json:"prompt,omitempty"`
+	Reason      string              `json:"reason,omitempty"`
+	Options     []ApprovalOption    `json:"options,omitempty"`
+	Questions   []UserInputQuestion `json:"questions,omitempty"`
+	Answers     UserInputAnswers    `json:"answers,omitempty"`
+
+	// Checkpoint fields
+	CheckpointID *CheckpointID           `json:"checkpointId,omitempty"`
+	ScopeID      *CheckpointScopeID      `json:"scopeId,omitempty"`
+	Files        []CheckpointFileSummary `json:"files,omitempty"`
+	FilesTotal   *CheckpointFileTotals   `json:"filesTotal,omitempty"`
+
+	// Error / retry fields
+	Failure *ProviderFailure `json:"failure,omitempty"`
+	Retry   *ProviderRetry   `json:"retry,omitempty"`
+
+	// Handoff / fork fields
+	ContextHandoffID *ContextHandoffID      `json:"contextHandoffId,omitempty"`
+	HandoffStrategy  ContextHandoffStrategy `json:"handoffStrategy,omitempty"`
+	Summary          string                 `json:"summary,omitempty"`
+	TargetThreadID   *ThreadID              `json:"targetThreadId,omitempty"`
+	ForkSource       *ThreadForkOrigin      `json:"forkSource,omitempty"`
+
+	// Subagent fields
+	SubagentID         *NodeID            `json:"subagentId,omitempty"`
+	SubagentOrigin     SubagentOrigin     `json:"subagentOrigin,omitempty"`
+	Driver             ProviderDriverKind `json:"driver,omitempty"`
+	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId,omitempty"`
+	ChildThreadID      *ThreadID          `json:"childThreadId,omitempty"`
+	Progress           string             `json:"progress,omitempty"`
+	Result             string             `json:"result,omitempty"`
+
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	CompletedAt *time.Time `json:"completedAt,omitempty"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
+}
+
+type ProjectedTurnItem struct {
+	Position       int        `json:"position"`
+	Visibility     string     `json:"visibility"` // "local" | "inherited" | "synthetic"
+	SourceThreadID ThreadID   `json:"sourceThreadId"`
+	SourceItemID   TurnItemID `json:"sourceItemId"`
+	Item           TurnItem   `json:"item"`
+}

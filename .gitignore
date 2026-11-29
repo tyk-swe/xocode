@@ -1,0 +1,28 @@
+# Reference clone (do not commit)
+.t3code/
+
+# Binaries & build artifacts
+/xocode
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+*.prof
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local config / runtime state
+.xocode/state.db*
+
+# OS / Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

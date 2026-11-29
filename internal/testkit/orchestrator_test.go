@@ -1,0 +1,1085 @@
+package testkit
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+// Scenario 1: Send -> streaming deltas + tool calls -> turn completion ->
+// decoupled turn-end hidden-ref checkpoint capture -> diff inspection.
+func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
+	h := NewScenarioHarness(t)
+
+	h.Mock.EnqueueScript(mock.TurnScript{
+		ReasoningDeltas: []string{"Thinking ", "about app.txt..."},
+		ToolCalls: []mock.ToolCallScript{
+			{
+				Type:         domain.TurnItemCommandExecution,
+				ToolName:     "bash",
+				Command:      "echo building",
+				OutputChunks: []string{"build ", "ok\n"},
+				ExitCode:     0,
+			},
+		},
+		TextDeltas:   []string{"Updated ", "the ", "workspace."},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+
+	thread := h.CreateThread("Feature work")
+	tid := thread.Thread.ID
+
+	sub := h.Engine.Subscribe(tid)
+	defer sub.Close()
+
+	// Modify a workspace file during the turn (after baseline is captured on turn start).
+	res := h.Send(tid, "Update app.txt")
+	if res.RunID == nil {
+		t.Fatalf("expected non-nil RunID")
+	}
+
+	// Wait for turn to be running (baseline ordinal 0 already captured before StartTurn), then mutate file.
+	h.WaitFor(tid, "baseline captured", func(p domain.ThreadProjection) bool {
+		for _, cp := range p.Checkpoints {
+			if cp.OrdinalWithinScope == 0 && cp.Status == domain.CheckpointStatusReady {
+				return true
+			}
+		}
+		return false
+	})
+	h.WriteFile("app.txt", "version 1\nnew line\n")
+	h.WriteFile("newfile.txt", "hello checkpoint\n")
+
+	finalRun := h.WaitForRun(tid, *res.RunID)
+	if finalRun.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected completed run, got %s", finalRun.Status)
+	}
+	if finalRun.CheckpointID == nil {
+		t.Fatalf("expected decoupled turn-end checkpoint linked on completed run")
+	}
+
+	proj, ok, err := h.Engine.GetThreadProjection(context.Background(), tid)
+	if err != nil || !ok {
+		t.Fatalf("get projection: %v (ok=%v)", err, ok)
+	}
+
+	// Verify assistant message accumulated streaming deltas.
+	var foundAssistant bool
+	for _, m := range proj.Messages {
+		if m.Role == domain.MessageRoleAssistant && m.Text == "Updated the workspace." && !m.Streaming {
+			foundAssistant = true
+		}
+	}
+	if !foundAssistant {
+		t.Fatalf("expected completed assistant message, got %+v", proj.Messages)
+	}
+
+	// Verify tool call item with streamed command output.
+	var foundTool bool
+	for _, it := range proj.TurnItems {
+		if it.Type == domain.TurnItemCommandExecution && it.Command == "echo building" && it.Output == "build ok\n" && it.Status == domain.TurnItemStatusCompleted {
+			foundTool = true
+		}
+	}
+	if !foundTool {
+		t.Fatalf("expected completed tool item with output, got %+v", proj.TurnItems)
+	}
+
+	// Verify baseline (0) and turn-end (1) hidden-ref checkpoints exist in Git.
+	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
+	if err != nil {
+		t.Fatalf("ListRefs: %v", err)
+	}
+	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
+		t.Fatalf("expected hidden refs 0 and 1, got %+v", refs)
+	}
+
+	// Inspect diff between baseline (0) and turn 1.
+	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, 0, 1)
+	if err != nil {
+		t.Fatalf("DiffCheckpoint: %v", err)
+	}
+	if len(diffRes.Files) != 2 || !strings.Contains(diffRes.Patch, "+version 1") || !strings.Contains(diffRes.Patch, "+hello checkpoint") {
+		t.Fatalf("unexpected diff result: files=%+v patch=%s", diffRes.Files, diffRes.Patch)
+	}
+
+	// Verify live PubSub delivered committed events.
+	receivedEvents := 0
+	for {
+		select {
+		case <-sub.Events():
+			receivedEvents++
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if receivedEvents == 0 {
+		t.Fatalf("expected live events on subscriber channel")
+	}
+}
+
+// Scenario 2: Command receipt idempotency (duplicate CommandID returns cached receipt
+// without duplicating events, messages, or runs).
+func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
+	h := NewScenarioHarness(t)
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Once only."}})
+
+	thread := h.CreateThread("Idempotency test")
+	tid := thread.Thread.ID
+
+	cmdID := domain.NewCommandID()
+	msgID := domain.NewMessageID()
+	cmd := domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  tid,
+			Type:      domain.CmdMessageDispatch,
+		},
+		MessageID: msgID,
+		Text:      "Do it once",
+		DispatchMode: domain.DispatchMode{
+			Type: domain.DispatchStartImmediately,
+		},
+	}
+
+	res1, err := h.Engine.SendMessage(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("first SendMessage: %v", err)
+	}
+	if res1.Duplicate {
+		t.Fatalf("first call must not be duplicate")
+	}
+
+	res2, err := h.Engine.SendMessage(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("second SendMessage: %v", err)
+	}
+	if !res2.Duplicate {
+		t.Fatalf("second call with same CommandID must return Duplicate=true")
+	}
+	if res2.Receipt.CommandID != res1.Receipt.CommandID || res2.Receipt.ResultSequence != res1.Receipt.ResultSequence {
+		t.Fatalf("expected identical cached receipt: first=%+v second=%+v", res1.Receipt, res2.Receipt)
+	}
+
+	h.WaitForRun(tid, *res1.RunID)
+
+	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	if len(proj.Runs) != 1 {
+		t.Fatalf("expected exactly 1 run despite duplicate command, got %d", len(proj.Runs))
+	}
+	if len(h.Mock.StartCalls()) != 1 {
+		t.Fatalf("expected exactly 1 StartTurn call, got %d", len(h.Mock.StartCalls()))
+	}
+}
+
+// Scenario 3: Active run queuing + automatic drain after turn & checkpoint settle +
+// live steering + mid-turn interrupt.
+func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
+	h := NewScenarioHarness(t)
+	thread := h.CreateThread("Turn control")
+	tid := thread.Thread.ID
+
+	// Turn 1 waits for a live steer; Turn 2 (queued behind Turn 1) completes automatically after Turn 1 + checkpoint settle.
+	h.Mock.EnqueueScript(
+		mock.TurnScript{
+			WaitForSteer: true,
+			TextDeltas:   []string{"Turn 1 done"},
+		},
+		mock.TurnScript{
+			TextDeltas: []string{"Turn 2 from queue"},
+		},
+	)
+
+	r1 := h.Send(tid, "Start turn 1")
+
+	// Wait until Turn 1 is actively running on provider.
+	h.WaitFor(tid, "run 1 running", func(p domain.ThreadProjection) bool {
+		for _, r := range p.Runs {
+			if r.ID == *r1.RunID && r.Status == domain.RunStatusRunning {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Queue a follow-up message while Turn 1 is active.
+	r2 := h.Send(tid, "Queued follow-up", func(c *domain.MessageDispatchCommand) {
+		c.ExplicitQueue = true
+	})
+	if r2.DispatchMode.Type != domain.DispatchQueueAfterActive {
+		t.Fatalf("expected DispatchQueueAfterActive, got %s", r2.DispatchMode.Type)
+	}
+
+	// Send a live steer to Turn 1.
+	steerRes := h.Send(tid, "Focus on edge cases", func(c *domain.MessageDispatchCommand) {
+		c.DeliveryIntent = "steer"
+	})
+	if steerRes.DispatchMode.Type != domain.DispatchSteerActive {
+		t.Fatalf("expected DispatchSteerActive, got %s", steerRes.DispatchMode.Type)
+	}
+
+	// Turn 1 finishes (with steered text) -> checkpoint 1 captures -> queued Turn 2 auto-drains & finishes!
+	run1Final := h.WaitForRun(tid, *r1.RunID)
+	if run1Final.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected run 1 completed, got %s", run1Final.Status)
+	}
+	run2Final := h.WaitForRun(tid, *r2.RunID)
+	if run2Final.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected queued run 2 auto-drained and completed, got %s", run2Final.Status)
+	}
+
+	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	var sawSteered, sawTurn2 bool
+	for _, m := range proj.Messages {
+		if m.Role == domain.MessageRoleAssistant && strings.Contains(m.Text, "[steered: Focus on edge cases]") {
+			sawSteered = true
+		}
+		if m.Role == domain.MessageRoleAssistant && strings.Contains(m.Text, "Turn 2 from queue") {
+			sawTurn2 = true
+		}
+	}
+	if !sawSteered || !sawTurn2 {
+		t.Fatalf("expected both steered turn 1 and drained turn 2 outputs; messages=%+v", proj.Messages)
+	}
+	if len(h.Mock.SteerCalls()) != 1 {
+		t.Fatalf("expected 1 SteerTurn call, got %d", len(h.Mock.SteerCalls()))
+	}
+
+	// Now test mid-turn interrupt on Turn 3.
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	r3 := h.Send(tid, "Long running turn")
+	h.WaitFor(tid, "run 3 running", func(p domain.ThreadProjection) bool {
+		for _, r := range p.Runs {
+			if r.ID == *r3.RunID && r.Status == domain.RunStatusRunning {
+				return true
+			}
+		}
+		return false
+	})
+
+	_, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Type:      domain.CmdRunInterrupt,
+		},
+		RunID:  *r3.RunID,
+		Reason: "User pressed stop",
+	})
+	if err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	run3Final := h.WaitForRun(tid, *r3.RunID)
+	if run3Final.Status != domain.RunStatusInterrupted {
+		t.Fatalf("expected run 3 interrupted, got %s", run3Final.Status)
+	}
+	if len(h.Mock.InterruptCalls()) != 1 {
+		t.Fatalf("expected 1 InterruptTurn call, got %d", len(h.Mock.InterruptCalls()))
+	}
+}
+
+// Scenario 4: Interactive approval (approve + deny) & structured agent question runtime requests.
+func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
+	h := NewScenarioHarness(t)
+	thread := h.CreateThread("Interactive requests")
+	tid := thread.Thread.ID
+
+	approvalReqID := domain.NewRuntimeRequestID()
+	questionReqID := domain.NewRuntimeRequestID()
+
+	h.Mock.EnqueueScript(
+		mock.TurnScript{
+			Approval: &mock.ApprovalScript{
+				RequestID: approvalReqID,
+				Kind:      domain.RequestKindCommand,
+				Prompt:    "Run `rm -rf build/`?",
+				Reason:    "Clean build output",
+				Options: []domain.ApprovalOption{
+					{Decision: domain.ApprovalAccept, Label: "Allow once"},
+					{Decision: domain.ApprovalDecline, Label: "Deny"},
+				},
+			},
+			Question: &mock.QuestionScript{
+				RequestID: questionReqID,
+				Questions: []domain.UserInputQuestion{
+					{
+						ID:       "target_env",
+						Header:   "Environment",
+						Question: "Which environment should I configure?",
+						Options: []domain.UserInputQuestionOption{
+							{Label: "staging", Value: "staging"},
+							{Label: "prod", Value: "prod"},
+						},
+					},
+				},
+			},
+			TextDeltas: []string{"Configured staging after approval."},
+		},
+		mock.TurnScript{
+			Approval: &mock.ApprovalScript{
+				Kind:   domain.RequestKindFileChange,
+				Prompt: "Overwrite secrets.env?",
+			},
+			TextDeltas: []string{"Understood, skipped file change."},
+		},
+	)
+
+	r1 := h.Send(tid, "Deploy setup")
+
+	// Wait for pending approval request.
+	h.WaitFor(tid, "pending approval", func(p domain.ThreadProjection) bool {
+		for _, req := range p.RuntimeRequests {
+			if req.ID == approvalReqID && req.Status == domain.RuntimeRequestPending {
+				return true
+			}
+		}
+		return false
+	})
+
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Type:      domain.CmdRuntimeRequestRespond,
+		},
+		RequestID: approvalReqID,
+		Decision:  &accept,
+		Feedback:  "Proceed carefully",
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest approval: %v", err)
+	}
+
+	// Wait for pending structured question.
+	h.WaitFor(tid, "pending question", func(p domain.ThreadProjection) bool {
+		for _, req := range p.RuntimeRequests {
+			if req.ID == questionReqID && req.Status == domain.RuntimeRequestPending {
+				return true
+			}
+		}
+		return false
+	})
+
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Type:      domain.CmdRuntimeRequestRespond,
+		},
+		RequestID: questionReqID,
+		Answers:   domain.UserInputAnswers{"target_env": "staging"},
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest question: %v", err)
+	}
+
+	run1 := h.WaitForRun(tid, *r1.RunID)
+	if run1.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected run 1 completed, got %s", run1.Status)
+	}
+
+	// Second turn: test denying an approval request.
+	r2 := h.Send(tid, "Edit secrets")
+	projWithDeny := h.WaitFor(tid, "pending second approval", func(p domain.ThreadProjection) bool {
+		for _, req := range p.RuntimeRequests {
+			if req.Status == domain.RuntimeRequestPending {
+				return true
+			}
+		}
+		return false
+	})
+	var denyReqID domain.RuntimeRequestID
+	for _, req := range projWithDeny.RuntimeRequests {
+		if req.Status == domain.RuntimeRequestPending {
+			denyReqID = req.ID
+			break
+		}
+	}
+	decline := domain.ApprovalDecline
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Type:      domain.CmdRuntimeRequestRespond,
+		},
+		RequestID: denyReqID,
+		Decision:  &decline,
+		Feedback:  "Do not touch secrets",
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest deny: %v", err)
+	}
+	h.WaitForRun(tid, *r2.RunID)
+
+	responses := h.Mock.Responses()
+	if len(responses) != 3 {
+		t.Fatalf("expected 3 recorded responses (accept, question, decline), got %d", len(responses))
+	}
+	if responses[0].Decision == nil || *responses[0].Decision != domain.ApprovalAccept {
+		t.Fatalf("expected first response to be accept, got %+v", responses[0])
+	}
+	if responses[1].Answers["target_env"] != "staging" {
+		t.Fatalf("expected structured answer staging, got %+v", responses[1].Answers)
+	}
+	if responses[2].Decision == nil || *responses[2].Decision != domain.ApprovalDecline {
+		t.Fatalf("expected third response to be decline, got %+v", responses[2])
+	}
+}
+
+// Scenario 5: Coordinated rollback:
+// (a) rejected BEFORE touching files when provider lacks rollback capability;
+// (b) rejected BEFORE touching files when workspace is shared with another thread;
+// (c) succeeds on rollback-capable provider, reverting both conversation and workspace files and pruning newer refs.
+func TestScenario5_CoordinatedRollback(t *testing.T) {
+	noRollbackCaps := mock.DefaultCapabilities()
+	noRollbackCaps.Threads.CanRollbackThread = false
+	noRollbackCaps.Checkpointing.ProviderCanRollbackConversation = false
+	noRollbackAdapter := mock.New(
+		mock.WithInstanceID("mock-no-rollback"),
+		mock.WithDriver("acp"),
+		mock.WithCapabilities(noRollbackCaps),
+	)
+
+	h := NewScenarioHarness(t, WithAdapters(noRollbackAdapter))
+
+	// --- Part (a): Provider without rollback capability MUST reject BEFORE touching files ---
+	tNoRB := h.CreateThread("No rollback thread", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: "mock-no-rollback", Model: "acp-1"}
+	})
+	noRollbackAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1"}})
+	rA := h.Send(tNoRB.Thread.ID, "Edit file")
+	h.WaitFor(tNoRB.Thread.ID, "baseline", func(p domain.ThreadProjection) bool { return len(p.Checkpoints) >= 1 })
+	h.WriteFile("app.txt", "mutated by non-rollback provider\n")
+	h.WaitForRun(tNoRB.Thread.ID, *rA.RunID)
+
+	projNoRB, _, _ := h.Engine.GetThreadProjection(context.Background(), tNoRB.Thread.ID)
+	var baseCPID domain.CheckpointID
+	for _, cp := range projNoRB.Checkpoints {
+		if cp.OrdinalWithinScope == 0 {
+			baseCPID = cp.ID
+		}
+	}
+	_, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tNoRB.Thread.ID, Type: domain.CmdCheckpointRollback},
+		CheckpointID: baseCPID,
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true))
+	if !errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
+		t.Fatalf("expected ErrCapabilityUnsupported for non-rollback provider, got %v", err)
+	}
+	// Workspace file MUST remain untouched!
+	if got := h.ReadFile("app.txt"); got != "mutated by non-rollback provider\n" {
+		t.Fatalf("workspace file was mutated despite rollback rejection! got %q", got)
+	}
+	if len(noRollbackAdapter.RollbackCalls()) != 0 {
+		t.Fatalf("expected 0 provider rollback calls, got %d", len(noRollbackAdapter.RollbackCalls()))
+	}
+
+	// Reset app.txt to clean state for Part (b) & (c), and delete the other thread so isolation is testable.
+	h.WriteFile("app.txt", "version 0\n")
+	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tNoRB.Thread.ID, Type: domain.CmdThreadDelete},
+	})
+
+	// --- Part (b) & (c): Rollback-capable provider ---
+	thread := h.CreateThread("Rollback capable")
+	tid := thread.Thread.ID
+
+	h.Mock.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"turn 1 ok"}, DelayPerStep: 5 * time.Millisecond},
+		mock.TurnScript{TextDeltas: []string{"turn 2 ok"}, DelayPerStep: 5 * time.Millisecond},
+	)
+
+	// Turn 1: writes version 1.
+	r1 := h.Send(tid, "Make change 1")
+	h.WaitFor(tid, "baseline 0", func(p domain.ThreadProjection) bool { return len(p.Checkpoints) >= 1 })
+	h.WriteFile("app.txt", "version 1\n")
+	h.WaitForRun(tid, *r1.RunID)
+
+	// Turn 2: writes version 2 + extra.txt.
+	r2 := h.Send(tid, "Make change 2")
+	h.WriteFile("app.txt", "version 2\n")
+	h.WriteFile("extra.txt", "should disappear on rollback\n")
+	h.WaitForRun(tid, *r2.RunID)
+
+	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	var cp1 domain.Checkpoint
+	for _, cp := range proj.Checkpoints {
+		if cp.OrdinalWithinScope == 1 {
+			cp1 = cp
+		}
+	}
+	if cp1.ID == "" {
+		t.Fatalf("expected checkpoint ordinal 1, got %+v", proj.Checkpoints)
+	}
+
+	// Create a second active thread sharing the same workspace -> isolation check MUST reject unforced rollback!
+	sibling := h.CreateThread("Sibling sharing workspace")
+	_, err = h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdCheckpointRollback},
+		ScopeID:      cp1.ScopeID,
+		CheckpointID: cp1.ID,
+		RestoreFiles: true,
+	})
+	if !errors.Is(err, checkpoint.ErrSharedWorkspace) {
+		t.Fatalf("expected ErrSharedWorkspace when another thread shares workspace, got %v", err)
+	}
+	// Files MUST remain untouched!
+	if got := h.ReadFile("app.txt"); got != "version 2\n" {
+		t.Fatalf("files touched despite shared workspace rejection: %q", got)
+	}
+
+	// Remove sibling thread so workspace is isolated again, then execute coordinated rollback to checkpoint 1!
+	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: sibling.Thread.ID, Type: domain.CmdThreadDelete},
+	})
+
+	_, err = h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdCheckpointRollback},
+		ScopeID:      cp1.ScopeID,
+		CheckpointID: cp1.ID,
+		RestoreFiles: true,
+	})
+	if err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+
+	// Wait for rollback completion.
+	afterRB := h.WaitFor(tid, "rollback completed", func(p domain.ThreadProjection) bool {
+		if p.Thread.RollbackRequestID != nil {
+			return false
+		}
+		for _, r := range p.Runs {
+			if r.ID == *r2.RunID && r.Status == domain.RunStatusRolledBack {
+				return true
+			}
+		}
+		return false
+	})
+
+	if afterRB.Thread.RollbackFailure != nil {
+		t.Fatalf("unexpected rollback failure: %+v", afterRB.Thread.RollbackFailure)
+	}
+	// 1. Provider RollbackThread was invoked.
+	if len(h.Mock.RollbackCalls()) != 1 {
+		t.Fatalf("expected 1 provider RollbackThread call, got %d", len(h.Mock.RollbackCalls()))
+	}
+	// 2. Workspace files reverted to checkpoint 1 (and Turn 2's untracked file cleaned).
+	if got := h.ReadFile("app.txt"); got != "version 1\n" {
+		t.Fatalf("expected app.txt reverted to version 1, got %q", got)
+	}
+	if h.FileExists("extra.txt") {
+		t.Fatalf("expected extra.txt removed on rollback to checkpoint 1")
+	}
+	// 3. Newer checkpoint ref (ordinal 2) pruned while 0 and 1 remain.
+	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
+	if err != nil {
+		t.Fatalf("ListRefs after rollback: %v", err)
+	}
+	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
+		t.Fatalf("expected refs [0, 1] after pruning ordinal 2, got %+v", refs)
+	}
+}
+
+// Scenario 6: Thread fork (native fork + portable context handoff fallback) and
+// mid-thread provider switch.
+func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
+	codexCaps := mock.DefaultCapabilities()
+	codexAdapter := mock.New(
+		mock.WithInstanceID("codex"),
+		mock.WithDriver(domain.DriverCodex),
+		mock.WithCapabilities(codexCaps),
+	)
+	acpNoForkCaps := mock.DefaultCapabilities()
+	acpNoForkCaps.Threads.CanForkThread = false
+	acpAdapter := mock.New(
+		mock.WithInstanceID("acp-agent"),
+		mock.WithDriver(domain.DriverACP),
+		mock.WithCapabilities(acpNoForkCaps),
+	)
+
+	h := NewScenarioHarness(t, WithAdapters(codexAdapter, acpAdapter), WithDisableCheckpoints(true))
+
+	// Run 1 on primary mock provider.
+	h.Mock.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"Original analysis complete."}},
+		mock.TurnScript{TextDeltas: []string{"Native fork continuation."}},
+	)
+	src := h.CreateThread("Source thread")
+	r1 := h.Send(src.Thread.ID, "Analyze authentication module")
+	h.WaitForRun(src.Thread.ID, *r1.RunID)
+
+	// (a) Native fork on same driver/instance.
+	nativeFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  src.Thread.ID,
+			Type:      domain.CmdThreadFork,
+		},
+		SourceThreadID: src.Thread.ID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+		Title:          "Native fork",
+	})
+	if err != nil {
+		t.Fatalf("ForkThread native: %v", err)
+	}
+	if nativeFork.Strategy != handoff.StrategyNativeFork {
+		t.Fatalf("expected StrategyNativeFork, got %s", nativeFork.Strategy)
+	}
+	rf1 := h.Send(nativeFork.TargetThreadID, "Continue on native fork")
+	h.WaitForRun(nativeFork.TargetThreadID, *rf1.RunID)
+	if len(h.Mock.ForkCalls()) != 1 {
+		t.Fatalf("expected 1 native ForkThread call on mock adapter, got %d", len(h.Mock.ForkCalls()))
+	}
+
+	// (b) Cross-provider fork (mock -> acp-agent) MUST degrade cleanly to portable_context handoff.
+	acpAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Continued on ACP."}})
+	portableFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  src.Thread.ID,
+			Type:      domain.CmdThreadFork,
+		},
+		SourceThreadID: src.Thread.ID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
+		Title:          "Portable ACP fork",
+		ModelSelection: &domain.ModelSelection{InstanceID: "acp-agent", Model: "acp-1"},
+	})
+	if err != nil {
+		t.Fatalf("ForkThread portable: %v", err)
+	}
+	if portableFork.Strategy != handoff.StrategyPortableContext || portableFork.Handoff == nil {
+		t.Fatalf("expected StrategyPortableContext with handoff, got %+v", portableFork)
+	}
+	rf2 := h.Send(portableFork.TargetThreadID, "Now finish in ACP")
+	h.WaitForRun(portableFork.TargetThreadID, *rf2.RunID)
+
+	acpStarts := acpAdapter.StartCalls()
+	if len(acpStarts) != 1 || len(acpStarts[0].AppContext) == 0 || !strings.Contains(acpStarts[0].AppContext[0].Text, "Analyze authentication module") {
+		t.Fatalf("expected portable handoff injected into ACP StartTurn AppContext, got %+v", acpStarts)
+	}
+
+	// (c) Mid-thread provider switch (mock -> codex) on src thread.
+	codexAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Codex took over cleanly."}})
+	sw, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  src.Thread.ID,
+			Type:      domain.CmdProviderSwitch,
+		},
+		ModelSelection: domain.ModelSelection{InstanceID: "codex", Model: "gpt-5-codex"},
+	})
+	if err != nil {
+		t.Fatalf("SwitchProvider: %v", err)
+	}
+	if sw.Strategy != handoff.StrategyPortableContext || sw.Handoff == nil {
+		t.Fatalf("expected portable handoff on cross-driver switch, got %+v", sw)
+	}
+
+	rSw := h.Send(src.Thread.ID, "Keep going with Codex")
+	h.WaitForRun(src.Thread.ID, *rSw.RunID)
+
+	codexStarts := codexAdapter.StartCalls()
+	if len(codexStarts) != 1 || len(codexStarts[0].AppContext) == 0 || !strings.Contains(codexStarts[0].AppContext[0].Text, "Original analysis complete.") {
+		t.Fatalf("expected portable handoff injected into Codex after SwitchProvider, got %+v", codexStarts)
+	}
+}
+
+// Scenario 7: Subagent spawn, nested lineage, hidden from sidebar list, completion delivery,
+// and parent stop propagation via delegated-tasks.stop.
+func TestScenario7_SubagentLineageCompletionAndStopPropagation(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+
+	parent := h.CreateThread("Parent thread")
+	pid := parent.Thread.ID
+
+	// (a) Spawn subagent 1 and verify completion delivery back to parent.
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Subagent audit found 0 issues."}})
+	sub1, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  pid,
+			Type:      domain.CmdDelegatedTaskRequest,
+		},
+		ParentThreadID: pid,
+		Task:           "Audit security headers",
+		Title:          "Security Auditor",
+		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent 1: %v", err)
+	}
+
+	// Verify child lineage and sidebar hiding (subagents excluded from default ListThreadShells).
+	childProj, ok, err := h.Engine.GetThreadProjection(context.Background(), sub1.ChildThreadID)
+	if err != nil || !ok {
+		t.Fatalf("get child projection: %v", err)
+	}
+	if childProj.Thread.Lineage.RelationshipToParent == nil ||
+		*childProj.Thread.Lineage.RelationshipToParent != domain.ThreadRelationshipSubagent ||
+		childProj.Thread.Lineage.RootThreadID != pid {
+		t.Fatalf("unexpected child lineage: %+v", childProj.Thread.Lineage)
+	}
+
+	listedShells, err := h.Engine.ListThreadShells(context.Background(), store.ThreadListFilter{})
+	if err != nil {
+		t.Fatalf("ListThreadShells: %v", err)
+	}
+	if len(listedShells) != 1 || listedShells[0].ID != pid {
+		t.Fatalf("expected only parent in sidebar thread list, got %+v", listedShells)
+	}
+
+	// Wait for subagent completion delivery back onto parent projection.
+	h.WaitForRun(sub1.ChildThreadID, sub1.ChildRunID)
+	parentAfter := h.WaitFor(pid, "subagent 1 delivered to parent", func(p domain.ThreadProjection) bool {
+		for _, s := range p.Subagents {
+			if s.ID == sub1.SubagentID && s.Status == domain.SubagentStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	var deliveredResult string
+	for _, s := range parentAfter.Subagents {
+		if s.ID == sub1.SubagentID {
+			deliveredResult = s.Result
+		}
+	}
+	if deliveredResult != "Subagent audit found 0 issues." {
+		t.Fatalf("expected subagent result delivered to parent, got %q", deliveredResult)
+	}
+
+	// (b) Spawn a long-running subagent 2 + nested grandchild, then stop parent with StopDelegatedTasks=true!
+	h.Mock.EnqueueScript(
+		mock.TurnScript{WaitForInterrupt: true},
+		mock.TurnScript{WaitForInterrupt: true},
+	)
+	sub2, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  pid,
+			Type:      domain.CmdDelegatedTaskRequest,
+		},
+		ParentThreadID: pid,
+		Task:           "Long running child",
+		Title:          "Worker Child",
+		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent 2: %v", err)
+	}
+	grandchild, err := h.Engine.SpawnSubagent(context.Background(), domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  sub2.ChildThreadID,
+			Type:      domain.CmdDelegatedTaskRequest,
+		},
+		ParentThreadID: sub2.ChildThreadID,
+		Task:           "Long running grandchild",
+		Title:          "Nested Grandchild",
+		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent grandchild: %v", err)
+	}
+
+	// Verify nested RootThreadID points all the way back to root parent!
+	gcProj, _, _ := h.Engine.GetThreadProjection(context.Background(), grandchild.ChildThreadID)
+	if gcProj.Thread.Lineage.RootThreadID != pid {
+		t.Fatalf("expected grandchild RootThreadID=%s, got %s", pid, gcProj.Thread.Lineage.RootThreadID)
+	}
+
+	// Wait until both child & grandchild turns are actively running.
+	h.WaitFor(sub2.ChildThreadID, "child running", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) > 0 && p.Runs[0].Status == domain.RunStatusRunning
+	})
+	h.WaitFor(grandchild.ChildThreadID, "grandchild running", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) > 0 && p.Runs[0].Status == domain.RunStatusRunning
+	})
+
+	// Stop parent -> must propagate via delegated-tasks.stop to child AND recursively to grandchild!
+	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  pid,
+			Type:      domain.CmdThreadStop,
+		},
+		Reason:             "Abort mission",
+		StopDelegatedTasks: true,
+	}); err != nil {
+		t.Fatalf("StopThread: %v", err)
+	}
+
+	cRun := h.WaitForRun(sub2.ChildThreadID, sub2.ChildRunID)
+	gcRun := h.WaitForRun(grandchild.ChildThreadID, grandchild.ChildRunID)
+	if cRun.Status != domain.RunStatusInterrupted || gcRun.Status != domain.RunStatusInterrupted {
+		t.Fatalf("expected both child and grandchild interrupted, got child=%s grandchild=%s", cRun.Status, gcRun.Status)
+	}
+}
+
+// Scenario 8: Process-loss / crash recovery on engine restart:
+// retires dead-process outbox effects, settles open runs/requests/tools/subagents cleanly
+// WITHOUT re-sending the prompt, and lets the user resume cleanly with a new message.
+func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+
+	thread := h.CreateThread("Crash recovery thread")
+	tid := thread.Thread.ID
+	now := time.Now().UTC()
+
+	// Simulate mid-turn crash state persisted in SQLite right before process exit:
+	// - active ProviderSession (running)
+	// - active Run (running) + active RunAttempt + active ProviderTurn
+	// - running tool TurnItem + pending RuntimeRequest + running Subagent
+	// - unsettled process-bound outbox effect (provider-turn.start)
+	proj, ok, err := h.Store.Projections().Get(context.Background(), tid)
+	if err != nil || !ok {
+		t.Fatalf("load projection: %v", err)
+	}
+
+	psID := domain.NewProviderSessionID()
+	ptID := domain.NewProviderThreadID()
+	turnID := domain.NewProviderTurnID()
+	runID := domain.NewRunID()
+	attID := domain.NewRunAttemptID()
+	nodeID := domain.NewNodeID()
+	reqID := domain.NewRuntimeRequestID()
+	subID := domain.NewNodeID()
+	toolItemID := domain.NewTurnItemID()
+
+	proj.ProviderSessions = append(proj.ProviderSessions, domain.ProviderSession{
+		ID:                 psID,
+		Driver:             domain.DriverMock,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		Status:             domain.ProviderSessionRunning,
+		Cwd:                h.RepoDir,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	})
+	proj.ProviderThreads = append(proj.ProviderThreads, domain.ProviderThread{
+		ID:                 ptID,
+		Driver:             domain.DriverMock,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		ProviderSessionID:  &psID,
+		AppThreadID:        &tid,
+		Status:             domain.ProviderThreadActive,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	})
+	proj.Thread.ActiveProviderThreadID = &ptID
+	proj.Runs = append(proj.Runs, domain.Run{
+		ID:                 runID,
+		ThreadID:           tid,
+		Ordinal:            1,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		ModelSelection:     proj.Thread.ModelSelection,
+		ProviderThreadID:   &ptID,
+		RootNodeID:         &nodeID,
+		ActiveAttemptID:    &attID,
+		Status:             domain.RunStatusRunning,
+		RequestedAt:        now,
+		StartedAt:          &now,
+	})
+	proj.Attempts = append(proj.Attempts, domain.RunAttempt{
+		ID:                 attID,
+		RunID:              runID,
+		AttemptOrdinal:     1,
+		RootNodeID:         nodeID,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		ProviderThreadID:   ptID,
+		ProviderTurnID:     &turnID,
+		Status:             domain.RunAttemptStatusRunning,
+		StartedAt:          &now,
+	})
+	proj.ProviderTurns = append(proj.ProviderTurns, domain.ProviderTurn{
+		ID:               turnID,
+		ProviderThreadID: ptID,
+		NodeID:           nodeID,
+		RunAttemptID:     &attID,
+		Ordinal:          1,
+		Status:           domain.ProviderTurnRunning,
+		StartedAt:        &now,
+	})
+	proj.TurnItems = append(proj.TurnItems, domain.TurnItem{
+		ID:        toolItemID,
+		Type:      domain.TurnItemCommandExecution,
+		ThreadID:  tid,
+		RunID:     &runID,
+		Status:    domain.TurnItemStatusRunning,
+		Command:   "go test ./...",
+		StartedAt: &now,
+		UpdatedAt: now,
+	})
+	proj.RuntimeRequests = append(proj.RuntimeRequests, domain.RuntimeRequest{
+		ID:             reqID,
+		ThreadID:       tid,
+		RunID:          &runID,
+		NodeID:         nodeID,
+		ProviderTurnID: &turnID,
+		Kind:           domain.RequestKindCommand,
+		Status:         domain.RuntimeRequestPending,
+		Prompt:         "Allow command?",
+		ResponseCapability: domain.RuntimeRequestResponseCapability{
+			Type:              "live",
+			ProviderSessionID: &psID,
+		},
+		CreatedAt: now,
+	})
+	proj.Subagents = append(proj.Subagents, domain.Subagent{
+		ID:                 subID,
+		ThreadID:           tid,
+		RunID:              &runID,
+		ParentNodeID:       nodeID,
+		Origin:             domain.SubagentOriginProviderNative,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		Status:             domain.SubagentStatusRunning,
+		Title:              "Orphaned subagent",
+		UpdatedAt:          now,
+	})
+
+	// Stop worker first so it doesn't touch the injected dead-process effect before we simulate crash!
+	h.Close()
+	st, err := store.Open(context.Background(), h.DBPath)
+	if err != nil {
+		t.Fatalf("reopen db to inject crash state: %v", err)
+	}
+	if err := st.Projections().Upsert(context.Background(), proj, 10); err != nil {
+		t.Fatalf("upsert crashed projection: %v", err)
+	}
+	deadEffID := domain.NewEffectID()
+	if err := st.Outbox().Enqueue(context.Background(), []domain.PendingOutboxEffect{
+		{
+			ID:        deadEffID,
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Request: domain.OutboxEffectRequest{
+				Type:  domain.EffectProviderTurnStart,
+				RunID: &runID,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("enqueue dead-process effect: %v", err)
+	}
+	_ = st.Close()
+
+	// Restart a fresh Engine over the same SQLite DB -> RecoverOnStartup MUST reconcile everything!
+	summary := h.Restart()
+
+	if summary.RetiredEffects < 1 {
+		t.Fatalf("expected dead-process effect to be retired, got summary=%+v", summary)
+	}
+	if summary.InterruptedRuns != 1 || summary.StoppedSessions != 1 || summary.ClosedRequests != 1 || summary.SettledTurnItems < 1 || summary.SettledSubagents != 1 {
+		t.Fatalf("unexpected recovery summary: %+v", summary)
+	}
+
+	// Wait briefly to confirm the retired provider-turn.start is NEVER executed (no blind prompt re-send!).
+	time.Sleep(60 * time.Millisecond)
+	if len(h.Mock.StartCalls()) != 0 {
+		t.Fatalf("V2 invariant violation: dead-process prompt was re-sent on restart! calls=%d", len(h.Mock.StartCalls()))
+	}
+
+	// Verify outbox effect row is cancelled.
+	effRow, found, err := h.Store.Outbox().Get(context.Background(), deadEffID)
+	if err != nil || !found || effRow.Status != domain.OutboxStatusCancelled {
+		t.Fatalf("expected dead-process effect cancelled, got found=%v status=%s err=%v", found, effRow.Status, err)
+	}
+
+	// Verify projection entities are cleanly settled.
+	recovered, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	if recovered.Runs[0].Status != domain.RunStatusInterrupted || recovered.Runs[0].RecoveryNote == "" {
+		t.Fatalf("expected stale run interrupted with recovery note, got %+v", recovered.Runs[0])
+	}
+	if recovered.ProviderSessions[0].Status != domain.ProviderSessionStopped {
+		t.Fatalf("expected stale session stopped, got %s", recovered.ProviderSessions[0].Status)
+	}
+	if recovered.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled || recovered.RuntimeRequests[0].ResponseCapability.Type != "not_resumable" {
+		t.Fatalf("expected pending request cancelled & not_resumable, got %+v", recovered.RuntimeRequests[0])
+	}
+	if recovered.TurnItems[0].Status != domain.TurnItemStatusInterrupted {
+		t.Fatalf("expected running tool item interrupted, got %s", recovered.TurnItems[0].Status)
+	}
+	if recovered.Subagents[0].Status != domain.SubagentStatusInterrupted {
+		t.Fatalf("expected running subagent interrupted, got %s", recovered.Subagents[0].Status)
+	}
+
+	// Verify user can cleanly continue the recovered thread with a new prompt!
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Resumed cleanly after restart."}})
+	res := h.Send(tid, "Continue where we left off")
+	r2 := h.WaitForRun(tid, *res.RunID)
+	if r2.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected resumed run completed, got %s", r2.Status)
+	}
+}
+
+// Scenario 9: Worktree creation & DeleteThread cleanup (removes worktree & purges checkpoint refs)
+// plus strict runtime policy validation.
+func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
+	h := NewScenarioHarness(t)
+
+	wtPath := filepath.Join(h.TempDir, "wt-feature")
+	thread := h.CreateThread("Worktree thread", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.Branch = "feat/wt-test"
+		in.WorktreePath = wtPath
+	})
+	tid := thread.Thread.ID
+
+	if thread.Thread.WorktreePath == "" || thread.Thread.Branch != "feat/wt-test" {
+		t.Fatalf("expected worktree populated on thread, got path=%q branch=%q", thread.Thread.WorktreePath, thread.Thread.Branch)
+	}
+	if _, err := os.Stat(thread.Thread.WorktreePath); err != nil {
+		t.Fatalf("expected worktree directory to exist: %v", err)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Worktree turn done."}})
+	r1 := h.Send(tid, "Work inside isolated worktree")
+	h.WaitForRun(tid, *r1.RunID)
+
+	// Verify hidden checkpoint refs exist.
+	refsBefore, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
+	if err != nil || len(refsBefore) == 0 {
+		t.Fatalf("expected checkpoint refs before delete, got %+v err=%v", refsBefore, err)
+	}
+
+	// Delete thread -> must purge hidden checkpoint refs AND remove the worktree.
+	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  tid,
+			Type:      domain.CmdThreadDelete,
+		},
+	}); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+
+	// Wait until outbox cleanup effects finish.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		unsettled, _ := h.Store.Outbox().ListByThread(context.Background(), tid, true)
+		if len(unsettled) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	refsAfter, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
+	if err != nil {
+		t.Fatalf("ListRefs after delete: %v", err)
+	}
+	if len(refsAfter) != 0 {
+		t.Fatalf("expected all hidden checkpoint refs purged on DeleteThread, remaining: %+v", refsAfter)
+	}
+	if _, err := os.Stat(thread.Thread.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected worktree directory removed on DeleteThread, stat err=%v", err)
+	}
+}

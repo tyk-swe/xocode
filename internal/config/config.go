@@ -1,0 +1,298 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/BurntSushi/toml"
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+const (
+	EnvHomeDir        = "XOCODE_HOME"
+	DefaultDirName    = ".xocode"
+	ConfigFileName    = "config.toml"
+	DefaultDBFileName = "state.db"
+	WorkflowsDirName  = "workflows"
+	WorktreesDirName  = "worktrees"
+)
+
+// ProviderInstanceConfig configures one registered provider instance (built-in or custom ACP).
+type ProviderInstanceConfig struct {
+	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
+	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
+	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
+	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
+	Env          map[string]string         `toml:"env,omitempty" json:"env,omitempty"`
+	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
+	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
+}
+
+// IsEnabled reports whether this provider instance is enabled (defaults to true when unset).
+func (p ProviderInstanceConfig) IsEnabled() bool {
+	if p.Enabled == nil {
+		return true
+	}
+	return *p.Enabled
+}
+
+// DefaultsConfig holds default selections for new threads.
+type DefaultsConfig struct {
+	Provider        domain.ProviderInstanceID `toml:"provider" json:"provider"`
+	Model           string                    `toml:"model" json:"model"`
+	RuntimeMode     domain.RuntimeMode        `toml:"runtime_mode" json:"runtimeMode"`
+	InteractionMode domain.InteractionMode    `toml:"interaction_mode" json:"interactionMode"`
+	UseWorktree     bool                      `toml:"use_worktree" json:"useWorktree"`
+	AutoCheckpoint  *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
+}
+
+// AutoCheckpointEnabled returns whether turn-end checkpoints are enabled (default true).
+func (d DefaultsConfig) AutoCheckpointEnabled() bool {
+	if d.AutoCheckpoint == nil {
+		return true
+	}
+	return *d.AutoCheckpoint
+}
+
+// Config is the top-level `~/.xocode/config.toml` configuration.
+type Config struct {
+	HomeDir   string                                               `toml:"-" json:"homeDir"`
+	DBPath    string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
+	Defaults  DefaultsConfig                                       `toml:"defaults" json:"defaults"`
+	Providers map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
+}
+
+// ResolveHomeDir returns the xocode home directory, honoring XOCODE_HOME first,
+// then falling back to `~/.xocode`.
+func ResolveHomeDir() (string, error) {
+	if override := os.Getenv(EnvHomeDir); override != "" {
+		return filepath.Clean(override), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user home dir: %w", err)
+	}
+	return filepath.Join(home, DefaultDirName), nil
+}
+
+// ConfigPath returns the config.toml path for the given xocode home directory.
+func ConfigPath(homeDir string) string {
+	return filepath.Join(homeDir, ConfigFileName)
+}
+
+// DefaultConfig returns a valid Config populated with built-in provider instances.
+func DefaultConfig(homeDir string) Config {
+	enabled := true
+	autoChk := true
+	return Config{
+		HomeDir: homeDir,
+		DBPath:  filepath.Join(homeDir, DefaultDBFileName),
+		Defaults: DefaultsConfig{
+			Provider:        domain.DefaultInstanceIDForDriver(domain.DriverClaude),
+			Model:           "claude-sonnet-4-6",
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+			UseWorktree:     false,
+			AutoCheckpoint:  &autoChk,
+		},
+		Providers: map[domain.ProviderInstanceID]ProviderInstanceConfig{
+			domain.DefaultInstanceIDForDriver(domain.DriverClaude): {
+				Driver:       domain.DriverClaude,
+				DisplayName:  "Claude Code",
+				Enabled:      &enabled,
+				Command:      "claude",
+				DefaultModel: "claude-sonnet-4-6",
+			},
+			domain.DefaultInstanceIDForDriver(domain.DriverCodex): {
+				Driver:       domain.DriverCodex,
+				DisplayName:  "Codex",
+				Enabled:      &enabled,
+				Command:      "codex",
+				DefaultModel: "gpt-5.4",
+			},
+		},
+	}
+}
+
+// Load reads `~/.xocode/config.toml` (or `$XOCODE_HOME/config.toml`), merging with defaults.
+// Missing config files are not an error and return DefaultConfig.
+func Load() (Config, error) {
+	homeDir, err := ResolveHomeDir()
+	if err != nil {
+		return Config{}, err
+	}
+	return LoadFromDir(homeDir)
+}
+
+// LoadFromDir loads config.toml from a specific xocode home directory.
+func LoadFromDir(homeDir string) (Config, error) {
+	cfg := DefaultConfig(homeDir)
+	path := ConfigPath(homeDir)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return Config{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	var parsed Config
+	if _, err := toml.Decode(string(data), &parsed); err != nil {
+		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	cfg.HomeDir = homeDir
+	if parsed.DBPath != "" {
+		cfg.DBPath = parsed.DBPath
+	}
+	if parsed.Defaults.Provider != "" {
+		cfg.Defaults.Provider = parsed.Defaults.Provider
+	}
+	if parsed.Defaults.Model != "" {
+		cfg.Defaults.Model = parsed.Defaults.Model
+	}
+	if parsed.Defaults.RuntimeMode != "" {
+		if !domain.ValidRuntimeMode(parsed.Defaults.RuntimeMode) {
+			return Config{}, fmt.Errorf("invalid defaults.runtime_mode %q", parsed.Defaults.RuntimeMode)
+		}
+		cfg.Defaults.RuntimeMode = parsed.Defaults.RuntimeMode
+	}
+	if parsed.Defaults.InteractionMode != "" {
+		if !domain.ValidInteractionMode(parsed.Defaults.InteractionMode) {
+			return Config{}, fmt.Errorf("invalid defaults.interaction_mode %q", parsed.Defaults.InteractionMode)
+		}
+		cfg.Defaults.InteractionMode = parsed.Defaults.InteractionMode
+	}
+	cfg.Defaults.UseWorktree = parsed.Defaults.UseWorktree
+	if parsed.Defaults.AutoCheckpoint != nil {
+		cfg.Defaults.AutoCheckpoint = parsed.Defaults.AutoCheckpoint
+	}
+
+	for id, inst := range parsed.Providers {
+		if inst.Driver == "" {
+			// Default built-in driver when editing a built-in provider section.
+			if base, ok := cfg.Providers[id]; ok {
+				inst.Driver = base.Driver
+			} else {
+				return Config{}, fmt.Errorf("provider %q missing required driver field", id)
+			}
+		}
+		if existing, ok := cfg.Providers[id]; ok {
+			merged := existing
+			if inst.Driver != "" {
+				merged.Driver = inst.Driver
+			}
+			if inst.DisplayName != "" {
+				merged.DisplayName = inst.DisplayName
+			}
+			if inst.Enabled != nil {
+				merged.Enabled = inst.Enabled
+			}
+			if inst.Command != "" {
+				merged.Command = inst.Command
+			}
+			if len(inst.Args) > 0 {
+				merged.Args = inst.Args
+			}
+			if len(inst.Env) > 0 {
+				if merged.Env == nil {
+					merged.Env = make(map[string]string, len(inst.Env))
+				}
+				for k, v := range inst.Env {
+					merged.Env[k] = v
+				}
+			}
+			if inst.DefaultModel != "" {
+				merged.DefaultModel = inst.DefaultModel
+			}
+			if len(inst.Models) > 0 {
+				merged.Models = inst.Models
+			}
+			if inst.Workdir != "" {
+				merged.Workdir = inst.Workdir
+			}
+			cfg.Providers[id] = merged
+		} else {
+			if inst.Driver == domain.DriverACP && inst.Command == "" {
+				return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
+			}
+			if inst.DisplayName == "" {
+				inst.DisplayName = string(id)
+			}
+			cfg.Providers[id] = inst
+		}
+	}
+
+	return cfg, nil
+}
+
+// Save writes cfg to `<cfg.HomeDir>/config.toml`, creating parent directories as needed.
+func Save(cfg Config) error {
+	if cfg.HomeDir == "" {
+		homeDir, err := ResolveHomeDir()
+		if err != nil {
+			return err
+		}
+		cfg.HomeDir = homeDir
+	}
+	if err := os.MkdirAll(cfg.HomeDir, 0o755); err != nil {
+		return fmt.Errorf("create config dir %s: %w", cfg.HomeDir, err)
+	}
+	path := ConfigPath(cfg.HomeDir)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp config %s: %w", tmp, err)
+	}
+	enc := toml.NewEncoder(f)
+	if err := enc.Encode(cfg); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("encode config %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp config %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("commit config %s: %w", path, err)
+	}
+	return nil
+}
+
+// EffectiveDBPath returns the SQLite database file path for cfg.
+func (c Config) EffectiveDBPath() string {
+	if c.DBPath != "" {
+		return c.DBPath
+	}
+	return filepath.Join(c.HomeDir, DefaultDBFileName)
+}
+
+// WorktreesDir returns the default directory for xocode-managed Git worktrees.
+func (c Config) WorktreesDir() string {
+	return filepath.Join(c.HomeDir, WorktreesDirName)
+}
+
+// DefaultModelSelection returns the default ModelSelection configured by the user.
+func (c Config) DefaultModelSelection() domain.ModelSelection {
+	instID := c.Defaults.Provider
+	if instID == "" {
+		instID = domain.DefaultInstanceIDForDriver(domain.DriverClaude)
+	}
+	model := c.Defaults.Model
+	if model == "" {
+		if p, ok := c.Providers[instID]; ok && p.DefaultModel != "" {
+			model = p.DefaultModel
+		}
+	}
+	return domain.ModelSelection{
+		InstanceID: instID,
+		Model:      model,
+	}
+}

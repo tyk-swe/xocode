@@ -1,0 +1,1051 @@
+package checkpoint
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = buildGitEnv(map[string]string{
+		"GIT_AUTHOR_NAME":     "Test User",
+		"GIT_AUTHOR_EMAIL":    "test@example.com",
+		"GIT_COMMITTER_NAME":  "Test User",
+		"GIT_COMMITTER_EMAIL": "test@example.com",
+	})
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s in %s failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+	}
+	return string(out)
+}
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runTestGit(t, dir, "init", "-b", "main")
+	runTestGit(t, dir, "config", "user.name", "Test User")
+	runTestGit(t, dir, "config", "user.email", "test@example.com")
+	writeTestFile(t, filepath.Join(dir, "README.md"), "hello\nline2\n")
+	writeTestFile(t, filepath.Join(dir, ".gitignore"), "*.log\nignored_dir/\n")
+	runTestGit(t, dir, "add", "README.md", ".gitignore")
+	runTestGit(t, dir, "commit", "-m", "initial commit")
+	canon, err := CanonicalizePath(dir)
+	if err != nil {
+		t.Fatalf("canonicalize test repo: %v", err)
+	}
+	return canon
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
+}
+
+func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	// Create a stash entry so we can verify stash is never touched.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "stashed change\n")
+	runTestGit(t, repo, "stash", "push", "-m", "user-wip")
+
+	// Set up a complex dirty working tree AND staged index state:
+	// 1. Staged new file
+	writeTestFile(t, filepath.Join(repo, "staged.txt"), "staged v1\n")
+	runTestGit(t, repo, "add", "staged.txt")
+	// 2. Staged modification + further unstaged modification to README.md
+	writeTestFile(t, filepath.Join(repo, "README.md"), "staged readme\n")
+	runTestGit(t, repo, "add", "README.md")
+	writeTestFile(t, filepath.Join(repo, "README.md"), "unstaged readme\n")
+	// 3. Untracked non-ignored file
+	writeTestFile(t, filepath.Join(repo, "untracked.txt"), "untracked baseline\n")
+	// 4. Ignored file & ignored directory (must NOT be captured)
+	writeTestFile(t, filepath.Join(repo, "debug.log"), "secret log\n")
+	writeTestFile(t, filepath.Join(repo, "ignored_dir", "cache.bin"), "cached\n")
+
+	// Snapshot user git state before capture.
+	beforeHead := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+	beforeBranch := strings.TrimSpace(runTestGit(t, repo, "symbolic-ref", "--short", "HEAD"))
+	beforeStagedDiff := runTestGit(t, repo, "diff", "--cached")
+	beforeStatus := runTestGit(t, repo, "status", "--porcelain=v1", "-uall")
+	beforeStash := runTestGit(t, repo, "stash", "list")
+	beforeIndexBytes, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read .git/index: %v", err)
+	}
+
+	// Capture baseline (ordinal 0).
+	cp0, err := store.CaptureBaseline(ctx, repo, "thread-1")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	if cp0.Ref != "refs/xocode/checkpoints/thread-1/0" {
+		t.Fatalf("unexpected ref: %s", cp0.Ref)
+	}
+	if cp0.ParentOID != beforeHead {
+		t.Fatalf("baseline parent = %s, want HEAD %s", cp0.ParentOID, beforeHead)
+	}
+
+	// Calling CaptureBaseline again should be idempotent (SkipIfExists).
+	cp0Again, err := store.CaptureBaseline(ctx, repo, "thread-1")
+	if err != nil {
+		t.Fatalf("CaptureBaseline second call: %v", err)
+	}
+	if cp0Again.CommitOID != cp0.CommitOID {
+		t.Fatalf("CaptureBaseline not idempotent: got %s, want %s", cp0Again.CommitOID, cp0.CommitOID)
+	}
+
+	// Verify user's real Git index, staged changes, status, stash, HEAD, and branch are UNTOUCHED.
+	afterHead := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+	afterBranch := strings.TrimSpace(runTestGit(t, repo, "symbolic-ref", "--short", "HEAD"))
+	afterStagedDiff := runTestGit(t, repo, "diff", "--cached")
+	afterStatus := runTestGit(t, repo, "status", "--porcelain=v1", "-uall")
+	afterStash := runTestGit(t, repo, "stash", "list")
+	afterIndexBytes, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read .git/index after: %v", err)
+	}
+	if afterHead != beforeHead {
+		t.Fatalf("HEAD changed: %s -> %s", beforeHead, afterHead)
+	}
+	if afterBranch != beforeBranch {
+		t.Fatalf("branch changed: %s -> %s", beforeBranch, afterBranch)
+	}
+	if afterStagedDiff != beforeStagedDiff {
+		t.Fatalf("staged diff changed:\nbefore:\n%s\nafter:\n%s", beforeStagedDiff, afterStagedDiff)
+	}
+	if afterStatus != beforeStatus {
+		t.Fatalf("git status changed:\nbefore:\n%s\nafter:\n%s", beforeStatus, afterStatus)
+	}
+	if afterStash != beforeStash {
+		t.Fatalf("stash changed: %q -> %q", beforeStash, afterStash)
+	}
+	if !bytes.Equal(beforeIndexBytes, afterIndexBytes) {
+		t.Fatalf(".git/index bytes were mutated during checkpoint capture")
+	}
+
+	// Verify checkpoint tree captured untracked non-ignored files AND excluded ignored files.
+	treeFiles := runTestGit(t, repo, "ls-tree", "-r", "--name-only", cp0.CommitOID)
+	if !strings.Contains(treeFiles, "untracked.txt") {
+		t.Fatalf("expected untracked.txt in checkpoint tree, got:\n%s", treeFiles)
+	}
+	if !strings.Contains(treeFiles, "staged.txt") {
+		t.Fatalf("expected staged.txt in checkpoint tree, got:\n%s", treeFiles)
+	}
+	if strings.Contains(treeFiles, "debug.log") || strings.Contains(treeFiles, "ignored_dir") {
+		t.Fatalf("ignored files should not be in checkpoint tree, got:\n%s", treeFiles)
+	}
+	// Verify README.md in checkpoint holds the working tree version ("unstaged readme\n"), not staged version.
+	cpReadme := runTestGit(t, repo, "show", cp0.CommitOID+":README.md")
+	if cpReadme != "unstaged readme\n" {
+		t.Fatalf("checkpoint README.md = %q, want working-tree content", cpReadme)
+	}
+
+	// Turn 1 changes files and captures ordinal 1 parented to ordinal 0.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1 readme\n")
+	writeTestFile(t, filepath.Join(repo, "added_turn1.go"), "package foo\n")
+	cp1, err := store.CaptureTurn(ctx, repo, "thread-1", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn(1): %v", err)
+	}
+	if cp1.ParentOID != cp0.CommitOID {
+		t.Fatalf("cp1 parent = %s, want cp0 %s", cp1.ParentOID, cp0.CommitOID)
+	}
+	actualParent := strings.TrimSpace(runTestGit(t, repo, "rev-parse", cp1.Ref+"^"))
+	if actualParent != cp0.CommitOID {
+		t.Fatalf("git rev-parse cp1^ = %s, want %s", actualParent, cp0.CommitOID)
+	}
+
+	// Turn 2 changes files and captures ordinal 2 parented to ordinal 1.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 2 readme\n")
+	cp2, err := store.CaptureTurn(ctx, repo, "thread-1", 2)
+	if err != nil {
+		t.Fatalf("CaptureTurn(2): %v", err)
+	}
+	if cp2.ParentOID != cp1.CommitOID {
+		t.Fatalf("cp2 parent = %s, want cp1 %s", cp2.ParentOID, cp1.CommitOID)
+	}
+
+	// Verify ListRefs returns refs in ascending ordinal order.
+	refs, err := store.ListRefs(ctx, repo, "thread-1")
+	if err != nil {
+		t.Fatalf("ListRefs: %v", err)
+	}
+	if len(refs) != 3 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 || refs[2].Ordinal != 2 {
+		t.Fatalf("unexpected ListRefs: %+v", refs)
+	}
+}
+
+func TestNonGitDirectoryReturnsErrNotGitRepo(t *testing.T) {
+	ctx := context.Background()
+	nonGit := t.TempDir()
+	store := NewStore()
+
+	if isRepo, err := IsGitRepo(ctx, nonGit); err != nil || isRepo {
+		t.Fatalf("IsGitRepo(%s) = (%v, %v), want (false, nil)", nonGit, isRepo, err)
+	}
+	if _, err := store.CaptureBaseline(ctx, nonGit, "t1"); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("CaptureBaseline err = %v, want ErrNotGitRepo", err)
+	}
+	if _, err := store.DiffRefs(ctx, nonGit, "HEAD", "HEAD"); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("DiffRefs err = %v, want ErrNotGitRepo", err)
+	}
+	if err := store.RestoreRef(ctx, nonGit, "refs/xocode/checkpoints/t1/0"); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("RestoreRef err = %v, want ErrNotGitRepo", err)
+	}
+	if _, err := RepoRoot(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("RepoRoot err = %v, want ErrNotGitRepo", err)
+	}
+	if _, err := CurrentBranch(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("CurrentBranch err = %v, want ErrNotGitRepo", err)
+	}
+	if _, err := ListWorktrees(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("ListWorktrees err = %v, want ErrNotGitRepo", err)
+	}
+}
+
+func TestUnbornRepoCaptureDiffAndRestore(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	runTestGit(t, dir, "init", "-b", "main")
+	store := NewStore()
+
+	// Branch name works even on unborn repo.
+	branch, err := CurrentBranch(ctx, dir)
+	if err != nil || branch != "main" {
+		t.Fatalf("CurrentBranch on unborn repo = (%q, %v), want (\"main\", nil)", branch, err)
+	}
+
+	writeTestFile(t, filepath.Join(dir, "draft.txt"), "v1\n")
+	cp0, err := store.CaptureBaseline(ctx, dir, "unborn-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline on unborn repo: %v", err)
+	}
+	if cp0.ParentOID != "" {
+		t.Fatalf("expected empty parent on unborn repo baseline, got %q", cp0.ParentOID)
+	}
+
+	writeTestFile(t, filepath.Join(dir, "draft.txt"), "v2\n")
+	writeTestFile(t, filepath.Join(dir, "extra.txt"), "extra\n")
+	cp1, err := store.CaptureTurn(ctx, dir, "unborn-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn on unborn repo: %v", err)
+	}
+	if cp1.ParentOID != cp0.CommitOID {
+		t.Fatalf("cp1 parent = %s, want %s", cp1.ParentOID, cp0.CommitOID)
+	}
+
+	diff, err := store.DiffTurn(ctx, dir, "unborn-thread", 1)
+	if err != nil {
+		t.Fatalf("DiffTurn on unborn repo: %v", err)
+	}
+	if len(diff.Files) != 2 {
+		t.Fatalf("expected 2 changed files, got %+v", diff.Files)
+	}
+
+	// Restore back to baseline cp0.
+	if err := store.RestoreRef(ctx, dir, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef on unborn repo: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(dir, "draft.txt")); got != "v1\n" {
+		t.Fatalf("draft.txt = %q, want v1", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "extra.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected extra.txt removed after restore, stat err = %v", err)
+	}
+	// Ensure index was cleared so draft.txt is untracked, not staged.
+	staged := strings.TrimSpace(runTestGit(t, dir, "ls-files", "--cached"))
+	if staged != "" {
+		t.Fatalf("expected empty index after unborn restore, got %q", staged)
+	}
+}
+
+func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	// Prepare baseline files: one to rename, one to delete, one to modify, one with spaces.
+	writeTestFile(t, filepath.Join(repo, "rename_me.txt"), "alpha\nbeta\ngamma\ndelta\nepsilon\n")
+	writeTestFile(t, filepath.Join(repo, "delete_me.txt"), "bye1\nbye2\n")
+	writeTestFile(t, filepath.Join(repo, "space name.txt"), "hello world\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "setup files")
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "diff-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+
+	// Turn 1: modify README.md, add new file, rename rename_me.txt -> renamed.txt, delete delete_me.txt, add binary file.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nline2 modified\nline3 added\n")
+	writeTestFile(t, filepath.Join(repo, "added.txt"), "a\nb\nc\n")
+	if err := os.Rename(filepath.Join(repo, "rename_me.txt"), filepath.Join(repo, "renamed.txt")); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if err := os.Remove(filepath.Join(repo, "delete_me.txt")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "space name.txt"), "hello    world\n")
+	if err := os.WriteFile(filepath.Join(repo, "blob.bin"), []byte{0x00, 0x01, 0x02, 0xff, 0xfe}, 0o644); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+
+	cp1, err := store.CaptureTurn(ctx, repo, "diff-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn(1): %v", err)
+	}
+
+	// Turn 2: add another file.
+	writeTestFile(t, filepath.Join(repo, "turn2.txt"), "second turn\n")
+	cp2, err := store.CaptureTurn(ctx, repo, "diff-thread", 2)
+	if err != nil {
+		t.Fatalf("CaptureTurn(2): %v", err)
+	}
+
+	// Per-turn diff (0 -> 1).
+	turn1Diff, err := store.DiffRefs(ctx, repo, cp0.Ref, cp1.Ref)
+	if err != nil {
+		t.Fatalf("DiffRefs(0->1): %v", err)
+	}
+	byPath := map[string]FileDiffStat{}
+	for _, f := range turn1Diff.Files {
+		byPath[f.Path] = f
+	}
+	if st, ok := byPath["added.txt"]; !ok || st.Status != FileAdded || st.Insertions != 3 || st.Deletions != 0 {
+		t.Fatalf("added.txt stat mismatch: %+v", st)
+	}
+	if st, ok := byPath["README.md"]; !ok || st.Status != FileModified || st.Insertions != 2 || st.Deletions != 1 {
+		t.Fatalf("README.md stat mismatch: %+v", st)
+	}
+	if st, ok := byPath["delete_me.txt"]; !ok || st.Status != FileDeleted || st.Deletions != 2 {
+		t.Fatalf("delete_me.txt stat mismatch: %+v", st)
+	}
+	if st, ok := byPath["renamed.txt"]; !ok || st.Status != FileRenamed || st.PreviousPath != "rename_me.txt" {
+		t.Fatalf("renamed.txt stat mismatch: %+v", st)
+	}
+	if st, ok := byPath["blob.bin"]; !ok || st.Status != FileAdded || !st.Binary {
+		t.Fatalf("blob.bin stat mismatch: %+v", st)
+	}
+	if st, ok := byPath["space name.txt"]; !ok || st.Status != FileModified {
+		t.Fatalf("space name.txt stat mismatch: %+v", st)
+	}
+	if !strings.Contains(turn1Diff.Patch, "diff --git a/README.md b/README.md") {
+		t.Fatalf("expected unified patch for README.md, got:\n%s", turn1Diff.Patch)
+	}
+
+	// Ignore whitespace omits space-only change in "space name.txt".
+	wsDiff, err := store.DiffRefs(ctx, repo, cp0.Ref, cp1.Ref, WithIgnoreWhitespace(true), WithDiffFilePaths("space name.txt"))
+	if err != nil {
+		t.Fatalf("DiffRefs ignore whitespace: %v", err)
+	}
+	if strings.Contains(wsDiff.Patch, "+hello    world") {
+		t.Fatalf("expected whitespace-only change to be ignored in patch:\n%s", wsDiff.Patch)
+	}
+
+	// ExcludePaths skips excluded file.
+	exclDiff, err := store.DiffRefs(ctx, repo, cp0.Ref, cp1.Ref, WithDiffExcludePaths("added.txt"))
+	if err != nil {
+		t.Fatalf("DiffRefs exclude: %v", err)
+	}
+	for _, f := range exclDiff.Files {
+		if f.Path == "added.txt" {
+			t.Fatalf("expected added.txt to be excluded from diff")
+		}
+	}
+
+	// Full-thread diff spans baseline (0) -> latest (2).
+	fullDiff, err := store.DiffThread(ctx, repo, "diff-thread")
+	if err != nil {
+		t.Fatalf("DiffThread: %v", err)
+	}
+	if fullDiff.FromRef != cp0.Ref || fullDiff.ToRef != cp2.Ref {
+		t.Fatalf("DiffThread refs = (%s -> %s), want (%s -> %s)", fullDiff.FromRef, fullDiff.ToRef, cp0.Ref, cp2.Ref)
+	}
+	foundTurn2 := false
+	for _, f := range fullDiff.Files {
+		if f.Path == "turn2.txt" && f.Status == FileAdded {
+			foundTurn2 = true
+		}
+	}
+	if !foundTurn2 {
+		t.Fatalf("expected turn2.txt in full-thread diff: %+v", fullDiff.Files)
+	}
+
+	// Truncation preserves valid UTF-8 and sets Truncated=true.
+	writeTestFile(t, filepath.Join(repo, "unicode.txt"), strings.Repeat("日本語テスト😀\n", 100))
+	cp3, err := store.CaptureTurn(ctx, repo, "diff-thread", 3)
+	if err != nil {
+		t.Fatalf("CaptureTurn(3): %v", err)
+	}
+	truncDiff, err := store.DiffRefs(ctx, repo, cp2.Ref, cp3.Ref, WithMaxPatchBytes(120))
+	if err != nil {
+		t.Fatalf("DiffRefs truncated: %v", err)
+	}
+	if !truncDiff.Truncated {
+		t.Fatalf("expected Truncated=true")
+	}
+	if len(truncDiff.Patch) > 120 {
+		t.Fatalf("truncated patch len %d > 120", len(truncDiff.Patch))
+	}
+	if !utf8.ValidString(truncDiff.Patch) {
+		t.Fatalf("truncated patch contains invalid UTF-8")
+	}
+	if !strings.HasSuffix(truncDiff.Patch, diffTruncatedMarker) {
+		t.Fatalf("truncated patch missing marker: %q", truncDiff.Patch)
+	}
+
+	// Missing ref returns ErrCheckpointNotFound.
+	if _, err := store.DiffRefs(ctx, repo, cp0.Ref, "refs/xocode/checkpoints/diff-thread/999"); !errors.Is(err, ErrCheckpointNotFound) {
+		t.Fatalf("missing ref diff err = %v, want ErrCheckpointNotFound", err)
+	}
+}
+
+func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	// Pre-existing untracked + ignored files at baseline.
+	writeTestFile(t, filepath.Join(repo, "keep_untracked.txt"), "baseline untracked\n")
+	writeTestFile(t, filepath.Join(repo, "keep.log"), "ignored must survive\n")
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "rb-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	// Another thread's checkpoint must never be affected by rb-thread rollback.
+	otherCP, err := store.CaptureBaseline(ctx, repo, "other-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline other-thread: %v", err)
+	}
+
+	// Turn 1: modify tracked file, edit untracked file, create new untracked file in nested dir.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1 edit\n")
+	writeTestFile(t, filepath.Join(repo, "keep_untracked.txt"), "turn 1 untracked\n")
+	writeTestFile(t, filepath.Join(repo, "sub", "turn1_new.txt"), "new in turn 1\n")
+	cp1, err := store.CaptureTurn(ctx, repo, "rb-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn(1): %v", err)
+	}
+
+	// Turn 2: delete keep_untracked.txt, modify README.md again, add .gitignore hiding secret.tmp + create secret.tmp.
+	if err := os.Remove(filepath.Join(repo, "keep_untracked.txt")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 2 edit\n")
+	writeTestFile(t, filepath.Join(repo, ".gitignore"), "*.log\nignored_dir/\n*.tmp\n")
+	writeTestFile(t, filepath.Join(repo, "newly_hidden.tmp"), "should be cleaned once .gitignore restored\n")
+	writeTestFile(t, filepath.Join(repo, "turn2_new.txt"), "new in turn 2\n")
+	cp2, err := store.CaptureTurn(ctx, repo, "rb-thread", 2)
+	if err != nil {
+		t.Fatalf("CaptureTurn(2): %v", err)
+	}
+
+	// Non-existent ref fails cleanly BEFORE touching files.
+	if err := store.RestoreRef(ctx, repo, "refs/xocode/checkpoints/rb-thread/99"); !errors.Is(err, ErrCheckpointNotFound) {
+		t.Fatalf("RestoreRef missing err = %v, want ErrCheckpointNotFound", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "turn 2 edit\n" {
+		t.Fatalf("failed restore mutated README.md: %q", got)
+	}
+
+	// Restore to ordinal 0 (baseline).
+	if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef(cp0): %v", err)
+	}
+
+	// Verify tracked & untracked files restored accurately.
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+		t.Fatalf("README.md = %q, want baseline", got)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "keep_untracked.txt")); got != "baseline untracked\n" {
+		t.Fatalf("keep_untracked.txt = %q, want baseline untracked", got)
+	}
+	// Post-checkpoint untracked files (including newly_hidden.tmp exposed when .gitignore reverted) must be gone.
+	for _, gone := range []string{"sub/turn1_new.txt", "turn2_new.txt", "newly_hidden.tmp"} {
+		if _, err := os.Stat(filepath.Join(repo, gone)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be deleted after restore, stat err = %v", gone, err)
+		}
+	}
+	// Pre-existing ignored file must survive!
+	if got := readTestFile(t, filepath.Join(repo, "keep.log")); got != "ignored must survive\n" {
+		t.Fatalf("ignored keep.log lost or changed: %q", got)
+	}
+	// keep_untracked.txt must be untracked (not left staged in index).
+	status := runTestGit(t, repo, "status", "--porcelain=v1", "-uall")
+	if strings.TrimSpace(status) != "?? keep_untracked.txt" {
+		t.Fatalf("unexpected git status after restore:\n%s", status)
+	}
+
+	// Hidden refs must still exist after RestoreRef.
+	for _, ref := range []string{cp0.Ref, cp1.Ref, cp2.Ref, otherCP.Ref} {
+		ok, err := store.HasRef(ctx, repo, ref)
+		if err != nil || !ok {
+			t.Fatalf("expected ref %s to remain intact after RestoreRef, got (%v, %v)", ref, ok, err)
+		}
+	}
+
+	// Prune rolled-back refs after ordinal 0.
+	deleted, err := store.DeleteRefsAfter(ctx, repo, "rb-thread", 0)
+	if err != nil {
+		t.Fatalf("DeleteRefsAfter: %v", err)
+	}
+	if len(deleted) != 2 || deleted[0] != cp1.Ref || deleted[1] != cp2.Ref {
+		t.Fatalf("unexpected deleted refs: %v", deleted)
+	}
+	remaining, err := store.ListRefs(ctx, repo, "rb-thread")
+	if err != nil {
+		t.Fatalf("ListRefs after prune: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Ordinal != 0 {
+		t.Fatalf("unexpected remaining refs: %+v", remaining)
+	}
+	// Other thread's ref untouched.
+	if ok, err := store.HasRef(ctx, repo, otherCP.Ref); err != nil || !ok {
+		t.Fatalf("other-thread ref should be untouched: (%v, %v)", ok, err)
+	}
+}
+
+func TestSymlinkedWorkspaceCanonicalization(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	// Create a symlink to the repo directory.
+	linkParent := t.TempDir()
+	symlinkRepo := filepath.Join(linkParent, "workspace-link")
+	if err := os.Symlink(repo, symlinkRepo); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	root, err := RepoRoot(ctx, symlinkRepo)
+	if err != nil {
+		t.Fatalf("RepoRoot via symlink: %v", err)
+	}
+	if root != repo {
+		t.Fatalf("RepoRoot = %q, want canonical %q", root, repo)
+	}
+
+	branch, err := CurrentBranch(ctx, symlinkRepo)
+	if err != nil || branch != "main" {
+		t.Fatalf("CurrentBranch via symlink = (%q, %v)", branch, err)
+	}
+
+	cp0, err := store.CaptureBaseline(ctx, symlinkRepo, "sym-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline via symlink: %v", err)
+	}
+	if cp0.WorkspaceDir != repo || cp0.RepoRoot != repo {
+		t.Fatalf("expected canonical paths (%q), got workspace=%q root=%q", repo, cp0.WorkspaceDir, cp0.RepoRoot)
+	}
+
+	writeTestFile(t, filepath.Join(symlinkRepo, "README.md"), "edited via symlink\n")
+	cp1, err := store.CaptureTurn(ctx, symlinkRepo, "sym-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn via symlink: %v", err)
+	}
+
+	diff, err := store.DiffRefs(ctx, symlinkRepo, cp0.Ref, cp1.Ref)
+	if err != nil {
+		t.Fatalf("DiffRefs via symlink: %v", err)
+	}
+	if len(diff.Files) != 1 || diff.Files[0].Path != "README.md" {
+		t.Fatalf("unexpected diff via symlink: %+v", diff.Files)
+	}
+
+	if err := store.RestoreRef(ctx, symlinkRepo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef via symlink: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+		t.Fatalf("README.md not restored via symlink: %q", got)
+	}
+}
+
+func TestCaptureBoundedTimeout(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	// Configure a slow git clean filter on *.slow so `git add` blocks until killed by timeout.
+	runTestGit(t, repo, "config", "filter.slowcap.clean", "sleep 5")
+	writeTestFile(t, filepath.Join(repo, ".gitattributes"), "*.slow filter=slowcap\n")
+	writeTestFile(t, filepath.Join(repo, "hang.slow"), "trigger slow filter\n")
+
+	store := NewStore()
+	store.CaptureTimeout = 200 * time.Millisecond
+
+	start := time.Now()
+	_, err := store.Capture(ctx, CaptureOptions{
+		RepoDir:  repo,
+		ThreadID: "timeout-thread",
+		Ordinal:  0,
+		Timeout:  200 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected timeout error, got nil")
+	}
+	if !errors.Is(err, ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrTimeout + DeadlineExceeded, got: %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("timeout took too long (%v); process group may not have been killed promptly", elapsed)
+	}
+}
+
+func TestCheckRestoreIsolation(t *testing.T) {
+	base := t.TempDir()
+	wtA := filepath.Join(base, "wt-a")
+	wtB := filepath.Join(base, "wt-b")
+	nested := filepath.Join(wtA, "packages", "sub")
+	for _, d := range []string{wtA, wtB, nested} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	wtASymlink := filepath.Join(base, "wt-a-link")
+	if err := os.Symlink(wtA, wtASymlink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	t.Run("isolated worktree with separate sibling thread", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "t2", WorkspaceDir: wtB, WorktreePath: wtB, Active: true},
+			},
+			RequireWorktree: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.Isolated || res.Err() != nil {
+			t.Fatalf("expected isolated, got %+v", res)
+		}
+	})
+
+	t.Run("shared workspace detected via symlink", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "t2", WorkspaceDir: wtASymlink, WorktreePath: wtASymlink, Active: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Isolated || res.Violation != ViolationSharedWorkspace {
+			t.Fatalf("expected shared workspace violation, got %+v", res)
+		}
+		if !errors.Is(res.Err(), ErrSharedWorkspace) {
+			t.Fatalf("expected ErrSharedWorkspace, got %v", res.Err())
+		}
+		if len(res.ConflictingThreadIDs) != 1 || res.ConflictingThreadIDs[0] != "t2" {
+			t.Fatalf("unexpected conflicting threads: %v", res.ConflictingThreadIDs)
+		}
+	})
+
+	t.Run("nested directory overlap blocks restore", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "t2", WorkspaceDir: nested, Active: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Isolated || res.Violation != ViolationSharedWorkspace {
+			t.Fatalf("expected nested overlap violation, got %+v", res)
+		}
+	})
+
+	t.Run("deleted thread and idle non-mutating side chat are exempt", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "deleted", WorkspaceDir: wtA, WorktreePath: wtA, Deleted: true},
+				{ThreadID: "side-clean", WorkspaceDir: wtA, WorktreePath: wtA, IsSideChat: true, Active: false, HasWorkspaceMutations: false},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.Isolated {
+			t.Fatalf("expected isolated, got %+v", res)
+		}
+	})
+
+	t.Run("mutating side chat blocks restore", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "side-dirty", WorkspaceDir: wtA, WorktreePath: wtA, IsSideChat: true, Active: false, HasWorkspaceMutations: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Isolated {
+			t.Fatalf("expected mutating side chat to block restore")
+		}
+	})
+
+	t.Run("completed descendant subagent is exempt while active subagent blocks", func(t *testing.T) {
+		// Completed child + completed grandchild both exempt.
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "parent",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "child", WorkspaceDir: wtA, WorktreePath: wtA, IsSubagent: true, ParentThreadID: "parent", Completed: true, Active: false},
+				{ThreadID: "grandchild", WorkspaceDir: wtA, WorktreePath: wtA, IsSubagent: true, ParentThreadID: "child", Completed: true, Active: false},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.Isolated {
+			t.Fatalf("expected completed descendant subagents to be exempt, got %+v", res)
+		}
+
+		// Active child blocks.
+		resActive, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "parent",
+				WorkspaceDir: wtA,
+				WorktreePath: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "child", WorkspaceDir: wtA, WorktreePath: wtA, IsSubagent: true, ParentThreadID: "parent", Active: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if resActive.Isolated {
+			t.Fatalf("expected active subagent to block restore")
+		}
+	})
+
+	t.Run("strict RequireWorktree rejects main checkout", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtA,
+				WorktreePath: "",
+			},
+			RequireWorktree: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Isolated || res.Violation != ViolationNoWorktree || !res.UsesMainWorktree {
+			t.Fatalf("expected ViolationNoWorktree, got %+v", res)
+		}
+	})
+
+	t.Run("worktree mismatch blocks restore", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "t1",
+				WorkspaceDir: wtB,
+				WorktreePath: wtA,
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Isolated || res.Violation != ViolationWorktreeMismatch {
+			t.Fatalf("expected ViolationWorktreeMismatch, got %+v", res)
+		}
+	})
+}
+
+func TestWorktreeLifecycleAndCheckpointsInsideWorktree(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	wtBase := t.TempDir()
+	wt1Path := filepath.Join(wtBase, "wt-feature-1")
+	wt2Path := filepath.Join(wtBase, "wt-detached")
+
+	// Reject option-like branch names.
+	if _, err := CreateWorktree(ctx, repo, "main", "--evil", wt1Path); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("expected ErrInvalidRef for option-like branch, got %v", err)
+	}
+
+	// Create linked worktree with new branch from main.
+	wt1, err := CreateWorktree(ctx, repo, "main", "feature/wt-1", wt1Path)
+	if err != nil {
+		t.Fatalf("CreateWorktree(wt1): %v", err)
+	}
+	if wt1.Branch != "feature/wt-1" || wt1.IsMain || wt1.Detached {
+		t.Fatalf("unexpected wt1 info: %+v", wt1)
+	}
+
+	// Duplicate branch returns ErrBranchExists.
+	if _, err := CreateWorktree(ctx, repo, "main", "feature/wt-1", filepath.Join(wtBase, "other")); !errors.Is(err, ErrBranchExists) {
+		t.Fatalf("expected ErrBranchExists, got %v", err)
+	}
+	// Duplicate path returns ErrWorktreeExists.
+	if _, err := CreateWorktree(ctx, repo, "main", "feature/wt-dup", wt1Path); !errors.Is(err, ErrWorktreeExists) {
+		t.Fatalf("expected ErrWorktreeExists, got %v", err)
+	}
+
+	// Create detached worktree.
+	wt2, err := CreateWorktree(ctx, repo, "main", "", wt2Path)
+	if err != nil {
+		t.Fatalf("CreateWorktree(detached): %v", err)
+	}
+	if !wt2.Detached || wt2.Branch != "" {
+		t.Fatalf("expected detached worktree, got %+v", wt2)
+	}
+
+	// CurrentBranch returns "" for detached worktree and branch name for linked worktree.
+	b1, err := CurrentBranch(ctx, wt1.Path)
+	if err != nil || b1 != "feature/wt-1" {
+		t.Fatalf("CurrentBranch(wt1) = (%q, %v)", b1, err)
+	}
+	b2, err := CurrentBranch(ctx, wt2.Path)
+	if err != nil || b2 != "" {
+		t.Fatalf("CurrentBranch(detached) = (%q, %v), want empty", b2, err)
+	}
+
+	// RepoRoot from nested dir inside linked worktree returns linked worktree root.
+	nested := filepath.Join(wt1.Path, "nested", "dir")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	root, err := RepoRoot(ctx, nested)
+	if err != nil || root != wt1.Path {
+		t.Fatalf("RepoRoot(nested) = (%q, %v), want %q", root, err, wt1.Path)
+	}
+
+	// ListWorktrees reports main + 2 linked worktrees.
+	list, err := ListWorktrees(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListWorktrees: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("expected 3 worktrees, got %d: %+v", len(list), list)
+	}
+	if !list[0].IsMain || list[0].Path != repo {
+		t.Fatalf("expected first worktree to be main repo %q, got %+v", repo, list[0])
+	}
+
+	// Capture & restore checkpoints inside wt1 without disturbing main repo.
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, wt1.Path, "wt1-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline in wt1: %v", err)
+	}
+	writeTestFile(t, filepath.Join(wt1.Path, "README.md"), "wt1 modified\n")
+	writeTestFile(t, filepath.Join(wt1.Path, "wt1_only.txt"), "dirty\n")
+	cp1, err := store.CaptureTurn(ctx, wt1.Path, "wt1-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn in wt1: %v", err)
+	}
+	diff, err := store.DiffRefs(ctx, wt1.Path, cp0.Ref, cp1.Ref)
+	if err != nil || len(diff.Files) != 2 {
+		t.Fatalf("DiffRefs in wt1 = (%+v, %v)", diff, err)
+	}
+	// Main repo README.md remained untouched.
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+		t.Fatalf("main repo README.md changed: %q", got)
+	}
+
+	// Removing dirty worktree fails with force=false and succeeds with force=true.
+	if err := RemoveWorktree(ctx, repo, wt1.Path, false); err == nil {
+		t.Fatalf("expected RemoveWorktree(force=false) to fail on dirty worktree")
+	}
+	if err := RemoveWorktree(ctx, repo, wt1.Path, true); err != nil {
+		t.Fatalf("RemoveWorktree(force=true): %v", err)
+	}
+	// Idempotent second removal succeeds.
+	if err := RemoveWorktree(ctx, repo, wt1.Path, true); err != nil {
+		t.Fatalf("second RemoveWorktree should be idempotent, got: %v", err)
+	}
+	// Clean removal of detached worktree with force=false.
+	if err := RemoveWorktree(ctx, repo, wt2.Path, false); err != nil {
+		t.Fatalf("RemoveWorktree(wt2): %v", err)
+	}
+
+	listAfter, err := ListWorktrees(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListWorktrees after remove: %v", err)
+	}
+	if len(listAfter) != 1 || listAfter[0].Path != repo {
+		t.Fatalf("expected only main worktree remaining, got %+v", listAfter)
+	}
+}
+
+func TestConcurrentCapturesRaceSafety(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tid := fmt.Sprintf("concurrent-%d", idx)
+			if _, err := store.CaptureBaseline(ctx, repo, tid); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := store.CaptureTurn(ctx, repo, tid, 1); err != nil {
+				errs <- err
+				return
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent capture error: %v", err)
+	}
+
+	for i := 0; i < workers; i++ {
+		tid := fmt.Sprintf("concurrent-%d", i)
+		refs, err := store.ListRefs(ctx, repo, tid)
+		if err != nil || len(refs) != 2 {
+			t.Fatalf("thread %s refs = (%+v, %v), want 2 refs", tid, refs, err)
+		}
+	}
+}
+
+func TestRefValidation(t *testing.T) {
+	badThreadIDs := []string{"", "-flag", ".dot", "dot.", "a..b", "a/b", "a\\b", "a b", "foo.lock", "a@{0}", "a:b"}
+	for _, id := range badThreadIDs {
+		if _, err := RefName(id, 0); !errors.Is(err, ErrInvalidThreadID) {
+			t.Fatalf("RefName(%q, 0) err = %v, want ErrInvalidThreadID", id, err)
+		}
+	}
+	if _, err := RefName("valid-thread_1", -1); !errors.Is(err, ErrInvalidOrdinal) {
+		t.Fatalf("RefName negative ordinal err = %v, want ErrInvalidOrdinal", err)
+	}
+	ref, err := RefName("valid-thread_1", 42)
+	if err != nil || ref != "refs/xocode/checkpoints/valid-thread_1/42" {
+		t.Fatalf("RefName = (%q, %v)", ref, err)
+	}
+	if ord, ok := ParseRefOrdinal("valid-thread_1", ref); !ok || ord != 42 {
+		t.Fatalf("ParseRefOrdinal = (%d, %v), want (42, true)", ord, ok)
+	}
+}
+
+func TestRestoreDeletedTrackedFileAndExcludePaths(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	// Delete tracked README.md before baseline, and keep an excluded subdir.
+	if err := os.Remove(filepath.Join(repo, "README.md")); err != nil {
+		t.Fatalf("remove README.md: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "nested_scope", "keep.txt"), "nested v1\n")
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "del-thread", "nested_scope")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+
+	// Turn 1 recreates README.md and modifies nested_scope/keep.txt.
+	writeTestFile(t, filepath.Join(repo, "README.md"), "recreated\n")
+	writeTestFile(t, filepath.Join(repo, "nested_scope", "keep.txt"), "nested v2\n")
+	if _, err := store.CaptureTurn(ctx, repo, "del-thread", 1, "nested_scope"); err != nil {
+		t.Fatalf("CaptureTurn(1): %v", err)
+	}
+
+	// Restore to cp0 excluding nested_scope: README.md must be deleted again while nested_scope/keep.txt stays at v2.
+	if err := store.RestoreRef(ctx, repo, cp0.Ref, WithRestoreExcludePaths("nested_scope")); err != nil {
+		t.Fatalf("RestoreRef: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "README.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected README.md deleted after restore to cp0, stat err = %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "nested_scope", "keep.txt")); got != "nested v2\n" {
+		t.Fatalf("excluded nested_scope/keep.txt = %q, want nested v2", got)
+	}
+}
+
+func TestCreateWorktreeExistingBranchAndSymlinkRepo(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	// Create a local branch ahead of time (not checked out).
+	runTestGit(t, repo, "branch", "existing-branch")
+
+	// Access repo through a symlink.
+	linkDir := filepath.Join(t.TempDir(), "repo-sym")
+	if err := os.Symlink(repo, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	wtPath := filepath.Join(t.TempDir(), "wt-existing")
+	info, err := CreateWorktree(ctx, linkDir, "", "existing-branch", wtPath)
+	if err != nil {
+		t.Fatalf("CreateWorktree existing branch: %v", err)
+	}
+	if info.Branch != "existing-branch" || info.Detached {
+		t.Fatalf("unexpected worktree info: %+v", info)
+	}
+	if err := RemoveWorktree(ctx, linkDir, wtPath, false); err != nil {
+		t.Fatalf("RemoveWorktree via symlink: %v", err)
+	}
+}

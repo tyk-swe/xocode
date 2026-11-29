@@ -1,0 +1,400 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestOpenWALAndIdempotentMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	s1, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	res, err := s1.IntegrityCheck(ctx)
+	if err != nil || res != "ok" {
+		t.Fatalf("IntegrityCheck: res=%q err=%v", res, err)
+	}
+	var mode string
+	if err := s1.DB().QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode); err != nil {
+		t.Fatalf("journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+	_ = s1.Close()
+
+	// Re-opening should be idempotent across migrations.
+	s2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	_ = s2.Close()
+}
+
+func TestWithTxAtomicityAndRollback(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	tid := domain.NewThreadID()
+	cmdID := domain.NewCommandID()
+	ev, err := domain.NewDomainEvent(domain.EventThreadCreated, tid, map[string]string{"k": "v"}, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewDomainEvent: %v", err)
+	}
+
+	sentinel := errors.New("abort tx")
+	err = s.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Events().Append(ctx, &cmdID, []domain.DomainEvent{ev}); err != nil {
+			return err
+		}
+		if _, err := tx.Receipts().InsertIfAbsent(ctx, domain.CommandReceipt{
+			CommandID:     cmdID,
+			AggregateKind: domain.AggregateThread,
+			AggregateID:   string(tid),
+			CommandType:   domain.CmdThreadCreate,
+			Status:        domain.ReceiptAccepted,
+		}); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+
+	// Verify nothing persisted after rollback.
+	seq, err := s.Events().LatestSequence(ctx, tid)
+	if err != nil || seq != 0 {
+		t.Fatalf("expected seq 0 after rollback, got seq=%d err=%v", seq, err)
+	}
+	if _, ok, err := s.Receipts().GetByCommandID(ctx, cmdID); err != nil || ok {
+		t.Fatalf("expected no receipt after rollback, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestEventStoreBoundedReplay(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	t1 := domain.NewThreadID()
+	t2 := domain.NewThreadID()
+	cmd1 := domain.NewCommandID()
+	now := time.Now().UTC()
+
+	var batch []domain.DomainEvent
+	for i := 0; i < 5; i++ {
+		tid := t1
+		if i%2 == 1 {
+			tid = t2
+		}
+		ev, _ := domain.NewDomainEvent(domain.EventMessageUpdated, tid, map[string]int{"i": i}, now.Add(time.Duration(i)*time.Second))
+		batch = append(batch, ev)
+	}
+
+	stored, err := s.Events().Append(ctx, &cmd1, batch)
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if len(stored) != 5 {
+		t.Fatalf("expected 5 stored events, got %d", len(stored))
+	}
+	for i := 1; i < len(stored); i++ {
+		if stored[i].Sequence <= stored[i-1].Sequence {
+			t.Fatalf("sequences not strictly increasing: %d <= %d", stored[i].Sequence, stored[i-1].Sequence)
+		}
+	}
+
+	through := stored[3].Sequence
+	replayed, err := s.Events().Read(ctx, EventQuery{
+		AfterSequence:   stored[0].Sequence,
+		ThroughSequence: &through,
+		ThreadID:        t1,
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	// t1 has indices 0, 2, 4; after index 0 and through index 3 => only index 2.
+	if len(replayed) != 1 || replayed[0].Sequence != stored[2].Sequence {
+		t.Fatalf("unexpected bounded replay: %+v", replayed)
+	}
+
+	latestT2, err := s.Events().LatestSequence(ctx, t2)
+	if err != nil || latestT2 != stored[3].Sequence {
+		t.Fatalf("LatestSequence(t2) = %d (err=%v), want %d", latestT2, err, stored[3].Sequence)
+	}
+}
+
+func TestProjectionStoreAndFiltering(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	rootID := domain.NewThreadID()
+	subID := domain.NewThreadID()
+	archID := domain.NewThreadID()
+	subRel := domain.ThreadRelationshipSubagent
+
+	makeProj := func(id domain.ThreadID, title string, lineage domain.ThreadLineage, archived bool) domain.ThreadProjection {
+		var archAt *time.Time
+		if archived {
+			archAt = &now
+		}
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 id,
+				ProjectID:          pid,
+				Title:              title,
+				ProviderInstanceID: "claude",
+				ModelSelection:     domain.ModelSelection{InstanceID: "claude", Model: "claude-sonnet-4-6"},
+				RuntimeMode:        domain.RuntimeModeApprovalRequired,
+				InteractionMode:    domain.InteractionModeDefault,
+				Lineage:            lineage,
+				CreatedAt:          now,
+				UpdatedAt:          now,
+				ArchivedAt:         archAt,
+			},
+			UpdatedAt: now,
+		}
+	}
+
+	if err := s.Projections().Upsert(ctx, makeProj(rootID, "Root", domain.ThreadLineage{RootThreadID: rootID}, false), 1); err != nil {
+		t.Fatalf("upsert root: %v", err)
+	}
+	if err := s.Projections().Upsert(ctx, makeProj(subID, "Subagent", domain.ThreadLineage{
+		ParentThreadID:       &rootID,
+		RelationshipToParent: &subRel,
+		RootThreadID:         rootID,
+	}, false), 2); err != nil {
+		t.Fatalf("upsert sub: %v", err)
+	}
+	if err := s.Projections().Upsert(ctx, makeProj(archID, "Archived", domain.ThreadLineage{RootThreadID: archID}, true), 3); err != nil {
+		t.Fatalf("upsert archived: %v", err)
+	}
+
+	// Default list omits subagents and archived threads.
+	listed, err := s.Projections().ListShells(ctx, ThreadListFilter{ProjectID: pid})
+	if err != nil {
+		t.Fatalf("ListShells default: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != rootID {
+		t.Fatalf("expected only root thread, got %+v", listed)
+	}
+
+	// Listing children by ParentThreadID with IncludeSubagents finds the subagent.
+	children, err := s.Projections().ListShells(ctx, ThreadListFilter{
+		ParentThreadID:   rootID,
+		IncludeSubagents: true,
+	})
+	if err != nil {
+		t.Fatalf("ListShells children: %v", err)
+	}
+	if len(children) != 1 || children[0].ID != subID {
+		t.Fatalf("expected subagent child, got %+v", children)
+	}
+
+	// ListAllProjections includes subagents and archived (all non-deleted).
+	all, err := s.Projections().ListAllProjections(ctx)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListAllProjections = %d (err=%v), want 3", len(all), err)
+	}
+}
+
+func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC()
+	threadA := domain.NewThreadID()
+	threadB := domain.NewThreadID()
+	cmdA1 := domain.NewCommandID()
+	cmdA2 := domain.NewCommandID()
+	cmdB1 := domain.NewCommandID()
+
+	effA1 := domain.NewEffectID()
+	effA2 := domain.NewEffectID()
+	effB1 := domain.NewEffectID()
+
+	err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{
+		{
+			ID:          effA1,
+			CommandID:   cmdA1,
+			ThreadID:    threadA,
+			Request:     domain.OutboxEffectRequest{Type: domain.EffectCheckpointCapture},
+			AvailableAt: &now,
+		},
+		{
+			ID:          effA2,
+			CommandID:   cmdA2,
+			ThreadID:    threadA,
+			Request:     domain.OutboxEffectRequest{Type: domain.EffectProviderTurnStart},
+			AvailableAt: &now,
+		},
+		{
+			ID:          effB1,
+			CommandID:   cmdB1,
+			ThreadID:    threadB,
+			Request:     domain.OutboxEffectRequest{Type: domain.EffectProviderTurnStart},
+			AvailableAt: &now,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// First claim gets A1.
+	claimed1, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now)
+	if err != nil || !ok || claimed1.ID != effA1 {
+		t.Fatalf("claim 1 = (%v, %v, %v), want %s", claimed1.ID, ok, err, effA1)
+	}
+
+	// Second claim MUST skip A2 (since A1 is running on threadA) and claim B1 on threadB!
+	claimed2, ok, err := s.Outbox().ClaimNext(ctx, "worker-2", now)
+	if err != nil || !ok || claimed2.ID != effB1 {
+		t.Fatalf("claim 2 = (%v, %v, %v), want %s", claimed2.ID, ok, err, effB1)
+	}
+
+	// Third claim must find nothing because threadA is busy and threadB is busy.
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-3", now); err != nil || ok {
+		t.Fatalf("expected no claimable effect while both lanes running, ok=%v err=%v", ok, err)
+	}
+
+	// Retry A1 with 10s backoff: A2 must STILL be blocked behind A1!
+	if retried, err := s.Outbox().Retry(ctx, effA1, "worker-1", "transient git lock", 10*time.Second, now); err != nil || !retried {
+		t.Fatalf("Retry A1: retried=%v err=%v", retried, err)
+	}
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-3", now.Add(time.Second)); err != nil || ok {
+		t.Fatalf("A2 must not bypass backoff-retrying A1! ok=%v err=%v", ok, err)
+	}
+
+	// Once 10s elapse, A1 is claimed again, and let's simulate process crash while BOTH A1 (replay-safe)
+	// and B1 (process-bound) are running and A2 (process-bound) is pending!
+	claimedA1Again, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now.Add(11*time.Second))
+	if err != nil || !ok || claimedA1Again.ID != effA1 {
+		t.Fatalf("reclaim A1 failed: id=%s ok=%v err=%v", claimedA1Again.ID, ok, err)
+	}
+
+	reconcile, err := s.Outbox().ReconcileAfterProcessLoss(ctx, now.Add(12*time.Second))
+	if err != nil {
+		t.Fatalf("ReconcileAfterProcessLoss: %v", err)
+	}
+	// A2 (pending process-bound) + B1 (running process-bound) => 2 cancelled.
+	// A1 (running replay-safe checkpoint.capture) => 1 requeued.
+	if reconcile.Cancelled != 2 || reconcile.Requeued != 1 {
+		t.Fatalf("reconcile = %+v, want Cancelled=2 Requeued=1", reconcile)
+	}
+
+	gotA1, _, _ := s.Outbox().Get(ctx, effA1)
+	gotA2, _, _ := s.Outbox().Get(ctx, effA2)
+	gotB1, _, _ := s.Outbox().Get(ctx, effB1)
+	if gotA1.Status != domain.OutboxStatusPending {
+		t.Fatalf("A1 should be requeued pending, got %s", gotA1.Status)
+	}
+	if gotA2.Status != domain.OutboxStatusCancelled || gotB1.Status != domain.OutboxStatusCancelled {
+		t.Fatalf("process-bound effects should be cancelled: A2=%s B1=%s", gotA2.Status, gotB1.Status)
+	}
+}
+
+func TestProjectAndWorkflowStores(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+
+	// ProjectStore
+	proj := domain.Project{
+		ID:            domain.NewProjectID(),
+		Title:         "xocode",
+		WorkspaceRoot: "/tmp/xocode-repo",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := s.Projects().Upsert(ctx, proj); err != nil {
+		t.Fatalf("Upsert project: %v", err)
+	}
+	found, ok, err := s.Projects().FindActiveByWorkspaceRoot(ctx, "/tmp/xocode-repo")
+	if err != nil || !ok || found.ID != proj.ID {
+		t.Fatalf("FindActiveByWorkspaceRoot: found=%+v ok=%v err=%v", found, ok, err)
+	}
+
+	// WorkflowStore
+	run := domain.WorkflowRun{
+		ID:           domain.NewWorkflowRunID(),
+		ProjectID:    proj.ID,
+		WorkflowName: "release",
+		Version:      1,
+		Title:        "Release v0.1",
+		Status:       domain.WorkflowRunWaiting,
+		StartedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.Workflows().UpsertRun(ctx, run); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	step := domain.WorkflowStep{
+		ID:            domain.NewWorkflowStepID(),
+		WorkflowRunID: run.ID,
+		Ordinal:       0,
+		Name:          "approve-deploy",
+		Kind:          domain.WorkflowStepAsk,
+		Status:        domain.WorkflowStepWaiting,
+		Attempts:      1,
+		UpdatedAt:     now,
+	}
+	if err := s.Workflows().UpsertStep(ctx, step); err != nil {
+		t.Fatalf("UpsertStep: %v", err)
+	}
+	ask := domain.WorkflowAsk{
+		ID:            domain.NewWorkflowAskID(),
+		WorkflowRunID: run.ID,
+		StepID:        step.ID,
+		StepName:      step.Name,
+		Status:        domain.WorkflowAskPending,
+		Question:      "Ship to production?",
+		Choices:       []domain.WorkflowAskOption{{Value: "yes", Label: "Yes"}, {Value: "no", Label: "No"}},
+		AskedAt:       now,
+	}
+	if err := s.Workflows().UpsertAsk(ctx, ask); err != nil {
+		t.Fatalf("UpsertAsk: %v", err)
+	}
+
+	pending, err := s.Workflows().ListPendingAsks(ctx, run.ID)
+	if err != nil || len(pending) != 1 || pending[0].ID != ask.ID {
+		t.Fatalf("ListPendingAsks = %+v err=%v", pending, err)
+	}
+
+	answered, err := s.Workflows().AnswerAsk(ctx, ask.ID, "yes", "LGTM", now.Add(time.Minute))
+	if err != nil || !answered {
+		t.Fatalf("AnswerAsk 1: answered=%v err=%v", answered, err)
+	}
+	// Second answer must be idempotent no-op.
+	answeredAgain, err := s.Workflows().AnswerAsk(ctx, ask.ID, "no", "too late", now.Add(2*time.Minute))
+	if err != nil || answeredAgain {
+		t.Fatalf("AnswerAsk 2 should be false: answered=%v err=%v", answeredAgain, err)
+	}
+
+	gotAsk, ok, err := s.Workflows().GetAsk(ctx, ask.ID)
+	if err != nil || !ok || gotAsk.Choice != "yes" || gotAsk.Status != domain.WorkflowAskAnswered {
+		t.Fatalf("GetAsk = %+v ok=%v err=%v", gotAsk, ok, err)
+	}
+}

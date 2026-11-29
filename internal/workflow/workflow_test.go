@@ -1,0 +1,1058 @@
+package workflow_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+type fakeAgentRunner struct {
+	mu       sync.Mutex
+	calls    []workflow.AgentStepRequest
+	handler  func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error)
+	callHook func(req workflow.AgentStepRequest)
+}
+
+func (f *fakeAgentRunner) RunAgentStep(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	h := f.handler
+	hook := f.callHook
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(req)
+	}
+	if h != nil {
+		return h(ctx, req)
+	}
+	return workflow.AgentStepResult{
+		ThreadID: domain.NewThreadID(),
+		Output:   "agent-ok:" + req.StepID,
+	}, nil
+}
+
+func (f *fakeAgentRunner) Calls() []workflow.AgentStepRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]workflow.AgentStepRequest, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+func openTestStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st, dbPath
+}
+
+func TestLoaderParseValidateAndDiscover(t *testing.T) {
+	t.Run("valid multi-step pipeline", func(t *testing.T) {
+		raw := `
+name: release-pipeline
+version: 2
+description: Build, review with agent, approve, and release
+title: "Release {{.Inputs.tag}}"
+concurrency: 2
+inputs:
+  tag:
+    type: string
+    required: true
+    description: Release tag
+  retries_note:
+    type: string
+    default: standard
+  dry_run:
+    type: bool
+    default: false
+  batch_size:
+    type: int
+    default: 5
+steps:
+  - id: build
+    type: shell
+    cmd: "echo built-{{.Inputs.tag}}"
+    cwd: "."
+    env:
+      RELEASE_TAG: "{{.Inputs.tag}}"
+    timeout: 30s
+    retries: 1
+  - id: review
+    type: agent
+    prompt: "Review build output: {{.Steps.build.Output}}"
+    provider: claude
+    model: claude-sonnet-4-6
+    runtime_mode: auto-accept-edits
+    interaction_mode: plan
+    worktree: true
+  - id: approve
+    type: ask
+    title: "Approve release {{.Inputs.tag}}?"
+    prompt: "Agent notes: {{.Steps.review.Output}}"
+    choices:
+      - value: ship
+        label: Ship it
+        description: Publish release artifacts
+      - value: hold
+        label: Hold back
+        description: Pause release
+        require_reason: true
+    on_choice:
+      ship: continue
+      hold: stop
+  - id: publish
+    type: shell
+    when: '{{eq .Steps.approve.Choice "ship"}}'
+    cmd: "echo publishing-{{.Inputs.tag}}"
+`
+		def, err := workflow.Parse([]byte(raw), "release.yaml")
+		if err != nil {
+			t.Fatalf("expected valid workflow, got error: %v", err)
+		}
+		if def.Name != "release-pipeline" || def.Version != 2 || def.Concurrency != 2 {
+			t.Fatalf("unexpected metadata: %+v", def)
+		}
+		if len(def.Steps) != 4 {
+			t.Fatalf("expected 4 steps, got %d", len(def.Steps))
+		}
+		if !def.Steps[2].Choices[1].RequireReason {
+			t.Fatalf("expected hold choice require_reason=true")
+		}
+
+		// ResolveInputs checks required inputs & defaults.
+		if _, err := workflow.ResolveInputs(def, map[string]any{}); err == nil {
+			t.Fatalf("expected missing required input error")
+		}
+		resolved, err := workflow.ResolveInputs(def, map[string]any{"tag": "v1.4.0"})
+		if err != nil {
+			t.Fatalf("ResolveInputs failed: %v", err)
+		}
+		if resolved["tag"] != "v1.4.0" || resolved["retries_note"] != "standard" || resolved["dry_run"] != false || resolved["batch_size"] != 5 {
+			t.Fatalf("unexpected resolved inputs: %#v", resolved)
+		}
+	})
+
+	t.Run("invalid step type", func(t *testing.T) {
+		raw := `
+name: bad-type
+steps:
+  - id: s1
+    type: webhook
+    cmd: echo hi
+`
+		_, err := workflow.Parse([]byte(raw), "")
+		if err == nil || !strings.Contains(err.Error(), "invalid type") {
+			t.Fatalf("expected invalid type error, got: %v", err)
+		}
+	})
+
+	t.Run("duplicate step id", func(t *testing.T) {
+		raw := `
+name: dup-id
+steps:
+  - id: check
+    type: shell
+    cmd: echo 1
+  - id: check
+    type: shell
+    cmd: echo 2
+`
+		_, err := workflow.Parse([]byte(raw), "")
+		if err == nil || !strings.Contains(err.Error(), "duplicate step id") {
+			t.Fatalf("expected duplicate step id error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid runtime_mode and template syntax", func(t *testing.T) {
+		badMode := `
+name: bad-mode
+steps:
+  - id: a1
+    type: agent
+    prompt: hello
+    runtime_mode: yolo-mode
+`
+		if _, err := workflow.Parse([]byte(badMode), ""); err == nil {
+			t.Fatalf("expected invalid runtime_mode error")
+		}
+
+		badTmpl := `
+name: bad-tmpl
+steps:
+  - id: s1
+    type: shell
+    cmd: "echo {{.Inputs.foo"
+`
+		if _, err := workflow.Parse([]byte(badTmpl), ""); err == nil {
+			t.Fatalf("expected invalid template syntax error")
+		}
+	})
+
+	t.Run("discover global and project workflows with override", func(t *testing.T) {
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+
+		globalWfDir := filepath.Join(homeDir, "workflows")
+		projWfDir := filepath.Join(projDir, ".xocode", "workflows")
+		if err := os.MkdirAll(globalWfDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(projWfDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Subdirectory and dotfile should be ignored.
+		if err := os.MkdirAll(filepath.Join(globalWfDir, "helpers"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(globalWfDir, ".ignored.yaml"), []byte("not: valid: yaml: ["), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		globalShared := "name: shared\nversion: 1\ndescription: global\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo global\n"
+		globalOnly := "name: global-only\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo only\n"
+		projOverride := "name: shared\nversion: 2\ndescription: project\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo project\n"
+
+		if err := os.WriteFile(filepath.Join(globalWfDir, "shared.yaml"), []byte(globalShared), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(globalWfDir, "global.yml"), []byte(globalOnly), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projWfDir, "shared.yml"), []byte(projOverride), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		defs, err := workflow.Discover(homeDir, projDir)
+		if err != nil {
+			t.Fatalf("Discover failed: %v", err)
+		}
+		if len(defs) != 2 {
+			t.Fatalf("expected 2 workflows, got %d: %+v", len(defs), defs)
+		}
+		if defs[0].Name != "global-only" || defs[1].Name != "shared" {
+			t.Fatalf("unexpected sorted workflows: %+v", defs)
+		}
+		if defs[1].Version != 2 || defs[1].Description != "project" {
+			t.Fatalf("expected project workflow to override global workflow, got: %+v", defs[1])
+		}
+
+		found, ok, err := workflow.FindByName(homeDir, projDir, "shared")
+		if err != nil || !ok || found.Version != 2 {
+			t.Fatalf("FindByName failed: ok=%v err=%v def=%+v", ok, err, found)
+		}
+		byPath, ok, err := workflow.FindByName(homeDir, projDir, filepath.Join(globalWfDir, "global.yml"))
+		if err != nil || !ok || byPath.Name != "global-only" {
+			t.Fatalf("FindByName by path failed: ok=%v err=%v def=%+v", ok, err, byPath)
+		}
+	})
+}
+
+func TestEndToEndShellAgentAskResumeAndInterpolation(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	workDir := t.TempDir()
+	counterFile := filepath.Join(workDir, "shell_runs.txt")
+
+	agentThreadID := domain.NewThreadID()
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			return workflow.AgentStepResult{
+				ThreadID: agentThreadID,
+				Output:   "reviewed[" + req.Prompt + "]",
+			}, nil
+		},
+	}
+
+	var mu sync.Mutex
+	var recordedEvents []workflow.EventType
+	runner := workflow.NewRunner(st, agent, workflow.WithOnEvent(func(ev workflow.Event) {
+		mu.Lock()
+		recordedEvents = append(recordedEvents, ev.Type)
+		mu.Unlock()
+	}))
+
+	subCh, unsub := runner.Subscribe(64)
+	defer unsub()
+
+	yamlDef := fmt.Sprintf(`
+name: e2e-pipeline
+version: 1
+title: "Ship {{.Inputs.env}}"
+inputs:
+  env:
+    type: string
+    required: true
+  version:
+    type: string
+    default: "1.0.0"
+steps:
+  - id: build
+    type: shell
+    cmd: "printf x >> %s && echo artifact-{{.Inputs.env}}-{{.Inputs.version}}"
+    env:
+      TARGET_ENV: "{{.Inputs.env}}"
+  - id: analyze
+    type: agent
+    prompt: "inspect {{.Steps.build.Output}}"
+    provider: claude
+    model: claude-sonnet-4-6
+    runtime_mode: auto-accept-edits
+    interaction_mode: plan
+    worktree: true
+  - id: gate
+    type: ask
+    title: "Deploy {{.Inputs.env}}?"
+    prompt: "Summary: {{.Steps.analyze.Output}}"
+    choices:
+      - value: approve
+        label: Approve
+        description: Proceed to deploy
+      - value: reject
+        label: Reject
+        require_reason: true
+  - id: deploy
+    type: shell
+    cmd: "printf '%%s' {{shellQuote (printf \"deployed:%%s|%%s|%%s|%%s|%%s\" .Inputs.env .Steps.build.Output .Steps.analyze.Output .Steps.gate.Choice .Steps.gate.Reason)}}"
+`, counterFile)
+
+	def, err := workflow.Parse([]byte(yamlDef), "e2e.yaml")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	projID := domain.NewProjectID()
+	run, err := runner.Start(ctx, def, projID, workDir, map[string]any{"env": "prod"}, "dedupe-1")
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected run paused at ask step, got %s", run.Status)
+	}
+	if run.Title != "Ship prod" {
+		t.Fatalf("unexpected rendered run title: %q", run.Title)
+	}
+
+	// Verify open ask was persisted.
+	openAsks, err := runner.ListOpenAsks(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("ListOpenAsks failed: %v", err)
+	}
+	if len(openAsks) != 1 {
+		t.Fatalf("expected 1 open ask, got %d", len(openAsks))
+	}
+	ask := openAsks[0]
+	if ask.StepName != "gate" || !strings.Contains(ask.Question, "Deploy prod?") || !strings.Contains(ask.Question, "reviewed[inspect artifact-prod-1.0.0]") {
+		t.Fatalf("unexpected ask content: %+v", ask)
+	}
+
+	// Verify dedupeKey returns the same run without starting a new one.
+	dupRun, err := runner.Start(ctx, def, projID, workDir, map[string]any{"env": "prod"}, "dedupe-1")
+	if err != nil {
+		t.Fatalf("deduplicated Start failed: %v", err)
+	}
+	if dupRun.ID != run.ID {
+		t.Fatalf("expected deduplicated run %s, got %s", run.ID, dupRun.ID)
+	}
+
+	// Verify Resume before answering stays paused and does not create duplicate asks.
+	stillPaused, err := runner.Resume(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Resume while pending ask failed: %v", err)
+	}
+	if stillPaused.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected still paused, got %s", stillPaused.Status)
+	}
+	openAsks2, err := runner.ListOpenAsks(ctx, run.ID)
+	if err != nil || len(openAsks2) != 1 {
+		t.Fatalf("expected still 1 open ask, got %d (err=%v)", len(openAsks2), err)
+	}
+
+	// Verify choice validation & require_reason enforcement.
+	if _, err := runner.AnswerAsk(ctx, run.ID, ask.ID, workflow.AskAnswer{Choice: "bogus"}); err == nil {
+		t.Fatalf("expected invalid choice error")
+	}
+	if _, err := runner.AnswerAsk(ctx, run.ID, ask.ID, workflow.AskAnswer{Choice: "reject"}); err == nil {
+		t.Fatalf("expected require_reason validation error")
+	}
+
+	// Answer the ask cleanly.
+	answered, err := runner.AnswerAsk(ctx, run.ID, ask.ID, workflow.AskAnswer{
+		Choice: "approve",
+		Reason: "looks great",
+	})
+	if err != nil {
+		t.Fatalf("AnswerAsk failed: %v", err)
+	}
+	if answered.Status != domain.WorkflowAskAnswered || answered.Choice != "approve" || answered.Reason != "looks great" {
+		t.Fatalf("unexpected answered ask: %+v", answered)
+	}
+
+	// Resume should SKIP build and analyze, and run deploy with all interpolated outputs!
+	completedRun, err := runner.Resume(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if completedRun.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run, got %s (detail=%s)", completedRun.Status, completedRun.Detail)
+	}
+
+	// Confirm shell step "build" ran EXACTLY ONCE.
+	counterBytes, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatalf("read shell counter file: %v", err)
+	}
+	if string(counterBytes) != "x" {
+		t.Fatalf("expected build shell step to execute exactly once, got %q", string(counterBytes))
+	}
+
+	// Confirm agent step "analyze" ran EXACTLY ONCE and received proper parameters.
+	agentCalls := agent.Calls()
+	if len(agentCalls) != 1 {
+		t.Fatalf("expected agent step to execute exactly once, got %d calls", len(agentCalls))
+	}
+	if agentCalls[0].Provider != "claude" || agentCalls[0].Model != "claude-sonnet-4-6" ||
+		agentCalls[0].RuntimeMode != domain.RuntimeModeAutoAcceptEdits ||
+		agentCalls[0].InteractionMode != domain.InteractionModePlan ||
+		!agentCalls[0].UseWorktree {
+		t.Fatalf("unexpected agent request fields: %+v", agentCalls[0])
+	}
+
+	// Inspect persisted RunDetail.
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun failed: ok=%v err=%v", ok, err)
+	}
+	if len(detail.Steps) != 4 {
+		t.Fatalf("expected 4 persisted steps, got %d", len(detail.Steps))
+	}
+	if detail.Steps[1].ThreadID == nil || *detail.Steps[1].ThreadID != agentThreadID {
+		t.Fatalf("expected agent threadID %s persisted on step, got %v", agentThreadID, detail.Steps[1].ThreadID)
+	}
+	expectedDeployOut := "deployed:prod|artifact-prod-1.0.0|reviewed[inspect artifact-prod-1.0.0]|approve|looks great"
+	if detail.Steps[3].Output != expectedDeployOut {
+		t.Fatalf("unexpected deploy output:\n got: %q\nwant: %q", detail.Steps[3].Output, expectedDeployOut)
+	}
+	if detail.Steps[3].ExitCode == nil || *detail.Steps[3].ExitCode != 0 {
+		t.Fatalf("expected exit code 0 on deploy step, got %v", detail.Steps[3].ExitCode)
+	}
+	if len(detail.Asks) != 1 || detail.Asks[0].Status != domain.WorkflowAskAnswered {
+		t.Fatalf("expected 1 answered ask in RunDetail, got %+v", detail.Asks)
+	}
+
+	// Verify ListRuns and live subscription channel received events.
+	runs, err := runner.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projID})
+	if err != nil || len(runs) != 1 || runs[0].ID != run.ID {
+		t.Fatalf("ListRuns unexpected: len=%d err=%v", len(runs), err)
+	}
+	if len(subCh) == 0 {
+		t.Fatalf("expected events on subscription channel")
+	}
+	mu.Lock()
+	eventCount := len(recordedEvents)
+	mu.Unlock()
+	if eventCount == 0 {
+		t.Fatalf("expected OnEvent callback invocations")
+	}
+}
+
+func TestCrashRecoveryNewRunnerOverSameSQLite(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "crash.db")
+	workDir := t.TempDir()
+	step1Marker := filepath.Join(workDir, "step1_count.txt")
+
+	st1, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store 1: %v", err)
+	}
+
+	yamlDef := fmt.Sprintf(`
+name: crash-recovery
+inputs:
+  count:
+    type: int
+    required: true
+steps:
+  - id: prepare
+    type: shell
+    cmd: "printf 1 >> %s && echo prep-{{.Inputs.count}}"
+  - id: ask_confirm
+    type: ask
+    title: "Proceed after {{.Steps.prepare.Output}}?"
+    choices:
+      - yes
+      - no
+  - id: agent_work
+    type: agent
+    prompt: "process {{.Steps.prepare.Output}} count={{.Inputs.count}} choice={{.Steps.ask_confirm.Choice}}"
+  - id: finalize
+    type: shell
+    cmd: "printf '%%s:%%s:%%s' final {{shellQuote .Steps.prepare.Output}} {{shellQuote .Steps.agent_work.Output}}"
+`, step1Marker)
+
+	def, err := workflow.Parse([]byte(yamlDef), "crash.yaml")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	runner1 := workflow.NewRunner(st1, &fakeAgentRunner{})
+	run, err := runner1.Start(ctx, def, domain.NewProjectID(), workDir, map[string]any{"count": 3}, "")
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected paused at ask_confirm, got %s", run.Status)
+	}
+
+	// Simulate an abrupt process exit: close SQLite handle completely!
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close store 1: %v", err)
+	}
+
+	// Process restarts: open brand-new Store & brand-new Runner over the same DB file.
+	st2, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen store 2: %v", err)
+	}
+	defer st2.Close()
+
+	agent2 := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			return workflow.AgentStepResult{
+				ThreadID: domain.NewThreadID(),
+				Output:   "agent2(" + req.Prompt + ")",
+			}, nil
+		},
+	}
+	runner2 := workflow.NewRunner(st2, agent2)
+
+	asks, err := runner2.ListOpenAsks(ctx, run.ID)
+	if err != nil || len(asks) != 1 {
+		t.Fatalf("expected 1 persisted open ask after restart, got %d (err=%v)", len(asks), err)
+	}
+
+	if _, err := runner2.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "yes"}); err != nil {
+		t.Fatalf("AnswerAsk on runner2 failed: %v", err)
+	}
+
+	// Simulate a second crash mid-run: manually force run status to "running" and add an
+	// incomplete "running" step for agent_work (as if process died mid-agent turn).
+	persistedRun, ok, err := st2.Workflows().GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun failed: %v", err)
+	}
+	persistedRun.Status = domain.WorkflowRunRunning
+	if err := st2.Workflows().UpsertRun(ctx, persistedRun); err != nil {
+		t.Fatalf("UpsertRun failed: %v", err)
+	}
+	crashedStep := domain.WorkflowStep{
+		ID:            domain.NewWorkflowStepID(),
+		WorkflowRunID: run.ID,
+		Ordinal:       2,
+		Name:          "agent_work",
+		Kind:          domain.WorkflowStepAgent,
+		Status:        domain.WorkflowStepRunning,
+		Attempts:      1,
+	}
+	if err := st2.Workflows().UpsertStep(ctx, crashedStep); err != nil {
+		t.Fatalf("UpsertStep failed: %v", err)
+	}
+
+	// Resume on runner2 should skip prepare & ask_confirm, re-execute crashed agent_work, and run finalize!
+	resumed, err := runner2.Resume(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Resume after crash failed: %v", err)
+	}
+	if resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run after crash recovery, got %s (%s)", resumed.Status, resumed.Detail)
+	}
+
+	// Step 1 must NOT have re-run.
+	marker, err := os.ReadFile(step1Marker)
+	if err != nil {
+		t.Fatalf("read step1 marker: %v", err)
+	}
+	if string(marker) != "1" {
+		t.Fatalf("expected prepare step to run only once across restart, got %q", string(marker))
+	}
+
+	detail, ok, err := runner2.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun failed: %v", err)
+	}
+	if detail.Steps[2].ID != crashedStep.ID || detail.Steps[2].Attempts != 2 {
+		t.Fatalf("expected crashed step reused with attempts=2, got id=%s attempts=%d", detail.Steps[2].ID, detail.Steps[2].Attempts)
+	}
+	expectedFinal := "final:prep-3:agent2(process prep-3 count=3 choice=yes)"
+	if detail.Steps[3].Output != expectedFinal {
+		t.Fatalf("unexpected finalize output:\n got: %q\nwant: %q", detail.Steps[3].Output, expectedFinal)
+	}
+}
+
+func TestStepFailurePauseManualResumeRetryAndAutoRetries(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	workDir := t.TempDir()
+	gateFile := filepath.Join(workDir, "allow_step2")
+	autoRetryFile := filepath.Join(workDir, "auto_retry_count")
+
+	var step1Count atomic.Int32
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			step1Count.Add(1)
+			return workflow.AgentStepResult{
+				ThreadID: domain.NewThreadID(),
+				Output:   "agent-ready",
+			}, nil
+		},
+	}
+
+	runner := workflow.NewRunner(st, agent, workflow.WithRetryDelay(1*time.Millisecond))
+
+	yamlDef := fmt.Sprintf(`
+name: retry-test
+steps:
+  - id: setup
+    type: agent
+    prompt: prepare environment
+  - id: flaky_auto
+    type: shell
+    retries: 2
+    cmd: "if [ -f %s ]; then echo auto-recovered; else touch %s && exit 1; fi"
+  - id: manual_retry
+    type: shell
+    retries: 1
+    cmd: "test -f %s && echo manual-ok-{{.Steps.setup.Output}}-{{.Steps.flaky_auto.Output}}"
+`, autoRetryFile, autoRetryFile, gateFile)
+
+	def, err := workflow.Parse([]byte(yamlDef), "retry.yaml")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	// First run: setup succeeds, flaky_auto fails once then auto-retries and succeeds,
+	// manual_retry fails twice (1 + 1 retry) -> run pauses cleanly!
+	run, err := runner.Start(ctx, def, domain.NewProjectID(), workDir, nil, "")
+	if !errors.Is(err, workflow.ErrStepFailed) {
+		t.Fatalf("expected ErrStepFailed, got: %v", err)
+	}
+	if run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected paused run after step failure, got %s", run.Status)
+	}
+
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun failed: %v", err)
+	}
+	if detail.Steps[1].Status != domain.WorkflowStepCompleted || detail.Steps[1].Attempts != 2 {
+		t.Fatalf("expected flaky_auto completed on attempt 2, got status=%s attempts=%d", detail.Steps[1].Status, detail.Steps[1].Attempts)
+	}
+	if detail.Steps[2].Status != domain.WorkflowStepFailed || detail.Steps[2].Attempts != 2 {
+		t.Fatalf("expected manual_retry failed after 2 attempts, got status=%s attempts=%d", detail.Steps[2].Status, detail.Steps[2].Attempts)
+	}
+
+	// Fix the external condition and manually Resume!
+	if err := os.WriteFile(gateFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := runner.Resume(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run after manual resume, got %s", resumed.Status)
+	}
+
+	// Setup agent step must NOT have been re-executed.
+	if step1Count.Load() != 1 {
+		t.Fatalf("expected setup agent step called once, got %d", step1Count.Load())
+	}
+
+	detail2, ok, err := runner.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun after resume failed: %v", err)
+	}
+	if detail2.Steps[2].Attempts != 3 || detail2.Steps[2].Output != "manual-ok-agent-ready-auto-recovered" {
+		t.Fatalf("unexpected final step state: attempts=%d output=%q", detail2.Steps[2].Attempts, detail2.Steps[2].Output)
+	}
+}
+
+func TestCancelMidRunAndWhilePausedAtAsk(t *testing.T) {
+	t.Run("cancel mid-run cancels active step and persists durably", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+		workDir := t.TempDir()
+
+		startedCh := make(chan struct{})
+		agent := &fakeAgentRunner{
+			handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+				close(startedCh)
+				<-ctx.Done()
+				return workflow.AgentStepResult{}, ctx.Err()
+			},
+		}
+
+		runner := workflow.NewRunner(st, agent)
+		def, err := workflow.Parse([]byte(`
+name: cancel-mid-run
+steps:
+  - id: long_agent
+    type: agent
+    prompt: hang until cancelled
+  - id: never_runs
+    type: shell
+    cmd: echo should-not-run
+`), "cancel.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+
+		// Subscribe to discover runID as soon as run starts.
+		evCh, unsub := runner.Subscribe(16)
+		defer unsub()
+
+		type startRes struct {
+			run domain.WorkflowRun
+			err error
+		}
+		doneCh := make(chan startRes, 1)
+		go func() {
+			r, err := runner.Start(ctx, def, domain.NewProjectID(), workDir, nil, "")
+			doneCh <- startRes{run: r, err: err}
+		}()
+
+		var runID domain.WorkflowRunID
+		for runID == "" {
+			select {
+			case ev := <-evCh:
+				if ev.Type == workflow.EventRunStarted {
+					runID = ev.Run.ID
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for EventRunStarted")
+			}
+		}
+
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for agent step to start")
+		}
+
+		cancelledRun, err := runner.Cancel(ctx, runID, "user aborted")
+		if err != nil {
+			t.Fatalf("Cancel failed: %v", err)
+		}
+		if cancelledRun.Status != domain.WorkflowRunCancelled || cancelledRun.Detail != "user aborted" {
+			t.Fatalf("unexpected cancelled run: %+v", cancelledRun)
+		}
+
+		res := <-doneCh
+		if !errors.Is(res.err, workflow.ErrRunCancelled) {
+			t.Fatalf("expected Start to return ErrRunCancelled, got: %v", res.err)
+		}
+
+		detail, ok, err := runner.GetRun(ctx, runID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun failed: %v", err)
+		}
+		if detail.Run.Status != domain.WorkflowRunCancelled {
+			t.Fatalf("expected persisted status cancelled, got %s", detail.Run.Status)
+		}
+		if len(detail.Steps) != 1 || detail.Steps[0].Status != domain.WorkflowStepCancelled {
+			t.Fatalf("expected 1 cancelled step, got %+v", detail.Steps)
+		}
+
+		// Attempting to Resume a cancelled run returns ErrRunTerminal.
+		if _, err := runner.Resume(ctx, runID); !errors.Is(err, workflow.ErrRunTerminal) {
+			t.Fatalf("expected ErrRunTerminal on resuming cancelled run, got %v", err)
+		}
+	})
+
+	t.Run("cancel while paused at ask cancels open ask", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+
+		def, err := workflow.Parse([]byte(`
+name: cancel-ask
+steps:
+  - id: approve
+    type: ask
+    title: Approve?
+    choices: ["yes", "no"]
+`), "cancel-ask.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		cancelled, err := runner.Cancel(ctx, run.ID, "no longer needed")
+		if err != nil {
+			t.Fatalf("Cancel failed: %v", err)
+		}
+		if cancelled.Status != domain.WorkflowRunCancelled {
+			t.Fatalf("expected cancelled run, got %s", cancelled.Status)
+		}
+
+		openAsks, err := runner.ListOpenAsks(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("ListOpenAsks failed: %v", err)
+		}
+		if len(openAsks) != 0 {
+			t.Fatalf("expected 0 open asks after cancel, got %d", len(openAsks))
+		}
+
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun failed: %v", err)
+		}
+		if len(detail.Asks) != 1 || detail.Asks[0].Status != domain.WorkflowAskCancelled {
+			t.Fatalf("expected ask marked cancelled, got %+v", detail.Asks)
+		}
+	})
+}
+
+func TestWhenConditionOnChoiceBranchingAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	t.Run("when condition skips step and on_choice jumps forward", func(t *testing.T) {
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+		def, err := workflow.Parse([]byte(`
+name: branching
+inputs:
+  run_optional:
+    type: bool
+    default: false
+steps:
+  - id: optional_step
+    type: shell
+    when: "{{.Inputs.run_optional}}"
+    cmd: echo should-skip
+  - id: choose_path
+    type: ask
+    title: Pick path
+    choices: [fast, full, abort]
+    on_choice:
+      fast: finish
+      full: continue
+      abort: stop
+  - id: slow_step
+    type: shell
+    cmd: echo slow-work
+  - id: finish
+    type: shell
+    cmd: "echo done:{{.Steps.optional_step.Status}}:{{.Steps.choose_path.Choice}}"
+`), "branching.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		asks, err := runner.ListOpenAsks(ctx, run.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 open ask, got %d (err=%v)", len(asks), err)
+		}
+		if _, err := runner.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "fast"}); err != nil {
+			t.Fatalf("AnswerAsk failed: %v", err)
+		}
+
+		doneRun, err := runner.Resume(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("Resume failed: %v", err)
+		}
+		if doneRun.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("expected completed run, got %s", doneRun.Status)
+		}
+
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun failed: %v", err)
+		}
+		if detail.Steps[0].Status != domain.WorkflowStepSkipped {
+			t.Fatalf("expected optional_step skipped, got %s", detail.Steps[0].Status)
+		}
+		if detail.Steps[2].Status != domain.WorkflowStepSkipped {
+			t.Fatalf("expected slow_step skipped by on_choice jump, got %s", detail.Steps[2].Status)
+		}
+		if detail.Steps[3].Output != "done:skipped:fast" {
+			t.Fatalf("unexpected finish output: %q", detail.Steps[3].Output)
+		}
+	})
+
+	t.Run("concurrency limit blocks excess simultaneous runs", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		agent := &fakeAgentRunner{
+			handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+				close(started)
+				<-release
+				return workflow.AgentStepResult{Output: "ok"}, nil
+			},
+		}
+		runner := workflow.NewRunner(st, agent)
+		def, err := workflow.Parse([]byte(`
+name: limited-wf
+concurrency: 1
+steps:
+  - id: work
+    type: agent
+    prompt: do work
+`), "limited.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+			errCh <- err
+		}()
+
+		<-started
+		_, err = runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if !errors.Is(err, workflow.ErrConcurrencyLimit) {
+			t.Fatalf("expected ErrConcurrencyLimit, got %v", err)
+		}
+		close(release)
+		if err := <-errCh; err != nil {
+			t.Fatalf("first run failed: %v", err)
+		}
+	})
+
+	t.Run("on_choice stop terminates run cleanly", func(t *testing.T) {
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+		def, err := workflow.Parse([]byte(`
+name: stop-on-hold
+steps:
+  - id: confirm
+    type: ask
+    title: Ship release?
+    choices: [ship, hold]
+    on_choice:
+      ship: continue
+      hold: stop
+  - id: ship_it
+    type: shell
+    cmd: echo shipped
+`), "stop.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		asks, err := runner.ListOpenAsks(ctx, run.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 open ask, got %d (err=%v)", len(asks), err)
+		}
+		if _, err := runner.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "hold", Reason: "not ready"}); err != nil {
+			t.Fatalf("AnswerAsk failed: %v", err)
+		}
+		stopped, err := runner.Resume(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("Resume failed: %v", err)
+		}
+		if stopped.Status != domain.WorkflowRunStopped {
+			t.Fatalf("expected stopped run, got %s", stopped.Status)
+		}
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun failed: %v", err)
+		}
+		if len(detail.Steps) != 1 {
+			t.Fatalf("expected ship_it never ran, got %d steps", len(detail.Steps))
+		}
+	})
+
+	t.Run("shell step timeout pauses run and kills child cleanly", func(t *testing.T) {
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+		def, err := workflow.Parse([]byte(`
+name: shell-timeout
+steps:
+  - id: slow
+    type: shell
+    timeout: 150ms
+    cmd: "sleep 10"
+`), "timeout.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		start := time.Now()
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		elapsed := time.Since(start)
+		if !errors.Is(err, workflow.ErrStepFailed) {
+			t.Fatalf("expected ErrStepFailed on step timeout, got: %v", err)
+		}
+		if run.Status != domain.WorkflowRunPaused {
+			t.Fatalf("expected paused run after step-local timeout, got %s", run.Status)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("shell timeout took too long to kill child process: %v", elapsed)
+		}
+	})
+
+	t.Run("shellQuote prevents shell injection in interpolated inputs", func(t *testing.T) {
+		workDir := t.TempDir()
+		pwned := filepath.Join(workDir, "pwned")
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+		def, err := workflow.Parse([]byte(`
+name: safe-quote
+inputs:
+  note:
+    type: string
+    required: true
+steps:
+  - id: echo_note
+    type: shell
+    cmd: "printf '%s' {{shellQuote .Inputs.note}}"
+`), "safe.yaml")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		payload := fmt.Sprintf("hello'; touch %s; echo 'world", pwned)
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), workDir, map[string]any{"note": payload}, "")
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		if run.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("expected completed run, got %s", run.Status)
+		}
+		if _, err := os.Stat(pwned); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("shell injection occurred: %s exists", pwned)
+		}
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun failed: %v", err)
+		}
+		if detail.Steps[0].Output != payload {
+			t.Fatalf("expected exact payload %q, got %q", payload, detail.Steps[0].Output)
+		}
+	})
+}

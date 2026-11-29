@@ -1,0 +1,1082 @@
+package codex
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+// TestHelperProcess acts as a fake `codex` CLI / `codex app-server` when GO_WANT_CODEX_HELPER=1.
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
+		return
+	}
+	defer os.Exit(0)
+
+	args := os.Args
+	idx := slices.Index(args, "--")
+	if idx >= 0 {
+		args = args[idx+1:]
+	} else {
+		args = nil
+	}
+
+	if slices.Contains(args, "--version") {
+		fmt.Println("codex-cli 0.156.0")
+		return
+	}
+
+	mode := os.Getenv("XOCODE_CODEX_FAKE_MODE")
+	enc := json.NewEncoder(os.Stdout)
+	send := func(v any) {
+		_ = enc.Encode(v)
+	}
+	sendResult := func(id RPCID, result any) {
+		send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	}
+	sendError := func(id RPCID, code int, msg string) {
+		send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
+	}
+	sendNotif := func(method string, params any) {
+		send(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	readMsg := func() *RPCMessage {
+		if !scanner.Scan() {
+			return nil
+		}
+		var m RPCMessage
+		_ = json.Unmarshal(scanner.Bytes(), &m)
+		return &m
+	}
+
+	cwd, _ := os.Getwd()
+	initialized := false
+	threadSeq := 0
+	turnSeq := 0
+
+	for {
+		msg := readMsg()
+		if msg == nil {
+			return
+		}
+		if msg.IsNotification() {
+			if msg.Method == "initialized" {
+				initialized = true
+			}
+			continue
+		}
+		if !msg.IsRequest() {
+			continue
+		}
+		id := *msg.ID
+
+		switch msg.Method {
+		case "initialize":
+			sendResult(id, map[string]any{
+				"codexHome":      "/tmp/codex",
+				"platformFamily": "unix",
+				"platformOs":     "linux",
+				"userAgent":      "codex-app-server/0.156.0",
+			})
+
+		case "thread/start":
+			if !initialized {
+				sendError(id, -32600, "not initialized")
+				continue
+			}
+			var p ThreadStartParams
+			_ = json.Unmarshal(msg.Params, &p)
+			if strings.EqualFold(p.Model, "default") {
+				sendError(id, -32602, "Default sentinel must never be sent as model")
+				continue
+			}
+			threadSeq++
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id":    fmt.Sprintf("codex_thr_%d", threadSeq),
+					"cwd":   p.CWD,
+					"model": p.Model,
+				},
+			})
+
+		case "thread/resume":
+			var p ThreadResumeParams
+			_ = json.Unmarshal(msg.Params, &p)
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id":  p.ThreadID,
+					"cwd": p.CWD,
+				},
+			})
+
+		case "thread/fork":
+			var p ThreadForkParams
+			_ = json.Unmarshal(msg.Params, &p)
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id":  p.ThreadID + "_fork_" + p.LastTurnID,
+					"cwd": p.CWD,
+				},
+			})
+
+		case "thread/rollback":
+			if mode == "revert_fallback" {
+				sendError(id, -32601, "Method not found: thread/rollback")
+				continue
+			}
+			var p ThreadRollbackParams
+			_ = json.Unmarshal(msg.Params, &p)
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id": p.ThreadID,
+				},
+			})
+
+		case "thread/revert":
+			var p ThreadRevertParams
+			_ = json.Unmarshal(msg.Params, &p)
+			if p.BeforeTurnID == "" {
+				sendError(id, -32602, "missing beforeTurnId")
+				continue
+			}
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id": p.ThreadID,
+				},
+			})
+
+		case "thread/read":
+			var p map[string]any
+			_ = json.Unmarshal(msg.Params, &p)
+			sendResult(id, map[string]any{
+				"thread": map[string]any{
+					"id":  p["threadId"],
+					"cwd": cwd,
+				},
+			})
+
+		case "turn/start":
+			var p TurnStartParams
+			_ = json.Unmarshal(msg.Params, &p)
+			if strings.EqualFold(p.Model, "default") {
+				sendError(id, -32602, "Default sentinel must never be sent as model")
+				continue
+			}
+			turnSeq++
+			nativeTurnID := fmt.Sprintf("codex_turn_%d", turnSeq)
+
+			switch mode {
+			case "stream_tools_plan":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				// Reasoning
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_r1", "type": "reasoning"},
+				})
+				sendNotif("item/reasoning/textDelta", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_r1", "delta": "Checking files...",
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_r1", "type": "reasoning", "summary": []string{"Checking files..."}},
+				})
+				// Command execution with output delta
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_cmd1", "type": "commandExecution", "command": "go test ./...", "status": "inProgress"},
+				})
+				sendNotif("item/commandExecution/outputDelta", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_cmd1", "delta": "PASS\n",
+				})
+				exitZero := 0
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_cmd1", "type": "commandExecution", "command": "go test ./...", "status": "completed", "aggregatedOutput": "PASS\n", "exitCode": exitZero},
+				})
+				// File change item
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{
+						"id": "itm_fc1", "type": "fileChange", "status": "completed",
+						"changes": []map[string]any{
+							{"path": "hello.txt", "kind": map[string]any{"type": "add"}, "diff": "hello world\n"},
+						},
+					},
+				})
+				// Todo plan update
+				sendNotif("turn/plan/updated", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"explanation": "Work plan",
+					"plan": []map[string]any{
+						{"step": "Run tests", "status": "completed"},
+						{"step": "Summarize", "status": "inProgress"},
+					},
+				})
+				// Assistant message streaming
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_msg1", "type": "agentMessage", "text": ""},
+				})
+				sendNotif("item/agentMessage/delta", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_msg1", "delta": "All tests ",
+				})
+				sendNotif("item/agentMessage/delta", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_msg1", "delta": "passed!",
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_msg1", "type": "agentMessage", "text": "All tests passed!"},
+				})
+				// Token usage
+				sendNotif("thread/tokenUsage/updated", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"tokenUsage": map[string]any{
+						"modelContextWindow": 200000,
+						"last": map[string]any{
+							"totalTokens":           320,
+							"inputTokens":           200,
+							"cachedInputTokens":     50,
+							"outputTokens":          120,
+							"reasoningOutputTokens": 30,
+						},
+					},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "approvals_and_questions":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+
+				// Server-initiated command approval request (string RPC ID)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_cmd_1",
+					"method":  "item/commandExecution/requestApproval",
+					"params": map[string]any{
+						"threadId": p.ThreadID,
+						"turnId":   nativeTurnID,
+						"itemId":   "itm_cmd_req",
+						"command":  "git status",
+						"cwd":      p.CWD,
+						"reason":   "Inspect git status",
+					},
+				})
+				r1 := readMsg()
+				if r1 == nil || !r1.IsResponse() || r1.ID.Key() != "srv_cmd_1" {
+					fmt.Fprintf(os.Stderr, "unexpected command approval reply: %+v\n", r1)
+					os.Exit(1)
+				}
+				var dec1 map[string]any
+				_ = json.Unmarshal(r1.Result, &dec1)
+				if dec1["decision"] != "accept" {
+					fmt.Fprintf(os.Stderr, "expected accept decision, got %+v\n", dec1)
+					os.Exit(1)
+				}
+
+				// Server-initiated fileChange approval request (integer RPC ID) -> declined
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      77,
+					"method":  "item/fileChange/requestApproval",
+					"params": map[string]any{
+						"threadId":  p.ThreadID,
+						"turnId":    nativeTurnID,
+						"itemId":    "itm_fc_req",
+						"grantRoot": "/etc",
+						"reason":    "Write outside workspace",
+					},
+				})
+				r2 := readMsg()
+				if r2 == nil || !r2.IsResponse() || r2.ID.Key() != "77" {
+					fmt.Fprintf(os.Stderr, "unexpected fileChange approval reply: %+v\n", r2)
+					os.Exit(1)
+				}
+				var dec2 map[string]any
+				_ = json.Unmarshal(r2.Result, &dec2)
+				if dec2["decision"] != "decline" {
+					fmt.Fprintf(os.Stderr, "expected decline decision, got %+v\n", dec2)
+					os.Exit(1)
+				}
+
+				// Server-initiated user input question
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_q_1",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId":   p.ThreadID,
+						"turnId":     nativeTurnID,
+						"itemId":     "itm_q_1",
+						"isBlocking": true,
+						"questions": []map[string]any{
+							{
+								"id":       "target_env",
+								"header":   "Environment",
+								"question": "Which environment?",
+								"options":  []map[string]any{{"label": "staging", "description": "Staging cluster"}},
+							},
+						},
+					},
+				})
+				r3 := readMsg()
+				if r3 == nil || !r3.IsResponse() || r3.ID.Key() != "srv_q_1" {
+					fmt.Fprintf(os.Stderr, "unexpected user input reply: %+v\n", r3)
+					os.Exit(1)
+				}
+				var ansResp ToolRequestUserInputResponse
+				_ = json.Unmarshal(r3.Result, &ansResp)
+				if len(ansResp.Answers["target_env"].Answers) != 1 || ansResp.Answers["target_env"].Answers[0] != "staging" {
+					fmt.Fprintf(os.Stderr, "unexpected answers: %+v\n", ansResp)
+					os.Exit(1)
+				}
+
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "early_interrupt":
+				// Return startedAt=null so client MUST wait for turn/started before sending turn/interrupt!
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nil},
+				})
+				time.Sleep(80 * time.Millisecond)
+				nowSec := time.Now().Unix()
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				intReq := readMsg()
+				if intReq == nil || intReq.Method != "turn/interrupt" {
+					fmt.Fprintf(os.Stderr, "expected turn/interrupt after turn/started, got %+v\n", intReq)
+					os.Exit(1)
+				}
+				sendResult(*intReq.ID, map[string]any{})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "interrupted"},
+				})
+
+			case "steer":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				steerReq := readMsg()
+				if steerReq == nil || steerReq.Method != "turn/steer" {
+					fmt.Fprintf(os.Stderr, "expected turn/steer, got %+v\n", steerReq)
+					os.Exit(1)
+				}
+				var sp TurnSteerParams
+				_ = json.Unmarshal(steerReq.Params, &sp)
+				if sp.ExpectedTurnID != nativeTurnID {
+					sendError(*steerReq.ID, -32602, "expectedTurnId mismatch")
+					os.Exit(1)
+				}
+				sendResult(*steerReq.ID, map[string]any{"turnId": nativeTurnID})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_s1", "type": "agentMessage", "text": "Steered: " + sp.Input[0].Text},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "crash_mid_turn":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_cmd_crash", "type": "commandExecution", "command": "make build", "status": "inProgress"},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_crash_req",
+					"method":  "item/commandExecution/requestApproval",
+					"params": map[string]any{
+						"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_cmd_crash", "command": "make build",
+					},
+				})
+				time.Sleep(40 * time.Millisecond)
+				fmt.Fprintln(os.Stderr, "panic: codex app-server crashed")
+				os.Exit(2)
+
+			case "usage_limit":
+				nowSec := time.Now().Unix()
+				resetAt := time.Now().UTC().Add(45 * time.Minute).Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("account/rateLimits/updated", map[string]any{
+					"rateLimits": map[string]any{
+						"limitId": "codex",
+						"primary": map[string]any{"usedPercent": 100, "resetsAt": resetAt},
+					},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn": map[string]any{
+						"id":     nativeTurnID,
+						"status": "failed",
+						"error": map[string]any{
+							"message":        "Usage limit exceeded.",
+							"codexErrorInfo": "usageLimitExceeded",
+						},
+					},
+				})
+
+			case "echo_cwd":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_cwd", "type": "agentMessage", "text": fmt.Sprintf("cwd=%s model=%s", p.CWD, p.Model)},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+			}
+		}
+	}
+}
+
+func newFakeCodexAdapter(t *testing.T, mode string) *Adapter {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	env := append(os.Environ(),
+		"GO_WANT_CODEX_HELPER=1",
+		"XOCODE_CODEX_FAKE_MODE="+mode,
+	)
+	return NewAdapter(Config{
+		Binary:        exe,
+		Args:          []string{"-test.run=TestHelperProcess", "--", "app-server"},
+		ExtraArgs:     nil,
+		Env:           env,
+		FlushInterval: 10 * time.Millisecond,
+	})
+}
+
+func makeCodexTurnInput(threadID domain.ThreadID, pt domain.ProviderThread, text string, policy provider.RuntimePolicy, model string) provider.StartTurnInput {
+	return provider.StartTurnInput{
+		ThreadID:            threadID,
+		RunID:               domain.NewRunID(),
+		RunOrdinal:          1,
+		ProviderTurnOrdinal: 1,
+		AttemptID:           domain.NewRunAttemptID(),
+		RootNodeID:          domain.NewNodeID(),
+		ProviderThread:      pt,
+		Message: provider.TurnMessage{
+			MessageID:      domain.NewMessageID(),
+			Text:           text,
+			CreatedBy:      domain.ActorUser,
+			CreationSource: domain.CreationSourceCLI,
+		},
+		ModelSelection: domain.ModelSelection{
+			InstanceID: domain.DefaultInstanceIDForDriver(domain.DriverCodex),
+			Model:      model,
+		},
+		RuntimePolicy: policy,
+	}
+}
+
+func TestProbePassive(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	adapter := NewAdapter(Config{
+		Binary:    exe,
+		ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+		Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1"),
+	})
+	res := adapter.Probe(context.Background())
+	if !res.Installed || !res.Available || res.Version != "codex-cli 0.156.0" {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+	if !res.Capabilities.Threads.CanRollbackThread || !res.Capabilities.Threads.CanForkThread {
+		t.Fatalf("expected Codex capabilities to advertise rollback and fork")
+	}
+
+	missing := NewAdapter(Config{Binary: "xocode-nonexistent-codex-binary-xyz"})
+	mres := missing.Probe(context.Background())
+	if mres.Installed || mres.Available {
+		t.Fatalf("expected unavailable probe for missing binary, got %+v", mres)
+	}
+}
+
+func TestStreamToolsPlanAndTokens(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "stream_tools_plan")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             t.TempDir(),
+	}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if pt.NativeThreadRef == nil || pt.NativeThreadRef.NativeID != "codex_thr_1" {
+		t.Fatalf("unexpected native thread ref: %+v", pt.NativeThreadRef)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "run tests", policy, "gpt-5.3-codex")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var (
+		gotReasoning string
+		gotCmdDelta  string
+		gotCmdDone   bool
+		gotFileDiff  string
+		gotPlanSteps int
+		gotText      string
+		gotTokens    *domain.TokenUsage
+		termEv       *provider.ProviderEvent
+	)
+	timeout := time.After(5 * time.Second)
+loop:
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				break loop
+			}
+			switch ev.Type {
+			case provider.EventCommandOutputDelta:
+				gotCmdDelta += ev.Delta
+			case provider.EventPlanUpdated:
+				if ev.Plan != nil && ev.Plan.Kind == domain.PlanKindTodoList {
+					gotPlanSteps = len(ev.Plan.Steps)
+				}
+			case provider.EventTokenUsageUpdated:
+				gotTokens = ev.TokenUsage
+			case provider.EventTurnItemUpdated:
+				if ev.TurnItem != nil {
+					switch ev.TurnItem.Type {
+					case domain.TurnItemReasoning:
+						if !ev.TurnItem.Streaming {
+							gotReasoning = ev.TurnItem.Text
+						}
+					case domain.TurnItemCommandExecution:
+						if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+							gotCmdDone = true
+						}
+					case domain.TurnItemFileChange:
+						gotFileDiff = ev.TurnItem.DiffStr
+					case domain.TurnItemAssistantMessage:
+						if !ev.TurnItem.Streaming {
+							gotText = ev.TurnItem.Text
+						}
+					}
+				}
+			case provider.EventTurnTerminal:
+				cp := ev
+				termEv = &cp
+				break loop
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for codex turn completion")
+		}
+	}
+
+	if gotReasoning != "Checking files..." {
+		t.Fatalf("unexpected reasoning: %q", gotReasoning)
+	}
+	if gotCmdDelta != "PASS\n" || !gotCmdDone {
+		t.Fatalf("unexpected command execution: delta=%q done=%v", gotCmdDelta, gotCmdDone)
+	}
+	if !strings.Contains(gotFileDiff, "+hello world") {
+		t.Fatalf("expected unified patch diff, got %q", gotFileDiff)
+	}
+	if gotPlanSteps != 2 {
+		t.Fatalf("expected 2 plan steps, got %d", gotPlanSteps)
+	}
+	if gotText != "All tests passed!" {
+		t.Fatalf("unexpected assistant text: %q", gotText)
+	}
+	if gotTokens == nil || gotTokens.UsedTokens != 320 || gotTokens.MaxTokens == nil || *gotTokens.MaxTokens != 200000 {
+		t.Fatalf("unexpected token usage: %+v", gotTokens)
+	}
+	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
+		t.Fatalf("expected completed terminal event, got %+v", termEv)
+	}
+}
+
+func TestApprovalsAndUserInput(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "approvals_and_questions")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "do work", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var gotCmd, gotFile, gotQuestion bool
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed early")
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				req := ev.RuntimeRequest
+				switch req.Kind {
+				case domain.RequestKindCommand:
+					gotCmd = true
+					d := domain.ApprovalAccept
+					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &d}); err != nil {
+						t.Fatalf("respond cmd approval: %v", err)
+					}
+				case domain.RequestKindFileChange:
+					gotFile = true
+					d := domain.ApprovalDecline
+					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &d}); err != nil {
+						t.Fatalf("respond file approval: %v", err)
+					}
+				case domain.RequestKindUserInput:
+					gotQuestion = true
+					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+						RequestID: req.ID,
+						Answers:   domain.UserInputAnswers{"target_env": "staging"},
+					}); err != nil {
+						t.Fatalf("respond question: %v", err)
+					}
+				}
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if !gotCmd || !gotFile || !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {
+					t.Fatalf("unexpected result: cmd=%v file=%v q=%v status=%v", gotCmd, gotFile, gotQuestion, ev.TerminalStatus)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for approvals and questions")
+		}
+	}
+}
+
+func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "early_interrupt")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "queued turn", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	// Immediately interrupt before the 80ms delayed turn/started arrives!
+	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before terminal")
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if ev.TerminalStatus != domain.RunStatusInterrupted {
+					t.Fatalf("expected interrupted terminal status, got %+v", ev)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for interrupted terminal")
+		}
+	}
+}
+
+func TestSteerForkAndRollback(t *testing.T) {
+	// 1) Steer + Fork + Rollback (thread/rollback)
+	adapter := newFakeCodexAdapter(t, "steer")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	in := makeCodexTurnInput(threadID, pt, "initial", policy, "")
+	if err := sess.StartTurn(ctx, in); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var turnID domain.ProviderTurnID
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventTurnStarted && ev.ProviderTurnID != nil {
+				turnID = *ev.ProviderTurnID
+				goto doSteer
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for EventTurnStarted")
+		}
+	}
+doSteer:
+	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
+		ThreadID:       threadID,
+		RunID:          in.RunID,
+		ProviderThread: pt,
+		ProviderTurnID: turnID,
+		Message:        provider.TurnMessage{Text: "also check docs"},
+	}); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+
+	var gotText string
+	var gotNativeTurnID string
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				gotText = ev.Message.Text
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if ev.ProviderTurn != nil && ev.ProviderTurn.NativeTurnRef != nil {
+					gotNativeTurnID = ev.ProviderTurn.NativeTurnRef.NativeID
+				}
+				goto testForkRollback
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for steer completion")
+		}
+	}
+
+testForkRollback:
+	if gotText != "Steered: also check docs" {
+		t.Fatalf("unexpected steered text: %q", gotText)
+	}
+	t1 := domain.ProviderTurn{
+		ID:      turnID,
+		Ordinal: 1,
+		NativeTurnRef: &domain.ProviderRef{
+			Driver:   domain.DriverCodex,
+			NativeID: gotNativeTurnID,
+			Strength: domain.NativeRefStrong,
+		},
+	}
+	t2 := domain.ProviderTurn{
+		ID:      domain.NewProviderTurnID(),
+		Ordinal: 2,
+		NativeTurnRef: &domain.ProviderRef{
+			Driver:   domain.DriverCodex,
+			NativeID: "codex_turn_2",
+			Strength: domain.NativeRefStrong,
+		},
+	}
+	forked, err := sess.ForkThread(ctx, provider.ForkThreadInput{
+		SourceProviderThread: pt,
+		SourceProviderTurns:  []domain.ProviderTurn{t1, t2},
+		ProviderTurnID:       &turnID,
+		TargetThreadID:       domain.NewThreadID(),
+	})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	if forked.NativeThreadRef == nil || forked.NativeThreadRef.NativeID != "codex_thr_1_fork_"+gotNativeTurnID {
+		t.Fatalf("unexpected forked native ref: %+v", forked.NativeThreadRef)
+	}
+
+	snap, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread:      pt,
+		ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
+		Target: provider.RollbackTarget{
+			Type:         "provider_turn",
+			ProviderTurn: &t1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RollbackThread: %v", err)
+	}
+	if snap.ProviderThread.NativeConversationHeadRef == nil || snap.ProviderThread.NativeConversationHeadRef.NativeID != gotNativeTurnID {
+		t.Fatalf("unexpected rollback head ref: %+v", snap.ProviderThread.NativeConversationHeadRef)
+	}
+
+	// 2) Test automatic thread/revert fallback when app-server returns -32601 for thread/rollback.
+	fallbackAdapter := newFakeCodexAdapter(t, "revert_fallback")
+	fsess, err := fallbackAdapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession fallback: %v", err)
+	}
+	defer fsess.Close(ctx)
+	fpt, err := fsess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread fallback: %v", err)
+	}
+	if _, err := fsess.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread:      fpt,
+		ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
+		Target: provider.RollbackTarget{
+			Type:         "provider_turn",
+			ProviderTurn: &t1,
+		},
+	}); err != nil {
+		t.Fatalf("RollbackThread revert fallback failed: %v", err)
+	}
+}
+
+func TestProcessCrashSettlementAndEventsClosed(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "crash_mid_turn")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "crash", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var (
+		events           []provider.ProviderEvent
+		toolSettledFail  bool
+		reqExpired       bool
+		terminalIdx      = -1
+		sessionExitedIdx = -1
+	)
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				goto verify
+			}
+			idx := len(events)
+			events = append(events, ev)
+			if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil &&
+				ev.TurnItem.Type == domain.TurnItemCommandExecution && ev.TurnItem.Status == domain.TurnItemStatusFailed {
+				toolSettledFail = true
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil &&
+				ev.RuntimeRequest.Status == domain.RuntimeRequestExpired {
+				reqExpired = true
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				terminalIdx = idx
+			}
+			if ev.Type == provider.EventSessionExited {
+				sessionExitedIdx = idx
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for Events() to close on subprocess crash")
+		}
+	}
+
+verify:
+	if !toolSettledFail {
+		t.Fatal("expected open command execution settled as failed on crash")
+	}
+	if !reqExpired {
+		t.Fatal("expected pending runtime request settled as expired on crash")
+	}
+	if terminalIdx < 0 || sessionExitedIdx < 0 || terminalIdx >= sessionExitedIdx {
+		t.Fatalf("expected EventTurnTerminal (%d) before EventSessionExited (%d)", terminalIdx, sessionExitedIdx)
+	}
+	if events[terminalIdx].TerminalStatus != domain.RunStatusFailed || events[terminalIdx].ThreadDisposition != provider.ThreadDispositionBroken {
+		t.Fatalf("unexpected crash terminal event: %+v", events[terminalIdx])
+	}
+	if events[terminalIdx].Failure == nil || !strings.Contains(events[terminalIdx].Failure.Message, "codex app-server crashed") {
+		t.Fatalf("expected stderr diagnostic in crash failure, got %+v", events[terminalIdx].Failure)
+	}
+}
+
+func TestUsageLimitClassification(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "usage_limit")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "limit", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before terminal")
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if ev.TerminalStatus != domain.RunStatusFailed || ev.Failure == nil {
+					t.Fatalf("expected failed terminal with Failure, got %+v", ev)
+				}
+				if ev.Failure.Class != domain.FailureClassUsageLimit {
+					t.Fatalf("expected FailureClassUsageLimit, got %q", ev.Failure.Class)
+				}
+				if ev.Failure.ResetAt == nil {
+					t.Fatal("expected ResetAt populated from account/rateLimits/updated")
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for usage_limit terminal")
+		}
+	}
+}
+
+func TestDefaultSentinelSymlinkCWDAndWireReplay(t *testing.T) {
+	if got := NormalizeModel("Default"); got != "" {
+		t.Fatalf("NormalizeModel(Default) = %q, want empty", got)
+	}
+
+	realDir := t.TempDir()
+	realCanonical, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "codex-ws")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	adapter := newFakeCodexAdapter(t, "echo_cwd")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: linkDir}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:       threadID,
+		ModelSelection: domain.ModelSelection{Model: "Default"},
+		RuntimePolicy:  policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:       threadID,
+		ModelSelection: domain.ModelSelection{Model: "Default"},
+		RuntimePolicy:  policy,
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "echo", policy, "Default")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var gotText string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			gotText = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	if gotText != fmt.Sprintf("cwd=%s model=", realCanonical) {
+		t.Fatalf("unexpected canonical cwd / stripped model: %q", gotText)
+	}
+
+	// Prose reset timestamp parsing replay test (proxy stripped rate-limit snapshot).
+	failedAt := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	classified := ClassifyTurnError(&TurnErrorPayload{
+		Message:        "You have reached your usage limit. Try again at 3:37 PM.",
+		CodexErrorInfo: json.RawMessage(`"usageLimitExceeded"`),
+	}, failedAt, nil)
+	if classified.Class != "usage_limit" || classified.ResetAt == nil {
+		t.Fatalf("expected usage_limit with parsed prose ResetAt, got %+v", classified)
+	}
+}

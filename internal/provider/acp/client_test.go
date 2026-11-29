@@ -1,0 +1,887 @@
+package acp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// TestHelperProcess runs a deterministic fake ACP JSON-RPC 2.0 stdio agent subprocess
+// controlled by GO_WANT_ACP_HELPER=1 and ACP_HELPER_SCENARIO.
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
+		return
+	}
+	scenario := os.Getenv("ACP_HELPER_SCENARIO")
+	runFakeACPAgent(scenario)
+	os.Exit(0)
+}
+
+func spawnFakeACPClient(t *testing.T, scenario string, opts ClientOptions) *Client {
+	t.Helper()
+	ctx := context.Background()
+	tr, err := SpawnTransport(ctx, ProcessSpec{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperProcess$"},
+		Env: map[string]string{
+			"GO_WANT_ACP_HELPER":  "1",
+			"ACP_HELPER_SCENARIO": scenario,
+		},
+	})
+	if err != nil {
+		t.Fatalf("spawn fake ACP helper: %v", err)
+	}
+	client := NewClient(tr, opts)
+	client.Start()
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestACPClientHandshakeAndCapabilities(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{})
+	resp, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if resp.ProtocolGeneration != 1 {
+		t.Fatalf("expected protocol generation 1, got %d", resp.ProtocolGeneration)
+	}
+	if resp.AgentInfo == nil || resp.AgentInfo.Name != "fake-acp-agent" {
+		t.Fatalf("unexpected agentInfo: %+v", resp.AgentInfo)
+	}
+	if !client.CanLoadSession() {
+		t.Fatalf("expected CanLoadSession=true from advertised agentCapabilities")
+	}
+	if client.CanForkSession() {
+		t.Fatalf("expected CanForkSession=false when fork not advertised")
+	}
+	if resp.AgentCapabilities.PromptCapabilities == nil || !resp.AgentCapabilities.PromptCapabilities.Image {
+		t.Fatalf("expected promptCapabilities.image=true, got %+v", resp.AgentCapabilities.PromptCapabilities)
+	}
+
+	// ForkSession must refuse honestly when not advertised.
+	if _, err := client.ForkSession(ctx, "sess-1", t.TempDir(), nil); err == nil {
+		t.Fatalf("expected ForkSession to fail when unadvertised")
+	}
+}
+
+func TestACPClientV2InitializeAndNoLoadSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "v2_minimal", ClientOptions{})
+	resp, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize v2 failed: %v", err)
+	}
+	if resp.ProtocolGeneration != 2 {
+		t.Fatalf("expected protocol generation 2, got %d", resp.ProtocolGeneration)
+	}
+	if client.CanLoadSession() {
+		t.Fatalf("expected CanLoadSession=false when session capabilities omitted")
+	}
+	if _, err := client.LoadSession(ctx, "sess-1", t.TempDir(), nil); err == nil {
+		t.Fatalf("expected LoadSession to fail honestly when unadvertised")
+	}
+}
+
+func TestACPClientLazyConfigModeAndModel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	// Unoffered mode must NOT fail (lazy config advertisement).
+	applied, err := client.SetMode(ctx, sess.SessionID, "nonexistent-mode")
+	if err != nil {
+		t.Fatalf("SetMode on unoffered mode must not fail: %v", err)
+	}
+	if applied {
+		t.Fatalf("expected applied=false for unoffered mode")
+	}
+
+	// Offered mode applies cleanly.
+	applied, err = client.SetMode(ctx, sess.SessionID, "plan")
+	if err != nil {
+		t.Fatalf("SetMode(plan): %v", err)
+	}
+	if !applied {
+		t.Fatalf("expected applied=true for offered mode 'plan'")
+	}
+
+	// "Default" sentinel must NEVER be sent to provider.
+	applied, err = client.SetModel(ctx, sess.SessionID, DefaultModelSentinel)
+	if err != nil || applied {
+		t.Fatalf("SetModel(Default) must be skipped cleanly: applied=%v err=%v", applied, err)
+	}
+
+	// Unoffered model must NOT fail.
+	applied, err = client.SetModel(ctx, sess.SessionID, "unknown-model-xyz")
+	if err != nil || applied {
+		t.Fatalf("SetModel(unknown) must be skipped cleanly: applied=%v err=%v", applied, err)
+	}
+
+	// Offered model applies cleanly.
+	applied, err = client.SetModel(ctx, sess.SessionID, "model-fast")
+	if err != nil || !applied {
+		t.Fatalf("SetModel(model-fast) expected applied=true, got applied=%v err=%v", applied, err)
+	}
+}
+
+func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		updates []*SessionUpdateEnvelope
+		toolMap = make(map[string]*ToolCallState)
+		textBuf strings.Builder
+		thought strings.Builder
+		gotPlan bool
+		gotCmds bool
+		gotMode string
+	)
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
+			mu.Lock()
+			defer mu.Unlock()
+			updates = append(updates, u)
+			switch u.SessionUpdate {
+			case "agent_message_chunk":
+				if u.Content != nil {
+					textBuf.WriteString(u.Content.DisplayText())
+				}
+			case "agent_thought_chunk":
+				if u.Content != nil {
+					thought.WriteString(u.Content.DisplayText())
+				}
+			case "tool_call", "tool_call_update":
+				toolMap[u.ToolCallID] = MergeToolCallUpdate(toolMap[u.ToolCallID], u)
+			case "plan":
+				gotPlan = len(u.Entries) == 2
+			case "available_commands_update":
+				gotCmds = len(u.AvailableCommands) > 0
+			case "current_mode_update":
+				gotMode = u.CurrentModeID
+			}
+		},
+	})
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	// LoadSession should succeed since fake agent advertises loadSession=true.
+	if _, err := client.LoadSession(ctx, sess.SessionID, t.TempDir(), nil); err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+
+	resp, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "stream_all"}})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if resp.StopReason != StopReasonEndTurn {
+		t.Fatalf("expected stopReason end_turn, got %q", resp.StopReason)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if textBuf.String() != "Hello from ACP!" {
+		t.Fatalf("unexpected streamed text: %q", textBuf.String())
+	}
+	if thought.String() != "Thinking step 1. Step 2." {
+		t.Fatalf("unexpected thought text: %q", thought.String())
+	}
+	tc := toolMap["tc-1"]
+	if tc == nil || tc.Status != "completed" || !strings.Contains(tc.Output, "ok") {
+		t.Fatalf("unexpected merged tool call state: %+v", tc)
+	}
+	if !gotPlan {
+		t.Fatalf("expected plan notification")
+	}
+	if !gotCmds {
+		t.Fatalf("expected available_commands_update notification")
+	}
+	if gotMode != "code" {
+		t.Fatalf("expected current_mode_update 'code', got %q", gotMode)
+	}
+}
+
+func TestACPClientPermissionApproveAndDecline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Test 1: Approve passing native optionId through unchanged.
+	var (
+		receivedOptions []PermissionOption
+		approvedMsg     strings.Builder
+	)
+	client := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
+			receivedOptions = req.Options
+			return ResolvePermissionDecision(req, "native_allow_once_42", false), nil
+		},
+		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
+			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
+				approvedMsg.WriteString(u.Content.Text)
+			}
+		},
+	})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	resp, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "ask_permission"}})
+	if err != nil {
+		t.Fatalf("Prompt(ask_permission): %v", err)
+	}
+	if resp.StopReason != StopReasonEndTurn {
+		t.Fatalf("expected end_turn, got %q", resp.StopReason)
+	}
+	if len(receivedOptions) != 2 || receivedOptions[0].OptionID != "native_allow_once_42" {
+		t.Fatalf("expected native optionIds preserved, got %+v", receivedOptions)
+	}
+	if !strings.Contains(approvedMsg.String(), "approved:native_allow_once_42") {
+		t.Fatalf("expected agent to echo native optionId, got %q", approvedMsg.String())
+	}
+
+	// Test 2: Decline when agent only offers allow options (must still allow decline via cancelled).
+	var declinedMsg strings.Builder
+	client2 := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
+			return ResolvePermissionDecision(req, "", true), nil
+		},
+		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
+			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
+				declinedMsg.WriteString(u.Content.Text)
+			}
+		},
+	})
+	if _, err := client2.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize 2: %v", err)
+	}
+	sess2, err := client2.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession 2: %v", err)
+	}
+	if _, err := client2.Prompt(ctx, sess2.SessionID, []ContentBlock{{Type: "text", Text: "ask_permission_no_reject"}}); err != nil {
+		t.Fatalf("Prompt(decline): %v", err)
+	}
+	if !strings.Contains(declinedMsg.String(), "outcome:cancelled") {
+		t.Fatalf("expected cancelled fallback on decline, got %q", declinedMsg.String())
+	}
+}
+
+func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	promptStarted := make(chan struct{}, 1)
+	client := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
+			if u.SessionUpdate == "agent_message_chunk" {
+				select {
+				case promptStarted <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	// Cancel while idle must be a no-op (gated on prompt active).
+	sent, err := client.Cancel(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("idle Cancel returned error: %v", err)
+	}
+	if sent {
+		t.Fatalf("expected Cancel to be gated (sent=false) when no prompt is active")
+	}
+
+	// Start a slow prompt, wait for it to start, then cancel.
+	type promptOut struct {
+		resp *PromptResponse
+		err  error
+	}
+	done := make(chan promptOut, 1)
+	go func() {
+		r, e := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "slow_wait_cancel"}})
+		done <- promptOut{r, e}
+	}()
+
+	select {
+	case <-promptStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for slow prompt to emit initial chunk")
+	}
+
+	sent, err = client.Cancel(ctx, sess.SessionID)
+	if err != nil || !sent {
+		t.Fatalf("active Cancel expected sent=true err=nil, got sent=%v err=%v", sent, err)
+	}
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("cancelled Prompt returned unexpected error: %v", res.err)
+	}
+	if res.resp.StopReason != StopReasonCancelled {
+		t.Fatalf("expected stopReason cancelled, got %q", res.resp.StopReason)
+	}
+}
+
+func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insideFile := filepath.Join(root, "hello.txt")
+	if err := os.WriteFile(insideFile, []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink pointing outside workspace must be blocked!
+	symlinkPath := filepath.Join(root, "escape_link.txt")
+	if err := os.Symlink(outsideFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	cfs := &ClientFS{RootDir: root}
+	line2 := 2
+	limit1 := 1
+	readResp, rpcErr := cfs.ReadTextFile(ReadTextFileRequest{Path: "hello.txt", Line: &line2, Limit: &limit1})
+	if rpcErr != nil || readResp.Content != "line2" {
+		t.Fatalf("ReadTextFile inside workspace failed: resp=%+v err=%v", readResp, rpcErr)
+	}
+	if _, rpcErr := cfs.ReadTextFile(ReadTextFileRequest{Path: "../secret.txt"}); rpcErr == nil {
+		t.Fatalf("expected traversal path to be rejected")
+	}
+	if _, rpcErr := cfs.ReadTextFile(ReadTextFileRequest{Path: "escape_link.txt"}); rpcErr == nil {
+		t.Fatalf("expected symlink escape to be rejected")
+	}
+
+	// Verify agent calling unadvertised fs/read_text_file and terminal/create gets -32601.
+	var reply strings.Builder
+	client := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
+			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
+				reply.WriteString(u.Content.Text)
+			}
+		},
+	})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, root, nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if _, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "probe_client_methods"}}); err != nil {
+		t.Fatalf("Prompt(probe_client_methods): %v", err)
+	}
+	got := reply.String()
+	if !strings.Contains(got, "fs:-32601") || !strings.Contains(got, "terminal:-32601") {
+		t.Fatalf("expected -32601 for unadvertised fs & terminal methods, got %q", got)
+	}
+}
+
+func TestACPClientProcessCrashTermination(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	termCh := make(chan error, 1)
+	client := spawnFakeACPClient(t, "standard", ClientOptions{
+		OnTermination: func(err error) {
+			select {
+			case termCh <- err:
+			default:
+			}
+		},
+	})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	_, err = client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "crash_now"}})
+	if err == nil {
+		t.Fatalf("expected Prompt to fail on agent process crash")
+	}
+	var exitErr *ProcessExitedError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ProcessExitedError, got %T: %v", err, err)
+	}
+	if exitErr.ExitCode != 42 {
+		t.Fatalf("expected exit code 42, got %d", exitErr.ExitCode)
+	}
+	if !strings.Contains(exitErr.Stderr, "boom-stderr") {
+		t.Fatalf("expected stderr excerpt 'boom-stderr', got %q", exitErr.Stderr)
+	}
+
+	select {
+	case terr := <-termCh:
+		if terr == nil {
+			t.Fatalf("expected non-nil termination error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected OnTermination callback to fire on crash")
+	}
+}
+
+func TestProbeBinaryPassive(t *testing.T) {
+	ctx := context.Background()
+
+	// Nonexistent binary.
+	res := ProbeBinary(ctx, "definitely-not-a-real-acp-binary-xyz-999")
+	if res.Available {
+		t.Fatalf("expected nonexistent binary to report Available=false")
+	}
+
+	// Real executable file (current test binary) — must NOT execute it.
+	res = ProbeBinary(ctx, os.Args[0])
+	if !res.Available || res.ResolvedPath == "" {
+		t.Fatalf("expected executable path to report Available=true, got %+v", res)
+	}
+
+	// Non-executable file must report Available=false.
+	tmp := filepath.Join(t.TempDir(), "not-exec")
+	if err := os.WriteFile(tmp, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = ProbeBinary(ctx, tmp)
+	if res.Available {
+		t.Fatalf("expected non-executable file to report Available=false")
+	}
+}
+
+// --- Fake ACP JSON-RPC 2.0 Agent Subprocess Implementation ---
+
+func runFakeACPAgent(scenario string) {
+	reader := bufio.NewScanner(os.Stdin)
+	reader.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var writeMu sync.Mutex
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		writeMu.Lock()
+		_, _ = os.Stdout.Write(append(b, '\n'))
+		writeMu.Unlock()
+	}
+
+	// Track responses to agent->client requests.
+	var respMu sync.Mutex
+	pendingClientReqs := make(map[string]chan RPCMessage)
+	var nextAgentReqID int64 = 100
+
+	callClient := func(method string, params any) RPCMessage {
+		respMu.Lock()
+		nextAgentReqID++
+		id := nextAgentReqID
+		idRaw, _ := json.Marshal(id)
+		key := canonicalIDKey(idRaw)
+		ch := make(chan RPCMessage, 1)
+		pendingClientReqs[key] = ch
+		respMu.Unlock()
+
+		paramsRaw, _ := json.Marshal(params)
+		send(RPCMessage{
+			JSONRPC: JSONRPCVersion,
+			ID:      idRaw,
+			Method:  method,
+			Params:  paramsRaw,
+		})
+		return <-ch
+	}
+
+	sendUpdate := func(sessionID string, update any) {
+		updRaw, _ := json.Marshal(update)
+		paramsRaw, _ := json.Marshal(SessionNotification{
+			SessionID: sessionID,
+			Update:    updRaw,
+		})
+		send(RPCMessage{
+			JSONRPC: JSONRPCVersion,
+			Method:  MethodSessionUpdate,
+			Params:  paramsRaw,
+		})
+	}
+
+	var cancelMu sync.Mutex
+	var cancelCh chan struct{}
+
+	for reader.Scan() {
+		line := strings.TrimSpace(reader.Text())
+		if line == "" {
+			continue
+		}
+		var msg RPCMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+
+		// Response to an agent->client request.
+		if msg.Method == "" && len(msg.ID) > 0 {
+			key := canonicalIDKey(msg.ID)
+			respMu.Lock()
+			ch := pendingClientReqs[key]
+			delete(pendingClientReqs, key)
+			respMu.Unlock()
+			if ch != nil {
+				ch <- msg
+			}
+			continue
+		}
+
+		// Notification from client.
+		if msg.Method == MethodSessionCancel {
+			cancelMu.Lock()
+			if cancelCh != nil {
+				select {
+				case <-cancelCh:
+				default:
+					close(cancelCh)
+				}
+			}
+			cancelMu.Unlock()
+			continue
+		}
+
+		switch msg.Method {
+		case MethodInitialize:
+			var result any
+			if scenario == "v2_minimal" {
+				result = map[string]any{
+					"protocolVersion": 2,
+					"info":            map[string]any{"name": "fake-v2", "version": "2.0.0"},
+					"capabilities":    map[string]any{},
+				}
+			} else {
+				result = map[string]any{
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "fake-acp-agent", "version": "1.0.0"},
+					"agentCapabilities": map[string]any{
+						"loadSession": true,
+						"promptCapabilities": map[string]any{
+							"image":           true,
+							"embeddedContext": true,
+						},
+						"mcpCapabilities": map[string]any{
+							"stdio": true,
+						},
+					},
+				}
+			}
+			resRaw, _ := json.Marshal(result)
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionNew:
+			res := map[string]any{
+				"sessionId": "sess-1",
+				"modes": map[string]any{
+					"currentModeId": "code",
+					"availableModes": []map[string]any{
+						{"id": "code", "name": "Code"},
+						{"id": "plan", "name": "Plan"},
+					},
+				},
+				"models": map[string]any{
+					"currentModelId": "model-default",
+					"availableModels": []map[string]any{
+						{"modelId": "model-default", "name": "Default Model"},
+						{"modelId": "model-fast", "name": "Fast Model"},
+					},
+				},
+			}
+			resRaw, _ := json.Marshal(res)
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionLoad:
+			resRaw, _ := json.Marshal(map[string]any{})
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionSetMode, MethodSessionSetModel:
+			resRaw, _ := json.Marshal(map[string]any{})
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionPrompt:
+			// Handle prompt asynchronously so we keep reading client responses and session/cancel!
+			idCopy := append(json.RawMessage(nil), msg.ID...)
+			paramsCopy := append(json.RawMessage(nil), msg.Params...)
+			go func() {
+				var req PromptRequest
+				_ = json.Unmarshal(paramsCopy, &req)
+				text := ""
+				if len(req.Prompt) > 0 {
+					text = req.Prompt[0].Text
+				}
+
+				switch text {
+				case "stream_all":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "available_commands_update",
+						"availableCommands": []map[string]any{
+							{"name": "review", "description": "Review code"},
+						},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "current_mode_update",
+						"currentModeId": "code",
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content":       map[string]any{"type": "text", "text": "Thinking step 1."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "plan",
+						"entries": []map[string]any{
+							{"content": "Inspect files", "priority": "high", "status": "completed"},
+							{"content": "Apply fix", "priority": "medium", "status": "in_progress"},
+						},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-1",
+						"title":         "Run `go test`",
+						"kind":          "execute",
+						"status":        "in_progress",
+						"rawInput":      map[string]any{"command": "go test ./..."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "tc-1",
+						"status":        "completed",
+						"content": []map[string]any{
+							{"type": "content", "content": map[string]any{"type": "text", "text": "ok all passed"}},
+						},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content":       map[string]any{"type": "text", "text": " Step 2."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "plan",
+						"entries": []map[string]any{
+							{"content": "Inspect files", "priority": "high", "status": "completed"},
+							{"content": "Apply fix", "priority": "medium", "status": "completed"},
+						},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Hello "},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "from ACP!"},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "ask_permission":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-perm",
+						"title":         "Run `rm -rf build`",
+						"kind":          "execute",
+						"status":        "pending",
+						"rawInput":      map[string]any{"command": "rm -rf build"},
+					})
+					reply := callClient(MethodSessionRequestPermission, map[string]any{
+						"sessionId": req.SessionID,
+						"toolCall": map[string]any{
+							"toolCallId": "tc-perm",
+							"title":      "Run `rm -rf build`",
+							"kind":       "execute",
+						},
+						"options": []map[string]any{
+							{"optionId": "native_allow_once_42", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "native_reject_once_99", "name": "Deny", "kind": "reject_once"},
+						},
+					})
+					var permResp RequestPermissionResponse
+					_ = json.Unmarshal(reply.Result, &permResp)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "tc-perm",
+						"status":        "completed",
+					})
+					msgText := fmt.Sprintf("approved:%s", permResp.Outcome.OptionID)
+					if permResp.Outcome.Outcome != "selected" {
+						msgText = fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome)
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": msgText},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "ask_permission_no_reject":
+					reply := callClient(MethodSessionRequestPermission, map[string]any{
+						"sessionId": req.SessionID,
+						"toolCall": map[string]any{
+							"toolCallId": "tc-perm-2",
+							"title":      "Write file",
+							"kind":       "edit",
+						},
+						"options": []map[string]any{
+							{"optionId": "allow_only_opt", "name": "Allow", "kind": "allow_once"},
+						},
+					})
+					var permResp RequestPermissionResponse
+					_ = json.Unmarshal(reply.Result, &permResp)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "slow_wait_cancel":
+					ch := make(chan struct{})
+					cancelMu.Lock()
+					cancelCh = ch
+					cancelMu.Unlock()
+
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-slow",
+						"title":         "Long running command",
+						"kind":          "execute",
+						"status":        "in_progress",
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "starting..."},
+					})
+					select {
+					case <-ch:
+						resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonCancelled})
+						send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					case <-time.After(5 * time.Second):
+						resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+						send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					}
+
+				case "probe_client_methods":
+					fsReply := callClient(MethodFSReadTextFile, map[string]any{
+						"sessionId": req.SessionID,
+						"path":      "hello.txt",
+					})
+					termReply := callClient(MethodTerminalCreate, map[string]any{
+						"sessionId": req.SessionID,
+						"command":   "echo hi",
+					})
+					fsCode, termCode := 0, 0
+					if fsReply.Error != nil {
+						fsCode = fsReply.Error.Code
+					}
+					if termReply.Error != nil {
+						termCode = termReply.Error.Code
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content": map[string]any{
+							"type": "text",
+							"text": fmt.Sprintf("fs:%d terminal:%d", fsCode, termCode),
+						},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "crash_now":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-crash",
+						"title":         "Crashing tool",
+						"kind":          "execute",
+						"status":        "in_progress",
+					})
+					_, _ = fmt.Fprintln(os.Stderr, "fatal boom-stderr")
+					os.Exit(42)
+
+				case "malformed_stdout":
+					writeMu.Lock()
+					_, _ = os.Stdout.WriteString("not-valid-json-frame\n")
+					writeMu.Unlock()
+					time.Sleep(2 * time.Second)
+
+				case "fs_roundtrip":
+					writeReply := callClient(MethodFSWriteTextFile, map[string]any{
+						"sessionId": req.SessionID,
+						"path":      "sub/out.txt",
+						"content":   "hello-fs",
+					})
+					readReply := callClient(MethodFSReadTextFile, map[string]any{
+						"sessionId": req.SessionID,
+						"path":      "sub/out.txt",
+					})
+					var rd ReadTextFileResponse
+					_ = json.Unmarshal(readReply.Result, &rd)
+					status := "ok"
+					if writeReply.Error != nil {
+						status = fmt.Sprintf("write_err:%d", writeReply.Error.Code)
+					} else if readReply.Error != nil {
+						status = fmt.Sprintf("read_err:%d", readReply.Error.Code)
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": status + ":" + rd.Content},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				default:
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+				}
+			}()
+
+		default:
+			send(RPCMessage{
+				JSONRPC: JSONRPCVersion,
+				ID:      msg.ID,
+				Error:   NewRPCError(ErrCodeMethodNotFound, "unknown method: "+msg.Method),
+			})
+		}
+	}
+}

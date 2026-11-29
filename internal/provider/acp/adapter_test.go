@@ -1,0 +1,654 @@
+package acp
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+func newTestACPAdapter(t *testing.T, scenario string) *Adapter {
+	t.Helper()
+	return NewAdapter(Config{
+		InstanceID:  "acp-test",
+		DisplayName: "Fake ACP Agent",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=^TestHelperProcess$"},
+		Env: map[string]string{
+			"GO_WANT_ACP_HELPER":  "1",
+			"ACP_HELPER_SCENARIO": scenario,
+		},
+		DefaultModel: "model-default",
+		Models:       []string{"model-default", "model-fast"},
+	})
+}
+
+func startInput(threadID domain.ThreadID, pt domain.ProviderThread, text string) provider.StartTurnInput {
+	return provider.StartTurnInput{
+		ThreadID:            threadID,
+		RunID:               domain.NewRunID(),
+		RunOrdinal:          1,
+		ProviderTurnOrdinal: 1,
+		AttemptID:           domain.NewRunAttemptID(),
+		RootNodeID:          domain.NewNodeID(),
+		ProviderThread:      pt,
+		Message: provider.TurnMessage{
+			MessageID:      domain.NewMessageID(),
+			Text:           text,
+			CreatedBy:      domain.ActorUser,
+			CreationSource: domain.CreationSourceCLI,
+		},
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "acp-test",
+			Model:      "model-default",
+		},
+	}
+}
+
+func collectEventsUntil(t *testing.T, ch <-chan provider.ProviderEvent, timeout time.Duration, stop func(provider.ProviderEvent) bool) []provider.ProviderEvent {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var collected []provider.ProviderEvent
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return collected
+			}
+			collected = append(collected, ev)
+			if stop(ev) {
+				return collected
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for expected ACP event; collected %d events", len(collected))
+		}
+	}
+}
+
+func TestAdapterProbeAndConfigConstructor(t *testing.T) {
+	ctx := context.Background()
+
+	// Construct from config.ProviderInstanceConfig (mirrors ~/.xocode/config.toml).
+	adapter := NewAdapterFromConfig("my-acp", config.ProviderInstanceConfig{
+		Driver:       domain.DriverACP,
+		DisplayName:  "My ACP",
+		Command:      os.Args[0],
+		Args:         []string{"-test.run=^TestHelperProcess$"},
+		Env:          map[string]string{"FOO": "bar"},
+		DefaultModel: "m1",
+		Models:       []string{"m1", "m2"},
+	})
+	if adapter.InstanceID() != "my-acp" || adapter.Driver() != domain.DriverACP || adapter.DisplayName() != "My ACP" {
+		t.Fatalf("unexpected adapter metadata: id=%s driver=%s name=%s", adapter.InstanceID(), adapter.Driver(), adapter.DisplayName())
+	}
+
+	probe := adapter.Probe(ctx)
+	if !probe.Installed || !probe.Available || probe.ExecutablePath == "" {
+		t.Fatalf("expected passive Probe available=true, got %+v", probe)
+	}
+	if len(probe.Models) != 2 {
+		t.Fatalf("expected 2 configured models in probe, got %+v", probe.Models)
+	}
+	// Honest capability assertions: no rollback, no active steering, only approval-required mode.
+	if probe.Capabilities.Checkpointing.ProviderCanRollbackConversation || probe.Capabilities.Threads.CanRollbackThread {
+		t.Fatalf("ACP must not claim rollback capability")
+	}
+	if probe.Capabilities.Turns.SupportsActiveSteering {
+		t.Fatalf("ACP must not claim active steering")
+	}
+	if !probe.Capabilities.SupportsRuntimeMode(domain.RuntimeModeApprovalRequired) ||
+		probe.Capabilities.SupportsRuntimeMode(domain.RuntimeModeFullAccess) {
+		t.Fatalf("ACP must only advertise approval-required mode honestly, got %+v", probe.Capabilities.RuntimePolicy.SupportedRuntimeModes)
+	}
+
+	// Missing binary probe.
+	missing := NewAdapter(Config{InstanceID: "missing-acp", Command: "nonexistent-acp-cli-binary-12345"})
+	missProbe := missing.Probe(ctx)
+	if missProbe.Installed || missProbe.Available || missProbe.Error == "" {
+		t.Fatalf("expected missing binary probe to fail passively, got %+v", missProbe)
+	}
+}
+
+func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Standard agent advertises loadSession=true, mcpCapabilities.stdio=true, no fork.
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID: threadID,
+		RuntimePolicy: provider.RuntimePolicy{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+			Cwd:             t.TempDir(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	caps := sess.ProviderSession().Capabilities
+	if !caps.Turns.SupportsNativeResume {
+		t.Fatalf("expected negotiated SupportsNativeResume=true when loadSession advertised")
+	}
+	if !caps.Tools.SupportsMCPTools {
+		t.Fatalf("expected negotiated SupportsMCPTools=true when mcpCapabilities.stdio advertised")
+	}
+	if caps.Threads.CanForkThread {
+		t.Fatalf("expected negotiated CanForkThread=false when fork not advertised")
+	}
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID: threadID,
+		RuntimePolicy: provider.RuntimePolicy{
+			Cwd: t.TempDir(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	// Refusal checks: Rollback, Fork (unadvertised), Steer, ReadThreadSnapshot.
+	if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
+		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
+	}
+	if _, err := sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: pt, TargetThreadID: domain.NewThreadID()}); !errors.Is(err, provider.ErrForkUnsupported) {
+		t.Fatalf("expected ErrForkUnsupported, got %v", err)
+	}
+	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{ProviderThread: pt}); !errors.Is(err, provider.ErrSteerUnsupported) {
+		t.Fatalf("expected ErrSteerUnsupported, got %v", err)
+	}
+	if _, err := sess.ReadThreadSnapshot(ctx, pt); !errors.Is(err, provider.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from ReadThreadSnapshot, got %v", err)
+	}
+
+	// Minimal v2 agent does NOT advertise loadSession -> ResumeThread refuses honestly.
+	minAdapter := newTestACPAdapter(t, "v2_minimal")
+	minSess, err := minAdapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession v2_minimal: %v", err)
+	}
+	defer func() { _ = minSess.Close(context.Background()) }()
+	if minSess.ProviderSession().Capabilities.Turns.SupportsNativeResume {
+		t.Fatalf("expected SupportsNativeResume=false on minimal v2 agent")
+	}
+	if _, err := minSess.ResumeThread(ctx, provider.ResumeThreadInput{
+		ProviderThread: domain.ProviderThread{
+			ID:              domain.NewProviderThreadID(),
+			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverACP, NativeID: "other-sess", Strength: domain.NativeRefStrong},
+		},
+	}); !errors.Is(err, provider.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported when loadSession unadvertised, got %v", err)
+	}
+}
+
+func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "stream_all")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+
+	var (
+		gotStarted        bool
+		textDeltas        strings.Builder
+		thoughtDeltas     strings.Builder
+		gotFinalMsg       bool
+		finalMsgText      string
+		gotToolDone       bool
+		gotPlan           bool
+		gotThreadMeta     bool
+		gotTerminal       bool
+		reasoningOrdinals []int
+		planOrdinals      []int
+	)
+	for _, ev := range events {
+		switch ev.Type {
+		case provider.EventTurnStarted:
+			gotStarted = true
+		case provider.EventTextDelta:
+			textDeltas.WriteString(ev.Delta)
+		case provider.EventReasoningDelta:
+			thoughtDeltas.WriteString(ev.Delta)
+		case provider.EventMessageUpdated:
+			if ev.Message != nil && !ev.Message.Streaming {
+				gotFinalMsg = true
+				finalMsgText = ev.Message.Text
+			}
+		case provider.EventTurnItemUpdated:
+			if ev.TurnItem != nil {
+				switch ev.TurnItem.Type {
+				case domain.TurnItemCommandExecution:
+					if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+						gotToolDone = strings.Contains(ev.TurnItem.Output, "ok all passed")
+					}
+				case domain.TurnItemReasoning:
+					reasoningOrdinals = append(reasoningOrdinals, ev.TurnItem.Ordinal)
+				case domain.TurnItemTodoList:
+					planOrdinals = append(planOrdinals, ev.TurnItem.Ordinal)
+				}
+			}
+		case provider.EventPlanUpdated:
+			if ev.Plan != nil && ev.Plan.Kind == domain.PlanKindTodoList && len(ev.Plan.Steps) == 2 {
+				gotPlan = true
+			}
+		case provider.EventThreadUpdated:
+			if ev.ProviderThread != nil && ev.ProviderThread.Metadata != nil {
+				if _, ok := ev.ProviderThread.Metadata["availableCommands"]; ok {
+					gotThreadMeta = true
+				}
+			}
+		case provider.EventTurnTerminal:
+			if ev.TerminalStatus == domain.RunStatusCompleted && ev.ThreadDisposition == provider.ThreadDispositionReusable {
+				gotTerminal = true
+			}
+		}
+	}
+
+	if !gotStarted || !gotTerminal {
+		t.Fatalf("expected turn started (%v) and terminal completed (%v)", gotStarted, gotTerminal)
+	}
+	if textDeltas.String() != "Hello from ACP!" || !gotFinalMsg || finalMsgText != "Hello from ACP!" {
+		t.Fatalf("unexpected assistant streaming: deltas=%q final=%q (%v)", textDeltas.String(), finalMsgText, gotFinalMsg)
+	}
+	if thoughtDeltas.String() != "Thinking step 1. Step 2." {
+		t.Fatalf("unexpected reasoning deltas: %q", thoughtDeltas.String())
+	}
+	if len(reasoningOrdinals) < 3 || reasoningOrdinals[0] == 0 {
+		t.Fatalf("expected >=3 reasoning item updates (2 chunks + settlement) with non-zero ordinal, got %v", reasoningOrdinals)
+	}
+	for _, ord := range reasoningOrdinals {
+		if ord != reasoningOrdinals[0] {
+			t.Fatalf("reasoning item ordinal drifted across updates/settlement: %v", reasoningOrdinals)
+		}
+	}
+	if len(planOrdinals) < 2 || planOrdinals[0] == 0 {
+		t.Fatalf("expected >=2 plan item updates with non-zero ordinal, got %v", planOrdinals)
+	}
+	for _, ord := range planOrdinals {
+		if ord != planOrdinals[0] {
+			t.Fatalf("plan item ordinal drifted across updates: %v", planOrdinals)
+		}
+	}
+	if !gotToolDone {
+		t.Fatalf("expected completed command tool item with output")
+	}
+	if !gotPlan {
+		t.Fatalf("expected plan artifact with 2 steps")
+	}
+	if !gotThreadMeta {
+		t.Fatalf("expected thread metadata update with availableCommands")
+	}
+}
+
+func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	// 1. Approve via standard ApprovalAccept -> must pass native_allow_once_42 through unchanged!
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission")); err != nil {
+		t.Fatalf("StartTurn(ask_permission): %v", err)
+	}
+
+	var permReq *domain.RuntimeRequest
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			permReq = ev.RuntimeRequest
+			return true
+		}
+		return false
+	})
+	if permReq == nil || permReq.Kind != domain.RequestKindCommand {
+		t.Fatalf("expected pending command approval request, got %+v", permReq)
+	}
+	dec := domain.ApprovalAccept
+	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+		RequestID: permReq.ID,
+		Decision:  &dec,
+	}); err != nil {
+		t.Fatalf("RespondToRuntimeRequest: %v", err)
+	}
+
+	afterApprove := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+	var text strings.Builder
+	for _, ev := range afterApprove {
+		if ev.Type == provider.EventTextDelta {
+			text.WriteString(ev.Delta)
+		}
+	}
+	if !strings.Contains(text.String(), "approved:native_allow_once_42") {
+		t.Fatalf("expected native optionId passed through unchanged, got %q", text.String())
+	}
+
+	// 2. Decline when agent offers only allow options -> must always offer Decline and send cancelled!
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_no_reject")); err != nil {
+		t.Fatalf("StartTurn(ask_permission_no_reject): %v", err)
+	}
+	var permReq2 *domain.RuntimeRequest
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			permReq2 = ev.RuntimeRequest
+			return true
+		}
+		return false
+	})
+	hasDeclineOpt := false
+	for _, opt := range permReq2.Options {
+		if opt.Decision == domain.ApprovalDecline {
+			hasDeclineOpt = true
+		}
+	}
+	if !hasDeclineOpt {
+		t.Fatalf("expected Decline option always present even when agent omits reject option; got %+v", permReq2.Options)
+	}
+	decline := domain.ApprovalDecline
+	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+		RequestID: permReq2.ID,
+		Decision:  &decline,
+	}); err != nil {
+		t.Fatalf("RespondToRuntimeRequest(decline): %v", err)
+	}
+
+	afterDecline := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+	var declineText strings.Builder
+	for _, ev := range afterDecline {
+		if ev.Type == provider.EventTextDelta {
+			declineText.WriteString(ev.Delta)
+		}
+	}
+	if !strings.Contains(declineText.String(), "outcome:cancelled") {
+		t.Fatalf("expected outcome:cancelled on decline fallback, got %q", declineText.String())
+	}
+}
+
+func TestAdapterInterruptAndToolSettlement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "slow_wait_cancel")); err != nil {
+		t.Fatalf("StartTurn(slow_wait_cancel): %v", err)
+	}
+
+	// Wait until the slow prompt has started streaming so Cancel is past the prompt-active gate.
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTextDelta
+	})
+
+	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+
+	var toolCancelled, turnCancelled bool
+	for _, ev := range events {
+		if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil &&
+			ev.TurnItem.NativeItemRef != nil && ev.TurnItem.NativeItemRef.NativeID == "tc-slow" &&
+			ev.TurnItem.Status == domain.TurnItemStatusCancelled {
+			toolCancelled = true
+		}
+		if ev.Type == provider.EventTurnTerminal && ev.TerminalStatus == domain.RunStatusCancelled {
+			turnCancelled = true
+		}
+	}
+	if !toolCancelled {
+		t.Fatalf("expected open tool call tc-slow to be cleanly settled as cancelled")
+	}
+	if !turnCancelled {
+		t.Fatalf("expected EventTurnTerminal with RunStatusCancelled")
+	}
+}
+
+func TestAdapterProcessCrashCleanTerminalSettlement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "crash_now")); err != nil {
+		t.Fatalf("StartTurn(crash_now): %v", err)
+	}
+
+	// Drain Events() until channel closes WITHOUT calling Close() first.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	var events []provider.ProviderEvent
+drainLoop:
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				break drainLoop
+			}
+			events = append(events, ev)
+		case <-timer.C:
+			t.Fatalf("Events() channel did not close on unexpected process crash; collected %d events", len(events))
+		}
+	}
+
+	toolFailedIdx := -1
+	turnFailedIdx := -1
+	sessionExitedIdx := -1
+	for idx, ev := range events {
+		switch ev.Type {
+		case provider.EventTurnItemUpdated:
+			if ev.TurnItem != nil && ev.TurnItem.NativeItemRef != nil &&
+				ev.TurnItem.NativeItemRef.NativeID == "tc-crash" &&
+				ev.TurnItem.Status == domain.TurnItemStatusFailed {
+				toolFailedIdx = idx
+			}
+		case provider.EventTurnTerminal:
+			if ev.TerminalStatus == domain.RunStatusFailed &&
+				ev.ThreadDisposition == provider.ThreadDispositionBroken &&
+				ev.Failure != nil && strings.Contains(ev.Failure.Message, "boom-stderr") {
+				turnFailedIdx = idx
+			}
+		case provider.EventSessionExited:
+			if ev.ExitCode != nil && *ev.ExitCode == 42 {
+				sessionExitedIdx = idx
+			}
+		}
+	}
+
+	if toolFailedIdx < 0 {
+		t.Fatalf("expected open tool tc-crash to be cleanly settled as failed on process crash")
+	}
+	if turnFailedIdx < 0 {
+		t.Fatalf("expected EventTurnTerminal with RunStatusFailed, ThreadDispositionBroken, and stderr diagnostic")
+	}
+	if sessionExitedIdx < 0 {
+		t.Fatalf("expected EventSessionExited with exit code 42")
+	}
+	if !(toolFailedIdx < turnFailedIdx && turnFailedIdx < sessionExitedIdx) {
+		t.Fatalf("expected strict causal ordering toolFailed(%d) < turnTerminal(%d) < sessionExited(%d)", toolFailedIdx, turnFailedIdx, sessionExitedIdx)
+	}
+}
+
+func TestAdapterMalformedJSONTerminatesSessionAndSettlesTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "malformed_stdout")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+
+	var gotProtocolFailure bool
+	for _, ev := range events {
+		if ev.Type == provider.EventTurnTerminal && ev.TerminalStatus == domain.RunStatusFailed &&
+			ev.Failure != nil && ev.Failure.Class == domain.FailureClassTransportError {
+			gotProtocolFailure = true
+		}
+	}
+	if !gotProtocolFailure {
+		t.Fatalf("expected malformed NDJSON line to terminate turn with transport failure")
+	}
+}
+
+func TestAdapterClientFSEnabledRoundtrip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	adapter := NewAdapter(Config{
+		InstanceID:     "acp-fs",
+		DisplayName:    "ACP With ClientFS",
+		Command:        os.Args[0],
+		Args:           []string{"-test.run=^TestHelperProcess$"},
+		Env:            map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_SCENARIO": "standard"},
+		EnableClientFS: true,
+	})
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: root},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: root},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "fs_roundtrip")); err != nil {
+		t.Fatalf("StartTurn(fs_roundtrip): %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+	var text strings.Builder
+	for _, ev := range events {
+		if ev.Type == provider.EventTextDelta {
+			text.WriteString(ev.Delta)
+		}
+	}
+	if text.String() != "ok:hello-fs" {
+		t.Fatalf("expected fs roundtrip 'ok:hello-fs', got %q", text.String())
+	}
+}
