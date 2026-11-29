@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,9 +239,14 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 		gotTerminal       bool
 		reasoningOrdinals []int
 		planOrdinals      []int
+		lastUsage         domain.TokenUsage
+		edits             []domain.TextEdit
+		typeByTitle       = map[string]domain.TurnItemType{}
 	)
 	for _, ev := range events {
 		switch ev.Type {
+		case provider.EventTokenUsageUpdated:
+			lastUsage = *ev.TokenUsage
 		case provider.EventTurnStarted:
 			gotStarted = true
 		case provider.EventTextDelta:
@@ -254,6 +260,10 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 			}
 		case provider.EventTurnItemUpdated:
 			if ev.TurnItem != nil {
+				typeByTitle[ev.TurnItem.Title] = ev.TurnItem.Type
+				if ev.TurnItem.Type == domain.TurnItemFileChange {
+					edits = ev.TurnItem.Edits
+				}
 				switch ev.TurnItem.Type {
 				case domain.TurnItemCommandExecution:
 					if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
@@ -310,11 +320,21 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	if !gotToolDone {
 		t.Fatalf("expected completed command tool item with output")
 	}
+	if want := []domain.TextEdit{{Path: "/repo/main.go", Old: "beta", New: "BETA"}}; !slices.Equal(edits, want) {
+		t.Fatalf("a repeated diff update must report each edit once with both sides, got %+v", edits)
+	}
+	if typeByTitle["read"] != domain.TurnItemFileRead || typeByTitle["search"] != domain.TurnItemFileSearch || typeByTitle["fetch"] != domain.TurnItemWebSearch {
+		t.Fatalf("read, search and fetch tools must stay distinct, got %v", typeByTitle)
+	}
 	if !gotPlan {
 		t.Fatalf("expected plan artifact with 2 steps")
 	}
 	if !gotThreadMeta {
 		t.Fatalf("expected thread metadata update with availableCommands")
+	}
+	if lastUsage.UsedTokens != 1200 || lastUsage.MaxTokens == nil || *lastUsage.MaxTokens != 200000 ||
+		lastUsage.TotalCostUSD == nil || *lastUsage.TotalCostUSD != 0.5 || lastUsage.InputTokens != 4000 {
+		t.Fatalf("prompt usage must add the token breakdown without replacing the reported context, window or cost: %+v", lastUsage)
 	}
 }
 
@@ -347,7 +367,11 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	}
 
 	var permReq *domain.RuntimeRequest
+	var toolItemID domain.TurnItemID
 	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution {
+			toolItemID = ev.TurnItem.ID
+		}
 		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 			permReq = ev.RuntimeRequest
 			return true
@@ -356,6 +380,9 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	})
 	if permReq == nil || permReq.Kind != domain.RequestKindCommand {
 		t.Fatalf("expected pending command approval request, got %+v", permReq)
+	}
+	if permReq.ToolItemID == nil || *permReq.ToolItemID != toolItemID {
+		t.Fatalf("approval must point at the command timeline item %q, got %v", toolItemID, permReq.ToolItemID)
 	}
 	dec := domain.ApprovalAccept
 	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -1044,17 +1044,36 @@ func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
 	return m
 }
 
-func sendKey(t *testing.T, m Model, key tea.KeyMsg) Model {
+func sendKey(t *testing.T, m Model, key tea.KeyPressMsg) Model {
 	t.Helper()
 	next, cmd := m.Update(key)
 	m = next.(Model)
 	return runCmd(t, m, cmd)
 }
 
+func press(code rune, mods ...tea.KeyMod) tea.KeyPressMsg {
+	msg := tea.KeyPressMsg{Code: code}
+	for _, mod := range mods {
+		msg.Mod |= mod
+	}
+	if code == tea.KeySpace {
+		msg.Text = " "
+	}
+	return msg
+}
+
+func typed(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
+}
+
+func screen(m Model) string {
+	return ansi.Strip(m.render())
+}
+
 func typeText(t *testing.T, m Model, s string) Model {
 	t.Helper()
 	for _, r := range s {
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = sendKey(t, m, typed(r))
 	}
 	return m
 }
@@ -1084,25 +1103,25 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	if !m.IsDraftMode() || m.ActiveThreadID() != "" || len(fb.readThreads) > 0 {
 		t.Fatalf("opening Home selected a saved thread")
 	}
-	if !strings.Contains(m.View(), "draft in progress") {
+	if !strings.Contains(screen(m), "draft in progress") {
 		t.Fatal("loading the inbox removed text entered on Home")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
-	inbox := m.View()
+	m = sendKey(t, m, press('b', tea.ModCtrl))
+	inbox := screen(m)
 	if !strings.Contains(inbox, "Implement TUI") || !strings.Contains(inbox, "Fix SQLite WAL lock") || strings.Contains(inbox, "Hidden Subagent Thread") {
 		t.Fatalf("inbox shows unexpected threads:\n%s", inbox)
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
-	if !strings.Contains(m.View(), "draft in progress") || strings.Contains(m.View(), "Fix SQLite WAL lock") {
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if !strings.Contains(screen(m), "draft in progress") || strings.Contains(screen(m), "Fix SQLite WAL lock") {
 		t.Fatal("closing the inbox did not restore the Home draft")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
+	m = sendKey(t, m, press('b', tea.ModCtrl))
 	m = typeText(t, m, "/SQLite")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveThreadID() != "thr_2" {
 		t.Fatalf("expected thread switch to thr_2, got %q", m.ActiveThreadID())
 	}
-	if !strings.Contains(m.View(), "SQLite busy_timeout increased") {
+	if !strings.Contains(screen(m), "SQLite busy_timeout increased") {
 		t.Errorf("expected thr_2 timeline message after selection")
 	}
 
@@ -1111,7 +1130,7 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	for _, sz := range sizes {
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
 		m = next.(Model)
-		v := m.View()
+		v := screen(m)
 		if strings.TrimSpace(v) == "" {
 			t.Fatalf("empty view at size %dx%d", sz[0], sz[1])
 		}
@@ -1123,20 +1142,20 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 			t.Errorf("title or context missing at %dx%d:\n%s", sz[0], sz[1], v)
 		}
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if !strings.Contains(m.View(), "Turn changes") {
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if !strings.Contains(screen(m), "Turn changes") {
 		t.Fatal("changes did not open on a narrow terminal")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	if m.Focus() != FocusComposer || strings.Contains(m.View(), "Turn changes") {
+	m = sendKey(t, m, press(tea.KeyTab))
+	if m.Focus() != FocusComposer || strings.Contains(screen(m), "Turn changes") {
 		t.Fatal("moving focus to the composer left the drawer covering the conversation")
 	}
 
 	pending := m.loadThreadCmd(m.ActiveThreadID())
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	m = typeText(t, m, "another draft")
 	m = runCmd(t, m, pending)
-	if m.ActiveThreadID() != "" || !strings.Contains(m.View(), "another draft") {
+	if m.ActiveThreadID() != "" || !strings.Contains(screen(m), "another draft") {
 		t.Fatal("a late thread load displaced the Home draft")
 	}
 }
@@ -1180,7 +1199,7 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	next, _ := m.Update(evMsg)
 	m = next.(Model)
 
-	view := m.View()
+	view := screen(m)
 	if !strings.Contains(view, "Streaming delta: refactoring viewport render loop...") {
 		t.Errorf("expected streaming text in timeline view")
 	}
@@ -1206,7 +1225,7 @@ func TestTranscriptPreservesAssistantBlocksAndRendersMessageFallbackOnce(t *test
 		block(domain.AssistantMessageItemID(first), &first, "Repeated line\nRepeated line\nFinal paragraph"),
 		block(domain.AssistantMessageItemID(second), &second, "Repeated line"),
 	}})
-	view := timeline.View()
+	view := ansi.Strip(timeline.View())
 	if strings.Count(view, "Repeated line") != 3 || strings.Count(view, "Final paragraph") != 1 {
 		t.Fatalf("unexpected assistant transcript:\n%s", view)
 	}
@@ -1219,7 +1238,7 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 
 	// 1. Send normal message when idle -> DispatchStartImmediately.
 	m = typeText(t, m, "Add unit tests for parser")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchStartImmediately {
 		t.Fatalf("expected 1 immediate message, got %+v", fb.sentMessages)
 	}
@@ -1238,89 +1257,89 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 
 	// Default follow-up behavior is steer when supported.
 	m = typeText(t, m, "Steer active turn by default")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
 		t.Fatalf("expected steer message on Enter with default steer follow-up, got %+v", fb.sentMessages)
 	}
 
 	// Alt+Enter sends the alternate follow-up mode (queue).
 	m = typeText(t, m, "Follow up after this turn")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModAlt))
 	if len(fb.sentMessages) != 3 || fb.sentMessages[2].DispatchMode != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected queued message on Alt+Enter alternate send, got %+v", fb.sentMessages)
 	}
 
 	// Reload projection to verify queued-message bar renders.
 	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
-	if !strings.Contains(m.View(), "Queued: 1") {
+	if !strings.Contains(screen(m), "Queued: 1") {
 		t.Errorf("expected Queued: 1 bar above composer")
 	}
 
 	// /steer
 	m = typeText(t, m, "/steer focus on edge cases first")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 4 || fb.sentMessages[3].DispatchMode != domain.DispatchSteerActive || fb.sentMessages[3].Text != "focus on edge cases first" {
 		t.Fatalf("expected steer dispatch, got %+v", fb.sentMessages)
 	}
 
 	// /stop
 	m = typeText(t, m, "/stop enough for now")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.interruptedRuns) != 1 || fb.interruptedRuns[0] != activeRunID {
 		t.Fatalf("expected interrupt on %s, got %+v", activeRunID, fb.interruptedRuns)
 	}
 
 	// /mode (both runtime mode & interaction mode)
 	m = typeText(t, m, "/mode auto-edit")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.runtimeModeSets) != 1 || fb.runtimeModeSets[0] != domain.RuntimeModeAutoAcceptEdits {
 		t.Fatalf("expected RuntimeModeAutoAcceptEdits, got %+v", fb.runtimeModeSets)
 	}
 
 	m = typeText(t, m, "/mode plan")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModePlan {
 		t.Fatalf("expected InteractionModePlan, got %+v", fb.interactionSets)
 	}
 
 	// /model & /provider
 	m = typeText(t, m, "/model claude-opus-4")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "claude-opus-4" {
 		t.Fatalf("expected model switch to claude-opus-4, got %+v", fb.modelSelections)
 	}
 
 	m = typeText(t, m, "/provider codex gpt-5-codex")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" || fb.providerSwitches[0].Model != "gpt-5-codex" {
 		t.Fatalf("expected provider switch to codex/gpt-5-codex, got %+v", fb.providerSwitches)
 	}
 
 	// /diff opens inspector and loads thread diff
 	m = typeText(t, m, "/diff")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.diffThreadHits) == 0 {
 		t.Fatalf("expected /diff to invoke DiffThread")
 	}
-	if !strings.Contains(m.View(), "+after") {
+	if !strings.Contains(screen(m), "+after") {
 		t.Errorf("expected unified diff content in inspector view")
 	}
 
 	// /help opens help overlay and Esc closes it
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 	m = typeText(t, m, "/help")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	if m.Overlay() != OverlayHelp || !strings.Contains(m.View(), "XOCODE SHORTCUTS") {
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.Overlay() != OverlayHelp || !strings.Contains(screen(m), "XOCODE SHORTCUTS") {
 		t.Fatalf("expected OverlayHelp rendered")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 	if m.Overlay() != OverlayNone {
 		t.Fatalf("expected OverlayHelp closed on Esc")
 	}
 
 	// /fork creates and switches to forked thread
 	m = typeText(t, m, "/fork experiment branch")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.forkInputs) != 1 || fb.forkInputs[0].Title != "experiment branch" {
 		t.Fatalf("expected fork call, got %+v", fb.forkInputs)
 	}
@@ -1361,16 +1380,16 @@ func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
 	if m.Focus() != FocusRuntimeRequest {
 		t.Fatalf("expected auto-focus on pending runtime request, got %v", m.Focus())
 	}
-	view := m.View()
+	view := screen(m)
 	if !strings.Contains(view, "APPROVAL REQUIRED") || !strings.Contains(view, "Allow running") {
 		t.Errorf("expected inline approval card rendered in timeline")
 	}
 
 	// Move right to "Allow session", add feedback, and press Enter.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, typed('f'))
 	m = typeText(t, m, "only inside tmp")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	if len(fb.requestResponses) != 1 {
 		t.Fatalf("expected 1 runtime request response, got %d", len(fb.requestResponses))
@@ -1407,13 +1426,13 @@ func TestInteractiveApprovalAndStructuredQuestionFlows(t *testing.T) {
 	proj2.RuntimeRequests = []domain.RuntimeRequest{questionReq}
 	m, _ = m.applyThreadProjection(proj2, false)
 
-	if !strings.Contains(m.View(), "AGENT QUESTION") || !strings.Contains(m.View(), "SQLite WAL") {
+	if !strings.Contains(screen(m), "AGENT QUESTION") || !strings.Contains(screen(m), "SQLite WAL") {
 		t.Errorf("expected inline structured question card in timeline")
 	}
 
 	// Select second option ("postgres") and submit with Enter.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	if len(fb.requestResponses) != 2 {
 		t.Fatalf("expected 2nd runtime request response, got %d", len(fb.requestResponses))
@@ -1429,7 +1448,7 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	m = sendKey(t, m, press('d', tea.ModCtrl))
 	if !m.showInspector || m.Focus() != FocusInspector {
 		t.Fatalf("expected Ctrl+D to open and focus Inspector, got show=%v focus=%v", m.showInspector, m.Focus())
 	}
@@ -1438,21 +1457,21 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 	}
 
 	// Move down to checkpoint #1, verify diff updates, then press 'r' to rollback.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
-	if !strings.Contains(m.View(), "+newLine()") {
+	m = sendKey(t, m, press(tea.KeyDown))
+	if !strings.Contains(screen(m), "+newLine()") {
 		t.Errorf("expected checkpoint #1 unified diff patch in inspector")
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = sendKey(t, m, typed('r'))
 	if m.Overlay() != OverlayRollbackConfirm {
 		t.Fatalf("expected OverlayRollbackConfirm, got %v", m.Overlay())
 	}
-	if !strings.Contains(m.View(), "Edit from here?") || !strings.Contains(m.View(), "Revert and keep changes") {
+	if !strings.Contains(screen(m), "Edit from here?") || !strings.Contains(screen(m), "Revert and keep changes") {
 		t.Errorf("expected T3 Code Edit from here rollback confirmation dialog")
 	}
 
 	// Default choice is "Revert and keep changes" (RestoreFiles: false), restoring the prompt to composer.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_2" || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("expected default rollback to keep files (RestoreFiles: false), got: %+v", fb.rollbackInputs)
 	}
@@ -1465,41 +1484,41 @@ func TestInspectorCheckpointDiffRollbackAndWorkflows(t *testing.T) {
 	_ = fb.SwitchProvider(context.Background(), "thr_1", domain.ModelSelection{InstanceID: "acp-local", Model: "acp-default"})
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	m.setFocus(FocusInspector)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	if !strings.Contains(m.View(), "Provider does not support conversation rollback") {
+	m = sendKey(t, m, typed('r'))
+	if !strings.Contains(screen(m), "Provider does not support conversation rollback") {
 		t.Errorf("expected honest capability warning when provider cannot roll back conversation")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 {
 		t.Fatalf("rollback must be blocked when provider lacks conversation rollback capability")
 	}
 
 	// Switch to Info (2), Subagents (3), Workflows (4) tabs and verify content + Ask answering.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	if !strings.Contains(m.View(), "Token usage") {
+	m = sendKey(t, m, typed('2'))
+	if !strings.Contains(screen(m), "Token usage") {
 		t.Errorf("missing reported token usage in thread context")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnd})
-	if !strings.Contains(m.View(), "Capabilities") {
+	m = sendKey(t, m, press(tea.KeyEnd))
+	if !strings.Contains(screen(m), "Capabilities") {
 		t.Errorf("missing provider capabilities after scrolling through context")
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
-	if !strings.Contains(m.View(), "Verifier Agent") {
+	m = sendKey(t, m, typed('3'))
+	if !strings.Contains(screen(m), "Verifier Agent") {
 		t.Errorf("expected subagent listed on Subagents tab")
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
-	wfView := m.View()
+	m = sendKey(t, m, typed('4'))
+	wfView := screen(m)
 	if !strings.Contains(wfView, "Release Verification") || !strings.Contains(wfView, "Ship release v1.0.0?") {
 		t.Errorf("expected workflow run & open ask on Workflows tab")
 	}
 	// Answer open ask (default choice "ship") and resume workflow.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0].Choice != "ship" {
 		t.Fatalf("expected workflow ask answered with 'ship', got %+v", fb.answeredAsks)
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	m = sendKey(t, m, typed('R'))
 	if len(fb.resumedWorkflows) != 1 || fb.resumedWorkflows[0] != "wfr_1" {
 		t.Fatalf("expected workflow wfr_1 resumed, got %+v", fb.resumedWorkflows)
 	}
@@ -1511,24 +1530,24 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 	defer m.Close()
 
 	// Tool output starts collapsed and expands on Ctrl+E.
-	if strings.Contains(m.View(), "internal/domain 0.142s") {
+	if strings.Contains(screen(m), "internal/domain 0.142s") {
 		t.Errorf("expected tool stdout collapsed by default")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlE})
-	if !strings.Contains(m.View(), "internal/domain 0.142s") {
+	m = sendKey(t, m, press('e', tea.ModCtrl))
+	if !strings.Contains(screen(m), "internal/domain 0.142s") {
 		t.Errorf("expected tool stdout visible after Ctrl+E expand")
 	}
 
 	// Command Palette (Ctrl+K): fuzzy filter to thr_2 ("SQLite") and jump.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = sendKey(t, m, press('k', tea.ModCtrl))
 	if m.Overlay() != OverlayPalette {
 		t.Fatalf("expected OverlayPalette, got %v", m.Overlay())
 	}
 	m = typeText(t, m, "SQLite")
-	if !strings.Contains(m.View(), "Fix SQLite WAL lock") {
+	if !strings.Contains(screen(m), "Fix SQLite WAL lock") {
 		t.Errorf("expected palette fuzzy filter to match Fix SQLite WAL lock")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayNone {
 		t.Fatalf("expected palette closed after Enter")
 	}
@@ -1538,28 +1557,28 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 
 	// New Thread Modal (/new-modal) with title + worktree + base ref + safe Enter.
 	m = typeText(t, m, "/new-modal")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected OverlayNewThread, got %v", m.Overlay())
 	}
 	m = typeText(t, m, "Worktree Refactor")
 	// Safe Enter on Title advances to Provider instead of submitting prematurely.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected Enter on Title field to advance instead of submitting immediately")
 	}
 	for i := 0; i < 4; i++ {
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		m = sendKey(t, m, press(tea.KeyTab))
 	}
 	// Toggle worktree on
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeySpace})
+	m = sendKey(t, m, press(tea.KeySpace))
 	// Tab to Branch, then BaseRef, type BaseRef
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyTab))
 	m = typeText(t, m, "main")
 	// Enter on BaseRef advances to Create Thread submit button, then Enter submits.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	if len(fb.createdInputs) != 1 {
 		t.Fatalf("expected 1 created thread, got %d", len(fb.createdInputs))
@@ -1570,6 +1589,30 @@ func TestCommandPaletteToolToggleAndNewThreadModal(t *testing.T) {
 	}
 	if m.ActiveThreadID() != "thr_new_1" {
 		t.Fatalf("expected active thread switched to thr_new_1, got %q", m.ActiveThreadID())
+	}
+}
+
+func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	paste := func(content string) {
+		next, cmd := m.Update(tea.PasteMsg{Content: content})
+		m = runCmd(t, next.(Model), cmd)
+	}
+
+	m = sendKey(t, m, press('k', tea.ModCtrl))
+	paste("SQLite")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected pasted palette filter to select thr_2, got %q", m.ActiveThreadID())
+	}
+
+	paste("first line\nsecond line")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "first line\nsecond line" {
+		t.Fatalf("expected the pasted draft to be sent unchanged, got %+v", fb.sentMessages)
 	}
 }
 
@@ -1599,7 +1642,7 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	if m.Focus() != FocusComposer {
 		t.Fatalf("expected FocusComposer in draft mode, got %v", m.Focus())
 	}
-	view := m.View()
+	view := screen(m)
 	if !strings.Contains(view, "Ask anything") {
 		t.Errorf("expected a focused Home prompt")
 	}
@@ -1608,16 +1651,16 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	}
 
 	// Alt+W toggles New worktree; Shift+Tab toggles Plan mode.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}, Alt: true})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyShiftTab})
-	view = m.View()
+	m = sendKey(t, m, press('w', tea.ModAlt))
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
+	view = screen(m)
 	if !strings.Contains(view, "New worktree") || !strings.Contains(view, "Plan") {
 		t.Errorf("expected New worktree and Plan pills in draft composer")
 	}
 
 	// Typing and pressing Enter creates thread + dispatches initial message in one step.
 	m = typeText(t, m, "Audit SQLite migrations for locking issues")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	if len(fb.createdInputs) != 1 {
 		t.Fatalf("expected 1 CreateThread call from draft send, got %d", len(fb.createdInputs))
@@ -1634,7 +1677,7 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	}
 
 	// Ctrl+N on an existing thread returns immediately to Draft Thread mode.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	if !m.IsDraftMode() {
 		t.Fatalf("expected Ctrl+N to open instant draft thread")
 	}
@@ -1687,29 +1730,29 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 	}
 
 	// Alt+E opens straight to Effort; Alt+A opens straight to Permissions.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}, Alt: true})
+	m = sendKey(t, m, press('e', tea.ModAlt))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusEffort {
 		t.Fatalf("expected Alt+E to open OverlayModelPicker focused on Effort, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}, Alt: true})
+	m = sendKey(t, m, press('a', tea.ModAlt))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
 		t.Fatalf("expected Alt+A to open OverlayModelPicker focused on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
+	m = sendKey(t, m, press('m', tea.ModAlt))
 	if m.Overlay() != OverlayModelPicker {
 		t.Fatalf("expected OverlayModelPicker on Alt+M")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyLeft))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
 		t.Fatalf("expected Enter on provider tab to advance to Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	if m.Overlay() != OverlayNone {
 		t.Fatalf("expected OverlayModelPicker closed after Enter")
@@ -1719,9 +1762,9 @@ func TestModelPickerOverlayApplyAndCrossProviderSwitch(t *testing.T) {
 	}
 
 	// Regression: Command Palette selecting a model from a different provider must call SwitchProvider.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = sendKey(t, m, press('k', tea.ModCtrl))
 	m = typeText(t, m, "Model: claude-opus-4")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches) != 2 || fb.providerSwitches[1].InstanceID != "claude" || fb.providerSwitches[1].Model != "claude-opus-4" {
 		t.Fatalf("expected palette cross-provider model pick to invoke SwitchProvider, got %+v", fb.providerSwitches)
 	}
@@ -1755,8 +1798,8 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlB})
-	view := m.View()
+	m = sendKey(t, m, press('b', tea.ModCtrl))
+	view := screen(m)
 	for _, want := range []string{"INBOX", "ACTIVE", "WORKING", "Settled (1)"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected Inbox section %q in sidebar view:\n%s", want, view)
@@ -1765,62 +1808,62 @@ func TestSidebarInboxSectionsPinSettleUndoRenameDeleteConfirm(t *testing.T) {
 
 	// Focus sidebar: pin thr_1 ('p'), verify PINNED section, then undo ('u').
 	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
-	if !strings.Contains(m.View(), "PINNED") {
+	m = sendKey(t, m, typed('p'))
+	if !strings.Contains(screen(m), "PINNED") {
 		t.Errorf("expected PINNED section after pressing p")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	m = sendKey(t, m, typed('u'))
 	if len(fb.pinnedCalls) != 2 {
 		t.Fatalf("expected pin + undo to invoke SetThreadPinned twice, got %d", len(fb.pinnedCalls))
 	}
 
 	// Settle thr_1 ('s'), then undo with Ctrl+Z.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = sendKey(t, m, typed('s'))
 	if len(fb.settledCalls) != 1 {
 		t.Fatalf("expected settle call, got %d", len(fb.settledCalls))
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlZ})
+	m = sendKey(t, m, press('z', tea.ModCtrl))
 	if len(fb.settledCalls) != 2 {
 		t.Fatalf("expected Ctrl+Z undo to reactivate settled thread, got %d", len(fb.settledCalls))
 	}
 
 	// Rename modal ('r').
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = sendKey(t, m, typed('r'))
 	if m.Overlay() != OverlayRenameThread {
 		t.Fatalf("expected OverlayRenameThread on r")
 	}
 	m.renameModal.input.SetValue("Renamed Inbox Thread")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if fb.renamedThreads["thr_1"] != "Renamed Inbox Thread" {
 		t.Fatalf("expected RenameThread recorded, got %+v", fb.renamedThreads)
 	}
 
 	// Delete requires confirmation ('d' -> OverlayDeleteConfirm, Esc cancels, Enter deletes).
 	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = sendKey(t, m, typed('d'))
 	if m.Overlay() != OverlayDeleteConfirm {
 		t.Fatalf("expected OverlayDeleteConfirm on d, never instant delete")
 	}
 	if len(fb.deletedThreads) != 0 {
 		t.Fatalf("thread must not be deleted before confirmation")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 	if m.Overlay() != OverlayNone || len(fb.deletedThreads) != 0 {
 		t.Fatalf("Esc must cancel delete confirmation without deleting")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, typed('d'))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.deletedThreads) != 1 {
 		t.Fatalf("expected confirmed delete to invoke DeleteThread")
 	}
 
 	// Toggle grouping ('g') to Project tree and select thread -> MarkThreadRead called.
 	m.setFocus(FocusSidebar)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
-	if !strings.Contains(m.View(), "PROJECTS") {
+	m = sendKey(t, m, typed('g'))
+	if !strings.Contains(screen(m), "PROJECTS") {
 		t.Errorf("expected PROJECTS header after g grouping toggle")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.readThreads) == 0 {
 		t.Errorf("expected selecting thread in sidebar to call MarkThreadRead")
 	}
@@ -1846,9 +1889,9 @@ func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
 				m := bootWithOptions(t, fb, 44, 12, opts...)
 				defer m.Close()
 				m = typeText(t, m, prefix)
-				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyUp})
-				menu := ansi.Strip(m.View())
-				m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+				m = sendKey(t, m, press(tea.KeyUp))
+				menu := screen(m)
+				m = sendKey(t, m, press(tea.KeyTab))
 				choice := strings.TrimSpace(m.composer.Value())
 				if choice == prefix || !strings.Contains(menu, choice) {
 					t.Fatalf("completed %q without showing the choice:\n%s", choice, menu)
@@ -1877,29 +1920,29 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	for _, sz := range [][2]int{{140, 36}, {80, 24}} {
 		m := bootModel(t, fb, sz[0], sz[1])
 
-		if !strings.Contains(ansi.Strip(m.View()), "Supervised") {
+		if !strings.Contains(screen(m), "Supervised") {
 			t.Errorf("%dx%d: expected current permissions in composer", sz[0], sz[1])
 		}
 
 		// Open / slash command popup and assert strict height & header integrity.
 		m = typeText(t, m, "/mo")
-		slashView := m.View()
+		slashView := screen(m)
 		assertStrictFrameBounds(t, fmt.Sprintf("slash-popup-%dx%d", sz[0], sz[1]), slashView, sz[0], sz[1])
 		if !strings.Contains(slashView, "Implement TUI") {
 			t.Fatalf("%dx%d: thread title lost while choosing a command", sz[0], sz[1])
 		}
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+		m = sendKey(t, m, press(tea.KeyEscape))
 		m.composer.Reset()
 		m.recalculateLayout()
 
 		// Open @ file mention popup, verify zero overflow, and Tab-complete.
 		m = typeText(t, m, "check @eng")
-		atView := m.View()
+		atView := screen(m)
 		assertStrictFrameBounds(t, fmt.Sprintf("at-popup-%dx%d", sz[0], sz[1]), atView, sz[0], sz[1])
 		if !strings.Contains(atView, "pkg/engine.go") {
 			t.Fatalf("%dx%d: expected @ mention popup to list pkg/engine.go", sz[0], sz[1])
 		}
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		m = sendKey(t, m, press(tea.KeyTab))
 		if !strings.Contains(m.composer.Value(), "@pkg/engine.go ") {
 			t.Fatalf("expected Tab completion to insert @pkg/engine.go, got %q", m.composer.Value())
 		}
@@ -1912,25 +1955,25 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	defer m.Close()
 
 	// Shift+Tab in Composer toggles Plan mode.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyShiftTab})
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
 	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModePlan {
 		t.Fatalf("expected Shift+Tab in composer to toggle Plan mode, got %+v", fb.interactionSets)
 	}
 
 	// Draft stash (Ctrl+S) and restore.
 	m = typeText(t, m, "work in progress draft")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "" {
 		t.Fatalf("expected Ctrl+S to stash and clear draft")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "work in progress draft" {
 		t.Fatalf("expected Ctrl+S on empty composer to restore stashed draft, got %q", m.composer.Value())
 	}
 	m.composer.Reset()
 
 	// Prompt recall (Up on empty composer recalls previous thread user message).
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyUp})
+	m = sendKey(t, m, press(tea.KeyUp))
 	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
 		t.Fatalf("expected Up on empty composer to recall prior user prompt, got %q", m.composer.Value())
 	}
@@ -1950,22 +1993,22 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}, Alt: true})
+	m = sendKey(t, m, press('s', tea.ModAlt))
 	if len(fb.promotedQueuedRuns) != 1 || fb.promotedQueuedRuns[0] != "run_q_1" {
 		t.Fatalf("expected Alt+S to promote oldest queued run_q_1, got %+v", fb.promotedQueuedRuns)
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyUp, Alt: true})
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
 	if m.composer.Value() != "second queued" {
 		t.Fatalf("expected Alt+Up to load latest queued run into composer, got %q", m.composer.Value())
 	}
 	m = typeText(t, m, " edited")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_2" || fb.editedQueuedRuns[0].Text != "second queued edited" {
 		t.Fatalf("expected EditQueuedRun submitted, got %+v", fb.editedQueuedRuns)
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}, Alt: true})
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if len(fb.cancelledQueuedRuns) != 1 || fb.cancelledQueuedRuns[0] != "run_q_2" {
 		t.Fatalf("expected Alt+X to cancel latest queued run, got %+v", fb.cancelledQueuedRuns)
 	}
@@ -1997,7 +2040,7 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	view := m.View()
+	view := screen(m)
 	if !strings.Contains(view, "Worked for") || !strings.Contains(view, "2 steps") || !strings.Contains(view, "failed") {
 		t.Errorf("expected folded 2-step work group with failure highlight, got view without expected summary")
 	}
@@ -2014,13 +2057,13 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	// Focus timeline, navigate to work group with 'n', toggle individually with Enter.
 	m.setFocus(FocusTimeline)
 	m.timeline.selectedEntryIdx = 0
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	if !strings.Contains(m.View(), "FAIL pkg/foo") {
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !strings.Contains(screen(m), "FAIL pkg/foo") {
 		t.Errorf("expected Enter on selected work group to expand that work group")
 	}
 
 	// Press '1' in FocusTimeline to Implement Plan: switches mode to default + sends implementation prompt.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m = sendKey(t, m, typed('1'))
 	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModeDefault {
 		t.Fatalf("expected Implement Plan to switch interaction mode to default, got %+v", fb.interactionSets)
 	}
@@ -2042,15 +2085,15 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	proj := *m.ActiveProjection()
 	proj.RuntimeRequests = []domain.RuntimeRequest{multiQ}
 	m, _ = m.applyThreadProjection(proj, false)
-	if !strings.Contains(m.View(), "[1]") || !strings.Contains(m.View(), "[2]") {
+	if !strings.Contains(screen(m), "[1]") || !strings.Contains(screen(m), "[2]") {
 		t.Errorf("expected [1]/[2] keycap badges on question options")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}}) // picks Beta & advances to q2
+	m = sendKey(t, m, typed('2')) // picks Beta & advances to q2
 	if m.timeline.requestWidget.questionIdx != 1 {
 		t.Fatalf("expected digit selection to auto-advance to question 2, got idx %d", m.timeline.requestWidget.questionIdx)
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, typed('1'))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.requestResponses) != 1 || fb.requestResponses[0].Answers["q1"] != "b" || fb.requestResponses[0].Answers["q2"] != "g" {
 		t.Fatalf("unexpected multi-question answers: %+v", fb.requestResponses)
 	}
@@ -2068,7 +2111,7 @@ func TestTimelineWorkGroupFoldingPlanImplementAndQuestionKeycaps(t *testing.T) {
 	m, _ = m.applyThreadProjection(proj2, false)
 	m.setFocus(FocusComposer)
 	m = typeText(t, m, "Use a dry-run flag instead")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.requestResponses) != 2 {
 		t.Fatalf("expected composer decline with feedback to submit approval response")
 	}
@@ -2118,70 +2161,70 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 	defer m.Close()
 
 	// Ctrl+D opens Diff panel AND immediately focuses Inspector so 's'/'z'/'2' work without F6.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	m = sendKey(t, m, press('d', tea.ModCtrl))
 	if !m.showInspector || m.inspector.tab != inspectorTabDiff || m.Focus() != FocusInspector {
 		t.Fatalf("expected Ctrl+D to open Diff tab and focus Inspector, got show=%v tab=%v focus=%v", m.showInspector, m.inspector.tab, m.Focus())
 	}
 
 	// Pressing 's' immediately operates on the Diff panel without needing F6.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // Uncommitted
-	if fb.uncommittedDiffHits == 0 || !strings.Contains(m.View(), "+dirtyLine") {
+	m = sendKey(t, m, typed('s')) // Uncommitted
+	if fb.uncommittedDiffHits == 0 || !strings.Contains(screen(m), "+dirtyLine") {
 		t.Fatalf("expected Uncommitted diff mode to load and render dirty diff immediately after Ctrl+D")
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if !strings.Contains(m.View(), "Token usage") || strings.Contains(m.View(), "+dirtyLine") || m.Focus() != FocusComposer {
-		t.Fatalf("closing Changes did not restore the docked context and composer:\n%s", m.View())
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if !strings.Contains(screen(m), "Token usage") || strings.Contains(screen(m), "+dirtyLine") || m.Focus() != FocusComposer {
+		t.Fatalf("closing Changes did not restore the docked context and composer:\n%s", screen(m))
 	}
 
 	// Reopen with Ctrl+D and cycle remaining diff modes without manually setting focus.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	m = sendKey(t, m, press('d', tea.ModCtrl))
 	if !m.showInspector || m.Focus() != FocusInspector {
 		t.Fatalf("expected Ctrl+D reopen to focus Inspector")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // Branch vs base
-	if fb.branchDiffHits == 0 || !strings.Contains(m.View(), "+branchLine") {
+	m = sendKey(t, m, typed('s')) // Branch vs base
+	if fb.branchDiffHits == 0 || !strings.Contains(screen(m), "+branchLine") {
 		t.Fatalf("expected Branch vs base diff mode to load and render branch diff")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // Commits
-	if fb.recentCommitsHits == 0 || len(fb.commitDiffHits) == 0 || !strings.Contains(m.View(), "+commitLine") {
+	m = sendKey(t, m, typed('s')) // Commits
+	if fb.recentCommitsHits == 0 || len(fb.commitDiffHits) == 0 || !strings.Contains(screen(m), "+commitLine") {
 		t.Fatalf("expected Commits diff mode to load commits and commit diff")
 	}
 
 	// Maximize diff ('z') expands inspector to full canvas width, 'z' restores.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	m = sendKey(t, m, typed('z'))
 	if !m.diffMaximized || m.inspector.width != 140 {
 		t.Fatalf("expected z to maximize diff to full width 140, got max=%v w=%d", m.diffMaximized, m.inspector.width)
 	}
-	assertStrictFrameBounds(t, "maximized-diff", m.View(), 140, 36)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	assertStrictFrameBounds(t, "maximized-diff", screen(m), 140, 36)
+	m = sendKey(t, m, typed('z'))
 	if m.diffMaximized {
 		t.Fatalf("expected second z to restore diff panel")
 	}
 
 	// Details tab shows live Git status (branch, upstream, ahead/behind, dirty).
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	detailsView := m.View()
+	m = sendKey(t, m, typed('2'))
+	detailsView := screen(m)
 	if !strings.Contains(detailsView, "Workspace") || !strings.Contains(detailsView, "origin/feat/tui") {
 		t.Errorf("expected live Git workspace status on Details tab")
 	}
 
 	// Worktree gating on "Edit from here": non-worktree thread disables "Revert files too".
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}) // back to Turn changes
+	m = sendKey(t, m, typed('1'))
+	m = sendKey(t, m, typed('s')) // back to Turn changes
 	fb.mu.Lock()
 	fb.threads["thr_1"].Thread.WorktreePath = ""
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	m.setFocus(FocusInspector)
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	modalView := m.View()
+	m = sendKey(t, m, typed('r'))
+	modalView := screen(m)
 	if !strings.Contains(modalView, "disabled outside isolated worktrees") {
 		t.Errorf("expected clear disabled reason when thread is not in an isolated worktree")
 	}
 	// Pressing '2' cannot select Revert files too when not in an isolated worktree.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, typed('2'))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("Revert files too must stay blocked outside isolated worktree, got %+v", fb.rollbackInputs)
 	}
@@ -2190,23 +2233,23 @@ func TestDiffPanel4ModesMaximizeEditFromHereWorktreeGating(t *testing.T) {
 func TestCompactChangesShowsDiffAndAllSources(t *testing.T) {
 	m := bootModel(t, newFakeBackend(), 44, 12)
 	defer m.Close()
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	if !strings.Contains(ansi.Strip(m.View()), "file(s)") {
-		t.Fatalf("checkpoint diff is hidden on a short terminal:\n%s", m.View())
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if !strings.Contains(screen(m), "file(s)") {
+		t.Fatalf("checkpoint diff is hidden on a short terminal:\n%s", screen(m))
 	}
 	for _, label := range []string{"Turn changes", "Commits"} {
-		view := ansi.Strip(m.View())
+		view := screen(m)
 		rows := strings.Split(view, "\n")
 		y := slices.IndexFunc(rows, func(line string) bool { return strings.Contains(line, label) })
 		if y < 0 {
 			t.Fatalf("cannot select %q on a short terminal:\n%s", label, view)
 		}
 		x := ansi.StringWidth(rows[y][:strings.Index(rows[y], label)])
-		next, cmd := m.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		next, cmd := m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
 		m = runCmd(t, next.(Model), cmd)
 	}
-	if !strings.Contains(ansi.Strip(m.View()), "No recent commits") {
-		t.Fatalf("clicking Commits did not switch the diff source:\n%s", m.View())
+	if !strings.Contains(screen(m), "No recent commits") {
+		t.Fatalf("clicking Commits did not switch the diff source:\n%s", screen(m))
 	}
 }
 
@@ -2215,11 +2258,11 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 
 	for _, sz := range [][2]int{{140, 36}, {100, 30}, {80, 24}} {
 		m := bootModel(t, fb, sz[0], sz[1])
-		assertStrictFrameBounds(t, fmt.Sprintf("default-%dx%d", sz[0], sz[1]), m.View(), sz[0], sz[1])
+		assertStrictFrameBounds(t, fmt.Sprintf("default-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 
 		// Toast shows and auto-dismisses cleanly when toastDismissMsg fires.
 		m.setToast(toastInfo, "Transient info notice")
-		assertStrictFrameBounds(t, fmt.Sprintf("toast-%dx%d", sz[0], sz[1]), m.View(), sz[0], sz[1])
+		assertStrictFrameBounds(t, fmt.Sprintf("toast-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 		next, _ := m.Update(toastDismissMsg{id: m.toastID})
 		m = next.(Model)
 		if m.toastText != "" {
@@ -2228,22 +2271,22 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 
 		// ? opens scrollable Help overlay from empty Composer, Sidebar, Timeline, Inspector.
 		m.setFocus(FocusComposer)
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+		m = sendKey(t, m, typed('?'))
 		if m.Overlay() != OverlayHelp {
 			t.Fatalf("expected ? to open OverlayHelp from empty composer")
 		}
-		assertStrictFrameBounds(t, fmt.Sprintf("help-%dx%d", sz[0], sz[1]), m.View(), sz[0], sz[1])
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+		assertStrictFrameBounds(t, fmt.Sprintf("help-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEscape))
 
 		// Command Palette & Model Picker overlays stay strictly within bounds.
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
-		assertStrictFrameBounds(t, fmt.Sprintf("palette-%dx%d", sz[0], sz[1]), m.View(), sz[0], sz[1])
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+		m = sendKey(t, m, press('k', tea.ModCtrl))
+		assertStrictFrameBounds(t, fmt.Sprintf("palette-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
+		m = sendKey(t, m, press(tea.KeyEscape))
 
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
-		assertStrictFrameBounds(t, fmt.Sprintf("model-picker-%dx%d", sz[0], sz[1]), m.View(), sz[0], sz[1])
-		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+		m = sendKey(t, m, press('m', tea.ModAlt))
+		assertStrictFrameBounds(t, fmt.Sprintf("model-picker-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
+		m = sendKey(t, m, press(tea.KeyEscape))
 
 		m.Close()
 	}
@@ -2251,25 +2294,23 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	pillClick := tea.MouseMsg{
+	pillClick := tea.MouseClickMsg{
 		X:      m.modelPillRect.x + 2,
 		Y:      m.modelPillRect.y,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
+		Button: tea.MouseLeft,
 	}
 	next, _ := m.Update(pillClick)
 	m = next.(Model)
 	if m.Overlay() != OverlayModelPicker {
 		t.Fatalf("expected clicking Model+Effort pill to open OverlayModelPicker, got %v", m.Overlay())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlD})
-	contextClick := tea.MouseMsg{
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	contextClick := tea.MouseClickMsg{
 		X:      m.inspectorRect.x + 10,
 		Y:      m.inspectorRect.y + m.inspector.navigationTop() + 1,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
+		Button: tea.MouseLeft,
 	}
 	next, cmd := m.Update(contextClick)
 	m = runCmd(t, next.(Model), cmd)
@@ -2279,29 +2320,29 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 
 	// Mouse wheel over sidebar/inspector/timeline routes cleanly without panicking.
 	for _, r := range []paneRect{m.sidebarRect, m.timelineRect, m.inspectorRect} {
-		next, _ = m.Update(tea.MouseMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseButtonWheelDown})
+		next, _ = m.Update(tea.MouseWheelMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseWheelDown})
 		m = next.(Model)
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	if !m.IsDraftMode() {
 		t.Fatalf("expected Ctrl+N to enter Draft Thread mode")
 	}
-	assertStrictFrameBounds(t, "home", m.View(), 140, 36)
-	home := ansi.Strip(m.View())
+	assertStrictFrameBounds(t, "home", screen(m), 140, 36)
+	home := screen(m)
 	if !strings.Contains(home, "Ctrl+B inbox") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "Project context") {
 		t.Fatalf("unexpected Home screen after leaving context:\n%s", home)
 	}
 	for y, line := range strings.Split(home, "\n") {
 		if x := strings.Index(line, "Local"); x >= 0 {
-			click := tea.MouseMsg{X: ansi.StringWidth(line[:x]), Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+			click := tea.MouseClickMsg{X: ansi.StringWidth(line[:x]), Y: y, Button: tea.MouseLeft}
 			next, cmd := m.Update(click)
 			m = runCmd(t, next.(Model), cmd)
 			break
 		}
 	}
-	if !strings.Contains(m.View(), "New worktree") {
-		t.Fatalf("clicking Local in the centered Home composer did not change the workspace:\n%s\n%s", home, m.View())
+	if !strings.Contains(screen(m), "New worktree") {
+		t.Fatalf("clicking Local in the centered Home composer did not change the workspace:\n%s\n%s", home, screen(m))
 	}
 }
 
@@ -2356,10 +2397,10 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 
 	m = typeText(t, m, "follow up while running")
-	if strings.Contains(ansi.Strip(m.View()), "↵ Steer") {
+	if strings.Contains(screen(m), "↵ Steer") {
 		t.Fatalf("composer must not advertise Steer when provider lacks SupportsActiveSteering")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
 	}
@@ -2518,13 +2559,13 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	}
 
 	// Ctrl+N must preserve prj_2 (and its defaults) when entering Draft Thread mode.
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	if !m.IsDraftMode() || m.draft.ProjectID != "prj_2" || !m.draft.UseWorktree {
 		t.Fatalf("expected draft mode to preserve prj_2 and its defaults, got draft=%+v", m.draft)
 	}
 
 	m = typeText(t, m, "work in second repo")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
 		t.Fatalf("expected draft submission to target prj_2, got %+v", fb.createdInputs)
 	}
@@ -2615,10 +2656,10 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	if !strings.Contains(ansi.Strip(m.View()), "▾") {
+	if !strings.Contains(screen(m), "▾") {
 		t.Fatalf("expected dropdown chevron affordance on composer model pill")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = sendKey(t, m, press('o', tea.ModCtrl))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusModels {
 		t.Fatalf("expected Ctrl+O to open OverlayModelPicker on Models, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
@@ -2641,61 +2682,60 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		},
 	})
 	m = next.(Model)
-	if !strings.Contains(ansi.Strip(m.View()), "Claude Fable 5.2") {
+	if !strings.Contains(screen(m), "Claude Fable 5.2") {
 		t.Fatalf("expected live discovered model rendered in already-open picker")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
 	if m.permPillRect.w == 0 {
 		t.Fatalf("expected non-zero permPillRect when thread is in non-default Auto mode")
 	}
-	next, _ = m.Update(tea.MouseMsg{
+	next, _ = m.Update(tea.MouseClickMsg{
 		X:      m.permPillRect.x + 1,
 		Y:      m.permPillRect.y,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
+		Button: tea.MouseLeft,
 	})
 	m = next.(Model)
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
 		t.Fatalf("expected clicking permissions pill to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = typeText(t, m, "/provider")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusProviders {
 		t.Fatalf("expected single Enter on /provider slash popup to open picker on Providers, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = typeText(t, m, "/mode")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayModelPicker || m.modelPicker.Focus() != pickerFocusPermissions {
 		t.Fatalf("expected single Enter on /mode slash popup to open picker on Permissions, got overlay=%v focus=%v", m.Overlay(), m.modelPicker.Focus())
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = typeText(t, m, "/model sonnet")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveProjection().Thread.ModelSelection.Model != "claude-sonnet-5-5" {
 		t.Fatalf("expected /model sonnet resolved to claude-sonnet-5-5, got %q", m.ActiveProjection().Thread.ModelSelection.Model)
 	}
 
 	m = typeText(t, m, "/provider nonexistent")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.toastLevel != toastError || !strings.Contains(m.toastText, "available:") {
 		t.Fatalf("expected error toast listing available providers, got level=%v text=%q", m.toastLevel, m.toastText)
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = sendKey(t, m, press('k', tea.ModCtrl))
 	m = typeText(t, m, "Switch Provider: codex")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveProjection().Thread.ProviderInstanceID != "codex" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
 		t.Fatalf("expected palette switch to codex with reconciled Supervised mode, got prov=%s mode=%s toast=%q",
 			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	if !m.IsDraftMode() || m.draft.ProviderID != "codex" || m.draft.Model != "gpt-6.2-sol" {
 		t.Fatalf("expected Ctrl+N draft to remember last-picked codex/gpt-6.2-sol, got prov=%s model=%s", m.draft.ProviderID, m.draft.Model)
 	}
@@ -2706,11 +2746,10 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	if m.worktreePillRect.w == 0 {
 		t.Fatalf("expected non-zero worktreePillRect in draft mode")
 	}
-	next, _ = m.Update(tea.MouseMsg{
+	next, _ = m.Update(tea.MouseClickMsg{
 		X:      m.worktreePillRect.x + 1,
 		Y:      m.worktreePillRect.y,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
+		Button: tea.MouseLeft,
 	})
 	m = next.(Model)
 	if !m.draft.UseWorktree {
@@ -2718,17 +2757,17 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 
 	m = typeText(t, m, "/new-modal")
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayNewThread {
 		t.Fatalf("expected OverlayNewThread")
 	}
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 {
 		t.Fatalf("expected 1 created thread from modal, got %d", len(fb.createdInputs))
 	}
@@ -2757,11 +2796,11 @@ func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
 		t.Fatalf("expected active thread thr_1, got %q", m.ActiveThreadID())
 	}
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlO})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyLeft})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press('o', tea.ModCtrl))
+	m = sendKey(t, m, press(tea.KeyLeft))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayModelPicker {
 		t.Fatalf("expected provider switch blocked while run_live is active")
 	}
@@ -2779,7 +2818,7 @@ func TestModelPickerRefreshesRunStateWhileOpen(t *testing.T) {
 	})
 	m = runCmd(t, next.(Model), cmd)
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.Overlay() != OverlayNone {
 		t.Fatalf("expected provider switch unblocked after run completion while picker stayed open")
 	}
@@ -2793,22 +2832,22 @@ func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
 	m := bootModel(t, fb, 44, 24)
 	defer m.Close()
 
-	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = sendKey(t, m, press('n', tea.ModCtrl))
 	m.draft.Model = "claude-very-long-model-name-for-narrow-strip"
 	m.draft.RuntimeMode = domain.RuntimeModeFullAccess
 	m.draft.InteractionMode = domain.InteractionModePlan
 	m.recalculateLayout()
 
-	for y, line := range strings.Split(ansi.Strip(m.View()), "\n") {
+	for y, line := range strings.Split(screen(m), "\n") {
 		if x := strings.Index(line, "Send"); x >= 0 {
-			click := tea.MouseMsg{X: ansi.StringWidth(line[:x]), Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+			click := tea.MouseClickMsg{X: ansi.StringWidth(line[:x]), Y: y, Button: tea.MouseLeft}
 			next, _ := m.Update(click)
 			m = next.(Model)
 			if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
-				t.Fatalf("clicking Send activated another control on a narrow terminal:\n%s", m.View())
+				t.Fatalf("clicking Send activated another control on a narrow terminal:\n%s", screen(m))
 			}
 			return
 		}
 	}
-	t.Fatalf("missing Send action on a narrow terminal:\n%s", m.View())
+	t.Fatalf("missing Send action on a narrow terminal:\n%s", screen(m))
 }

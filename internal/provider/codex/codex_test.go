@@ -67,6 +67,7 @@ func TestHelperProcess(t *testing.T) {
 	initialized := false
 	threadSeq := 0
 	turnSeq := 0
+	loaded := make(map[string]bool)
 
 	for {
 		msg := readMsg()
@@ -159,6 +160,7 @@ func TestHelperProcess(t *testing.T) {
 				continue
 			}
 			threadSeq++
+			loaded[fmt.Sprintf("codex_thr_%d", threadSeq)] = true
 			sendResult(id, map[string]any{
 				"thread": map[string]any{
 					"id":    fmt.Sprintf("codex_thr_%d", threadSeq),
@@ -170,6 +172,7 @@ func TestHelperProcess(t *testing.T) {
 		case "thread/resume":
 			var p ThreadResumeParams
 			_ = json.Unmarshal(msg.Params, &p)
+			loaded[p.ThreadID] = true
 			sendResult(id, map[string]any{
 				"thread": map[string]any{
 					"id":  p.ThreadID,
@@ -192,8 +195,16 @@ func TestHelperProcess(t *testing.T) {
 				sendError(id, -32601, "Method not found: thread/rollback")
 				continue
 			}
+			if mode == "revert_unknown_variant" {
+				sendError(id, -32600, "Invalid request: unknown variant `thread/rollback`, expected one of `initialize`, `thread/revert`")
+				continue
+			}
 			var p ThreadRollbackParams
 			_ = json.Unmarshal(msg.Params, &p)
+			if !loaded[p.ThreadID] {
+				sendError(id, -32600, "thread not found: "+p.ThreadID)
+				continue
+			}
 			sendResult(id, map[string]any{
 				"thread": map[string]any{
 					"id": p.ThreadID,
@@ -205,6 +216,10 @@ func TestHelperProcess(t *testing.T) {
 			_ = json.Unmarshal(msg.Params, &p)
 			if p.BeforeTurnID == "" {
 				sendError(id, -32602, "missing beforeTurnId")
+				continue
+			}
+			if !loaded[p.ThreadID] {
+				sendError(id, -32600, "thread not found: "+p.ThreadID)
 				continue
 			}
 			sendResult(id, map[string]any{
@@ -268,6 +283,21 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_cmd1", "type": "commandExecution", "command": "go test ./...", "status": "completed", "aggregatedOutput": "PASS\n", "exitCode": exitZero},
 				})
+				readActions := []map[string]any{{"type": "read", "command": "cat main.go", "name": "main.go", "path": "/repo/main.go"}}
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_read1", "type": "commandExecution", "command": "cat main.go", "status": "completed", "commandActions": readActions},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_search1", "type": "commandExecution", "command": "rg Decide", "status": "completed",
+						"commandActions": []map[string]any{{"type": "search", "command": "rg Decide", "query": "Decide"}}},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_mixed1", "type": "commandExecution", "command": "cat main.go && make", "status": "completed",
+						"commandActions": append(readActions, map[string]any{"type": "unknown", "command": "make"})},
+				})
 				// File change item
 				sendNotif("item/completed", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
@@ -329,6 +359,18 @@ func TestHelperProcess(t *testing.T) {
 				sendNotif("turn/started", map[string]any{
 					"threadId": p.ThreadID,
 					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+
+				sendNotif("item/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turnId":   nativeTurnID,
+					"item": map[string]any{
+						"type":    "commandExecution",
+						"id":      "itm_cmd_req",
+						"command": "git status",
+						"cwd":     p.CWD,
+						"status":  "inProgress",
+					},
 				})
 
 				// Server-initiated command approval request (string RPC ID)
@@ -659,6 +701,7 @@ func TestStreamToolsPlanAndTokens(t *testing.T) {
 		gotText      string
 		gotTokens    *domain.TokenUsage
 		termEv       *provider.ProviderEvent
+		byCommand    = map[string]domain.TurnItem{}
 	)
 	timeout := time.After(5 * time.Second)
 loop:
@@ -679,6 +722,7 @@ loop:
 				gotTokens = ev.TokenUsage
 			case provider.EventTurnItemUpdated:
 				if ev.TurnItem != nil {
+					byCommand[ev.TurnItem.Command] = *ev.TurnItem
 					switch ev.TurnItem.Type {
 					case domain.TurnItemReasoning:
 						if !ev.TurnItem.Streaming {
@@ -711,6 +755,15 @@ loop:
 	}
 	if gotCmdDelta != "PASS\n" || !gotCmdDone {
 		t.Fatalf("unexpected command execution: delta=%q done=%v", gotCmdDelta, gotCmdDone)
+	}
+	if got := byCommand["cat main.go"]; got.Type != domain.TurnItemFileRead || got.FileName != "/repo/main.go" {
+		t.Fatalf("expected a command that only reads to be a file read, got %+v", got)
+	}
+	if got := byCommand["rg Decide"]; got.Type != domain.TurnItemFileSearch || got.Pattern != "Decide" {
+		t.Fatalf("expected a search command to be a file search, got %+v", got)
+	}
+	if got := byCommand["cat main.go && make"]; got.Type != domain.TurnItemCommandExecution {
+		t.Fatalf("a command that does more than explore must stay a command, got %q", got.Type)
 	}
 	if !strings.Contains(gotFileDiff, "+hello world") {
 		t.Fatalf("expected unified patch diff, got %q", gotFileDiff)
@@ -749,6 +802,7 @@ func TestApprovalsAndUserInput(t *testing.T) {
 	}
 
 	var gotCmd, gotFile, gotQuestion bool
+	var commandItemID domain.TurnItemID
 	timeout := time.After(5 * time.Second)
 	for {
 		select {
@@ -761,6 +815,9 @@ func TestApprovalsAndUserInput(t *testing.T) {
 				switch req.Kind {
 				case domain.RequestKindCommand:
 					gotCmd = true
+					if req.ToolItemID == nil || *req.ToolItemID != commandItemID {
+						t.Fatalf("approval must point at the command timeline item %q, got %v", commandItemID, req.ToolItemID)
+					}
 					d := domain.ApprovalAccept
 					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &d}); err != nil {
 						t.Fatalf("respond cmd approval: %v", err)
@@ -780,6 +837,9 @@ func TestApprovalsAndUserInput(t *testing.T) {
 						t.Fatalf("respond question: %v", err)
 					}
 				}
+			}
+			if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution {
+				commandItemID = ev.TurnItem.ID
 			}
 			if ev.Type == provider.EventTurnTerminal {
 				if !gotCmd || !gotFile || !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {
@@ -950,26 +1010,27 @@ testForkRollback:
 		t.Fatalf("unexpected rollback head ref: %+v", snap.ProviderThread.NativeConversationHeadRef)
 	}
 
-	// 2) Test automatic thread/revert fallback when app-server returns -32601 for thread/rollback.
-	fallbackAdapter := newFakeCodexAdapter(t, "revert_fallback")
-	fsess, err := fallbackAdapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
-	if err != nil {
-		t.Fatalf("OpenSession fallback: %v", err)
-	}
-	defer fsess.Close(ctx)
-	fpt, err := fsess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
-	if err != nil {
-		t.Fatalf("EnsureThread fallback: %v", err)
-	}
-	if _, err := fsess.RollbackThread(ctx, provider.RollbackThreadInput{
-		ProviderThread:      fpt,
-		ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
-		Target: provider.RollbackTarget{
-			Type:         "provider_turn",
-			ProviderTurn: &t1,
-		},
-	}); err != nil {
-		t.Fatalf("RollbackThread revert fallback failed: %v", err)
+	for _, mode := range []string{"revert_fallback", "revert_unknown_variant"} {
+		fallbackAdapter := newFakeCodexAdapter(t, mode)
+		fsess, err := fallbackAdapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatalf("OpenSession fallback: %v", err)
+		}
+		defer fsess.Close(ctx)
+		saved := domain.ProviderThread{
+			ID:              domain.NewProviderThreadID(),
+			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: "codex_thr_saved", Strength: domain.NativeRefStrong},
+		}
+		if _, err := fsess.RollbackThread(ctx, provider.RollbackThreadInput{
+			ProviderThread:      saved,
+			ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
+			Target: provider.RollbackTarget{
+				Type:         "provider_turn",
+				ProviderTurn: &t1,
+			},
+		}); err != nil {
+			t.Fatalf("RollbackThread %s: %v", mode, err)
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -165,6 +166,61 @@ func TestHelperProcess(t *testing.T) {
 				},
 			},
 		})
+		writeLine(map[string]any{
+			"type":       "assistant",
+			"session_id": "sess_claude_001",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []map[string]any{
+					{"type": "tool_use", "id": "toolu_read_1", "name": "Read", "input": map[string]any{"file_path": "/repo/main.go"}},
+				},
+			},
+		})
+		writeLine(map[string]any{
+			"type":       "user",
+			"session_id": "sess_claude_001",
+			"message": map[string]any{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "tool_result", "tool_use_id": "toolu_read_1", "content": "package main\n", "is_error": false},
+				},
+			},
+		})
+		for _, edit := range []struct {
+			id, name      string
+			input, result map[string]any
+		}{
+			{
+				id: "toolu_edit_1", name: "Edit",
+				input: map[string]any{"file_path": "/repo/main.go", "old_string": "beta", "new_string": "BETA"},
+				result: map[string]any{"filePath": "/repo/main.go", "structuredPatch": []map[string]any{
+					{"oldStart": 7, "oldLines": 2, "newStart": 7, "newLines": 2, "lines": []string{" alpha", "-beta", "+BETA"}},
+				}},
+			},
+			{
+				id: "toolu_write_1", name: "Write",
+				input:  map[string]any{"file_path": "/repo/new.txt", "content": "hi\n"},
+				result: map[string]any{"type": "create", "filePath": "/repo/new.txt", "content": "hi\n", "structuredPatch": []any{}},
+			},
+		} {
+			writeLine(map[string]any{
+				"type":       "assistant",
+				"session_id": "sess_claude_001",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": []map[string]any{{"type": "tool_use", "id": edit.id, "name": edit.name, "input": edit.input}},
+				},
+			})
+			writeLine(map[string]any{
+				"type":       "user",
+				"session_id": "sess_claude_001",
+				"message": map[string]any{
+					"role":    "user",
+					"content": []map[string]any{{"type": "tool_result", "tool_use_id": edit.id, "content": "ok"}},
+				},
+				"tool_use_result": edit.result,
+			})
+		}
 		// Assistant text deltas
 		writeLine(map[string]any{
 			"type":       "stream_event",
@@ -199,6 +255,26 @@ func TestHelperProcess(t *testing.T) {
 			"event":      map[string]any{"type": "content_block_stop", "index": 2},
 		})
 		writeLine(map[string]any{
+			"type":       "stream_event",
+			"session_id": "sess_claude_001",
+			"event": map[string]any{
+				"type":  "message_delta",
+				"usage": map[string]any{"output_tokens": 25},
+			},
+		})
+		writeLine(map[string]any{
+			"type":               "stream_event",
+			"session_id":         "sess_claude_001",
+			"parent_tool_use_id": "toolu_task_1",
+			"event": map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id":    "msg_subagent",
+					"usage": map[string]any{"input_tokens": 9000, "output_tokens": 700},
+				},
+			},
+		})
+		writeLine(map[string]any{
 			"type":           "result",
 			"subtype":        "success",
 			"is_error":       false,
@@ -206,11 +282,52 @@ func TestHelperProcess(t *testing.T) {
 			"result":         "Hello world!",
 			"total_cost_usd": 0.0123,
 			"usage": map[string]any{
-				"input_tokens":            100,
-				"cache_read_input_tokens": 40,
-				"output_tokens":           25,
+				"input_tokens":            9300,
+				"cache_read_input_tokens": 120,
+				"output_tokens":           900,
 			},
 		})
+
+	case "replies_around_tool":
+		if readFrame() == nil {
+			return
+		}
+		frame := func(kind string, fields map[string]any) {
+			fields["type"] = kind
+			fields["session_id"] = "sess_replies"
+			writeLine(fields)
+		}
+		event := func(fields map[string]any) {
+			frame("stream_event", map[string]any{"event": fields})
+		}
+		textBlock := func(text string) map[string]any { return map[string]any{"type": "text", "text": text} }
+		snapshot := func(messageID string, blocks ...any) {
+			frame("assistant", map[string]any{"message": map[string]any{"id": messageID, "role": "assistant", "content": blocks}})
+		}
+		stream := func(index int, text string) {
+			event(map[string]any{"type": "content_block_start", "index": index, "content_block": textBlock("")})
+			event(map[string]any{"type": "content_block_delta", "index": index, "delta": map[string]any{"type": "text_delta", "text": text}})
+		}
+		event(map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_before"}})
+		for index, text := range []string{"Checking the tests.", "Running them now."} {
+			stream(index, text)
+			snapshot("msg_before", textBlock(text))
+			event(map[string]any{"type": "content_block_stop", "index": index})
+		}
+		frame("assistant", map[string]any{"message": map[string]any{"id": "msg_before", "role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "toolu_between", "name": "Bash", "input": map[string]any{"command": "go test"}},
+		}}})
+		frame("assistant", map[string]any{"parent_tool_use_id": "toolu_between", "message": map[string]any{"id": "msg_sub", "role": "assistant", "content": []any{textBlock("Subagent chatter.")}}})
+		frame("user", map[string]any{"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "toolu_between", "content": "ok"},
+		}}})
+		event(map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_after"}})
+		stream(0, "All tests pass.")
+		stream(1, "Nothing else to do.")
+		snapshot("msg_after", textBlock("All tests pass."), textBlock("Nothing else to do."))
+		event(map[string]any{"type": "content_block_stop", "index": 0})
+		event(map[string]any{"type": "content_block_stop", "index": 1})
+		frame("result", map[string]any{"subtype": "success", "is_error": false, "result": "All tests pass."})
 
 	case "approval_and_question":
 		if readFrame() == nil {
@@ -751,6 +868,9 @@ func TestStreamToolsAndTokenUsage(t *testing.T) {
 		gotToolOutput   string
 		gotTokens       *domain.TokenUsage
 		termEv          *provider.ProviderEvent
+		readItem        domain.TurnItem
+		editPreviews    []domain.TextEdit
+		appliedEdits    []domain.TurnItem
 		assistantOrds   []int
 		reasoningOrds   []int
 	)
@@ -771,6 +891,14 @@ loop:
 			case provider.EventTurnItemUpdated:
 				if ev.TurnItem != nil {
 					switch ev.TurnItem.Type {
+					case domain.TurnItemFileRead:
+						readItem = *ev.TurnItem
+					case domain.TurnItemFileChange:
+						if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+							appliedEdits = append(appliedEdits, *ev.TurnItem)
+						} else {
+							editPreviews = append(editPreviews, ev.TurnItem.Edits...)
+						}
 					case domain.TurnItemReasoning:
 						reasoningOrds = append(reasoningOrds, ev.TurnItem.Ordinal)
 						if !ev.TurnItem.Streaming {
@@ -815,8 +943,30 @@ loop:
 	if !gotToolStart || !gotToolDone || strings.TrimSpace(gotToolOutput) != "hi" {
 		t.Fatalf("unexpected tool lifecycle: start=%v done=%v out=%q", gotToolStart, gotToolDone, gotToolOutput)
 	}
+	if readItem.FileName != "/repo/main.go" || readItem.Status != domain.TurnItemStatusCompleted {
+		t.Fatalf("expected Read to be reported as a completed file read, got %+v", readItem)
+	}
+	wantPreviews := []domain.TextEdit{{Path: "/repo/main.go", Old: "beta", New: "BETA"}, {Path: "/repo/new.txt", New: "hi\n"}}
+	if !slices.Equal(editPreviews, wantPreviews) {
+		t.Fatalf("expected pending edits to carry their text, got %+v", editPreviews)
+	}
+	wantPatches := []string{
+		"--- /repo/main.go\n+++ /repo/main.go\n@@ -7,2 +7,2 @@\n alpha\n-beta\n+BETA\n",
+		"--- /dev/null\n+++ /repo/new.txt\n@@ -0,0 +1 @@\n+hi\n",
+	}
+	if len(appliedEdits) != len(wantPatches) {
+		t.Fatalf("expected %d applied edits, got %+v", len(wantPatches), appliedEdits)
+	}
+	for i, want := range wantPatches {
+		if appliedEdits[i].DiffStr != want || appliedEdits[i].Edits != nil {
+			t.Fatalf("applied edit %d must carry the reported patch in place of the preview: %+v", i, appliedEdits[i])
+		}
+	}
 	if gotTokens == nil || gotTokens.InputTokens != 140 || gotTokens.OutputTokens != 25 || gotTokens.CachedInputTokens != 40 {
-		t.Fatalf("unexpected token usage: %+v", gotTokens)
+		t.Fatalf("context usage must describe the latest main model call, not turn totals or subagents: %+v", gotTokens)
+	}
+	if gotTokens.TotalCostUSD == nil || *gotTokens.TotalCostUSD != 0.0123 {
+		t.Fatalf("expected the reported session cost, got %v", gotTokens.TotalCostUSD)
 	}
 	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
 		t.Fatalf("expected completed terminal event, got %+v", termEv)
@@ -831,6 +981,62 @@ loop:
 		if reasoningOrds[i] != reasoningOrds[0] || reasoningOrds[0] == 0 {
 			t.Fatalf("reasoning item ordinal drifted or zero: %v", reasoningOrds)
 		}
+	}
+}
+
+func TestRepliesAroundAToolCallStaySeparate(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "replies_around_tool")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "check", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	items := make(map[domain.TurnItemID]domain.TurnItem)
+	timeout := time.After(5 * time.Second)
+	for settled := false; !settled; {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn settled")
+			}
+			if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil {
+				items[ev.TurnItem.ID] = *ev.TurnItem
+			}
+			settled = ev.Type == provider.EventTurnTerminal
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to settle")
+		}
+	}
+
+	ordered := slices.SortedFunc(maps.Values(items), func(a, b domain.TurnItem) int { return a.Ordinal - b.Ordinal })
+	var got []string
+	messages := make(map[domain.MessageID]bool)
+	for _, item := range ordered {
+		got = append(got, string(item.Type)+" "+item.Text)
+		if item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil {
+			messages[*item.MessageID] = true
+		}
+	}
+	want := []string{
+		"assistant_message Checking the tests.", "assistant_message Running them now.", "command_execution ",
+		"assistant_message All tests pass.", "assistant_message Nothing else to do.",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("items in order = %q, want %q", got, want)
+	}
+	if len(messages) != 4 {
+		t.Fatalf("expected each reply to keep its own message, got %d", len(messages))
 	}
 }
 
@@ -858,6 +1064,7 @@ func TestApprovalAndAskUserQuestion(t *testing.T) {
 	}
 
 	var gotApproval, gotQuestion bool
+	var bashItemID domain.TurnItemID
 	var termEv *provider.ProviderEvent
 	timeout := time.After(5 * time.Second)
 loop:
@@ -872,6 +1079,9 @@ loop:
 				switch req.Kind {
 				case domain.RequestKindCommand:
 					gotApproval = true
+					if req.ToolItemID == nil || *req.ToolItemID != bashItemID {
+						t.Fatalf("approval must point at the Bash timeline item %q, got %v", bashItemID, req.ToolItemID)
+					}
 					d := domain.ApprovalAccept
 					if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
 						RequestID: req.ID,
@@ -891,6 +1101,9 @@ loop:
 						t.Fatalf("RespondToRuntimeRequest question: %v", err)
 					}
 				}
+			}
+			if ev.TurnItem != nil && ev.TurnItem.ToolName == "Bash" {
+				bashItemID = ev.TurnItem.ID
 			}
 			if ev.Type == provider.EventTurnTerminal {
 				cp := ev

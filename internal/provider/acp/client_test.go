@@ -823,6 +823,27 @@ func runFakeACPAgent(scenario string) {
 						"status":        "in_progress",
 						"rawInput":      map[string]any{"command": "go test ./..."},
 					})
+					for _, update := range []string{"tool_call", "tool_call_update"} {
+						sendUpdate(req.SessionID, map[string]any{
+							"sessionUpdate": update,
+							"toolCallId":    "tc-edit",
+							"title":         "edit",
+							"kind":          "edit",
+							"status":        "completed",
+							"content": []map[string]any{
+								{"type": "diff", "path": "/repo/main.go", "oldText": "beta", "newText": "BETA"},
+							},
+						})
+					}
+					for id, kind := range map[string]string{"tc-read": "read", "tc-search": "search", "tc-fetch": "fetch"} {
+						sendUpdate(req.SessionID, map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    id,
+							"title":         kind,
+							"kind":          kind,
+							"status":        "completed",
+						})
+					}
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "tool_call_update",
 						"toolCallId":    "tc-1",
@@ -850,7 +871,16 @@ func runFakeACPAgent(scenario string) {
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": "from ACP!"},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "usage_update",
+						"used":          1200,
+						"size":          200000,
+						"cost":          map[string]any{"amount": 0.5, "currency": "USD"},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{
+						StopReason: StopReasonEndTurn,
+						Usage:      &Usage{TotalTokens: 5000, InputTokens: 4000, OutputTokens: 1000},
+					})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "ask_permission":

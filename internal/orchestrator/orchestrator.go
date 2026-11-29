@@ -1215,16 +1215,8 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 
 	srcPT := activeProviderThread(&srcProj, srcProj.Thread.ProviderInstanceID)
 	sourceBusy := e.policy.ActiveRun(&srcProj) != nil
-	hasNativeTurnBoundary := false
-	if sourceRun != nil && sourceRun.ActiveAttemptID != nil {
-		for _, pt := range srcProj.ProviderTurns {
-			if pt.RunAttemptID != nil && *pt.RunAttemptID == *sourceRun.ActiveAttemptID &&
-				pt.NativeTurnRef != nil && pt.NativeTurnRef.NativeID != "" {
-				hasNativeTurnBoundary = true
-				break
-			}
-		}
-	}
+	hasNativeTurnBoundary := sourceRun != nil && srcPT != nil &&
+		nativeTurnOfRun(&srcProj, sourceRun.ID, srcPT.ID) != nil
 
 	resolution := handoff.ResolveForkStrategy(handoff.ForkStrategyInput{
 		SourceProjection:      &srcProj,

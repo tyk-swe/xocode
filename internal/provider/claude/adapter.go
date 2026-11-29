@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -291,6 +292,9 @@ type activeToolState struct {
 	command   string
 	fileName  string
 	pattern   string
+	edits     []domain.TextEdit
+	output    string
+	patch     string
 	settled   bool
 }
 
@@ -315,11 +319,9 @@ type activeTurnState struct {
 	streamBlocks     map[int]*activeStreamBlock
 	openTools        map[string]*activeToolState
 	currentUsage     Usage
-	assistantMsgID   domain.MessageID
-	assistantItemID  domain.TurnItemID
-	assistantOrdinal int
-	reasoningItemID  domain.TurnItemID
-	reasoningOrdinal int
+	apiMessageID     string
+	replies          []replyItem
+	messageStart     int
 	usageLimited     bool
 	rateLimitResetAt *time.Time
 	finalText        string
@@ -333,6 +335,54 @@ func (t *activeTurnState) markStarted() {
 
 func (t *activeTurnState) nextOrdinal() int {
 	return int(t.itemSeq.Add(1))
+}
+
+type replyItem struct {
+	kind        string
+	id          domain.TurnItemID
+	messageID   domain.MessageID
+	ordinal     int
+	snapshotted bool
+}
+
+func (t *activeTurnState) beginAPIMessage(id string) {
+	if id == "" || id == t.apiMessageID {
+		return
+	}
+	t.apiMessageID = id
+	t.messageStart = len(t.replies)
+}
+
+func (t *activeTurnState) newReply(kind string) replyItem {
+	reply := replyItem{kind: kind, id: domain.NewTurnItemID(), messageID: domain.NewMessageID(), ordinal: t.nextOrdinal()}
+	t.replies = append(t.replies, reply)
+	return reply
+}
+
+func (t *activeTurnState) openReply(kind string) replyItem {
+	open := t.replies[t.messageStart:]
+	if i := slices.IndexFunc(open, func(r replyItem) bool { return r.kind == kind }); i >= 0 {
+		return open[i]
+	}
+	return t.newReply(kind)
+}
+
+func (t *activeTurnState) snapshotReply(kind string) replyItem {
+	open := t.replies[t.messageStart:]
+	i := slices.IndexFunc(open, func(r replyItem) bool { return r.kind == kind && !r.snapshotted })
+	if i < 0 {
+		t.newReply(kind)
+		i = len(t.replies) - 1 - t.messageStart
+	}
+	t.replies[t.messageStart+i].snapshotted = true
+	return t.replies[t.messageStart+i]
+}
+
+func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
+	if i := slices.IndexFunc(t.replies, func(r replyItem) bool { return r.id == id }); i >= 0 {
+		return t.replies[i]
+	}
+	return replyItem{}
 }
 
 type parsedClaudeOptions struct {
@@ -1011,13 +1061,14 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 	itemID := domain.TurnItemID(upd.ItemID)
 	now := time.Now().UTC()
 
+	s.mu.Lock()
+	reply := turn.reply(itemID)
+	if upd.Kind != "thinking" && upd.Text != "" {
+		turn.finalText = upd.Text
+	}
+	s.mu.Unlock()
+
 	if upd.Kind == "thinking" {
-		s.mu.Lock()
-		if turn.reasoningOrdinal == 0 {
-			turn.reasoningOrdinal = turn.nextOrdinal()
-		}
-		ord := turn.reasoningOrdinal
-		s.mu.Unlock()
 		if upd.Delta != "" {
 			s.emit(provider.ProviderEvent{
 				Type:             provider.EventReasoningDelta,
@@ -1050,7 +1101,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 				RunID:            &runID,
 				ProviderThreadID: &ptID,
 				ProviderTurnID:   &turnID,
-				Ordinal:          ord,
+				Ordinal:          reply.ordinal,
 				Status:           status,
 				Text:             upd.Text,
 				Streaming:        !upd.Completed,
@@ -1061,22 +1112,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 		return
 	}
 
-	// Assistant text delta / completion.
-	s.mu.Lock()
-	msgID := turn.assistantMsgID
-	if msgID == "" {
-		msgID = domain.NewMessageID()
-		turn.assistantMsgID = msgID
-	}
-	if turn.assistantOrdinal == 0 {
-		turn.assistantOrdinal = turn.nextOrdinal()
-	}
-	ord := turn.assistantOrdinal
-	if upd.Text != "" {
-		turn.finalText = upd.Text
-	}
-	s.mu.Unlock()
-
+	msgID := reply.messageID
 	if upd.Delta != "" {
 		s.emit(provider.ProviderEvent{
 			Type:             provider.EventTextDelta,
@@ -1127,7 +1163,7 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 			RunID:            &runID,
 			ProviderThreadID: &ptID,
 			ProviderTurnID:   &turnID,
-			Ordinal:          ord,
+			Ordinal:          reply.ordinal,
 			MessageID:        &msgID,
 			Status:           msgStatus,
 			Text:             upd.Text,
@@ -1244,9 +1280,15 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 	body := ev.Event
 	switch body.Type {
 	case "message_start":
-		if body.Message != nil && body.Message.Usage != nil {
+		if ev.ParentToolUseID != nil || body.Message == nil {
+			return
+		}
+		s.mu.Lock()
+		turn.beginAPIMessage(body.Message.ID)
+		s.mu.Unlock()
+		if body.Message.Usage != nil {
 			s.mu.Lock()
-			turn.currentUsage = MergeStreamUsage(turn.currentUsage, *body.Message.Usage)
+			turn.currentUsage = *body.Message.Usage
 			usageCopy := turn.currentUsage
 			s.mu.Unlock()
 			s.emitTokenUsage(turn, usageCopy, nil)
@@ -1264,20 +1306,9 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 			toolName:  cb.Name,
 		}
 		switch cb.Type {
-		case "text":
-			if turn.assistantItemID == "" {
-				turn.assistantItemID = domain.NewTurnItemID()
-			}
-			if turn.assistantMsgID == "" {
-				turn.assistantMsgID = domain.NewMessageID()
-			}
-			blk.itemID = turn.assistantItemID
-			blk.messageID = turn.assistantMsgID
-		case "thinking":
-			if turn.reasoningItemID == "" {
-				turn.reasoningItemID = domain.NewTurnItemID()
-			}
-			blk.itemID = turn.reasoningItemID
+		case "text", "thinking":
+			reply := turn.newReply(cb.Type)
+			blk.itemID, blk.messageID = reply.id, reply.messageID
 		case "tool_use":
 			blk.itemID = domain.NewTurnItemID()
 		}
@@ -1333,7 +1364,7 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		}
 
 	case "message_delta":
-		if body.Usage != nil {
+		if ev.ParentToolUseID == nil && body.Usage != nil {
 			s.mu.Lock()
 			turn.currentUsage = MergeStreamUsage(turn.currentUsage, *body.Usage)
 			usageCopy := turn.currentUsage
@@ -1364,7 +1395,7 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.mu.Unlock()
 	}
 
-	if msg.Message.Usage != nil {
+	if msg.ParentToolUseID == nil && msg.Message.Usage != nil {
 		s.mu.Lock()
 		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *msg.Message.Usage)
 		usageCopy := turn.currentUsage
@@ -1372,46 +1403,31 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.emitTokenUsage(turn, usageCopy, nil)
 	}
 
-	var textParts []string
-	var thinkingParts []string
+	if msg.ParentToolUseID == nil {
+		s.mu.Lock()
+		turn.beginAPIMessage(msg.Message.ID)
+		s.mu.Unlock()
+	}
+
 	for _, blk := range msg.Message.Content {
-		switch blk.Type {
-		case "text":
-			if blk.Text != "" {
-				textParts = append(textParts, blk.Text)
-			}
-		case "thinking":
-			if blk.Thinking != "" {
-				thinkingParts = append(thinkingParts, blk.Thinking)
-			}
-		case "tool_use":
-			if blk.ID != "" {
-				s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
-			}
+		switch {
+		case blk.Type == "tool_use" && blk.ID != "":
+			s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
+		case msg.ParentToolUseID != nil:
+		case blk.Type == "text":
+			s.completeReply(turn, blk.Type, blk.Text)
+		case blk.Type == "thinking":
+			s.completeReply(turn, blk.Type, blk.Thinking)
 		}
 	}
+}
 
-	if len(thinkingParts) > 0 {
-		s.mu.Lock()
-		if turn.reasoningItemID == "" {
-			turn.reasoningItemID = domain.NewTurnItemID()
-		}
-		itemID := turn.reasoningItemID
-		s.mu.Unlock()
-		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "thinking", strings.Join(thinkingParts, "\n"), false)
-	}
-
-	if len(textParts) > 0 {
-		s.mu.Lock()
-		if turn.assistantItemID == "" {
-			turn.assistantItemID = domain.NewTurnItemID()
-		}
-		if turn.assistantMsgID == "" {
-			turn.assistantMsgID = domain.NewMessageID()
-		}
-		itemID := turn.assistantItemID
-		s.mu.Unlock()
-		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "text", strings.Join(textParts, ""), false)
+func (s *Session) completeReply(turn *activeTurnState, kind, text string) {
+	s.mu.Lock()
+	itemID := turn.snapshotReply(kind).id
+	s.mu.Unlock()
+	if text != "" {
+		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), kind, text, false)
 	}
 }
 
@@ -1422,12 +1438,15 @@ func (s *Session) handleUserMessage(msg *UserMessage) {
 	if turn == nil || turn.settled.Load() {
 		return
 	}
-	for _, blk := range msg.ContentBlocks() {
-		if blk.Type != "tool_result" || blk.ToolUseID == "" {
-			continue
-		}
-		output := ExtractToolResultText(blk.Content)
-		s.completeTool(turn, blk.ToolUseID, output, blk.IsError)
+	results := slices.DeleteFunc(msg.ContentBlocks(), func(blk ContentBlock) bool {
+		return blk.Type != "tool_result" || blk.ToolUseID == ""
+	})
+	patch := ""
+	if len(results) == 1 {
+		patch = msg.FilePatch()
+	}
+	for _, blk := range results {
+		s.completeTool(turn, blk.ToolUseID, ExtractToolResultText(blk.Content), patch, blk.IsError)
 	}
 }
 
@@ -1454,20 +1473,14 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	s.activeTurn = nil
 	usageLimited := turn.usageLimited
 	rateLimitResetAt := turn.rateLimitResetAt
-	if res.Usage != nil {
-		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *res.Usage)
-	}
 	finalUsage := turn.currentUsage
+	if finalUsage == (Usage{}) && res.Usage != nil {
+		finalUsage = *res.Usage
+	}
 	hasText := turn.finalText != ""
 	var fallbackItemID domain.TurnItemID
 	if !hasText && !res.IsError && strings.TrimSpace(res.Result) != "" {
-		if turn.assistantItemID == "" {
-			turn.assistantItemID = domain.NewTurnItemID()
-		}
-		if turn.assistantMsgID == "" {
-			turn.assistantMsgID = domain.NewMessageID()
-		}
-		fallbackItemID = turn.assistantItemID
+		fallbackItemID = turn.openReply("text").id
 	}
 	s.providerSess.Status = domain.ProviderSessionReady
 	s.providerSess.UpdatedAt = time.Now().UTC()
@@ -1822,11 +1835,12 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			NativeID: req.RequestID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: s.toolItemID(turn, toolUseID),
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.sessionID,
@@ -2024,6 +2038,17 @@ func (s *Session) emitProposedPlan(turn *activeTurnState, markdown string) {
 	})
 }
 
+func (s *Session) toolItemID(turn *activeTurnState, nativeToolID string) *domain.TurnItemID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, ok := turn.openTools[nativeToolID]
+	if !ok {
+		return nil
+	}
+	id := state.itemID
+	return &id
+}
+
 func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolName string, rawInput json.RawMessage) {
 	if nativeToolID == "" {
 		return
@@ -2063,46 +2088,16 @@ func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolNam
 	if pat, ok := inputMap["pattern"].(string); ok && pat != "" {
 		state.pattern = pat
 	}
+	if edits := claudeEdits(toolName, rawInput); edits != nil {
+		state.edits = edits
+	}
 	stCopy := *state
 	s.mu.Unlock()
 
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	now := time.Now().UTC()
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem: &domain.TurnItem{
-			ID:               stCopy.itemID,
-			Type:             stCopy.itemType,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			NodeID:           &stCopy.nodeID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			NativeItemRef: &domain.ProviderRef{
-				Driver:   domain.DriverClaude,
-				NativeID: stCopy.nativeID,
-				Strength: domain.NativeRefStrong,
-			},
-			Ordinal:   stCopy.ordinal,
-			Status:    domain.TurnItemStatusRunning,
-			ToolName:  stCopy.toolName,
-			Command:   stCopy.command,
-			FileName:  stCopy.fileName,
-			Pattern:   stCopy.pattern,
-			Input:     stCopy.input,
-			StartedAt: &stCopy.startedAt,
-			UpdatedAt: now,
-		},
-	})
+	s.emit(toolItemEvent(turn, stCopy, domain.TurnItemStatusRunning, nil))
 }
 
-func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output string, isError bool) {
+func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output, patch string, isError bool) {
 	s.mu.Lock()
 	state, ok := turn.openTools[nativeToolID]
 	if !ok {
@@ -2117,6 +2112,11 @@ func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output strin
 		turn.openTools[nativeToolID] = state
 	}
 	state.settled = true
+	state.output = output
+	if patch != "" && state.itemType == domain.TurnItemFileChange {
+		state.patch = patch
+		state.edits = nil
+	}
 	stCopy := *state
 	s.mu.Unlock()
 
@@ -2125,41 +2125,7 @@ func (s *Session) completeTool(turn *activeTurnState, nativeToolID, output strin
 	if isError {
 		status = domain.TurnItemStatusFailed
 	}
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem: &domain.TurnItem{
-			ID:               stCopy.itemID,
-			Type:             stCopy.itemType,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			NodeID:           &stCopy.nodeID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			NativeItemRef: &domain.ProviderRef{
-				Driver:   domain.DriverClaude,
-				NativeID: stCopy.nativeID,
-				Strength: domain.NativeRefStrong,
-			},
-			Ordinal:     stCopy.ordinal,
-			Status:      status,
-			ToolName:    stCopy.toolName,
-			Command:     stCopy.command,
-			FileName:    stCopy.fileName,
-			Pattern:     stCopy.pattern,
-			Input:       stCopy.input,
-			Output:      output,
-			StartedAt:   &stCopy.startedAt,
-			CompletedAt: &now,
-			UpdatedAt:   now,
-		},
-	})
+	s.emit(toolItemEvent(turn, stCopy, status, &now))
 }
 
 func (s *Session) settleOpenTools(turn *activeTurnState, terminalStatus domain.TurnItemStatus) {
@@ -2174,41 +2140,48 @@ func (s *Session) settleOpenTools(turn *activeTurnState, terminalStatus domain.T
 	s.mu.Unlock()
 
 	now := time.Now().UTC()
+	for _, st := range toSettle {
+		s.emit(toolItemEvent(turn, st, terminalStatus, &now))
+	}
+}
+
+func toolItemEvent(turn *activeTurnState, state activeToolState, status domain.TurnItemStatus, completedAt *time.Time) provider.ProviderEvent {
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
 	turnID := turn.providerTurnID
-	for _, st := range toSettle {
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
+	return provider.ProviderEvent{
+		Type:             provider.EventTurnItemUpdated,
+		ThreadID:         turn.input.ThreadID,
+		RunID:            &runID,
+		ProviderThreadID: &ptID,
+		ProviderTurnID:   &turnID,
+		TurnItem: &domain.TurnItem{
+			ID:               state.itemID,
+			Type:             state.itemType,
 			ThreadID:         turn.input.ThreadID,
 			RunID:            &runID,
+			NodeID:           &state.nodeID,
 			ProviderThreadID: &ptID,
 			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               st.itemID,
-				Type:             st.itemType,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverClaude,
-					NativeID: st.nativeID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     st.ordinal,
-				Status:      terminalStatus,
-				ToolName:    st.toolName,
-				Command:     st.command,
-				FileName:    st.fileName,
-				Pattern:     st.pattern,
-				Input:       st.input,
-				StartedAt:   &st.startedAt,
-				CompletedAt: &now,
-				UpdatedAt:   now,
+			NativeItemRef: &domain.ProviderRef{
+				Driver:   domain.DriverClaude,
+				NativeID: state.nativeID,
+				Strength: domain.NativeRefStrong,
 			},
-		})
+			Ordinal:     state.ordinal,
+			Status:      status,
+			ToolName:    state.toolName,
+			Command:     state.command,
+			FileName:    state.fileName,
+			Pattern:     state.pattern,
+			Input:       state.input,
+			Output:      state.output,
+			Edits:       state.edits,
+			DiffStr:     state.patch,
+			StartedAt:   &state.startedAt,
+			CompletedAt: completedAt,
+			UpdatedAt:   time.Now().UTC(),
+		},
 	}
 }
 
@@ -2393,12 +2366,44 @@ func turnItemTypeForClaudeTool(toolName string) domain.TurnItemType {
 		return domain.TurnItemCommandExecution
 	case "Edit", "Write", "MultiEdit", "NotebookEdit":
 		return domain.TurnItemFileChange
+	case "Read":
+		return domain.TurnItemFileRead
 	case "Glob", "Grep":
 		return domain.TurnItemFileSearch
 	case "WebSearch", "WebFetch":
 		return domain.TurnItemWebSearch
 	default:
 		return domain.TurnItemDynamicTool
+	}
+}
+
+func claudeEdits(toolName string, rawInput json.RawMessage) []domain.TextEdit {
+	var in struct {
+		FilePath  string `json:"file_path"`
+		OldString string `json:"old_string"`
+		NewString string `json:"new_string"`
+		Content   string `json:"content"`
+		Edits     []struct {
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+		} `json:"edits"`
+	}
+	if json.Unmarshal(rawInput, &in) != nil || in.FilePath == "" {
+		return nil
+	}
+	switch toolName {
+	case "Edit":
+		return []domain.TextEdit{{Path: in.FilePath, Old: in.OldString, New: in.NewString}}
+	case "MultiEdit":
+		edits := make([]domain.TextEdit, 0, len(in.Edits))
+		for _, e := range in.Edits {
+			edits = append(edits, domain.TextEdit{Path: in.FilePath, Old: e.OldString, New: e.NewString})
+		}
+		return edits
+	case "Write":
+		return []domain.TextEdit{{Path: in.FilePath, New: in.Content}}
+	default:
+		return nil
 	}
 }
 

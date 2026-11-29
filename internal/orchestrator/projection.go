@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -368,7 +369,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 				p.Item = direct
 			}
 		}
-		upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta)
+		upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt)
 		if p.Item.Type == domain.TurnItemError {
 			proj.Thread.SettledAt = nil
 		}
@@ -581,11 +582,25 @@ func upsertProviderSession(proj *domain.ThreadProjection, ps domain.ProviderSess
 func upsertProviderThread(proj *domain.ThreadProjection, pt domain.ProviderThread) {
 	for i := range proj.ProviderThreads {
 		if proj.ProviderThreads[i].ID == pt.ID {
+			pt.ContextUsage = carryTokenUsage(proj.ProviderThreads[i].ContextUsage, pt.ContextUsage)
 			proj.ProviderThreads[i] = pt
 			return
 		}
 	}
 	proj.ProviderThreads = append(proj.ProviderThreads, pt)
+}
+
+func carryTokenUsage(prev, next *domain.TokenUsage) *domain.TokenUsage {
+	if prev == nil {
+		return next
+	}
+	if next == nil {
+		return prev
+	}
+	merged := *next
+	merged.MaxTokens = cmp.Or(next.MaxTokens, prev.MaxTokens)
+	merged.TotalCostUSD = cmp.Or(next.TotalCostUSD, prev.TotalCostUSD)
+	return &merged
 }
 
 func upsertProviderTurn(proj *domain.ThreadProjection, turn domain.ProviderTurn) {
@@ -627,7 +642,7 @@ func upsertMessage(proj *domain.ThreadProjection, msg domain.ConversationMessage
 	proj.Messages = append(proj.Messages, msg)
 }
 
-func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendText, appendOutput bool) {
+func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendText, appendOutput bool, occurredAt time.Time) {
 	for i := range proj.TurnItems {
 		if proj.TurnItems[i].ID == item.ID {
 			existing := &proj.TurnItems[i]
@@ -646,17 +661,17 @@ func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendT
 				}
 				return
 			}
-			if item.Ordinal == 0 {
-				item.Ordinal = existing.Ordinal
-			}
-			proj.TurnItems[i] = item
+			replaced := item
+			replaced.Ordinal = cmp.Or(item.Ordinal, existing.Ordinal)
+			replaced.StartedAt = cmp.Or(item.StartedAt, existing.StartedAt)
+			proj.TurnItems[i] = replaced
 			return
 		}
 	}
-	if item.Ordinal == 0 {
-		item.Ordinal = len(proj.TurnItems)
-	}
-	proj.TurnItems = append(proj.TurnItems, item)
+	added := item
+	added.Ordinal = cmp.Or(item.Ordinal, len(proj.TurnItems))
+	added.StartedAt = cmp.Or(item.StartedAt, &occurredAt)
+	proj.TurnItems = append(proj.TurnItems, added)
 }
 
 func upsertPlan(proj *domain.ThreadProjection, plan domain.PlanArtifact) {

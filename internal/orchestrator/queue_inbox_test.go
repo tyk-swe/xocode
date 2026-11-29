@@ -695,3 +695,67 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected worktree thread to report UsesIsolatedWorktree=true")
 	}
 }
+
+func TestForkFromARunStopsTheProviderForkAtThatTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	env := newOrchestratorTestEnv(t, false)
+	source := env.createThread("Fork source", false)
+
+	send := func(threadID domain.ThreadID, text string, completed int) domain.ThreadProjection {
+		t.Helper()
+		if _, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: threadID},
+			Text:        text,
+		}); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		for {
+			proj, found, err := env.engine.GetThreadProjection(ctx, threadID)
+			if err != nil || !found {
+				t.Fatalf("GetThreadProjection: found=%v err=%v", found, err)
+			}
+			done := 0
+			for _, run := range proj.Runs {
+				if run.Status == domain.RunStatusCompleted {
+					done++
+				}
+			}
+			if done == completed {
+				return proj
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("run %q did not complete", text)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+
+	send(source.Thread.ID, "first", 1)
+	proj := send(source.Thread.ID, "second", 2)
+	first := proj.Runs[0]
+	var boundary domain.ProviderTurnID
+	for _, turn := range proj.ProviderTurns {
+		if turn.RunAttemptID != nil && *turn.RunAttemptID == *first.ActiveAttemptID {
+			boundary = turn.ID
+		}
+	}
+
+	forked, err := env.engine.ForkThread(ctx, domain.ThreadForkCommand{
+		SourceThreadID: source.Thread.ID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "run", RunID: first.ID},
+	})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	send(forked.TargetThreadID, "continue", 1)
+
+	calls := env.mockAdapter.ForkCalls()
+	if len(calls) != 1 {
+		t.Fatalf("native fork calls = %d, want 1", len(calls))
+	}
+	if got := calls[0].ProviderTurnID; got == nil || *got != boundary {
+		t.Fatalf("fork boundary = %v, want the first run's turn %s", got, boundary)
+	}
+}

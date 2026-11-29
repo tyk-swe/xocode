@@ -37,6 +37,8 @@ func sampleProjection() *domain.ThreadProjection {
 			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, RunID: &run1, MessageID: &msg1, Text: "Fix token expiry bug", Status: domain.TurnItemStatusCompleted},
 			{ID: domain.NewTurnItemID(), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run1, MessageID: &msg2, Text: "Updated JWT expiry check in auth.go", Status: domain.TurnItemStatusCompleted},
 			{ID: domain.NewTurnItemID(), Type: domain.TurnItemCommandExecution, ThreadID: tid, RunID: &run2, Command: "go test ./...", Output: "PASS", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemFileRead, ThreadID: tid, RunID: &run2, Command: "cat auth.go", Output: "package auth", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemFileSearch, ThreadID: tid, RunID: &run2, Command: "rg Expiry", Output: "auth.go:9", Status: domain.TurnItemStatusCompleted},
 			{ID: domain.NewTurnItemID(), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run2, Text: "All tests pass now.", Status: domain.TurnItemStatusCompleted},
 			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, RunID: &run3, MessageID: &msg3, Text: "Rolled back prompt that must NOT appear", Status: domain.TurnItemStatusCompleted},
 		},
@@ -70,6 +72,11 @@ func TestBuildHandoffExcludesRolledBackAndRespectsBudget(t *testing.T) {
 	}
 	if !strings.Contains(full.SummaryText, "Fix token expiry bug") || !strings.Contains(full.SummaryText, "All tests pass now.") {
 		t.Fatalf("expected visible conversation in summary, got: %s", full.SummaryText)
+	}
+	for _, command := range []string{"Command `cat auth.go` -> package auth", "Command `rg Expiry` -> auth.go:9"} {
+		if !strings.Contains(full.SummaryText, command) {
+			t.Fatalf("expected read and search commands to be handed off, missing %q in: %s", command, full.SummaryText)
+		}
 	}
 	if full.History == nil || full.History.Coverage != "full" || full.History.OmittedItems != 0 {
 		t.Fatalf("expected full history coverage, got %+v", full.History)
@@ -156,6 +163,21 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 	})
 	if fallback.Strategy != StrategyPortableContext || fallback.Handoff == nil {
 		t.Fatalf("expected portable_context fallback when CanForkThread=false, got %+v", fallback)
+	}
+
+	elsewhere := ResolveForkStrategy(ForkStrategyInput{
+		SourceProjection:     proj,
+		SourceDriver:         domain.DriverClaude,
+		SourceInstanceID:     "claude",
+		TargetDriver:         domain.DriverClaude,
+		TargetInstanceID:     "claude",
+		TargetCapabilities:   caps,
+		SourceRun:            &proj.Runs[0],
+		SourceProviderThread: pt,
+		FromSpecificTurn:     true,
+	})
+	if elsewhere.Strategy != StrategyPortableContext || elsewhere.Handoff == nil {
+		t.Fatalf("a fork turn outside the provider thread must not fork it natively, got %+v", elsewhere)
 	}
 }
 

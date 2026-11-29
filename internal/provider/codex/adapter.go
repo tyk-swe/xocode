@@ -376,6 +376,8 @@ type activeItemState struct {
 	startedAt time.Time
 	toolName  string
 	command   string
+	fileName  string
+	pattern   string
 	input     any
 	settled   bool
 }
@@ -940,6 +942,10 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
+	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{ThreadID: nativeThreadID}, &ThreadResumeResult{}); err != nil {
+		return provider.ThreadSnapshot{}, wrapRPCError(err)
+	}
+
 	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
 	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
 	var res ThreadRevertResult
@@ -949,7 +955,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}, &res)
 	if err != nil {
 		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+		if errors.As(err, &rpcErr) && rpcErr.rejectsMethod("thread/rollback") {
 			beforeTurnID := ""
 			for _, t := range turnsToRemove {
 				if t.NativeTurnRef != nil && t.NativeTurnRef.NativeID != "" {
@@ -1341,6 +1347,30 @@ func (s *Session) onItemCompleted(params json.RawMessage) {
 	s.projectItem(turn, n.Item, true)
 }
 
+func classifyCommand(actions []CommandAction) (itemType domain.TurnItemType, fileName, pattern string) {
+	if len(actions) == 0 {
+		return domain.TurnItemCommandExecution, "", ""
+	}
+	itemType = domain.TurnItemFileRead
+	for _, action := range actions {
+		switch action.Type {
+		case "read":
+		case "search", "listFiles":
+			itemType = domain.TurnItemFileSearch
+		default:
+			return domain.TurnItemCommandExecution, "", ""
+		}
+	}
+	switch {
+	case len(actions) > 1:
+		return itemType, "", ""
+	case itemType == domain.TurnItemFileRead:
+		return itemType, actions[0].Path, ""
+	default:
+		return itemType, "", actions[0].Query
+	}
+}
+
 func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed bool) {
 	now := time.Now().UTC()
 	runID := turn.input.RunID
@@ -1403,6 +1433,7 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		s.mu.Lock()
 		st.command = item.Command
 		st.toolName = "command"
+		st.itemType, st.fileName, st.pattern = classifyCommand(item.CommandActions)
 		if completed {
 			st.settled = true
 		}
@@ -1422,7 +1453,7 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			ProviderTurnID:   &turnID,
 			TurnItem: &domain.TurnItem{
 				ID:               stCopy.itemID,
-				Type:             domain.TurnItemCommandExecution,
+				Type:             stCopy.itemType,
 				ThreadID:         turn.input.ThreadID,
 				RunID:            &runID,
 				NodeID:           &stCopy.nodeID,
@@ -1437,6 +1468,8 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 				Status:      status,
 				ToolName:    "command",
 				Command:     item.Command,
+				FileName:    stCopy.fileName,
+				Pattern:     stCopy.pattern,
 				Output:      item.AggregatedOutput,
 				ExitCode:    item.ExitCode,
 				StartedAt:   &stCopy.startedAt,
@@ -1957,10 +1990,22 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 
 // --- Server-Initiated Request Handlers (Approvals & User Input) ---
 
+func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain.TurnItemID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, ok := turn.itemsByNative[nativeItemID]
+	if !ok {
+		return nil
+	}
+	id := state.itemID
+	return &id
+}
+
 func (s *Session) awaitApproval(
 	ctx context.Context,
 	turn *activeTurnState,
 	nativeReqID string,
+	nativeItemID string,
 	kind domain.RequestKind,
 	prompt string,
 	reason string,
@@ -1990,11 +2035,12 @@ func (s *Session) awaitApproval(
 			NativeID: nativeReqID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: s.toolItemID(turn, nativeItemID),
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.sessionID,
@@ -2122,7 +2168,7 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 		nativeID = p.ItemID
 	}
 	prompt := FormatCommandApprovalPrompt(p.Command, p.CWD, p.NetworkApprovalContext)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2142,7 +2188,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	kinds := turn.fileChangeKinds[p.ItemID]
 	s.mu.Unlock()
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, kinds)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2167,7 +2213,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 		}
 	}
 	prompt := FormatPermissionsApprovalPrompt(p.Permissions)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, kind, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, kind, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2201,7 +2247,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 		nativeID = p.CallID
 	}
 	prompt := FormatCommandApprovalPrompt(strings.Join(p.Command, " "), p.CWD, nil)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2218,7 +2264,7 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, nil)
-	decision, err := s.awaitApproval(ctx, turn, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -2427,6 +2473,8 @@ func (s *Session) settleOpenItems(turn *activeTurnState, status domain.TurnItemS
 				Status:      status,
 				ToolName:    st.toolName,
 				Command:     st.command,
+				FileName:    st.fileName,
+				Pattern:     st.pattern,
 				Input:       st.input,
 				StartedAt:   &st.startedAt,
 				CompletedAt: &now,

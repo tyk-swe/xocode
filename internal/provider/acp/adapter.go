@@ -322,6 +322,7 @@ type Session struct {
 	nativeSessionID string
 	activeTurn      *turnState
 	lastTurn        *turnState
+	contextReport   *domain.TokenUsage
 	closed          bool
 	exitedEmitted   bool
 
@@ -1214,6 +1215,9 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			amt := upd.Cost.Amount
 			usage.TotalCostUSD = &amt
 		}
+		s.mu.Lock()
+		s.contextReport = usage
+		s.mu.Unlock()
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTokenUsageUpdated,
 			Driver:            domain.DriverACP,
@@ -1231,6 +1235,17 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 	}
 }
 
+func (ts *turnState) toolItemID(toolCallID string) *domain.TurnItemID {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	tracked, ok := ts.tools[toolCallID]
+	if !ok {
+		return nil
+	}
+	id := tracked.itemID
+	return &id
+}
+
 func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
@@ -1243,13 +1258,15 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	s.mu.Unlock()
 
 	var (
-		threadID = s.threadID
-		runID    *domain.RunID
-		ptID     *domain.ProviderThreadID
-		turnID   *domain.ProviderTurnID
-		nodeID   domain.NodeID
+		threadID   = s.threadID
+		runID      *domain.RunID
+		ptID       *domain.ProviderThreadID
+		turnID     *domain.ProviderTurnID
+		nodeID     domain.NodeID
+		toolItemID *domain.TurnItemID
 	)
 	if ts != nil {
+		toolItemID = ts.toolItemID(req.ToolCall.ToolCallID)
 		r := ts.runID
 		p := ts.providerThreadID
 		t := ts.providerTurnID
@@ -1279,11 +1296,12 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 			NativeID: req.ToolCall.ToolCallID,
 			Strength: domain.NativeRefStrong,
 		},
-		Kind:    kind,
-		Status:  domain.RuntimeRequestPending,
-		Prompt:  prompt,
-		Reason:  reason,
-		Options: options,
+		ToolItemID: toolItemID,
+		Kind:       kind,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     prompt,
+		Reason:     reason,
+		Options:    options,
 		ResponseCapability: domain.RuntimeRequestResponseCapability{
 			Type:              "live",
 			ProviderSessionID: &s.id,
@@ -1679,6 +1697,12 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		if resp.Usage.ThoughtTokens != nil {
 			u.ReasoningOutputTokens = int(*resp.Usage.ThoughtTokens)
 		}
+		s.mu.Lock()
+		report := s.contextReport
+		s.mu.Unlock()
+		if report != nil {
+			u.UsedTokens, u.MaxTokens, u.TotalCostUSD = report.UsedTokens, report.MaxTokens, report.TotalCostUSD
+		}
 		turnUsage = u
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTokenUsageUpdated,
@@ -1947,7 +1971,11 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		itemType = domain.TurnItemCommandExecution
 	case "edit", "delete", "move":
 		itemType = domain.TurnItemFileChange
-	case "search", "fetch":
+	case "read":
+		itemType = domain.TurnItemFileRead
+	case "search":
+		itemType = domain.TurnItemFileSearch
+	case "fetch":
 		itemType = domain.TurnItemWebSearch
 	}
 
@@ -1987,11 +2015,16 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		}
 	}
 
-	var diffParts []string
+	var edits []domain.TextEdit
 	for _, d := range st.Diffs {
-		if d.Path != "" {
-			diffParts = append(diffParts, fmt.Sprintf("--- %s\n+++ %s\n%s", d.Path, d.Path, d.NewText))
+		if d.Path == "" {
+			continue
 		}
+		edit := domain.TextEdit{Path: d.Path, New: d.NewText}
+		if d.OldText != nil {
+			edit.Old = *d.OldText
+		}
+		edits = append(edits, edit)
 	}
 
 	toolName := st.Name
@@ -2021,7 +2054,7 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		Output:      st.Output,
 		FileName:    fileName,
 		FileChanges: fileChanges,
-		DiffStr:     strings.Join(diffParts, "\n"),
+		Edits:       edits,
 		CompletedAt: completedAt,
 		UpdatedAt:   now,
 	}

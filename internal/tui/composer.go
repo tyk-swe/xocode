@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textarea"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -159,10 +159,12 @@ func newComposerModel(theme Theme) composerModel {
 	ta.CharLimit = 16000
 	ta.SetHeight(3)
 	ta.Prompt = ""
-	ta.FocusedStyle.Placeholder = theme.Muted
-	ta.BlurredStyle.Placeholder = theme.Subtle
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	ta.BlurredStyle.CursorLine = lipgloss.NewStyle()
+	styles := ta.Styles()
+	styles.Focused.Placeholder = theme.Muted
+	styles.Blurred.Placeholder = theme.Subtle
+	styles.Focused.CursorLine = lipgloss.NewStyle()
+	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	ta.SetStyles(styles)
 	ta.Focus()
 
 	return composerModel{
@@ -505,7 +507,7 @@ func (c composerModel) PopupView(width, height int) string {
 		return items
 	}
 	header := alignLeftRight(c.theme.SectionHeader.Render(title), c.theme.Subtle.Render(hint), innerW)
-	rendered := c.theme.Pane.Padding(0, 1).Width(max(width-2, 6)).Render(header + "\n" + items)
+	rendered := c.theme.Pane.Padding(0, 1).Width(max(width, 8)).Render(header + "\n" + items)
 	return clampRenderedBox(rendered, width, height)
 }
 
@@ -533,7 +535,7 @@ func (c *composerModel) View(ctx composerRenderCtx) string {
 		accent = c.theme.Primary
 	}
 	return lipgloss.NewStyle().Border(lipgloss.ThickBorder(), false, false, false, true).
-		BorderForeground(accent).Padding(1, 1).Width(c.width - 1).Render(body)
+		BorderForeground(accent).Padding(1, 1).Width(c.width).Render(body)
 }
 
 type composerPillSpans struct {

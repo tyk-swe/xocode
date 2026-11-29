@@ -1,12 +1,13 @@
 package tui
 
 import (
+	"image/color"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/cellbuf"
-	"github.com/muesli/termenv"
+	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
+
+	"charm.land/lipgloss/v2"
 )
 
 const (
@@ -111,37 +112,22 @@ func (m *Model) recalculateLayout() {
 	m.updateComposerPillRects(m.composerRect.y, ch, queued)
 }
 
-func (r paneRect) draw(buf *cellbuf.Buffer, content string, bg lipgloss.Color) {
+func (r paneRect) draw(canvas *lipgloss.Canvas, content string, bg color.Color) {
 	if r.w <= 0 || r.h <= 0 || r.y < 0 {
 		return
 	}
-	rect := cellbuf.Rect(r.x, r.y, r.w, r.h).Intersect(buf.Bounds())
-	cellbuf.SetContentRect(buf, content, rect)
-	if bg != "" {
-		paintBackground(buf, rect, bg)
+	area := uv.Rect(r.x, r.y, r.w, r.h).Intersect(canvas.Bounds())
+	uv.NewStyledString(content).Draw(canvas, area)
+	if bg != nil {
+		paintBackground(canvas, area, bg)
 	}
 }
 
-func paintBackground(buf *cellbuf.Buffer, rect cellbuf.Rectangle, bg lipgloss.Color) {
-	var paint ansi.Color
-	switch c := lipgloss.ColorProfile().Color(string(bg)).(type) {
-	case termenv.RGBColor:
-		paint = bg
-	case termenv.ANSI256Color:
-		paint = ansi.IndexedColor(c)
-	case termenv.ANSIColor:
-		paint = ansi.BasicColor(c)
-	default:
-		return
-	}
-	blank := cellbuf.BlankCell
-	blank.Style.Bg = paint
-	for _, row := range buf.Lines[rect.Min.Y:rect.Max.Y] {
-		for x := rect.Min.X; x < rect.Max.X; x++ {
-			if row[x] == nil {
-				row[x] = &blank
-			} else if row[x].Width > 0 && row[x].Style.Bg == nil {
-				row[x].Style.Bg = paint
+func paintBackground(canvas *lipgloss.Canvas, area uv.Rectangle, bg color.Color) {
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			if cell := canvas.CellAt(x, y); cell != nil && cell.Style.Bg == nil {
+				cell.Style.Bg = bg
 			}
 		}
 	}
@@ -160,21 +146,28 @@ func (m Model) wordmark() string {
 	return lipgloss.PlaceHorizontal(m.wordmarkRect.w, lipgloss.Center, strings.Join(lines, "\n"))
 }
 
-func (m Model) View() string {
+func (m Model) View() tea.View {
+	view := tea.NewView(m.render())
+	view.AltScreen = true
+	view.MouseMode = tea.MouseModeCellMotion
+	return view
+}
+
+func (m Model) render() string {
 	w, h := m.width, m.height
-	buf := cellbuf.NewBuffer(w, h)
+	buf := lipgloss.NewCanvas(w, h)
 	queued := m.queuedRuns()
 	if m.activeThreadID == "" {
-		m.wordmarkRect.draw(buf, m.wordmark(), "")
+		m.wordmarkRect.draw(buf, m.wordmark(), nil)
 	} else {
 		if m.timelineRect.y > 0 && (m.inspectorRect.w == 0 || m.contextOverlaid()) {
 			title := "Loading thread…"
 			if shell := m.activeShell(); shell != nil {
 				title = shell.Title
 			}
-			paneRect{x: m.timelineRect.x, y: m.timelineRect.y - 1, w: m.timelineRect.w, h: 1}.draw(buf, m.theme.PaneTitle.Render(title), "")
+			paneRect{x: m.timelineRect.x, y: m.timelineRect.y - 1, w: m.timelineRect.w, h: 1}.draw(buf, m.theme.PaneTitle.Render(title), nil)
 		}
-		m.timelineRect.draw(buf, m.timeline.View(), "")
+		m.timelineRect.draw(buf, m.timeline.View(), nil)
 		if m.queueRect.h > 0 {
 			m.queueRect.draw(buf, m.composer.QueuedBarView(m.queueRect.w, queued), m.theme.Surface)
 		}
@@ -186,9 +179,9 @@ func (m Model) View() string {
 	if m.inspectorRect.w > 0 {
 		m.inspectorRect.draw(buf, m.inspector.View(), m.theme.Surface)
 	}
-	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), "")
+	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
 	if m.toastText != "" {
-		paneRect{w: w, h: 1}.draw(buf, m.renderToastBar(w), "")
+		paneRect{w: w, h: 1}.draw(buf, m.renderToastBar(w), nil)
 	}
 	if m.showSidebar {
 		m.sidebarRect.draw(buf, m.sidebar.View(), m.theme.SurfaceAlt)
@@ -214,5 +207,5 @@ func (m Model) View() string {
 		centeredRect(lipgloss.Width(dialog), lipgloss.Height(dialog), w, h).draw(buf, dialog, m.theme.SurfaceAlt)
 	}
 	paintBackground(buf, buf.Bounds(), m.theme.Bg)
-	return strings.ReplaceAll(cellbuf.Render(buf), "\r\n", "\n")
+	return buf.Render()
 }

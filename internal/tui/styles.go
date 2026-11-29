@@ -2,30 +2,31 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 type Theme struct {
-	Bg          lipgloss.Color
-	Surface     lipgloss.Color
-	SurfaceAlt  lipgloss.Color
-	Border      lipgloss.Color
-	BorderFocus lipgloss.Color
-	Text        lipgloss.Color
-	TextMuted   lipgloss.Color
-	TextSubtle  lipgloss.Color
-	Primary     lipgloss.Color
-	Accent      lipgloss.Color
-	Success     lipgloss.Color
-	Warning     lipgloss.Color
-	Danger      lipgloss.Color
-	Info        lipgloss.Color
-	Purple      lipgloss.Color
+	Bg          color.Color
+	Surface     color.Color
+	SurfaceAlt  color.Color
+	Border      color.Color
+	BorderFocus color.Color
+	Text        color.Color
+	TextMuted   color.Color
+	TextSubtle  color.Color
+	Primary     color.Color
+	Accent      color.Color
+	Success     color.Color
+	Warning     color.Color
+	Danger      color.Color
+	Info        color.Color
+	Purple      color.Color
 
 	HeaderBar     lipgloss.Style
 	FooterBar     lipgloss.Style

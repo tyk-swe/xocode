@@ -401,6 +401,9 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 						ModelSelection:       &modelSel,
 						RuntimePolicy:        &runtimePolicy,
 					}
+					if runID := pendingXfr.SourcePoint.RunID; runID != nil && adapter.Capabilities().Threads.CanForkFromTurn {
+						forkInput.ProviderTurnID = nativeTurnOfRun(&srcProj, *runID, srcPT.ID)
+					}
 					if forkedPT, ferr := forkHandle.ForkThread(ctx, forkInput); ferr == nil {
 						pt = forkedPT
 						ptResolved = true
@@ -1188,6 +1191,20 @@ func providerTurnsForThread(proj *domain.ThreadProjection, ptID domain.ProviderT
 		}
 	}
 	return out
+}
+
+func nativeTurnOfRun(proj *domain.ThreadProjection, runID domain.RunID, ptID domain.ProviderThreadID) *domain.ProviderTurnID {
+	run := findRun(proj, runID)
+	if run == nil || run.ActiveAttemptID == nil {
+		return nil
+	}
+	for _, turn := range providerTurnsForThread(proj, ptID) {
+		if turn.RunAttemptID != nil && *turn.RunAttemptID == *run.ActiveAttemptID &&
+			turn.NativeTurnRef != nil && turn.NativeTurnRef.NativeID != "" {
+			return &turn.ID
+		}
+	}
+	return nil
 }
 
 func countProviderTurnsForThread(proj *domain.ThreadProjection, ptID domain.ProviderThreadID) int {

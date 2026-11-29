@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -72,7 +72,7 @@ func newSidebarModel(theme Theme) sidebarModel {
 func (s *sidebarModel) SetSize(width, height int) {
 	s.width = max(width, 0)
 	s.height = max(height, 0)
-	s.filterInput.Width = max(s.width-6, 4)
+	s.filterInput.SetWidth(max(s.width-6, 4))
 	s.ensureCursorVisible()
 }
 
@@ -540,7 +540,7 @@ func (s sidebarModel) View() string {
 	if s.focused {
 		borderStyle = s.theme.PaneFocused
 	}
-	rendered := borderStyle.Width(innerW).Height(innerH).Render(strings.Join(clipped, "\n"))
+	rendered := borderStyle.Width(innerW + borderStyle.GetHorizontalBorderSize()).Height(innerH + borderStyle.GetVerticalBorderSize()).Render(strings.Join(clipped, "\n"))
 	return clipLinesToWidth(rendered, s.width)
 }
 
@@ -693,7 +693,7 @@ func (s sidebarModel) renderThreadCard(row sidebarRow, isSelected bool, innerW i
 		cardLines = append(cardLines, line3)
 	}
 
-	rendered := cardStyle.Width(innerW - cardStyle.GetHorizontalBorderSize()).Render(strings.Join(cardLines, "\n"))
+	rendered := cardStyle.Width(innerW).Render(strings.Join(cardLines, "\n"))
 	out := strings.Split(rendered, "\n")
 	if len(out) > maxLines {
 		out = out[:maxLines]

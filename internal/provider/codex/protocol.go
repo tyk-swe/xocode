@@ -116,6 +116,10 @@ type RPCError struct {
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
+func (e *RPCError) rejectsMethod(method string) bool {
+	return e.Code == -32601 || e.Code == -32600 && strings.Contains(e.Message, "unknown variant `"+method+"`")
+}
+
 func (e *RPCError) Error() string {
 	if e == nil {
 		return ""
@@ -426,6 +430,13 @@ type ThreadItem struct {
 	Error            *McpToolCallError  `json:"error,omitempty"`
 	ContentItems     json.RawMessage    `json:"contentItems,omitempty"`
 	Success          *bool              `json:"success,omitempty"`
+	CommandActions   []CommandAction    `json:"commandActions,omitempty"`
+}
+
+type CommandAction struct {
+	Type  string `json:"type"`
+	Path  string `json:"path,omitempty"`
+	Query string `json:"query,omitempty"`
 }
 
 type ItemNotification struct {

@@ -136,3 +136,67 @@ func TestApplyEventDeterministicReplay(t *testing.T) {
 		t.Fatalf("replay was not deterministic")
 	}
 }
+
+func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
+	first := time.Now().UTC().Truncate(time.Millisecond)
+	later := first.Add(4 * time.Second)
+	tid := domain.NewThreadID()
+	reported := first.Add(-time.Second)
+
+	update := func(item domain.TurnItem, at time.Time) domain.DomainEvent {
+		ev, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, tid, TurnItemUpdatedPayload{Item: item}, at)
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+		return ev
+	}
+	thought := domain.TurnItem{ID: domain.NewTurnItemID(), Type: domain.TurnItemReasoning, ThreadID: tid, Status: domain.TurnItemStatusRunning}
+	finished := thought
+	finished.Status = domain.TurnItemStatusCompleted
+	finished.CompletedAt = &later
+	command := domain.TurnItem{ID: domain.NewTurnItemID(), Type: domain.TurnItemCommandExecution, ThreadID: tid, StartedAt: &reported}
+
+	var proj domain.ThreadProjection
+	for _, ev := range []domain.DomainEvent{update(thought, first), update(finished, later), update(command, later)} {
+		if err := ApplyEvent(&proj, ev); err != nil {
+			t.Fatalf("ApplyEvent: %v", err)
+		}
+	}
+
+	if got := proj.TurnItems[0].StartedAt; got == nil || !got.Equal(first) {
+		t.Fatalf("expected the item to keep the time it first appeared %v, got %v", first, got)
+	}
+	if got := proj.TurnItems[1].StartedAt; got == nil || !got.Equal(reported) {
+		t.Fatalf("expected the provider start time %v to win, got %v", reported, got)
+	}
+}
+
+func TestApplyEventKeepsLastReportedContextUsage(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := domain.NewThreadID()
+	window, cost := 200000, 0.5
+	thread := domain.ProviderThread{ID: domain.NewProviderThreadID()}
+
+	var proj domain.ThreadProjection
+	apply := func(usage *domain.TokenUsage) *domain.TokenUsage {
+		updated := thread
+		updated.ContextUsage = usage
+		ev, err := domain.NewDomainEvent(domain.EventProviderThreadUpdated, tid, updated, now)
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+		if err := ApplyEvent(&proj, ev); err != nil {
+			t.Fatalf("ApplyEvent: %v", err)
+		}
+		return proj.ProviderThreads[0].ContextUsage
+	}
+
+	apply(&domain.TokenUsage{UsedTokens: 1000, MaxTokens: &window, TotalCostUSD: &cost})
+	if got := apply(nil); got == nil || got.UsedTokens != 1000 {
+		t.Fatalf("a thread update without usage must keep the last usage, got %+v", got)
+	}
+	got := apply(&domain.TokenUsage{UsedTokens: 1500})
+	if got.UsedTokens != 1500 || got.MaxTokens == nil || *got.MaxTokens != window || got.TotalCostUSD == nil || *got.TotalCostUSD != cost {
+		t.Fatalf("a usage report without window or cost must keep the last ones, got %+v", got)
+	}
+}

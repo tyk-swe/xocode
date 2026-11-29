@@ -528,6 +528,7 @@ type RuntimeRequest struct {
 	NodeID             NodeID                           `json:"nodeId"`
 	ProviderTurnID     *ProviderTurnID                  `json:"providerTurnId,omitempty"`
 	NativeRequestRef   *ProviderRef                     `json:"nativeRequestRef,omitempty"`
+	ToolItemID         *TurnItemID                      `json:"toolItemId,omitempty"`
 	Kind               RequestKind                      `json:"kind"`
 	Status             RuntimeRequestStatus             `json:"status"`
 	Prompt             string                           `json:"prompt,omitempty"`
@@ -753,6 +754,7 @@ const (
 	TurnItemApprovalRequest     TurnItemType = "approval_request"
 	TurnItemFileChange          TurnItemType = "file_change"
 	TurnItemCommandExecution    TurnItemType = "command_execution"
+	TurnItemFileRead            TurnItemType = "file_read"
 	TurnItemFileSearch          TurnItemType = "file_search"
 	TurnItemWebSearch           TurnItemType = "web_search"
 	TurnItemDynamicTool         TurnItemType = "dynamic_tool"
@@ -809,6 +811,12 @@ type WebSearchResult struct {
 }
 
 // TurnItem is the unified timeline item persisted on a thread projection.
+type TextEdit struct {
+	Path string `json:"path"`
+	Old  string `json:"old,omitempty"`
+	New  string `json:"new,omitempty"`
+}
+
 type TurnItem struct {
 	ID               TurnItemID        `json:"id"`
 	Type             TurnItemType      `json:"type"`
@@ -849,6 +857,7 @@ type TurnItem struct {
 	Additions   int                `json:"additions,omitempty"`
 	Deletions   int                `json:"deletions,omitempty"`
 	DiffStr     string             `json:"diffStr,omitempty"`
+	Edits       []TextEdit         `json:"edits,omitempty"`
 	FileChanges []FileChangeDetail `json:"fileChanges,omitempty"`
 	Pattern     string             `json:"pattern,omitempty"`
 	FileResults []FileSearchResult `json:"fileResults,omitempty"`

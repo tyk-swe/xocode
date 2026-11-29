@@ -73,6 +73,7 @@ func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolC
 
 	if len(upd.ToolItems) > 0 {
 		var textParts []string
+		var diffs []ToolCallContent
 		for _, item := range upd.ToolItems {
 			switch item.Type {
 			case "content":
@@ -82,10 +83,17 @@ func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolC
 					}
 				}
 			case "diff":
-				next.Diffs = append(next.Diffs, item)
+				diffs = append(diffs, item)
 				if item.Path != "" {
 					next.Locations = mergeLocations(next.Locations, []ToolCallLocation{{Path: item.Path}})
 				}
+			}
+		}
+		if len(diffs) > 0 {
+			if upd.SessionUpdate == "tool_call_content_chunk" {
+				next.Diffs = append(next.Diffs, diffs...)
+			} else {
+				next.Diffs = diffs
 			}
 		}
 		if len(textParts) > 0 {
