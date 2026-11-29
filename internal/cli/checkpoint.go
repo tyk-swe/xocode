@@ -34,7 +34,7 @@ func newCheckpointListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
@@ -93,7 +93,7 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}

@@ -64,13 +64,17 @@ func (s *rootState) effectiveHomeDir() (string, error) {
 	return config.ResolveHomeDir()
 }
 
-func (s *rootState) openApp(ctx context.Context) (*app.App, error) {
+func (s *rootState) openApp(ctx context.Context, extra ...app.Option) (*app.App, error) {
 	var opts []app.Option
 	if strings.TrimSpace(s.homeDir) != "" {
 		opts = append(opts, app.WithHomeDir(s.homeDir))
 	}
 	opts = append(opts, s.cfg.appOpts...)
-	return app.Open(ctx, opts...)
+	return app.Open(ctx, append(opts, extra...)...)
+}
+
+func (s *rootState) openReader(ctx context.Context) (*app.App, error) {
+	return s.openApp(ctx, app.WithSharedRead())
 }
 
 func (s *rootState) writeJSON(cmd *cobra.Command, v any) error {

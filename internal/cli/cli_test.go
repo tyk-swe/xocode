@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -777,4 +779,140 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	if _, hasTier := opts["serviceTier"]; hasTier {
 		t.Fatalf("expected competing serviceTier removed by --fast=false, got %+v", opts)
 	}
+}
+
+func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("XOCODE_HOME", homeDir)
+	repoDir := filepath.Join(t.TempDir(), "owned")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
+		TextDeltas: []string{"Done."},
+	}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	open := func(extra ...app.Option) (*app.App, error) {
+		return app.Open(ctx, append([]app.Option{
+			app.WithHomeDir(homeDir),
+			app.WithExtraAdapters(mockAdapter),
+			app.WithWorkerPollInterval(10 * time.Millisecond),
+		}, extra...)...)
+	}
+
+	owner, err := open()
+	if err != nil {
+		t.Fatalf("open owner: %v", err)
+	}
+	defer func() { _ = owner.Close(context.Background()) }()
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Owned",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		RuntimeMode:    domain.RuntimeModeApprovalRequired,
+		InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "run the tests"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	threadID := created.Thread.ID
+	waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	if err != nil {
+		t.Fatalf("wait for approval request: %v", err)
+	}
+	requestID, runID := waiting.RuntimeRequests[0].ID, waiting.Runs[0].ID
+
+	for _, args := range [][]string{
+		{"project", "list"},
+		{"thread", "list"},
+		{"thread", "show", string(threadID)},
+		{"checkpoint", "list", string(threadID)},
+		{"checkpoint", "diff", string(threadID)},
+		{"workflow", "defs", "--project", string(project.ID)},
+		{"workflow", "list"},
+		{"workflow", "asks"},
+		{"provider", "list"},
+		{"doctor"},
+	} {
+		if _, _, err := runCLI(t, homeDir, adapters, args...); err != nil {
+			t.Errorf("%v should work while the home is in use: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"thread", "send", string(threadID), "again"},
+		{"thread", "approve", string(threadID), string(requestID)},
+		{"thread", "stop", string(threadID)},
+		{"thread", "delete", string(threadID)},
+		{"project", "remove", string(project.ID)},
+		{"workflow", "resume", "wfr_missing"},
+		{"doctor", "--fix"},
+	} {
+		if _, _, err := runCLI(t, homeDir, adapters, args...); !errors.Is(err, app.ErrHomeInUse) {
+			t.Errorf("%v should be refused while the home is in use, got %v", args, err)
+		}
+	}
+	if second, err := open(); !errors.Is(err, app.ErrHomeInUse) {
+		_ = second.Close(context.Background())
+		t.Fatalf("a second process should not take over the home, got %v", err)
+	}
+
+	live, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
+	if err != nil {
+		t.Fatalf("read live thread: %v", err)
+	}
+	if !domain.IsRunActive(live.Runs[0].Status) || live.RuntimeRequests[0].Status != domain.RuntimeRequestPending {
+		t.Fatalf("other commands disturbed the live run: run=%s request=%s", live.Runs[0].Status, live.RuntimeRequests[0].Status)
+	}
+	accept := domain.ApprovalAccept
+	if _, err := owner.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   requestID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("approve in the owner: %v", err)
+	}
+	if run, err := owner.Engine().WaitForRun(ctx, threadID, runID); err != nil || run.Status != domain.RunStatusCompleted {
+		t.Fatalf("the live run should finish, got %s (err=%v)", run.Status, err)
+	}
+
+	if _, err := owner.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
+		MessageID:   domain.NewMessageID(),
+		Text:        "once more",
+	}); err != nil {
+		t.Fatalf("send a second prompt: %v", err)
+	}
+	if _, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 2 && p.RuntimeRequests[1].Status == domain.RuntimeRequestPending
+	}); err != nil {
+		t.Fatalf("wait for the second request: %v", err)
+	}
+	if err := owner.Close(context.Background()); err != nil {
+		t.Fatalf("close owner: %v", err)
+	}
+
+	reader, err := open(app.WithSharedRead())
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	defer func() { _ = reader.Close(context.Background()) }()
+	settled, _, err := reader.Engine().GetThreadProjection(ctx, threadID)
+	if err != nil {
+		t.Fatalf("read settled thread: %v", err)
+	}
+	if domain.IsRunActive(settled.Runs[1].Status) || settled.RuntimeRequests[1].Status == domain.RuntimeRequestPending {
+		t.Fatalf("a read should settle what the exited process left open: run=%s request=%s", settled.Runs[1].Status, settled.RuntimeRequests[1].Status)
+	}
+	next, err := open()
+	if err != nil {
+		t.Fatalf("an open reader should not keep the home from being used: %v", err)
+	}
+	_ = next.Close(context.Background())
 }

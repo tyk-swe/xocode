@@ -8,7 +8,7 @@
   - **Zero I/O in Command Decisions**: Per-thread locks, idempotent command receipts, and pure state transitions produce `(events, projections, outboxEffects)`.
   - **Atomic SQLite WAL Commits**: Domain events, materialized projections, command receipts, and outbox effects commit in a single SQLite transaction (`modernc.org/sqlite`, zero CGO).
   - **Per-Thread Ordered Effect Lanes**: Background `EffectWorker` processes provider turns, runtime request responses, checkpoint captures, and rollbacks strictly in FIFO order per thread.
-  - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled.
+  - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -70,6 +70,8 @@ xocode checkpoint diff <thread-id>
 Global flags available on every command:
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
 - `--json`: Emit machine-readable JSON output.
+
+Only one process at a time can run work against a home. The TUI, every command that changes state, and `doctor --fix` fail while another of them is using it. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it. To run a second instance, pass a different `--home`.
 
 ### Interactive TUI
 

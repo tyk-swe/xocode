@@ -6,6 +6,8 @@ import (
 	"sort"
 
 	"github.com/spf13/cobra"
+
+	"github.com/tyk-swe/xocode/internal/app"
 )
 
 func newDoctorCmd(st *rootState) *cobra.Command {
@@ -17,7 +19,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openDoctor(ctx, fixFlag)
 			if err != nil {
 				return err
 			}
@@ -79,4 +81,11 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run SQLite VACUUM and prune stale outbox rows, orphan checkpoint refs, and stale worktrees")
 	return cmd
+}
+
+func (s *rootState) openDoctor(ctx context.Context, fix bool) (*app.App, error) {
+	if fix {
+		return s.openApp(ctx)
+	}
+	return s.openReader(ctx)
 }

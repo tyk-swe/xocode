@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
+
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -36,6 +38,7 @@ type openConfig struct {
 	workerPollInterval time.Duration
 	maxHandoffChars    int
 	clock              func() time.Time
+	sharedRead         bool
 }
 
 // WithHomeDir overrides the xocode home directory (taking precedence over XOCODE_HOME and ~/.xocode).
@@ -99,6 +102,12 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+func WithSharedRead() Option {
+	return func(c *openConfig) {
+		c.sharedRead = true
+	}
+}
+
 const providerModelDiscoveryTimeout = 6 * time.Second
 
 // App is the single-process embedded xocode runtime wiring config, SQLite store,
@@ -111,6 +120,7 @@ type App struct {
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
+	lock        *flock.Flock
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -145,7 +155,8 @@ type PromoteQueuedRunToSteerInput struct {
 //   - Loads config.Config (honoring --home / XOCODE_HOME / ~/.xocode)
 //   - Opens SQLite store (<home>/state.db) in WAL mode with migrations
 //   - Registers configured claude, codex, and custom ACP providers (plus any extra adapters)
-//   - Initializes orchestrator.Engine, runs RecoverOnStartup(ctx), and starts EffectWorker
+//   - Initializes orchestrator.Engine, claims the database for this process, runs
+//     RecoverOnStartup(ctx), and starts EffectWorker, or fails with ErrHomeInUse
 //   - Wires durable workflow.Runner with OrchestratorAgentRunner
 func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if ctx == nil {
@@ -215,11 +226,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	summary, err := eng.Start(ctx)
+	lock, summary, err := startEngine(ctx, eng, dbPath, oc.sharedRead)
 	if err != nil {
 		_ = eng.Close(context.Background())
 		_ = st.Close()
-		return nil, fmt.Errorf("app: start orchestrator engine: %w", err)
+		return nil, fmt.Errorf("app: %w", err)
 	}
 
 	agentRunner := NewOrchestratorAgentRunner(eng, cfg)
@@ -237,6 +248,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		engine:      eng,
 		workflows:   wfRunner,
 		recovery:    summary,
+		lock:        lock,
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
 	}, nil
 }
@@ -261,6 +273,11 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.store != nil {
 			if err := a.store.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if a.lock != nil {
+			if err := a.lock.Unlock(); err != nil {
 				errs = append(errs, err)
 			}
 		}

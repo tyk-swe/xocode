@@ -48,7 +48,7 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 
 			projectDir := ""
 			if strings.TrimSpace(projectFlag) != "" {
-				a, err := st.openApp(ctx)
+				a, err := st.openReader(ctx)
 				if err != nil {
 					return err
 				}
@@ -179,7 +179,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
@@ -233,7 +233,7 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
@@ -300,7 +300,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openReader(ctx)
 			if err != nil {
 				return err
 			}
