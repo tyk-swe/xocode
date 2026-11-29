@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -68,28 +69,12 @@ func (CommandPolicy) NextQueuedRun(proj *domain.ThreadProjection) *domain.Run {
 		if r.Status != domain.RunStatusQueued || r.QueueHeld {
 			continue
 		}
-		if best == nil || compareQueueOrder(r, best) < 0 {
+		if best == nil || domain.CompareQueueOrder(*r, *best) < 0 {
 			cp := *r
 			best = &cp
 		}
 	}
 	return best
-}
-
-func compareQueueOrder(a, b *domain.Run) int {
-	if a.QueuePosition != nil && b.QueuePosition != nil && *a.QueuePosition != *b.QueuePosition {
-		if *a.QueuePosition < *b.QueuePosition {
-			return -1
-		}
-		return 1
-	}
-	if a.Ordinal < b.Ordinal {
-		return -1
-	}
-	if a.Ordinal > b.Ordinal {
-		return 1
-	}
-	return 0
 }
 
 // ResolveMessageDispatch purely determines whether an incoming message should start immediately,
@@ -114,8 +99,9 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
-	// No active run and no pending checkpoint -> start immediately unless explicitly deferred.
-	if active == nil && !pendingCheckpoint {
+	mustWait := slices.ContainsFunc(proj.Runs, isQueued) ||
+		cmd.CreatedBy != domain.ActorUser && queueIsHeld(proj)
+	if active == nil && !pendingCheckpoint && (!mustWait || !caps.Turns.SupportsQueuedMessages) {
 		if cmd.DispatchMode.Type == domain.DispatchDeferStart {
 			return domain.DispatchMode{Type: domain.DispatchDeferStart}, nil
 		}

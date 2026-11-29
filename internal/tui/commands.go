@@ -32,6 +32,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
 		return len(m.queuedRuns()) > 0
+	case keymap.QueueResume:
+		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })
 	case keymap.InputAlternate:
 		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
@@ -363,6 +365,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 	case keymap.QueueCancel:
 		return m.cancelLatestQueuedRun()
+
+	case keymap.QueueResume:
+		return m.resumeQueue()
 
 	case keymap.InputStash:
 		next, notice := m.composer.Stash()

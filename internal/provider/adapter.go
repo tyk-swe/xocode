@@ -139,8 +139,6 @@ type RuntimePolicy struct {
 	Cwd             string                 `json:"cwd"`
 	ApprovalPolicy  domain.ApprovalPolicy  `json:"approvalPolicy,omitempty"`
 	SandboxPolicy   domain.SandboxMode     `json:"sandboxPolicy,omitempty"`
-	MaxRuntimeMode  domain.RuntimeMode     `json:"maxRuntimeMode,omitempty"`
-	ExtraRoots      []string               `json:"extraRoots,omitempty"`
 }
 
 type PermissionApplier interface {

@@ -31,7 +31,6 @@ const (
 	CmdQueuedRunEdit           CommandType = "queued-run.edit"
 
 	CmdRuntimeRequestRespond CommandType = "runtime-request.respond"
-	CmdRuntimeRequestDismiss CommandType = "thread.user-input.dismiss"
 
 	CmdCheckpointRollback         CommandType = "checkpoint.rollback"
 	CmdCheckpointCaptureComplete  CommandType = "checkpoint.capture.complete"
@@ -43,11 +42,9 @@ const (
 	CmdSubagentStop          CommandType = "subagent.stop"
 
 	// Internal commands emitted by EffectWorker, Provider adapters, and Recovery.
-	CmdProviderSessionDetach  CommandType = "provider-session.detach"
-	CmdProviderEventApply     CommandType = "provider.event.apply"
-	CmdProviderTurnFailed     CommandType = "provider-turn.failed"
-	CmdProviderRecoverySettle CommandType = "provider-recovery.settle"
-	CmdRunOutputSubmit        CommandType = "run.output.submit"
+	CmdProviderSessionDetach CommandType = "provider-session.detach"
+	CmdProviderTurnFailed    CommandType = "provider-turn.failed"
+	CmdRunOutputSubmit       CommandType = "run.output.submit"
 )
 
 // DispatchModeType determines how a dispatched message interacts with any active run.
@@ -197,9 +194,8 @@ type MessageDispatchCommand struct {
 
 type RunInterruptCommand struct {
 	BaseCommand
-	RunID     RunID  `json:"runId"`
-	Reason    string `json:"reason,omitempty"`
-	HoldQueue bool   `json:"holdQueue,omitempty"`
+	RunID  RunID  `json:"runId"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type QueuedRunPromoteToSteerCommand struct {
@@ -215,6 +211,12 @@ type QueueResumeCommand struct {
 type QueuedRunStartCommand struct {
 	BaseCommand
 	RunID RunID `json:"runId"`
+}
+
+type QueuedRunReorderCommand struct {
+	BaseCommand
+	RunID       RunID  `json:"runId"`
+	BeforeRunID *RunID `json:"beforeRunId,omitempty"`
 }
 
 type QueuedRunCancelCommand struct {
@@ -236,11 +238,6 @@ type RuntimeRequestRespondCommand struct {
 	Decision  *ApprovalDecision `json:"decision,omitempty"`
 	Feedback  string            `json:"feedback,omitempty"`
 	Answers   UserInputAnswers  `json:"answers,omitempty"`
-}
-
-type RuntimeRequestDismissCommand struct {
-	BaseCommand
-	RequestID RuntimeRequestID `json:"requestId"`
 }
 
 type CheckpointRollbackCommand struct {
@@ -312,11 +309,6 @@ type ProviderTurnFailedCommand struct {
 	AttemptID           *RunAttemptID   `json:"attemptId,omitempty"`
 	Failure             ProviderFailure `json:"failure"`
 	RefusedBeforePrompt bool            `json:"refusedBeforePrompt,omitempty"`
-}
-
-type ProviderRecoverySettleCommand struct {
-	BaseCommand
-	Reason string `json:"reason"`
 }
 
 type RunOutputSubmitCommand struct {

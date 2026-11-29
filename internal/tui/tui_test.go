@@ -65,6 +65,7 @@ type fakeBackend struct {
 	cancelledQueuedRuns []domain.RunID
 	editedQueuedRuns    []EditQueuedRunInput
 	promotedQueuedRuns  []domain.RunID
+	queueActions        []string
 	diffCheckpointHits  []domain.CheckpointID
 	diffThreadHits      []domain.ThreadID
 	uncommittedDiffHits int
@@ -684,11 +685,14 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 		intent := domain.InputIntentTurnStart
 		if input.DispatchMode == domain.DispatchQueueAfterActive {
 			intent = domain.InputIntentQueuedTurn
+			messageID := domain.MessageID(fmt.Sprintf("msg_sent_%d", len(f.sentMessages)))
+			p.Messages = append(p.Messages, domain.ConversationMessage{ID: messageID, Role: domain.MessageRoleUser, Text: input.Text})
 			p.Runs = append(p.Runs, domain.Run{
-				ID:       domain.RunID(fmt.Sprintf("run_q_%d", len(f.sentMessages))),
-				ThreadID: input.ThreadID,
-				Ordinal:  len(p.Runs) + 1,
-				Status:   domain.RunStatusQueued,
+				ID:            domain.RunID(fmt.Sprintf("run_q_%d", len(f.sentMessages))),
+				ThreadID:      input.ThreadID,
+				Ordinal:       len(p.Runs) + 1,
+				UserMessageID: messageID,
+				Status:        domain.RunStatusQueued,
 			})
 		} else if input.DispatchMode == domain.DispatchSteerActive {
 			intent = domain.InputIntentSteer
@@ -704,6 +708,43 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 		})
 	}
 	return nil
+}
+
+func (f *fakeBackend) ResumeQueue(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	f.queueActions = append(f.queueActions, "resume")
+	p.Runs = slices.Clone(p.Runs)
+	for i := range p.Runs {
+		p.Runs[i].QueueHeld = false
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) StartQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	return f.recordQueueAction(threadID, "start "+string(runID))
+}
+
+func (f *fakeBackend) MoveQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
+	if before == nil {
+		return f.recordQueueAction(threadID, fmt.Sprintf("move %s to the end", runID))
+	}
+	return f.recordQueueAction(threadID, fmt.Sprintf("move %s before %s", runID, *before))
+}
+
+func (f *fakeBackend) recordQueueAction(threadID domain.ThreadID, action string) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	f.queueActions = append(f.queueActions, action)
+	return *p, nil
 }
 
 func (f *fakeBackend) InterruptRun(_ context.Context, _ domain.ThreadID, runID domain.RunID, _ string) error {
@@ -3063,6 +3104,54 @@ func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
 	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "unsent draft" {
 		t.Fatalf("expected the stashed draft back, got %q", m.composer.Value())
+	}
+}
+
+func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testing.T) {
+	fb := newFakeBackend()
+	for i, queued := range []struct {
+		id       string
+		text     string
+		position int
+	}{{"1", "first sent", 2}, {"2", "moved ahead", 1}, {"3", "last sent", 3}} {
+		messageID := domain.MessageID("msg_q_" + queued.id)
+		fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+			domain.ConversationMessage{ID: messageID, Role: domain.MessageRoleUser, Text: queued.text})
+		fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+			ID: domain.RunID("run_q_" + queued.id), ThreadID: "thr_1", Ordinal: i + 2, Status: domain.RunStatusQueued,
+			UserMessageID: messageID, QueuePosition: &queued.position, QueueHeld: true,
+		})
+	}
+	m := bootModel(t, fb, 100, 32)
+	defer m.Close()
+	assertScreen(t, m, []string{"3 queued (held, /resume) · moved ahead"}, nil)
+
+	m = clickOn(t, m, "3 queued")
+	assertScreen(t, m, []string{"held · edit", "start now", "resume", "move up", "move down"}, nil)
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	m = sendKey(t, m, press('g', tea.ModCtrl))
+	m = sendKey(t, m, press('r', tea.ModCtrl))
+	want := []string{
+		"move run_q_2 before run_q_3",
+		"move run_q_1 before run_q_2",
+		"move run_q_1 to the end",
+		"start run_q_1",
+		"resume",
+	}
+	if !slices.Equal(fb.queueActions, want) {
+		t.Fatalf("queue actions = %q, want %q", fb.queueActions, want)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"3 queued · moved ahead"}, []string{"held"})
+
+	m = typeText(t, m, "/resume")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.queueActions) != len(want)+1 || fb.queueActions[len(want)] != "resume" {
+		t.Fatalf("expected /resume to resume the queue, got %q", fb.queueActions)
 	}
 }
 

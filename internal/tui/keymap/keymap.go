@@ -24,6 +24,7 @@ const (
 	QueuePromote     ID = "queue.promote"
 	QueueEdit        ID = "queue.edit"
 	QueueCancel      ID = "queue.cancel"
+	QueueResume      ID = "queue.resume"
 	ModelsOpen       ID = "models.open"
 	ModelsRefresh    ID = "models.refresh"
 	ProvidersOpen    ID = "providers.open"
@@ -120,9 +121,10 @@ var commands = []Command{
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},
 	{ID: RunQueue, Category: CategoryPrompt, Title: "Queue a follow-up", Slash: "queue", Args: "<message>", NeedsArgs: true, Hidden: true},
 	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up"},
-	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the oldest queued prompt", Keys: []string{"alt+s"}},
+	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the next queued prompt", Keys: []string{"alt+s"}},
 	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
+	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
 

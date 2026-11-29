@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -527,13 +528,11 @@ func CloneProjection(p domain.ThreadProjection) domain.ThreadProjection {
 }
 
 func upsertRun(proj *domain.ThreadProjection, run domain.Run) {
-	for i := range proj.Runs {
-		if proj.Runs[i].ID == run.ID {
-			proj.Runs[i] = run
-			return
-		}
+	if i := slices.IndexFunc(proj.Runs, func(existing domain.Run) bool { return existing.ID == run.ID }); i >= 0 {
+		proj.Runs[i] = run
+	} else {
+		proj.Runs = append(proj.Runs, run)
 	}
-	proj.Runs = append(proj.Runs, run)
 	sort.SliceStable(proj.Runs, func(i, j int) bool {
 		return proj.Runs[i].Ordinal < proj.Runs[j].Ordinal
 	})
@@ -664,14 +663,30 @@ func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendT
 			replaced := item
 			replaced.Ordinal = cmp.Or(item.Ordinal, existing.Ordinal)
 			replaced.StartedAt = cmp.Or(item.StartedAt, existing.StartedAt)
+			if waitsInQueue(*existing) && !waitsInQueue(replaced) {
+				replaced.Ordinal = nextItemOrdinal(proj)
+				proj.TurnItems = append(slices.Delete(proj.TurnItems, i, i+1), replaced)
+				return
+			}
 			proj.TurnItems[i] = replaced
 			return
 		}
 	}
 	added := item
-	added.Ordinal = cmp.Or(item.Ordinal, len(proj.TurnItems))
+	added.Ordinal = cmp.Or(item.Ordinal, nextItemOrdinal(proj))
 	added.StartedAt = cmp.Or(item.StartedAt, &occurredAt)
 	proj.TurnItems = append(proj.TurnItems, added)
+}
+
+func waitsInQueue(item domain.TurnItem) bool {
+	return item.InputIntent == domain.InputIntentQueuedTurn && item.Status == domain.TurnItemStatusPending
+}
+
+func nextItemOrdinal(proj *domain.ThreadProjection) int {
+	if len(proj.TurnItems) == 0 {
+		return 0
+	}
+	return proj.TurnItems[len(proj.TurnItems)-1].Ordinal + 1
 }
 
 func upsertPlan(proj *domain.ThreadProjection, plan domain.PlanArtifact) {

@@ -196,18 +196,14 @@ loop1:
 	}); err != nil {
 		t.Fatalf("StartTurn 2: %v", err)
 	}
+	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
+		t.Fatalf("InterruptTurn before the turn ID is known: %v", err)
+	}
 	timeout2 := time.After(3 * time.Second)
 loop2:
 	for {
 		select {
 		case ev := <-sess.Events():
-			if ev.Type == provider.EventTurnStarted {
-				if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{
-					ProviderThread: pt, ProviderTurnID: *ev.ProviderTurnID,
-				}); err != nil {
-					t.Fatalf("InterruptTurn: %v", err)
-				}
-			}
 			if ev.Type == provider.EventTurnTerminal {
 				if ev.TerminalStatus != domain.RunStatusInterrupted {
 					t.Fatalf("expected interrupted, got %s", ev.TerminalStatus)

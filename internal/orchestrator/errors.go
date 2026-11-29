@@ -20,6 +20,7 @@ var (
 	ErrInvalidMode            = errors.New("orchestrator: invalid runtime or interaction mode")
 	ErrRollbackNotAllowed     = errors.New("orchestrator: rollback not allowed")
 	ErrThreadDeleted          = errors.New("orchestrator: thread is deleted")
+	ErrThreadArchived         = errors.New("orchestrator: thread is archived, unarchive it to continue")
 	ErrEngineClosed           = errors.New("orchestrator: engine is closed")
 	ErrPersistence            = errors.New("orchestrator: could not persist engine state")
 )

@@ -262,8 +262,6 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleProviderSessionDetach(ctx, eff)
 	case domain.EffectProviderApplyModelSelection:
 		return w.handleApplyModelSelection(ctx, eff)
-	case domain.EffectProviderApplyThreadTitle:
-		return nil
 	case domain.EffectProviderApplyPermissionMode:
 		return w.handleApplyPermissionMode(ctx, eff)
 	case domain.EffectRuntimeRequestRespond:

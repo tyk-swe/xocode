@@ -250,6 +250,33 @@ func (m Model) promoteQueuedRunCmd(threadID domain.ThreadID, queuedRunID domain.
 	}
 }
 
+func (m Model) resumeQueueCmd(threadID domain.ThreadID) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		proj, err := backend.ResumeQueue(ctx, threadID)
+		return threadMutatedMsg{projection: proj, notice: "Resumed the queue", err: err}
+	}
+}
+
+func (m Model) startQueuedRunCmd(threadID domain.ThreadID, runID domain.RunID) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		proj, err := backend.StartQueuedRun(ctx, threadID, runID)
+		return threadMutatedMsg{projection: proj, notice: "Started queued message", err: err}
+	}
+}
+
+func (m Model) moveQueuedRunCmd(threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) tea.Cmd {
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		proj, err := backend.MoveQueuedRun(ctx, threadID, runID, before)
+		return threadMutatedMsg{projection: proj, err: err}
+	}
+}
+
 func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx

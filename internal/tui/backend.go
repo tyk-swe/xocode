@@ -126,6 +126,9 @@ type Backend interface {
 	CancelQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error)
 	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
 	PromoteQueuedRunToSteer(ctx context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, targetRunID domain.RunID) (domain.ThreadProjection, error)
+	ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
+	StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error)
+	MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error)
 	InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error
 	StopThread(ctx context.Context, threadID domain.ThreadID, reason string) error
 

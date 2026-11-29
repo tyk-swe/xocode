@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"cmp"
 	"strings"
 	"time"
 )
@@ -253,6 +254,13 @@ const (
 	RunStatusCancelled   RunStatus = "cancelled"
 	RunStatusRolledBack  RunStatus = "rolled_back"
 )
+
+func CompareQueueOrder(a, b Run) int {
+	if a.QueuePosition != nil && b.QueuePosition != nil && *a.QueuePosition != *b.QueuePosition {
+		return cmp.Compare(*a.QueuePosition, *b.QueuePosition)
+	}
+	return cmp.Compare(a.Ordinal, b.Ordinal)
+}
 
 func IsRunActive(s RunStatus) bool {
 	switch s {

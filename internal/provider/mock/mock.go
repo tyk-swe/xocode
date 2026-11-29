@@ -89,8 +89,9 @@ type Adapter struct {
 	forks      []provider.ForkThreadInput
 	rollbacks  []provider.RollbackThreadInput
 
-	respondErr   error
-	interruptErr error
+	respondErr    error
+	interruptHook func(context.Context) error
+	rollbackHook  func(context.Context) error
 
 	livePermissions bool
 	permissionErr   error
@@ -235,8 +236,12 @@ func WithRespondError(err error) Option {
 	return func(a *Adapter) { a.respondErr = err }
 }
 
-func WithInterruptError(err error) Option {
-	return func(a *Adapter) { a.interruptErr = err }
+func WithInterruptHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.interruptHook = hook }
+}
+
+func WithRollbackHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.rollbackHook = hook }
 }
 
 func WithLivePermissions(err error) Option {
@@ -406,6 +411,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		threads:         make(map[domain.ProviderThreadID]*mockThreadState),
 		pendingReqs:     make(map[domain.RuntimeRequestID]chan provider.RespondToRequestInput),
 		interruptCh:     make(map[domain.ProviderTurnID]chan struct{}),
+		latestTurns:     make(map[domain.ProviderThreadID]domain.ProviderTurnID),
 		steerCh:         make(map[domain.ProviderTurnID]chan provider.SteerTurnInput),
 		done:            make(chan struct{}),
 		eventsClosed:    make(chan struct{}),
@@ -483,6 +489,7 @@ type Session struct {
 	threads         map[domain.ProviderThreadID]*mockThreadState
 	pendingReqs     map[domain.RuntimeRequestID]chan provider.RespondToRequestInput
 	interruptCh     map[domain.ProviderTurnID]chan struct{}
+	latestTurns     map[domain.ProviderThreadID]domain.ProviderTurnID
 	steerCh         map[domain.ProviderTurnID]chan provider.SteerTurnInput
 	threadID        domain.ThreadID
 	closed          atomic.Bool
@@ -597,6 +604,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		s.threads[ptID] = &mockThreadState{thread: input.ProviderThread}
 	}
 	s.interruptCh[turnID] = intCh
+	s.latestTurns[ptID] = turnID
 	s.steerCh[turnID] = strCh
 	s.wg.Add(1)
 	s.mu.Unlock()
@@ -1267,22 +1275,27 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 	}
 }
 
-func (s *Session) InterruptTurn(_ context.Context, input provider.InterruptTurnInput) error {
+func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
 	if !s.adapter.capabilities.Turns.SupportsInterrupt {
 		return provider.ErrUnsupported
 	}
 	s.adapter.mu.Lock()
 	s.adapter.interrupts = append(s.adapter.interrupts, input)
-	interruptErr := s.adapter.interruptErr
 	s.adapter.mu.Unlock()
-	if interruptErr != nil {
-		return interruptErr
+	if hook := s.adapter.interruptHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
 	}
 
 	s.mu.Lock()
-	ch, ok := s.interruptCh[input.ProviderTurnID]
+	turnID := input.ProviderTurnID
+	if turnID == "" {
+		turnID = s.latestTurns[input.ProviderThread.ID]
+	}
+	ch, ok := s.interruptCh[turnID]
 	if ok {
-		delete(s.interruptCh, input.ProviderTurnID)
+		delete(s.interruptCh, turnID)
 	}
 	s.mu.Unlock()
 	if ok {
@@ -1318,13 +1331,18 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	return nil
 }
 
-func (s *Session) RollbackThread(_ context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
 	if !s.adapter.capabilities.CanRollbackWithConversation() {
 		return provider.ThreadSnapshot{}, provider.ErrRollbackUnsupported
 	}
 	s.adapter.mu.Lock()
 	s.adapter.rollbacks = append(s.adapter.rollbacks, input)
 	s.adapter.mu.Unlock()
+	if hook := s.adapter.rollbackHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return provider.ThreadSnapshot{}, err
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

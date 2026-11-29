@@ -9,6 +9,8 @@
   - **Atomic SQLite WAL Commits**: Domain events, materialized projections, command receipts, and outbox effects commit in a single SQLite transaction (`modernc.org/sqlite`, zero CGO).
   - **Per-Thread Ordered Effect Lanes**: Background `EffectWorker` processes provider turns, runtime request responses, checkpoint captures, and rollbacks strictly in FIFO order per thread.
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
+  - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages, and an archived thread accepts no new work until you unarchive it.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -193,6 +195,7 @@ xocode version
 | --- | --- |
 | Threads | `Ctrl+F` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Ctrl+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
 | Models | `Ctrl+T` effort, `Ctrl+L` show legacy models, `Ctrl+R` refresh |
+| Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
 | Diff viewer | `J` / `K` scroll, `N` / `P` file, `]` / `[` hunk, `S` single file, `B` file list, `D` source, `R` roll back a turn, `Q` or `Esc` close |
 
@@ -221,6 +224,7 @@ xocode version
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |
 | `/queue <message>` | Queue a follow-up after the running turn |
+| `/resume` | Resume a held queue |
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 

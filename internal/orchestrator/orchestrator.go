@@ -665,6 +665,12 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.EditQueuedRun(ctx, c)
 	case domain.QueuedRunPromoteToSteerCommand:
 		return e.PromoteQueuedRunToSteer(ctx, c)
+	case domain.QueueResumeCommand:
+		return e.ResumeQueue(ctx, c)
+	case domain.QueuedRunStartCommand:
+		return e.StartQueuedRun(ctx, c)
+	case domain.QueuedRunReorderCommand:
+		return e.ReorderQueuedRun(ctx, c)
 	case domain.RuntimeRequestRespondCommand:
 		return e.RespondRuntimeRequest(ctx, c)
 	case domain.CheckpointRollbackCommand:
@@ -973,12 +979,20 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	if proj.Thread.DeletedAt != nil {
 		return domain.CommandReceipt{}, ErrThreadDeleted
 	}
+	if busy := busyReason(&proj); busy != "" {
+		return domain.CommandReceipt{}, &PolicyError{
+			Err:       ErrActiveRunInProgress,
+			CommandID: cmd.CommandID,
+			ThreadID:  cmd.ThreadID,
+			Detail:    "cannot archive the thread while " + busy,
+		}
+	}
 	now := e.now()
-	ev, err := domain.NewDomainEvent(domain.EventThreadArchived, cmd.ThreadID, ThreadArchivedPayload{ArchivedAt: now}, now)
-	if err != nil {
+	change := &threadChange{proj: &proj, now: now}
+	if err := cancelQueuedRuns(change, cmd.CommandID); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	if err := ApplyEvent(&proj, ev); err != nil {
+	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: now}, nil, nil); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	receipt := domain.CommandReceipt{
@@ -992,7 +1006,7 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{ev},
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 	})
 	if err != nil {
@@ -1688,6 +1702,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 	if proj.Thread.DeletedAt != nil {
 		return SendMessageResult{}, ErrThreadDeleted
 	}
+	if proj.Thread.ArchivedAt != nil {
+		return SendMessageResult{}, ErrThreadArchived
+	}
 
 	modelSel := proj.Thread.ModelSelection
 	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
@@ -1734,23 +1751,25 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		runID = &createdRunID
 
 	case domain.DispatchQueueAfterActive:
-		evs, createdRunID, err := e.buildQueuedRunEvents(
-			&proj,
-			cmd.MessageID,
-			cmd.Text,
-			cmd.Attachments,
-			modelSel,
-			cmd.CreatedBy,
-			cmd.CreationSource,
-			cmd.SenderThreadID,
-			cmd.ExplicitQueue,
-			cmd.FreshContext,
-			now,
-		)
+		change := &threadChange{proj: &proj, now: now}
+		createdRunID, err := e.enqueueMessage(change, queuedMessage{
+			message: domain.ConversationMessage{
+				ID:             cmd.MessageID,
+				Text:           cmd.Text,
+				Attachments:    cmd.Attachments,
+				CreatedBy:      cmd.CreatedBy,
+				CreationSource: cmd.CreationSource,
+				SenderThreadID: cmd.SenderThreadID,
+			},
+			model:         modelSel,
+			explicitQueue: cmd.ExplicitQueue,
+			freshContext:  cmd.FreshContext,
+		})
 		if err != nil {
 			return SendMessageResult{}, err
 		}
-		events = append(events, evs...)
+		events = append(events, change.events...)
+		effects = append(effects, change.effects...)
 		runID = &createdRunID
 
 	case domain.DispatchSteerActive:
@@ -2008,208 +2027,6 @@ func (e *Engine) buildStartRunEvents(
 	return events, effects, runID, nil
 }
 
-func (e *Engine) buildQueuedRunEvents(
-	proj *domain.ThreadProjection,
-	msgID domain.MessageID,
-	text string,
-	attachments []domain.ChatAttachment,
-	modelSel domain.ModelSelection,
-	createdBy domain.Actor,
-	creationSource domain.CreationSource,
-	senderThreadID *domain.ThreadID,
-	explicitQueue bool,
-	freshContext bool,
-	now time.Time,
-) ([]domain.DomainEvent, domain.RunID, error) {
-	runID := domain.NewRunID()
-	ordinal := nextRunOrdinal(proj)
-	queuePos := nextQueuePosition(proj)
-
-	run := domain.Run{
-		ID:                 runID,
-		ThreadID:           proj.Thread.ID,
-		Ordinal:            ordinal,
-		ProviderInstanceID: modelSel.InstanceID,
-		ModelSelection:     modelSel,
-		UserMessageID:      msgID,
-		Status:             domain.RunStatusQueued,
-		QueuePosition:      &queuePos,
-		ExplicitQueue:      explicitQueue,
-		FreshContext:       freshContext,
-		RequestedAt:        now,
-	}
-
-	msg := domain.ConversationMessage{
-		ID:             msgID,
-		ThreadID:       proj.Thread.ID,
-		RunID:          &runID,
-		Role:           domain.MessageRoleUser,
-		Text:           text,
-		Attachments:    attachments,
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		SenderThreadID: senderThreadID,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
-
-	mid := msgID
-	itemID := findUserTurnItemIDForMessage(proj, msgID)
-	if itemID == "" {
-		itemID = domain.NewTurnItemID()
-	}
-	item := domain.TurnItem{
-		ID:             itemID,
-		Type:           domain.TurnItemUserMessage,
-		ThreadID:       proj.Thread.ID,
-		RunID:          &runID,
-		Status:         domain.TurnItemStatusPending,
-		MessageID:      &mid,
-		Text:           text,
-		Attachments:    attachments,
-		InputIntent:    domain.InputIntentQueuedTurn,
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		UpdatedAt:      now,
-	}
-
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, proj.Thread.ID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		if err := ApplyEvent(proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
-	if err := add(domain.EventRunCreated, run); err != nil {
-		return nil, "", err
-	}
-	if err := add(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}); err != nil {
-		return nil, "", err
-	}
-	if err := add(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}); err != nil {
-		return nil, "", err
-	}
-	return events, runID, nil
-}
-
-// buildPromoteQueuedRunEvents promotes the next unheld queued run on proj to RunStatusStarting
-// and produces its provider-turn.start outbox effect.
-func (e *Engine) buildPromoteQueuedRunEvents(
-	proj *domain.ThreadProjection,
-	cmdID domain.CommandID,
-	now time.Time,
-) ([]domain.DomainEvent, []domain.PendingOutboxEffect, error) {
-	if e.policy.ActiveRun(proj) != nil || e.policy.HasPendingCheckpoint(proj) {
-		return nil, nil, nil
-	}
-	nextRun := e.policy.NextQueuedRun(proj)
-	if nextRun == nil {
-		return nil, nil, nil
-	}
-
-	attemptID := domain.NewRunAttemptID()
-	rootNodeID := domain.NewNodeID()
-	run := *nextRun
-	run.Status = domain.RunStatusStarting
-	run.QueuePosition = nil
-	run.RootNodeID = &rootNodeID
-	run.ActiveAttemptID = &attemptID
-	run.StartedAt = &now
-	run.ProviderThreadID = proj.Thread.ActiveProviderThreadID
-
-	var ptID domain.ProviderThreadID
-	if proj.Thread.ActiveProviderThreadID != nil {
-		ptID = *proj.Thread.ActiveProviderThreadID
-	}
-	attempt := domain.RunAttempt{
-		ID:                 attemptID,
-		RunID:              run.ID,
-		AttemptOrdinal:     1,
-		RootNodeID:         rootNodeID,
-		ProviderInstanceID: run.ProviderInstanceID,
-		ProviderThreadID:   ptID,
-		Reason:             domain.RunAttemptInitial,
-		Status:             domain.RunAttemptStatusPending,
-		StartedModes: &domain.StartedModes{
-			RuntimeMode:     proj.Thread.RuntimeMode,
-			InteractionMode: proj.Thread.InteractionMode,
-		},
-		StartedAt: &now,
-	}
-	node := domain.ExecutionNode{
-		ID:           rootNodeID,
-		ThreadID:     proj.Thread.ID,
-		RunID:        &run.ID,
-		RootNodeID:   rootNodeID,
-		Kind:         domain.NodeKindRootTurn,
-		Status:       domain.NodeStatusPending,
-		CountsForRun: true,
-		StartedAt:    &now,
-	}
-
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, proj.Thread.ID, payload, now)
-		if err != nil {
-			return err
-		}
-		rid := run.ID
-		ev.RunID = &rid
-		ev.NodeID = &rootNodeID
-		if err := ApplyEvent(proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
-	if err := add(domain.EventRunUpdated, run); err != nil {
-		return nil, nil, err
-	}
-	if err := add(domain.EventRunAttemptCreated, attempt); err != nil {
-		return nil, nil, err
-	}
-	if err := add(domain.EventNodeUpdated, node); err != nil {
-		return nil, nil, err
-	}
-
-	// Mark the queued user message TurnItem as completed/dispatched.
-	for _, it := range proj.TurnItems {
-		if it.RunID != nil && *it.RunID == run.ID && it.Type == domain.TurnItemUserMessage {
-			updated := it
-			updated.Status = domain.TurnItemStatusCompleted
-			updated.UpdatedAt = now
-			if err := add(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updated}); err != nil {
-				return nil, nil, err
-			}
-			break
-		}
-	}
-
-	rid := run.ID
-	mid := run.UserMessageID
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.NewEffectID(),
-			CommandID: cmdID,
-			ThreadID:  proj.Thread.ID,
-			Request: domain.OutboxEffectRequest{
-				Type:      domain.EffectProviderTurnStart,
-				RunID:     &rid,
-				MessageID: &mid,
-			},
-		},
-	}
-	return events, effects, nil
-}
-
 // InterruptTurn interrupts an active turn on a thread.
 func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
 	if cmd.CommandID == "" {
@@ -2265,44 +2082,11 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 	}
 
 	now := e.now()
-	var events []domain.DomainEvent
-
-	if cmd.HoldQueue {
-		for _, r := range proj.Runs {
-			if r.Status == domain.RunStatusQueued && !r.QueueHeld {
-				held := r
-				held.QueueHeld = true
-				ev, err := domain.NewDomainEvent(domain.EventRunUpdated, cmd.ThreadID, held, now)
-				if err != nil {
-					return domain.CommandReceipt{}, err
-				}
-				if err := ApplyEvent(&proj, ev); err != nil {
-					return domain.CommandReceipt{}, err
-				}
-				events = append(events, ev)
-			}
-		}
-	}
-
 	rid := targetRun.ID
-	reqItem := domain.TurnItem{
-		ID:        domain.NewTurnItemID(),
-		Type:      domain.TurnItemRunInterruptRequest,
-		ThreadID:  cmd.ThreadID,
-		RunID:     &rid,
-		Status:    domain.TurnItemStatusPending,
-		Reason:    cmd.Reason,
-		UpdatedAt: now,
-	}
-	evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.ThreadID, TurnItemUpdatedPayload{Item: reqItem}, now)
-	if err != nil {
+	change := &threadChange{proj: &proj, now: now}
+	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	evItem.RunID = &rid
-	if err := ApplyEvent(&proj, evItem); err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	events = append(events, evItem)
 
 	effects := []domain.PendingOutboxEffect{
 		{
@@ -2328,7 +2112,7 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 		Effects:     effects,
 	})
@@ -2362,11 +2146,14 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	}
 
 	now := e.now()
-	var events []domain.DomainEvent
+	change := &threadChange{proj: &proj, now: now}
 	var effects []domain.PendingOutboxEffect
 
 	if active := e.policy.ActiveRun(&proj); active != nil {
 		rid := active.ID
+		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
+			return domain.CommandReceipt{}, err
+		}
 		effects = append(effects, domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
@@ -2377,6 +2164,10 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 				Reason: cmd.Reason,
 			},
 		})
+	}
+
+	if err := holdQueue(change); err != nil {
+		return domain.CommandReceipt{}, err
 	}
 
 	if cmd.StopDelegatedTasks {
@@ -2402,7 +2193,7 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 		Effects:     effects,
 	})
@@ -2738,6 +2529,10 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
 
+	if proj.Thread.ArchivedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadArchived
+	}
+
 	adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -2766,6 +2561,10 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		return domain.CommandReceipt{}, err
 	}
 	if err := ApplyEvent(&proj, evReq); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{evReq}}
+	if err := holdQueue(change); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 
@@ -2801,7 +2600,7 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{evReq},
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 		Effects:     effects,
 	})
@@ -2850,6 +2649,9 @@ func (e *Engine) SpawnSubagent(ctx context.Context, cmd domain.DelegatedTaskRequ
 	}
 	if parentProj.Thread.DeletedAt != nil {
 		return SpawnSubagentResult{}, ErrThreadDeleted
+	}
+	if parentProj.Thread.ArchivedAt != nil {
+		return SpawnSubagentResult{}, ErrThreadArchived
 	}
 
 	modelSel := cmd.ModelSelection
@@ -3692,47 +3494,9 @@ func (e *Engine) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome
 	}
 	now := e.now()
 
-	var (
-		events  []domain.DomainEvent
-		effects []domain.PendingOutboxEffect
-	)
-	if e.policy.ActiveRun(&proj) == nil && !e.policy.HasPendingCheckpoint(&proj) {
-		evs, effs, _, err := e.buildStartRunEvents(
-			&proj,
-			cmdID,
-			msg.ID,
-			msg.Text,
-			msg.Attachments,
-			modelSel,
-			msg.CreatedBy,
-			msg.CreationSource,
-			msg.SenderThreadID,
-			false,
-			now,
-		)
-		if err != nil {
-			return err
-		}
-		events = evs
-		effects = effs
-	} else {
-		evs, _, err := e.buildQueuedRunEvents(
-			&proj,
-			msg.ID,
-			msg.Text,
-			msg.Attachments,
-			modelSel,
-			msg.CreatedBy,
-			msg.CreationSource,
-			msg.SenderThreadID,
-			false,
-			false,
-			now,
-		)
-		if err != nil {
-			return err
-		}
-		events = evs
+	change := &threadChange{proj: &proj, now: now}
+	if err := e.buildFollowUp(change, cmdID, queuedMessage{message: *msg, model: modelSel}); err != nil {
+		return err
 	}
 
 	receipt := domain.CommandReceipt{
@@ -3746,9 +3510,9 @@ func (e *Engine) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome
 	_, err = e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmdID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     change.effects,
 	})
 	return err
 }
@@ -4063,7 +3827,7 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 
 	var rolledBackRuns []domain.RunID
 	for _, r := range proj.Runs {
-		if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack {
+		if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack && !isQueued(r) {
 			rolledBackRuns = append(rolledBackRuns, r.ID)
 		}
 	}
@@ -4150,6 +3914,10 @@ func (e *Engine) handleCheckpointRollbackFail(ctx context.Context, cmd domain.Ch
 	if err := ApplyEvent(&proj, ev); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{ev}}
+	if err := holdQueue(change); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,
 		AggregateKind: domain.AggregateThread,
@@ -4161,7 +3929,7 @@ func (e *Engine) handleCheckpointRollbackFail(ctx context.Context, cmd domain.Ch
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{ev},
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 	})
 	if err != nil {
@@ -4442,16 +4210,6 @@ func nextRunOrdinal(proj *domain.ThreadProjection) int {
 		}
 	}
 	return maxOrd + 1
-}
-
-func nextQueuePosition(proj *domain.ThreadProjection) int {
-	maxPos := 0
-	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusQueued && r.QueuePosition != nil && *r.QueuePosition > maxPos {
-			maxPos = *r.QueuePosition
-		}
-	}
-	return maxPos + 1
 }
 
 func mapRunToAttemptStatus(s domain.RunStatus) domain.RunAttemptStatus {

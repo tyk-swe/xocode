@@ -320,6 +320,18 @@ func (b *TUIBackend) PromoteQueuedRunToSteer(ctx context.Context, threadID domai
 	})
 }
 
+func (b *TUIBackend) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	return b.app.ResumeQueue(ctx, threadID)
+}
+
+func (b *TUIBackend) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	return b.app.StartQueuedRun(ctx, threadID, runID)
+}
+
+func (b *TUIBackend) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
+	return b.app.MoveQueuedRun(ctx, threadID, runID, before)
+}
+
 func (b *TUIBackend) InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error {
 	_, err := b.app.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{

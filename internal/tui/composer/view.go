@@ -211,9 +211,13 @@ func (m Model) ClickPopup(row, height int) (Model, string) {
 	return m.Accept()
 }
 
-func QueuedRow(palette ui.Palette, width, count int, next string, accent color.Color) string {
+func QueuedRow(palette ui.Palette, width, count int, held bool, next string, accent color.Color) string {
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	summary := lipgloss.NewStyle().Foreground(palette.Warning).Render(strconv.Itoa(count) + " queued")
+	label := strconv.Itoa(count) + " queued"
+	if held {
+		label += " (held, /resume)"
+	}
+	summary := lipgloss.NewStyle().Foreground(palette.Warning).Render(label)
 	if next != "" {
 		summary += muted.Render(" · " + next)
 	}

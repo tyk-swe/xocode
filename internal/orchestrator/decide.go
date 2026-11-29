@@ -420,6 +420,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
 	started := queued
+	started.Ordinal = startOrdinal(&next, queued)
 	started.Status = domain.RunStatusStarting
 	started.QueuePosition = nil
 	started.QueueHeld = false
@@ -559,6 +560,15 @@ func (CommandPolicy) DecideThreadSettleSet(
 	}
 	if proj.Thread.DeletedAt != nil {
 		return CommandDecision{}, ErrThreadDeleted
+	}
+
+	if busy := busyReason(&proj); cmd.Settled && busy != "" {
+		return CommandDecision{}, &PolicyError{
+			Err:       ErrActiveRunInProgress,
+			CommandID: cmd.CommandID,
+			ThreadID:  proj.Thread.ID,
+			Detail:    "cannot settle the thread while " + busy,
+		}
 	}
 
 	next := CloneProjection(proj)

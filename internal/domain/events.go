@@ -99,10 +99,8 @@ type StoredEvent struct {
 type OutboxEffectType string
 
 const (
-	EffectProviderRuntimeContinue     OutboxEffectType = "provider-runtime.continue"
 	EffectProviderSessionDetach       OutboxEffectType = "provider-session.detach"
 	EffectProviderApplyModelSelection OutboxEffectType = "provider-session.apply-model-selection"
-	EffectProviderApplyThreadTitle    OutboxEffectType = "provider-session.apply-thread-title"
 	EffectProviderApplyPermissionMode OutboxEffectType = "provider-session.apply-permission-mode"
 	EffectProviderTurnStart           OutboxEffectType = "provider-turn.start"
 	EffectProviderTurnInterrupt       OutboxEffectType = "provider-turn.interrupt"
@@ -120,7 +118,6 @@ const (
 // cancelled/retired on startup recovery after process loss (never blindly replayed).
 var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderApplyModelSelection,
-	EffectProviderApplyThreadTitle,
 	EffectProviderApplyPermissionMode,
 	EffectProviderTurnStart,
 	EffectProviderTurnInterrupt,
@@ -131,7 +128,6 @@ var ProcessBoundEffectTypes = []OutboxEffectType{
 
 // ReplaySafeEffectTypes can be safely requeued after process loss.
 var ReplaySafeEffectTypes = []OutboxEffectType{
-	EffectProviderRuntimeContinue,
 	EffectProviderSessionDetach,
 	EffectProviderThreadRollback,
 	EffectCheckpointCapture,

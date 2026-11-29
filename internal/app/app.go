@@ -592,6 +592,36 @@ func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRu
 	return a.loadThreadProjection(ctx, input.ThreadID)
 }
 
+func (a *App) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.ResumeQueue(ctx, domain.QueueResumeCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
+func (a *App) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+		RunID:       runID,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
+func (a *App) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+		RunID:       runID,
+		BeforeRunID: before,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
 func (a *App) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
 	return checkpoint.InspectWorkspaceGit(ctx, workdir)
 }

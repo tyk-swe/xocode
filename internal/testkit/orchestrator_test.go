@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1254,8 +1255,44 @@ func waitForSettledEffects(t *testing.T, h *ScenarioHarness, threadID domain.Thr
 	}
 }
 
+func TestScenario3_MessagesSentAfterAStopRequestRunNext(t *testing.T) {
+	release := make(chan struct{})
+	slow := mock.New(mock.WithInstanceID("slow-stop"), mock.WithInterruptHook(func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	h := NewScenarioHarness(t, WithAdapters(slow), WithDisableCheckpoints(true))
+	tid := h.CreateThread("Slow stop", onInstance(slow)).Thread.ID
+	slow.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+
+	first := h.Send(tid, "first")
+	waitForRunningRun(h, tid, *first.RunID)
+	h.Send(tid, "second", queued)
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
+		RunID:       *first.RunID,
+	}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	third := h.Send(tid, "third")
+	close(release)
+
+	if run := h.WaitForRun(tid, *third.RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the message sent after the stop to run, got %s", run.Status)
+	}
+	if got, want := startedTexts(slow), []string{"first", "second", "third"}; !slices.Equal(got, want) {
+		t.Fatalf("turns started as %q, want %q", got, want)
+	}
+}
+
 func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) {
-	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptError(errors.New("interrupt rejected")))
+	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptHook(func(context.Context) error {
+		return errors.New("interrupt rejected")
+	}))
 	h := NewScenarioHarness(t, WithAdapters(stubborn), WithDisableCheckpoints(true))
 	tid := h.CreateThread("Stubborn", onInstance(stubborn)).Thread.ID
 	stubborn.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -1485,6 +1522,358 @@ func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *test
 	if len(h.Mock.StartCalls()) != 1 {
 		t.Fatalf("a deleted thread must not start queued work, starts=%d", len(h.Mock.StartCalls()))
 	}
+}
+
+func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
+	interrupted := mock.TurnScript{WaitForInterrupt: true}
+	failing := mock.TurnScript{
+		Approval: &mock.ApprovalScript{Prompt: "Allow command?"},
+		FailWith: &domain.ProviderFailure{Message: "model overloaded"},
+	}
+	cases := []struct {
+		name   string
+		first  mock.TurnScript
+		end    func(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) error
+		status domain.RunStatus
+	}{
+		{"interrupted", interrupted, func(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) error {
+			_, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdRunInterrupt},
+				RunID:       runID,
+			})
+			return err
+		}, domain.RunStatusInterrupted},
+		{"stopped", interrupted, func(h *ScenarioHarness, threadID domain.ThreadID, _ domain.RunID) error {
+			_, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadStop},
+			})
+			return err
+		}, domain.RunStatusInterrupted},
+		{"failed", failing, func(h *ScenarioHarness, threadID domain.ThreadID, _ domain.RunID) error {
+			proj := h.WaitFor(threadID, "approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+			accept := domain.ApprovalAccept
+			_, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdRuntimeRequestRespond},
+				RequestID:   proj.RuntimeRequests[0].ID,
+				Decision:    &accept,
+			})
+			return err
+		}, domain.RunStatusFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewScenarioHarness(t)
+			tid := h.CreateThread("Held queue").Thread.ID
+			h.Mock.EnqueueScript(tc.first)
+
+			first := h.Send(tid, "first")
+			waitForRunningRun(h, tid, *first.RunID)
+			second := h.Send(tid, "second", queued)
+			third := h.Send(tid, "third", queued)
+			if err := tc.end(h, tid, *first.RunID); err != nil {
+				t.Fatalf("ending the first run: %v", err)
+			}
+			if run := h.WaitForRun(tid, *first.RunID); run.Status != tc.status {
+				t.Fatalf("expected the first run to end as %s, got %s", tc.status, run.Status)
+			}
+			waitForSettledEffects(t, h, tid)
+
+			agent := h.Send(tid, "from an agent", func(c *domain.MessageDispatchCommand) { c.CreatedBy = domain.ActorAgent })
+			proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+			for _, id := range []domain.RunID{*second.RunID, *third.RunID, *agent.RunID} {
+				if run := runByID(proj, id); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+					t.Fatalf("expected run %s to stay queued and held, got %s held=%v", id, run.Status, run.QueueHeld)
+				}
+			}
+			if calls := len(h.Mock.StartCalls()); calls != 1 {
+				t.Fatalf("expected nothing to start after the first run, got %d turns", calls)
+			}
+
+			fourth := h.Send(tid, "fourth")
+			if run := h.WaitForRun(tid, *fourth.RunID); run.Status != domain.RunStatusCompleted {
+				t.Fatalf("expected the released queue to drain, got %s", run.Status)
+			}
+			want := []string{"first", "second", "third", "from an agent", "fourth"}
+			if got := startedTexts(h.Mock); !slices.Equal(got, want) {
+				t.Fatalf("turns started as %q, want %q", got, want)
+			}
+			proj, _, _ = h.Engine.GetThreadProjection(context.Background(), tid)
+			order := []domain.RunID{*first.RunID, *second.RunID, *third.RunID, *agent.RunID, *fourth.RunID}
+			latest := 0
+			for _, item := range proj.VisibleTurnItems {
+				if item.Item.RunID == nil {
+					continue
+				}
+				position := slices.Index(order, *item.Item.RunID)
+				if position < latest {
+					t.Fatalf("%s %q of run %d is shown after run %d", item.Item.Type, item.Item.Text, position+1, latest+1)
+				}
+				latest = position
+			}
+		})
+	}
+}
+
+func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	tid := h.CreateThread("Queue controls").Thread.ID
+	base := domain.BaseCommand{ThreadID: tid}
+	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("expected resuming an empty queue to be rejected, got %v", err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+
+	first := h.Send(tid, "first")
+	waitForRunningRun(h, tid, *first.RunID)
+	second := h.Send(tid, "second", queued)
+	third := h.Send(tid, "third", queued)
+	fourth := h.Send(tid, "fourth", queued)
+	if _, err := h.Engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *second.RunID}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("expected starting beside an active run to be rejected, got %v", err)
+	}
+	if _, err := h.Engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: first.RunID}); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("expected moving before a running run to be rejected, got %v", err)
+	}
+	if _, err := h.Engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: second.RunID}); err != nil {
+		t.Fatalf("ReorderQueuedRun: %v", err)
+	}
+	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: *first.RunID}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	h.WaitForRun(tid, *first.RunID)
+
+	if _, err := h.Engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *third.RunID}); err != nil {
+		t.Fatalf("StartQueuedRun: %v", err)
+	}
+	h.WaitForRun(tid, *third.RunID)
+	waitForSettledEffects(t, h, tid)
+	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	for _, id := range []domain.RunID{*second.RunID, *fourth.RunID} {
+		if run := runByID(proj, id); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+			t.Fatalf("expected run %s to stay held after starting another, got %s held=%v", id, run.Status, run.QueueHeld)
+		}
+	}
+
+	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
+		t.Fatalf("ResumeQueue: %v", err)
+	}
+	h.WaitForRun(tid, *second.RunID)
+	if got, want := startedTexts(h.Mock), []string{"first", "third", "fourth", "second"}; !slices.Equal(got, want) {
+		t.Fatalf("turns started as %q, want %q", got, want)
+	}
+
+	proj = h.WaitFor(tid, "checkpoint of the fourth run", func(p domain.ThreadProjection) bool {
+		return checkpointAfter(p, *fourth.RunID) != ""
+	})
+	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  base,
+		CheckpointID: checkpointAfter(proj, *fourth.RunID),
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true)); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	proj = h.WaitFor(tid, "rollback", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	for id, want := range map[domain.RunID]domain.RunStatus{
+		*third.RunID:  domain.RunStatusCompleted,
+		*fourth.RunID: domain.RunStatusCompleted,
+		*second.RunID: domain.RunStatusRolledBack,
+	} {
+		if got := runByID(proj, id).Status; got != want {
+			t.Fatalf("run %q is %s after rolling back to the fourth message, want %s", runByID(proj, id).ID, got, want)
+		}
+	}
+}
+
+func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	tid := h.CreateThread("Archive rules").Thread.ID
+	base := domain.BaseCommand{ThreadID: tid}
+	archive := func() error {
+		_, err := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: base})
+		return err
+	}
+	settle := func() error {
+		_, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true})
+		return err
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForInterrupt: true})
+
+	first := h.Send(tid, "first")
+	waitForRunningRun(h, tid, *first.RunID)
+	second := h.Send(tid, "second", queued)
+	for name, command := range map[string]func() error{"archive": archive, "settle": settle} {
+		if err := command(); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+			t.Fatalf("expected %s to be rejected while a run is active, got %v", name, err)
+		}
+	}
+	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: *first.RunID}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	h.WaitForRun(tid, *first.RunID)
+
+	child, err := h.Engine.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: tid, Type: domain.CmdDelegatedTaskRequest},
+		ParentThreadID: tid,
+		Task:           "Audit headers",
+		Title:          "Auditor",
+		ModelSelection: domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-1"},
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent: %v", err)
+	}
+	if err := archive(); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("expected archive to be rejected while a delegated task runs, got %v", err)
+	}
+	if _, err := h.Engine.StopThread(ctx, domain.ThreadStopCommand{BaseCommand: base, StopDelegatedTasks: true}); err != nil {
+		t.Fatalf("StopThread: %v", err)
+	}
+	h.WaitFor(tid, "delegated task "+string(child.ChildThreadID)+" to end", func(p domain.ThreadProjection) bool {
+		return len(p.Subagents) == 1 && p.Subagents[0].Status != domain.SubagentStatusRunning && p.Subagents[0].Status != domain.SubagentStatusPending
+	})
+
+	if err := archive(); err != nil {
+		t.Fatalf("ArchiveThread: %v", err)
+	}
+	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	if run := runByID(proj, *second.RunID); run.Status != domain.RunStatusCancelled {
+		t.Fatalf("expected archiving to cancel the queued run, got %s", run.Status)
+	}
+	if _, err := h.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		MessageID:    domain.NewMessageID(),
+		Text:         "too late",
+		DispatchMode: domain.DispatchMode{Type: domain.DispatchStartImmediately},
+	}); !errors.Is(err, orchestrator.ErrThreadArchived) {
+		t.Fatalf("expected an archived thread to reject messages, got %v", err)
+	}
+	if _, err := h.Engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base}); err != nil {
+		t.Fatalf("UnarchiveThread: %v", err)
+	}
+	back := h.Send(tid, "welcome back")
+	if run := h.WaitForRun(tid, *back.RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the unarchived thread to work again, got %s", run.Status)
+	}
+}
+
+func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
+	cases := []struct {
+		name     string
+		outcome  error
+		second   domain.RunStatus
+		stayHeld bool
+	}{
+		{"rollback succeeds", nil, domain.RunStatusRolledBack, false},
+		{"rollback fails", errors.New("provider refused"), domain.RunStatusCompleted, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			gated := mock.New(mock.WithInstanceID("gated"), mock.WithRollbackHook(func(ctx context.Context) error {
+				select {
+				case <-release:
+					return tc.outcome
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}))
+			h := NewScenarioHarness(t, WithAdapters(gated))
+			ctx := context.Background()
+			tid := h.CreateThread("Rollback queue", onInstance(gated)).Thread.ID
+			first := h.Send(tid, "first")
+			h.WaitForRun(tid, *first.RunID)
+			second := h.Send(tid, "second")
+			h.WaitForRun(tid, *second.RunID)
+			proj := h.WaitFor(tid, "checkpoint of the first run", func(p domain.ThreadProjection) bool {
+				return checkpointAfter(p, *first.RunID) != ""
+			})
+			if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+				CheckpointID: checkpointAfter(proj, *first.RunID),
+				RestoreFiles: true,
+			}, orchestrator.WithForceRollback(true)); err != nil {
+				t.Fatalf("RollbackToCheckpoint: %v", err)
+			}
+
+			third := h.Send(tid, "third")
+			close(release)
+			h.WaitFor(tid, "rollback to finish", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+			if tc.stayHeld {
+				proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+				if run := runByID(proj, *third.RunID); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+					t.Fatalf("expected the message to be held after a failed rollback, got %s held=%v", run.Status, run.QueueHeld)
+				}
+				if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}}); err != nil {
+					t.Fatalf("ResumeQueue: %v", err)
+				}
+			}
+			if run := h.WaitForRun(tid, *third.RunID); run.Status != domain.RunStatusCompleted {
+				t.Fatalf("expected the message sent during the rollback to run, got %s", run.Status)
+			}
+			proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+			if got := runByID(proj, *second.RunID).Status; got != tc.second {
+				t.Fatalf("second run is %s, want %s", got, tc.second)
+			}
+		})
+	}
+}
+
+func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	tid := h.CreateThread("Stranded queue").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	first := h.Send(tid, "first")
+	waitForRunningRun(h, tid, *first.RunID)
+	second := h.Send(tid, "second", queued)
+	h.Close()
+
+	st, err := store.Open(ctx, h.DBPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	proj, _, err := st.Projections().Get(ctx, tid)
+	if err != nil {
+		t.Fatalf("load projection: %v", err)
+	}
+	for i := range proj.Runs {
+		proj.Runs[i].QueueHeld = false
+	}
+	if err := st.Projections().Upsert(ctx, proj, 1000); err != nil {
+		t.Fatalf("strand the queued run: %v", err)
+	}
+	_ = st.Close()
+
+	h.Restart()
+	proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+	if run := runByID(proj, *second.RunID); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+		t.Fatalf("expected recovery to hold the queued run, got %s held=%v", run.Status, run.QueueHeld)
+	}
+	third := h.Send(tid, "third")
+	h.WaitForRun(tid, *third.RunID)
+	if got, want := startedTexts(h.Mock), []string{"second", "third"}; !slices.Equal(got, want) {
+		t.Fatalf("turns started as %q, want %q", got, want)
+	}
+}
+
+func queued(c *domain.MessageDispatchCommand) { c.ExplicitQueue = true }
+
+func startedTexts(adapter *mock.Adapter) []string {
+	var texts []string
+	for _, call := range adapter.StartCalls() {
+		texts = append(texts, call.Message.Text)
+	}
+	return texts
+}
+
+func checkpointAfter(proj domain.ThreadProjection, runID domain.RunID) domain.CheckpointID {
+	for _, cp := range proj.Checkpoints {
+		if cp.RunID != nil && *cp.RunID == runID && cp.OrdinalWithinScope > 0 {
+			return cp.ID
+		}
+	}
+	return ""
 }
 
 func onInstance(adapter *mock.Adapter) func(*orchestrator.CreateThreadInput) {

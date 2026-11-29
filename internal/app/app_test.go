@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -557,11 +558,7 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	mockAdapter.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"part 1 ", "part 2"},
-		DelayPerStep: 150 * time.Millisecond,
-	})
-	mockAdapter.EnqueueScript(mock.TurnScript{
-		TextDeltas:   []string{"steered done"},
-		DelayPerStep: 5 * time.Millisecond,
+		WaitForSteer: true,
 	})
 
 	a, err := app.Open(ctx,
@@ -637,6 +634,13 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 	tid := created.Thread.ID
+	if _, err := a.Engine().WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	}); err != nil {
+		t.Fatalf("waiting for the first turn to run: %v", err)
+	}
 
 	renamed, err := backend.RenameThread(ctx, tid, "Renamed In App")
 	if err != nil || renamed.Thread.Title != "Renamed In App" {
@@ -646,11 +650,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	if err != nil || pinned.Thread.PinnedAt == nil {
 		t.Fatalf("SetThreadPinned: pinnedAt=%v err=%v", pinned.Thread.PinnedAt, err)
 	}
-	settled, err := backend.SetThreadSettled(ctx, tid, true)
-	if err != nil || settled.Thread.SettledAt == nil {
-		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
-	}
-
 	// Queue two messages while the first turn is active, then edit one and cancel the other.
 	if err := backend.SendMessage(ctx, tui.SendMessageInput{
 		ThreadID:     tid,
@@ -721,6 +720,11 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 
 	if _, err := a.Engine().WaitForRun(ctx, tid, created.Runs[0].ID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
+	}
+
+	settled, err := backend.SetThreadSettled(ctx, tid, true)
+	if err != nil || settled.Thread.SettledAt == nil {
+		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
 	}
 
 	readProj, err := backend.MarkThreadRead(ctx, tid)

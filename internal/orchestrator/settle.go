@@ -264,20 +264,15 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 	if run == nil || domain.IsRunTerminal(run.Status) {
 		return nil, nil
 	}
+	stopped := interruptRequested(change.proj, runID)
 	if err := settleRun(change, runID, outcome); err != nil {
 		return nil, err
 	}
 	notice := e.buildSubagentNotice(change.proj, outcome.status)
-	if outcome.status != domain.RunStatusCompleted && outcome.status != domain.RunStatusInterrupted {
-		return notice, nil
+	if outcome.status != domain.RunStatusCompleted && !stopped {
+		return notice, holdQueue(change)
 	}
-	events, effects, err := e.buildPromoteQueuedRunEvents(change.proj, domain.NewCommandID(), change.now)
-	if err != nil {
-		return nil, err
-	}
-	change.events = append(change.events, events...)
-	change.effects = append(change.effects, effects...)
-	return notice, nil
+	return notice, e.promoteQueue(change)
 }
 
 func idleProviderThreads(change *threadChange, covers func(domain.ProviderThread) bool) error {

@@ -153,6 +153,10 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		}
 	}
 
+	if err := holdQueue(change); err != nil {
+		return summary, err
+	}
+
 	if len(change.events) == 0 {
 		return summary, nil
 	}
