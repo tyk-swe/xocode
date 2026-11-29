@@ -363,15 +363,6 @@ func (m Model) setModelSelectionCmd(threadID domain.ThreadID, sel domain.ModelSe
 	}
 }
 
-func (m Model) switchProviderCmd(threadID domain.ThreadID, sel domain.ModelSelection) tea.Cmd {
-	backend := m.backend
-	ctx := m.ctx
-	return func() tea.Msg {
-		err := backend.SwitchProvider(ctx, threadID, sel)
-		return actionResultMsg{notice: fmt.Sprintf("Switched provider to %s", sel.InstanceID), err: err, reload: true}
-	}
-}
-
 func withNotice(cmd tea.Cmd, notice string) tea.Cmd {
 	if notice == "" {
 		return cmd

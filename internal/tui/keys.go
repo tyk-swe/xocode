@@ -1,10 +1,10 @@
 package tui
 
 import (
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
@@ -71,10 +71,8 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if key == "tab" || key == "shift+tab" {
-		if key == "tab" && m.focus == FocusComposer && m.composer.HasPopup() {
-			m.composer.CompletePopup(false)
-			m.recalculateLayout()
-			return m, nil
+		if key == "tab" && m.focus == FocusComposer && m.composer.Completing() {
+			return m.withComposer(m.composer.Complete()), nil
 		}
 		if m.focus == FocusRuntimeRequest && m.timeline.requestWidget.HasPending() {
 			req := m.timeline.requestWidget.request
@@ -115,9 +113,7 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.closeSidebarOverlay(), nil
 	case m.composer.Value() != "":
 		m.editingQueuedRunID = ""
-		m.composer.Reset()
-		m.recalculateLayout()
-		return m, nil
+		return m.withComposer(m.composer.Reset()), nil
 	case m.activeRunInProgress():
 		return m, m.interruptActiveRunCmd("Interrupted by user (Ctrl+C)")
 	}
@@ -138,15 +134,14 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	switch {
 	case m.editingQueuedRunID != "":
 		m.editingQueuedRunID = ""
-		m.composer.Reset()
-		m.recalculateLayout()
+		m = m.withComposer(m.composer.Reset())
 		return m, m.setToast(toastInfo, "Cancelled editing queued message")
 	case m.activeRunInProgress() && m.chord == chordInterrupt:
 		m.chord = chordNone
 		return m, m.interruptActiveRunCmd("Interrupted by user (Esc)")
 	case m.activeRunInProgress():
 		return m.arm(chordInterrupt, interruptTimeout)
-	case strings.TrimSpace(m.composer.Value()) == "" && m.activeThreadID != "":
+	case m.composer.Empty() && m.activeThreadID != "":
 		return m, m.setFocus(FocusTimeline)
 	}
 	return m, nil
@@ -157,35 +152,28 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 	case FocusTimeline:
 		return true
 	case FocusComposer:
-		return strings.TrimSpace(m.composer.Value()) == ""
+		return m.composer.Empty()
 	default:
 		return false
 	}
 }
 
-func (m Model) keyLegend() string {
-	if m.chord == chordLeader {
-		var hints []string
-		for _, command := range keymap.Commands() {
-			if command.Leader != "" && m.enabled(command.ID) {
-				hints = append(hints, leaderLabel(command.Leader)+" "+command.Hint)
-			}
+func (m Model) leaderLegend(width int) []string {
+	text := lipgloss.NewStyle().Foreground(m.theme.Palette.Text)
+	muted := lipgloss.NewStyle().Foreground(m.theme.Palette.Muted)
+	lines := []string{" " + text.Bold(true).Render(keymap.LeaderKey)}
+	for _, command := range keymap.Commands() {
+		if command.Leader == "" || !m.enabled(command.ID) {
+			continue
 		}
-		return keymap.LeaderKey + "  " + strings.Join(hints, " · ")
+		hint := text.Render(leaderLabel(command.Leader)) + " " + muted.Render(command.Hint)
+		if lipgloss.Width(lines[len(lines)-1])+lipgloss.Width(hint)+3 > width {
+			lines = append(lines, " "+hint)
+			continue
+		}
+		lines[len(lines)-1] += "   " + hint
 	}
-	var parts []string
-	switch {
-	case !m.activeRunInProgress():
-	case m.chord == chordInterrupt:
-		parts = append(parts, "esc again to interrupt")
-	default:
-		parts = append(parts, "esc interrupt")
-	}
-	threads := keymap.LeaderKey + " l threads"
-	if waiting := m.threadsAwaitingInput(); waiting > 0 {
-		threads += " (" + formatCompactNumber(waiting) + ")"
-	}
-	return strings.Join(append(parts, threads, "ctrl+p commands", keymap.LeaderKey+" m model", "? help"), "   ")
+	return lines
 }
 
 func (m Model) threadsAwaitingInput() int {

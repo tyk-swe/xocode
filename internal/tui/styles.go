@@ -15,7 +15,6 @@ import (
 type Theme struct {
 	Palette    ui.Palette
 	Bg         color.Color
-	Surface    color.Color
 	SurfaceAlt color.Color
 	Border     color.Color
 	Text       color.Color
@@ -24,8 +23,6 @@ type Theme struct {
 	Success    color.Color
 	Warning    color.Color
 
-	FooterBar     lipgloss.Style
-	Pane          lipgloss.Style
 	PaneTitle     lipgloss.Style
 	SectionHeader lipgloss.Style
 	Muted         lipgloss.Style
@@ -45,7 +42,6 @@ type Theme struct {
 	PillPlanReady lipgloss.Style
 	PillDone      lipgloss.Style
 
-	ComposerPillActive   lipgloss.Style
 	ComposerPillInactive lipgloss.Style
 
 	UserCard      lipgloss.Style
@@ -63,7 +59,6 @@ type Theme struct {
 	WorkGroupRow        lipgloss.Style
 	WorkGroupRowActive  lipgloss.Style
 	TurnDiffCard        lipgloss.Style
-	DiffToolbar         lipgloss.Style
 	PlanActionPrimary   lipgloss.Style
 	PlanActionSecondary lipgloss.Style
 	PlanActionRefine    lipgloss.Style
@@ -75,9 +70,8 @@ type Theme struct {
 	ToastSuccess lipgloss.Style
 	ToastError   lipgloss.Style
 
-	ModalBox        lipgloss.Style
-	ModalTitle      lipgloss.Style
-	PaletteSelected lipgloss.Style
+	ModalBox   lipgloss.Style
+	ModalTitle lipgloss.Style
 
 	DiffAdd    lipgloss.Style
 	DiffDel    lipgloss.Style
@@ -157,7 +151,6 @@ func DefaultTheme() Theme {
 	return Theme{
 		Palette:    p,
 		Bg:         bg,
-		Surface:    surface,
 		SurfaceAlt: surfaceAlt,
 		Border:     border,
 		Text:       text,
@@ -166,13 +159,6 @@ func DefaultTheme() Theme {
 		Success:    success,
 		Warning:    warning,
 
-		FooterBar: lipgloss.NewStyle().
-			Background(bg).
-			Foreground(textSubtle).
-			Padding(0, 1),
-		Pane: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(border),
 		PaneTitle: lipgloss.NewStyle().
 			Foreground(text).
 			Bold(true),
@@ -200,11 +186,6 @@ func DefaultTheme() Theme {
 		PillPlanReady: pillPlanReady,
 		PillDone:      pillDone,
 
-		ComposerPillActive: lipgloss.NewStyle().
-			Background(p.Selected).
-			Foreground(primary).
-			Bold(true).
-			Padding(0, 1),
 		ComposerPillInactive: lipgloss.NewStyle().
 			Background(surface).
 			Foreground(textSubtle).
@@ -257,10 +238,6 @@ func DefaultTheme() Theme {
 		TurnDiffCard: lipgloss.NewStyle().
 			Foreground(textMuted).
 			Padding(0, 1),
-		DiffToolbar: lipgloss.NewStyle().
-			Background(surface).
-			Foreground(textMuted).
-			Padding(0, 1),
 		PlanActionPrimary: lipgloss.NewStyle().
 			Background(primary).
 			Foreground(darkInk).
@@ -311,12 +288,6 @@ func DefaultTheme() Theme {
 		ModalTitle: lipgloss.NewStyle().
 			Foreground(text).
 			Bold(true),
-		PaletteSelected: lipgloss.NewStyle().
-			Foreground(darkInk).
-			Background(primary).
-			Bold(true).
-			Padding(0, 1),
-
 		DiffAdd:    lipgloss.NewStyle().Foreground(p.Diff.Added),
 		DiffDel:    lipgloss.NewStyle().Foreground(p.Diff.Removed),
 		DiffHunk:   lipgloss.NewStyle().Foreground(p.Diff.Hunk).Bold(true),

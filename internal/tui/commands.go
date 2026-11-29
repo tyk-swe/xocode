@@ -44,7 +44,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.WorkflowsOpen:
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
-		return m.canUndo() && (m.focus != FocusComposer || strings.TrimSpace(m.composer.Value()) == "")
+		return m.canUndo() && (m.focus != FocusComposer || m.composer.Empty())
 	default:
 		return true
 	}
@@ -167,8 +167,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw != "" {
 			return m.openNewThreadModal(sc.Raw, false, "", "")
 		}
-		m.enterDraftMode()
-		focus := m.setFocus(FocusComposer)
+		scan := m.enterDraftMode()
+		focus := tea.Batch(scan, m.setFocus(FocusComposer))
 		if sc.Name == "" {
 			return m, focus
 		}
@@ -384,14 +384,12 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, m.cycleFocus(-1)
 
 	case keymap.InputStash:
-		notice, _ := m.composer.StashOrRestore()
-		m.recalculateLayout()
+		next, notice := m.composer.Stash()
+		m = m.withComposer(next)
 		return m, m.setToast(toastInfo, notice)
 
 	case keymap.InputNewline:
-		m.composer.InsertNewline()
-		m.recalculateLayout()
-		return m, nil
+		return m.withComposer(m.composer.Newline()), nil
 
 	case keymap.InputAlternate:
 		text := strings.TrimSpace(m.composer.Value())
@@ -399,9 +397,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, nil
 		}
 		mode := m.alternateFollowUpMode()
-		m.composer.RecordPrompt(text)
-		m.composer.Reset()
-		m.recalculateLayout()
+		m = m.withComposer(m.composer.Record(text).Reset())
 		return m.dispatchUserMessage(text, mode)
 	}
 	return m, nil

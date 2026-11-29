@@ -12,7 +12,15 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
-const ()
+const (
+	homeWidth      = 75
+	compactHeight  = 16
+	composerChrome = 4
+	compactChrome  = 2
+	statusRows     = 1
+	logoHeight     = 4
+	logoWidth      = 39
+)
 
 func centeredRect(desiredWidth, desiredHeight, width, height int) paneRect {
 	w, h := min(desiredWidth, width), min(desiredHeight, height)
@@ -31,12 +39,11 @@ func (m *Model) recalculateLayout() {
 	if m.toastText != "" {
 		top = 1
 	}
-	bottom := h - 1
 	m.sidebarRect = paneRect{}
 	columnW := w
 	if m.sidebarVisible() {
 		pw := min(w, sidebarWidth)
-		m.sidebarRect = paneRect{x: w - pw, w: pw, h: bottom}
+		m.sidebarRect = paneRect{x: w - pw, w: pw, h: h}
 		if !m.sidebarOverlaid() {
 			columnW -= pw
 		}
@@ -50,38 +57,41 @@ func (m *Model) recalculateLayout() {
 		margin = 1
 	}
 	cw := columnW - 2*margin
-	ch := 5
-	if h < 26 {
-		ch = 4
-	}
-	queued := m.queuedRuns()
-	queueH := m.composer.QueuedBarHeight(queued)
-	popupH := m.composer.PopupHeight()
-	m.queueRect, m.timelineRect, m.wordmarkRect = paneRect{}, paneRect{}, paneRect{}
 	if home {
-		cw = min(cw, 75)
-		logoH := 4
-		if h < 18 || w < 39 {
+		cw = min(cw, homeWidth)
+	}
+	chrome := composerChrome
+	if h < compactHeight {
+		chrome = compactChrome
+	}
+	maxRows := max(min(max(h/3, 6), h-chrome-statusRows-1), 1)
+	m.composer = m.composer.SetPlaceholder(m.placeholder()).Resize(cw, maxRows)
+	ch := len(m.composerBox(cw).Lines)
+	queueH := min(len(m.queuedRuns()), 1)
+	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}
+	if home {
+		logoH := logoHeight
+		if h < 18 || w < logoWidth {
 			logoH = 1
 		}
 		x := (w - cw) / 2
-		cy := top + (bottom-top-ch+logoH+1)/2
-		popupH = min(popupH, max(bottom-top-ch, 0))
-		cy = min(cy, bottom-ch-popupH)
+		cy := max(top+(h-top-ch+logoH+1)/2, top+logoH+1)
+		cy = max(min(cy, h-ch-statusRows), top)
+		popupH := m.composer.PopupHeight(cy - top)
 		m.wordmarkRect = paneRect{x: x, y: cy - logoH - 1, w: cw, h: logoH}
 		m.composerRect = paneRect{x: x, y: cy, w: cw, h: ch}
-		m.popupRect = paneRect{x: x, y: cy + ch, w: cw, h: popupH}
-	} else {
-		cy := bottom - ch - 1
-		popupH = min(popupH, max(cy-top-queueH-1, 1))
-		m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
-		m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
-		m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
-		m.timelineRect = paneRect{x: margin, y: top, w: cw, h: m.popupRect.y - top}
-		m.timeline.SetSize(cw, m.timelineRect.h)
+		m.popupRect = paneRect{x: x, y: cy - popupH, w: cw, h: popupH}
+		m.statusRect = paneRect{x: x, y: cy + ch, w: cw, h: statusRows}
+		return
 	}
-	m.composer.SetSize(cw, ch)
-	m.updateComposerPillRects(m.composerRect.y, ch, queued)
+	cy := max(h-statusRows-ch, top)
+	popupH := m.composer.PopupHeight(cy - top - queueH)
+	m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
+	m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
+	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
+	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
+	m.timelineRect = paneRect{x: margin, y: top, w: cw, h: m.queueRect.y - top}
+	m.timeline.SetSize(cw, m.timelineRect.h)
 }
 
 func (r paneRect) draw(canvas *lipgloss.Canvas, content string, bg color.Color) {
@@ -126,8 +136,6 @@ func (m Model) View() tea.View {
 }
 
 func (m Model) drawThread(buf *lipgloss.Canvas) {
-	w, h := m.width, m.height
-	queued := m.queuedRuns()
 	if m.activeThreadID == "" {
 		m.wordmarkRect.draw(buf, m.wordmark(), nil)
 	} else {
@@ -136,15 +144,21 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 			transcript = m.timeline.View()
 		}
 		m.timelineRect.draw(buf, transcript, nil)
-		if m.queueRect.h > 0 {
-			m.queueRect.draw(buf, m.composer.QueuedBarView(m.queueRect.w, queued), m.theme.Surface)
+		if queued := m.queuedRuns(); len(queued) > 0 {
+			m.queueRect.draw(buf, m.queuedRow(m.queueRect.w, queued), m.theme.Palette.Panel)
 		}
 	}
+	box := m.composerBox(m.composerRect.w)
+	edge := m.composerRect
+	edge.y, edge.h = edge.y+len(box.Lines)-1, 1
+	body := m.composerRect
+	body.h = len(box.Lines) - 1
+	body.draw(buf, strings.Join(box.Lines[:body.h], "\n"), m.theme.Palette.Element)
+	edge.draw(buf, box.Lines[body.h], nil)
+	m.statusRect.draw(buf, m.statusLine(m.statusRect.w), nil)
 	if m.popupRect.h > 0 {
-		m.popupRect.draw(buf, m.composer.PopupView(m.popupRect.w, m.popupRect.h), m.theme.Surface)
+		m.popupRect.draw(buf, strings.Join(m.composer.Popup(m.popupRect.w, m.popupRect.h), "\n"), m.theme.Palette.Panel)
 	}
-	m.composerRect.draw(buf, m.composer.View(m.buildComposerRenderCtx(queued)), m.theme.SurfaceAlt)
-	paneRect{y: h - 1, w: w, h: 1}.draw(buf, m.renderFooterBar(w), nil)
 }
 
 func (m Model) render() string {
@@ -174,6 +188,10 @@ func (m Model) render() string {
 	}
 	if overlay != "" {
 		centeredRect(lipgloss.Width(overlay), lipgloss.Height(overlay), w, h).draw(buf, overlay, m.theme.SurfaceAlt)
+	}
+	if m.chord == chordLeader {
+		lines := m.leaderLegend(w)
+		paneRect{y: h - len(lines), w: w, h: len(lines)}.draw(buf, strings.Join(lines, "\n"), m.theme.Palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
 		panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())

@@ -1296,8 +1296,8 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 
 	// Reload projection to verify queued-message bar renders.
 	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
-	if !strings.Contains(screen(m), "Queued: 1") {
-		t.Errorf("expected Queued: 1 bar above composer")
+	if !strings.Contains(screen(m), "1 queued · Follow up after this turn") {
+		t.Errorf("expected the queued prompt above the composer:\n%s", screen(m))
 	}
 
 	// /steer
@@ -1965,8 +1965,8 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	if !strings.Contains(view, "Ask anything") {
 		t.Errorf("expected a focused Home prompt")
 	}
-	if !strings.Contains(view, "Local") {
-		t.Errorf("expected Local workspace pill in draft composer")
+	if strings.Contains(view, "new worktree") {
+		t.Errorf("expected a draft in the local checkout by default")
 	}
 
 	// /worktree toggles New worktree; Shift+Tab toggles Plan mode.
@@ -1974,8 +1974,8 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
 	view = screen(m)
-	if !strings.Contains(view, "New worktree") || !strings.Contains(view, "Plan") {
-		t.Errorf("expected New worktree and Plan pills in draft composer")
+	if !strings.Contains(view, "· new worktree") || !strings.Contains(view, "Plan · ") {
+		t.Errorf("expected the worktree and Plan mode shown on Home:\n%s", view)
 	}
 
 	// Typing and pressing Enter creates thread + dispatches initial message in one step.
@@ -2158,7 +2158,7 @@ func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
 				menu := screen(m)
 				m = sendKey(t, m, press(tea.KeyTab))
 				choice := strings.TrimSpace(m.composer.Value())
-				if choice == prefix || !strings.Contains(menu, choice) {
+				if choice == prefix || !strings.Contains(menu, strings.TrimPrefix(choice, "@")) {
 					t.Fatalf("completed %q without showing the choice:\n%s", choice, menu)
 				}
 			})
@@ -2196,8 +2196,7 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 			t.Fatalf("%dx%d: expected the command list above the composer:\n%s", sz[0], sz[1], slashView)
 		}
 		m = sendKey(t, m, press(tea.KeyEscape))
-		m.composer.Reset()
-		m.recalculateLayout()
+		m = sendKey(t, m, press('c', tea.ModCtrl))
 
 		// Open @ file mention popup, verify zero overflow, and Tab-complete.
 		m = typeText(t, m, "check @eng")
@@ -2234,14 +2233,14 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	if m.composer.Value() != "work in progress draft" {
 		t.Fatalf("expected Ctrl+S on empty composer to restore stashed draft, got %q", m.composer.Value())
 	}
-	m.composer.Reset()
+	m = sendKey(t, m, press('c', tea.ModCtrl))
 
 	// Prompt recall (Up on empty composer recalls previous thread user message).
 	m = sendKey(t, m, press(tea.KeyUp))
 	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
 		t.Fatalf("expected Up on empty composer to recall prior user prompt, got %q", m.composer.Value())
 	}
-	m.composer.Reset()
+	m = sendKey(t, m, press('c', tea.ModCtrl))
 
 	// Queued run controls: Alt+S promote to steer, Alt+Up edit, Alt+X cancel.
 	fb.mu.Lock()
@@ -2441,20 +2440,14 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	pillClick := tea.MouseClickMsg{
-		X:      m.modelPillRect.x + 2,
-		Y:      m.modelPillRect.y,
-		Button: tea.MouseLeft,
-	}
-	next, _ := m.Update(pillClick)
-	m = next.(Model)
+	m = clickOn(t, m, "Claude Sonnet 4")
 	if !strings.Contains(screen(m), "legacy ctrl+l") {
-		t.Fatalf("expected clicking the model pill to open the models dialog:\n%s", screen(m))
+		t.Fatalf("expected clicking the model name to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	for _, r := range []paneRect{m.timelineRect, m.sidebarRect} {
-		next, _ = m.Update(tea.MouseWheelMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseWheelDown})
+		next, _ := m.Update(tea.MouseWheelMsg{X: r.x + 2, Y: r.y + 3, Button: tea.MouseWheelDown})
 		m = next.(Model)
 	}
 
@@ -2464,19 +2457,12 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 	assertStrictFrameBounds(t, "home", screen(m), 140, 36)
 	home := screen(m)
-	if !strings.Contains(home, "ctrl+x l threads") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "• xocode") {
+	if !strings.Contains(home, "ctrl+p commands") || !strings.Contains(home, "Ask anything") || strings.Contains(home, "• xocode") {
 		t.Fatalf("unexpected Home screen after leaving a thread:\n%s", home)
 	}
-	for y, line := range strings.Split(home, "\n") {
-		if x := strings.Index(line, "Local"); x >= 0 {
-			click := tea.MouseClickMsg{X: ansi.StringWidth(line[:x]), Y: y, Button: tea.MouseLeft}
-			next, cmd := m.Update(click)
-			m = runCmd(t, next.(Model), cmd)
-			break
-		}
-	}
-	if !strings.Contains(screen(m), "New worktree") {
-		t.Fatalf("clicking Local in the centered Home composer did not change the workspace:\n%s\n%s", home, screen(m))
+	m = clickOn(t, m, m.location())
+	if !strings.Contains(screen(m), "· new worktree") {
+		t.Fatalf("clicking the Home location did not switch to a new worktree:\n%s", screen(m))
 	}
 }
 
@@ -2527,8 +2513,8 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 
 	m = typeText(t, m, "follow up while running")
-	if strings.Contains(screen(m), "↵ Steer") {
-		t.Fatalf("composer must not advertise Steer when provider lacks SupportsActiveSteering")
+	if view := screen(m); !strings.Contains(view, "↵ queue") || strings.Contains(view, "steer") {
+		t.Fatalf("composer must only offer to queue when the provider lacks active steering:\n%s", view)
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
@@ -2768,9 +2754,6 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	if !strings.Contains(screen(m), "▾") {
-		t.Fatalf("expected dropdown chevron affordance on composer model pill")
-	}
 	m = leader(t, m, 'm')
 	if !strings.Contains(screen(m), "Claude Sonnet 5.5") {
 		t.Fatalf("expected ctrl+x m to open the models dialog:\n%s", screen(m))
@@ -2799,15 +2782,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	if m.permPillRect.w == 0 {
-		t.Fatalf("expected non-zero permPillRect when thread is in non-default Auto mode")
-	}
-	next, _ = m.Update(tea.MouseClickMsg{
-		X:      m.permPillRect.x + 1,
-		Y:      m.permPillRect.y,
-		Button: tea.MouseLeft,
-	})
-	m = next.(Model)
+	m = clickOn(t, m, "Auto")
 	if !strings.Contains(screen(m), "Never ask") {
 		t.Fatalf("expected clicking the permissions pill to open the permissions dialog:\n%s", screen(m))
 	}
@@ -2855,17 +2830,9 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("session draft memory must not mutate defaultConfig")
 	}
 
-	if m.worktreePillRect.w == 0 {
-		t.Fatalf("expected non-zero worktreePillRect in draft mode")
-	}
-	next, _ = m.Update(tea.MouseClickMsg{
-		X:      m.worktreePillRect.x + 1,
-		Y:      m.worktreePillRect.y,
-		Button: tea.MouseLeft,
-	})
-	m = next.(Model)
+	m = clickOn(t, m, m.location())
 	if !m.draft.UseWorktree {
-		t.Fatalf("expected clicking Local pill in draft mode to toggle UseWorktree=true")
+		t.Fatalf("expected clicking the location on Home to select a new worktree")
 	}
 
 	m = typeText(t, m, "/new-modal")
@@ -2937,7 +2904,50 @@ func TestModelsDialogAllowsAProviderSwitchOnceTheRunEnds(t *testing.T) {
 	}
 }
 
-func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
+func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
+		domain.Run{ID: "run_active_q", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+		domain.Run{ID: "run_q_1", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q_1"},
+		domain.Run{ID: "run_q_2", ThreadID: "thr_1", Ordinal: 4, Status: domain.RunStatusQueued, UserMessageID: "msg_q_2"},
+	)
+	fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+		domain.ConversationMessage{ID: "msg_q_1", Role: domain.MessageRoleUser, Text: "first queued"},
+		domain.ConversationMessage{ID: "msg_q_2", Role: domain.MessageRoleUser, Text: "second queued"},
+	)
+	m := bootModel(t, fb, 100, 32)
+	defer m.Close()
+	assertScreen(t, m, []string{"2 queued · first queued", "42.5K ("}, nil)
+	m = typeText(t, m, "unsent draft")
+	assertScreen(t, m, []string{"↵ steer"}, nil)
+
+	m = clickOn(t, m, "2 queued")
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if len(fb.cancelledQueuedRuns) != 0 {
+		t.Fatalf("one press must not cancel, got %v", fb.cancelledQueuedRuns)
+	}
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if !slices.Equal(fb.cancelledQueuedRuns, []domain.RunID{"run_q_2"}) {
+		t.Fatalf("expected the selected prompt to be cancelled, got %v", fb.cancelledQueuedRuns)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.composer.Value() != "first queued" {
+		t.Fatalf("expected the queued prompt in the composer, got %q", m.composer.Value())
+	}
+	m = typeText(t, m, " edited")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_1" || fb.editedQueuedRuns[0].Text != "first queued edited" {
+		t.Fatalf("expected the edit to be saved, got %+v", fb.editedQueuedRuns)
+	}
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "unsent draft" {
+		t.Fatalf("expected the stashed draft back, got %q", m.composer.Value())
+	}
+}
+
+func TestComposerDetailsStayClickableOnNarrowWidth(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 44, 24)
 	defer m.Close()
@@ -2948,18 +2958,20 @@ func TestComposerPillHitRegionsClippedOnNarrowWidth(t *testing.T) {
 	m.draft.InteractionMode = domain.InteractionModePlan
 	m.recalculateLayout()
 
-	for y, line := range strings.Split(screen(m), "\n") {
-		if x := strings.Index(line, "Send"); x >= 0 {
-			click := tea.MouseClickMsg{X: ansi.StringWidth(line[:x]), Y: y, Button: tea.MouseLeft}
-			next, _ := m.Update(click)
-			m = next.(Model)
-			if m.Overlay() != OverlayNone || m.draft.UseWorktree || m.draft.InteractionMode != domain.InteractionModePlan {
-				t.Fatalf("clicking Send activated another control on a narrow terminal:\n%s", screen(m))
-			}
-			return
-		}
+	m = clickOn(t, m, "Full access")
+	if !strings.Contains(screen(m), "Never ask") || m.draft.InteractionMode != domain.InteractionModePlan || m.draft.UseWorktree {
+		t.Fatalf("clicking the permission mode must only open the permissions dialog:\n%s", screen(m))
 	}
-	t.Fatalf("missing Send action on a narrow terminal:\n%s", screen(m))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = clickOn(t, m, "claude-very")
+	if !strings.Contains(screen(m), "legacy ctrl+l") || m.draft.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("clicking the model must only open the models dialog:\n%s", screen(m))
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = clickOn(t, m, "Plan")
+	if m.draft.InteractionMode != domain.InteractionModeDefault || len(m.dialogs) != 0 {
+		t.Fatalf("clicking the mode must switch back to Build:\n%s", screen(m))
+	}
 }
 
 func bootWithActiveRun(t *testing.T) (*fakeBackend, Model, *tea.Msg) {
