@@ -1,0 +1,371 @@
+package app
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+var (
+	ErrRelayRejected  = errors.New("the running xocode process rejected the command")
+	ErrRelayUnclaimed = errors.New("the process using this home did not pick up the command, try again")
+	ErrRelayOwnerGone = errors.New("the process using this home exited before the command finished")
+)
+
+const (
+	relayPollInterval        = 100 * time.Millisecond
+	relayProbeInterval       = time.Second
+	defaultRelayClaimTimeout = 30 * time.Second
+)
+
+type relayServer struct {
+	stop context.CancelFunc
+	work sync.WaitGroup
+}
+
+func startRelayServer(
+	ctx context.Context,
+	st *store.Store,
+	apply func(context.Context, domain.Command) error,
+) (*relayServer, error) {
+	epoch := uuid.NewString()
+	if err := st.Relay().SetOwner(ctx, epoch); err != nil {
+		return nil, err
+	}
+	serveCtx, stop := context.WithCancel(context.Background())
+	server := &relayServer{stop: stop}
+	server.work.Go(func() {
+		ticker := time.NewTicker(relayPollInterval)
+		defer ticker.Stop()
+		for {
+			if request, found, err := st.Relay().Claim(serveCtx, epoch); err == nil && found {
+				server.work.Go(func() { answerRelayed(serveCtx, st, request, apply) })
+				continue
+			}
+			select {
+			case <-serveCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	return server, nil
+}
+
+func (s *relayServer) close(ctx context.Context, st *store.Store) error {
+	s.stop()
+	s.work.Wait()
+	return st.Relay().Reset(ctx, ErrRelayOwnerGone.Error())
+}
+
+func answerRelayed(
+	ctx context.Context,
+	st *store.Store,
+	request store.RelayRequest,
+	apply func(context.Context, domain.Command) error,
+) {
+	command, err := decodeRelayed(request)
+	if err == nil {
+		err = apply(ctx, command)
+	}
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	status, detail := store.RelayApplied, ""
+	if err != nil {
+		status, detail = store.RelayRejected, err.Error()
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _ = st.Relay().Transition(settleCtx, request.ID, status, detail, store.RelayClaimed)
+}
+
+func decodeRelayed(request store.RelayRequest) (domain.Command, error) {
+	var decode func([]byte) (domain.Command, error)
+	switch request.CommandType {
+	case domain.CmdMessageDispatch:
+		decode = decodeCommand[domain.MessageDispatchCommand]
+	case domain.CmdRunInterrupt:
+		decode = decodeCommand[domain.RunInterruptCommand]
+	case domain.CmdRuntimeRequestRespond:
+		decode = decodeCommand[domain.RuntimeRequestRespondCommand]
+	case domain.CmdThreadModelSelectionSet:
+		decode = decodeCommand[domain.ThreadModelSelectionSetCommand]
+	case domain.CmdThreadStop:
+		decode = decodeCommand[domain.ThreadStopCommand]
+	case domain.CmdWorkflowCancel:
+		decode = decodeCommand[domain.WorkflowCancelCommand]
+	default:
+		return nil, fmt.Errorf("%q commands cannot be relayed", request.CommandType)
+	}
+	command, err := decode(request.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("decode relayed %s: %w", request.CommandType, err)
+	}
+	if command.GetCommandID() != request.ID || command.GetType() != request.CommandType {
+		return nil, fmt.Errorf("relayed command does not match request %s", request.ID)
+	}
+	return command, nil
+}
+
+func decodeCommand[T domain.Command](payload []byte) (domain.Command, error) {
+	var command T
+	err := json.Unmarshal(payload, &command)
+	return command, err
+}
+
+func (a *App) applyRelayed(ctx context.Context, command domain.Command) error {
+	if cancel, ok := command.(domain.WorkflowCancelCommand); ok {
+		_, err := a.workflows.Cancel(ctx, cancel.RunID, cancel.Reason)
+		return err
+	}
+	_, err := a.engine.Dispatch(ctx, command)
+	return err
+}
+
+func (a *App) IsReader() bool { return a.lock == nil }
+
+func (a *App) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
+	if !a.IsReader() {
+		return a.engine.Dispatch(ctx, command)
+	}
+	applied := func(ctx context.Context) (bool, error) {
+		_, found, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
+		return found, err
+	}
+	if err := a.relay(ctx, command, applied); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	receipt, _, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
+	return receipt, err
+}
+
+func (a *App) SendMessage(
+	ctx context.Context,
+	command domain.MessageDispatchCommand,
+) (orchestrator.SendMessageResult, error) {
+	if !a.IsReader() {
+		return a.engine.SendMessage(ctx, command)
+	}
+	command.CommandID = cmp.Or(command.CommandID, domain.NewCommandID())
+	command.MessageID = cmp.Or(command.MessageID, domain.NewMessageID())
+	command.Type = domain.CmdMessageDispatch
+	receipt, err := a.Submit(ctx, command)
+	if err != nil {
+		return orchestrator.SendMessageResult{}, err
+	}
+	proj, err := a.loadThreadProjection(ctx, command.ThreadID)
+	if err != nil {
+		return orchestrator.SendMessageResult{}, err
+	}
+	result := orchestrator.SendMessageResult{Receipt: receipt, MessageID: command.MessageID}
+	run, found := runOfMessage(proj, command.MessageID)
+	if !found {
+		return result, nil
+	}
+	result.RunID = &run.ID
+	switch {
+	case run.UserMessageID != command.MessageID:
+		result.DispatchMode.Type = domain.DispatchSteerActive
+	case run.Status == domain.RunStatusQueued:
+		result.DispatchMode.Type = domain.DispatchQueueAfterActive
+	default:
+		result.DispatchMode.Type = domain.DispatchStartImmediately
+	}
+	return result, nil
+}
+
+func (a *App) CancelWorkflow(
+	ctx context.Context,
+	runID domain.WorkflowRunID,
+	reason string,
+) (domain.WorkflowRun, error) {
+	if !a.IsReader() {
+		return a.workflows.Cancel(ctx, runID, reason)
+	}
+	command := domain.WorkflowCancelCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), Type: domain.CmdWorkflowCancel},
+		RunID:       runID,
+		Reason:      reason,
+	}
+	applied := func(ctx context.Context) (bool, error) {
+		detail, found, err := a.workflows.GetRun(ctx, runID)
+		return found && detail.Run.Status == domain.WorkflowRunCancelled, err
+	}
+	if err := a.relay(ctx, command, applied); err != nil {
+		return domain.WorkflowRun{}, err
+	}
+	detail, _, err := a.workflows.GetRun(ctx, runID)
+	return detail.Run, err
+}
+
+func (a *App) relay(
+	ctx context.Context,
+	command domain.Command,
+	applied func(context.Context) (bool, error),
+) error {
+	payload, err := json.Marshal(command)
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", command.GetType(), err)
+	}
+	requests, id := a.store.Relay(), command.GetCommandID()
+	ticker := time.NewTicker(relayPollInterval)
+	defer ticker.Stop()
+	deadline := time.Now().Add(a.relayClaimTimeout)
+	nextProbe := time.Now().Add(relayProbeInterval)
+	submitted := false
+	for {
+		if !submitted {
+			if submitted, err = requests.Submit(ctx, id, command.GetType(), payload); err != nil {
+				return err
+			}
+		}
+		if submitted {
+			request, _, err := requests.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			switch request.Status {
+			case store.RelayApplied:
+				return nil
+			case store.RelayRejected:
+				return fmt.Errorf("%w: %s", ErrRelayRejected, request.Error)
+			case store.RelayExpired:
+				return a.abandonRelayed(ctx, id, applied)
+			}
+		}
+		if time.Now().After(nextProbe) {
+			if ownerGone(a.store.Path()) {
+				return a.abandonRelayed(ctx, id, applied)
+			}
+			nextProbe = time.Now().Add(relayProbeInterval)
+		}
+		if time.Now().After(deadline) {
+			if !submitted {
+				return ErrRelayUnclaimed
+			}
+			expired, err := requests.Transition(ctx, id, store.RelayExpired, ErrRelayUnclaimed.Error(), store.RelayPending)
+			if err != nil {
+				return err
+			}
+			if expired {
+				return ErrRelayUnclaimed
+			}
+		}
+		select {
+		case <-ctx.Done():
+			withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, err := requests.Transition(withdrawCtx, id, store.RelayExpired, "withdrawn", store.RelayPending)
+			return errors.Join(ctx.Err(), err)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *App) abandonRelayed(
+	ctx context.Context,
+	id domain.CommandID,
+	applied func(context.Context) (bool, error),
+) error {
+	done, err := applied(ctx)
+	if err != nil || done {
+		return err
+	}
+	if _, err := a.store.Relay().Transition(
+		ctx, id, store.RelayExpired, ErrRelayOwnerGone.Error(), store.RelayPending, store.RelayClaimed,
+	); err != nil {
+		return err
+	}
+	return ErrRelayOwnerGone
+}
+
+func (a *App) WaitForSentMessage(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	sent orchestrator.SendMessageResult,
+) (domain.Run, domain.ThreadProjection, error) {
+	if !a.IsReader() {
+		run, err := a.engine.WaitForRun(ctx, threadID, *sent.RunID)
+		if err != nil {
+			return run, domain.ThreadProjection{}, err
+		}
+		proj, err := a.loadThreadProjection(ctx, threadID)
+		return run, proj, err
+	}
+	return a.waitForRelayedMessage(ctx, threadID, sent.MessageID)
+}
+
+func (a *App) waitForRelayedMessage(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	messageID domain.MessageID,
+) (domain.Run, domain.ThreadProjection, error) {
+	ticker := time.NewTicker(relayPollInterval)
+	defer ticker.Stop()
+	nextProbe := time.Now().Add(relayProbeInterval)
+	ownerExited := false
+	for {
+		effects, err := a.store.Outbox().ListByThread(ctx, threadID, true)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		proj, err := a.loadThreadProjection(ctx, threadID)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		steering := slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
+			return effect.Request.Type == domain.EffectProviderTurnSteer &&
+				effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
+		})
+		if run, found := runOfMessage(proj, messageID); found && !steering &&
+			(domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusQueued && run.QueueHeld) {
+			return run, proj, nil
+		}
+		if ownerExited {
+			return domain.Run{}, proj, ErrRelayOwnerGone
+		}
+		if time.Now().After(nextProbe) {
+			ownerExited = ownerGone(a.store.Path())
+			nextProbe = time.Now().Add(relayProbeInterval)
+		}
+		select {
+		case <-ctx.Done():
+			return domain.Run{}, proj, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (domain.Run, bool) {
+	for _, message := range proj.Messages {
+		if message.ID != messageID || message.RunID == nil {
+			continue
+		}
+		for _, run := range proj.Runs {
+			if run.ID == *message.RunID {
+				return run, true
+			}
+		}
+	}
+	return domain.Run{}, false
+}
+
+func ownerGone(dbPath string) bool {
+	lock, err := claimDatabase(dbPath)
+	if err != nil {
+		return false
+	}
+	return lock.Unlock() == nil
+}

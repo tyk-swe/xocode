@@ -3,12 +3,22 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+const (
+	busyTimeout          = 5 * time.Second
+	connectRetryInterval = 10 * time.Millisecond
 )
 
 // dbExecutor abstracts *sql.DB and *sql.Tx so all sub-stores work seamlessly inside or outside transactions.
@@ -41,7 +51,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite %s: %w", dbPath, err)
 	}
@@ -52,18 +66,9 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL;",
-		"PRAGMA synchronous = NORMAL;",
-		"PRAGMA foreign_keys = ON;",
-		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA temp_store = MEMORY;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("store: apply pragma %q: %w", p, err)
-		}
+	if err := connectRetryingBusy(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: connect sqlite %s: %w", dbPath, err)
 	}
 
 	s := &Store{db: db, path: dbPath}
@@ -72,6 +77,42 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func connectRetryingBusy(ctx context.Context, db *sql.DB) error {
+	deadline := time.Now().Add(busyTimeout)
+	for {
+		err := db.PingContext(ctx)
+		var failure *sqlite.Error
+		if !errors.As(err, &failure) || failure.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(connectRetryInterval):
+		}
+	}
+}
+
+func dataSourceName(dbPath string) (string, error) {
+	query := url.Values{
+		"_busy_timeout": {strconv.FormatInt(busyTimeout.Milliseconds(), 10)},
+		"_foreign_keys": {"1"},
+		"_journal_mode": {"WAL"},
+		"_pragma":       {"temp_store(MEMORY)"},
+		"_synchronous":  {"NORMAL"},
+		"_txlock":       {"immediate"},
+	}.Encode()
+	if dbPath == ":memory:" {
+		return "file::memory:?" + query, nil
+	}
+	absolute, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("store: resolve db path %s: %w", dbPath, err)
+	}
+	uri := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(absolute), "/"), RawQuery: query}
+	return uri.String(), nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -119,6 +160,7 @@ func (s *Store) Receipts() *CommandReceiptStore { return &CommandReceiptStore{ex
 func (s *Store) Outbox() *OutboxStore           { return &OutboxStore{exec: s.db} }
 func (s *Store) Projects() *ProjectStore        { return &ProjectStore{exec: s.db} }
 func (s *Store) Workflows() *WorkflowStore      { return &WorkflowStore{exec: s.db} }
+func (s *Store) Relay() *RelayStore             { return &RelayStore{exec: s.db} }
 
 // Sub-store accessors on *Tx (participate in the surrounding atomic transaction).
 func (t *Tx) Events() *EventStore            { return &EventStore{exec: t.tx} }

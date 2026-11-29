@@ -129,7 +129,9 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			var runResult *domain.Run
 			if waitFlag && len(proj.Runs) > 0 {
 				runID := proj.Runs[len(proj.Runs)-1].ID
+				stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(proj.Thread.ID))
 				finalRun, err := a.Engine().WaitForRun(ctx, proj.Thread.ID, runID)
+				stopWatching()
 				if err != nil {
 					return err
 				}
@@ -212,7 +214,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			}
 
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openSender(ctx, steerFlag || queueFlag)
 			if err != nil {
 				return err
 			}
@@ -243,10 +245,13 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					updatedSel.Model = trimmedModel
 				}
 				updatedSel = applyModelOptionFlags(updatedSel, effort, fastChanged, fastFlag)
-				if _, err := a.Engine().UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-					CommandID:      domain.NewCommandID(),
-					ThreadID:       threadID,
-					ModelSelection: &updatedSel,
+				if _, err := a.Submit(ctx, domain.ThreadModelSelectionSetCommand{
+					BaseCommand: domain.BaseCommand{
+						CommandID: domain.NewCommandID(),
+						ThreadID:  threadID,
+						Type:      domain.CmdThreadModelSelectionSet,
+					},
+					ModelSelection: updatedSel,
 				}); err != nil {
 					return err
 				}
@@ -264,7 +269,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				explicitQueue = true
 			}
 
-			res, err := a.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+			res, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
 				BaseCommand: domain.BaseCommand{
 					CommandID: domain.NewCommandID(),
 					ThreadID:  threadID,
@@ -286,14 +291,13 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			var runResult *domain.Run
 			var proj *domain.ThreadProjection
 			if waitFlag && res.RunID != nil {
-				finalRun, err := a.Engine().WaitForRun(ctx, threadID, *res.RunID)
+				stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(threadID))
+				finalRun, finalProj, err := a.WaitForSentMessage(ctx, threadID, res)
+				stopWatching()
 				if err != nil {
 					return err
 				}
-				runResult = &finalRun
-				if updated, ok, err := a.Engine().GetThreadProjection(ctx, threadID); err == nil && ok {
-					proj = &updated
-				}
+				runResult, proj = &finalRun, &finalProj
 			}
 
 			if st.asJSON {
@@ -698,7 +702,7 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -714,11 +718,19 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 			}
 
 			shell := domain.BuildThreadShell(proj)
-			var receipt domain.CommandReceipt
 			action := "stopped"
+			var stop domain.Command = domain.ThreadStopCommand{
+				BaseCommand: domain.BaseCommand{
+					CommandID: domain.NewCommandID(),
+					ThreadID:  tid,
+					Type:      domain.CmdThreadStop,
+				},
+				Reason:             reason,
+				StopDelegatedTasks: true,
+			}
 			if shell.ActiveRunID != nil {
 				action = "interrupted"
-				receipt, err = a.Engine().InterruptTurn(ctx, domain.RunInterruptCommand{
+				stop = domain.RunInterruptCommand{
 					BaseCommand: domain.BaseCommand{
 						CommandID: domain.NewCommandID(),
 						ThreadID:  tid,
@@ -726,18 +738,9 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 					},
 					RunID:  *shell.ActiveRunID,
 					Reason: reason,
-				})
-			} else {
-				receipt, err = a.Engine().StopThread(ctx, domain.ThreadStopCommand{
-					BaseCommand: domain.BaseCommand{
-						CommandID: domain.NewCommandID(),
-						ThreadID:  tid,
-						Type:      domain.CmdThreadStop,
-					},
-					Reason:             reason,
-					StopDelegatedTasks: true,
-				})
+				}
 			}
+			receipt, err := a.Submit(ctx, stop)
 			if err != nil {
 				return err
 			}
@@ -771,7 +774,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -810,7 +813,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			receipt, err := a.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+			receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{
 					CommandID: domain.NewCommandID(),
 					ThreadID:  tid,
@@ -873,7 +876,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 			}
 
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -882,7 +885,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 			tid := domain.ThreadID(args[0])
 			reqID := domain.RuntimeRequestID(args[1])
 
-			receipt, err := a.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+			receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{
 					CommandID: domain.NewCommandID(),
 					ThreadID:  tid,

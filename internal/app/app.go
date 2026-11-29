@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ type openConfig struct {
 	maxHandoffChars    int
 	clock              func() time.Time
 	sharedRead         bool
+	relayClaimTimeout  time.Duration
 }
 
 // WithHomeDir overrides the xocode home directory (taking precedence over XOCODE_HOME and ~/.xocode).
@@ -102,6 +104,12 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+func WithRelayClaimTimeout(d time.Duration) Option {
+	return func(c *openConfig) {
+		c.relayClaimTimeout = d
+	}
+}
+
 func WithSharedRead() Option {
 	return func(c *openConfig) {
 		c.sharedRead = true
@@ -121,6 +129,9 @@ type App struct {
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
 	lock        *flock.Flock
+
+	inbox             *relayServer
+	relayClaimTimeout time.Duration
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -226,7 +237,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	lock, summary, err := startEngine(ctx, eng, dbPath, oc.sharedRead)
+	lock, summary, err := startEngine(ctx, eng, st, oc.sharedRead)
 	if err != nil {
 		_ = eng.Close(context.Background())
 		_ = st.Close()
@@ -240,7 +251,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 	wfRunner := workflow.NewRunner(st, agentRunner, wfOpts...)
 
-	return &App{
+	a := &App{
 		cfg:         cfg,
 		store:       st,
 		checkpoints: cpStore,
@@ -250,7 +261,15 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		recovery:    summary,
 		lock:        lock,
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
-	}, nil
+
+		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
+	}
+	if lock != nil {
+		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
+			return nil, fmt.Errorf("app: %w", errors.Join(err, a.Close(context.Background())))
+		}
+	}
+	return a, nil
 }
 
 // Close gracefully stops EffectWorker lanes, closes active provider sessions,
@@ -266,6 +285,11 @@ func (a *App) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+		if a.inbox != nil {
+			if err := a.inbox.close(ctx, a.store); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if a.engine != nil {
 			if err := a.engine.Close(ctx); err != nil {
 				errs = append(errs, err)

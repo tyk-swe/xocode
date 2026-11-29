@@ -76,7 +76,20 @@ Global flags available on every command:
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
 - `--json`: Emit machine-readable JSON output.
 
-Only one process at a time can run work against a home. The TUI, every command that changes state, and `doctor --fix` fail while another of them is using it. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it. To run a second instance, pass a different `--home`.
+Only one process at a time can run work against a home. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it.
+
+These commands also work from a second terminal, which hands them to the running process and reports its answer:
+
+- `thread approve` and `thread answer`
+- `thread stop`
+- `thread send` with `--steer` or `--queue`, including `--wait` and the model flags
+- `workflow cancel`
+
+The TUI, every other command that changes state, and `doctor --fix` fail while another process is using the home. To run a second instance, pass a different `--home`.
+
+A command that is waiting on a run prints each pending approval or question to stderr, along with the exact command that answers it.
+
+The handoff goes through the SQLite database in the home and has no authentication of its own. Anyone who can write to the home can answer approvals and send prompts, so keep it private to your user.
 
 ### Interactive TUI
 

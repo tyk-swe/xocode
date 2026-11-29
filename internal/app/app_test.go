@@ -2,6 +2,8 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,11 +15,13 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/gofrs/flock"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -731,4 +735,170 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	if err != nil || readProj.Thread.LastReadAt == nil {
 		t.Fatalf("MarkThreadRead: lastReadAt=%v err=%v", readProj.Thread.LastReadAt, err)
 	}
+}
+
+func openRelayApp(t *testing.T, ctx context.Context, homeDir string, adapter provider.ProviderAdapter, opts ...app.Option) *app.App {
+	t.Helper()
+	opened, err := app.Open(ctx, append([]app.Option{
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(adapter),
+		app.WithWorkerPollInterval(10 * time.Millisecond),
+	}, opts...)...)
+	if err != nil {
+		t.Fatalf("open app: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close(context.Background()) })
+	return opened
+}
+
+func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "relay")
+	initTestGitRepo(t, repoDir)
+	adapter := mock.New(mock.WithInstanceID("mock"))
+
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := earlier.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := earlier.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Relayed",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	dbPath := earlier.Store().Path()
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close earlier owner: %v", err)
+	}
+	message := func(text string) domain.MessageDispatchCommand {
+		return domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
+			MessageID:   domain.NewMessageID(),
+			Text:        text,
+		}
+	}
+	crashed, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	stale := message("stale")
+	payload, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := crashed.Relay().SetOwner(ctx, "crashed-owner"); err != nil {
+		t.Fatalf("record owner: %v", err)
+	}
+	if submitted, err := crashed.Relay().Submit(ctx, stale.CommandID, stale.Type, payload); err != nil || !submitted {
+		t.Fatalf("leave a request behind: submitted=%v err=%v", submitted, err)
+	}
+	if err := crashed.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	second := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	if !second.IsReader() {
+		t.Fatalf("the second app should not own the home")
+	}
+	fresh := message("fresh")
+	sent, err := second.SendMessage(ctx, fresh)
+	if err != nil || sent.RunID == nil || sent.DispatchMode.Type != domain.DispatchStartImmediately {
+		t.Fatalf("send through the owner: %+v (err=%v)", sent, err)
+	}
+	run, _, err := second.WaitForSentMessage(ctx, created.Thread.ID, sent)
+	if err != nil || run.Status != domain.RunStatusCompleted {
+		t.Fatalf("wait for the relayed run: %s (err=%v)", run.Status, err)
+	}
+	proj, _, err := owner.Engine().GetThreadProjection(ctx, created.Thread.ID)
+	if err != nil || len(proj.Runs) != 1 || proj.Runs[0].UserMessageID != fresh.MessageID {
+		t.Fatalf("only the fresh message should have run, got %+v (err=%v)", proj.Runs, err)
+	}
+	left, _, err := owner.Store().Relay().Get(ctx, stale.CommandID)
+	if err != nil || left.Status != store.RelayExpired {
+		t.Fatalf("the request left for the crashed owner should be expired, got %q (err=%v)", left.Status, err)
+	}
+
+	accept := domain.ApprovalAccept
+	_, err = second.Submit(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   "req_missing",
+		Decision:    &accept,
+	})
+	if !errors.Is(err, app.ErrRelayRejected) {
+		t.Fatalf("the owner's refusal should reach the second process, got %v", err)
+	}
+}
+
+func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	lock := flock.New(earlier.Store().Path() + ".lock")
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close earlier owner: %v", err)
+	}
+	if held, err := lock.TryLock(); err != nil || !held {
+		t.Fatalf("hold the home: held=%v err=%v", held, err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	stop := func() domain.ThreadStopCommand {
+		return domain.ThreadStopCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: "thr_relayed", Type: domain.CmdThreadStop},
+		}
+	}
+	expectExpired := func(from *app.App, id domain.CommandID) {
+		t.Helper()
+		request, _, err := from.Store().Relay().Get(ctx, id)
+		if err != nil || request.Status != store.RelayExpired {
+			t.Fatalf("an abandoned request must not be applied later, got %q (err=%v)", request.Status, err)
+		}
+	}
+
+	impatient := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead(), app.WithRelayClaimTimeout(300*time.Millisecond))
+	if _, err := impatient.Submit(ctx, stop()); !errors.Is(err, app.ErrRelayUnclaimed) {
+		t.Fatalf("a process that takes no requests should be reported, got %v", err)
+	}
+	if err := impatient.Store().Relay().SetOwner(ctx, "stuck-owner"); err != nil {
+		t.Fatalf("record owner: %v", err)
+	}
+	unclaimed := stop()
+	if _, err := impatient.Submit(ctx, unclaimed); !errors.Is(err, app.ErrRelayUnclaimed) {
+		t.Fatalf("an owner that never picks the request up should be reported, got %v", err)
+	}
+	expectExpired(impatient, unclaimed.CommandID)
+
+	patient := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	orphaned := stop()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := patient.Submit(ctx, orphaned)
+		answered <- err
+	}()
+	for {
+		if request, found, err := patient.Store().Relay().Get(ctx, orphaned.CommandID); err == nil && found &&
+			request.Status == store.RelayPending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("the request was never left for the owner")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("release the home: %v", err)
+	}
+	if err := <-answered; !errors.Is(err, app.ErrRelayOwnerGone) {
+		t.Fatalf("an owner that exits should be reported, got %v", err)
+	}
+	expectExpired(patient, orphaned.CommandID)
 }

@@ -23,6 +23,7 @@ const (
 
 	CmdMessageDispatch         CommandType = "message.dispatch"
 	CmdRunInterrupt            CommandType = "run.interrupt"
+	CmdWorkflowCancel          CommandType = "workflow.cancel"
 	CmdQueuedRunPromoteToSteer CommandType = "queued-message.promote-to-steer"
 	CmdQueueResume             CommandType = "queue.resume"
 	CmdQueuedRunStart          CommandType = "queued-run.start"
@@ -153,6 +154,12 @@ type ThreadInteractionModeSetCommand struct {
 type ThreadModelSelectionSetCommand struct {
 	BaseCommand
 	ModelSelection ModelSelection `json:"modelSelection"`
+}
+
+type WorkflowCancelCommand struct {
+	BaseCommand
+	RunID  WorkflowRunID `json:"runId"`
+	Reason string        `json:"reason,omitempty"`
 }
 
 type ThreadStopCommand struct {

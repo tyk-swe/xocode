@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -396,5 +397,98 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 	gotAsk, ok, err := s.Workflows().GetAsk(ctx, ask.ID)
 	if err != nil || !ok || gotAsk.Choice != "yes" || gotAsk.Status != domain.WorkflowAskAnswered {
 		t.Fatalf("GetAsk = %+v ok=%v err=%v", gotAsk, ok, err)
+	}
+}
+
+func TestConcurrentFirstOpensAllSucceed(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	opened := make(chan error, 8)
+	for range cap(opened) {
+		go func() {
+			s, err := Open(context.Background(), dbPath)
+			if err == nil {
+				err = s.Close()
+			}
+			opened <- err
+		}()
+	}
+	for range cap(opened) {
+		if err := <-opened; err != nil {
+			t.Errorf("open a new database from several processes: %v", err)
+		}
+	}
+}
+
+func TestOpenWaitsForAWriterOnANewDatabase(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	other, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	writer, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	for _, statement := range []string{"BEGIN IMMEDIATE", "CREATE TABLE unrelated (id INTEGER)"} {
+		if _, err := writer.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+
+	opened := make(chan error, 1)
+	go func() {
+		s, err := Open(ctx, dbPath)
+		if err == nil {
+			err = s.Close()
+		}
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		t.Fatalf("Open returned while another process was writing: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := writer.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatalf("Open after the writer finished: %v", err)
+	}
+}
+
+func TestStoresSharingADatabaseCanBothReadThenWrite(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	finished := make(chan error, 2)
+	for range cap(finished) {
+		s, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		s.db.SetMaxIdleConns(0)
+		go func() {
+			var err error
+			for range 25 {
+				err = errors.Join(err, s.WithTx(ctx, func(tx *Tx) error {
+					var owners int
+					if err := tx.tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM home_owner").Scan(&owners); err != nil {
+						return err
+					}
+					time.Sleep(time.Millisecond)
+					_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO home_owner (id, epoch) VALUES (1, 'owner')")
+					return err
+				}))
+			}
+			finished <- err
+		}()
+	}
+	for range cap(finished) {
+		if err := <-finished; err != nil {
+			t.Errorf("transactions from two processes should wait for each other: %v", err)
+		}
 	}
 }

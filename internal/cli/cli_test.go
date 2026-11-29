@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 func initCLITestRepo(t *testing.T, dir string) {
@@ -49,6 +52,19 @@ func execGit(t *testing.T, dir string, args ...string) {
 func runCLI(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, args ...string) (string, string, error) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := executeCLI(ctx, homeDir, adapters, &stdout, &stderr, args...)
+	return stdout.String(), stderr.String(), err
+}
+
+func executeCLI(
+	ctx context.Context,
+	homeDir string,
+	adapters []provider.ProviderAdapter,
+	stdout, stderr io.Writer,
+	args ...string,
+) error {
 	fullArgs := append([]string{"--home", homeDir}, args...)
 
 	var appOpts []app.Option
@@ -62,14 +78,45 @@ func runCLI(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, a
 
 	root := cli.NewRootCommand(
 		cli.WithAppOptions(appOpts...),
-		cli.WithStreams(&stdout, &stderr),
+		cli.WithStreams(stdout, stderr),
 	)
 	root.SetArgs(fullArgs)
+	return root.ExecuteContext(ctx)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	err := root.ExecuteContext(ctx)
-	return stdout.String(), stderr.String(), err
+type lockedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+func printedCommand(t *testing.T, ctx context.Context, output *lockedBuffer, done <-chan error, suffix string) []string {
+	t.Helper()
+	for {
+		for line := range strings.Lines(output.String()) {
+			if line = strings.TrimSpace(line); strings.HasPrefix(line, "xocode ") && strings.HasSuffix(line, suffix) {
+				return strings.Fields(line)
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the command ended without printing how to answer (err=%v): %q", err, output.String())
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for a printed command: %q", output.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func TestCLIEndToEndLifecycle(t *testing.T) {
@@ -845,10 +892,12 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 			t.Errorf("%v should work while the home is in use: %v", args, err)
 		}
 	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", string(threadID), "again"); err == nil ||
+		!strings.Contains(err.Error(), "--queue or --steer") {
+		t.Errorf("a plain send should say how to reach the running process, got %v", err)
+	}
 	for _, args := range [][]string{
 		{"thread", "send", string(threadID), "again"},
-		{"thread", "approve", string(threadID), string(requestID)},
-		{"thread", "stop", string(threadID)},
 		{"thread", "delete", string(threadID)},
 		{"project", "remove", string(project.ID)},
 		{"workflow", "resume", "wfr_missing"},
@@ -915,4 +964,174 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 		t.Fatalf("an open reader should not keep the home from being used: %v", err)
 	}
 	_ = next.Close(context.Background())
+}
+
+func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "relayed")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owner, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mockAdapter),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("open owner: %v", err)
+	}
+	defer func() { _ = owner.Close(context.Background()) }()
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
+		TextDeltas: []string{"Tests passed."},
+	})
+	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Owned",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		RuntimeMode:    domain.RuntimeModeApprovalRequired,
+		InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "run the tests"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	threadID := created.Thread.ID
+	wait := func(want string, ready func(domain.ThreadProjection) bool) domain.ThreadProjection {
+		t.Helper()
+		proj, err := owner.Engine().WaitForCondition(ctx, threadID, ready)
+		if err != nil {
+			t.Fatalf("wait for %s: %v", want, err)
+		}
+		return proj
+	}
+	runIs := func(index int, status domain.RunStatus) func(domain.ThreadProjection) bool {
+		return func(p domain.ThreadProjection) bool { return len(p.Runs) > index && p.Runs[index].Status == status }
+	}
+	turnRunning := func(index int) func(domain.ThreadProjection) bool {
+		return func(p domain.ThreadProjection) bool {
+			return len(p.ProviderTurns) > index && p.ProviderTurns[index].Status == domain.ProviderTurnRunning
+		}
+	}
+	secondTerminal := func(args ...string) {
+		t.Helper()
+		if _, _, err := runCLI(t, homeDir, adapters, args...); err != nil {
+			t.Fatalf("%v from a second terminal: %v", args, err)
+		}
+	}
+	waiting := wait("an approval request", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	requestID := waiting.RuntimeRequests[0].ID
+
+	var queuedOut, queuedErr lockedBuffer
+	queuedDone := make(chan error, 1)
+	go func() {
+		queuedDone <- executeCLI(ctx, homeDir, adapters, &queuedOut, &queuedErr,
+			"thread", "send", string(threadID), "then lint", "--queue", "--wait", "--effort", "high")
+	}()
+	queued := wait("the queued prompt", runIs(1, domain.RunStatusQueued))
+	if queued.Thread.ModelSelection.Options["effort"] != "high" {
+		t.Fatalf("model flags should reach the running process, got %+v", queued.Thread.ModelSelection)
+	}
+	printedCommand(t, ctx, &queuedErr, queuedDone, string(requestID)+" --decision accept")
+	select {
+	case err := <-queuedDone:
+		t.Fatalf("a waiting send returned before its run finished: %v", err)
+	default:
+	}
+	secondTerminal("thread", "approve", string(threadID), string(requestID))
+	if err := <-queuedDone; err != nil {
+		t.Fatalf("queued send: %v", err)
+	}
+	finished := wait("both runs", runIs(1, domain.RunStatusCompleted))
+	if finished.Runs[0].Status != domain.RunStatusCompleted || !strings.Contains(queuedOut.String(), "Done.") {
+		t.Fatalf("want both runs completed and the queued reply printed, got %s and %q", finished.Runs[0].Status, queuedOut.String())
+	}
+
+	send := func(text string) {
+		t.Helper()
+		if _, err := owner.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
+			MessageID:   domain.NewMessageID(),
+			Text:        text,
+		}); err != nil {
+			t.Fatalf("send %q: %v", text, err)
+		}
+	}
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Vetted."}})
+	send("build it")
+	wait("the turn to steer", turnRunning(2))
+	secondTerminal("thread", "send", string(threadID), "also vet", "--steer")
+	wait("the steered run", runIs(2, domain.RunStatusCompleted))
+	if steers := mockAdapter.SteerCalls(); len(steers) != 1 || !strings.Contains(steers[0].Message.Text, "also vet") {
+		t.Fatalf("the steer should reach the running turn, got %+v", steers)
+	}
+
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	send("loop forever")
+	wait("the turn to stop", turnRunning(3))
+	secondTerminal("thread", "stop", string(threadID))
+	wait("the stopped run", runIs(3, domain.RunStatusInterrupted))
+
+	workflowDir := filepath.Join(repoDir, ".xocode", "workflows")
+	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
+		t.Fatalf("mkdir workflows: %v", err)
+	}
+	gate := "name: gate\nversion: 1\nsteps:\n  - id: confirm\n    type: ask\n    title: Proceed?\n    prompt: Proceed?\n    choices:\n      - value: approve\n        label: Approve\n    on_choice:\n      approve: continue\n"
+	if err := os.WriteFile(filepath.Join(workflowDir, "gate.yaml"), []byte(gate), 0o644); err != nil {
+		t.Fatalf("write workflow: %v", err)
+	}
+	definition, found, err := workflow.FindByName(homeDir, project.WorkspaceRoot, "gate")
+	if err != nil || !found {
+		t.Fatalf("load workflow: found=%v err=%v", found, err)
+	}
+	gated, err := owner.Workflows().Start(ctx, definition, project.ID, project.WorkspaceRoot, nil, "")
+	if err != nil {
+		t.Fatalf("start workflow: %v", err)
+	}
+	secondTerminal("workflow", "cancel", string(gated.ID))
+	detail, _, err := owner.Workflows().GetRun(ctx, gated.ID)
+	if err != nil || detail.Run.Status != domain.WorkflowRunCancelled {
+		t.Fatalf("want the workflow cancelled in the running process, got %s (err=%v)", detail.Run.Status, err)
+	}
+}
+
+func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("XOCODE_HOME", t.TempDir())
+	repoDir := filepath.Join(t.TempDir(), "headless")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
+		TextDeltas: []string{"Tests passed."},
+	}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "run the tests", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--wait")
+	}()
+	printed := printedCommand(t, ctx, &stderr, done, "--decision accept")
+	if printed[1] != "--home" || printed[2] != homeDir {
+		t.Fatalf("the printed command must name the home in use, got %v", printed)
+	}
+	if _, _, err := runCLI(t, printed[2], adapters, printed[3:]...); err != nil {
+		t.Fatalf("run the printed command %v: %v", printed, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Tests passed.") {
+		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
+	}
 }

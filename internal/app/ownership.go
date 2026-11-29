@@ -8,6 +8,7 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 var ErrHomeInUse = errors.New("another xocode process is using this home")
@@ -24,13 +25,21 @@ func claimDatabase(dbPath string) (*flock.Flock, error) {
 	return lock, nil
 }
 
-func startEngine(ctx context.Context, eng *orchestrator.Engine, dbPath string, sharedRead bool) (*flock.Flock, orchestrator.RecoverySummary, error) {
-	lock, err := claimDatabase(dbPath)
+func startEngine(
+	ctx context.Context,
+	eng *orchestrator.Engine,
+	st *store.Store,
+	sharedRead bool,
+) (*flock.Flock, orchestrator.RecoverySummary, error) {
+	lock, err := claimDatabase(st.Path())
 	if sharedRead && errors.Is(err, ErrHomeInUse) {
 		return nil, orchestrator.RecoverySummary{}, nil
 	}
 	if err != nil {
 		return nil, orchestrator.RecoverySummary{}, err
+	}
+	if err := st.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
 	}
 	if sharedRead {
 		summary, err := eng.RecoverOnStartup(ctx)
