@@ -300,21 +300,33 @@ func TestHelperProcess(t *testing.T) {
 		event := func(fields map[string]any) {
 			frame("stream_event", map[string]any{"event": fields})
 		}
-		reply := func(messageID, text string) {
-			event(map[string]any{"type": "message_start", "message": map[string]any{"id": messageID}})
-			event(map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
-			event(map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": text}})
-			frame("assistant", map[string]any{"message": map[string]any{"id": messageID, "role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}}})
-			event(map[string]any{"type": "content_block_stop", "index": 0})
+		textBlock := func(text string) map[string]any { return map[string]any{"type": "text", "text": text} }
+		snapshot := func(messageID string, blocks ...any) {
+			frame("assistant", map[string]any{"message": map[string]any{"id": messageID, "role": "assistant", "content": blocks}})
 		}
-		reply("msg_before", "Checking the tests.")
+		stream := func(index int, text string) {
+			event(map[string]any{"type": "content_block_start", "index": index, "content_block": textBlock("")})
+			event(map[string]any{"type": "content_block_delta", "index": index, "delta": map[string]any{"type": "text_delta", "text": text}})
+		}
+		event(map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_before"}})
+		for index, text := range []string{"Checking the tests.", "Running them now."} {
+			stream(index, text)
+			snapshot("msg_before", textBlock(text))
+			event(map[string]any{"type": "content_block_stop", "index": index})
+		}
 		frame("assistant", map[string]any{"message": map[string]any{"id": "msg_before", "role": "assistant", "content": []any{
 			map[string]any{"type": "tool_use", "id": "toolu_between", "name": "Bash", "input": map[string]any{"command": "go test"}},
 		}}})
+		frame("assistant", map[string]any{"parent_tool_use_id": "toolu_between", "message": map[string]any{"id": "msg_sub", "role": "assistant", "content": []any{textBlock("Subagent chatter.")}}})
 		frame("user", map[string]any{"message": map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": "tool_result", "tool_use_id": "toolu_between", "content": "ok"},
 		}}})
-		reply("msg_after", "All tests pass.")
+		event(map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_after"}})
+		stream(0, "All tests pass.")
+		stream(1, "Nothing else to do.")
+		snapshot("msg_after", textBlock("All tests pass."), textBlock("Nothing else to do."))
+		event(map[string]any{"type": "content_block_stop", "index": 0})
+		event(map[string]any{"type": "content_block_stop", "index": 1})
 		frame("result", map[string]any{"subtype": "success", "is_error": false, "result": "All tests pass."})
 
 	case "approval_and_question":
@@ -1016,11 +1028,14 @@ func TestRepliesAroundAToolCallStaySeparate(t *testing.T) {
 			messages[*item.MessageID] = true
 		}
 	}
-	want := []string{"assistant_message Checking the tests.", "command_execution ", "assistant_message All tests pass."}
+	want := []string{
+		"assistant_message Checking the tests.", "assistant_message Running them now.", "command_execution ",
+		"assistant_message All tests pass.", "assistant_message Nothing else to do.",
+	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("items in order = %q, want %q", got, want)
 	}
-	if len(messages) != 2 {
+	if len(messages) != 4 {
 		t.Fatalf("expected each reply to keep its own message, got %d", len(messages))
 	}
 }

@@ -338,10 +338,11 @@ func (t *activeTurnState) nextOrdinal() int {
 }
 
 type replyItem struct {
-	kind      string
-	id        domain.TurnItemID
-	messageID domain.MessageID
-	ordinal   int
+	kind        string
+	id          domain.TurnItemID
+	messageID   domain.MessageID
+	ordinal     int
+	snapshotted bool
 }
 
 func (t *activeTurnState) beginAPIMessage(id string) {
@@ -364,6 +365,17 @@ func (t *activeTurnState) openReply(kind string) replyItem {
 		return open[i]
 	}
 	return t.newReply(kind)
+}
+
+func (t *activeTurnState) snapshotReply(kind string) replyItem {
+	open := t.replies[t.messageStart:]
+	i := slices.IndexFunc(open, func(r replyItem) bool { return r.kind == kind && !r.snapshotted })
+	if i < 0 {
+		t.newReply(kind)
+		i = len(t.replies) - 1 - t.messageStart
+	}
+	t.replies[t.messageStart+i].snapshotted = true
+	return t.replies[t.messageStart+i]
 }
 
 func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
@@ -1391,43 +1403,31 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.emitTokenUsage(turn, usageCopy, nil)
 	}
 
-	var textParts []string
-	var thinkingParts []string
-	for _, blk := range msg.Message.Content {
-		switch blk.Type {
-		case "text":
-			if blk.Text != "" {
-				textParts = append(textParts, blk.Text)
-			}
-		case "thinking":
-			if blk.Thinking != "" {
-				thinkingParts = append(thinkingParts, blk.Thinking)
-			}
-		case "tool_use":
-			if blk.ID != "" {
-				s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
-			}
-		}
-	}
-
 	if msg.ParentToolUseID == nil {
 		s.mu.Lock()
 		turn.beginAPIMessage(msg.Message.ID)
 		s.mu.Unlock()
 	}
 
-	if len(thinkingParts) > 0 {
-		s.mu.Lock()
-		itemID := turn.openReply("thinking").id
-		s.mu.Unlock()
-		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "thinking", strings.Join(thinkingParts, "\n"), false)
+	for _, blk := range msg.Message.Content {
+		switch {
+		case blk.Type == "tool_use" && blk.ID != "":
+			s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
+		case msg.ParentToolUseID != nil:
+		case blk.Type == "text":
+			s.completeReply(turn, blk.Type, blk.Text)
+		case blk.Type == "thinking":
+			s.completeReply(turn, blk.Type, blk.Thinking)
+		}
 	}
+}
 
-	if len(textParts) > 0 {
-		s.mu.Lock()
-		itemID := turn.openReply("text").id
-		s.mu.Unlock()
-		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), "text", strings.Join(textParts, ""), false)
+func (s *Session) completeReply(turn *activeTurnState, kind, text string) {
+	s.mu.Lock()
+	itemID := turn.snapshotReply(kind).id
+	s.mu.Unlock()
+	if text != "" {
+		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), kind, text, false)
 	}
 }
 
