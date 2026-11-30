@@ -220,8 +220,14 @@ func runFakeGrokACP(stateDir, version string) {
 			send(acp.RPCMessage{JSONRPC: acp.JSONRPCVersion, ID: msg.ID, Result: json.RawMessage(`{}`)})
 
 		case acp.MethodSessionNew:
+			var req acp.NewSessionRequest
+			_ = json.Unmarshal(msg.Params, &req)
+			sessionID := "grok-sess-1"
+			if os.Getenv("FAKE_GROK_SESSION_FROM_CWD") == "1" {
+				sessionID = filepath.Base(req.Cwd)
+			}
 			res := map[string]any{
-				"sessionId": "grok-sess-1",
+				"sessionId": sessionID,
 				"models": map[string]any{
 					"currentModelId": "grok-4.6-fast",
 					"availableModels": []map[string]any{
@@ -308,6 +314,32 @@ func runFakeGrokACP(stateDir, version string) {
 					meta := <-cancelCh
 					appendLogLine(stateDir, "cancel_meta.jsonl", meta)
 					res, _ := json.Marshal(acp.PromptResponse{StopReason: acp.StopReasonCancelled})
+					send(acp.RPCMessage{JSONRPC: acp.JSONRPCVersion, ID: id, Result: res})
+
+				case "write_plan":
+					update, _ := json.Marshal(map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "write-plan",
+							"kind":          "edit",
+							"status":        "completed",
+							"rawInput": map[string]string{
+								"file_path": "~/.grok/sessions/" + sessionID + "/plan.md",
+								"content":   "Plan for " + sessionID,
+							},
+						},
+					})
+					send(acp.RPCMessage{JSONRPC: acp.JSONRPCVersion, Method: acp.MethodSessionUpdate, Params: update})
+					res, _ := json.Marshal(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
+					send(acp.RPCMessage{JSONRPC: acp.JSONRPCVersion, ID: id, Result: res})
+
+				case "exit_plan":
+					_ = callClient("plan-fallback", "x.ai/exit_plan_mode", map[string]string{
+						"sessionId":  sessionID,
+						"toolCallId": "plan-fallback",
+					})
+					res, _ := json.Marshal(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
 					send(acp.RPCMessage{JSONRPC: acp.JSONRPCVersion, ID: id, Result: res})
 
 				default:
@@ -456,6 +488,80 @@ func TestGrokProbeAuthAndVersionCompatibility(t *testing.T) {
 	})
 	if openErr == nil || !errors.Is(openErr, provider.ErrUnsupported) {
 		t.Fatalf("expected broken runtime handshake error, got %v", openErr)
+	}
+}
+
+func TestGrokPlanFallbackStaysInItsSession(t *testing.T) {
+	stateDir := t.TempDir()
+	bin := writeFakeGrokScript(t, stateDir, map[string]string{"FAKE_GROK_SESSION_FROM_CWD": "1"})
+	adapter := NewAdapter(Config{BinaryPath: bin})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	type conversation struct {
+		session provider.SessionHandle
+		thread  domain.ProviderThread
+		policy  provider.RuntimePolicy
+	}
+	open := func(name string) conversation {
+		t.Helper()
+		cwd := filepath.Join(stateDir, name)
+		if err := os.Mkdir(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: cwd}
+		session, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close(context.Background()) })
+		thread, err := session.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conversation{session: session, thread: thread, policy: policy}
+	}
+	run := func(c conversation, text string) string {
+		t.Helper()
+		err := c.session.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID: *c.thread.AppThreadID, RunID: domain.NewRunID(), AttemptID: domain.NewRunAttemptID(),
+			RootNodeID: domain.NewNodeID(), ProviderThread: c.thread, RuntimePolicy: c.policy,
+			Message: provider.TurnMessage{MessageID: domain.NewMessageID(), Text: text},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for {
+			select {
+			case event, ok := <-c.session.Events():
+				if !ok {
+					t.Fatal("session exited before the turn finished")
+				}
+				if event.Plan != nil {
+					plan = event.Plan.Markdown
+				}
+				if event.Type == provider.EventTurnTerminal {
+					if event.TerminalStatus != domain.RunStatusCompleted {
+						t.Fatalf("turn %q ended with %s: %s", text, event.TerminalStatus, event.Reason)
+					}
+					return plan
+				}
+			case <-ctx.Done():
+				t.Fatalf("waiting for turn %q: %v", text, ctx.Err())
+			}
+		}
+	}
+
+	first, second := open("first"), open("second")
+	run(first, "write_plan")
+	run(second, "write_plan")
+	if plan := run(first, "exit_plan"); plan != "Plan for first" {
+		t.Fatalf("first session received %q", plan)
+	}
+	if plan := run(second, "exit_plan"); plan != "Plan for second" {
+		t.Fatalf("second session received %q", plan)
 	}
 }
 

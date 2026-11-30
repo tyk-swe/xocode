@@ -84,49 +84,8 @@ type SessionManagementCapabilities struct {
 	CanConfigureProviders bool `json:"canConfigureProviders"`
 }
 
-type rawAuthMethod struct {
-	ID          string           `json:"id,omitempty"`
-	MethodID    string           `json:"methodId,omitempty"`
-	Name        string           `json:"name"`
-	Description *string          `json:"description,omitempty"`
-	Type        string           `json:"type,omitempty"`
-	Vars        []acp.AuthEnvVar `json:"vars,omitempty"`
-	Link        string           `json:"link,omitempty"`
-	Args        []string         `json:"args,omitempty"`
-	Env         json.RawMessage  `json:"env,omitempty"`
-}
-
-func (m rawAuthMethod) effectiveID() string {
-	if m.ID != "" {
-		return m.ID
-	}
-	return m.MethodID
-}
-
-func (m rawAuthMethod) envMap() map[string]string {
-	if len(m.Env) == 0 || string(m.Env) == "null" {
-		return nil
-	}
-	var asMap map[string]string
-	if err := json.Unmarshal(m.Env, &asMap); err == nil && len(asMap) > 0 {
-		return asMap
-	}
-	var asList []acp.EnvVariable
-	if err := json.Unmarshal(m.Env, &asList); err == nil && len(asList) > 0 {
-		out := make(map[string]string, len(asList))
-		for _, item := range asList {
-			if item.Name != "" {
-				out[item.Name] = item.Value
-			}
-		}
-		return out
-	}
-	return nil
-}
-
 type initializedWireInfo struct {
 	Parsed            *acp.InitializeResponse
-	RawAuthMethods    []rawAuthMethod
 	SessionManagement SessionManagementCapabilities
 }
 
@@ -195,31 +154,9 @@ func boundedOpaque(value string, maxLen int) (string, bool) {
 }
 
 func NormalizeAuthMethods(methods []acp.AuthMethod, spawn *AuthSpawnContext) []ProbeAuthMethod {
-	raw := make([]rawAuthMethod, 0, len(methods))
-	for _, m := range methods {
-		var envBytes json.RawMessage
-		if len(m.Env) > 0 {
-			envBytes, _ = json.Marshal(m.Env)
-		}
-		raw = append(raw, rawAuthMethod{
-			ID:          m.ID,
-			MethodID:    m.MethodID,
-			Name:        m.Name,
-			Description: m.Description,
-			Type:        m.Type,
-			Vars:        m.Vars,
-			Link:        m.Link,
-			Args:        m.Args,
-			Env:         envBytes,
-		})
-	}
-	return normalizeRawAuthMethods(raw, spawn)
-}
-
-func normalizeRawAuthMethods(methods []rawAuthMethod, spawn *AuthSpawnContext) []ProbeAuthMethod {
 	out := make([]ProbeAuthMethod, 0, len(methods))
 	for _, m := range methods {
-		id, ok := boundedOpaque(m.effectiveID(), MaxProbeIDLength)
+		id, ok := boundedOpaque(m.EffectiveID(), MaxProbeIDLength)
 		if !ok {
 			continue
 		}
@@ -263,7 +200,14 @@ func normalizeRawAuthMethods(methods []rawAuthMethod, spawn *AuthSpawnContext) [
 		}
 		if typ == AuthMethodTerminal {
 			entry.Args = append([]string(nil), m.Args...)
-			entry.Env = m.envMap()
+			if len(m.Env) > 0 {
+				entry.Env = make(map[string]string, len(m.Env))
+				for _, pair := range m.Env {
+					if pair.Name != "" {
+						entry.Env[pair.Name] = pair.Value
+					}
+				}
+			}
 			if spawn != nil {
 				entry.Command = formatTerminalAuthCommand(entry.Args, entry.Env, *spawn)
 			}
@@ -288,12 +232,11 @@ func initializeWire(
 	if err := transport.Call(ctx, acp.MethodInitialize, req, &raw); err != nil {
 		return nil, err
 	}
-	parsed, err := acp.ParseInitializeResponse(normalizeInitializeAuthEnv(raw))
+	parsed, err := acp.ParseInitializeResponse(raw)
 	if err != nil {
 		return nil, err
 	}
 	var extra struct {
-		AuthMethods       []rawAuthMethod `json:"authMethods,omitempty"`
 		AgentCapabilities *struct {
 			Auth *struct {
 				Logout json.RawMessage `json:"logout,omitempty"`
@@ -336,7 +279,6 @@ func initializeWire(
 	}
 	return &initializedWireInfo{
 		Parsed:            parsed,
-		RawAuthMethods:    extra.AuthMethods,
 		SessionManagement: mgmt,
 	}, nil
 }
@@ -347,49 +289,6 @@ func rawJSONPresent(raw json.RawMessage) bool {
 	}
 	s := strings.TrimSpace(string(raw))
 	return s != "" && s != "null" && s != "false"
-}
-
-func normalizeInitializeAuthEnv(raw json.RawMessage) json.RawMessage {
-	var top map[string]any
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return raw
-	}
-	methods, ok := top["authMethods"].([]any)
-	if !ok || len(methods) == 0 {
-		return raw
-	}
-	changed := false
-	for _, entry := range methods {
-		obj, ok := entry.(map[string]any)
-		if !ok {
-			continue
-		}
-		envMap, ok := obj["env"].(map[string]any)
-		if !ok {
-			continue
-		}
-		keys := make([]string, 0, len(envMap))
-		for k := range envMap {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		arr := make([]map[string]string, 0, len(keys))
-		for _, k := range keys {
-			if s, ok := envMap[k].(string); ok {
-				arr = append(arr, map[string]string{"name": k, "value": s})
-			}
-		}
-		obj["env"] = arr
-		changed = true
-	}
-	if !changed {
-		return raw
-	}
-	normalized, err := json.Marshal(top)
-	if err != nil {
-		return raw
-	}
-	return normalized
 }
 
 type AuthStateStore struct {
@@ -573,7 +472,7 @@ func (m *AuthManager) DiscoverMethods(
 	}
 
 	spawnCtx := &AuthSpawnContext{Command: resolved.Spawn.Command, Args: resolved.Spawn.Args}
-	all := normalizeRawAuthMethods(info.RawAuthMethods, spawnCtx)
+	all := NormalizeAuthMethods(info.Parsed.AuthMethods, spawnCtx)
 	filtered := make([]ProbeAuthMethod, 0, len(all))
 	for _, method := range all {
 		if method.Type == AuthMethodTerminal && !allowTerminal {
@@ -637,7 +536,7 @@ func (m *AuthManager) Authenticate(
 	}
 
 	spawnCtx := &AuthSpawnContext{Command: resolved.Spawn.Command, Args: resolved.Spawn.Args}
-	methods := normalizeRawAuthMethods(info.RawAuthMethods, spawnCtx)
+	methods := NormalizeAuthMethods(info.Parsed.AuthMethods, spawnCtx)
 	var chosen *ProbeAuthMethod
 	for i := range methods {
 		if methods[i].ID == methodID {

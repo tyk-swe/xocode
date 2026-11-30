@@ -336,14 +336,15 @@ func (a *Adapter) buildFlavor() acp.Flavor {
 		IgnoreSessionUpdate: func(notif acp.SessionNotification, _ *acp.SessionUpdateEnvelope) bool {
 			return IsTaskCompletedWakeNotification(notif)
 		},
-		NormalizeToolCall: func(state *acp.ToolCallState, upd *acp.SessionUpdateEnvelope) *acp.ToolCallState {
-			normalized := NormalizeToolCallState(state, upd)
-			if md, ok := ExtractPlanMarkdownFromToolCall(normalized, upd, homeDir, a.cfg.Env); ok && md != "" {
+		NormalizeToolCall: NormalizeToolCallState,
+		OnToolCall: func(s *acp.Session, state *acp.ToolCallState, upd *acp.SessionUpdateEnvelope) bool {
+			if md, ok := ExtractPlanMarkdownFromToolCall(state, upd, homeDir, a.cfg.Env); ok && md != "" {
+				nativeSessionID := s.NativeSessionID()
 				planMu.Lock()
-				lastPlanBySession["latest"] = md
+				lastPlanBySession[nativeSessionID] = md
 				planMu.Unlock()
 			}
-			return normalized
+			return false
 		},
 		ClassifyError: ClassifyError,
 		Probe: func(ctx context.Context, _ acp.Config) provider.ProbeResult {

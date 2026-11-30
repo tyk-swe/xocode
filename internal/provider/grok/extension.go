@@ -203,12 +203,12 @@ func handleGrokExtRequest(
 			markdown = strings.TrimSpace(*decoded.PlanContent)
 		}
 		if markdown == "" && fallbackPlan != nil {
-			markdown = strings.TrimSpace(fallbackPlan("latest"))
+			markdown = strings.TrimSpace(fallbackPlan(decoded.SessionID))
 		}
 		if markdown == "" {
 			markdown = EmptyPlanMarkdown
 		}
-		emitCapturedProposedPlan(s, markdown)
+		emitCapturedProposedPlan(s, decoded.SessionID, markdown)
 		return MakeExitPlanModeCapturedResponse(""), true, nil
 
 	default:
@@ -216,9 +216,9 @@ func handleGrokExtRequest(
 	}
 }
 
-func emitCapturedProposedPlan(s *acp.Session, markdown string) {
+func emitCapturedProposedPlan(s *acp.Session, nativeSessionID, markdown string) {
 	turnCtx, active := s.ActiveTurnContext()
-	if !active {
+	if !active || turnCtx.NativeSessionID != nativeSessionID {
 		return
 	}
 	now := time.Now().UTC()

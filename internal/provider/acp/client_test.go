@@ -70,6 +70,10 @@ func TestACPClientHandshakeAndCapabilities(t *testing.T) {
 	if resp.AgentCapabilities.PromptCapabilities == nil || !resp.AgentCapabilities.PromptCapabilities.Image {
 		t.Fatalf("expected promptCapabilities.image=true, got %+v", resp.AgentCapabilities.PromptCapabilities)
 	}
+	if len(resp.AuthMethods) != 1 || resp.AuthMethods[0].EffectiveID() != "terminal-login" ||
+		!slices.Equal(resp.AuthMethods[0].Env, []EnvVariable{{Name: "LOGIN_FLOW", Value: "1"}}) {
+		t.Fatalf("terminal auth environment was not negotiated: %+v", resp.AuthMethods)
+	}
 
 	// ForkSession must refuse honestly when not advertised.
 	if _, err := client.ForkSession(ctx, "sess-1", t.TempDir(), nil); err == nil {
@@ -609,6 +613,11 @@ func runFakeACPAgent(scenario string) {
 				result = map[string]any{
 					"protocolVersion": 1,
 					"agentInfo":       map[string]any{"name": "fake-acp-agent", "version": "1.0.0"},
+					"authMethods": []map[string]any{{
+						"id":   "terminal-login",
+						"type": "terminal",
+						"env":  map[string]string{"LOGIN_FLOW": "1"},
+					}},
 					"agentCapabilities": map[string]any{
 						"loadSession": true,
 						"promptCapabilities": map[string]any{

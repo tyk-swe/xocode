@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ const DriverKind = domain.DriverOpenCode
 const (
 	declinedPermissionMessage = "The user declined this request."
 	defaultDisplayName        = "OpenCode"
+	promptIDPrefix            = "msg_t3_turn_"
+	steeringIDPrefix          = "msg_t3_steer_"
 )
 
 var (
@@ -990,6 +993,17 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 				return fmt.Errorf("select OpenCode model: %w", err)
 			}
 		}
+		var notes []string
+		for _, note := range input.AppContext {
+			if strings.TrimSpace(note.Text) != "" {
+				notes = append(notes, note.Text)
+			}
+		}
+		if len(notes) > 0 {
+			if err := s.client.PutSessionInstructions(ctx, nativeID, strings.Join(notes, "\n\n")); err != nil {
+				return fmt.Errorf("apply OpenCode session instructions: %w", err)
+			}
+		}
 	}
 
 	turnID := domain.NewProviderTurnID()
@@ -1047,8 +1061,8 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		ProviderTurn:     &turn,
 	})
 
+	promptID := turnPromptID(nativeID, attemptID)
 	if compact {
-		promptID := fmt.Sprintf("msg_t3_turn_%s:%s", nativeID, input.AttemptID)
 		return s.client.CompactSession(ctx, nativeID, cwd, promptID)
 	}
 
@@ -1066,19 +1080,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return s.client.PromptV1(ctx, nativeID, cwd, payload)
 	}
 
-	if len(input.AppContext) > 0 {
-		var notes []string
-		for _, n := range input.AppContext {
-			if strings.TrimSpace(n.Text) != "" {
-				notes = append(notes, n.Text)
-			}
-		}
-		if len(notes) > 0 {
-			_ = s.client.PutSessionInstructions(ctx, nativeID, strings.Join(notes, "\n\n"))
-		}
-	}
 	text, files := buildPrompt(input.Message, nil)
-	promptID := fmt.Sprintf("msg_t3_turn_%s:%s", nativeID, input.AttemptID)
 	payload := map[string]any{
 		"id":   promptID,
 		"text": text,
@@ -1087,6 +1089,10 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		payload["files"] = files
 	}
 	return s.client.PromptV2(ctx, nativeID, payload)
+}
+
+func turnPromptID(nativeID string, attemptID domain.RunAttemptID) string {
+	return promptIDPrefix + nativeID + ":" + string(attemptID)
 }
 
 func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) error {
@@ -1103,7 +1109,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 		return s.client.PromptV1(ctx, nativeID, cwdOf(input.ProviderThread, s.policy.Cwd), payload)
 	}
 
-	inboxID := fmt.Sprintf("msg_t3_steer_%s:%s", nativeID, input.Message.MessageID)
+	inboxID := steeringIDPrefix + nativeID + ":" + string(input.Message.MessageID)
 	payload := map[string]any{
 		"id":       inboxID,
 		"text":     text,
@@ -1219,24 +1225,13 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{}, err
 	}
 
-	var userMsgIDs []string
-	for _, m := range msgs {
-		if m.MessageRole() == "user" && m.MessageID() != "" {
-			userMsgIDs = append(userMsgIDs, m.MessageID())
-		}
+	boundaryID, err := rollbackBoundary(s.server.Generation, nativeID, msgs, input)
+	if err != nil {
+		return provider.ThreadSnapshot{}, err
 	}
-
-	keep := input.Target.AppRunOrdinal
-	if input.Target.Type == "thread_start" {
-		keep = 0
-	}
-	if keep < 0 {
-		keep = 0
-	}
-	if keep >= len(userMsgIDs) {
+	if boundaryID == "" {
 		return s.ReadThreadSnapshot(ctx, input.ProviderThread)
 	}
-	boundaryID := userMsgIDs[keep]
 
 	pt := input.ProviderThread
 	if s.server.Generation == GenerationV1 {
@@ -1265,6 +1260,48 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}
 	pt.UpdatedAt = time.Now().UTC()
 	return s.ReadThreadSnapshot(ctx, pt)
+}
+
+func rollbackBoundary(generation Generation, nativeID string, messages []StoredMessage, input provider.RollbackThreadInput) (string, error) {
+	var promptIDs []string
+	for _, message := range messages {
+		id := message.MessageID()
+		if id == "" || strings.HasPrefix(id, steeringIDPrefix) {
+			continue
+		}
+		if message.MessageRole() == "user" || strings.HasPrefix(id, promptIDPrefix) {
+			promptIDs = append(promptIDs, id)
+		}
+	}
+	if input.Target.Type == "thread_start" {
+		if len(promptIDs) == 0 {
+			return "", nil
+		}
+		return promptIDs[0], nil
+	}
+	target := input.Target.ProviderTurn
+	if input.Target.Type != "provider_turn" || target == nil || target.ProviderThreadID != input.ProviderThread.ID {
+		return "", provider.ErrRollbackUnsupported
+	}
+	index := -1
+	if generation == GenerationV2 && target.RunAttemptID != nil {
+		index = slices.Index(promptIDs, turnPromptID(nativeID, *target.RunAttemptID))
+	}
+	if generation == GenerationV1 && len(promptIDs) == len(input.ProviderThreadTurns) {
+		if slices.ContainsFunc(input.ProviderThreadTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status != domain.ProviderTurnCompleted
+		}) {
+			return "", fmt.Errorf("OpenCode V1 history cannot be matched to completed turns: %w", provider.ErrRollbackUnsupported)
+		}
+		index = slices.IndexFunc(input.ProviderThreadTurns, func(turn domain.ProviderTurn) bool { return turn.ID == target.ID })
+	}
+	if index < 0 {
+		return "", fmt.Errorf("OpenCode history does not identify the target turn: %w", provider.ErrRollbackUnsupported)
+	}
+	if index+1 == len(promptIDs) {
+		return "", nil
+	}
+	return promptIDs[index+1], nil
 }
 
 func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {

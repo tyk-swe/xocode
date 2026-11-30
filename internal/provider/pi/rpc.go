@@ -224,6 +224,7 @@ func (c *RPCClient) drainStderr() {
 }
 
 func (c *RPCClient) readStdout() {
+	defer close(c.events)
 	reader := bufio.NewReaderSize(c.stdout, 64*1024)
 	var lineBuf []byte
 	dropping := false
@@ -341,7 +342,6 @@ func (c *RPCClient) failTransport(err error) {
 		c.pendingMu.Unlock()
 
 		close(c.doneCh)
-		close(c.events)
 	})
 }
 

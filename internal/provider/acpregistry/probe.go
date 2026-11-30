@@ -645,7 +645,7 @@ func ProbeConfiguration(ctx context.Context, catalog *Catalog, input ProbeInput)
 	}
 
 	spawnCtx := &AuthSpawnContext{Command: resolved.Spawn.Command, Args: resolved.Spawn.Args}
-	authMethods = normalizeRawAuthMethods(initInfo.RawAuthMethods, spawnCtx)
+	authMethods = NormalizeAuthMethods(initInfo.Parsed.AuthMethods, spawnCtx)
 
 	var sessResp probeSessionResponse
 	newSessReq := acp.NewSessionRequest{

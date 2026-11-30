@@ -1,8 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 // ACP JSON-RPC 2.0 method names (strict ACP v1 / v2 compatible).
@@ -241,6 +244,34 @@ type AuthMethod struct {
 	Args        []string       `json:"args,omitempty"`
 	Env         []EnvVariable  `json:"env,omitempty"`
 	Meta        map[string]any `json:"_meta,omitempty"`
+}
+
+func (m *AuthMethod) UnmarshalJSON(data []byte) error {
+	type method AuthMethod
+	wire := struct {
+		*method
+		Env json.RawMessage `json:"env"`
+	}{method: (*method)(m)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	env := bytes.TrimSpace(wire.Env)
+	if len(env) == 0 {
+		return nil
+	}
+	if env[0] != '{' {
+		return json.Unmarshal(env, &m.Env)
+	}
+	var values map[string]string
+	if err := json.Unmarshal(env, &values); err != nil {
+		return fmt.Errorf("decode auth environment: %w", err)
+	}
+	entries := make([]EnvVariable, 0, len(values))
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		entries = append(entries, EnvVariable{Name: name, Value: values[name]})
+	}
+	m.Env = entries
+	return nil
 }
 
 func (m AuthMethod) EffectiveID() string {

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -283,6 +285,24 @@ func TestPiHelperProcess(t *testing.T) {
 			}
 			turnCount++
 			isStreaming = true
+			if scenario == "events_during_shutdown" {
+				stopped := make(chan os.Signal, 1)
+				signal.Notify(stopped, syscall.SIGTERM)
+				sendResp(reqID, "prompt", true, map[string]any{"disposition": "started"}, "")
+				send(map[string]any{"type": "agent_start"})
+				if readyPath := os.Getenv("PI_FAKE_READY_FILE"); readyPath != "" {
+					_ = os.WriteFile(readyPath, []byte("ready"), 0o600)
+				}
+				<-stopped
+				signal.Stop(stopped)
+				event := map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{
+					"type": "text_delta", "delta": strings.Repeat("x", 256), "contentIndex": 0,
+				}}
+				for range 1024 {
+					send(event)
+				}
+				return
+			}
 			sendResp(reqID, "prompt", true, map[string]any{"disposition": "started"}, "")
 			send(map[string]any{"type": "agent_start"})
 			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
@@ -432,6 +452,33 @@ func makeFakePiBinary(t *testing.T) string {
 		t.Fatalf("write fake pi script: %v", err)
 	}
 	return bin
+}
+
+func TestRPCClientStopsWhileAgentIsWritingEvents(t *testing.T) {
+	client, err := StartRPCClient(RPCSpawnOptions{
+		Command: makeFakePiBinary(t), Cwd: t.TempDir(),
+		Env: append(os.Environ(), "PI_FAKE_SCENARIO=events_during_shutdown", "GORACE=atexit_sleep_ms=0"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Terminate)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Request(ctx, RPCRecord{"type": "prompt", "message": "keep working"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	client.Terminate()
+	for {
+		select {
+		case _, ok := <-client.Events():
+			if !ok {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("Pi event stream did not close after stopping the process")
+		}
+	}
 }
 
 func TestLaunchArgsValidation(t *testing.T) {

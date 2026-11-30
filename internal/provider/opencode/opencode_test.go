@@ -137,6 +137,7 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 		registeredMCP   string
 		agent           string
 		instructions    string
+		nativePromptID  string
 		steerSeen       bool
 		syntheticBefore bool
 		replyDeclined   bool
@@ -246,6 +247,10 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 				Value string `json:"value"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Value == "reject context" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			mu.Lock()
 			instructions = body.Value
 			mu.Unlock()
@@ -253,12 +258,18 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/prompt":
 			var body struct {
+				ID       string `json:"id"`
 				Text     string `json:"text"`
 				Delivery string `json:"delivery"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if strings.Contains(body.Text, "try unavailable model") {
 				t.Error("submitted prompt after model selection failed")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if strings.Contains(body.Text, "rejected handoff") {
+				t.Error("submitted prompt after session instructions were rejected")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -286,6 +297,9 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			if selected != "plan" || note != "project context" || strings.Contains(body.Text, note) {
 				t.Errorf("plan prompt agent=%q instructions=%q text=%q", selected, note, body.Text)
 			}
+			mu.Lock()
+			nativePromptID = body.ID
+			mu.Unlock()
 			sseCh <- `{"type":"session.text.delta","data":{"sessionID":"another_session","delta":"foreign text"}}`
 			sseCh <- `{"type":"session.reasoning.delta","data":{"sessionID":"ses_v2_1","delta":"thinking..."}}`
 			sseCh <- `{"type":"session.tool.called","data":{"sessionID":"ses_v2_1","callID":"call_1","tool":"shell"}}`
@@ -312,16 +326,19 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_v2_1/message":
+			mu.Lock()
+			promptID := nativePromptID
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":[{"id":"msg_u1","type":"user","text":"first"},{"id":"msg_a1","type":"assistant","content":[{"type":"text","text":"hello v2"}]}]}`))
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"type":"user","text":"first"},{"id":"msg_t3_steer_ses_v2_1:steering","type":"user","text":"clarification"},{"id":"msg_a1","type":"assistant","content":[{"type":"text","text":"hello v2"}]},{"id":"msg_u2","type":"user","text":"second"}]}`, promptID)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/revert/stage":
 			var body struct {
 				MessageID string `json:"messageID"`
 				Files     *bool  `json:"files"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MessageID != "msg_u1" || body.Files == nil || *body.Files {
-				t.Errorf("rollback must stage the user message without editing files: %+v, err=%v", body, err)
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MessageID != "msg_u2" || body.Files == nil || *body.Files {
+				t.Errorf("rollback must keep the first turn and its steering without editing files: %+v, err=%v", body, err)
 			}
 			mu.Lock()
 			revertStaged = true
@@ -431,6 +448,20 @@ sleep 30
 		t.Fatalf("StartTurn should return the model switch failure, got %v", modelErr)
 	}
 
+	handoffErr := handle.StartTurn(ctx, provider.StartTurnInput{
+		ThreadID:       threadID,
+		RunID:          domain.NewRunID(),
+		AttemptID:      domain.NewRunAttemptID(),
+		ProviderThread: pt,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "rejected handoff"},
+		AppContext:     []provider.AppContextNote{{Text: "reject context"}},
+		ModelSelection: domain.ModelSelection{Model: "test/agent-model"},
+	})
+	var rejectedInstructions *HTTPError
+	if !errors.As(handoffErr, &rejectedInstructions) || rejectedInstructions.StatusCode != http.StatusForbidden {
+		t.Fatalf("StartTurn should return the session instructions failure, got %v", handoffErr)
+	}
+
 	turnAttempt := domain.NewRunAttemptID()
 	if err := handle.StartTurn(ctx, provider.StartTurnInput{
 		ThreadID:       threadID,
@@ -446,6 +477,7 @@ sleep 30
 	}
 
 	var gotDelta, gotTerminal, gotUsage bool
+	var targetTurn *domain.ProviderTurn
 	var reqID domain.RuntimeRequestID
 	timeout := time.After(5 * time.Second)
 	for !gotTerminal {
@@ -456,6 +488,7 @@ sleep 30
 				if ev.ProviderTurn == nil || ev.ProviderTurn.RunAttemptID == nil || *ev.ProviderTurn.RunAttemptID != turnAttempt {
 					t.Fatalf("turn start must identify the provider turn for this attempt: %+v", ev.ProviderTurn)
 				}
+				targetTurn = ev.ProviderTurn
 			case provider.EventTextDelta:
 				if ev.Delta != "hello v2" {
 					t.Fatalf("received text from another session: %q", ev.Delta)
@@ -498,7 +531,7 @@ sleep 30
 
 	if _, err := handle.RollbackThread(ctx, provider.RollbackThreadInput{
 		ProviderThread: pt,
-		Target:         provider.RollbackTarget{Type: "thread_start"},
+		Target:         provider.RollbackTarget{Type: "provider_turn", AppRunOrdinal: 3, ProviderTurn: targetTurn},
 	}); err != nil {
 		t.Fatalf("RollbackThread: %v", err)
 	}
