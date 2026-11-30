@@ -1357,6 +1357,23 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 		t.Fatalf("queue resume should wait for the released run, got %q", resumed)
 	}
 	expectQueue()
+
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	looping = send("third loop")
+	waitForThread(t, homeDir, adapters, threadID, "the third loop", providerTurnRunning(7))
+	epsilon := send("epsilon", "--queue")
+	waitForThread(t, homeDir, adapters, threadID, "epsilon", func(p domain.ThreadProjection) bool { return len(p.Runs) == 9 })
+	run("thread", "stop", threadID)
+	expectFailure(looping, "ended with status interrupted")
+	expectFailure(epsilon, "held in the queue")
+	mockAdapter.EnqueueScript(mock.TurnScript{BackgroundWork: true})
+	mockAdapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{
+		Class: domain.FailureClassProviderError, Message: "the build broke",
+	}})
+	resumed, _, err := runCLI(t, homeDir, adapters, "thread", "queue", "resume", threadID)
+	if err == nil || !strings.Contains(err.Error(), "the build broke") || !strings.Contains(resumed, "status: failed") {
+		t.Fatalf("queue resume should report the failed continuation, got %v\n%s", err, resumed)
+	}
 	if left := unsettledEffects(t, homeDir); left != 0 {
 		t.Fatalf("%d effects left unfinished", left)
 	}
@@ -1632,5 +1649,30 @@ func TestAWaitingCommandCoversBackgroundWorkAndItsContinuation(t *testing.T) {
 	}
 	if left := unsettledEffects(t, homeDir); left != 0 {
 		t.Fatalf("the command left %d effects unfinished", left)
+	}
+
+	failedHome := t.TempDir()
+	background := mock.TurnScript{BackgroundWork: true, TextDeltas: []string{"Started the build."}}
+	broken := mock.TurnScript{FailWith: &domain.ProviderFailure{
+		Class: domain.FailureClassProviderError, Message: "the build broke",
+	}}
+	failing := []provider.ProviderAdapter{
+		mock.New(mock.WithInstanceID("mock"), mock.WithScripts(background, broken, background, broken)),
+	}
+	stdout, _, err = runCLI(t, failedHome, failing,
+		"thread", "start", "build it", "--project", repoDir, "--provider", "mock", "--model", "mock-1")
+	if err == nil || !strings.Contains(err.Error(), "the build broke") {
+		t.Fatalf("thread start should fail with the continuation, got %v\n%s", err, stdout)
+	}
+	threadID := strings.Fields(stdout)[1]
+	stdout, _, err = runCLI(t, failedHome, failing, "thread", "send", threadID, "build again", "--json")
+	var sent struct {
+		Error string `json:"error"`
+	}
+	if decodeErr := json.Unmarshal([]byte(stdout), &sent); decodeErr != nil {
+		t.Fatalf("decode send output: %v\n%s", decodeErr, stdout)
+	}
+	if err == nil || !strings.Contains(sent.Error, "the build broke") {
+		t.Fatalf("thread send should fail with the continuation, got %v and %q", err, sent.Error)
 	}
 }

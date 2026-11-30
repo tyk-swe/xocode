@@ -160,7 +160,8 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if run.ID == "" {
 				return waitErr
 			}
-			outcome := cmp.Or(waitErr, st.runFailure(finalProj, run))
+			runs := waitedRuns(finalProj, []domain.Run{run})
+			outcome := cmp.Or(waitErr, st.firstFailure(finalProj, runs))
 
 			if st.asJSON {
 				payload := map[string]any{
@@ -174,7 +175,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			printSentResult(cmd.OutOrStdout(), finalProj, run)
+			printRunResults(cmd.OutOrStdout(), finalProj, runs)
 			return outcome
 		},
 	}
@@ -328,7 +329,8 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			if run.ID == "" {
 				return waitErr
 			}
-			outcome := cmp.Or(waitErr, st.runFailure(proj, run))
+			runs := waitedRuns(proj, []domain.Run{run})
+			outcome := cmp.Or(waitErr, st.firstFailure(proj, runs))
 
 			if st.asJSON {
 				payload := map[string]any{
@@ -349,7 +351,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			printSentResult(out, proj, run)
+			printRunResults(out, proj, runs)
 			return outcome
 		},
 	}

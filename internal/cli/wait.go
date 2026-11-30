@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -41,9 +42,27 @@ func (s *rootState) runFailure(proj domain.ThreadProjection, run domain.Run) err
 	return fmt.Errorf("run %s ended with status %s", run.ID, run.Status)
 }
 
-func printSentResult(out io.Writer, proj domain.ThreadProjection, sent domain.Run) {
-	printRunResult(out, proj, sent)
-	for _, run := range proj.TaskResultRunsAfter(sent) {
+func waitedRuns(proj domain.ThreadProjection, asked []domain.Run) []domain.Run {
+	if len(asked) == 0 {
+		return asked
+	}
+	followUps := slices.DeleteFunc(proj.TaskResultRunsAfter(asked[0]), func(run domain.Run) bool {
+		return slices.ContainsFunc(asked, func(known domain.Run) bool { return known.ID == run.ID })
+	})
+	return slices.Concat(asked, followUps)
+}
+
+func (s *rootState) firstFailure(proj domain.ThreadProjection, runs []domain.Run) error {
+	for _, run := range runs {
+		if err := s.runFailure(proj, run); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func printRunResults(out io.Writer, proj domain.ThreadProjection, runs []domain.Run) {
+	for _, run := range runs {
 		printRunResult(out, proj, run)
 	}
 }

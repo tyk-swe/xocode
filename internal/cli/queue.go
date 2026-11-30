@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -236,26 +237,20 @@ func (s *rootState) runQueued(
 	}
 	wanted := slices.DeleteFunc(before.QueuedPrompts(), func(run domain.Run) bool { return !selected(run) })
 	ran := make([]domain.Run, 0, len(wanted))
-	failures := make([]error, 0, len(wanted))
 	for _, queued := range wanted {
 		if at := slices.IndexFunc(after.Runs, func(run domain.Run) bool { return run.ID == queued.ID }); at >= 0 {
 			ran = append(ran, after.Runs[at])
-			failures = append(failures, s.runFailure(after, after.Runs[at]))
 		}
 	}
-	outcome := drainErr
-	if at := slices.IndexFunc(failures, func(failure error) bool { return failure != nil }); outcome == nil && at >= 0 {
-		outcome = failures[at]
-	}
+	reported := waitedRuns(after, ran)
+	outcome := cmp.Or(drainErr, s.firstFailure(after, reported))
 	if s.asJSON {
-		payload := map[string]any{"threadId": threadID, "receipt": receipt, "runs": ran}
+		payload := map[string]any{"threadId": threadID, "receipt": receipt, "runs": reported}
 		if outcome != nil {
 			payload["error"] = outcome.Error()
 		}
 		return errors.Join(s.writeJSON(cmd, payload), outcome)
 	}
-	for _, run := range ran {
-		printRunResult(out, after, run)
-	}
+	printRunResults(out, after, reported)
 	return outcome
 }
