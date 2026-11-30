@@ -122,9 +122,20 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 	t.Parallel()
 
 	const password = "v2-secret-password"
+	dir := t.TempDir()
+	attachment := domain.ChatAttachment{
+		Kind: domain.AttachmentKindFile,
+		Name: "notes.txt",
+		Path: filepath.Join(dir, "notes.txt"),
+	}
+	if err := os.WriteFile(attachment.Path, []byte("sample notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var (
 		mu              sync.Mutex
 		registeredMCP   string
+		agent           string
+		instructions    string
 		steerSeen       bool
 		syntheticBefore bool
 		replyDeclined   bool
@@ -145,9 +156,9 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"version":"2.0.28","pid":99}`))
 
-		case r.Method == http.MethodGet && r.URL.Path == "/api/provider":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/model":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"all":[{"id":"openai","name":"OpenAI","models":{"gpt-6":{"id":"gpt-6","name":"GPT 6"}}}],"connected":["openai"]}`))
+			_, _ = w.Write([]byte(`{"data":[{"providerID":"test","id":"agent-model","name":"Agent model"}]}`))
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -160,7 +171,10 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 				select {
 				case <-r.Context().Done():
 					return
-				case msg := <-sseCh:
+				case msg, ok := <-sseCh:
+					if !ok {
+						return
+					}
 					_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
 					if flusher != nil {
 						flusher.Flush()
@@ -181,16 +195,58 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			var body struct {
+				Model map[string]string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+				body.Model["id"] != "agent-model" || body.Model["providerID"] != "test" {
+				t.Errorf("unexpected session model: %+v, err=%v", body.Model, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"ses_v2_1","directory":"/tmp"}`))
+			_, _ = w.Write([]byte(`{"data":{"id":"ses_v2_1","location":{"directory":"/tmp"}}}`))
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/model":
+			var body struct {
+				Model map[string]string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+				body.Model["id"] != "agent-model" || body.Model["providerID"] != "test" {
+				t.Errorf("unexpected model switch: %+v, err=%v", body.Model, err)
+			}
 			w.WriteHeader(http.StatusOK)
 
-		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/prompt":
-			var body map[string]any
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/agent":
+			var body struct {
+				Agent string `json:"agent"`
+			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["delivery"] == "steer" {
+			mu.Lock()
+			agent = body.Agent
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/experimental/session/ses_v2_1/instructions/entries/t3-code":
+			var body struct {
+				Value string `json:"value"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			instructions = body.Value
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/prompt":
+			var body struct {
+				Text     string `json:"text"`
+				Delivery string `json:"delivery"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if !strings.Contains(body.Text, attachment.Path) {
+				t.Errorf("prompt lost the attached file: %q", body.Text)
+			}
+			if body.Delivery == "steer" {
 				mu.Lock()
 				steerSeen = true
 				mu.Unlock()
@@ -198,6 +254,20 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
+			mu.Lock()
+			selected, note := agent, instructions
+			mu.Unlock()
+			if strings.Contains(body.Text, "build request") {
+				if selected != "build" {
+					t.Errorf("build prompt used %q agent", selected)
+				}
+				sseCh <- `{"type":"session.text.delta","data":{"sessionID":"ses_v2_1","delta":"last text"}}`
+				return
+			}
+			if selected != "plan" || note != "project context" || strings.Contains(body.Text, note) {
+				t.Errorf("plan prompt agent=%q instructions=%q text=%q", selected, note, body.Text)
+			}
+			sseCh <- `{"type":"session.text.delta","data":{"sessionID":"another_session","delta":"foreign text"}}`
 			sseCh <- `{"type":"session.reasoning.delta","data":{"sessionID":"ses_v2_1","delta":"thinking..."}}`
 			sseCh <- `{"type":"session.tool.called","data":{"sessionID":"ses_v2_1","callID":"call_1","tool":"shell"}}`
 			sseCh <- `{"type":"permission.asked","data":{"sessionID":"ses_v2_1","requestID":"perm_1","action":"shell","resource":"rm -rf"}}`
@@ -224,9 +294,16 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_v2_1/message":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":[{"id":"msg_u1","role":"user","text":"first"},{"id":"msg_a1","role":"assistant","text":"hello v2"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"msg_u1","type":"user","text":"first"},{"id":"msg_a1","type":"assistant","content":[{"type":"text","text":"hello v2"}]}]}`))
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/revert/stage":
+			var body struct {
+				MessageID string `json:"messageID"`
+				Files     *bool  `json:"files"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MessageID != "msg_u1" || body.Files == nil || *body.Files {
+				t.Errorf("rollback must stage the user message without editing files: %+v, err=%v", body, err)
+			}
 			mu.Lock()
 			revertStaged = true
 			mu.Unlock()
@@ -243,7 +320,7 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			forkCalled = true
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"ses_v2_fork","directory":"/tmp"}`))
+			_, _ = w.Write([]byte(`{"data":{"id":"ses_v2_fork","location":{"directory":"/tmp"}}}`))
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/compact":
 			mu.Lock()
@@ -257,7 +334,6 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	dir := t.TempDir()
 	passFile := filepath.Join(dir, "v2_pass.txt")
 	fakeBin := filepath.Join(dir, "opencode")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -287,7 +363,7 @@ sleep 30
 	}
 
 	catalog, err := adapter.DiscoverModels(ctx)
-	if err != nil || len(catalog.Models) != 1 || catalog.Models[0].ID != "openai/gpt-6" {
+	if err != nil || len(catalog.Models) != 1 || catalog.Models[0].ID != "test/agent-model" {
 		t.Fatalf("unexpected catalog: %+v err=%v", catalog, err)
 	}
 
@@ -304,7 +380,7 @@ sleep 30
 
 	pt, err := handle.EnsureThread(ctx, provider.EnsureThreadInput{
 		ThreadID:       threadID,
-		ModelSelection: domain.ModelSelection{Model: "openai/gpt-6"},
+		ModelSelection: domain.ModelSelection{Model: "test/agent-model"},
 		RuntimePolicy:  provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: "/tmp"},
 		Tools:          &provider.ToolServer{URL: "http://127.0.0.1:9999/mcp", Token: "tok"},
 	})
@@ -312,14 +388,16 @@ sleep 30
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
+	turnAttempt := domain.NewRunAttemptID()
 	if err := handle.StartTurn(ctx, provider.StartTurnInput{
 		ThreadID:       threadID,
 		RunID:          domain.NewRunID(),
-		AttemptID:      domain.NewRunAttemptID(),
+		AttemptID:      turnAttempt,
 		ProviderThread: pt,
-		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "hi"},
-		ModelSelection: domain.ModelSelection{Model: "openai/gpt-6"},
-		RuntimePolicy:  provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: "/tmp"},
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "hi", Attachments: []domain.ChatAttachment{attachment}},
+		AppContext:     []provider.AppContextNote{{Text: "project context"}},
+		ModelSelection: domain.ModelSelection{Model: "test/agent-model"},
+		RuntimePolicy:  provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModePlan, Cwd: "/tmp"},
 	}); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
@@ -331,10 +409,15 @@ sleep 30
 		select {
 		case ev := <-handle.Events():
 			switch ev.Type {
-			case provider.EventTextDelta:
-				if ev.Delta == "hello v2" {
-					gotDelta = true
+			case provider.EventTurnStarted:
+				if ev.ProviderTurn == nil || ev.ProviderTurn.RunAttemptID == nil || *ev.ProviderTurn.RunAttemptID != turnAttempt {
+					t.Fatalf("turn start must identify the provider turn for this attempt: %+v", ev.ProviderTurn)
 				}
+			case provider.EventTextDelta:
+				if ev.Delta != "hello v2" {
+					t.Fatalf("received text from another session: %q", ev.Delta)
+				}
+				gotDelta = true
 			case provider.EventTokenUsageUpdated:
 				if ev.TokenUsage != nil && ev.TokenUsage.InputTokens == 10 {
 					gotUsage = true
@@ -365,7 +448,7 @@ sleep 30
 	if err := handle.SteerTurn(ctx, provider.SteerTurnInput{
 		ThreadID:       threadID,
 		ProviderThread: pt,
-		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "change course"},
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "change course", Attachments: []domain.ChatAttachment{attachment}},
 	}); err != nil {
 		t.Fatalf("SteerTurn: %v", err)
 	}
@@ -377,16 +460,51 @@ sleep 30
 		t.Fatalf("RollbackThread: %v", err)
 	}
 
-	if _, err := handle.ForkThread(ctx, provider.ForkThreadInput{
+	forked, err := handle.ForkThread(ctx, provider.ForkThreadInput{
 		SourceProviderThread: pt,
 		TargetThreadID:       domain.NewThreadID(),
 		RuntimePolicy:        &provider.RuntimePolicy{Cwd: "/tmp"},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("ForkThread: %v", err)
+	}
+	if forked.NativeThreadRef == nil || forked.NativeThreadRef.NativeID != "ses_v2_fork" {
+		t.Fatalf("fork lost its native session: %+v", forked.NativeThreadRef)
 	}
 
 	if err := handle.(provider.ThreadCompactor).CompactThread(ctx, pt); err != nil {
 		t.Fatalf("CompactThread: %v", err)
+	}
+
+	if err := handle.StartTurn(ctx, provider.StartTurnInput{
+		ThreadID:       threadID,
+		RunID:          domain.NewRunID(),
+		AttemptID:      domain.NewRunAttemptID(),
+		ProviderThread: pt,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "build request", Attachments: []domain.ChatAttachment{attachment}},
+		RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModeDefault, Cwd: "/tmp"},
+	}); err != nil {
+		t.Fatalf("start build turn: %v", err)
+	}
+	close(sseCh)
+	exitTimeout := time.After(5 * time.Second)
+	var lastDelta, exited bool
+	for receiving := true; receiving; {
+		select {
+		case ev, ok := <-handle.Events():
+			switch ev.Type {
+			case provider.EventTextDelta:
+				lastDelta = ev.Delta == "last text"
+			case provider.EventSessionExited:
+				exited = lastDelta && ev.Failure != nil && ev.Failure.Class == domain.FailureClassTransportError
+			}
+			receiving = ok
+		case <-exitTimeout:
+			t.Fatal("event stream ended without closing the provider event channel")
+		}
+	}
+	if !exited {
+		t.Fatal("event stream ended without delivering the last delta followed by a transport failure")
 	}
 
 	gotEnvBytes, err := os.ReadFile(passFile)
@@ -410,6 +528,8 @@ sleep 30
 func TestOpenCodeV1ManagedSpawnAndForkRollback(t *testing.T) {
 	t.Parallel()
 
+	dir := t.TempDir()
+	attachment := domain.ChatAttachment{Kind: domain.AttachmentKindFile, Name: "file.txt", Path: filepath.Join(dir, "file.txt")}
 	var (
 		mu         sync.Mutex
 		forkCalled bool
@@ -450,6 +570,15 @@ func TestOpenCodeV1ManagedSpawnAndForkRollback(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":"ses_v1_1","directory":"/tmp"}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/session/ses_v1_1/prompt_async":
+			var body struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+				len(body.Parts) == 0 || !strings.Contains(body.Parts[0].Text, attachment.Path) {
+				t.Errorf("v1 prompt lost the attached file: %+v, err=%v", body.Parts, err)
+			}
 			w.WriteHeader(http.StatusOK)
 			sseCh <- `{"type":"message.part.delta","properties":{"sessionID":"ses_v1_1","delta":"hello v1"}}`
 			sseCh <- `{"type":"session.status","properties":{"sessionID":"ses_v1_1","status":{"type":"idle"}}}`
@@ -471,7 +600,6 @@ func TestOpenCodeV1ManagedSpawnAndForkRollback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	dir := t.TempDir()
 	passFile := filepath.Join(dir, "pass.txt")
 	fakeBin := filepath.Join(dir, "opencode")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -531,7 +659,7 @@ sleep 30
 		RunID:          domain.NewRunID(),
 		AttemptID:      domain.NewRunAttemptID(),
 		ProviderThread: pt,
-		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "hi"},
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "hi", Attachments: []domain.ChatAttachment{attachment}},
 		RuntimePolicy:  provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: dir},
 	}); err != nil {
 		t.Fatalf("StartTurn v1: %v", err)

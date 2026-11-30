@@ -1034,6 +1034,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	resetConversation := pt == nil ||
 		(targetOrd == 0 && proj.Thread.ForkedFrom != nil) ||
 		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID)
+	var restoredThread *domain.ProviderThread
 	if !resetConversation {
 		runtimePolicy := provider.RuntimePolicy{
 			RuntimeMode:     proj.Thread.RuntimeMode,
@@ -1050,7 +1051,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		if err != nil {
 			return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
 		}
-		if _, err := handle.RollbackThread(ctx, provider.RollbackThreadInput{
+		snapshot, err := handle.RollbackThread(ctx, provider.RollbackThreadInput{
 			ProviderThread: *pt,
 			Target: provider.RollbackTarget{
 				Type:          targetType,
@@ -1060,10 +1061,12 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 			},
 			ProviderThreadTurns: heldTurns(&proj, pt.ID),
 			Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
-		}); err != nil {
+		})
+		if err != nil {
 			// Provider rollback failed -> DO NOT touch workspace files!
 			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))
 		}
+		restoredThread = &snapshot.ProviderThread
 	}
 
 	// Step B: ONLY AFTER provider conversation rollback succeeded, restore workspace files & prune newer refs.
@@ -1094,6 +1097,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		CheckpointID:      targetCP.ID,
 		RestoredRef:       restoredRef,
 		ResetConversation: resetConversation,
+		ProviderThread:    restoredThread,
 	})
 	return err
 }

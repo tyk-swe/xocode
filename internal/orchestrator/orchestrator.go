@@ -3399,6 +3399,11 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 	if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	if cmd.ProviderThread != nil {
+		if err := change.emit(domain.EventProviderThreadUpdated, *cmd.ProviderThread, nil, nil); err != nil {
+			return domain.CommandReceipt{}, err
+		}
+	}
 	instanceID := proj.Thread.ProviderInstanceID
 	switch {
 	case cmd.ResetConversation:

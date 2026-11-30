@@ -1418,6 +1418,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	if input.Target.Type == "thread_start" || input.Target.AppRunOrdinal == 0 {
 		ts.messages = nil
 		ts.turns = nil
+		ts.thread.NativeConversationHeadRef = nil
 	} else if input.Target.AppRunOrdinal > 0 {
 		keepMsgs := input.Target.AppRunOrdinal * 2
 		if keepMsgs < len(ts.messages) {
@@ -1425,6 +1426,9 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		}
 		if input.Target.AppRunOrdinal < len(ts.turns) {
 			ts.turns = ts.turns[:input.Target.AppRunOrdinal]
+		}
+		if input.Target.ProviderTurn != nil {
+			ts.thread.NativeConversationHeadRef = input.Target.ProviderTurn.NativeTurnRef
 		}
 	}
 	ts.thread.UpdatedAt = time.Now().UTC()

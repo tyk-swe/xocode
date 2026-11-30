@@ -726,6 +726,24 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		}
 	}
 
+	_, err = env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:        "continue after rollback",
+	})
+	if err != nil {
+		t.Fatalf("send after rollback: %v", err)
+	}
+	if _, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 3 && p.Runs[2].Status == domain.RunStatusCompleted
+	}); err != nil {
+		t.Fatalf("wait for turn after rollback: %v", err)
+	}
+	rollback := env.mockAdapter.RollbackCalls()[0]
+	start := env.mockAdapter.StartCalls()[2]
+	if head := start.ProviderThread.NativeConversationHeadRef; head == nil || *head != *rollback.Target.ProviderTurn.NativeTurnRef {
+		t.Fatalf("continued from cursor %+v, want %+v", head, rollback.Target.ProviderTurn.NativeTurnRef)
+	}
+
 	// Isolated worktree thread reports UsesIsolatedWorktree=true.
 	wtThread := env.createThread("Isolated Worktree", true)
 	if shell := domain.BuildThreadShell(wtThread); !shell.UsesIsolatedWorktree || !shell.IsIsolatedWorktree() {

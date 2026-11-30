@@ -3,6 +3,7 @@ package opencode
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -245,6 +246,22 @@ type CatalogModel struct {
 	Variants map[string]any `json:"variants"`
 }
 
+type ModelRecord struct {
+	ID         string `json:"id"`
+	ProviderID string `json:"providerID"`
+	Name       string `json:"name"`
+}
+
+func (c *HTTPClient) ListModelsV2(ctx context.Context) ([]ModelRecord, error) {
+	var out struct {
+		Data []ModelRecord `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/model", nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
 func (c *HTTPClient) ListProviders(ctx context.Context, directory string) (ProviderCatalogResponse, error) {
 	path := "/api/provider"
 	var q url.Values
@@ -312,7 +329,32 @@ type SessionRecord struct {
 	Title     string `json:"title"`
 }
 
-func (c *HTTPClient) CreateSession(ctx context.Context, directory string, model any, permissions any) (SessionRecord, error) {
+func (c *HTTPClient) sessionV2(ctx context.Context, method, path string, body any) (SessionRecord, error) {
+	type record struct {
+		SessionRecord
+		Location struct {
+			Directory string `json:"directory"`
+		} `json:"location"`
+	}
+	var response struct {
+		record
+		Data *record `json:"data"`
+	}
+	if err := c.doJSON(ctx, method, path, nil, body, &response); err != nil {
+		return SessionRecord{}, err
+	}
+	rec := cmp.Or(response.Data, &response.record)
+	if rec.ID == "" {
+		return SessionRecord{}, fmt.Errorf("decode %s %s: missing OpenCode session ID", method, path)
+	}
+	return SessionRecord{
+		ID:        rec.ID,
+		Directory: cmp.Or(rec.Location.Directory, rec.Directory),
+		Title:     rec.Title,
+	}, nil
+}
+
+func (c *HTTPClient) CreateSession(ctx context.Context, directory string, model map[string]string, permissions any) (SessionRecord, error) {
 	var rec SessionRecord
 	if c.Generation == GenerationV1 {
 		var q url.Values
@@ -337,10 +379,7 @@ func (c *HTTPClient) CreateSession(ctx context.Context, directory string, model 
 	if permissions != nil {
 		body["permissions"] = permissions
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/api/session", nil, body, &rec); err != nil {
-		return SessionRecord{}, err
-	}
-	return rec, nil
+	return c.sessionV2(ctx, http.MethodPost, "/api/session", body)
 }
 
 func (c *HTTPClient) GetSession(ctx context.Context, sessionID, directory string) (SessionRecord, error) {
@@ -355,10 +394,7 @@ func (c *HTTPClient) GetSession(ctx context.Context, sessionID, directory string
 		}
 		return rec, nil
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil, nil, &rec); err != nil {
-		return SessionRecord{}, err
-	}
-	return rec, nil
+	return c.sessionV2(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil)
 }
 
 func (c *HTTPClient) MoveSession(ctx context.Context, sessionID, directory string) error {
@@ -392,16 +428,18 @@ func (c *HTTPClient) PutSessionInstructions(ctx context.Context, sessionID, valu
 	if c.Generation == GenerationV1 {
 		return nil
 	}
-	return c.doJSON(ctx, http.MethodPut, "/api/session/"+url.PathEscape(sessionID)+"/instructions/t3-code", nil, map[string]any{
+	return c.doJSON(ctx, http.MethodPut, "/api/experimental/session/"+url.PathEscape(sessionID)+"/instructions/entries/t3-code", nil, map[string]string{
 		"value": value,
 	}, nil)
 }
 
-func (c *HTTPClient) SwitchModelV2(ctx context.Context, sessionID string, model map[string]any) error {
+func (c *HTTPClient) SwitchModelV2(ctx context.Context, sessionID string, model map[string]string) error {
 	if c.Generation == GenerationV1 || len(model) == 0 {
 		return nil
 	}
-	return c.doJSON(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", nil, model, nil)
+	return c.doJSON(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", nil, map[string]map[string]string{
+		"model": model,
+	}, nil)
 }
 
 func (c *HTTPClient) SwitchAgentV2(ctx context.Context, sessionID, agent string) error {
@@ -522,7 +560,7 @@ func (c *HTTPClient) RevertV2(ctx context.Context, sessionID, messageID string) 
 		return stageErr
 	}
 	if err := c.doJSON(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/revert/commit", nil, map[string]any{}, nil); err != nil {
-		_ = c.doJSON(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/revert/clear", nil, map[string]any{}, nil)
+		_ = c.doJSON(ctx, http.MethodDelete, "/api/session/"+url.PathEscape(sessionID)+"/revert", nil, nil, nil)
 		return err
 	}
 	return nil
@@ -548,24 +586,25 @@ func (c *HTTPClient) ForkSession(ctx context.Context, sessionID, directory, befo
 	if beforeMessageID != "" {
 		body["before"] = beforeMessageID
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/fork", nil, body, &rec); err != nil {
-		return SessionRecord{}, err
-	}
-	return rec, nil
+	return c.sessionV2(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/fork", body)
 }
 
 type StoredMessage struct {
-	ID    string `json:"id"`
-	Role  string `json:"role"`
-	Text  string `json:"text"`
-	Parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"parts"`
-	Info *struct {
+	ID      string              `json:"id"`
+	Role    string              `json:"role"`
+	Type    string              `json:"type"`
+	Text    string              `json:"text"`
+	Parts   []StoredMessagePart `json:"parts"`
+	Content []StoredMessagePart `json:"content"`
+	Info    *struct {
 		ID   string `json:"id"`
 		Role string `json:"role"`
 	} `json:"info"`
+}
+
+type StoredMessagePart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
 func (c *HTTPClient) ListMessages(ctx context.Context, sessionID, directory string) ([]StoredMessage, error) {
@@ -580,13 +619,25 @@ func (c *HTTPClient) ListMessages(ctx context.Context, sessionID, directory stri
 		}
 		return msgs, nil
 	}
-	var page struct {
-		Data []StoredMessage `json:"data"`
+	path := "/api/session/" + url.PathEscape(sessionID) + "/message"
+	query := url.Values{"order": {"asc"}}
+	var messages []StoredMessage
+	for {
+		var page struct {
+			Data   []StoredMessage `json:"data"`
+			Cursor struct {
+				Next string `json:"next"`
+			} `json:"cursor"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, path, query, nil, &page); err != nil {
+			return nil, err
+		}
+		messages = append(messages, page.Data...)
+		if page.Cursor.Next == "" {
+			return messages, nil
+		}
+		query = url.Values{"cursor": {page.Cursor.Next}}
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/message", nil, nil, &page); err != nil {
-		return nil, err
-	}
-	return page.Data, nil
 }
 
 func (m StoredMessage) MessageID() string {
@@ -606,7 +657,7 @@ func (m StoredMessage) MessageRole() string {
 	if m.Info != nil {
 		return m.Info.Role
 	}
-	return ""
+	return m.Type
 }
 
 func (m StoredMessage) MessageText() string {
@@ -614,7 +665,11 @@ func (m StoredMessage) MessageText() string {
 		return m.Text
 	}
 	var b strings.Builder
-	for _, p := range m.Parts {
+	parts := m.Parts
+	if len(parts) == 0 {
+		parts = m.Content
+	}
+	for _, p := range parts {
 		if p.Type == "text" || p.Type == "" {
 			b.WriteString(p.Text)
 		}

@@ -273,6 +273,7 @@ type CheckpointRollbackCompleteCommand struct {
 	CheckpointID      CheckpointID      `json:"checkpointId"`
 	RestoredRef       CheckpointRef     `json:"restoredRef,omitempty"`
 	ResetConversation bool              `json:"resetConversation,omitempty"`
+	ProviderThread    *ProviderThread   `json:"providerThread,omitempty"`
 }
 
 type CheckpointRollbackFailCommand struct {

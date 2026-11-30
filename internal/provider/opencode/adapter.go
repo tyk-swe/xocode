@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -328,17 +329,39 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	defer release()
 
 	client := NewHTTPClient(srv.URL, srv.Password, srv.Generation, a.cfg.HTTPClient)
-	raw, err := client.ListProviders(ctx, "")
+	models, err := discoverModels(ctx, client)
 	if err != nil {
 		return provider.ModelCatalog{}, err
 	}
-	models := normalizeCatalogModels(raw)
 	merged := provider.MergeModelCatalog(models, nil, a.cfg.Models)
 	return provider.ModelCatalog{
 		Models:       merged,
 		DefaultModel: provider.ResolveDefaultModel(merged, a.cfg.DefaultModel),
 		Source:       "live",
 	}, nil
+}
+
+func discoverModels(ctx context.Context, client *HTTPClient) ([]provider.ModelInfo, error) {
+	if client.Generation == GenerationV1 {
+		raw, err := client.ListProviders(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		return normalizeCatalogModels(raw), nil
+	}
+	records, err := client.ListModelsV2(ctx)
+	if err != nil {
+		return nil, err
+	}
+	models := make([]provider.ModelInfo, 0, len(records))
+	for _, rec := range records {
+		if rec.ProviderID == "" || rec.ID == "" {
+			continue
+		}
+		slug := rec.ProviderID + "/" + rec.ID
+		models = append(models, provider.ModelInfo{ID: slug, DisplayName: cmp.Or(strings.TrimSpace(rec.Name), slug)})
+	}
+	return models, nil
 }
 
 func normalizeCatalogModels(raw ProviderCatalogResponse) []provider.ModelInfo {
@@ -513,7 +536,6 @@ type threadState struct {
 type activeTurnState struct {
 	runID     domain.RunID
 	turnID    domain.ProviderTurnID
-	attemptID domain.RunAttemptID
 	messageID domain.MessageID
 	assistant strings.Builder
 	reasoning strings.Builder
@@ -553,7 +575,6 @@ type Session struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	streamDone chan struct{}
-	closeOnce  sync.Once
 }
 
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.sessionID }
@@ -584,38 +605,44 @@ func (s *Session) emit(ev provider.ProviderEvent) {
 	}
 	ev.Driver = DriverKind
 	ev.ProviderSessionID = s.sessionID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	select {
 	case s.events <- ev:
 	case <-s.ctx.Done():
 	}
 }
 
-func (s *Session) Close(ctx context.Context) error {
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.status = domain.ProviderSessionStopped
-		s.updatedAt = time.Now().UTC()
-		mcps := make([]string, 0, len(s.registeredMCPs))
-		for name := range s.registeredMCPs {
-			mcps = append(mcps, name)
-		}
-		s.mu.Unlock()
-
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		for _, name := range mcps {
-			_ = s.client.RemoveMCP(cleanupCtx, name)
-		}
-		cancel()
-
-		s.cancel()
-		<-s.streamDone
-		if s.releaseServer != nil {
-			s.releaseServer()
-		}
-		close(s.events)
-	})
+func (s *Session) Close(_ context.Context) error {
+	s.cancel()
+	<-s.streamDone
 	return nil
+}
+
+func (s *Session) closeResources() {
+	s.cancel()
+	s.mu.Lock()
+	s.closed = true
+	if s.status != domain.ProviderSessionError {
+		s.status = domain.ProviderSessionStopped
+	}
+	s.updatedAt = time.Now().UTC()
+	mcps := make([]string, 0, len(s.registeredMCPs))
+	for name := range s.registeredMCPs {
+		mcps = append(mcps, name)
+	}
+	close(s.events)
+	s.mu.Unlock()
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, name := range mcps {
+		_ = s.client.RemoveMCP(cleanupCtx, name)
+	}
+	s.releaseServer()
 }
 
 func nativeIDOf(pt domain.ProviderThread) string {
@@ -634,15 +661,19 @@ func cwdOf(pt domain.ProviderThread, fallback string) string {
 	return fallback
 }
 
-func parseModelSlug(slug string) map[string]any {
+func parseModelSlug(slug string, generation Generation) map[string]string {
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
 		return nil
 	}
-	if p, m, ok := strings.Cut(slug, "/"); ok && p != "" && m != "" {
-		return map[string]any{"providerID": p, "modelID": m}
+	idKey := "modelID"
+	if generation == GenerationV2 {
+		idKey = "id"
 	}
-	return map[string]any{"modelID": slug}
+	if p, m, ok := strings.Cut(slug, "/"); ok && p != "" && m != "" {
+		return map[string]string{"providerID": p, idKey: m}
+	}
+	return map[string]string{idKey: slug}
 }
 
 func buildPermissionsV1(policy provider.RuntimePolicy) []map[string]string {
@@ -734,7 +765,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	} else {
 		perms = buildPermissionsV2(input.RuntimePolicy, mcpName)
 	}
-	rec, err := s.client.CreateSession(ctx, cwd, parseModelSlug(input.ModelSelection.Model), perms)
+	rec, err := s.client.CreateSession(ctx, cwd, parseModelSlug(input.ModelSelection.Model, s.server.Generation), perms)
 	if err != nil {
 		return domain.ProviderThread{}, err
 	}
@@ -879,7 +910,7 @@ func (s *Session) ApplyModelSelection(ctx context.Context, selection domain.Mode
 	if s.server.Generation != GenerationV2 {
 		return nil
 	}
-	modelObj := parseModelSlug(selection.Model)
+	modelObj := parseModelSlug(selection.Model, GenerationV2)
 	if len(modelObj) == 0 {
 		return nil
 	}
@@ -899,24 +930,24 @@ func (s *Session) CompactThread(ctx context.Context, providerThread domain.Provi
 	return s.client.CompactSession(ctx, nativeID, cwdOf(providerThread, s.policy.Cwd), fmt.Sprintf("msg_t3_compact_%s:%d", nativeID, time.Now().UnixNano()))
 }
 
-func buildPromptText(msg provider.TurnMessage, notes []provider.AppContextNote) string {
-	var b strings.Builder
+func buildPrompt(msg provider.TurnMessage, notes []provider.AppContextNote) (string, []map[string]any) {
+	images, attachmentNotes := provider.SplitAttachments(msg.Attachments, provider.IsImageAttachment)
+	var parts []string
 	for _, n := range notes {
 		if strings.TrimSpace(n.Text) != "" {
-			b.WriteString(n.Text)
-			b.WriteString("\n\n")
+			parts = append(parts, n.Text)
 		}
 	}
-	b.WriteString(msg.Text)
-	return b.String()
+	parts = append(parts, attachmentNotes...)
+	if msg.Text != "" {
+		parts = append(parts, msg.Text)
+	}
+	return strings.Join(parts, "\n\n"), buildImageFiles(images)
 }
 
 func buildImageFiles(attachments []domain.ChatAttachment) []map[string]any {
 	var files []map[string]any
 	for _, att := range attachments {
-		if !provider.IsImageAttachment(att) {
-			continue
-		}
 		data, err := provider.ReadAttachment(att)
 		if err != nil {
 			continue
@@ -940,14 +971,32 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if nativeID == "" {
 		return provider.ErrNativeThreadUnavailable
 	}
-	cwd := input.RuntimePolicy.Cwd
-	if cwd == "" {
-		cwd = cwdOf(input.ProviderThread, s.policy.Cwd)
+	compact := strings.TrimSpace(input.Message.Text) == "/compact"
+	if s.ctx.Err() != nil {
+		return provider.ErrSessionStopped
+	}
+	if s.server.Generation == GenerationV2 && !compact {
+		agent := "build"
+		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
+			agent = "plan"
+		}
+		if err := s.client.SwitchAgentV2(ctx, nativeID, agent); err != nil {
+			return err
+		}
 	}
 
 	turnID := domain.NewProviderTurnID()
 	msgID := domain.NewMessageID()
+	now := time.Now().UTC()
 	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return provider.ErrSessionStopped
+	}
+	cwd := input.RuntimePolicy.Cwd
+	if cwd == "" {
+		cwd = cwdOf(input.ProviderThread, s.policy.Cwd)
+	}
 	ts, ok := s.threadsByNative[nativeID]
 	if !ok {
 		ts = &threadState{
@@ -962,37 +1011,46 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	ts.activeRun = &activeTurnState{
 		runID:     input.RunID,
 		turnID:    turnID,
-		attemptID: input.AttemptID,
 		messageID: msgID,
 	}
 	s.status = domain.ProviderSessionRunning
-	s.updatedAt = time.Now().UTC()
+	s.updatedAt = now
 	s.mu.Unlock()
 
 	runID := input.RunID
 	ptID := ts.providerThreadID
+	attemptID := input.AttemptID
+	turn := domain.ProviderTurn{
+		ID:               turnID,
+		ProviderThreadID: ptID,
+		NodeID:           input.RootNodeID,
+		RunAttemptID:     &attemptID,
+		NativeThreadRef:  input.ProviderThread.NativeThreadRef,
+		Ordinal:          input.ProviderTurnOrdinal,
+		Status:           domain.ProviderTurnRunning,
+		StartedAt:        &now,
+		Model:            input.ModelSelection.Model,
+	}
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventTurnStarted,
 		ThreadID:         input.ThreadID,
 		RunID:            &runID,
 		ProviderThreadID: &ptID,
 		ProviderTurnID:   &turnID,
+		ProviderTurn:     &turn,
 	})
 
-	trimmed := strings.TrimSpace(input.Message.Text)
-	if trimmed == "/compact" {
+	if compact {
 		promptID := fmt.Sprintf("msg_t3_turn_%s:%s", nativeID, input.AttemptID)
 		return s.client.CompactSession(ctx, nativeID, cwd, promptID)
 	}
 
-	text := buildPromptText(input.Message, input.AppContext)
-	files := buildImageFiles(input.Message.Attachments)
-
 	if s.server.Generation == GenerationV1 {
+		text, files := buildPrompt(input.Message, input.AppContext)
 		parts := []map[string]any{{"type": "text", "text": text}}
 		parts = append(parts, files...)
 		payload := map[string]any{"parts": parts}
-		if m := parseModelSlug(input.ModelSelection.Model); m != nil {
+		if m := parseModelSlug(input.ModelSelection.Model, GenerationV1); m != nil {
 			payload["model"] = m
 		}
 		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
@@ -1012,17 +1070,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			_ = s.client.PutSessionInstructions(ctx, nativeID, strings.Join(notes, "\n\n"))
 		}
 	}
-	if m := parseModelSlug(input.ModelSelection.Model); m != nil {
+	if m := parseModelSlug(input.ModelSelection.Model, GenerationV2); m != nil {
 		_ = s.client.SwitchModelV2(ctx, nativeID, m)
 	}
-	if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
-		_ = s.client.SwitchAgentV2(ctx, nativeID, "plan")
-	}
-
+	text, files := buildPrompt(input.Message, nil)
 	promptID := fmt.Sprintf("msg_t3_turn_%s:%s", nativeID, input.AttemptID)
 	payload := map[string]any{
 		"id":   promptID,
-		"text": input.Message.Text,
+		"text": text,
 	}
 	if len(files) > 0 {
 		payload["files"] = files
@@ -1035,8 +1090,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	if nativeID == "" {
 		return provider.ErrNativeThreadUnavailable
 	}
-	text := buildPromptText(input.Message, input.AppContext)
-	files := buildImageFiles(input.Message.Attachments)
+	text, files := buildPrompt(input.Message, input.AppContext)
 
 	if s.server.Generation == GenerationV1 {
 		parts := []map[string]any{{"type": "text", "text": text}}
@@ -1270,9 +1324,9 @@ func (s *Session) ReadThreadSnapshot(ctx context.Context, providerThread domain.
 	}
 	now := time.Now().UTC()
 	for _, m := range msgs {
-		role := domain.MessageRoleAssistant
-		if m.MessageRole() == "user" {
-			role = domain.MessageRoleUser
+		role := domain.MessageRole(m.MessageRole())
+		if role != domain.MessageRoleAssistant && role != domain.MessageRoleUser {
+			continue
 		}
 		snap.Messages = append(snap.Messages, domain.ConversationMessage{
 			ID:        domain.MessageID(m.MessageID()),
@@ -1288,23 +1342,14 @@ func (s *Session) ReadThreadSnapshot(ctx context.Context, providerThread domain.
 
 func (s *Session) pumpSSE(events <-chan SSEEvent, errs <-chan error) {
 	defer close(s.streamDone)
+	defer s.closeResources()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case err, ok := <-errs:
-			if ok && err != nil && s.ctx.Err() == nil {
-				s.emit(provider.ProviderEvent{
-					Type: provider.EventSessionExited,
-					Failure: &domain.ProviderFailure{
-						Class:   domain.FailureClassTransportError,
-						Message: err.Error(),
-					},
-				})
-			}
-			return
 		case ev, ok := <-events:
 			if !ok {
+				s.streamExited(<-errs)
 				return
 			}
 			if strings.TrimSpace(ev.Data) == "" {
@@ -1315,11 +1360,33 @@ func (s *Session) pumpSSE(events <-chan SSEEvent, errs <-chan error) {
 	}
 }
 
+func (s *Session) streamExited(err error) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	reason := "OpenCode event stream closed"
+	if err != nil {
+		reason = err.Error()
+	}
+	s.mu.Lock()
+	s.status = domain.ProviderSessionError
+	s.lastError = reason
+	s.mu.Unlock()
+	s.emit(provider.ProviderEvent{
+		Type:   provider.EventSessionExited,
+		Reason: reason,
+		Failure: &domain.ProviderFailure{
+			Class:   domain.FailureClassTransportError,
+			Message: reason,
+		},
+	})
+}
+
 func (s *Session) lookupThread(nativeSessionID string) *threadState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ts, ok := s.threadsByNative[nativeSessionID]; ok {
-		return ts
+	if nativeSessionID != "" {
+		return s.threadsByNative[nativeSessionID]
 	}
 	if len(s.threadsByNative) == 1 {
 		for _, ts := range s.threadsByNative {
