@@ -529,6 +529,73 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "subagents", "subagent_interrupt":
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+				})
+				item := func(method, threadID, turnID string, item map[string]any) {
+					sendNotif(method, map[string]any{"threadId": threadID, "turnId": turnID, "item": item})
+				}
+				turn := func(method, threadID, turnID, status string) {
+					sendNotif(method, map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID, "status": status}})
+				}
+				activity := func(method, activityID, kind string) {
+					item(method, p.ThreadID, nativeTurnID, map[string]any{
+						"id": activityID, "type": "subAgentActivity", "kind": kind,
+						"agentThreadId": "codex_agent_thread", "agentPath": "/root/explore", "model": "agent-model",
+					})
+				}
+				turn("turn/started", p.ThreadID, nativeTurnID, "inProgress")
+				activity("item/started", "itm_spawn", "started")
+				activity("item/completed", "itm_spawn", "started")
+				turn("turn/started", "codex_agent_thread", "codex_agent_turn", "inProgress")
+				ask := func(requestID string) {
+					send(map[string]any{"jsonrpc": "2.0", "id": requestID, "method": "item/commandExecution/requestApproval", "params": map[string]any{
+						"threadId": "codex_agent_thread", "turnId": "codex_agent_turn", "itemId": "itm_" + requestID, "command": "ls",
+					}})
+				}
+				if mode == "subagents" {
+					ask("srv_early")
+					for range 1000 {
+						if _, err := os.Stat(os.Getenv("XOCODE_FAKE_GATE")); err == nil {
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				item("item/completed", p.ThreadID, nativeTurnID, map[string]any{"id": "itm_parent", "type": "agentMessage", "text": "launched"})
+				turn("turn/completed", p.ThreadID, nativeTurnID, "completed")
+				if mode == "subagent_interrupt" {
+					request := readMsg()
+					var target TurnInterruptParams
+					if request == nil || request.Method != "turn/interrupt" || json.Unmarshal(request.Params, &target) != nil ||
+						target.ThreadID != "codex_agent_thread" || target.TurnID != "codex_agent_turn" {
+						continue
+					}
+					sendResult(*request.ID, map[string]any{})
+					turn("turn/completed", "codex_agent_thread", "codex_agent_turn", "interrupted")
+					continue
+				}
+				ask("srv_late")
+				var decisions []string
+				for range 2 {
+					var decision struct {
+						Decision string `json:"decision"`
+					}
+					if reply := readMsg(); reply != nil {
+						_ = json.Unmarshal(reply.Result, &decision)
+					}
+					decisions = append(decisions, decision.Decision)
+				}
+				item("item/completed", "codex_agent_thread", "codex_agent_turn", map[string]any{
+					"id": "itm_agent_cmd", "type": "commandExecution", "command": "ls", "status": "completed",
+				})
+				item("item/completed", "codex_agent_thread", "codex_agent_turn", map[string]any{
+					"id": "itm_agent_answer", "type": "agentMessage", "phase": "final_answer", "text": "agent report: " + strings.Join(decisions, " "),
+				})
+				activity("item/completed", "subagent-completed-codex_agent_turn", "completed")
+				turn("turn/completed", "codex_agent_thread", "codex_agent_turn", "completed")
+
 			case "tool_server":
 				sendResult(id, map[string]any{
 					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
@@ -754,7 +821,7 @@ func TestHelperProcess(t *testing.T) {
 	}
 }
 
-func newFakeCodexAdapter(t *testing.T, mode string) *Adapter {
+func newFakeCodexAdapter(t *testing.T, mode string, extraEnv ...string) *Adapter {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -764,6 +831,7 @@ func newFakeCodexAdapter(t *testing.T, mode string) *Adapter {
 		"GO_WANT_CODEX_HELPER=1",
 		"XOCODE_CODEX_FAKE_MODE="+mode,
 	)
+	env = append(env, extraEnv...)
 	return NewAdapter(Config{
 		Binary:        exe,
 		Args:          []string{"-test.run=TestHelperProcess", "--", "app-server"},
@@ -1917,5 +1985,115 @@ func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *tes
 				t.Fatalf("thread requests = %v, want %v", methods, want)
 			}
 		})
+	}
+}
+
+func startSubagentTurn(t *testing.T, mode string, extraEnv ...string) (provider.SessionHandle, provider.StartTurnInput) {
+	t.Helper()
+	adapter := newFakeCodexAdapter(t, mode, extraEnv...)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close(ctx) })
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	input := makeCodexTurnInput(threadID, thread, "delegate", policy, "")
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	return sess, input
+}
+
+func nextCodexEvent(t *testing.T, sess provider.SessionHandle) provider.ProviderEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-sess.Events():
+		if !ok {
+			t.Fatal("events closed early")
+		}
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a provider event")
+		return provider.ProviderEvent{}
+	}
+}
+
+func TestChildAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "asked")
+	sess, input := startSubagentTurn(t, "subagents", "XOCODE_FAKE_GATE="+gate)
+	var started, finished domain.Subagent
+	var asked []domain.RuntimeRequestID
+	turnEnded, resolved := false, 0
+	for finished.ID == "" || resolved < 2 {
+		if turnEnded && len(asked) == 2 {
+			for _, requestID := range asked {
+				decision := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: requestID, Decision: &decision}); err != nil {
+					t.Fatalf("answer the child agent after its parent turn ended: %v", err)
+				}
+			}
+			asked = nil
+		}
+		ev := nextCodexEvent(t, sess)
+		switch {
+		case ev.Type == provider.EventTurnTerminal:
+			turnEnded = true
+		case ev.Subagent != nil:
+			if started.ID == "" {
+				started = *ev.Subagent
+			}
+			if ev.Subagent.ID != started.ID {
+				t.Fatalf("one child agent should be one subagent: %+v", ev.Subagent)
+			}
+			if !ev.Subagent.IsRunning() {
+				finished = *ev.Subagent
+			}
+		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution:
+			t.Fatalf("a child agent's tool calls must stay out of the parent transcript: %+v", ev.TurnItem)
+		case ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending:
+			if ev.RuntimeRequest.SubagentID == nil || *ev.RuntimeRequest.SubagentID != started.ID ||
+				!strings.Contains(ev.RuntimeRequest.Prompt, "explore") {
+				t.Fatalf("the approval should name the subagent asking: %+v", ev.RuntimeRequest)
+			}
+			asked = append(asked, ev.RuntimeRequest.ID)
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatalf("let the parent turn finish: %v", err)
+			}
+		case ev.RuntimeRequest != nil:
+			if ev.RuntimeRequest.Status != domain.RuntimeRequestResolved {
+				t.Fatalf("the child agent's approval should be resolved, got %s", ev.RuntimeRequest.Status)
+			}
+			resolved++
+		}
+	}
+	if started.Title != "explore" || started.Model != "agent-model" || started.ParentNodeID != input.RootNodeID ||
+		started.RunID == nil || *started.RunID != input.RunID || started.Status != domain.SubagentStatusRunning {
+		t.Fatalf("unexpected subagent: %+v", started)
+	}
+	if finished.Status != domain.SubagentStatusCompleted || finished.Result != "agent report: accept accept" {
+		t.Fatalf("the child agent should finish with its answer after being allowed: %+v", finished)
+	}
+}
+
+func TestInterruptingAThreadStopsItsChildAgents(t *testing.T) {
+	sess, input := startSubagentTurn(t, "subagent_interrupt")
+	for nextCodexEvent(t, sess).Type != provider.EventTurnTerminal {
+	}
+	if err := sess.InterruptTurn(context.Background(), provider.InterruptTurnInput{ProviderThread: input.ProviderThread}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	for {
+		if ev := nextCodexEvent(t, sess); ev.Subagent != nil && !ev.Subagent.IsRunning() {
+			if ev.Subagent.Status != domain.SubagentStatusInterrupted {
+				t.Fatalf("the child agent should be interrupted: %+v", ev.Subagent)
+			}
+			return
+		}
 	}
 }

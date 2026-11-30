@@ -45,7 +45,7 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	if p.ServerName == provider.ToolServerName && p.asksOnlyForConfirmation() && s.offersTools(p.ThreadID) {
 		return elicitationAccepted, nil
 	}
-	turn := s.findRequestTurn(p.ThreadID, p.TurnID)
+	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return elicitationCancelled, nil
 	}
@@ -57,7 +57,7 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	if policy.RuntimeMode == domain.RuntimeModeFullAccess && policy.InteractionMode != domain.InteractionModePlan {
 		return elicitationAccepted, nil
 	}
-	decision, err := s.awaitApproval(ctx, turn, id.Key(), "", domain.RequestKindMCPElicitation,
+	decision, err := s.awaitApproval(ctx, turn, asking, id.Key(), "", domain.RequestKindMCPElicitation,
 		fmt.Sprintf("MCP server %s: %s", p.ServerName, p.Message), "",
 		[]domain.ApprovalOption{
 			{Decision: domain.ApprovalAccept, Label: "Allow once"},
@@ -76,14 +76,17 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	}
 }
 
-func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) *activeTurnState {
+func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) (*activeTurnState, *agentAsker) {
 	if turn := s.findActiveTurn(nativeThreadID, nativeTurnID); turn != nil {
-		return turn
+		return turn, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if asking := s.askerLocked(nativeThreadID); asking != nil {
+		return asking.turn, asking
+	}
 	if _, owned := s.ownThreads[nativeThreadID]; owned {
-		return nil
+		return nil, nil
 	}
 	var only *activeTurnState
 	for _, turn := range s.activeByAppID {
@@ -91,11 +94,11 @@ func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) *activeTu
 			continue
 		}
 		if only != nil {
-			return nil
+			return nil, nil
 		}
 		only = turn
 	}
-	return only
+	return only, nil
 }
 
 func (s *Session) emitNotice(turn *activeTurnState, text string) {

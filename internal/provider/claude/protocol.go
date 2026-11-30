@@ -148,6 +148,25 @@ type Frame struct {
 	RateLimitEvent  *RateLimitEventMessage  `json:"-"`
 	ControlRequest  *ControlRequestMessage  `json:"-"`
 	ControlResponse *ControlResponseMessage `json:"-"`
+	Task            *TaskMessage            `json:"-"`
+}
+
+type TaskMessage struct {
+	Subtype      string     `json:"subtype"`
+	TaskID       string     `json:"task_id"`
+	ParentTaskID string     `json:"parent_task_id,omitempty"`
+	TaskType     string     `json:"task_type,omitempty"`
+	SubagentType string     `json:"subagent_type,omitempty"`
+	Description  string     `json:"description,omitempty"`
+	Prompt       string     `json:"prompt,omitempty"`
+	LastToolName string     `json:"last_tool_name,omitempty"`
+	Status       string     `json:"status,omitempty"`
+	Summary      string     `json:"summary,omitempty"`
+	Patch        *TaskPatch `json:"patch,omitempty"`
+}
+
+type TaskPatch struct {
+	Status string `json:"status,omitempty"`
 }
 
 // SystemInitMessage is emitted as {"type":"system","subtype":"init",...}.
@@ -415,6 +434,7 @@ type ControlRequestBody struct {
 	BlockedPath           string          `json:"blocked_path,omitempty"`
 	DecisionReason        string          `json:"decision_reason,omitempty"`
 	ToolUseID             string          `json:"tool_use_id,omitempty"`
+	AgentID               string          `json:"agent_id,omitempty"`
 	Title                 string          `json:"title,omitempty"`
 	Description           string          `json:"description,omitempty"`
 	Mode                  string          `json:"mode,omitempty"`
@@ -594,6 +614,12 @@ func ParseFrame(line []byte) (*Frame, error) {
 				return nil, fmt.Errorf("decode system status: %w", err)
 			}
 			frame.SystemStatus = &msg
+		case "task_started", "task_progress", "task_updated", "task_notification":
+			var msg TaskMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
+			}
+			frame.Task = &msg
 		}
 	case "stream_event":
 		var msg StreamEventMessage

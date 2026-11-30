@@ -278,6 +278,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleDelegatedTasksStop(ctx, eff)
 	case domain.EffectDelegatedTasksTighten:
 		return w.handleTaskTightening(ctx, eff)
+	case domain.EffectProviderSubagentsStop:
+		return w.handleProviderSubagentsStop(ctx, eff)
 	case domain.EffectSubagentDeliver:
 		return w.handleTaskDelivery(ctx, eff)
 	case domain.EffectThreadContentPurge:

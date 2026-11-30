@@ -302,13 +302,13 @@ func (p CommandPolicy) ValidateRollbackEligibility(
 			Detail:     fmt.Sprintf("cannot roll back while run %s is %s", active.ID, active.Status),
 		}
 	}
-	if len(proj.RunningTasks()) > 0 {
+	if len(proj.RunningSubagents()) > 0 {
 		return domain.Checkpoint{}, &PolicyError{
 			Err:        ErrActiveRunInProgress,
 			CommandID:  cmd.CommandID,
 			ThreadID:   cmd.ThreadID,
 			InstanceID: proj.Thread.ProviderInstanceID,
-			Detail:     "cannot roll back while a delegated task is running",
+			Detail:     "cannot roll back while a subagent is running",
 		}
 	}
 	if proj.Thread.RollbackRequestID != nil {

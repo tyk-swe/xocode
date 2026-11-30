@@ -644,6 +644,81 @@ func TestHelperProcess(t *testing.T) {
 			"result":           "You have hit your 5-hour usage limit.",
 		})
 
+	case "background_agent", "background_interrupt":
+		if readFrame() == nil {
+			return
+		}
+		system := func(subtype string, fields map[string]any) {
+			frame := map[string]any{"type": "system", "subtype": subtype, "session_id": "sess_bg"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		message := func(role string, parent any, content map[string]any) {
+			writeLine(map[string]any{
+				"type": role, "session_id": "sess_bg", "parent_tool_use_id": parent,
+				"message": map[string]any{"role": role, "content": []map[string]any{content}},
+			})
+		}
+		system("init", nil)
+		message("assistant", nil, map[string]any{"type": "tool_use", "id": "toolu_agent", "name": "Agent", "input": map[string]any{}})
+		system("task_started", map[string]any{
+			"task_id": "agent1", "tool_use_id": "toolu_agent", "task_type": "local_agent",
+			"description": "Explore", "prompt": "look around",
+		})
+		system("task_started", map[string]any{"task_id": "shell1", "task_type": "local_bash", "description": "sleep"})
+		message("user", "toolu_agent", map[string]any{"type": "text", "text": "look around"})
+		message("assistant", "toolu_agent", map[string]any{
+			"type": "tool_use", "id": "toolu_child", "name": "Bash", "input": map[string]any{"command": "ls"},
+		})
+		message("user", nil, map[string]any{"type": "tool_result", "tool_use_id": "toolu_agent", "content": "launched"})
+		ask := func(requestID string) {
+			writeLine(map[string]any{
+				"type": "control_request", "request_id": requestID,
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_" + requestID,
+					"agent_id": "agent1", "input": map[string]any{"command": "ls"},
+				},
+			})
+		}
+		if mode == "background_agent" {
+			ask("cli_req_early")
+			for range 1000 {
+				if _, err := os.Stat(os.Getenv("XOCODE_FAKE_GATE")); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_bg", "result": "launched"})
+		if mode == "background_interrupt" {
+			control := readFrame()
+			request, _ := control["request"].(map[string]any)
+			if request["subtype"] != "interrupt" {
+				return
+			}
+			writeLine(map[string]any{
+				"type":     "control_response",
+				"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+			})
+			system("task_updated", map[string]any{"task_id": "agent1", "patch": map[string]any{"status": "killed"}})
+			system("task_notification", map[string]any{"task_id": "agent1", "status": "stopped", "summary": "Explore"})
+		} else {
+			ask("cli_req_late")
+			answers := map[any]any{}
+			for range 2 {
+				body, _ := readFrame()["response"].(map[string]any)
+				inner, _ := body["response"].(map[string]any)
+				answers[body["request_id"]] = inner["behavior"]
+			}
+			system("task_updated", map[string]any{"task_id": "agent1", "patch": map[string]any{"status": "completed"}})
+			system("task_notification", map[string]any{
+				"task_id": "agent1", "status": "completed",
+				"summary": fmt.Sprintf("agent report: %v %v", answers["cli_req_early"], answers["cli_req_late"]),
+			})
+		}
+		for readFrame() != nil {
+		}
+
 	case "permission_grant":
 		if readFrame() == nil {
 			return
@@ -2504,4 +2579,116 @@ func TestAgentToolsReachClaudeWithoutExposingTheToken(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
+}
+
+func startBackgroundAgentTurn(t *testing.T, mode string, extraEnv ...string) (provider.SessionHandle, provider.StartTurnInput) {
+	t.Helper()
+	adapter := newFakeClaudeAdapter(t, mode, extraEnv...)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close(ctx) })
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	input := makeTurnInput(threadID, thread, "explore", policy, "")
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	return sess, input
+}
+
+func nextEvent(t *testing.T, sess provider.SessionHandle) provider.ProviderEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-sess.Events():
+		if !ok {
+			t.Fatal("events closed early")
+		}
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a provider event")
+		return provider.ProviderEvent{}
+	}
+}
+
+func TestBackgroundAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "asked")
+	sess, input := startBackgroundAgentTurn(t, "background_agent", "XOCODE_FAKE_GATE="+gate)
+	var started, finished domain.Subagent
+	var asked []domain.RuntimeRequestID
+	turnEnded, resolved := false, 0
+	for finished.Result == "" || resolved < 2 {
+		if turnEnded && len(asked) == 2 {
+			for _, requestID := range asked {
+				decision := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: requestID, Decision: &decision}); err != nil {
+					t.Fatalf("answer the subagent after its parent turn ended: %v", err)
+				}
+			}
+			asked = nil
+		}
+		ev := nextEvent(t, sess)
+		switch {
+		case ev.Type == provider.EventTurnTerminal:
+			turnEnded = true
+		case ev.Subagent != nil:
+			if started.ID == "" {
+				started = *ev.Subagent
+			}
+			if ev.Subagent.ID != started.ID {
+				t.Fatalf("only the agent is a subagent, not its background shell: %+v", ev.Subagent)
+			}
+			if !ev.Subagent.IsRunning() {
+				finished = *ev.Subagent
+			}
+		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution:
+			t.Fatalf("a subagent's tool calls must stay out of the parent transcript: %+v", ev.TurnItem)
+		case ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending:
+			if ev.RuntimeRequest.SubagentID == nil || *ev.RuntimeRequest.SubagentID != started.ID ||
+				!strings.Contains(ev.RuntimeRequest.Prompt, "Explore") {
+				t.Fatalf("the approval should name the subagent asking: %+v", ev.RuntimeRequest)
+			}
+			asked = append(asked, ev.RuntimeRequest.ID)
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatalf("let the parent turn finish: %v", err)
+			}
+		case ev.RuntimeRequest != nil:
+			if ev.RuntimeRequest.Status != domain.RuntimeRequestResolved {
+				t.Fatalf("the subagent's approval should be resolved, got %s", ev.RuntimeRequest.Status)
+			}
+			resolved++
+		}
+	}
+	if started.Title != "Explore" || started.Prompt != "look around" || started.ParentNodeID != input.RootNodeID ||
+		started.RunID == nil || *started.RunID != input.RunID || started.Status != domain.SubagentStatusRunning {
+		t.Fatalf("unexpected subagent: %+v", started)
+	}
+	if finished.Status != domain.SubagentStatusCompleted || finished.Result != "agent report: allow allow" {
+		t.Fatalf("the subagent should finish with its report after being allowed: %+v", finished)
+	}
+}
+
+func TestInterruptingAnIdleSessionStopsItsBackgroundAgents(t *testing.T) {
+	sess, _ := startBackgroundAgentTurn(t, "background_interrupt")
+	for nextEvent(t, sess).Type != provider.EventTurnTerminal {
+	}
+	if err := sess.InterruptTurn(context.Background(), provider.InterruptTurnInput{}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	for reports := 0; reports < 2; {
+		ev := nextEvent(t, sess)
+		if ev.Subagent == nil || ev.Subagent.IsRunning() {
+			continue
+		}
+		if ev.Subagent.Status != domain.SubagentStatusCancelled || ev.Subagent.Result != "" {
+			t.Fatalf("the interrupted agent should be cancelled without a report: %+v", ev.Subagent)
+		}
+		reports++
+	}
 }

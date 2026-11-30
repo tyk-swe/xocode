@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2097,6 +2098,7 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	if err := holdQueue(change); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	effects = append(effects, e.subagentStopEffects(cmd, &proj)...)
 
 	if cmd.StopDelegatedTasks {
 		if err := requestTaskStops(change, cmd.CommandID, "", cmd.Reason); err != nil {
@@ -2856,11 +2858,7 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 
 	case provider.EventSubagentUpdated:
 		if ev.Subagent != nil {
-			sub := *ev.Subagent
-			if sub.ThreadID == "" {
-				sub.ThreadID = ev.ThreadID
-			}
-			if err := addEv(domain.EventSubagentUpdated, sub, sub.RunID, &sub.ID); err != nil {
+			if err := recordNativeSubagent(change, *ev.Subagent); err != nil {
 				return err
 			}
 		}
@@ -3023,17 +3021,24 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 			return err
 		}
 		active := e.policy.ActiveRun(&proj)
-		if active == nil || active.Status == domain.RunStatusWaiting || !runsOnSession(&proj, *active, ev.ProviderSessionID) {
-			break
+		if active != nil && active.Status != domain.RunStatusWaiting && runsOnSession(&proj, *active, ev.ProviderSessionID) {
+			failure := sessionExitFailure(ev)
+			err = e.concludeRun(change, active.ID, runOutcome{
+				status:       domain.RunStatusFailed,
+				reason:       failure.Message,
+				recoveryNote: failure.Message,
+				failure:      &failure,
+			})
+			if err != nil {
+				return err
+			}
 		}
-		failure := sessionExitFailure(ev)
-		err = e.concludeRun(change, active.ID, runOutcome{
-			status:       domain.RunStatusFailed,
-			reason:       failure.Message,
-			recoveryNote: failure.Message,
-			failure:      &failure,
-		})
-		if err != nil {
+		onSession := func(sub domain.Subagent) bool {
+			return sub.RunID != nil && slices.ContainsFunc(proj.Runs, func(run domain.Run) bool {
+				return run.ID == *sub.RunID && runsOnSession(&proj, run, ev.ProviderSessionID)
+			})
+		}
+		if err := endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted); err != nil {
 			return err
 		}
 	}

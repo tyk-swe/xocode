@@ -114,6 +114,7 @@ const (
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
 	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
 	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
+	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
 )
 
 // ProcessBoundEffectTypes are tied to a live child provider process and MUST be
@@ -126,6 +127,7 @@ var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderTurnSteer,
 	EffectProviderTurnRestart,
 	EffectRuntimeRequestRespond,
+	EffectProviderSubagentsStop,
 }
 
 // ReplaySafeEffectTypes can be safely requeued after process loss.

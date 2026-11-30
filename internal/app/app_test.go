@@ -1284,4 +1284,56 @@ steps:
 	if seen := <-waited; len(seen.Runs) != 2 || seen.Runs[1].Status != domain.RunStatusCompleted {
 		t.Fatalf("expected the second process to wait for the result turn, got %+v", seen.Runs)
 	}
+
+	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	followUp := domain.MessageID("msg_with_background_agent")
+	if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: parent.Thread.ID, Type: domain.CmdMessageDispatch},
+		MessageID:   followUp,
+		Text:        "explore in the background",
+		CreatedBy:   domain.ActorUser,
+	}); err != nil {
+		t.Fatalf("start another turn: %v", err)
+	}
+	until("the next turn to start", func() bool { return hasRunningTurn(read(parent.Thread.ID)) })
+	current := read(parent.Thread.ID)
+	run := current.Runs[len(current.Runs)-1]
+	attempt := current.Attempts[slices.IndexFunc(current.Attempts, func(a domain.RunAttempt) bool { return a.ID == *run.ActiveAttemptID })]
+	started := time.Now().UTC()
+	background := domain.Subagent{
+		ID: domain.NewNodeID(), RunID: &run.ID, ParentNodeID: attempt.RootNodeID,
+		Status: domain.SubagentStatusRunning, StartedAt: &started,
+	}
+	report := func() {
+		t.Helper()
+		if err := owner.Engine().IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type: provider.EventSubagentUpdated, ThreadID: parent.Thread.ID, RunID: &run.ID,
+			ProviderSessionID: *attempt.ProviderSessionID, Subagent: &background,
+		}); err != nil {
+			t.Fatalf("report the background agent: %v", err)
+		}
+	}
+	report()
+	go func() {
+		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, followUp)
+		if err != nil {
+			t.Errorf("wait from another process: %v", err)
+		}
+		waited <- proj
+	}()
+	finish(parent.Thread.ID)
+	until("that turn to complete", func() bool {
+		runs := read(parent.Thread.ID).Runs
+		return runs[len(runs)-1].Status == domain.RunStatusCompleted
+	})
+	select {
+	case <-waited:
+		t.Fatal("a second process stopped waiting while a background agent was running")
+	case <-time.After(300 * time.Millisecond):
+	}
+	background.Status = domain.SubagentStatusCompleted
+	report()
+	if seen := <-waited; len(seen.RunningSubagents()) != 0 {
+		t.Fatalf("expected the second process to see the agent finished, got %+v", seen.Subagents)
+	}
 }

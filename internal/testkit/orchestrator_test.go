@@ -3345,3 +3345,269 @@ func TestScenario5_UndoingTheTurnThatReceivedAForkSendsItAgain(t *testing.T) {
 		t.Fatalf("after the conversation was lost, the parent got %q", got)
 	}
 }
+
+type nativeSubagentRun struct {
+	h        *ScenarioHarness
+	threadID domain.ThreadID
+	runID    domain.RunID
+	attempt  domain.RunAttempt
+}
+
+func runWithNativeSubagents(h *ScenarioHarness, adapter *mock.Adapter) nativeSubagentRun {
+	h.T.Helper()
+	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"done"}})
+	threadID := h.CreateThread("native subagents", onInstance(adapter)).Thread.ID
+	runID := startTurn(h, threadID, "explore the code")
+	proj := waitForRunningRun(h, threadID, runID)
+	return nativeSubagentRun{h: h, threadID: threadID, runID: runID, attempt: activeAttempt(proj, runID)}
+}
+
+func (n nativeSubagentRun) ingest(ev provider.ProviderEvent) {
+	n.h.T.Helper()
+	ev.ThreadID = n.threadID
+	ev.RunID = &n.runID
+	ev.ProviderSessionID = *n.attempt.ProviderSessionID
+	if err := n.h.Engine.IngestProviderEvent(context.Background(), ev); err != nil {
+		n.h.T.Fatalf("ingest %s: %v", ev.Type, err)
+	}
+}
+
+func (n nativeSubagentRun) report(sub domain.Subagent) {
+	n.h.T.Helper()
+	sub.RunID = &n.runID
+	sub.ParentNodeID = n.attempt.RootNodeID
+	n.ingest(provider.ProviderEvent{Type: provider.EventSubagentUpdated, Subagent: &sub})
+}
+
+func (n nativeSubagentRun) start(title string) domain.Subagent {
+	n.h.T.Helper()
+	started := time.Now().UTC()
+	sub := domain.Subagent{ID: domain.NewNodeID(), Title: title, Status: domain.SubagentStatusRunning, StartedAt: &started}
+	n.report(sub)
+	return sub
+}
+
+func (n nativeSubagentRun) ask(sub domain.Subagent) domain.RuntimeRequestID {
+	n.h.T.Helper()
+	requestID := domain.NewRuntimeRequestID()
+	n.ingest(provider.ProviderEvent{Type: provider.EventRuntimeRequestUpdate, RuntimeRequest: &domain.RuntimeRequest{
+		ID:         requestID,
+		ThreadID:   n.threadID,
+		RunID:      &n.runID,
+		NodeID:     domain.NewNodeID(),
+		SubagentID: &sub.ID,
+		Kind:       domain.RequestKindCommand,
+		Status:     domain.RuntimeRequestPending,
+		Prompt:     "run the tests",
+		CreatedAt:  time.Now().UTC(),
+	}})
+	return requestID
+}
+
+func (n nativeSubagentRun) finishTurn() {
+	n.h.T.Helper()
+	n.h.Send(n.threadID, "wrap up", steer)
+	if run := n.h.WaitForRun(n.threadID, n.runID); run.Status != domain.RunStatusCompleted {
+		n.h.T.Fatalf("parent run ended %s", run.Status)
+	}
+	waitForSettledEffects(n.h.T, n.h, n.threadID)
+}
+
+func (n nativeSubagentRun) projection() domain.ThreadProjection {
+	n.h.T.Helper()
+	proj, found, err := n.h.Engine.GetThreadProjection(context.Background(), n.threadID)
+	if err != nil || !found {
+		n.h.T.Fatalf("load thread: found=%v %v", found, err)
+	}
+	return proj
+}
+
+func requestStatus(proj domain.ThreadProjection, id domain.RuntimeRequestID) domain.RuntimeRequestStatus {
+	for _, req := range proj.RuntimeRequests {
+		if req.ID == id {
+			return req.Status
+		}
+	}
+	return ""
+}
+
+func subagentStates(proj domain.ThreadProjection, id domain.NodeID) (domain.SubagentStatus, domain.ExecutionNodeStatus, domain.TurnItemStatus) {
+	var node domain.ExecutionNodeStatus
+	var item domain.TurnItemStatus
+	for _, n := range proj.Nodes {
+		if n.ID == id {
+			node = n.Status
+		}
+	}
+	for _, it := range proj.TurnItems {
+		if it.Type == domain.TurnItemSubagent && it.SubagentID != nil && *it.SubagentID == id {
+			item = it.Status
+		}
+	}
+	return taskByID(proj, id).Status, node, item
+}
+
+func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
+	h := NewScenarioHarness(t, WithEngineConfig(stallQuickly))
+	n := runWithNativeSubagents(h, h.Mock)
+	sub := n.start("explore")
+	requestID := n.ask(sub)
+	n.finishTurn()
+
+	proj := n.projection()
+	if status, node, item := subagentStates(proj, sub.ID); status != domain.SubagentStatusRunning ||
+		node != domain.NodeStatusRunning || item != domain.TurnItemStatusRunning {
+		t.Fatalf("a background subagent should keep running after its turn: %s %s %s", status, node, item)
+	}
+	if got := requestStatus(proj, requestID); got != domain.RuntimeRequestPending {
+		t.Fatalf("a background subagent's question should survive its turn, request is %q", got)
+	}
+	short, cancelShort := context.WithTimeout(context.Background(), 3*quickStall)
+	defer cancelShort()
+	if err := h.Engine.WaitThreadSettled(short, n.threadID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting should cover the background subagent, got %v", err)
+	}
+	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
+		CheckpointID: checkpointAfter(proj, n.runID),
+	}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("files must not be rolled back under a running subagent, got %v", err)
+	}
+	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
+	}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("a thread with a running subagent must not be archived, got %v", err)
+	}
+
+	ended := sub
+	ended.Status, ended.Result = domain.SubagentStatusCompleted, "found it"
+	n.report(ended)
+	proj = n.projection()
+	if status, node, item := subagentStates(proj, sub.ID); status != domain.SubagentStatusCompleted ||
+		node != domain.NodeStatusCompleted || item != domain.TurnItemStatusCompleted {
+		t.Fatalf("the finished subagent should be settled: %s %s %s", status, node, item)
+	}
+	if got := requestStatus(proj, requestID); got != domain.RuntimeRequestCancelled {
+		t.Fatalf("a finished subagent's question should be withdrawn, request is %q", got)
+	}
+	settled, cancelSettled := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSettled()
+	if err := h.Engine.WaitThreadSettled(settled, n.threadID); err != nil {
+		t.Fatalf("the thread should settle once the subagent ends: %v", err)
+	}
+
+	n.report(sub)
+	late := taskByID(n.projection(), sub.ID)
+	if late.Status != domain.SubagentStatusCompleted || late.Result != "found it" {
+		t.Fatalf("a late progress report must not revive a finished subagent: %+v", late)
+	}
+	restarted := sub
+	again := time.Now().UTC().Add(time.Second)
+	restarted.StartedAt = &again
+	n.report(restarted)
+	if got := taskByID(n.projection(), sub.ID); got.Status != domain.SubagentStatusRunning || got.CompletedAt != nil {
+		t.Fatalf("a subagent given more work should run again: %+v", got)
+	}
+}
+
+func TestScenario7_StoppingAnIdleThreadStopsItsNativeSubagents(t *testing.T) {
+	h := NewScenarioHarness(t)
+	n := runWithNativeSubagents(h, h.Mock)
+	sub := n.start("explore")
+	n.finishTurn()
+	requestID := n.ask(sub)
+
+	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
+	}); err != nil {
+		t.Fatalf("stop the thread: %v", err)
+	}
+	waitForSettledEffects(t, h, n.threadID)
+
+	if calls := h.Mock.InterruptCalls(); len(calls) != 1 || calls[0].ProviderThread.ID == "" {
+		t.Fatalf("the provider should be told to stop the thread's subagents, got %+v", calls)
+	}
+	proj := n.projection()
+	if status, node, item := subagentStates(proj, sub.ID); status != domain.SubagentStatusCancelled ||
+		node != domain.NodeStatusCancelled || item != domain.TurnItemStatusCancelled {
+		t.Fatalf("the stopped subagent should be cancelled: %s %s %s", status, node, item)
+	}
+	if got := requestStatus(proj, requestID); got != domain.RuntimeRequestCancelled {
+		t.Fatalf("a stopped subagent's question should be withdrawn, request is %q", got)
+	}
+}
+
+func TestScenario7_AProviderThatCannotStopItsSubagentsLosesItsSession(t *testing.T) {
+	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptHook(func(context.Context) error {
+		return errors.New("interrupt refused")
+	}))
+	h := NewScenarioHarness(t, WithAdapters(stubborn))
+	n := runWithNativeSubagents(h, stubborn)
+	sub := n.start("explore")
+	n.finishTurn()
+
+	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
+	}); err != nil {
+		t.Fatalf("stop the thread: %v", err)
+	}
+	proj := h.WaitFor(n.threadID, "the provider session to end", func(p domain.ThreadProjection) bool {
+		return len(p.ProviderSessions) == 1 && p.ProviderSessions[0].Status == domain.ProviderSessionStopped &&
+			len(p.RunningSubagents()) == 0
+	})
+	if status, _, _ := subagentStates(proj, sub.ID); status == domain.SubagentStatusCompleted {
+		t.Fatalf("a stopped subagent must not look finished: %s", status)
+	}
+}
+
+func TestScenario7_ALostSubagentAnswerLeavesTheFinishedRunAlone(t *testing.T) {
+	gone := mock.New(mock.WithInstanceID("gone"), mock.WithRespondError(provider.ErrSessionStopped))
+	h := NewScenarioHarness(t, WithAdapters(gone))
+	n := runWithNativeSubagents(h, gone)
+	sub := n.start("explore")
+	n.finishTurn()
+	requestID := n.ask(sub)
+
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
+		RequestID:   requestID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("answer the subagent: %v", err)
+	}
+	waitForSettledEffects(t, h, n.threadID)
+	proj := n.projection()
+	if !hasErrorItem(proj, n.runID, "Answer delivery not confirmed") {
+		t.Fatalf("the lost answer should be reported: %+v", proj.TurnItems)
+	}
+	if run := runByID(proj, n.runID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("the finished run should stay completed, got %s", run.Status)
+	}
+}
+
+func TestScenario8_NativeSubagentsEndWithTheirProviderSession(t *testing.T) {
+	h := NewScenarioHarness(t)
+	n := runWithNativeSubagents(h, h.Mock)
+	sub := n.start("explore")
+	n.finishTurn()
+
+	n.ingest(provider.ProviderEvent{Type: provider.EventSessionExited, Reason: "exit status 1"})
+	proj := n.projection()
+	if status, _, item := subagentStates(proj, sub.ID); status != domain.SubagentStatusInterrupted ||
+		item != domain.TurnItemStatusInterrupted {
+		t.Fatalf("a subagent cannot outlive its provider process: %s %s", status, item)
+	}
+	if run := runByID(proj, n.runID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("the finished run should stay completed, got %s", run.Status)
+	}
+
+	lost := n.start("review")
+	heal := rejectEvents(t, h, "crash", "1 = 1")
+	h.Close()
+	heal()
+	h.Restart()
+	if status, _, _ := subagentStates(n.projection(), lost.ID); status != domain.SubagentStatusInterrupted {
+		t.Fatalf("recovery should end subagents lost with the process, got %s", status)
+	}
+}

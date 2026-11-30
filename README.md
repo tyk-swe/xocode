@@ -48,6 +48,7 @@
   - A delegated task runs in its own child thread, in the parent's checkout or in a worktree created from the parent's last commit. It never has more permissions than its parent and cannot delegate further. A thread can have 8 tasks running at a time.
   - The parent is told once when a task finishes, and continues from there. Interrupting or stopping the parent stops its tasks, tighter parent permissions reach them, and deleting the parent deletes their threads. Forks are kept. Rollback waits until the tasks have finished.
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
+  - Subagents that Claude Code and Codex start themselves appear in the transcript and the subagents dialog with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
   - Resumable YAML workflows (`.xocode/workflows/*.yaml` and `~/.xocode/workflows/*.yaml`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build

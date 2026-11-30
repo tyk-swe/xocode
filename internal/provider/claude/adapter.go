@@ -230,6 +230,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		stopEmitCh:    make(chan struct{}),
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
+		tasks:         make(map[string]*nativeTask),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
 			Driver:             domain.DriverClaude,
@@ -274,6 +275,7 @@ type pendingRequest struct {
 	toolName   string
 	toolUseID  string
 	toolInput  json.RawMessage
+	taskID     string
 	decisionCh chan provider.RespondToRequestInput
 	cancelCh   chan struct{}
 	cancelOnce sync.Once
@@ -483,6 +485,7 @@ type Session struct {
 	activeTurn     *activeTurnState
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
 	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
+	tasks          map[string]*nativeTask
 	attached       map[string]struct{}
 	tools          *provider.ToolServer
 	toolConfig     string
@@ -902,10 +905,17 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	s.mu.Lock()
 	client := s.client
 	turn := s.activeTurn
+	background := s.hasRunningTaskLocked()
 	s.mu.Unlock()
 
-	if client == nil || turn == nil || turn.settled.Load() {
+	if client == nil {
 		return nil
+	}
+	if turn == nil || turn.settled.Load() {
+		if !background {
+			return nil
+		}
+		return s.interrupt(ctx, client)
 	}
 	turn.interruptReq.Store(true)
 
@@ -926,7 +936,16 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 		return provider.ErrInterruptTimeout
 	}
 
-	if err := client.Interrupt(interruptCtx); err != nil {
+	return s.interrupt(interruptCtx, client)
+}
+
+func (s *Session) interrupt(ctx context.Context, client *Client) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.adapter.cfg.InterruptTimeout)
+		defer cancel()
+	}
+	if err := client.Interrupt(ctx); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return provider.ErrInterruptTimeout
 		}
@@ -1203,6 +1222,8 @@ func (s *Session) handleFrame(frame *Frame) {
 		s.handleRateLimitEvent(frame.RateLimitEvent)
 	case frame.Result != nil:
 		s.handleResultMessage(frame.Result)
+	case frame.Task != nil:
+		s.handleTask(frame.Task)
 	}
 }
 
@@ -1285,11 +1306,14 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		return
 	}
 	turn.markStarted()
+	if ev.ParentToolUseID != nil {
+		return
+	}
 
 	body := ev.Event
 	switch body.Type {
 	case "message_start":
-		if ev.ParentToolUseID != nil || body.Message == nil {
+		if body.Message == nil {
 			return
 		}
 		s.mu.Lock()
@@ -1404,7 +1428,11 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.mu.Unlock()
 	}
 
-	if msg.ParentToolUseID == nil && msg.Message.Usage != nil {
+	if msg.ParentToolUseID != nil {
+		return
+	}
+
+	if msg.Message.Usage != nil {
 		s.mu.Lock()
 		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *msg.Message.Usage)
 		usageCopy := turn.currentUsage
@@ -1412,17 +1440,14 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.emitTokenUsage(turn, usageCopy, nil)
 	}
 
-	if msg.ParentToolUseID == nil {
-		s.mu.Lock()
-		turn.beginAPIMessage(msg.Message.ID)
-		s.mu.Unlock()
-	}
+	s.mu.Lock()
+	turn.beginAPIMessage(msg.Message.ID)
+	s.mu.Unlock()
 
 	for _, blk := range msg.Message.Content {
 		switch {
 		case blk.Type == "tool_use" && blk.ID != "":
 			s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
-		case msg.ParentToolUseID != nil:
 		case blk.Type == "text":
 			s.completeReply(turn, blk.Type, blk.Text)
 		case blk.Type == "thinking":
@@ -1444,7 +1469,7 @@ func (s *Session) handleUserMessage(msg *UserMessage) {
 	s.mu.Lock()
 	turn := s.activeTurn
 	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	if turn == nil || turn.settled.Load() || msg.ParentToolUseID != nil {
 		return
 	}
 	results := slices.DeleteFunc(msg.ContentBlocks(), func(blk ContentBlock) bool {
@@ -1556,7 +1581,9 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 
 	// Settle any still-open tool calls and pending runtime requests on terminal path.
 	s.settleOpenTools(turn, toolStatus)
-	s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
+	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
+		return !s.outlivesTurnLocked(pr)
+	})
 
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -1596,8 +1623,12 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 
 	s.mu.Lock()
 	turn := s.activeTurn
+	asking := s.askerLocked(req.Request.AgentID)
 	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	if asking != nil {
+		turn = asking.turn
+	}
+	if turn == nil || asking == nil && turn.settled.Load() {
 		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "No active turn for tool approval request.",
@@ -1627,13 +1658,13 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	}
 
 	// Ensure the corresponding tool call exists in the timeline.
-	if toolName != "AskUserQuestion" {
+	if toolName != "AskUserQuestion" && req.Request.AgentID == "" {
 		s.ensureToolStarted(turn, toolUseID, toolName, req.Request.Input)
 	}
 
 	// Structured user input via AskUserQuestion.
 	if toolName == "AskUserQuestion" {
-		s.handleAskUserQuestion(turn, req)
+		s.handleAskUserQuestion(turn, req, asking)
 		return
 	}
 
@@ -1647,10 +1678,10 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	}
 
 	// Standard tool approval request — never auto-approve to fake a permission mode!
-	s.handleToolApproval(turn, req, toolUseID)
+	s.handleToolApproval(turn, req, toolUseID, asking)
 }
 
-func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage) {
+func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
 	var parsed AskUserQuestionInput
 	_ = json.Unmarshal(req.Request.Input, &parsed)
 
@@ -1724,6 +1755,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
@@ -1734,8 +1766,9 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 		cancelCh:   make(chan struct{}),
 	}
 
+	pending.taskID = asking.task()
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
 		s.mu.Unlock()
 		return
 	}
@@ -1817,7 +1850,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 	}
 }
 
-func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestMessage, toolUseID string) {
+func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *taskAsker) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
 	itemID := domain.NewTurnItemID()
@@ -1835,6 +1868,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 	if reason == "" {
 		reason = strings.TrimSpace(req.Request.Description)
 	}
+	prompt = asking.attribute(prompt)
 
 	options := []domain.ApprovalOption{
 		{Decision: domain.ApprovalAccept, Label: "Allow once"},
@@ -1886,6 +1920,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
@@ -1896,8 +1931,9 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 		cancelCh:   make(chan struct{}),
 	}
 
+	pending.taskID = asking.task()
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
 		s.mu.Unlock()
 		return
 	}
@@ -2207,9 +2243,16 @@ func toolItemEvent(turn *activeTurnState, state activeToolState, status domain.T
 }
 
 func (s *Session) cancelAllPendingRequests(status domain.RuntimeRequestStatus) {
+	s.cancelPendingRequests(status, func(*pendingRequest) bool { return true })
+}
+
+func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, covers func(*pendingRequest) bool) {
 	s.mu.Lock()
 	reqs := make([]*pendingRequest, 0, len(s.pendingReqs))
 	for id, pr := range s.pendingReqs {
+		if !covers(pr) {
+			continue
+		}
 		reqs = append(reqs, pr)
 		delete(s.pendingReqs, id)
 	}

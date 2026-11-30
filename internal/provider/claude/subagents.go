@@ -1,0 +1,177 @@
+package claude
+
+import (
+	"cmp"
+	"fmt"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+const localAgentTask = "local_agent"
+
+type nativeTask struct {
+	turn     *activeTurnState
+	subagent domain.Subagent
+}
+
+type taskAsker struct {
+	taskID     string
+	subagentID domain.NodeID
+	title      string
+	turn       *activeTurnState
+}
+
+func (a *taskAsker) task() string {
+	if a == nil {
+		return ""
+	}
+	return a.taskID
+}
+
+func (a *taskAsker) attribute(prompt string) string {
+	if a == nil {
+		return prompt
+	}
+	return fmt.Sprintf("Subagent %q: %s", a.title, prompt)
+}
+
+func (a *taskAsker) tag(request *domain.RuntimeRequest, item *domain.TurnItem) {
+	if a == nil {
+		return
+	}
+	request.SubagentID = &a.subagentID
+	request.ToolItemID = nil
+	item.SubagentID = &a.subagentID
+}
+
+func (s *Session) askerLocked(taskID string) *taskAsker {
+	task, known := s.tasks[taskID]
+	if !known || !task.subagent.IsRunning() {
+		return nil
+	}
+	return &taskAsker{taskID: taskID, subagentID: task.subagent.ID, title: task.subagent.Title, turn: task.turn}
+}
+
+func (s *Session) outlivesTurnLocked(pending *pendingRequest) bool {
+	return s.askerLocked(pending.taskID) != nil
+}
+
+func (s *Session) hasRunningTaskLocked() bool {
+	for _, task := range s.tasks {
+		if task.subagent.IsRunning() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) handleTask(msg *TaskMessage) {
+	switch msg.Subtype {
+	case "task_started":
+		s.startTask(msg)
+	case "task_progress":
+		s.updateTask(msg.TaskID, func(sub *domain.Subagent) {
+			sub.Progress = cmp.Or(msg.Description, msg.LastToolName)
+		})
+	case "task_updated":
+		if msg.Patch != nil {
+			s.endTask(msg.TaskID, msg.Patch.Status, "")
+		}
+	case "task_notification":
+		s.endTask(msg.TaskID, msg.Status, msg.Summary)
+	}
+}
+
+func (s *Session) startTask(msg *TaskMessage) {
+	if msg.TaskType != localAgentTask || msg.TaskID == "" {
+		return
+	}
+	s.mu.Lock()
+	turn := s.activeTurn
+	if turn != nil && turn.settled.Load() {
+		turn = nil
+	}
+	var parentNode domain.NodeID
+	if parent, nested := s.tasks[msg.ParentTaskID]; nested {
+		turn, parentNode = parent.turn, parent.subagent.ID
+	}
+	if turn == nil {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now().UTC()
+	runID := turn.input.RunID
+	providerThreadID := turn.input.ProviderThread.ID
+	sub := domain.Subagent{
+		ID:                 domain.NewNodeID(),
+		ThreadID:           turn.input.ThreadID,
+		RunID:              &runID,
+		ParentNodeID:       cmp.Or(parentNode, turn.input.RootNodeID),
+		Origin:             domain.SubagentOriginProviderNative,
+		Driver:             domain.DriverClaude,
+		ProviderInstanceID: s.adapter.cfg.InstanceID,
+		ProviderThreadID:   &providerThreadID,
+		NativeTaskRef: &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: msg.TaskID,
+			Strength: domain.NativeRefStrong,
+		},
+		Title:     cmp.Or(msg.Description, msg.SubagentType),
+		Prompt:    msg.Prompt,
+		Status:    domain.SubagentStatusRunning,
+		StartedAt: &now,
+		UpdatedAt: now,
+	}
+	s.tasks[msg.TaskID] = &nativeTask{turn: turn, subagent: sub}
+	s.mu.Unlock()
+	s.emitSubagent(sub)
+}
+
+func (s *Session) endTask(taskID, nativeStatus, result string) {
+	var status domain.SubagentStatus
+	switch nativeStatus {
+	case "completed":
+		status = domain.SubagentStatusCompleted
+	case "failed":
+		status = domain.SubagentStatusFailed
+	case "killed", "stopped":
+		status, result = domain.SubagentStatusCancelled, ""
+	default:
+		return
+	}
+	s.updateTask(taskID, func(sub *domain.Subagent) {
+		now := time.Now().UTC()
+		sub.Status = status
+		sub.Result = cmp.Or(result, sub.Result)
+		sub.CompletedAt = cmp.Or(sub.CompletedAt, &now)
+	})
+	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pending *pendingRequest) bool {
+		return pending.taskID == taskID
+	})
+}
+
+func (s *Session) updateTask(taskID string, apply func(*domain.Subagent)) {
+	s.mu.Lock()
+	task, known := s.tasks[taskID]
+	if !known {
+		s.mu.Unlock()
+		return
+	}
+	apply(&task.subagent)
+	task.subagent.UpdatedAt = time.Now().UTC()
+	sub := task.subagent
+	s.mu.Unlock()
+	s.emitSubagent(sub)
+}
+
+func (s *Session) emitSubagent(sub domain.Subagent) {
+	s.emit(provider.ProviderEvent{
+		Type:             provider.EventSubagentUpdated,
+		ThreadID:         sub.ThreadID,
+		RunID:            sub.RunID,
+		ProviderThreadID: sub.ProviderThreadID,
+		Subagent:         &sub,
+	})
+}

@@ -542,6 +542,7 @@ type RuntimeRequest struct {
 	ThreadID           ThreadID                         `json:"threadId"`
 	RunID              *RunID                           `json:"runId,omitempty"`
 	NodeID             NodeID                           `json:"nodeId"`
+	SubagentID         *NodeID                          `json:"subagentId,omitempty"`
 	ProviderTurnID     *ProviderTurnID                  `json:"providerTurnId,omitempty"`
 	NativeRequestRef   *ProviderRef                     `json:"nativeRequestRef,omitempty"`
 	ToolItemID         *TurnItemID                      `json:"toolItemId,omitempty"`
@@ -734,9 +735,12 @@ type Subagent struct {
 	UpdatedAt          time.Time          `json:"updatedAt"`
 }
 
+func (s Subagent) IsRunning() bool {
+	return s.Status == SubagentStatusPending || s.Status == SubagentStatusRunning || s.Status == SubagentStatusWaiting
+}
+
 func (s Subagent) IsRunningTask() bool {
-	return s.Origin == SubagentOriginAppOwned &&
-		(s.Status == SubagentStatusPending || s.Status == SubagentStatusRunning || s.Status == SubagentStatusWaiting)
+	return s.Origin == SubagentOriginAppOwned && s.IsRunning()
 }
 
 type ProviderFailureClass string

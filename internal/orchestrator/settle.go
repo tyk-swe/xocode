@@ -68,7 +68,7 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 
 	untouched := make(map[domain.NodeID]bool)
 	for _, sub := range proj.Subagents {
-		if sub.Origin == domain.SubagentOriginAppOwned || s.status == domain.RunStatusCompleted {
+		if sub.Origin == domain.SubagentOriginAppOwned || s.status == domain.RunStatusCompleted && sub.IsRunning() {
 			untouched[sub.ID] = true
 		}
 	}
@@ -78,14 +78,11 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 	}
 
 	for _, req := range proj.RuntimeRequests {
-		if req.Status != domain.RuntimeRequestPending || !s.covers(req.RunID) {
+		outlives := req.SubagentID != nil && untouched[*req.SubagentID]
+		if req.Status != domain.RuntimeRequestPending || outlives || !s.covers(req.RunID) {
 			continue
 		}
-		req.Status = domain.RuntimeRequestCancelled
-		req.ResolvedAt = &now
-		req.Reason = s.reason
-		req.ResponseCapability = domain.RuntimeRequestResponseCapability{Type: "not_resumable", Reason: s.reason}
-		if err := change.emit(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
+		if err := cancelRequest(change, req, s.reason); err != nil {
 			return settled, err
 		}
 		settled.requests++
@@ -171,10 +168,7 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 	}
 
 	for _, sub := range proj.Subagents {
-		active := sub.Status == domain.SubagentStatusPending ||
-			sub.Status == domain.SubagentStatusRunning ||
-			sub.Status == domain.SubagentStatusWaiting
-		if !active || untouched[sub.ID] || !s.covers(sub.RunID) {
+		if !sub.IsRunning() || untouched[sub.ID] || !s.covers(sub.RunID) {
 			continue
 		}
 		sub.Status = mapRunToSubagentStatus(s.status)
@@ -187,6 +181,14 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 	}
 
 	return settled, nil
+}
+
+func cancelRequest(change *threadChange, req domain.RuntimeRequest, reason string) error {
+	req.Status = domain.RuntimeRequestCancelled
+	req.ResolvedAt = &change.now
+	req.Reason = reason
+	req.ResponseCapability = domain.RuntimeRequestResponseCapability{Type: "not_resumable", Reason: reason}
+	return change.emit(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID)
 }
 
 func settledItemStatus(item domain.TurnItem, status domain.RunStatus) domain.TurnItemStatus {

@@ -108,6 +108,7 @@ type ThreadShell struct {
 	CheckpointCount        int                           `json:"checkpointCount"`
 	SubagentCount          int                           `json:"subagentCount"`
 	RunningTaskCount       int                           `json:"runningTaskCount,omitempty"`
+	RunningNativeCount     int                           `json:"runningNativeCount,omitempty"`
 	CreatedAt              time.Time                     `json:"createdAt"`
 	UpdatedAt              time.Time                     `json:"updatedAt"`
 	ArchivedAt             *time.Time                    `json:"archivedAt,omitempty"`
@@ -157,6 +158,10 @@ func runFinishedAt(r *Run, fallback time.Time) time.Time {
 	return fallback
 }
 
+func (p ThreadProjection) RunningSubagents() []Subagent {
+	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunning() })
+}
+
 func (p ThreadProjection) RunningTasks() []Subagent {
 	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunningTask() })
 }
@@ -187,7 +192,7 @@ func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
 }
 
 func (p ThreadProjection) AwaitsDelegatedWork() bool {
-	return len(p.RunningTasks()) > 0 || slices.ContainsFunc(p.Runs, func(run Run) bool {
+	return len(p.RunningSubagents()) > 0 || slices.ContainsFunc(p.Runs, func(run Run) bool {
 		pending := IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld
 		return pending && p.reportsTaskResult(run)
 	})
@@ -220,6 +225,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		CheckpointCount:        len(p.Checkpoints),
 		SubagentCount:          len(p.Subagents),
 		RunningTaskCount:       len(p.RunningTasks()),
+		RunningNativeCount:     len(p.RunningSubagents()) - len(p.RunningTasks()),
 		CreatedAt:              p.Thread.CreatedAt,
 		UpdatedAt:              p.UpdatedAt,
 		ArchivedAt:             p.Thread.ArchivedAt,

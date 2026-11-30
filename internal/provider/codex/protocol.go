@@ -433,6 +433,20 @@ type ThreadItem struct {
 	ContentItems     json.RawMessage    `json:"contentItems,omitempty"`
 	Success          *bool              `json:"success,omitempty"`
 	CommandActions   []CommandAction    `json:"commandActions,omitempty"`
+
+	Phase             string                      `json:"phase,omitempty"`
+	Kind              string                      `json:"kind,omitempty"`
+	AgentThreadID     string                      `json:"agentThreadId,omitempty"`
+	AgentPath         string                      `json:"agentPath,omitempty"`
+	Model             string                      `json:"model,omitempty"`
+	Prompt            string                      `json:"prompt,omitempty"`
+	ReceiverThreadIDs []string                    `json:"receiverThreadIds,omitempty"`
+	AgentsStates      map[string]CollabAgentState `json:"agentsStates,omitempty"`
+}
+
+type CollabAgentState struct {
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
 }
 
 type CommandAction struct {

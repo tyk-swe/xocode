@@ -143,7 +143,7 @@ func delegationRank(shell domain.ThreadShell) int {
 func (e *Engine) canAdvance(work pendingWork) bool {
 	return work.effects || slices.ContainsFunc(work.busy, func(shell domain.ThreadShell) bool {
 		_, live := e.sessions.GetByThread(shell.ID)
-		return live && shell.ActiveRunID != nil
+		return live && (shell.ActiveRunID != nil || shell.RunningNativeCount > 0)
 	})
 }
 
