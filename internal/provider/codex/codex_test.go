@@ -75,6 +75,7 @@ func TestHelperProcess(t *testing.T) {
 	initialized := false
 	threadSeq := 0
 	turnSeq := 0
+	threadSandbox := ""
 	loaded := make(map[string]bool)
 	var offered []string
 
@@ -173,6 +174,7 @@ func TestHelperProcess(t *testing.T) {
 			}
 			var p ThreadStartParams
 			_ = json.Unmarshal(msg.Params, &p)
+			threadSandbox = p.Sandbox
 			if strings.EqualFold(p.Model, "default") {
 				sendError(id, -32602, "Default sentinel must never be sent as model")
 				continue
@@ -804,7 +806,10 @@ func TestHelperProcess(t *testing.T) {
 
 			case "inspect_turn_params":
 				nowSec := time.Now().Unix()
-				encoded, _ := json.Marshal(p)
+				encoded, _ := json.Marshal(struct {
+					TurnStartParams
+					ThreadSandbox string `json:"threadSandbox"`
+				}{p, threadSandbox})
 				sendResult(id, map[string]any{
 					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
 				})
@@ -1788,6 +1793,52 @@ func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
 		got2.CollaborationMode.Settings["model"] != "synth-codex-1" ||
 		got2.CollaborationMode.Settings["reasoning_effort"] != "medium" {
 		t.Fatalf("expected default collaborationMode when exiting plan mode: %+v", got2.CollaborationMode)
+	}
+}
+
+func TestApprovedCommandsCanWriteWithoutTrustingTheProject(t *testing.T) {
+	cases := []struct {
+		name          string
+		mode          domain.RuntimeMode
+		interaction   domain.InteractionMode
+		approval      string
+		threadSandbox string
+		turnSandbox   string
+	}{
+		{"supervised", domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault, "untrusted", "read-only", "workspaceWrite"},
+		{"supervised plan", domain.RuntimeModeApprovalRequired, domain.InteractionModePlan, "untrusted", "read-only", "readOnly"},
+		{"full access", domain.RuntimeModeFullAccess, domain.InteractionModeDefault, "never", "danger-full-access", "dangerFullAccess"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: tc.mode, InteractionMode: tc.interaction, Cwd: t.TempDir()}
+			sess, err := newFakeCodexAdapter(t, "inspect_turn_params").OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("EnsureThread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "write it", policy, "synth-codex-1")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			echoed, _, _ := finishCodexTurn(t, sess, domain.ApprovalAccept)
+			var sent struct {
+				TurnStartParams
+				ThreadSandbox string `json:"threadSandbox"`
+			}
+			if err := json.Unmarshal([]byte(echoed), &sent); err != nil {
+				t.Fatalf("unmarshal turn params (%q): %v", echoed, err)
+			}
+			turnPolicy, _ := sent.SandboxPolicy.(map[string]any)
+			if sent.ApprovalPolicy != tc.approval || sent.ThreadSandbox != tc.threadSandbox || turnPolicy["type"] != tc.turnSandbox {
+				t.Fatalf("got approval=%q thread sandbox=%q turn sandbox=%v", sent.ApprovalPolicy, sent.ThreadSandbox, sent.SandboxPolicy)
+			}
+		})
 	}
 }
 

@@ -21,6 +21,7 @@
   - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
   - Allowing a Claude Code request for the session never writes persistent settings, and it cannot leave Plan mode or turn on full access.
   - Confirmation requests from Codex MCP servers show up as approvals. Requests that need typed input are cancelled with a notice.
+  - In `Supervised` mode, Codex asks before every command and file change, and what you approve can write inside the project. Approved commands that run for more than a moment still cannot write outside it or reach the network. Plan mode stays read-only.
   - A provider switch hands the thread history to the new provider with your next prompt, and queued messages move to that provider too. Switching models within one provider keeps its conversation. A slash command is sent on its own, so the history waits for the next regular prompt.
   - If a provider no longer has a conversation, xocode starts a new one and hands it the thread history. Claude Code only reports this after receiving the prompt, so that run fails and your next message carries the history. Other resume errors fail the run and keep the conversation for another try.
 - **Terminal workspace**

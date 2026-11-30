@@ -345,6 +345,13 @@ func codexOptionsFromSelection(opts map[string]any) (effort string, serviceTier 
 	return effort, serviceTier, summary
 }
 
+func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string) string {
+	if approval == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan {
+		return "workspace-write"
+	}
+	return threadSandbox
+}
+
 func codexSandboxPolicyObject(sandbox string) map[string]any {
 	switch sandbox {
 	case "read-only":
@@ -668,7 +675,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		CWD:               cwd,
 		ApprovalPolicy:    approval,
 		ApprovalsReviewer: reviewer,
-		SandboxPolicy:     codexSandboxPolicyObject(sandbox),
+		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox)),
 		Effort:            effort,
 		ServiceTier:       serviceTier,
 		Summary:           summary,
