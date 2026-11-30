@@ -1541,7 +1541,9 @@ func decodePersistedMetadata(run domain.WorkflowRun) (persistedMetadata, error) 
 		return persistedMetadata{}, fmt.Errorf("workflow run %s has no persisted definition", run.ID)
 	}
 	var meta persistedMetadata
-	if err := json.Unmarshal([]byte(run.DefinitionRaw), &meta); err == nil && meta.Definition.Name != "" {
+	decoder := json.NewDecoder(strings.NewReader(run.DefinitionRaw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&meta); err == nil && meta.Definition.Name != "" {
 		return meta, nil
 	}
 	// Fallback: raw YAML definition stored directly.

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -617,6 +619,77 @@ steps:
 	expectedFinal := "final:prep-3:agent2(process prep-3 count=3 choice=yes)"
 	if detail.Steps[3].Output != expectedFinal {
 		t.Fatalf("unexpected finalize output:\n got: %q\nwant: %q", detail.Steps[3].Output, expectedFinal)
+	}
+}
+
+func TestResumePreservesLargeIntegerInputs(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("requires 64-bit workflow integers")
+	}
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, nil)
+	const supplied = "9007199254740993"
+	const defaultValue = "9007199254740995"
+	const legacyFloatDefault = "-9223372036854775808"
+	def, err := workflow.Parse([]byte(`
+name: exact-integers
+inputs:
+  supplied:
+    type: int
+    required: true
+  fallback:
+    type: int
+    default: `+defaultValue+`
+  minimum:
+    type: int
+    default: `+legacyFloatDefault+`.0
+steps:
+  - id: before
+    type: shell
+    cmd: "echo {{.Inputs.supplied}} {{.Inputs.fallback}} {{.Inputs.minimum}}"
+  - id: gate
+    type: ask
+    title: Continue?
+    choices: [continue]
+  - id: after
+    type: shell
+    cmd: "echo {{.Inputs.supplied}} {{.Inputs.fallback}} {{.Inputs.minimum}}"
+`), "exact-integers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), map[string]any{"supplied": supplied}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asks, err := runner.ListOpenAsks(ctx, run.ID)
+	if err != nil || len(asks) != 1 {
+		t.Fatalf("expected one open ask, got %v, err=%v", asks, err)
+	}
+	resuming := workflow.NewRunner(st, nil)
+	if _, err := resuming.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	savedRun, found, err := st.Workflows().GetRun(ctx, run.ID)
+	if err != nil || !found {
+		t.Fatalf("read answered workflow run: found=%v, err=%v", found, err)
+	}
+	savedRun.Inputs["minimum"] = float64(math.MinInt)
+	if err := st.Workflows().UpsertRun(ctx, savedRun); err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := resuming.Resume(ctx, run.ID); err != nil || resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("resume status = %s, err = %v", resumed.Status, err)
+	}
+	detail, found, err := resuming.GetRun(ctx, run.ID)
+	if err != nil || !found || len(detail.Steps) != 3 {
+		t.Fatalf("expected three steps, got %+v, found=%v, err=%v", detail.Steps, found, err)
+	}
+	for _, step := range []domain.WorkflowStep{detail.Steps[0], detail.Steps[2]} {
+		if got := strings.TrimSpace(step.Output); got != supplied+" "+defaultValue+" "+legacyFloatDefault {
+			t.Fatalf("step %s printed %q", step.Name, got)
+		}
 	}
 }
 

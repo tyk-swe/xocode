@@ -487,8 +487,7 @@ func (e *Engine) GetThreadProjection(ctx context.Context, threadID domain.Thread
 	return e.store.Projections().Get(ctx, threadID)
 }
 
-// DiffCheckpoint computes the diff between two checkpoint ordinals on threadID.
-func (e *Engine) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, fromOrdinal, toOrdinal int, opts ...checkpoint.DiffOption) (*checkpoint.DiffResult, error) {
+func (e *Engine) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, full bool, opts ...checkpoint.DiffOption) (*checkpoint.DiffResult, error) {
 	if e.checkpoints == nil {
 		return nil, fmt.Errorf("orchestrator: checkpoints disabled")
 	}
@@ -499,19 +498,46 @@ func (e *Engine) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, f
 	if !ok {
 		return nil, ErrThreadNotFound
 	}
+	target := findCheckpoint(&proj, checkpointID)
+	if target == nil || target.Ref == "" {
+		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, checkpointID)
+	}
+	base := checkpointDiffBase(&proj, target, full)
+	if base == nil {
+		return nil, fmt.Errorf("%w: no diff base for %s", ErrCheckpointNotFound, checkpointID)
+	}
 	cwd, err := e.worker.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return nil, err
 	}
-	fromRef, err := checkpoint.RefName(string(threadID), fromOrdinal)
-	if err != nil {
-		return nil, err
+	return e.checkpoints.DiffRefs(ctx, cwd, string(base.Ref), string(target.Ref), opts...)
+}
+
+func checkpointDiffBase(proj *domain.ThreadProjection, target *domain.Checkpoint, full bool) *domain.Checkpoint {
+	if target.OrdinalWithinScope == 0 {
+		return target
 	}
-	toRef, err := checkpoint.RefName(string(threadID), toOrdinal)
-	if err != nil {
-		return nil, err
+	if !full && target.ParentCheckpointID != nil {
+		parent := findCheckpoint(proj, *target.ParentCheckpointID)
+		if parent != nil && parent.ScopeID == target.ScopeID && parent.Ref != "" &&
+			(parent.Status == domain.CheckpointStatusReady || target.Status == domain.CheckpointStatusStale) {
+			return parent
+		}
 	}
-	return e.checkpoints.DiffRefs(ctx, cwd, fromRef, toRef, opts...)
+	baseOrdinal := func(candidate domain.Checkpoint) int {
+		if candidate.ScopeID != target.ScopeID || candidate.Status != domain.CheckpointStatusReady || candidate.Ref == "" ||
+			candidate.OrdinalWithinScope >= target.OrdinalWithinScope || (full && candidate.OrdinalWithinScope != 0) {
+			return -1
+		}
+		return candidate.OrdinalWithinScope
+	}
+	base := slices.MaxFunc(proj.Checkpoints, func(a, b domain.Checkpoint) int {
+		return cmp.Compare(baseOrdinal(a), baseOrdinal(b))
+	})
+	if baseOrdinal(base) < 0 {
+		return nil
+	}
+	return &base
 }
 
 // DiffThread computes the full-thread diff from baseline to latest checkpoint on threadID.

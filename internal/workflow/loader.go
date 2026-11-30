@@ -458,6 +458,12 @@ func coerceInputValue(name string, t InputType, val any) (any, error) {
 				return nil, fmt.Errorf("input %q expects int, got non-integer number %v", name, v)
 			}
 			return int(v), nil
+		case json.Number:
+			resolved, err := coerceInputValue(name, t, v.String())
+			if err != nil && v.String() == strconv.FormatFloat(float64(math.MinInt), 'f', -1, 64) {
+				return math.MinInt, nil
+			}
+			return resolved, err
 		case string:
 			parsed, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {
@@ -475,17 +481,19 @@ func coerceInputValue(name string, t InputType, val any) (any, error) {
 			}
 			return v, nil
 		case float32:
-			return float64(v), nil
+			return coerceInputValue(name, t, float64(v))
 		case int:
 			return float64(v), nil
 		case int64:
 			return float64(v), nil
+		case json.Number:
+			return coerceInputValue(name, t, v.String())
 		case string:
 			parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil {
 				return nil, fmt.Errorf("input %q expects number, got %q", name, v)
 			}
-			return parsed, nil
+			return coerceInputValue(name, t, parsed)
 		default:
 			return nil, fmt.Errorf("input %q expects number, got %T", name, val)
 		}
