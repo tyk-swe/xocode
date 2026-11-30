@@ -125,6 +125,14 @@ func (CommandPolicy) DecideQueuedRunEdit(
 			Detail:    "queued run edit requires non-empty text or attachments",
 		}
 	}
+	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
+		return CommandDecision{}, &PolicyError{
+			Err:       ErrCommandRejected,
+			CommandID: cmd.CommandID,
+			ThreadID:  proj.Thread.ID,
+			Detail:    err.Error(),
+		}
+	}
 
 	next := CloneProjection(proj)
 	target := findRun(&next, cmd.RunID)

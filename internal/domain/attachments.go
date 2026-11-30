@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 )
@@ -43,6 +44,22 @@ func AttachmentIDs(text string) []string {
 	ids := attachmentIDInText.FindAllString(text, -1)
 	slices.Sort(ids)
 	return slices.Compact(ids)
+}
+
+func CheckAttachmentLimits(attachments []ChatAttachment) error {
+	if len(attachments) > MaxAttachmentsPerMessage {
+		return fmt.Errorf("a message takes at most %d attachments", MaxAttachmentsPerMessage)
+	}
+	imageBytes := int64(0)
+	for _, attachment := range attachments {
+		if attachment.Kind == AttachmentKindImage {
+			imageBytes += attachment.Size
+		}
+	}
+	if imageBytes > MaxImageAttachmentTotalBytes {
+		return fmt.Errorf("images in one message are limited to %d MiB in total", MaxImageAttachmentTotalBytes>>20)
+	}
+	return nil
 }
 
 func AttachmentIDsOf(attachments []ChatAttachment) []string {

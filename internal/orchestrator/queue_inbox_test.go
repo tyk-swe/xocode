@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -285,6 +286,41 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	}, noSteerCaps, now)
 	if !errors.Is(err, ErrCapabilityUnsupported) {
 		t.Fatalf("expected ErrCapabilityUnsupported for non-steering provider, got %v", err)
+	}
+}
+
+func TestQueuedRunEditKeepsTheAttachmentLimits(t *testing.T) {
+	threadID := domain.NewThreadID()
+	runID := domain.NewRunID()
+	messageID := domain.NewMessageID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: threadID},
+		Runs:   []domain.Run{{ID: runID, ThreadID: threadID, Ordinal: 1, Status: domain.RunStatusQueued, UserMessageID: messageID}},
+		Messages: []domain.ConversationMessage{
+			{ID: messageID, ThreadID: threadID, RunID: &runID, Role: domain.MessageRoleUser, Text: "look at these"},
+		},
+	}
+	edit := func(count int, attachment domain.ChatAttachment) error {
+		_, err := CommandPolicy{}.DecideQueuedRunEdit(proj, domain.QueuedRunEditCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdQueuedRunEdit},
+			RunID:       runID,
+			Text:        "look at these",
+			Attachments: slices.Repeat([]domain.ChatAttachment{attachment}, count),
+		}, time.Now().UTC())
+		return err
+	}
+	image := domain.ChatAttachment{Kind: domain.AttachmentKindImage, Size: domain.MaxImageAttachmentBytes}
+	file := domain.ChatAttachment{Kind: domain.AttachmentKindFile, Size: 1}
+	images := domain.MaxImageAttachmentTotalBytes / domain.MaxImageAttachmentBytes
+
+	if err := edit(images, image); err != nil {
+		t.Fatalf("expected images up to the total limit to be accepted, got %v", err)
+	}
+	if err := edit(images+1, image); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("expected images over the total limit to be rejected, got %v", err)
+	}
+	if err := edit(domain.MaxAttachmentsPerMessage+1, file); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("expected too many attachments to be rejected, got %v", err)
 	}
 }
 

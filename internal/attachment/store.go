@@ -35,16 +35,12 @@ func (s Store) Import(paths []string) ([]domain.ChatAttachment, error) {
 		return nil, fmt.Errorf("%w: a message takes at most %d attachments", ErrRejected, domain.MaxAttachmentsPerMessage)
 	}
 	var imported []domain.ChatAttachment
-	imageBytes := int64(0)
 	for _, path := range paths {
 		attachment, err := s.importFile(path)
 		if err == nil {
 			imported = append(imported, attachment)
-			if attachment.Kind == domain.AttachmentKindImage {
-				imageBytes += attachment.Size
-			}
-			if imageBytes > domain.MaxImageAttachmentTotalBytes {
-				err = fmt.Errorf("%w: images in one message are limited to %d MiB in total", ErrRejected, domain.MaxImageAttachmentTotalBytes>>20)
+			if exceeded := domain.CheckAttachmentLimits(imported); exceeded != nil {
+				err = fmt.Errorf("%w: %w", ErrRejected, exceeded)
 			}
 		}
 		if err != nil {
