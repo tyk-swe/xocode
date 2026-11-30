@@ -660,8 +660,11 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 	if run == nil {
 		run = CommandPolicy{}.ActiveRun(&proj)
 	}
-	if run == nil || domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+	if run == nil {
 		return nil
+	}
+	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+		return w.handleProviderSubagentsStop(ctx, eff)
 	}
 	handle, live := w.engine.sessions.GetByThread(eff.ThreadID)
 	if !live {

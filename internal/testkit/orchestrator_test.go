@@ -3515,6 +3515,37 @@ func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
 	}
 }
 
+func TestScenario7_InterruptingAFinishedTurnStopsItsNativeSubagents(t *testing.T) {
+	h := NewScenarioHarness(t)
+	n := runWithNativeSubagents(h, h.Mock)
+	sub := n.start("explore")
+	loseEffects(t, h, domain.EffectCheckpointCapture)
+	h.Send(n.threadID, "wrap up", steer)
+	h.WaitFor(n.threadID, "the turn waits for its checkpoint", func(p domain.ThreadProjection) bool {
+		return runByID(p, n.runID).Status == domain.RunStatusWaiting
+	})
+	requestID := n.ask(sub)
+
+	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID}, RunID: n.runID,
+	}); err != nil {
+		t.Fatalf("interrupt the run: %v", err)
+	}
+	waitForSettledEffects(t, h, n.threadID)
+
+	if calls := h.Mock.InterruptCalls(); len(calls) != 1 {
+		t.Fatalf("the provider should be told to stop the thread's subagents, got %+v", calls)
+	}
+	proj := n.projection()
+	if status, node, item := subagentStates(proj, sub.ID); status != domain.SubagentStatusCancelled ||
+		node != domain.NodeStatusCancelled || item != domain.TurnItemStatusCancelled {
+		t.Fatalf("the stopped subagent should be cancelled: %s %s %s", status, node, item)
+	}
+	if got := requestStatus(proj, requestID); got != domain.RuntimeRequestCancelled {
+		t.Fatalf("a stopped subagent's question should be withdrawn, request is %q", got)
+	}
+}
+
 func TestScenario7_StoppingAnIdleThreadStopsItsNativeSubagents(t *testing.T) {
 	h := NewScenarioHarness(t)
 	n := runWithNativeSubagents(h, h.Mock)
