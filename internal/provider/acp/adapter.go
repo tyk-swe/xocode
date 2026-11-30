@@ -1349,7 +1349,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	domainReq.Status = resolvedStatus
 	domainReq.ResolvedAt = &resolvedAt
 	if acpResp.Outcome.Outcome == "selected" {
-		dec := domain.ApprovalDecision(acpResp.Outcome.OptionID)
+		dec := optionDecision(pending.optIDs[acpResp.Outcome.OptionID])
 		domainReq.Decision = &dec
 	} else {
 		dec := domain.ApprovalCancel
@@ -1846,19 +1846,8 @@ func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, m
 
 	for _, o := range native {
 		optByID[o.OptionID] = o
-		var dec domain.ApprovalDecision
-		switch o.Kind {
-		case PermissionAllowOnce:
-			dec = domain.ApprovalAccept
-		case PermissionAllowAlways:
-			dec = domain.ApprovalAcceptAlways
-		case PermissionRejectOnce, PermissionRejectAlways:
-			dec = domain.ApprovalDecline
-			hasDecline = true
-		default:
-			// Pass unknown native option IDs directly as the decision value.
-			dec = domain.ApprovalDecision(o.OptionID)
-		}
+		dec := optionDecision(o)
+		hasDecline = hasDecline || o.Kind == PermissionRejectOnce || o.Kind == PermissionRejectAlways
 		if _, exists := decToOpt[dec]; !exists {
 			decToOpt[dec] = o.OptionID
 		}
@@ -1880,6 +1869,19 @@ func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, m
 		})
 	}
 	return opts, decToOpt, optByID
+}
+
+func optionDecision(option PermissionOption) domain.ApprovalDecision {
+	switch option.Kind {
+	case PermissionAllowOnce:
+		return domain.ApprovalAccept
+	case PermissionAllowAlways:
+		return domain.ApprovalAcceptAlways
+	case PermissionRejectOnce, PermissionRejectAlways:
+		return domain.ApprovalDecline
+	default:
+		return domain.ApprovalDecision(option.OptionID)
+	}
 }
 
 func mapApprovalInputToACPResponse(pending *pendingPermission, input provider.RespondToRequestInput) RequestPermissionResponse {

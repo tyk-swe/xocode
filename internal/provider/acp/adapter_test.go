@@ -365,6 +365,15 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	}
 }
 
+func resolvedDecision(events []provider.ProviderEvent) domain.ApprovalDecision {
+	for _, ev := range events {
+		if request := ev.RuntimeRequest; request != nil && request.Status == domain.RuntimeRequestResolved && request.Decision != nil {
+			return *request.Decision
+		}
+	}
+	return ""
+}
+
 func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -431,6 +440,9 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	if !strings.Contains(text.String(), "approved:native_allow_once_42") {
 		t.Fatalf("expected native optionId passed through unchanged, got %q", text.String())
 	}
+	if got := resolvedDecision(afterApprove); got != domain.ApprovalAccept {
+		t.Fatalf("an approved request was recorded as %q", got)
+	}
 
 	// 2. Decline when agent offers only allow options -> must always offer Decline and send cancelled!
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_no_reject")); err != nil {
@@ -490,9 +502,13 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 		t.Fatalf("RespondToRuntimeRequest(for session): %v", err)
 	}
 	var sessionText strings.Builder
-	for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	afterSessionGrant := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
 		return ev.Type == provider.EventTurnTerminal
-	}) {
+	})
+	if got := resolvedDecision(afterSessionGrant); got != domain.ApprovalAccept {
+		t.Fatalf("a one-time grant was recorded as %q", got)
+	}
+	for _, ev := range afterSessionGrant {
 		if ev.Type == provider.EventTextDelta {
 			sessionText.WriteString(ev.Delta)
 		}
