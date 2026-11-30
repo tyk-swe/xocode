@@ -1579,6 +1579,18 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	if printed := stdout.String(); !strings.Contains(printed, "The parent used the findings.") {
 		t.Fatalf("the waiting command should print the answer to the task report, got %q", printed)
 	}
+	task := showThread(t, homeDir, adapters, threadID).Subagents[0]
+	shown, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID)
+	if err != nil {
+		t.Fatalf("thread show: %v", err)
+	}
+	for _, want := range []string{"find the cause", "completed", string(*task.ChildThreadID), "The child found it."} {
+		_, subagents, _ := strings.Cut(shown, "Subagents (1):")
+		listed, _, _ := strings.Cut(subagents, "\n\n")
+		if !strings.Contains(listed, want) {
+			t.Fatalf("thread show should list the subagent with %q, got:\n%s", want, shown)
+		}
+	}
 
 	if err := agent.Close(); err != nil {
 		t.Fatalf("close the agent connection: %v", err)

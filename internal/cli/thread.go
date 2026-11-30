@@ -522,6 +522,19 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				}
 			}
 
+			if len(proj.Subagents) > 0 {
+				fmt.Fprintf(out, "\nSubagents (%d):\n", len(proj.Subagents))
+				for _, sub := range proj.Subagents {
+					fmt.Fprintf(out, "  %s [%s] title=%q prompt=%q\n", sub.ID, sub.Status, truncateText(sub.Title, 80), truncateText(sub.Prompt, 80))
+					if sub.ChildThreadID != nil {
+						fmt.Fprintf(out, "    thread=%s\n", *sub.ChildThreadID)
+					}
+					if sub.Result != "" {
+						fmt.Fprintf(out, "    result=%q\n", truncateText(sub.Result, 80))
+					}
+				}
+			}
+
 			if len(proj.RuntimeRequests) > 0 {
 				fmt.Fprintf(out, "\nRuntime Requests (%d):\n", len(proj.RuntimeRequests))
 				for _, req := range proj.RuntimeRequests {
