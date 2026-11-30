@@ -2999,6 +2999,48 @@ func TestClosingASessionLetsClaudeStopItsBackgroundCommands(t *testing.T) {
 	}
 }
 
+func TestClaudeIsToldToStopWhenXocodeIsKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only linux can signal a child when its parent dies")
+	}
+	if dir := os.Getenv("XOCODE_FAKE_PARENT_DIR"); dir != "" {
+		sess, input := startBackgroundAgentTurn(t, "lingering", "XOCODE_FAKE_GATE="+filepath.Join(dir, "stopped"))
+		followTurn(t, sess, input.RunID, false)
+		if err := os.WriteFile(filepath.Join(dir, "running"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	dir := t.TempDir()
+	awaitFile := func(name string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Claude was never reported as %s", name)
+			}
+		}
+	}
+	xocode := exec.Command(os.Args[0], "-test.run=^TestClaudeIsToldToStopWhenXocodeIsKilled$")
+	xocode.Env = append(os.Environ(), "XOCODE_FAKE_PARENT_DIR="+dir, "TMPDIR="+dir)
+	if err := xocode.Start(); err != nil {
+		t.Fatalf("start the parent process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = xocode.Process.Kill()
+		_ = xocode.Wait()
+	})
+	awaitFile("running")
+	if err := xocode.Process.Kill(); err != nil {
+		t.Fatalf("kill the parent process: %v", err)
+	}
+	awaitFile("stopped")
+}
+
 func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
 	for _, mode := range []string{"interrupt_queued", "interrupt_streaming"} {
 		t.Run(mode, func(t *testing.T) {

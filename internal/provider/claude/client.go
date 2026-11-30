@@ -87,7 +87,8 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 		return nil, fmt.Errorf("claude stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	wait, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("spawn claude (%s): %w", binary, err)
 	}
 
@@ -122,8 +123,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	}()
 	go func() {
 		wg.Wait()
-		waitErr := c.cmd.Wait()
-		c.finish(waitErr)
+		c.finish(wait())
 	}()
 
 	return c, nil
