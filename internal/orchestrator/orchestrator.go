@@ -1,10 +1,12 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,14 +21,19 @@ import (
 
 // EngineConfig configures an embedded Orchestrator V2 Engine.
 type EngineConfig struct {
-	Store              *store.Store
-	Registry           *provider.Registry
-	Checkpoints        *checkpoint.Store
-	WorkerCount        int
-	WorkerPollInterval time.Duration
-	DisableCheckpoints bool
-	MaxHandoffChars    int
-	Clock              func() time.Time
+	Store                *store.Store
+	Registry             *provider.Registry
+	Checkpoints          *checkpoint.Store
+	WorkerCount          int
+	WorkerPollInterval   time.Duration
+	DisableCheckpoints   bool
+	MaxHandoffChars      int
+	Clock                func() time.Time
+	StallTimeout         time.Duration
+	ProviderSetupTimeout time.Duration
+	InterruptTimeout     time.Duration
+	Attachments          AttachmentRemover
+	Tools                ToolGateway
 }
 
 // AddProjectInput configures registering a local project workspace.
@@ -35,7 +42,6 @@ type AddProjectInput struct {
 	Title                 string
 	WorkspaceRoot         string
 	DefaultModelSelection *domain.ModelSelection
-	DefaultRuntimeMode    domain.RuntimeMode
 	DefaultUseWorktree    bool
 }
 
@@ -98,15 +104,6 @@ type SwitchProviderResult struct {
 	Duplicate bool
 }
 
-// SpawnSubagentResult returns the receipt, subagent ID, and child thread ID.
-type SpawnSubagentResult struct {
-	Receipt       domain.CommandReceipt
-	SubagentID    domain.NodeID
-	ChildThreadID domain.ThreadID
-	ChildRunID    domain.RunID
-	Duplicate     bool
-}
-
 // RollbackOption customizes RollbackToCheckpoint.
 type RollbackOption func(*rollbackOptions)
 
@@ -138,6 +135,14 @@ type Engine struct {
 	sessions           *SessionManager
 	worker             *EffectWorker
 	clock              func() time.Time
+	stallTimeout       time.Duration
+	setupTimeout       time.Duration
+	interruptTimeout   time.Duration
+	attachments        AttachmentRemover
+	tools              ToolGateway
+
+	health context.Context
+	fail   context.CancelCauseFunc
 
 	locksMu     sync.Mutex
 	threadLocks map[domain.ThreadID]*sync.Mutex
@@ -145,6 +150,7 @@ type Engine struct {
 	lifecycleMu sync.RWMutex
 	ctx         context.Context
 	cancel      context.CancelFunc
+	recoveredAt time.Time
 	started     bool
 	closed      bool
 	bgWG        sync.WaitGroup
@@ -173,7 +179,10 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	health, fail := context.WithCancelCause(context.Background())
 	e := &Engine{
+		health:             health,
+		fail:               fail,
 		store:              cfg.Store,
 		registry:           cfg.Registry,
 		checkpoints:        cpStore,
@@ -181,6 +190,11 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		maxHandoffChars:    maxHandoff,
 		sink:               NewEventSink(cfg.Store),
 		clock:              clock,
+		stallTimeout:       cmp.Or(cfg.StallTimeout, defaultStallTimeout),
+		setupTimeout:       cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout),
+		interruptTimeout:   cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout),
+		attachments:        cfg.Attachments,
+		tools:              cfg.Tools,
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -220,6 +234,7 @@ func (e *Engine) Start(ctx context.Context) (RecoverySummary, error) {
 	if err != nil {
 		return summary, err
 	}
+	e.recoveredAt = e.now()
 	e.worker.Start(engineCtx)
 	return summary, nil
 }
@@ -264,6 +279,10 @@ func (e *Engine) SubscribeAll() *Subscription {
 	return e.sink.SubscribeAll()
 }
 
+func (e *Engine) recordPersistenceFailure(err error) {
+	e.fail(fmt.Errorf("%w: %w", ErrPersistence, err))
+}
+
 // WaitForRun blocks until runID on threadID reaches a terminal status (including waiting for
 // decoupled post-turn checkpoint capture to complete) or ctx is cancelled.
 func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.Run, error) {
@@ -283,6 +302,8 @@ func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID
 		select {
 		case <-ctx.Done():
 			return domain.Run{}, ctx.Err()
+		case <-e.health.Done():
+			return domain.Run{}, context.Cause(e.health)
 		case live, ok := <-sub.Events():
 			if !ok {
 				return domain.Run{}, ErrEngineClosed
@@ -324,6 +345,8 @@ func (e *Engine) WaitForCondition(
 		select {
 		case <-ctx.Done():
 			return domain.ThreadProjection{}, ctx.Err()
+		case <-e.health.Done():
+			return domain.ThreadProjection{}, context.Cause(e.health)
 		case live, ok := <-sub.Events():
 			if !ok {
 				return domain.ThreadProjection{}, ErrEngineClosed
@@ -413,17 +436,11 @@ func (e *Engine) AddProject(ctx context.Context, input AddProjectInput) (domain.
 	if title == "" {
 		title = filepath.Base(root)
 	}
-	runtimeMode := input.DefaultRuntimeMode
-	if runtimeMode == "" {
-		runtimeMode = domain.DefaultRuntimeMode
-	}
-
 	proj := domain.Project{
 		ID:                    id,
 		Title:                 title,
 		WorkspaceRoot:         root,
 		DefaultModelSelection: input.DefaultModelSelection,
-		DefaultRuntimeMode:    runtimeMode,
 		DefaultUseWorktree:    input.DefaultUseWorktree,
 		CreatedAt:             now,
 		UpdatedAt:             now,
@@ -633,6 +650,9 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{CommandID: c.CommandID, ThreadID: c.ThreadID, ModelSelection: &ms})
 	case domain.ThreadStopCommand:
 		return e.StopThread(ctx, c)
+	case domain.ThreadMergeBackCommand:
+		res, err := e.MergeBackThread(ctx, c)
+		return res.Receipt, err
 	case domain.ThreadForkCommand:
 		res, err := e.ForkThread(ctx, c)
 		return res.Receipt, err
@@ -650,6 +670,12 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.EditQueuedRun(ctx, c)
 	case domain.QueuedRunPromoteToSteerCommand:
 		return e.PromoteQueuedRunToSteer(ctx, c)
+	case domain.QueueResumeCommand:
+		return e.ResumeQueue(ctx, c)
+	case domain.QueuedRunStartCommand:
+		return e.StartQueuedRun(ctx, c)
+	case domain.QueuedRunReorderCommand:
+		return e.ReorderQueuedRun(ctx, c)
 	case domain.RuntimeRequestRespondCommand:
 		return e.RespondRuntimeRequest(ctx, c)
 	case domain.CheckpointRollbackCommand:
@@ -664,7 +690,7 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		res, err := e.SpawnSubagent(ctx, c)
 		return res.Receipt, err
 	case domain.DelegatedTaskCompleteCommand:
-		return e.handleDelegatedTaskComplete(ctx, c)
+		return e.completeDelegatedTask(ctx, c)
 	case domain.SubagentStopCommand:
 		return e.StopSubagent(ctx, c)
 	case domain.ProviderSessionDetachCommand:
@@ -720,11 +746,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 
 	runtimeMode := input.RuntimeMode
 	if runtimeMode == "" {
-		if project.DefaultRuntimeMode != "" {
-			runtimeMode = project.DefaultRuntimeMode
-		} else {
-			runtimeMode = domain.DefaultRuntimeMode
-		}
+		runtimeMode = domain.DefaultRuntimeMode
 	}
 	if err := e.policy.ValidateRuntimeMode(runtimeMode, modelSel.InstanceID, caps); err != nil {
 		return domain.ThreadProjection{}, err
@@ -744,35 +766,9 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 	}
 
 	// Provision Git worktree outside the command lock and DB TX (V2 Invariant #1).
-	branch := input.Branch
-	worktreePath := input.WorktreePath
-	if input.CreateWorktree {
-		if branch == "" {
-			branch = fmt.Sprintf("xocode/%s", threadID)
-		}
-		if worktreePath == "" {
-			worktreePath = filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID))
-		}
-		wtInfo, err := checkpoint.CreateWorktree(ctx, project.WorkspaceRoot, input.BaseBranch, branch, worktreePath)
-		if err != nil {
-			return domain.ThreadProjection{}, fmt.Errorf("create thread worktree: %w", err)
-		}
-		worktreePath = wtInfo.Path
-		if wtInfo.Branch != "" {
-			branch = wtInfo.Branch
-		}
-	}
-
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	// Re-check receipt under lock.
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+	workspace, err := provisionThreadWorkspace(ctx, project, threadID, input)
+	if err != nil {
 		return domain.ThreadProjection{}, err
-	} else if found {
-		if proj, ok, err := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
-			return proj, nil
-		}
 	}
 
 	now := e.now()
@@ -804,8 +800,8 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		ModelSelection:     modelSel,
 		RuntimeMode:        runtimeMode,
 		InteractionMode:    interactionMode,
-		Branch:             branch,
-		WorktreePath:       worktreePath,
+		Branch:             workspace.branch,
+		WorktreePath:       workspace.worktreePath,
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -815,22 +811,48 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		UpdatedAt:          now,
 	}
 
+	proj, duplicate, err := e.commitThreadCreation(ctx, cmdID, thread, input.InitialMessage)
+	if err != nil || duplicate {
+		return proj, errors.Join(err, workspace.discard(ctx))
+	}
+	return proj, nil
+}
+
+func (e *Engine) commitThreadCreation(
+	ctx context.Context,
+	cmdID domain.CommandID,
+	thread domain.AppThread,
+	initial *domain.InitialMessageInput,
+) (domain.ThreadProjection, bool, error) {
+	unlock := e.lockThread(thread.ID)
+	defer unlock()
+
+	// Re-check receipt under lock.
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+		return domain.ThreadProjection{}, false, err
+	} else if found {
+		if proj, ok, err := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
+			return proj, true, nil
+		}
+	}
+
+	now := thread.CreatedAt
 	var proj domain.ThreadProjection
 	var events []domain.DomainEvent
 	var effects []domain.PendingOutboxEffect
 
-	ev, err := domain.NewDomainEvent(domain.EventThreadCreated, threadID, thread, now)
+	ev, err := domain.NewDomainEvent(domain.EventThreadCreated, thread.ID, thread, now)
 	if err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
 	if err := ApplyEvent(&proj, ev); err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
 	events = append(events, ev)
 
 	// Optional initial message starts Run 1 immediately via outbox.
-	if input.InitialMessage != nil && strings.TrimSpace(input.InitialMessage.Text) != "" {
-		msgID := input.InitialMessage.MessageID
+	if initial != nil && (strings.TrimSpace(initial.Text) != "" || len(initial.Attachments) > 0) {
+		msgID := initial.MessageID
 		if msgID == "" {
 			msgID = domain.NewMessageID()
 		}
@@ -838,17 +860,17 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 			&proj,
 			cmdID,
 			msgID,
-			input.InitialMessage.Text,
-			input.InitialMessage.Attachments,
-			modelSel,
-			createdBy,
-			creationSource,
+			initial.Text,
+			initial.Attachments,
+			thread.ModelSelection,
+			thread.CreatedBy,
+			thread.CreationSource,
 			nil,
 			false,
 			now,
 		)
 		if err != nil {
-			return domain.ThreadProjection{}, err
+			return domain.ThreadProjection{}, false, err
 		}
 		events = append(events, initEvents...)
 		effects = append(effects, initEffects...)
@@ -857,7 +879,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 	receipt := domain.CommandReceipt{
 		CommandID:     cmdID,
 		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(threadID),
+		AggregateID:   string(thread.ID),
 		CommandType:   domain.CmdThreadCreate,
 		AcceptedAt:    now,
 		Status:        domain.ReceiptAccepted,
@@ -871,9 +893,9 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		Effects:     effects,
 	})
 	if err != nil {
-		return domain.ThreadProjection{}, err
+		return domain.ThreadProjection{}, false, err
 	}
-	return proj, nil
+	return proj, false, nil
 }
 
 // UpdateThread updates thread metadata (title, branch, worktreePath).
@@ -955,12 +977,23 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
+	}
+	if busy := busyReason(&proj); busy != "" {
+		return domain.CommandReceipt{}, &PolicyError{
+			Err:       ErrActiveRunInProgress,
+			CommandID: cmd.CommandID,
+			ThreadID:  cmd.ThreadID,
+			Detail:    "cannot archive the thread while " + busy,
+		}
+	}
 	now := e.now()
-	ev, err := domain.NewDomainEvent(domain.EventThreadArchived, cmd.ThreadID, ThreadArchivedPayload{ArchivedAt: now}, now)
-	if err != nil {
+	change := &threadChange{proj: &proj, now: now}
+	if err := cancelQueuedRuns(change, cmd.CommandID, everyRun); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	if err := ApplyEvent(&proj, ev); err != nil {
+	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: now}, nil, nil); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	receipt := domain.CommandReceipt{
@@ -974,8 +1007,14 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{ev},
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
+		Effects: []domain.PendingOutboxEffect{{
+			ID:        domain.NewEffectID(),
+			CommandID: cmd.CommandID,
+			ThreadID:  cmd.ThreadID,
+			Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach},
+		}},
 	})
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -1003,6 +1042,9 @@ func (e *Engine) UnarchiveThread(ctx context.Context, cmd domain.ThreadUnarchive
 	}
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
+	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
 	}
 	now := e.now()
 	ev, err := domain.NewDomainEvent(domain.EventThreadUnarchived, cmd.ThreadID, map[string]any{}, now)
@@ -1054,16 +1096,27 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 	if !ok {
 		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadDeleted
+	}
 	if cmd.OnlyIfUnused && len(proj.Runs) > 0 {
 		return domain.CommandReceipt{}, fmt.Errorf("%w: thread has runs", ErrCommandRejected)
 	}
 
 	now := e.now()
-	ev, err := domain.NewDomainEvent(domain.EventThreadDeleted, cmd.ThreadID, ThreadDeletedPayload{DeletedAt: now}, now)
-	if err != nil {
+	change := &threadChange{proj: &proj, now: now}
+	if err := cancelQueuedRuns(change, cmd.CommandID, everyRun); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	if err := ApplyEvent(&proj, ev); err != nil {
+	for _, run := range proj.Runs {
+		if !domain.IsRunActive(run.Status) {
+			continue
+		}
+		if err := settleRun(change, run.ID, runOutcome{status: domain.RunStatusInterrupted, reason: "Thread deleted"}); err != nil {
+			return domain.CommandReceipt{}, err
+		}
+	}
+	if err := change.emit(domain.EventThreadDeleted, ThreadDeletedPayload{DeletedAt: now}, nil, nil); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 
@@ -1118,7 +1171,7 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{ev},
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 		Effects:     effects,
 	})
@@ -1259,8 +1312,8 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		runtimeMode = domain.DefaultRuntimeMode
 	}
 	interactionMode := srcProj.Thread.InteractionMode
-	if !targetAdapter.Capabilities().SupportsInteractionMode(interactionMode) {
-		interactionMode = domain.DefaultInteractionMode
+	if err := e.policy.ValidateInteractionMode(interactionMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
+		return ForkThreadResult{}, err
 	}
 
 	forkOrigin := &domain.ThreadForkOrigin{
@@ -1336,69 +1389,23 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 	}
 	events = append(events, evCreated)
 
+	history := resolution.Handoff
+	transfer.Status = domain.ContextTransferResolvedPortable
+	transfer.Resolution = &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)}
 	if resolution.Strategy == handoff.StrategyNativeFork {
 		transfer.Status = domain.ContextTransferResolvedNative
-		transfer.Resolution = &domain.ContextTransferResolution{
-			Strategy:          string(handoff.StrategyNativeFork),
-			ProviderThreadRef: srcPoint.ProviderThreadRef,
-		}
-	} else {
-		transfer.Status = domain.ContextTransferResolvedPortable
-		if resolution.Handoff != nil {
-			h := *resolution.Handoff
-			h.ThreadID = cmd.TargetThreadID
-			xid := transfer.ID
-			h.TransferID = &xid
-			hid := h.ID
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy:         string(handoff.StrategyPortableContext),
-				ContextHandoffID: &hid,
-			}
-			resolution.Handoff = &h
-
-			evHandoff, err := domain.NewDomainEvent(domain.EventContextHandoffUpdated, cmd.TargetThreadID, h, now)
-			if err != nil {
-				return ForkThreadResult{}, err
-			}
-			if err := ApplyEvent(&targetProj, evHandoff); err != nil {
-				return ForkThreadResult{}, err
-			}
-			events = append(events, evHandoff)
-
-			handoffItem := domain.TurnItem{
-				ID:               domain.NewTurnItemID(),
-				Type:             domain.TurnItemHandoff,
-				ThreadID:         cmd.TargetThreadID,
-				Status:           domain.TurnItemStatusCompleted,
-				ContextHandoffID: &hid,
-				HandoffStrategy:  h.Strategy,
-				Summary:          h.SummaryText,
-				ForkSource:       forkOrigin,
-				UpdatedAt:        now,
-			}
-			evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.TargetThreadID, TurnItemUpdatedPayload{Item: handoffItem}, now)
-			if err != nil {
-				return ForkThreadResult{}, err
-			}
-			if err := ApplyEvent(&targetProj, evItem); err != nil {
-				return ForkThreadResult{}, err
-			}
-			events = append(events, evItem)
-		} else {
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy: string(handoff.StrategyPortableContext),
-			}
-		}
+		transfer.Resolution.ProviderThreadRef = srcPoint.ProviderThreadRef
+		history = handoff.BuildHandoffThroughRun(&srcProj, srcPoint.RunID, handoff.EffectiveBudget(e.maxHandoffChars, targetAdapter.Capabilities()))
 	}
-
-	evXfr, err := domain.NewDomainEvent(domain.EventContextTransferCreated, cmd.TargetThreadID, transfer, now)
+	change := &threadChange{proj: &targetProj, now: now, events: events}
+	appended, stored, err := appendTransfer(change, transfer, *history, forkOrigin)
 	if err != nil {
 		return ForkThreadResult{}, err
 	}
-	if err := ApplyEvent(&targetProj, evXfr); err != nil {
-		return ForkThreadResult{}, err
+	transfer, events = appended, change.events
+	if resolution.Handoff != nil {
+		resolution.Handoff = &stored
 	}
-	events = append(events, evXfr)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,
@@ -1471,38 +1478,30 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 	if err := e.policy.ValidateRuntimeMode(proj.Thread.RuntimeMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
 		return SwitchProviderResult{}, err
 	}
-
-	srcPT := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
-	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
-		SourceProjection:     &proj,
-		SourceDriver:         sourceAdapter.Driver(),
-		SourceInstanceID:     sourceAdapter.InstanceID(),
-		TargetDriver:         targetAdapter.Driver(),
-		TargetInstanceID:     targetAdapter.InstanceID(),
-		TargetCapabilities:   targetAdapter.Capabilities(),
-		SourceProviderThread: srcPT,
-		MaxChars:             e.maxHandoffChars,
-	})
-
-	now := e.now()
-	var events []domain.DomainEvent
-	var effects []domain.PendingOutboxEffect
-
-	evSwitch, err := domain.NewDomainEvent(domain.EventThreadProviderSwitched, cmd.ThreadID, ThreadProviderSwitchedPayload{
-		ProviderInstanceID: cmd.ModelSelection.InstanceID,
-		ModelSelection:     cmd.ModelSelection,
-		ClearActiveThread:  resolution.Strategy == handoff.StrategyPortableContext,
-	}, now)
-	if err != nil {
+	if err := e.policy.ValidateInteractionMode(proj.Thread.InteractionMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
 		return SwitchProviderResult{}, err
 	}
-	if err := ApplyEvent(&proj, evSwitch); err != nil {
-		return SwitchProviderResult{}, err
-	}
-	events = append(events, evSwitch)
 
 	srcInst := sourceAdapter.InstanceID()
 	tgtInst := targetAdapter.InstanceID()
+	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
+		SourceProjection:   &proj,
+		SourceInstanceID:   srcInst,
+		TargetInstanceID:   tgtInst,
+		TargetCapabilities: targetAdapter.Capabilities(),
+		MaxChars:           e.maxHandoffChars,
+	})
+
+	now := e.now()
+	change := &threadChange{proj: &proj, now: now}
+	if err := change.emit(domain.EventThreadProviderSwitched, ThreadProviderSwitchedPayload{
+		ProviderInstanceID: tgtInst,
+		ModelSelection:     cmd.ModelSelection,
+		ClearActiveThread:  resolution.Strategy == handoff.StrategyPortableContext,
+	}, nil, nil); err != nil {
+		return SwitchProviderResult{}, err
+	}
+
 	transfer := domain.ContextTransfer{
 		ID:                       domain.NewContextTransferID(),
 		Type:                     domain.ContextTransferProviderHandoff,
@@ -1511,69 +1510,31 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 		SourcePoint:              domain.ContextSourcePoint{ThreadID: cmd.ThreadID},
 		SourceProviderInstanceID: &srcInst,
 		TargetProviderInstanceID: &tgtInst,
+		Resolution:               &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)},
 		CreatedBy:                domain.ActorUser,
 		CreatedAt:                now,
 		UpdatedAt:                now,
 	}
-
-	if resolution.Strategy == handoff.StrategyNativeFork {
-		transfer.Status = domain.ContextTransferResolvedNative
-		transfer.Resolution = &domain.ContextTransferResolution{Strategy: string(handoff.StrategyNativeFork)}
+	if resolution.Handoff == nil {
+		transfer.Status = domain.ContextTransferConsumed
+		transfer.ConsumedAt = &now
+		if err := change.emit(domain.EventContextTransferCreated, transfer, nil, nil); err != nil {
+			return SwitchProviderResult{}, err
+		}
 	} else {
 		transfer.Status = domain.ContextTransferResolvedPortable
-		if resolution.Handoff != nil {
-			h := *resolution.Handoff
-			h.ThreadID = cmd.ThreadID
-			xid := transfer.ID
-			h.TransferID = &xid
-			hid := h.ID
-			transfer.Resolution = &domain.ContextTransferResolution{
-				Strategy:         string(handoff.StrategyPortableContext),
-				ContextHandoffID: &hid,
-			}
-			resolution.Handoff = &h
-
-			evHandoff, err := domain.NewDomainEvent(domain.EventContextHandoffUpdated, cmd.ThreadID, h, now)
-			if err != nil {
-				return SwitchProviderResult{}, err
-			}
-			if err := ApplyEvent(&proj, evHandoff); err != nil {
-				return SwitchProviderResult{}, err
-			}
-			events = append(events, evHandoff)
-
-			handoffItem := domain.TurnItem{
-				ID:               domain.NewTurnItemID(),
-				Type:             domain.TurnItemHandoff,
-				ThreadID:         cmd.ThreadID,
-				Status:           domain.TurnItemStatusCompleted,
-				ContextHandoffID: &hid,
-				HandoffStrategy:  h.Strategy,
-				Summary:          h.SummaryText,
-				UpdatedAt:        now,
-			}
-			evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.ThreadID, TurnItemUpdatedPayload{Item: handoffItem}, now)
-			if err != nil {
-				return SwitchProviderResult{}, err
-			}
-			if err := ApplyEvent(&proj, evItem); err != nil {
-				return SwitchProviderResult{}, err
-			}
-			events = append(events, evItem)
+		if err := supersedeContext(change); err != nil {
+			return SwitchProviderResult{}, err
 		}
-	}
-
-	evXfr, err := domain.NewDomainEvent(domain.EventContextTransferCreated, cmd.ThreadID, transfer, now)
-	if err != nil {
-		return SwitchProviderResult{}, err
-	}
-	if err := ApplyEvent(&proj, evXfr); err != nil {
-		return SwitchProviderResult{}, err
-	}
-	events = append(events, evXfr)
-
-	if srcInst != tgtInst {
-		effects = append(effects, domain.PendingOutboxEffect{
+		appended, history, err := appendTransfer(change, transfer, *resolution.Handoff, nil)
+		if err != nil {
+			return SwitchProviderResult{}, err
+		}
+		transfer, resolution.Handoff = appended, &history
+		if err := retargetQueued(change, cmd.ModelSelection); err != nil {
+			return SwitchProviderResult{}, err
+		}
+		change.effects = append(change.effects, domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
 			ThreadID:  cmd.ThreadID,
@@ -1595,9 +1556,9 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     change.effects,
 	})
 	if err != nil {
 		return SwitchProviderResult{}, err
@@ -1653,6 +1614,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 	if proj.Thread.DeletedAt != nil {
 		return SendMessageResult{}, ErrThreadDeleted
 	}
+	if proj.Thread.ArchivedAt != nil {
+		return SendMessageResult{}, ErrThreadArchived
+	}
 
 	modelSel := proj.Thread.ModelSelection
 	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
@@ -1699,26 +1663,28 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		runID = &createdRunID
 
 	case domain.DispatchQueueAfterActive:
-		evs, createdRunID, err := e.buildQueuedRunEvents(
-			&proj,
-			cmd.MessageID,
-			cmd.Text,
-			cmd.Attachments,
-			modelSel,
-			cmd.CreatedBy,
-			cmd.CreationSource,
-			cmd.SenderThreadID,
-			cmd.ExplicitQueue,
-			cmd.FreshContext,
-			now,
-		)
+		change := &threadChange{proj: &proj, now: now}
+		createdRunID, err := e.enqueueMessage(change, queuedMessage{
+			message: domain.ConversationMessage{
+				ID:             cmd.MessageID,
+				Text:           cmd.Text,
+				Attachments:    cmd.Attachments,
+				CreatedBy:      cmd.CreatedBy,
+				CreationSource: cmd.CreationSource,
+				SenderThreadID: cmd.SenderThreadID,
+			},
+			model:         modelSel,
+			explicitQueue: cmd.ExplicitQueue,
+			freshContext:  cmd.FreshContext,
+		})
 		if err != nil {
 			return SendMessageResult{}, err
 		}
-		events = append(events, evs...)
+		events = append(events, change.events...)
+		effects = append(effects, change.effects...)
 		runID = &createdRunID
 
-	case domain.DispatchSteerActive:
+	case domain.DispatchSteerActive, domain.DispatchRestartActive:
 		targetRunID := resolvedMode.TargetRunID
 		if targetRunID == nil {
 			if active := e.policy.ActiveRun(&proj); active != nil {
@@ -1777,7 +1743,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		}
 		events = append(events, evItem)
 
-		effects = append(effects, domain.PendingOutboxEffect{
+		delivery := domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
 			ThreadID:  cmd.ThreadID,
@@ -1787,7 +1753,16 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 				MessageID:      &mid,
 				ModelSelection: cmd.ModelSelection,
 			},
-		})
+		}
+		if resolvedMode.Type == domain.DispatchRestartActive {
+			restartEvents, restart, err := decideRestartAttempt(&proj, cmd.CommandID, *targetRunID, mid, cmd.ModelSelection, now)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			events = append(events, restartEvents...)
+			delivery = restart
+		}
+		effects = append(effects, delivery)
 		runID = targetRunID
 
 	default:
@@ -1973,208 +1948,6 @@ func (e *Engine) buildStartRunEvents(
 	return events, effects, runID, nil
 }
 
-func (e *Engine) buildQueuedRunEvents(
-	proj *domain.ThreadProjection,
-	msgID domain.MessageID,
-	text string,
-	attachments []domain.ChatAttachment,
-	modelSel domain.ModelSelection,
-	createdBy domain.Actor,
-	creationSource domain.CreationSource,
-	senderThreadID *domain.ThreadID,
-	explicitQueue bool,
-	freshContext bool,
-	now time.Time,
-) ([]domain.DomainEvent, domain.RunID, error) {
-	runID := domain.NewRunID()
-	ordinal := nextRunOrdinal(proj)
-	queuePos := nextQueuePosition(proj)
-
-	run := domain.Run{
-		ID:                 runID,
-		ThreadID:           proj.Thread.ID,
-		Ordinal:            ordinal,
-		ProviderInstanceID: modelSel.InstanceID,
-		ModelSelection:     modelSel,
-		UserMessageID:      msgID,
-		Status:             domain.RunStatusQueued,
-		QueuePosition:      &queuePos,
-		ExplicitQueue:      explicitQueue,
-		FreshContext:       freshContext,
-		RequestedAt:        now,
-	}
-
-	msg := domain.ConversationMessage{
-		ID:             msgID,
-		ThreadID:       proj.Thread.ID,
-		RunID:          &runID,
-		Role:           domain.MessageRoleUser,
-		Text:           text,
-		Attachments:    attachments,
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		SenderThreadID: senderThreadID,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
-
-	mid := msgID
-	itemID := findUserTurnItemIDForMessage(proj, msgID)
-	if itemID == "" {
-		itemID = domain.NewTurnItemID()
-	}
-	item := domain.TurnItem{
-		ID:             itemID,
-		Type:           domain.TurnItemUserMessage,
-		ThreadID:       proj.Thread.ID,
-		RunID:          &runID,
-		Status:         domain.TurnItemStatusPending,
-		MessageID:      &mid,
-		Text:           text,
-		Attachments:    attachments,
-		InputIntent:    domain.InputIntentQueuedTurn,
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		UpdatedAt:      now,
-	}
-
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, proj.Thread.ID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		if err := ApplyEvent(proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
-	if err := add(domain.EventRunCreated, run); err != nil {
-		return nil, "", err
-	}
-	if err := add(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}); err != nil {
-		return nil, "", err
-	}
-	if err := add(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}); err != nil {
-		return nil, "", err
-	}
-	return events, runID, nil
-}
-
-// buildPromoteQueuedRunEvents promotes the next unheld queued run on proj to RunStatusStarting
-// and produces its provider-turn.start outbox effect.
-func (e *Engine) buildPromoteQueuedRunEvents(
-	proj *domain.ThreadProjection,
-	cmdID domain.CommandID,
-	now time.Time,
-) ([]domain.DomainEvent, []domain.PendingOutboxEffect, error) {
-	if e.policy.ActiveRun(proj) != nil || e.policy.HasPendingCheckpoint(proj) {
-		return nil, nil, nil
-	}
-	nextRun := e.policy.NextQueuedRun(proj)
-	if nextRun == nil {
-		return nil, nil, nil
-	}
-
-	attemptID := domain.NewRunAttemptID()
-	rootNodeID := domain.NewNodeID()
-	run := *nextRun
-	run.Status = domain.RunStatusStarting
-	run.QueuePosition = nil
-	run.RootNodeID = &rootNodeID
-	run.ActiveAttemptID = &attemptID
-	run.StartedAt = &now
-	run.ProviderThreadID = proj.Thread.ActiveProviderThreadID
-
-	var ptID domain.ProviderThreadID
-	if proj.Thread.ActiveProviderThreadID != nil {
-		ptID = *proj.Thread.ActiveProviderThreadID
-	}
-	attempt := domain.RunAttempt{
-		ID:                 attemptID,
-		RunID:              run.ID,
-		AttemptOrdinal:     1,
-		RootNodeID:         rootNodeID,
-		ProviderInstanceID: run.ProviderInstanceID,
-		ProviderThreadID:   ptID,
-		Reason:             domain.RunAttemptInitial,
-		Status:             domain.RunAttemptStatusPending,
-		StartedModes: &domain.StartedModes{
-			RuntimeMode:     proj.Thread.RuntimeMode,
-			InteractionMode: proj.Thread.InteractionMode,
-		},
-		StartedAt: &now,
-	}
-	node := domain.ExecutionNode{
-		ID:           rootNodeID,
-		ThreadID:     proj.Thread.ID,
-		RunID:        &run.ID,
-		RootNodeID:   rootNodeID,
-		Kind:         domain.NodeKindRootTurn,
-		Status:       domain.NodeStatusPending,
-		CountsForRun: true,
-		StartedAt:    &now,
-	}
-
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, proj.Thread.ID, payload, now)
-		if err != nil {
-			return err
-		}
-		rid := run.ID
-		ev.RunID = &rid
-		ev.NodeID = &rootNodeID
-		if err := ApplyEvent(proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
-	if err := add(domain.EventRunUpdated, run); err != nil {
-		return nil, nil, err
-	}
-	if err := add(domain.EventRunAttemptCreated, attempt); err != nil {
-		return nil, nil, err
-	}
-	if err := add(domain.EventNodeUpdated, node); err != nil {
-		return nil, nil, err
-	}
-
-	// Mark the queued user message TurnItem as completed/dispatched.
-	for _, it := range proj.TurnItems {
-		if it.RunID != nil && *it.RunID == run.ID && it.Type == domain.TurnItemUserMessage {
-			updated := it
-			updated.Status = domain.TurnItemStatusCompleted
-			updated.UpdatedAt = now
-			if err := add(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updated}); err != nil {
-				return nil, nil, err
-			}
-			break
-		}
-	}
-
-	rid := run.ID
-	mid := run.UserMessageID
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.NewEffectID(),
-			CommandID: cmdID,
-			ThreadID:  proj.Thread.ID,
-			Request: domain.OutboxEffectRequest{
-				Type:      domain.EffectProviderTurnStart,
-				RunID:     &rid,
-				MessageID: &mid,
-			},
-		},
-	}
-	return events, effects, nil
-}
-
 // InterruptTurn interrupts an active turn on a thread.
 func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
 	if cmd.CommandID == "" {
@@ -2230,44 +2003,14 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 	}
 
 	now := e.now()
-	var events []domain.DomainEvent
-
-	if cmd.HoldQueue {
-		for _, r := range proj.Runs {
-			if r.Status == domain.RunStatusQueued && !r.QueueHeld {
-				held := r
-				held.QueueHeld = true
-				ev, err := domain.NewDomainEvent(domain.EventRunUpdated, cmd.ThreadID, held, now)
-				if err != nil {
-					return domain.CommandReceipt{}, err
-				}
-				if err := ApplyEvent(&proj, ev); err != nil {
-					return domain.CommandReceipt{}, err
-				}
-				events = append(events, ev)
-			}
-		}
-	}
-
 	rid := targetRun.ID
-	reqItem := domain.TurnItem{
-		ID:        domain.NewTurnItemID(),
-		Type:      domain.TurnItemRunInterruptRequest,
-		ThreadID:  cmd.ThreadID,
-		RunID:     &rid,
-		Status:    domain.TurnItemStatusPending,
-		Reason:    cmd.Reason,
-		UpdatedAt: now,
-	}
-	evItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.ThreadID, TurnItemUpdatedPayload{Item: reqItem}, now)
-	if err != nil {
+	change := &threadChange{proj: &proj, now: now}
+	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	evItem.RunID = &rid
-	if err := ApplyEvent(&proj, evItem); err != nil {
+	if err := requestTaskStops(change, cmd.CommandID, "", cmd.Reason); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	events = append(events, evItem)
 
 	effects := []domain.PendingOutboxEffect{
 		{
@@ -2293,9 +2036,9 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     append(effects, change.effects...),
 	})
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -2327,11 +2070,14 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	}
 
 	now := e.now()
-	var events []domain.DomainEvent
+	change := &threadChange{proj: &proj, now: now}
 	var effects []domain.PendingOutboxEffect
 
 	if active := e.policy.ActiveRun(&proj); active != nil {
 		rid := active.ID
+		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
+			return domain.CommandReceipt{}, err
+		}
 		effects = append(effects, domain.PendingOutboxEffect{
 			ID:        domain.NewEffectID(),
 			CommandID: cmd.CommandID,
@@ -2344,16 +2090,18 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 		})
 	}
 
+	if err := holdQueue(change); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	if err := cancelQueuedRuns(change, cmd.CommandID, domain.Run.IsContinuation); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	effects = append(effects, e.subagentStopEffects(cmd, &proj)...)
+
 	if cmd.StopDelegatedTasks {
-		effects = append(effects, domain.PendingOutboxEffect{
-			ID:        domain.NewEffectID(),
-			CommandID: cmd.CommandID,
-			ThreadID:  cmd.ThreadID,
-			Request: domain.OutboxEffectRequest{
-				Type:   domain.EffectDelegatedTasksStop,
-				Reason: cmd.Reason,
-			},
-		})
+		if err := requestTaskStops(change, cmd.CommandID, "", cmd.Reason); err != nil {
+			return domain.CommandReceipt{}, err
+		}
 	}
 
 	receipt := domain.CommandReceipt{
@@ -2367,9 +2115,9 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     append(effects, change.effects...),
 	})
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -2518,8 +2266,8 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	}
 
 	targetInstanceID := proj.Thread.ProviderInstanceID
-	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
-		targetInstanceID = input.ModelSelection.InstanceID
+	if selection := input.ModelSelection; selection != nil && selection.InstanceID != "" && selection.InstanceID != targetInstanceID {
+		return domain.CommandReceipt{}, fmt.Errorf("%w: moving from provider %s to %s needs a provider switch", ErrCommandRejected, targetInstanceID, selection.InstanceID)
 	}
 	adapter, err := e.registry.MustGet(targetInstanceID)
 	if err != nil {
@@ -2528,6 +2276,7 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	caps := adapter.Capabilities()
 
 	now := e.now()
+	before := proj.Thread
 	var events []domain.DomainEvent
 	var effects []domain.PendingOutboxEffect
 
@@ -2588,6 +2337,9 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 			},
 		})
 	}
+
+	effects = append(effects, e.tighteningEffects(cmdID, before, &proj)...)
+	effects = append(effects, taskTighteningEffects(cmdID, before, &proj)...)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmdID,
@@ -2700,6 +2452,10 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
 
+	if proj.Thread.ArchivedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadArchived
+	}
+
 	adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -2728,6 +2484,10 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		return domain.CommandReceipt{}, err
 	}
 	if err := ApplyEvent(&proj, evReq); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{evReq}}
+	if err := holdQueue(change); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 
@@ -2763,322 +2523,7 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{evReq},
-		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
-	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
-}
-
-// ============================================================================
-// Subagents
-// ============================================================================
-
-// SpawnSubagent creates a child thread with RelationshipToParent = "subagent", registers
-// the Subagent entity & TurnItem on the parent thread, and starts the child's initial run.
-func (e *Engine) SpawnSubagent(ctx context.Context, cmd domain.DelegatedTaskRequestCommand) (SpawnSubagentResult, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
-	if cmd.ParentThreadID == "" {
-		cmd.ParentThreadID = cmd.ThreadID
-	}
-	if cmd.ChildThreadID == "" {
-		cmd.ChildThreadID = domain.NewThreadID()
-	}
-
-	unlock := e.lockThreads(cmd.ParentThreadID, cmd.ChildThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
-		return SpawnSubagentResult{}, err
-	} else if found {
-		return SpawnSubagentResult{
-			Receipt:       existing,
-			ChildThreadID: cmd.ChildThreadID,
-			Duplicate:     true,
-		}, nil
-	}
-
-	parentProj, ok, err := e.store.Projections().Get(ctx, cmd.ParentThreadID)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	if !ok {
-		return SpawnSubagentResult{}, ErrThreadNotFound
-	}
-	if parentProj.Thread.DeletedAt != nil {
-		return SpawnSubagentResult{}, ErrThreadDeleted
-	}
-
-	modelSel := cmd.ModelSelection
-	if modelSel.InstanceID == "" {
-		modelSel = parentProj.Thread.ModelSelection
-	}
-	adapter, err := e.registry.MustGet(modelSel.InstanceID)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	caps := adapter.Capabilities()
-
-	runtimeMode := cmd.RuntimeMode
-	if runtimeMode == "" {
-		runtimeMode = parentProj.Thread.RuntimeMode
-	}
-	if err := e.policy.ValidateRuntimeMode(runtimeMode, modelSel.InstanceID, caps); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	interactionMode := cmd.InteractionMode
-	if interactionMode == "" {
-		interactionMode = domain.InteractionModeDefault
-	}
-	if err := e.policy.ValidateInteractionMode(interactionMode, modelSel.InstanceID, caps); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-
-	now := e.now()
-	rel := domain.ThreadRelationshipSubagent
-	parentID := parentProj.Thread.ID
-	rootID := parentProj.Thread.Lineage.RootThreadID
-	if rootID == "" {
-		rootID = parentID
-	}
-	title := strings.TrimSpace(cmd.Title)
-	if title == "" {
-		title = "Subagent Task"
-	}
-	createdBy := cmd.CreatedBy
-	if createdBy == "" {
-		createdBy = domain.ActorAgent
-	}
-	creationSource := cmd.CreationSource
-	if creationSource == "" {
-		creationSource = domain.CreationSourceSystem
-	}
-
-	childThread := domain.AppThread{
-		ID:                 cmd.ChildThreadID,
-		ProjectID:          parentProj.Thread.ProjectID,
-		Title:              title,
-		ProviderInstanceID: modelSel.InstanceID,
-		ModelSelection:     modelSel,
-		RuntimeMode:        runtimeMode,
-		InteractionMode:    interactionMode,
-		Branch:             parentProj.Thread.Branch,
-		WorktreePath:       parentProj.Thread.WorktreePath,
-		Lineage: domain.ThreadLineage{
-			ParentThreadID:       &parentID,
-			RelationshipToParent: &rel,
-			RootThreadID:         rootID,
-		},
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
-
-	var childProj domain.ThreadProjection
-	var events []domain.DomainEvent
-	var effects []domain.PendingOutboxEffect
-
-	evChildCreated, err := domain.NewDomainEvent(domain.EventThreadCreated, cmd.ChildThreadID, childThread, now)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	if err := ApplyEvent(&childProj, evChildCreated); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	events = append(events, evChildCreated)
-
-	// Start child thread's initial run for cmd.Task.
-	childMsgID := domain.NewMessageID()
-	childEvents, childEffects, childRunID, err := e.buildStartRunEvents(
-		&childProj,
-		cmd.CommandID,
-		childMsgID,
-		cmd.Task,
-		nil,
-		modelSel,
-		createdBy,
-		creationSource,
-		&parentID,
-		false,
-		now,
-	)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	events = append(events, childEvents...)
-	effects = append(effects, childEffects...)
-
-	// Register subagent node, entity, and timeline item on parent thread.
-	subagentID := domain.NewNodeID()
-	parentNodeID := cmd.ParentNodeID
-	if parentNodeID == "" {
-		parentNodeID = subagentID
-	}
-	var parentRunID *domain.RunID
-	if cmd.ParentRunID != "" {
-		r := cmd.ParentRunID
-		parentRunID = &r
-	}
-	childTID := cmd.ChildThreadID
-
-	subNode := domain.ExecutionNode{
-		ID:           subagentID,
-		ThreadID:     parentID,
-		RunID:        parentRunID,
-		ParentNodeID: &parentNodeID,
-		RootNodeID:   parentNodeID,
-		Kind:         domain.NodeKindSubagent,
-		Status:       domain.NodeStatusRunning,
-		StartedAt:    &now,
-	}
-	evSubNode, err := domain.NewDomainEvent(domain.EventNodeUpdated, parentID, subNode, now)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	evSubNode.RunID = parentRunID
-	evSubNode.NodeID = &subagentID
-	if err := ApplyEvent(&parentProj, evSubNode); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	events = append(events, evSubNode)
-
-	msCopy := modelSel
-	sub := domain.Subagent{
-		ID:                 subagentID,
-		ThreadID:           parentID,
-		RunID:              parentRunID,
-		ParentNodeID:       parentNodeID,
-		Origin:             domain.SubagentOriginAppOwned,
-		CreatedBy:          createdBy,
-		Driver:             adapter.Driver(),
-		ProviderInstanceID: modelSel.InstanceID,
-		ChildThreadID:      &childTID,
-		Prompt:             cmd.Task,
-		Title:              title,
-		Model:              modelSel.Model,
-		ModelSelection:     &msCopy,
-		Status:             domain.SubagentStatusRunning,
-		StartedAt:          &now,
-		UpdatedAt:          now,
-	}
-	evSub, err := domain.NewDomainEvent(domain.EventSubagentUpdated, parentID, sub, now)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	evSub.RunID = parentRunID
-	evSub.NodeID = &subagentID
-	if err := ApplyEvent(&parentProj, evSub); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	events = append(events, evSub)
-
-	subItem := domain.TurnItem{
-		ID:                 domain.NewTurnItemID(),
-		Type:               domain.TurnItemSubagent,
-		ThreadID:           parentID,
-		RunID:              parentRunID,
-		NodeID:             &subagentID,
-		Status:             domain.TurnItemStatusRunning,
-		Title:              title,
-		Prompt:             cmd.Task,
-		SubagentID:         &subagentID,
-		SubagentOrigin:     domain.SubagentOriginAppOwned,
-		Driver:             adapter.Driver(),
-		ProviderInstanceID: modelSel.InstanceID,
-		ChildThreadID:      &childTID,
-		StartedAt:          &now,
-		UpdatedAt:          now,
-	}
-	evSubItem, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, parentID, TurnItemUpdatedPayload{Item: subItem}, now)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	evSubItem.RunID = parentRunID
-	evSubItem.NodeID = &subagentID
-	if err := ApplyEvent(&parentProj, evSubItem); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	events = append(events, evSubItem)
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmd.CommandID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(parentID),
-		CommandType:   domain.CmdDelegatedTaskRequest,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmd.CommandID,
-		Receipt:     &receipt,
-		Events:      events,
-		Projections: []domain.ThreadProjection{parentProj, childProj},
-		Effects:     effects,
-	})
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	return SpawnSubagentResult{
-		Receipt:       *res.Receipt,
-		SubagentID:    subagentID,
-		ChildThreadID: childTID,
-		ChildRunID:    childRunID,
-	}, nil
-}
-
-// StopSubagent stops a single delegated subagent on threadID.
-func (e *Engine) StopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(cmd.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	subID := cmd.SubagentID
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.NewEffectID(),
-			CommandID: cmd.CommandID,
-			ThreadID:  cmd.ThreadID,
-			Request: domain.OutboxEffectRequest{
-				Type:       domain.EffectDelegatedTasksStop,
-				SubagentID: &subID,
-				Reason:     "Subagent stopped by parent",
-			},
-		},
-	}
-	receipt := domain.CommandReceipt{
-		CommandID:     cmd.CommandID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(cmd.ThreadID),
-		CommandType:   domain.CmdSubagentStop,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmd.CommandID,
-		Receipt:     &receipt,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 		Effects:     effects,
 	})
@@ -3099,648 +2544,540 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 		return nil
 	}
 
-	var subagentNotify *subagentCompletionNotice
+	defer e.lockThread(ev.ThreadID)()
 
-	unlock := e.lockThread(ev.ThreadID)
-	err := func() error {
-		defer unlock()
+	proj, ok, err := e.store.Projections().Get(ctx, ev.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
 
-		proj, ok, err := e.store.Projections().Get(ctx, ev.ThreadID)
-		if err != nil || !ok {
+	now := ev.Timestamp
+	if now.IsZero() {
+		now = e.now()
+	}
+
+	change := &threadChange{proj: &proj, now: now, driver: ev.Driver}
+	addEv := change.emit
+
+	switch ev.Type {
+	case provider.EventSessionUpdated:
+		if ev.ProviderSession != nil {
+			if err := addEv(domain.EventProviderSessionUpdated, *ev.ProviderSession, ev.RunID, nil); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventThreadUpdated:
+		if ev.ProviderThread != nil {
+			if err := addEv(domain.EventProviderThreadUpdated, *ev.ProviderThread, ev.RunID, nil); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventTurnStarted:
+		if ev.ProviderTurn != nil {
+			if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
+				return err
+			}
+		}
+		if ev.RunID != nil {
+			if run := findRun(&proj, *ev.RunID); run != nil && !domain.IsRunTerminal(run.Status) {
+				updated := *run
+				updated.Status = domain.RunStatusRunning
+				if updated.StartedAt == nil {
+					updated.StartedAt = &now
+				}
+				if ev.ProviderThreadID != nil {
+					updated.ProviderThreadID = ev.ProviderThreadID
+				}
+				if err := addEv(domain.EventRunUpdated, updated, &updated.ID, updated.RootNodeID); err != nil {
+					return err
+				}
+				if updated.ActiveAttemptID != nil {
+					for _, att := range proj.Attempts {
+						if att.ID == *updated.ActiveAttemptID {
+							uAtt := att
+							uAtt.Status = domain.RunAttemptStatusRunning
+							if ev.ProviderTurnID != nil {
+								uAtt.ProviderTurnID = ev.ProviderTurnID
+							}
+							if err := addEv(domain.EventRunAttemptUpdated, uAtt, &updated.ID, &uAtt.RootNodeID); err != nil {
+								return err
+							}
+							break
+						}
+					}
+				}
+				if updated.RootNodeID != nil {
+					for _, n := range proj.Nodes {
+						if n.ID == *updated.RootNodeID {
+							un := n
+							un.Status = domain.NodeStatusRunning
+							un.ProviderTurnID = ev.ProviderTurnID
+							if err := addEv(domain.EventNodeUpdated, un, &updated.ID, &un.ID); err != nil {
+								return err
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+		if ev.ProviderThreadID != nil {
+			if pt := findProviderThread(&proj, *ev.ProviderThreadID); pt != nil {
+				upt := *pt
+				upt.Status = domain.ProviderThreadActive
+				upt.UpdatedAt = now
+				if err := addEv(domain.EventProviderThreadUpdated, upt, ev.RunID, nil); err != nil {
+					return err
+				}
+			}
+		}
+
+	case provider.EventTurnUpdated:
+		if ev.ProviderTurn != nil {
+			if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventTextDelta:
+		msgID := domain.NewMessageID()
+		if ev.MessageID != nil && *ev.MessageID != "" {
+			msgID = *ev.MessageID
+		}
+		msg := domain.ConversationMessage{
+			ID:             msgID,
+			ThreadID:       ev.ThreadID,
+			RunID:          ev.RunID,
+			Role:           domain.MessageRoleAssistant,
+			Text:           ev.Delta,
+			Streaming:      true,
+			CreatedBy:      domain.ActorAgent,
+			CreationSource: domain.CreationSourceProvider,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if err := addEv(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: true}, ev.RunID, nil); err != nil {
+			return err
+		}
+		itemID := domain.AssistantMessageItemID(msgID)
+		if ev.ItemID != nil && *ev.ItemID != "" {
+			itemID = *ev.ItemID
+		}
+		mid := msgID
+		item := domain.TurnItem{
+			ID:               itemID,
+			Type:             domain.TurnItemAssistantMessage,
+			ThreadID:         ev.ThreadID,
+			RunID:            ev.RunID,
+			ProviderThreadID: ev.ProviderThreadID,
+			ProviderTurnID:   ev.ProviderTurnID,
+			Status:           domain.TurnItemStatusRunning,
+			MessageID:        &mid,
+			Text:             ev.Delta,
+			Streaming:        true,
+			CreatedBy:        domain.ActorAgent,
+			CreationSource:   domain.CreationSourceProvider,
+			UpdatedAt:        now,
+		}
+		if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendTextDelta: true}, ev.RunID, nil); err != nil {
 			return err
 		}
 
-		now := ev.Timestamp
-		if now.IsZero() {
-			now = e.now()
+	case provider.EventReasoningDelta:
+		itemID := domain.NewTurnItemID()
+		if ev.ItemID != nil && *ev.ItemID != "" {
+			itemID = *ev.ItemID
+		}
+		item := domain.TurnItem{
+			ID:               itemID,
+			Type:             domain.TurnItemReasoning,
+			ThreadID:         ev.ThreadID,
+			RunID:            ev.RunID,
+			ProviderThreadID: ev.ProviderThreadID,
+			ProviderTurnID:   ev.ProviderTurnID,
+			Status:           domain.TurnItemStatusRunning,
+			Text:             ev.Delta,
+			Streaming:        true,
+			UpdatedAt:        now,
+		}
+		if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendTextDelta: true}, ev.RunID, nil); err != nil {
+			return err
 		}
 
-		var events []domain.DomainEvent
-		var effects []domain.PendingOutboxEffect
-		addEv := func(evType domain.EventType, payload any, runID *domain.RunID, nodeID *domain.NodeID) error {
-			de, err := domain.NewDomainEvent(evType, ev.ThreadID, payload, now)
-			if err != nil {
-				return err
-			}
-			de.RunID = runID
-			de.NodeID = nodeID
-			de.Driver = ev.Driver
-			de.ProviderInstanceID = proj.Thread.ProviderInstanceID
-			if err := ApplyEvent(&proj, de); err != nil {
-				return err
-			}
-			events = append(events, de)
-			return nil
-		}
-
-		switch ev.Type {
-		case provider.EventSessionUpdated:
-			if ev.ProviderSession != nil {
-				if err := addEv(domain.EventProviderSessionUpdated, *ev.ProviderSession, ev.RunID, nil); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventThreadUpdated:
-			if ev.ProviderThread != nil {
-				if err := addEv(domain.EventProviderThreadUpdated, *ev.ProviderThread, ev.RunID, nil); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventTurnStarted:
-			if ev.ProviderTurn != nil {
-				if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
-					return err
-				}
-			}
-			if ev.RunID != nil {
-				if run := findRun(&proj, *ev.RunID); run != nil && !domain.IsRunTerminal(run.Status) {
-					updated := *run
-					updated.Status = domain.RunStatusRunning
-					if updated.StartedAt == nil {
-						updated.StartedAt = &now
-					}
-					if ev.ProviderThreadID != nil {
-						updated.ProviderThreadID = ev.ProviderThreadID
-					}
-					if err := addEv(domain.EventRunUpdated, updated, &updated.ID, updated.RootNodeID); err != nil {
-						return err
-					}
-					if updated.ActiveAttemptID != nil {
-						for _, att := range proj.Attempts {
-							if att.ID == *updated.ActiveAttemptID {
-								uAtt := att
-								uAtt.Status = domain.RunAttemptStatusRunning
-								if ev.ProviderTurnID != nil {
-									uAtt.ProviderTurnID = ev.ProviderTurnID
-								}
-								if err := addEv(domain.EventRunAttemptUpdated, uAtt, &updated.ID, &uAtt.RootNodeID); err != nil {
-									return err
-								}
-								break
-							}
-						}
-					}
-					if updated.RootNodeID != nil {
-						for _, n := range proj.Nodes {
-							if n.ID == *updated.RootNodeID {
-								un := n
-								un.Status = domain.NodeStatusRunning
-								un.ProviderTurnID = ev.ProviderTurnID
-								if err := addEv(domain.EventNodeUpdated, un, &updated.ID, &un.ID); err != nil {
-									return err
-								}
-								break
-							}
-						}
-					}
-				}
-			}
-			if ev.ProviderThreadID != nil {
-				if pt := findProviderThread(&proj, *ev.ProviderThreadID); pt != nil {
-					upt := *pt
-					upt.Status = domain.ProviderThreadActive
-					upt.UpdatedAt = now
-					if err := addEv(domain.EventProviderThreadUpdated, upt, ev.RunID, nil); err != nil {
-						return err
-					}
-				}
-			}
-
-		case provider.EventTurnUpdated:
-			if ev.ProviderTurn != nil {
-				if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventTextDelta:
-			msgID := domain.NewMessageID()
-			if ev.MessageID != nil && *ev.MessageID != "" {
-				msgID = *ev.MessageID
-			}
-			msg := domain.ConversationMessage{
-				ID:             msgID,
-				ThreadID:       ev.ThreadID,
-				RunID:          ev.RunID,
-				Role:           domain.MessageRoleAssistant,
-				Text:           ev.Delta,
-				Streaming:      true,
-				CreatedBy:      domain.ActorAgent,
-				CreationSource: domain.CreationSourceProvider,
-				CreatedAt:      now,
-				UpdatedAt:      now,
-			}
-			if err := addEv(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: true}, ev.RunID, nil); err != nil {
-				return err
-			}
-			itemID := domain.AssistantMessageItemID(msgID)
-			if ev.ItemID != nil && *ev.ItemID != "" {
-				itemID = *ev.ItemID
-			}
-			mid := msgID
+	case provider.EventCommandOutputDelta:
+		if ev.ItemID != nil && *ev.ItemID != "" {
 			item := domain.TurnItem{
-				ID:               itemID,
-				Type:             domain.TurnItemAssistantMessage,
+				ID:               *ev.ItemID,
+				Type:             domain.TurnItemCommandExecution,
 				ThreadID:         ev.ThreadID,
 				RunID:            ev.RunID,
 				ProviderThreadID: ev.ProviderThreadID,
 				ProviderTurnID:   ev.ProviderTurnID,
 				Status:           domain.TurnItemStatusRunning,
-				MessageID:        &mid,
-				Text:             ev.Delta,
-				Streaming:        true,
-				CreatedBy:        domain.ActorAgent,
-				CreationSource:   domain.CreationSourceProvider,
+				Output:           ev.Delta,
 				UpdatedAt:        now,
 			}
-			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendTextDelta: true}, ev.RunID, nil); err != nil {
+			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendOutputDelta: true}, ev.RunID, nil); err != nil {
 				return err
 			}
+		}
 
-		case provider.EventReasoningDelta:
-			itemID := domain.NewTurnItemID()
-			if ev.ItemID != nil && *ev.ItemID != "" {
-				itemID = *ev.ItemID
+	case provider.EventMessageUpdated:
+		if ev.Message != nil {
+			msg := *ev.Message
+			if msg.ThreadID == "" {
+				msg.ThreadID = ev.ThreadID
 			}
-			item := domain.TurnItem{
-				ID:               itemID,
-				Type:             domain.TurnItemReasoning,
-				ThreadID:         ev.ThreadID,
-				RunID:            ev.RunID,
-				ProviderThreadID: ev.ProviderThreadID,
-				ProviderTurnID:   ev.ProviderTurnID,
-				Status:           domain.TurnItemStatusRunning,
-				Text:             ev.Delta,
-				Streaming:        true,
-				UpdatedAt:        now,
-			}
-			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendTextDelta: true}, ev.RunID, nil); err != nil {
+			if err := addEv(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}, ev.RunID, msg.NodeID); err != nil {
 				return err
 			}
-
-		case provider.EventCommandOutputDelta:
-			if ev.ItemID != nil && *ev.ItemID != "" {
+			if msg.Role == domain.MessageRoleAssistant {
+				mid := msg.ID
+				status := domain.TurnItemStatusCompleted
+				if msg.Streaming {
+					status = domain.TurnItemStatusRunning
+				}
 				item := domain.TurnItem{
-					ID:               *ev.ItemID,
-					Type:             domain.TurnItemCommandExecution,
+					ID:               domain.AssistantMessageItemID(msg.ID),
+					Type:             domain.TurnItemAssistantMessage,
 					ThreadID:         ev.ThreadID,
 					RunID:            ev.RunID,
 					ProviderThreadID: ev.ProviderThreadID,
 					ProviderTurnID:   ev.ProviderTurnID,
-					Status:           domain.TurnItemStatusRunning,
-					Output:           ev.Delta,
+					Status:           status,
+					MessageID:        &mid,
+					Text:             msg.Text,
+					Streaming:        msg.Streaming,
+					CreatedBy:        msg.CreatedBy,
+					CreationSource:   msg.CreationSource,
 					UpdatedAt:        now,
 				}
-				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendOutputDelta: true}, ev.RunID, nil); err != nil {
+				if !msg.Streaming {
+					item.CompletedAt = &now
+				}
+				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, msg.NodeID); err != nil {
 					return err
 				}
 			}
+		}
 
-		case provider.EventMessageUpdated:
-			if ev.Message != nil {
-				msg := *ev.Message
-				if msg.ThreadID == "" {
-					msg.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}, ev.RunID, msg.NodeID); err != nil {
-					return err
-				}
-				if msg.Role == domain.MessageRoleAssistant {
-					mid := msg.ID
-					status := domain.TurnItemStatusCompleted
-					if msg.Streaming {
-						status = domain.TurnItemStatusRunning
+	case provider.EventTurnItemUpdated:
+		if ev.TurnItem != nil {
+			item := *ev.TurnItem
+			if item.ThreadID == "" {
+				item.ThreadID = ev.ThreadID
+			}
+			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, item.NodeID); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventRuntimeRequestUpdate:
+		if ev.RuntimeRequest != nil {
+			req := *ev.RuntimeRequest
+			if req.ThreadID == "" {
+				req.ThreadID = ev.ThreadID
+			}
+			if err := addEv(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
+				return err
+			}
+			itemType := domain.TurnItemApprovalRequest
+			if req.Kind == domain.RequestKindUserInput {
+				itemType = domain.TurnItemUserInputRequest
+			}
+			status := domain.TurnItemStatusWaiting
+			if req.Status == domain.RuntimeRequestResolved {
+				status = domain.TurnItemStatusCompleted
+			} else if req.Status == domain.RuntimeRequestCancelled || req.Status == domain.RuntimeRequestExpired {
+				status = domain.TurnItemStatusCancelled
+			}
+			rid := req.ID
+			item := domain.TurnItem{
+				ID:               domain.TurnItemID("reqitem_" + string(req.ID)),
+				Type:             itemType,
+				ThreadID:         ev.ThreadID,
+				RunID:            req.RunID,
+				NodeID:           &req.NodeID,
+				ProviderThreadID: ev.ProviderThreadID,
+				ProviderTurnID:   req.ProviderTurnID,
+				Status:           status,
+				RequestID:        &rid,
+				RequestKind:      req.Kind,
+				Prompt:           req.Prompt,
+				Reason:           req.Reason,
+				Options:          req.Options,
+				Questions:        req.Questions,
+				Answers:          req.Answers,
+				UpdatedAt:        now,
+			}
+			if req.ResolvedAt != nil {
+				item.CompletedAt = req.ResolvedAt
+			}
+			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, req.RunID, &req.NodeID); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventPlanUpdated:
+		if ev.Plan != nil {
+			plan := *ev.Plan
+			if plan.ThreadID == "" {
+				plan.ThreadID = ev.ThreadID
+			}
+			if err := addEv(domain.EventPlanUpdated, plan, plan.RunID, &plan.NodeID); err != nil {
+				return err
+			}
+			pid := plan.ID
+			itemType := domain.TurnItemProposedPlan
+			if plan.Kind == domain.PlanKindTodoList {
+				itemType = domain.TurnItemTodoList
+			}
+			item := domain.TurnItem{
+				ID:               domain.TurnItemID("planitem_" + string(plan.ID)),
+				Type:             itemType,
+				ThreadID:         ev.ThreadID,
+				RunID:            plan.RunID,
+				NodeID:           &plan.NodeID,
+				ProviderThreadID: ev.ProviderThreadID,
+				ProviderTurnID:   ev.ProviderTurnID,
+				Status:           domain.TurnItemStatusCompleted,
+				PlanID:           &pid,
+				Markdown:         plan.Markdown,
+				Steps:            plan.Steps,
+				Explanation:      plan.Explanation,
+				UpdatedAt:        now,
+			}
+			if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, plan.RunID, &plan.NodeID); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventContinuationRequested:
+		if err := e.requestContinuation(change, ev.ProviderSessionID); err != nil {
+			return err
+		}
+
+	case provider.EventSubagentUpdated:
+		if ev.Subagent != nil {
+			if err := recordNativeSubagent(change, *ev.Subagent); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventNodeUpdated:
+		if ev.Node != nil {
+			node := *ev.Node
+			if node.ThreadID == "" {
+				node.ThreadID = ev.ThreadID
+			}
+			if err := addEv(domain.EventNodeUpdated, node, node.RunID, &node.ID); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventSteerUpdated:
+		if ev.MessageID != nil {
+			for _, it := range proj.TurnItems {
+				if it.MessageID != nil && *it.MessageID == *ev.MessageID {
+					upd := it
+					switch ev.SteerStatus {
+					case "completed":
+						upd.Status = domain.TurnItemStatusCompleted
+						upd.CompletedAt = &now
+					case "cancelled":
+						upd.Status = domain.TurnItemStatusCancelled
+						upd.CompletedAt = &now
+					default:
+						upd.Status = domain.TurnItemStatusPending
 					}
-					item := domain.TurnItem{
-						ID:               domain.AssistantMessageItemID(msg.ID),
-						Type:             domain.TurnItemAssistantMessage,
-						ThreadID:         ev.ThreadID,
-						RunID:            ev.RunID,
-						ProviderThreadID: ev.ProviderThreadID,
-						ProviderTurnID:   ev.ProviderTurnID,
-						Status:           status,
-						MessageID:        &mid,
-						Text:             msg.Text,
-						Streaming:        msg.Streaming,
-						CreatedBy:        msg.CreatedBy,
-						CreationSource:   msg.CreationSource,
-						UpdatedAt:        now,
-					}
-					if !msg.Streaming {
-						item.CompletedAt = &now
-					}
-					if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, msg.NodeID); err != nil {
+					upd.UpdatedAt = now
+					if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: upd}, upd.RunID, upd.NodeID); err != nil {
 						return err
 					}
+					break
 				}
 			}
+		}
 
-		case provider.EventTurnItemUpdated:
-			if ev.TurnItem != nil {
-				item := *ev.TurnItem
-				if item.ThreadID == "" {
-					item.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, item.NodeID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventRuntimeRequestUpdate:
-			if ev.RuntimeRequest != nil {
-				req := *ev.RuntimeRequest
-				if req.ThreadID == "" {
-					req.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
-					return err
-				}
-				itemType := domain.TurnItemApprovalRequest
-				if req.Kind == domain.RequestKindUserInput {
-					itemType = domain.TurnItemUserInputRequest
-				}
-				status := domain.TurnItemStatusWaiting
-				if req.Status == domain.RuntimeRequestResolved {
-					status = domain.TurnItemStatusCompleted
-				} else if req.Status == domain.RuntimeRequestCancelled || req.Status == domain.RuntimeRequestExpired {
-					status = domain.TurnItemStatusCancelled
-				}
-				rid := req.ID
-				item := domain.TurnItem{
-					ID:               domain.TurnItemID("reqitem_" + string(req.ID)),
-					Type:             itemType,
-					ThreadID:         ev.ThreadID,
-					RunID:            req.RunID,
-					NodeID:           &req.NodeID,
-					ProviderThreadID: ev.ProviderThreadID,
-					ProviderTurnID:   req.ProviderTurnID,
-					Status:           status,
-					RequestID:        &rid,
-					RequestKind:      req.Kind,
-					Prompt:           req.Prompt,
-					Reason:           req.Reason,
-					Options:          req.Options,
-					Questions:        req.Questions,
-					Answers:          req.Answers,
-					UpdatedAt:        now,
-				}
-				if req.ResolvedAt != nil {
-					item.CompletedAt = req.ResolvedAt
-				}
-				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, req.RunID, &req.NodeID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventPlanUpdated:
-			if ev.Plan != nil {
-				plan := *ev.Plan
-				if plan.ThreadID == "" {
-					plan.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventPlanUpdated, plan, plan.RunID, &plan.NodeID); err != nil {
-					return err
-				}
-				pid := plan.ID
-				itemType := domain.TurnItemProposedPlan
-				if plan.Kind == domain.PlanKindTodoList {
-					itemType = domain.TurnItemTodoList
-				}
-				item := domain.TurnItem{
-					ID:               domain.TurnItemID("planitem_" + string(plan.ID)),
-					Type:             itemType,
-					ThreadID:         ev.ThreadID,
-					RunID:            plan.RunID,
-					NodeID:           &plan.NodeID,
-					ProviderThreadID: ev.ProviderThreadID,
-					ProviderTurnID:   ev.ProviderTurnID,
-					Status:           domain.TurnItemStatusCompleted,
-					PlanID:           &pid,
-					Markdown:         plan.Markdown,
-					Steps:            plan.Steps,
-					Explanation:      plan.Explanation,
-					UpdatedAt:        now,
-				}
-				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, plan.RunID, &plan.NodeID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventSubagentUpdated:
-			if ev.Subagent != nil {
-				sub := *ev.Subagent
-				if sub.ThreadID == "" {
-					sub.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventSubagentUpdated, sub, sub.RunID, &sub.ID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventNodeUpdated:
-			if ev.Node != nil {
-				node := *ev.Node
-				if node.ThreadID == "" {
-					node.ThreadID = ev.ThreadID
-				}
-				if err := addEv(domain.EventNodeUpdated, node, node.RunID, &node.ID); err != nil {
-					return err
-				}
-			}
-
-		case provider.EventSteerUpdated:
-			if ev.MessageID != nil {
-				for _, it := range proj.TurnItems {
-					if it.MessageID != nil && *it.MessageID == *ev.MessageID {
-						upd := it
-						switch ev.SteerStatus {
-						case "completed":
-							upd.Status = domain.TurnItemStatusCompleted
-							upd.CompletedAt = &now
-						case "cancelled":
-							upd.Status = domain.TurnItemStatusCancelled
-							upd.CompletedAt = &now
-						default:
-							upd.Status = domain.TurnItemStatusPending
-						}
-						upd.UpdatedAt = now
-						if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: upd}, upd.RunID, upd.NodeID); err != nil {
+	case provider.EventTokenUsageUpdated:
+		if ev.TokenUsage != nil {
+			u := *ev.TokenUsage
+			if ev.ProviderTurnID != nil {
+				for _, pt := range proj.ProviderTurns {
+					if pt.ID == *ev.ProviderTurnID {
+						upt := pt
+						upt.TokenUsage = &u
+						if err := addEv(domain.EventProviderTurnUpdated, upt, ev.RunID, &upt.NodeID); err != nil {
 							return err
 						}
 						break
 					}
 				}
 			}
-
-		case provider.EventTokenUsageUpdated:
-			if ev.TokenUsage != nil {
-				u := *ev.TokenUsage
-				if ev.ProviderTurnID != nil {
-					for _, pt := range proj.ProviderTurns {
-						if pt.ID == *ev.ProviderTurnID {
-							upt := pt
-							upt.TokenUsage = &u
-							if err := addEv(domain.EventProviderTurnUpdated, upt, ev.RunID, &upt.NodeID); err != nil {
-								return err
-							}
-							break
-						}
-					}
-				}
-				if ev.ProviderThreadID != nil {
-					if pth := findProviderThread(&proj, *ev.ProviderThreadID); pth != nil {
-						upth := *pth
-						upth.ContextUsage = &u
-						upth.UpdatedAt = now
-						if err := addEv(domain.EventProviderThreadUpdated, upth, ev.RunID, nil); err != nil {
-							return err
-						}
-					}
-				}
-			}
-
-		case provider.EventTurnTerminal:
-			if ev.ProviderTurn != nil {
-				if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
-					return err
-				}
-			}
 			if ev.ProviderThreadID != nil {
 				if pth := findProviderThread(&proj, *ev.ProviderThreadID); pth != nil {
 					upth := *pth
-					if ev.ThreadDisposition == provider.ThreadDispositionBroken {
-						upth.Status = domain.ProviderThreadError
-					} else {
-						upth.Status = domain.ProviderThreadIdle
-					}
+					upth.ContextUsage = &u
 					upth.UpdatedAt = now
 					if err := addEv(domain.EventProviderThreadUpdated, upth, ev.RunID, nil); err != nil {
 						return err
 					}
 				}
 			}
+		}
 
-			var targetRun *domain.Run
-			if ev.RunID != nil {
-				targetRun = findRun(&proj, *ev.RunID)
-			}
-			if targetRun == nil {
-				targetRun = e.policy.ActiveRun(&proj)
-			}
-
-			if targetRun != nil && !domain.IsRunTerminal(targetRun.Status) {
-				termStatus := ev.TerminalStatus
-				if termStatus == "" {
-					termStatus = domain.RunStatusCompleted
-				}
-
-				// Update attempt & root node to terminal status immediately when provider turn ends.
-				if targetRun.ActiveAttemptID != nil {
-					for _, att := range proj.Attempts {
-						if att.ID == *targetRun.ActiveAttemptID {
-							uAtt := att
-							uAtt.Status = mapRunToAttemptStatus(termStatus)
-							uAtt.CompletedAt = &now
-							if err := addEv(domain.EventRunAttemptUpdated, uAtt, &targetRun.ID, &uAtt.RootNodeID); err != nil {
-								return err
-							}
-							break
-						}
-					}
-				}
-				if targetRun.RootNodeID != nil {
-					for _, n := range proj.Nodes {
-						if n.ID == *targetRun.RootNodeID {
-							un := n
-							un.Status = mapRunToNodeStatus(termStatus)
-							un.CompletedAt = &now
-							if err := addEv(domain.EventNodeUpdated, un, &targetRun.ID, &un.ID); err != nil {
-								return err
-							}
-							break
-						}
-					}
-				}
-
-				// Emit error turn item on failure so ThreadShell.LastError is populated.
-				if ev.Failure != nil {
-					errItem := domain.TurnItem{
-						ID:          domain.NewTurnItemID(),
-						Type:        domain.TurnItemError,
-						ThreadID:    ev.ThreadID,
-						RunID:       &targetRun.ID,
-						Status:      domain.TurnItemStatusFailed,
-						Failure:     ev.Failure,
-						CompletedAt: &now,
-						UpdatedAt:   now,
-					}
-					if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: errItem}, &targetRun.ID, targetRun.RootNodeID); err != nil {
-						return err
-					}
-				}
-
-				// If interrupted, emit run_interrupt_result item.
-				if termStatus == domain.RunStatusInterrupted {
-					intItem := domain.TurnItem{
-						ID:          domain.NewTurnItemID(),
-						Type:        domain.TurnItemRunInterruptResult,
-						ThreadID:    ev.ThreadID,
-						RunID:       &targetRun.ID,
-						Status:      domain.TurnItemStatusInterrupted,
-						Reason:      ev.Reason,
-						CompletedAt: &now,
-						UpdatedAt:   now,
-					}
-					if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: intItem}, &targetRun.ID, targetRun.RootNodeID); err != nil {
-						return err
-					}
-				}
-
-				// V2 Invariant #7: Decoupled Turn Completion & Post-Turn Checkpoint Capture.
-				// When a turn completes and checkpoints are enabled, transition Run to RunStatusWaiting
-				// and enqueue checkpoint.capture on the thread's FIFO outbox lane.
-				// Queued follow-up turns drain once checkpoint.capture finishes!
-				if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
-					updRun := *targetRun
-					updRun.Status = domain.RunStatusWaiting
-					if err := addEv(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
-						return err
-					}
-					rid := updRun.ID
-					effects = append(effects, domain.PendingOutboxEffect{
-						ID:        domain.NewEffectID(),
-						CommandID: domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)),
-						ThreadID:  ev.ThreadID,
-						Request: domain.OutboxEffectRequest{
-							Type:  domain.EffectCheckpointCapture,
-							RunID: &rid,
-						},
-					})
-				} else {
-					updRun := *targetRun
-					updRun.Status = termStatus
-					updRun.CompletedAt = &now
-					if err := addEv(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
-						return err
-					}
-
-					// Prepare subagent completion delivery if this thread is a child subagent.
-					subagentNotify = e.buildSubagentNotice(&proj, termStatus)
-
-					// Drain next unheld queued run if any.
-					if termStatus == domain.RunStatusCompleted || termStatus == domain.RunStatusInterrupted {
-						qEvs, qEffs, qerr := e.buildPromoteQueuedRunEvents(&proj, domain.NewCommandID(), now)
-						if qerr != nil {
-							return qerr
-						}
-						events = append(events, qEvs...)
-						effects = append(effects, qEffs...)
-					}
-				}
-			}
-
-		case provider.EventSessionExited:
-			det := domain.ProviderSessionDetached{
-				ProviderSessionID: ev.ProviderSessionID,
-				DetachedAt:        now,
-				Reason:            ev.Reason,
-			}
-			if err := addEv(domain.EventProviderSessionDetached, det, ev.RunID, nil); err != nil {
+	case provider.EventTurnTerminal:
+		var targetRun *domain.Run
+		if ev.RunID != nil {
+			targetRun = findRun(&proj, *ev.RunID)
+		}
+		if targetRun == nil {
+			targetRun = e.policy.ActiveRun(&proj)
+		}
+		if ev.ProviderTurn != nil {
+			if err := addEv(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
 				return err
 			}
-			// Settle any still-active run and pending live requests on this thread.
-			if active := e.policy.ActiveRun(&proj); active != nil && active.Status != domain.RunStatusWaiting {
-				updRun := *active
-				updRun.Status = domain.RunStatusFailed
-				updRun.CompletedAt = &now
-				updRun.RecoveryNote = ev.Reason
-				if err := addEv(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
-					return err
-				}
-				retryable := false
-				errItem := domain.TurnItem{
-					ID:       domain.NewTurnItemID(),
-					Type:     domain.TurnItemError,
-					ThreadID: ev.ThreadID,
-					RunID:    &updRun.ID,
-					Status:   domain.TurnItemStatusFailed,
-					Failure: &domain.ProviderFailure{
-						Class:     domain.FailureClassTransportError,
-						Message:   ev.Reason,
-						Retryable: &retryable,
-					},
-					CompletedAt: &now,
-					UpdatedAt:   now,
-				}
-				if err := addEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: errItem}, &updRun.ID, updRun.RootNodeID); err != nil {
-					return err
-				}
-				subagentNotify = e.buildSubagentNotice(&proj, domain.RunStatusFailed)
+			if targetRun != nil && isSupersededTurn(*targetRun, *ev.ProviderTurn) {
+				break
 			}
-			for _, req := range proj.RuntimeRequests {
-				if req.Status == domain.RuntimeRequestPending {
-					updReq := req
-					updReq.Status = domain.RuntimeRequestCancelled
-					updReq.ResolvedAt = &now
-					updReq.Reason = ev.Reason
-					if err := addEv(domain.EventRuntimeRequestUpdated, updReq, updReq.RunID, &updReq.NodeID); err != nil {
-						return err
-					}
+		}
+		if ev.ProviderThreadID != nil {
+			if pth := findProviderThread(&proj, *ev.ProviderThreadID); pth != nil {
+				upth := *pth
+				switch {
+				case lostConversation(ev.Failure):
+					upth.Status = domain.ProviderThreadClosed
+				case ev.ThreadDisposition == provider.ThreadDispositionBroken:
+					upth.Status = domain.ProviderThreadError
+				default:
+					upth.Status = domain.ProviderThreadIdle
+				}
+				upth.UpdatedAt = now
+				if err := addEv(domain.EventProviderThreadUpdated, upth, ev.RunID, nil); err != nil {
+					return err
 				}
 			}
 		}
-
-		if len(events) == 0 && len(effects) == 0 {
-			return nil
+		if targetRun == nil || domain.IsRunTerminal(targetRun.Status) || targetRun.Status == domain.RunStatusWaiting {
+			break
 		}
-		_, err = e.sink.Commit(ctx, CommitInput{
-			Events:      events,
-			Projections: []domain.ThreadProjection{proj},
-			Effects:     effects,
-		})
-		return err
-	}()
-	if err != nil {
-		return err
+
+		termStatus := ev.TerminalStatus
+		if termStatus == "" {
+			termStatus = domain.RunStatusCompleted
+		}
+
+		// V2 Invariant #7: Decoupled Turn Completion & Post-Turn Checkpoint Capture.
+		// When a turn completes and checkpoints are enabled, transition Run to RunStatusWaiting
+		// and enqueue checkpoint.capture on the thread's FIFO outbox lane.
+		// Queued follow-up turns drain once checkpoint.capture finishes!
+		if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
+			rid := targetRun.ID
+			if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
+				return err
+			}
+			updRun := *findRun(&proj, rid)
+			updRun.Status = domain.RunStatusWaiting
+			if err := addEv(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
+				return err
+			}
+			change.effects = append(change.effects, domain.PendingOutboxEffect{
+				ID:        domain.NewEffectID(),
+				CommandID: domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)),
+				ThreadID:  ev.ThreadID,
+				Request: domain.OutboxEffectRequest{
+					Type:  domain.EffectCheckpointCapture,
+					RunID: &rid,
+				},
+			})
+			break
+		}
+		lostRunID := targetRun.ID
+		err = e.concludeRun(change, lostRunID, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure})
+		if err != nil {
+			return err
+		}
+		if lostConversation(ev.Failure) {
+			if err := restoreMergeBacks(change, []domain.RunID{lostRunID}); err != nil {
+				return err
+			}
+			if err := e.rebuildConversation(change, proj.Thread.ProviderInstanceID, historyWithout(proj, lostRunID)); err != nil {
+				return err
+			}
+		}
+
+	case provider.EventSessionExited:
+		det := domain.ProviderSessionDetached{
+			ProviderSessionID: ev.ProviderSessionID,
+			DetachedAt:        now,
+			Reason:            ev.Reason,
+		}
+		if err := addEv(domain.EventProviderSessionDetached, det, ev.RunID, nil); err != nil {
+			return err
+		}
+		if err := idleProviderThreads(change, func(pt domain.ProviderThread) bool {
+			return pt.ProviderSessionID != nil && *pt.ProviderSessionID == ev.ProviderSessionID
+		}); err != nil {
+			return err
+		}
+		continuesSession := func(run domain.Run) bool {
+			return run.ContinuesSessionID != nil && *run.ContinuesSessionID == ev.ProviderSessionID
+		}
+		if err := cancelQueuedRuns(change, domain.NewCommandID(), continuesSession); err != nil {
+			return err
+		}
+		active := e.policy.ActiveRun(&proj)
+		if active != nil && active.Status != domain.RunStatusWaiting &&
+			(runsOnSession(&proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
+			failure := sessionExitFailure(ev)
+			err = e.concludeRun(change, active.ID, runOutcome{
+				status:       domain.RunStatusFailed,
+				reason:       failure.Message,
+				recoveryNote: failure.Message,
+				failure:      &failure,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		onSession := func(sub domain.Subagent) bool {
+			return sub.RunID != nil && slices.ContainsFunc(proj.Runs, func(run domain.Run) bool {
+				return run.ID == *sub.RunID && runsOnSession(&proj, run, ev.ProviderSessionID)
+			})
+		}
+		if err := endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted); err != nil {
+			return err
+		}
 	}
 
-	if subagentNotify != nil {
-		e.deliverSubagentCompletion(ctx, *subagentNotify)
-	}
-	return nil
-}
-
-// RecordEffectOutcome handles terminal effect execution failures reported by EffectWorker.
-func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) error {
-	if outcome.Succeeded {
+	if len(change.events) == 0 && len(change.effects) == 0 {
 		return nil
 	}
-	if outcome.Type == domain.EffectProviderTurnStart && outcome.RunID != nil {
-		failure := domain.ProviderFailure{
-			Class:   domain.FailureClassProviderError,
-			Message: outcome.Error,
-		}
-		if outcome.Failure != nil {
-			failure = *outcome.Failure
-		}
-		_, err := e.handleProviderTurnFailedCmd(ctx, domain.ProviderTurnFailedCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_eff_fail_%s", outcome.EffectID)),
-				ThreadID:  outcome.ThreadID,
-				Type:      domain.CmdProviderTurnFailed,
-			},
-			RunID:     *outcome.RunID,
-			AttemptID: outcome.AttemptID,
-			Failure:   failure,
-		})
-		return err
+	_, err = e.sink.Commit(ctx, CommitInput{
+		Events:      change.events,
+		Projections: []domain.ThreadProjection{proj},
+		Effects:     change.effects,
+	})
+	return err
+}
+
+func isSupersededTurn(run domain.Run, turn domain.ProviderTurn) bool {
+	return turn.RunAttemptID != nil && run.ActiveAttemptID != nil && *turn.RunAttemptID != *run.ActiveAttemptID
+}
+
+func sessionExitFailure(ev provider.ProviderEvent) domain.ProviderFailure {
+	if ev.Failure != nil {
+		return *ev.Failure
 	}
-	if outcome.Type == domain.EffectProviderTurnSteer && outcome.SteerDeclined && outcome.MessageID != nil {
-		return e.requeueDeclinedSteer(ctx, outcome)
+	retryable := false
+	return domain.ProviderFailure{
+		Class:     domain.FailureClassTransportError,
+		Message:   cmp.Or(ev.Reason, "Provider session ended before the run finished"),
+		Retryable: &retryable,
 	}
-	return nil
 }
 
 func findUserTurnItemIDForMessage(proj *domain.ThreadProjection, msgID domain.MessageID) domain.TurnItemID {
@@ -3776,47 +3113,9 @@ func (e *Engine) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome
 	}
 	now := e.now()
 
-	var (
-		events  []domain.DomainEvent
-		effects []domain.PendingOutboxEffect
-	)
-	if e.policy.ActiveRun(&proj) == nil && !e.policy.HasPendingCheckpoint(&proj) {
-		evs, effs, _, err := e.buildStartRunEvents(
-			&proj,
-			cmdID,
-			msg.ID,
-			msg.Text,
-			msg.Attachments,
-			modelSel,
-			msg.CreatedBy,
-			msg.CreationSource,
-			msg.SenderThreadID,
-			false,
-			now,
-		)
-		if err != nil {
-			return err
-		}
-		events = evs
-		effects = effs
-	} else {
-		evs, _, err := e.buildQueuedRunEvents(
-			&proj,
-			msg.ID,
-			msg.Text,
-			msg.Attachments,
-			modelSel,
-			msg.CreatedBy,
-			msg.CreationSource,
-			msg.SenderThreadID,
-			false,
-			false,
-			now,
-		)
-		if err != nil {
-			return err
-		}
-		events = evs
+	change := &threadChange{proj: &proj, now: now}
+	if err := e.buildFollowUp(change, cmdID, queuedMessage{message: *msg, model: modelSel}); err != nil {
+		return err
 	}
 
 	receipt := domain.CommandReceipt{
@@ -3830,9 +3129,9 @@ func (e *Engine) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome
 	_, err = e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmdID,
 		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
+		Effects:     change.effects,
 	})
 	return err
 }
@@ -3864,103 +3163,36 @@ func (e *Engine) bindRunProviderThread(
 	threadID domain.ThreadID,
 	runID domain.RunID,
 	attemptID domain.RunAttemptID,
+	sessionID domain.ProviderSessionID,
 	pt domain.ProviderThread,
-	consumedXfrID *domain.ContextTransferID,
-	consumedHndID *domain.ContextHandoffID,
 ) error {
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
-	if err != nil || !ok {
-		return err
-	}
-	now := e.now()
-	var events []domain.DomainEvent
-	add := func(t domain.EventType, payload any) error {
-		ev, err := domain.NewDomainEvent(t, threadID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		if err := ApplyEvent(&proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
 	if pt.AppThreadID == nil {
-		tid := threadID
-		pt.AppThreadID = &tid
+		pt.AppThreadID = &threadID
 	}
-	if err := add(domain.EventProviderThreadUpdated, pt); err != nil {
-		return err
-	}
-	if run := findRun(&proj, runID); run != nil {
-		uRun := *run
-		ptid := pt.ID
-		uRun.ProviderThreadID = &ptid
-		if err := add(domain.EventRunUpdated, uRun); err != nil {
+	return e.updateThread(ctx, threadID, func(change *threadChange) error {
+		if err := change.emit(domain.EventProviderThreadUpdated, pt, &runID, nil); err != nil {
 			return err
 		}
-	}
-	for _, att := range proj.Attempts {
-		if att.ID == attemptID {
-			uAtt := att
-			uAtt.ProviderThreadID = pt.ID
-			if pt.NativeThreadRef != nil {
-				uAtt.NativeThreadID = pt.NativeThreadRef.NativeID
-			}
-			if err := add(domain.EventRunAttemptUpdated, uAtt); err != nil {
+		if run := findRun(change.proj, runID); run != nil {
+			bound := *run
+			bound.ProviderThreadID = &pt.ID
+			if err := change.emit(domain.EventRunUpdated, bound, &runID, nil); err != nil {
 				return err
 			}
-			break
 		}
-	}
-	if consumedXfrID != nil {
-		for _, xfr := range proj.ContextTransfers {
-			if xfr.ID == *consumedXfrID {
-				uXfr := xfr
-				uXfr.Status = domain.ContextTransferConsumed
-				uXfr.TargetRunID = &runID
-				uXfr.ConsumedAt = &now
-				uXfr.UpdatedAt = now
-				if err := add(domain.EventContextTransferUpdated, uXfr); err != nil {
-					return err
-				}
-				break
+		for _, attempt := range change.proj.Attempts {
+			if attempt.ID != attemptID {
+				continue
 			}
-		}
-	}
-	if consumedHndID != nil {
-		for _, h := range proj.ContextHandoffs {
-			if h.ID == *consumedHndID {
-				uH := h
-				uH.TargetRunID = runID
-				uH.ToProviderThreadID = pt.ID
-				uH.UpdatedAt = now
-				nativeID := ""
-				if pt.NativeThreadRef != nil {
-					nativeID = pt.NativeThreadRef.NativeID
-				}
-				uH.Delivery = &domain.ContextHandoffDelivery{
-					NativeThreadID: nativeID,
-					Status:         "injected",
-				}
-				if err := add(domain.EventContextHandoffUpdated, uH); err != nil {
-					return err
-				}
-				break
+			attempt.ProviderThreadID = pt.ID
+			attempt.ProviderSessionID = &sessionID
+			if pt.NativeThreadRef != nil {
+				attempt.NativeThreadID = pt.NativeThreadRef.NativeID
 			}
+			return change.emit(domain.EventRunAttemptUpdated, attempt, &runID, nil)
 		}
-	}
-
-	_, err = e.sink.Commit(ctx, CommitInput{
-		Events:      events,
-		Projections: []domain.ThreadProjection{proj},
+		return nil
 	})
-	return err
 }
 
 func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain.CheckpointCaptureCompleteCommand) (domain.CommandReceipt, error) {
@@ -3968,7 +3200,6 @@ func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain
 		cmd.CommandID = domain.NewCommandID()
 	}
 
-	var subagentNotify *subagentCompletionNotice
 	var receipt domain.CommandReceipt
 
 	unlock := e.lockThread(cmd.ThreadID)
@@ -4069,9 +3300,6 @@ func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain
 				}
 				events = append(events, evRun)
 
-				// Notify parent if this thread is a child subagent.
-				subagentNotify = e.buildSubagentNotice(&proj, domain.RunStatusCompleted)
-
 				// Now that BOTH the turn AND post-turn checkpoint have settled, drain next queued run!
 				qEvs, qEffs, qerr := e.buildPromoteQueuedRunEvents(&proj, domain.NewCommandID(), now)
 				if qerr != nil {
@@ -4105,10 +3333,6 @@ func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain
 	}()
 	if err != nil {
 		return domain.CommandReceipt{}, err
-	}
-
-	if subagentNotify != nil {
-		e.deliverSubagentCompletion(ctx, *subagentNotify)
 	}
 	return receipt, nil
 }
@@ -4145,7 +3369,7 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 
 	var rolledBackRuns []domain.RunID
 	for _, r := range proj.Runs {
-		if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack {
+		if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack && !isQueued(r) {
 			rolledBackRuns = append(rolledBackRuns, r.ID)
 		}
 	}
@@ -4171,14 +3395,27 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 	if err := ApplyEvent(&proj, ev); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	events := []domain.DomainEvent{ev}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{ev}}
+	if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	instanceID := proj.Thread.ProviderInstanceID
+	switch {
+	case cmd.ResetConversation:
+		err = e.rebuildConversation(change, instanceID, proj)
+	case pendingContext(&proj) != nil:
+		err = e.rebuildPendingContext(change, instanceID, proj)
+	}
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
 
 	// Drain any queued run that waited behind the rollback.
 	qEvs, qEffs, err := e.buildPromoteQueuedRunEvents(&proj, domain.NewCommandID(), now)
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	events = append(events, qEvs...)
+	events := append(change.events, qEvs...)
 
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,
@@ -4232,6 +3469,10 @@ func (e *Engine) handleCheckpointRollbackFail(ctx context.Context, cmd domain.Ch
 	if err := ApplyEvent(&proj, ev); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	change := &threadChange{proj: &proj, now: now, events: []domain.DomainEvent{ev}}
+	if err := holdQueue(change); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	receipt := domain.CommandReceipt{
 		CommandID:     cmd.CommandID,
 		AggregateKind: domain.AggregateThread,
@@ -4243,113 +3484,7 @@ func (e *Engine) handleCheckpointRollbackFail(ctx context.Context, cmd domain.Ch
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,
-		Events:      []domain.DomainEvent{ev},
-		Projections: []domain.ThreadProjection{proj},
-	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
-}
-
-func (e *Engine) handleDelegatedTaskComplete(ctx context.Context, cmd domain.DelegatedTaskCompleteCommand) (domain.CommandReceipt, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
-	parentID := cmd.ParentThreadID
-	if parentID == "" {
-		parentID = cmd.ThreadID
-	}
-	unlock := e.lockThread(parentID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, parentID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	var events []domain.DomainEvent
-
-	for _, sub := range proj.Subagents {
-		if sub.ID == cmd.SubagentID {
-			upd := sub
-			upd.Status = cmd.Status
-			upd.Result = cmd.Result
-			upd.CompletedAt = &now
-			upd.UpdatedAt = now
-			ev, err := domain.NewDomainEvent(domain.EventSubagentUpdated, parentID, upd, now)
-			if err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			ev.RunID = upd.RunID
-			nid := upd.ID
-			ev.NodeID = &nid
-			if err := ApplyEvent(&proj, ev); err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			events = append(events, ev)
-			break
-		}
-	}
-
-	for _, n := range proj.Nodes {
-		if n.ID == cmd.SubagentID {
-			upd := n
-			upd.Status = mapSubagentToNodeStatus(cmd.Status)
-			upd.CompletedAt = &now
-			ev, err := domain.NewDomainEvent(domain.EventNodeUpdated, parentID, upd, now)
-			if err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			if err := ApplyEvent(&proj, ev); err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			events = append(events, ev)
-			break
-		}
-	}
-
-	for _, it := range proj.TurnItems {
-		if it.Type == domain.TurnItemSubagent && it.SubagentID != nil && *it.SubagentID == cmd.SubagentID {
-			upd := it
-			upd.Status = mapSubagentToTurnItemStatus(cmd.Status)
-			upd.Result = cmd.Result
-			upd.CompletedAt = &now
-			upd.UpdatedAt = now
-			ev, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, parentID, TurnItemUpdatedPayload{Item: upd}, now)
-			if err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			if err := ApplyEvent(&proj, ev); err != nil {
-				return domain.CommandReceipt{}, err
-			}
-			events = append(events, ev)
-			break
-		}
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmd.CommandID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(parentID),
-		CommandType:   domain.CmdDelegatedTaskComplete,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmd.CommandID,
-		Receipt:     &receipt,
-		Events:      events,
+		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
 	})
 	if err != nil {
@@ -4404,103 +3539,6 @@ func (e *Engine) handleProviderSessionDetachCmd(ctx context.Context, cmd domain.
 	return *res.Receipt, nil
 }
 
-func (e *Engine) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.ProviderTurnFailedCommand) (domain.CommandReceipt, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
-
-	var subagentNotify *subagentCompletionNotice
-	var receipt domain.CommandReceipt
-
-	unlock := e.lockThread(cmd.ThreadID)
-	err := func() error {
-		defer unlock()
-
-		if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
-			return err
-		} else if found {
-			receipt = existing
-			return nil
-		}
-
-		proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return ErrThreadNotFound
-		}
-
-		now := e.now()
-		var events []domain.DomainEvent
-		if run := findRun(&proj, cmd.RunID); run != nil && !domain.IsRunTerminal(run.Status) {
-			upd := *run
-			upd.Status = domain.RunStatusFailed
-			upd.CompletedAt = &now
-			evRun, err := domain.NewDomainEvent(domain.EventRunUpdated, cmd.ThreadID, upd, now)
-			if err != nil {
-				return err
-			}
-			evRun.RunID = &upd.ID
-			if err := ApplyEvent(&proj, evRun); err != nil {
-				return err
-			}
-			events = append(events, evRun)
-
-			failCopy := cmd.Failure
-			errItem := domain.TurnItem{
-				ID:          domain.NewTurnItemID(),
-				Type:        domain.TurnItemError,
-				ThreadID:    cmd.ThreadID,
-				RunID:       &upd.ID,
-				Status:      domain.TurnItemStatusFailed,
-				Failure:     &failCopy,
-				CompletedAt: &now,
-				UpdatedAt:   now,
-			}
-			evErr, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, cmd.ThreadID, TurnItemUpdatedPayload{Item: errItem}, now)
-			if err != nil {
-				return err
-			}
-			evErr.RunID = &upd.ID
-			if err := ApplyEvent(&proj, evErr); err != nil {
-				return err
-			}
-			events = append(events, evErr)
-
-			subagentNotify = e.buildSubagentNotice(&proj, domain.RunStatusFailed)
-		}
-
-		r := domain.CommandReceipt{
-			CommandID:     cmd.CommandID,
-			AggregateKind: domain.AggregateThread,
-			AggregateID:   string(cmd.ThreadID),
-			CommandType:   domain.CmdProviderTurnFailed,
-			AcceptedAt:    now,
-			Status:        domain.ReceiptAccepted,
-		}
-		res, err := e.sink.Commit(ctx, CommitInput{
-			CommandID:   &cmd.CommandID,
-			Receipt:     &r,
-			Events:      events,
-			Projections: []domain.ThreadProjection{proj},
-		})
-		if err != nil {
-			return err
-		}
-		receipt = *res.Receipt
-		return nil
-	}()
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	if subagentNotify != nil {
-		e.deliverSubagentCompletion(ctx, *subagentNotify)
-	}
-	return receipt, nil
-}
-
 func (e *Engine) handleRunOutputSubmit(ctx context.Context, cmd domain.RunOutputSubmitCommand) (domain.CommandReceipt, error) {
 	if cmd.CommandID == "" {
 		cmd.CommandID = domain.NewCommandID()
@@ -4549,70 +3587,6 @@ func (e *Engine) handleRunOutputSubmit(ctx context.Context, cmd domain.RunOutput
 	return *res.Receipt, nil
 }
 
-type subagentCompletionNotice struct {
-	parentThreadID domain.ThreadID
-	childThreadID  domain.ThreadID
-	status         domain.SubagentStatus
-	result         string
-}
-
-func (e *Engine) buildSubagentNotice(childProj *domain.ThreadProjection, runStatus domain.RunStatus) *subagentCompletionNotice {
-	if childProj.Thread.Lineage.ParentThreadID == nil ||
-		childProj.Thread.Lineage.RelationshipToParent == nil ||
-		*childProj.Thread.Lineage.RelationshipToParent != domain.ThreadRelationshipSubagent {
-		return nil
-	}
-	var resultText string
-	for i := len(childProj.Messages) - 1; i >= 0; i-- {
-		if childProj.Messages[i].Role == domain.MessageRoleAssistant && strings.TrimSpace(childProj.Messages[i].Text) != "" {
-			resultText = childProj.Messages[i].Text
-			break
-		}
-	}
-	if resultText == "" {
-		for i := len(childProj.TurnItems) - 1; i >= 0; i-- {
-			if childProj.TurnItems[i].Type == domain.TurnItemError && childProj.TurnItems[i].Failure != nil {
-				resultText = childProj.TurnItems[i].Failure.Message
-				break
-			}
-		}
-	}
-	return &subagentCompletionNotice{
-		parentThreadID: *childProj.Thread.Lineage.ParentThreadID,
-		childThreadID:  childProj.Thread.ID,
-		status:         mapRunToSubagentStatus(runStatus),
-		result:         resultText,
-	}
-}
-
-func (e *Engine) deliverSubagentCompletion(ctx context.Context, notice subagentCompletionNotice) {
-	parentProj, ok, err := e.GetThreadProjection(ctx, notice.parentThreadID)
-	if err != nil || !ok {
-		return
-	}
-	var subID domain.NodeID
-	for _, sub := range parentProj.Subagents {
-		if sub.ChildThreadID != nil && *sub.ChildThreadID == notice.childThreadID {
-			subID = sub.ID
-			break
-		}
-	}
-	if subID == "" {
-		return
-	}
-	_, _ = e.handleDelegatedTaskComplete(ctx, domain.DelegatedTaskCompleteCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.CommandID(fmt.Sprintf("cmd_sub_done_%s_%s", notice.childThreadID, notice.status)),
-			ThreadID:  notice.parentThreadID,
-			Type:      domain.CmdDelegatedTaskComplete,
-		},
-		ParentThreadID: notice.parentThreadID,
-		SubagentID:     subID,
-		Status:         notice.status,
-		Result:         notice.result,
-	})
-}
-
 func nextRunOrdinal(proj *domain.ThreadProjection) int {
 	maxOrd := 0
 	for _, r := range proj.Runs {
@@ -4621,16 +3595,6 @@ func nextRunOrdinal(proj *domain.ThreadProjection) int {
 		}
 	}
 	return maxOrd + 1
-}
-
-func nextQueuePosition(proj *domain.ThreadProjection) int {
-	maxPos := 0
-	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusQueued && r.QueuePosition != nil && *r.QueuePosition > maxPos {
-			maxPos = *r.QueuePosition
-		}
-	}
-	return maxPos + 1
 }
 
 func mapRunToAttemptStatus(s domain.RunStatus) domain.RunAttemptStatus {

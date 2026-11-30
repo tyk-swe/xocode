@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -129,7 +130,10 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			run, runErr := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
+			run, startErr := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+			runErr := errors.Join(startErr, a.Drain(ctx))
+			stopWatching()
 			detail, _, _ := a.Workflows().GetRun(context.Background(), run.ID)
 
 			if st.asJSON && run.ID != "" {
@@ -379,11 +383,12 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				Reason: reason,
 			})
 			if err != nil {
-				return err
+				return errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr()))
 			}
 
 			var resumedRun *domain.WorkflowRun
 			var resumeErr error
+			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
 			if resumeFlag {
 				r, rerr := a.Workflows().Resume(ctx, runID)
 				if r.ID != "" {
@@ -391,6 +396,8 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				}
 				resumeErr = rerr
 			}
+			resumeErr = errors.Join(resumeErr, a.Drain(ctx))
+			stopWatching()
 
 			if st.asJSON {
 				payload := map[string]any{
@@ -436,7 +443,10 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 			defer func() { _ = a.Close(context.Background()) }()
 
 			runID := domain.WorkflowRunID(args[0])
-			run, runErr := a.Workflows().Resume(ctx, runID)
+			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
+			run, resumeErr := a.Workflows().Resume(ctx, runID)
+			runErr := errors.Join(resumeErr, a.Drain(ctx))
+			stopWatching()
 			detail, _, _ := a.Workflows().GetRun(context.Background(), runID)
 
 			if st.asJSON {
@@ -470,15 +480,15 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = a.Close(context.Background()) }()
 
 			runID := domain.WorkflowRunID(args[0])
-			run, err := a.Workflows().Cancel(ctx, runID, reason)
-			if err != nil {
+			run, err := a.CancelWorkflow(ctx, runID, reason)
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 

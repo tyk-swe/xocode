@@ -120,6 +120,11 @@ func (r renderer) user(user User, width int) []string {
 	for _, line := range wrap(user.Text, width-panelChrome) {
 		content = append(content, r.filled(line, text))
 	}
+	if len(user.Attachments) > 0 {
+		for _, line := range wrap("attached "+strings.Join(user.Attachments, ", "), width-panelChrome) {
+			content = append(content, r.filled(line, r.fg(r.palette.Muted)))
+		}
+	}
 	if user.Tag != "" {
 		content = append(content, r.filled(user.Tag, r.fg(r.palette.Muted)))
 	}

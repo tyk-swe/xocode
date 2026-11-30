@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,6 +76,25 @@ func (s *rootState) openApp(ctx context.Context, extra ...app.Option) (*app.App,
 
 func (s *rootState) openReader(ctx context.Context) (*app.App, error) {
 	return s.openApp(ctx, app.WithSharedRead())
+}
+
+func (s *rootState) openController(ctx context.Context) (*app.App, error) {
+	a, err := s.openApp(ctx)
+	if errors.Is(err, app.ErrHomeInUse) {
+		return s.openReader(ctx)
+	}
+	return a, err
+}
+
+func (s *rootState) openSender(ctx context.Context, relayable bool) (*app.App, error) {
+	if relayable {
+		return s.openController(ctx)
+	}
+	a, err := s.openApp(ctx)
+	if errors.Is(err, app.ErrHomeInUse) {
+		return nil, fmt.Errorf("%w; use --queue or --steer to send to the running process", err)
+	}
+	return a, err
 }
 
 func (s *rootState) writeJSON(cmd *cobra.Command, v any) error {
@@ -163,6 +183,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newConfigCmd(st),
 		newDoctorCmd(st),
 		newVersionCmd(st),
+		newMCPBridgeCmd(),
 	)
 
 	return root

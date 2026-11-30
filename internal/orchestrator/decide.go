@@ -125,6 +125,14 @@ func (CommandPolicy) DecideQueuedRunEdit(
 			Detail:    "queued run edit requires non-empty text or attachments",
 		}
 	}
+	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
+		return CommandDecision{}, &PolicyError{
+			Err:       ErrCommandRejected,
+			CommandID: cmd.CommandID,
+			ThreadID:  proj.Thread.ID,
+			Detail:    err.Error(),
+		}
+	}
 
 	next := CloneProjection(proj)
 	target := findRun(&next, cmd.RunID)
@@ -290,14 +298,24 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 			Detail:     "slash maintenance command cannot steer an active turn",
 		}
 	}
-	if !caps.Turns.SupportsActiveSteering {
+	restart := !caps.Turns.SupportsActiveSteering
+	if restart && !caps.Turns.SteersByRestart() {
 		return CommandDecision{}, &PolicyError{
 			Err:        ErrCapabilityUnsupported,
 			CommandID:  cmd.CommandID,
 			ThreadID:   proj.Thread.ID,
 			InstanceID: proj.Thread.ProviderInstanceID,
 			Capability: "active_steering",
-			Detail:     fmt.Sprintf("provider %s does not support live active-run steering", proj.Thread.ProviderInstanceID),
+			Detail:     fmt.Sprintf("provider %s cannot steer an active run", proj.Thread.ProviderInstanceID),
+		}
+	}
+	if restart && !p.HasRunningProviderTurn(&next, target) {
+		return CommandDecision{}, &PolicyError{
+			Err:        ErrCommandRejected,
+			CommandID:  cmd.CommandID,
+			ThreadID:   proj.Thread.ID,
+			InstanceID: proj.Thread.ProviderInstanceID,
+			Detail:     fmt.Sprintf("target run %s has no running turn to interrupt yet", target.ID),
 		}
 	}
 
@@ -379,6 +397,17 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		ms := queued.ModelSelection
 		modelSel = &ms
 	}
+	if restart {
+		restartEvents, effect, err := decideRestartAttempt(&next, cmd.CommandID, targetID, mid, modelSel, now)
+		if err != nil {
+			return CommandDecision{}, err
+		}
+		return CommandDecision{
+			Events:     append(events, restartEvents...),
+			Projection: next,
+			Effects:    []domain.PendingOutboxEffect{effect},
+		}, nil
+	}
 	effects := []domain.PendingOutboxEffect{
 		{
 			ID:        domain.EffectID(deterministicPrefixedID("eff", cmd.CommandID, proj.Thread.ID, "steer")),
@@ -420,6 +449,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
 	started := queued
+	started.Ordinal = startOrdinal(&next, queued)
 	started.Status = domain.RunStatusStarting
 	started.QueuePosition = nil
 	started.QueueHeld = false
@@ -559,6 +589,15 @@ func (CommandPolicy) DecideThreadSettleSet(
 	}
 	if proj.Thread.DeletedAt != nil {
 		return CommandDecision{}, ErrThreadDeleted
+	}
+
+	if busy := busyReason(&proj); cmd.Settled && busy != "" {
+		return CommandDecision{}, &PolicyError{
+			Err:       ErrActiveRunInProgress,
+			CommandID: cmd.CommandID,
+			ThreadID:  proj.Thread.ID,
+			Detail:    "cannot settle the thread while " + busy,
+		}
 	}
 
 	next := CloneProjection(proj)

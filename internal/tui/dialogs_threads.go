@@ -91,7 +91,8 @@ func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
 		all = append(all, m.archivedThreads...)
 	}
 	all = slices.DeleteFunc(all, func(t domain.ThreadShell) bool {
-		return !domain.IsListedThreadLineage(t.Lineage) || t.DeletedAt != nil
+		hidden := !domain.IsListedThreadLineage(t.Lineage) && t.PendingRuntimeRequest == nil
+		return hidden || t.DeletedAt != nil
 	})
 	slices.SortStableFunc(all, func(a, b domain.ThreadShell) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	return all

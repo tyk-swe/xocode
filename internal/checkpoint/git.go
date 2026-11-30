@@ -429,6 +429,17 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	return "", err
 }
 
+func HeadCommit(ctx context.Context, dir string) (string, error) {
+	commit, ok, err := resolveHeadCommit(ctx, dir, defaultCommandTimeout)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("checkpoint: %s has no commit to branch from", dir)
+	}
+	return commit, nil
+}
+
 func resolveHeadCommit(ctx context.Context, dir string, timeout time.Duration) (string, bool, error) {
 	res, err := runGit(ctx, gitExecOptions{
 		op:      "resolve-head",

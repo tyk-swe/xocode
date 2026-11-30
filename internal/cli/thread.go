@@ -1,14 +1,19 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -26,8 +31,10 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadListCmd(st),
 		newThreadShowCmd(st),
 		newThreadForkCmd(st),
+		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
 		newThreadStopCmd(st),
+		newThreadQueueCmd(st),
 		newThreadApproveCmd(st),
 		newThreadAnswerCmd(st),
 		newThreadDeleteCmd(st),
@@ -48,7 +55,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		branchFlag      string
 		baseBranchFlag  string
 		titleFlag       string
-		waitFlag        bool
+		attachFlags     []string
 	)
 
 	cmd := &cobra.Command{
@@ -96,7 +103,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 
 			prompt := strings.TrimSpace(strings.Join(args, " "))
 			var initMsg *domain.InitialMessageInput
-			if prompt != "" {
+			if prompt != "" || len(attachFlags) > 0 {
 				initMsg = &domain.InitialMessageInput{
 					MessageID: domain.NewMessageID(),
 					Text:      prompt,
@@ -107,72 +114,69 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if title == "" && prompt != "" {
 				title = truncateText(prompt, 60)
 			}
+			if title == "" && len(attachFlags) > 0 {
+				title = truncateText(filepath.Base(attachFlags[0]), 60)
+			}
 
-			proj, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
-				CommandID:       domain.NewCommandID(),
-				ProjectID:       project.ID,
-				Title:           title,
-				ModelSelection:  modelSel,
-				RuntimeMode:     runtimeMode,
-				InteractionMode: interactionMode,
-				CreateWorktree:  useWorktree,
-				Branch:          branchFlag,
-				BaseBranch:      baseBranchFlag,
-				CreatedBy:       domain.ActorUser,
-				CreationSource:  domain.CreationSourceCLI,
-				InitialMessage:  initMsg,
+			commandID := domain.NewCommandID()
+			proj, err := app.Attaching(ctx, a, commandID, attachFlags, func(attachments []domain.ChatAttachment) (domain.ThreadProjection, error) {
+				if initMsg != nil {
+					initMsg.Attachments = attachments
+				}
+				return a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+					CommandID:       commandID,
+					ProjectID:       project.ID,
+					Title:           title,
+					ModelSelection:  modelSel,
+					RuntimeMode:     runtimeMode,
+					InteractionMode: interactionMode,
+					CreateWorktree:  useWorktree,
+					Branch:          branchFlag,
+					BaseBranch:      baseBranchFlag,
+					CreatedBy:       domain.ActorUser,
+					CreationSource:  domain.CreationSourceCLI,
+					InitialMessage:  initMsg,
+				})
 			})
 			if err != nil {
 				return err
 			}
 
-			var runResult *domain.Run
-			if waitFlag && len(proj.Runs) > 0 {
-				runID := proj.Runs[len(proj.Runs)-1].ID
-				finalRun, err := a.Engine().WaitForRun(ctx, proj.Thread.ID, runID)
-				if err != nil {
+			if !st.asJSON {
+				printThreadCreated(cmd.OutOrStdout(), proj)
+			}
+
+			if initMsg == nil {
+				if err := st.drain(ctx, a, cmd.ErrOrStderr()); err != nil {
 					return err
 				}
-				runResult = &finalRun
-				if updated, ok, err := a.Engine().GetThreadProjection(ctx, proj.Thread.ID); err == nil && ok {
-					proj = updated
+				if st.asJSON {
+					return st.writeJSON(cmd, map[string]any{"thread": proj.Thread, "projection": proj})
 				}
+				return nil
 			}
+
+			run, finalProj, waitErr := st.awaitMessage(ctx, a, cmd.ErrOrStderr(), proj.Thread.ID, initMsg.MessageID)
+			if run.ID == "" {
+				return waitErr
+			}
+			runs := waitedRuns(finalProj, []domain.Run{run})
+			outcome := cmp.Or(waitErr, st.firstFailure(finalProj, runs))
 
 			if st.asJSON {
 				payload := map[string]any{
-					"thread":     proj.Thread,
-					"projection": proj,
+					"thread":     finalProj.Thread,
+					"projection": finalProj,
+					"run":        run,
 				}
-				if runResult != nil {
-					payload["run"] = runResult
+				if outcome != nil {
+					payload["error"] = outcome.Error()
 				}
-				return st.writeJSON(cmd, payload)
+				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "Thread %s created (%s, provider=%s", proj.Thread.ID, proj.Thread.Title, proj.Thread.ProviderInstanceID)
-			if proj.Thread.ModelSelection.Model != "" {
-				fmt.Fprintf(out, ", model=%s", proj.Thread.ModelSelection.Model)
-			}
-			if eff, ok := proj.Thread.ModelSelection.Options["effort"].(string); ok && strings.TrimSpace(eff) != "" {
-				fmt.Fprintf(out, ", effort=%s", eff)
-			}
-			if fast, ok := proj.Thread.ModelSelection.Options["fastMode"].(bool); ok && fast {
-				fmt.Fprintf(out, ", fast=true")
-			}
-			if proj.Thread.WorktreePath != "" {
-				fmt.Fprintf(out, ", worktree=%s", proj.Thread.WorktreePath)
-			}
-			fmt.Fprintln(out, ")")
-
-			if runResult != nil {
-				fmt.Fprintf(out, "Run %s status: %s\n", runResult.ID, runResult.Status)
-				if reply := latestAssistantMessage(proj, &runResult.ID); reply != "" {
-					fmt.Fprintf(out, "\n%s\n", reply)
-				}
-			}
-			return nil
+			printRunResults(cmd.OutOrStdout(), finalProj, runs)
+			return outcome
 		},
 	}
 
@@ -187,24 +191,45 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&branchFlag, "branch", "", "Branch name when creating a worktree")
 	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
-	cmd.Flags().BoolVar(&waitFlag, "wait", false, "Wait for the initial turn (and post-turn checkpoint) to complete")
+	cmd.Flags().Bool("wait", false, "Has no effect, start always waits for the initial turn")
+	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
 	return cmd
+}
+
+func printThreadCreated(out io.Writer, proj domain.ThreadProjection) {
+	fmt.Fprintf(out, "Thread %s created (%s, provider=%s", proj.Thread.ID, proj.Thread.Title, proj.Thread.ProviderInstanceID)
+	if proj.Thread.ModelSelection.Model != "" {
+		fmt.Fprintf(out, ", model=%s", proj.Thread.ModelSelection.Model)
+	}
+	if eff, ok := proj.Thread.ModelSelection.Options["effort"].(string); ok && strings.TrimSpace(eff) != "" {
+		fmt.Fprintf(out, ", effort=%s", eff)
+	}
+	if fast, ok := proj.Thread.ModelSelection.Options["fastMode"].(bool); ok && fast {
+		fmt.Fprintf(out, ", fast=true")
+	}
+	if proj.Thread.WorktreePath != "" {
+		fmt.Fprintf(out, ", worktree=%s", proj.Thread.WorktreePath)
+	}
+	fmt.Fprintln(out, ")")
+	if len(proj.Runs) > 0 {
+		fmt.Fprintf(out, "Run %s started\n", proj.Runs[len(proj.Runs)-1].ID)
+	}
 }
 
 func newThreadSendCmd(st *rootState) *cobra.Command {
 	var (
-		modelFlag  string
-		effortFlag string
-		fastFlag   bool
-		steerFlag  bool
-		queueFlag  bool
-		waitFlag   bool
+		modelFlag   string
+		effortFlag  string
+		fastFlag    bool
+		steerFlag   bool
+		queueFlag   bool
+		attachFlags []string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "send <thread-id> <message>",
+		Use:   "send <thread-id> [message]",
 		Short: "Send a message to an existing thread",
-		Args:  cobra.MinimumNArgs(2),
+		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			effort, err := normalizeEffortFlag(effortFlag)
 			if err != nil {
@@ -212,7 +237,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			}
 
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openSender(ctx, steerFlag || queueFlag)
 			if err != nil {
 				return err
 			}
@@ -220,8 +245,8 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 
 			threadID := domain.ThreadID(args[0])
 			text := strings.TrimSpace(strings.Join(args[1:], " "))
-			if text == "" {
-				return fmt.Errorf("message must not be empty")
+			if text == "" && len(attachFlags) == 0 {
+				return fmt.Errorf("message must not be empty without attachments")
 			}
 
 			var modelSelOverride *domain.ModelSelection
@@ -243,10 +268,13 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					updatedSel.Model = trimmedModel
 				}
 				updatedSel = applyModelOptionFlags(updatedSel, effort, fastChanged, fastFlag)
-				if _, err := a.Engine().UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-					CommandID:      domain.NewCommandID(),
-					ThreadID:       threadID,
-					ModelSelection: &updatedSel,
+				if _, err := a.Submit(ctx, domain.ThreadModelSelectionSetCommand{
+					BaseCommand: domain.BaseCommand{
+						CommandID: domain.NewCommandID(),
+						ThreadID:  threadID,
+						Type:      domain.CmdThreadModelSelectionSet,
+					},
+					ModelSelection: updatedSel,
 				}); err != nil {
 					return err
 				}
@@ -264,82 +292,77 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				explicitQueue = true
 			}
 
-			res, err := a.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
-				BaseCommand: domain.BaseCommand{
-					CommandID: domain.NewCommandID(),
-					ThreadID:  threadID,
-					Type:      domain.CmdMessageDispatch,
-				},
-				MessageID:      domain.NewMessageID(),
-				Text:           text,
-				ModelSelection: modelSelOverride,
-				DispatchMode:   domain.DispatchMode{Type: modeType},
-				DeliveryIntent: deliveryIntent,
-				ExplicitQueue:  explicitQueue,
-				CreatedBy:      domain.ActorUser,
-				CreationSource: domain.CreationSourceCLI,
+			commandID := domain.NewCommandID()
+			res, err := app.Attaching(ctx, a, commandID, attachFlags, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
+				return a.SendMessage(ctx, domain.MessageDispatchCommand{
+					BaseCommand: domain.BaseCommand{
+						CommandID: commandID,
+						ThreadID:  threadID,
+						Type:      domain.CmdMessageDispatch,
+					},
+					MessageID:      domain.NewMessageID(),
+					Text:           text,
+					Attachments:    attachments,
+					ModelSelection: modelSelOverride,
+					DispatchMode:   domain.DispatchMode{Type: modeType},
+					DeliveryIntent: deliveryIntent,
+					ExplicitQueue:  explicitQueue,
+					CreatedBy:      domain.ActorUser,
+					CreationSource: domain.CreationSourceCLI,
+				})
 			})
 			if err != nil {
 				return err
 			}
 
-			var runResult *domain.Run
-			var proj *domain.ThreadProjection
-			if waitFlag && res.RunID != nil {
-				finalRun, err := a.Engine().WaitForRun(ctx, threadID, *res.RunID)
-				if err != nil {
-					return err
+			out := cmd.OutOrStdout()
+			if !st.asJSON {
+				runLabel := ""
+				if res.RunID != nil {
+					runLabel = fmt.Sprintf(", run=%s", *res.RunID)
 				}
-				runResult = &finalRun
-				if updated, ok, err := a.Engine().GetThreadProjection(ctx, threadID); err == nil && ok {
-					proj = &updated
-				}
+				fmt.Fprintf(out, "Sent message %s to thread %s (mode=%s%s)\n",
+					res.MessageID, threadID, res.DispatchMode.Type, runLabel)
 			}
+
+			run, proj, waitErr := st.awaitMessage(ctx, a, cmd.ErrOrStderr(), threadID, res.MessageID)
+			if run.ID == "" {
+				return waitErr
+			}
+			runs := waitedRuns(proj, []domain.Run{run})
+			outcome := cmp.Or(waitErr, st.firstFailure(proj, runs))
 
 			if st.asJSON {
 				payload := map[string]any{
 					"threadId":     threadID,
 					"messageId":    res.MessageID,
 					"dispatchMode": res.DispatchMode,
-					"runId":        res.RunID,
+					"runId":        run.ID,
 					"receipt":      res.Receipt,
+					"run":          run,
+					"projection":   proj,
 				}
 				if modelSelOverride != nil {
 					payload["modelSelection"] = modelSelOverride
 				}
-				if runResult != nil {
-					payload["run"] = runResult
+				if outcome != nil {
+					payload["error"] = outcome.Error()
 				}
-				if proj != nil {
-					payload["projection"] = proj
-				}
-				return st.writeJSON(cmd, payload)
+				return cmp.Or(st.writeJSON(cmd, payload), outcome)
 			}
 
-			out := cmd.OutOrStdout()
-			if res.RunID != nil {
-				fmt.Fprintf(out, "Sent message %s to thread %s (mode=%s, run=%s)\n", res.MessageID, threadID, res.DispatchMode.Type, *res.RunID)
-			} else {
-				fmt.Fprintf(out, "Sent message %s to thread %s (mode=%s)\n", res.MessageID, threadID, res.DispatchMode.Type)
-			}
-			if runResult != nil {
-				fmt.Fprintf(out, "Run %s status: %s\n", runResult.ID, runResult.Status)
-				if proj != nil {
-					if reply := latestAssistantMessage(*proj, &runResult.ID); reply != "" {
-						fmt.Fprintf(out, "\n%s\n", reply)
-					}
-				}
-			}
-			return nil
+			printRunResults(out, proj, runs)
+			return outcome
 		},
 	}
 
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Switch model ID before dispatching this turn")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
-	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer an actively running turn instead of queuing")
+	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
-	cmd.Flags().BoolVar(&waitFlag, "wait", false, "Wait for the resulting run to reach a terminal state")
+	cmd.Flags().Bool("wait", false, "Has no effect, send always waits for the resulting run")
+	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	return cmd
 }
 
@@ -501,6 +524,19 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				}
 			}
 
+			if len(proj.Subagents) > 0 {
+				fmt.Fprintf(out, "\nSubagents (%d):\n", len(proj.Subagents))
+				for _, sub := range proj.Subagents {
+					fmt.Fprintf(out, "  %s [%s] title=%q prompt=%q\n", sub.ID, sub.Status, truncateText(sub.Title, 80), truncateText(sub.Prompt, 80))
+					if sub.ChildThreadID != nil {
+						fmt.Fprintf(out, "    thread=%s\n", *sub.ChildThreadID)
+					}
+					if sub.Result != "" {
+						fmt.Fprintf(out, "    result=%q\n", truncateText(sub.Result, 80))
+					}
+				}
+			}
+
 			if len(proj.RuntimeRequests) > 0 {
 				fmt.Fprintf(out, "\nRuntime Requests (%d):\n", len(proj.RuntimeRequests))
 				for _, req := range proj.RuntimeRequests {
@@ -523,6 +559,9 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "\nMessages (%d):\n", len(proj.Messages))
 				for _, m := range proj.Messages {
 					fmt.Fprintf(out, "  [%s] %s\n", m.Role, m.Text)
+					for _, attachment := range m.Attachments {
+						fmt.Fprintf(out, "    attached %s %q at %s\n", attachment.Kind, attachment.Name, attachment.Path)
+					}
 				}
 			}
 			return nil
@@ -599,7 +638,7 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 				CreatedBy:      domain.ActorUser,
 				CreationSource: domain.CreationSourceCLI,
 			})
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 
@@ -624,6 +663,53 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Target provider instance ID for forked thread")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Target model ID for forked thread")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional title for the forked thread")
+	return cmd
+}
+
+func newThreadMergeBackCmd(st *rootState) *cobra.Command {
+	var runFlag string
+
+	cmd := &cobra.Command{
+		Use:   "merge-back <fork-thread-id>",
+		Short: "Hand a fork's work to its parent thread with the parent's next message",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			a, err := st.openApp(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = a.Close(context.Background()) }()
+
+			forkID := domain.ThreadID(args[0])
+			command := domain.ThreadMergeBackCommand{BaseCommand: domain.BaseCommand{
+				CommandID: domain.NewCommandID(),
+				ThreadID:  forkID,
+				Type:      domain.CmdThreadMergeBack,
+			}}
+			if runFlag != "" {
+				runID := domain.RunID(runFlag)
+				command.SourceRunID = &runID
+			}
+			res, err := a.Engine().MergeBackThread(ctx, command)
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+				return err
+			}
+
+			if st.asJSON {
+				return st.writeJSON(cmd, map[string]any{
+					"sourceThreadId": forkID,
+					"threadId":       res.TargetThreadID,
+					"projection":     res.Projection,
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Merged fork %s back into %s. The next message sent to %s carries the fork's work\n",
+				forkID, res.TargetThreadID, res.TargetThreadID)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&runFlag, "run", "", "Merge the fork only up to this completed run")
 	return cmd
 }
 
@@ -662,7 +748,7 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 				},
 				ModelSelection: modelSel,
 			})
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 
@@ -698,7 +784,7 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -714,11 +800,19 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 			}
 
 			shell := domain.BuildThreadShell(proj)
-			var receipt domain.CommandReceipt
 			action := "stopped"
+			var stop domain.Command = domain.ThreadStopCommand{
+				BaseCommand: domain.BaseCommand{
+					CommandID: domain.NewCommandID(),
+					ThreadID:  tid,
+					Type:      domain.CmdThreadStop,
+				},
+				Reason:             reason,
+				StopDelegatedTasks: true,
+			}
 			if shell.ActiveRunID != nil {
 				action = "interrupted"
-				receipt, err = a.Engine().InterruptTurn(ctx, domain.RunInterruptCommand{
+				stop = domain.RunInterruptCommand{
 					BaseCommand: domain.BaseCommand{
 						CommandID: domain.NewCommandID(),
 						ThreadID:  tid,
@@ -726,19 +820,10 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 					},
 					RunID:  *shell.ActiveRunID,
 					Reason: reason,
-				})
-			} else {
-				receipt, err = a.Engine().StopThread(ctx, domain.ThreadStopCommand{
-					BaseCommand: domain.BaseCommand{
-						CommandID: domain.NewCommandID(),
-						ThreadID:  tid,
-						Type:      domain.CmdThreadStop,
-					},
-					Reason:             reason,
-					StopDelegatedTasks: true,
-				})
+				}
 			}
-			if err != nil {
+			receipt, err := a.Submit(ctx, stop)
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 
@@ -771,7 +856,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -810,7 +895,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			receipt, err := a.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+			receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{
 					CommandID: domain.NewCommandID(),
 					ThreadID:  tid,
@@ -820,7 +905,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 				Decision:  &decision,
 				Feedback:  feedbackFlag,
 			})
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 
@@ -873,7 +958,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 			}
 
 			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
+			a, err := st.openController(ctx)
 			if err != nil {
 				return err
 			}
@@ -882,7 +967,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 			tid := domain.ThreadID(args[0])
 			reqID := domain.RuntimeRequestID(args[1])
 
-			receipt, err := a.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+			receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{
 					CommandID: domain.NewCommandID(),
 					ThreadID:  tid,
@@ -891,7 +976,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				RequestID: reqID,
 				Answers:   answers,
 			})
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 
@@ -949,7 +1034,7 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 					Type:      domain.CmdThreadDelete,
 				},
 			})
-			if err != nil {
+			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
 				return err
 			}
 

@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,20 +81,13 @@ func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.Instance
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
-// Capabilities returns the baseline honest capabilities for a generic ACP provider
-// before a live `initialize` handshake negotiates agent-specific optional capabilities
-// (such as `loadSession`, `session/fork`, or `mcpCapabilities`).
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return buildCapabilities(AgentCapabilities{})
 }
 
-// buildCapabilities derives honest domain.ProviderCapabilities strictly from the
-// agent's advertised ACP AgentCapabilities. Never fakes permission modes, never
-// claims rollback or steering, and enables fork/resume/MCP only when advertised.
 func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
-	hasMCP := agentCaps.MCPCapabilities != nil && (agentCaps.MCPCapabilities.Stdio || agentCaps.MCPCapabilities.HTTP || agentCaps.MCPCapabilities.SSE || agentCaps.MCPCapabilities.ACP)
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -137,7 +129,7 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 			EmitsToolStarted:             true,
 			EmitsToolCompleted:           true,
 			EmitsToolOutput:              true,
-			SupportsMCPTools:             hasMCP,
+			SupportsMCPTools:             true,
 			SupportsDynamicToolCallbacks: false,
 		},
 		Approvals: domain.ApprovalCapabilities{
@@ -343,6 +335,9 @@ type turnState struct {
 	runOrdinal       int
 	providerThreadID domain.ProviderThreadID
 	providerTurnID   domain.ProviderTurnID
+	attemptID        domain.RunAttemptID
+	turnOrdinal      int
+	nativeThreadRef  *domain.ProviderRef
 	rootNodeID       domain.NodeID
 	model            string
 	startedAt        time.Time
@@ -403,46 +398,13 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		cwd = s.cwd
 	}
 
-	// Reuse existing native session if already attached, or load if advertised.
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread &&
-		input.ExistingProviderThread.NativeThreadRef != nil &&
-		input.ExistingProviderThread.NativeThreadRef.NativeID != "" {
-		existingNativeID := input.ExistingProviderThread.NativeThreadRef.NativeID
-		s.mu.Lock()
-		currentNative := s.nativeSessionID
-		s.mu.Unlock()
-
-		if currentNative == existingNativeID {
-			pt := *input.ExistingProviderThread
-			pt.ProviderSessionID = &s.id
-			pt.Status = domain.ProviderThreadIdle
-			pt.UpdatedAt = time.Now().UTC()
-			s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
-			s.setProviderThread(pt, existingNativeID)
-			return pt, nil
-		}
-
-		if s.client.CanLoadSession() {
-			if _, err := s.client.LoadSession(ctx, existingNativeID, cwd, nil); err == nil {
-				s.syncDiscoveredCatalog()
-				pt := *input.ExistingProviderThread
-				pt.ProviderSessionID = &s.id
-				pt.Status = domain.ProviderThreadIdle
-				pt.UpdatedAt = time.Now().UTC()
-				s.applyLazySessionSettings(ctx, existingNativeID, input.ModelSelection)
-				s.setProviderThread(pt, existingNativeID)
-				return pt, nil
-			}
-		}
-	}
-
-	resp, err := s.client.NewSession(ctx, cwd, nil)
+	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
 	s.syncDiscoveredCatalog()
 
-	s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
+	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
@@ -490,21 +452,21 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 				Driver:  domain.DriverACP,
 				Class:   domain.FailureClassValidationError,
 				Message: "ACP agent does not advertise loadSession capability",
-				Err:     provider.ErrUnsupported,
+				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
 			}
 		}
 		cwd := s.cwd
 		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 			cwd = input.RuntimePolicy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, nil); err != nil {
-			return domain.ProviderThread{}, classifyACPError(err, true)
+		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(input.Tools)); err != nil {
+			return domain.ProviderThread{}, classifyResumeError(err)
 		}
 		s.syncDiscoveredCatalog()
 	}
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
+		_ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
 	}
 
 	pt := input.ProviderThread
@@ -544,9 +506,26 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	// Lazy config application: never fails on unoffered models or "Default" sentinel.
-	s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection)
+	if err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection); err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverACP,
+			Class:               domain.FailureClassProviderError,
+			Message:             fmt.Sprintf("the ACP agent rejected the model settings: %v", err),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
 
-	blocks := s.buildPromptBlocks(input)
+	blocks, err := s.buildPromptBlocks(input)
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverACP,
+			Class:               domain.FailureClassValidationError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
@@ -557,6 +536,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		runOrdinal:       input.RunOrdinal,
 		providerThreadID: input.ProviderThread.ID,
 		providerTurnID:   turnID,
+		attemptID:        input.AttemptID,
+		turnOrdinal:      input.ProviderTurnOrdinal,
+		nativeThreadRef:  input.ProviderThread.NativeThreadRef,
 		rootNodeID:       input.RootNodeID,
 		model:            input.ModelSelection.Model,
 		startedAt:        now,
@@ -728,14 +710,14 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		cwd = input.RuntimePolicy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, nil)
+	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(input.Tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
 	s.syncDiscoveredCatalog()
 
 	if input.ModelSelection != nil {
-		s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
+		_ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
 
 	now := time.Now().UTC()
@@ -826,10 +808,12 @@ func (s *Session) syncDiscoveredCatalog() {
 	s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
 }
 
-func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) {
-	_, _ = s.client.SetModel(ctx, nativeSessionID, sel.Model)
+func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
+	if _, err := s.client.SetModel(ctx, nativeSessionID, sel.Model); err != nil {
+		return err
+	}
 	if len(sel.Options) == 0 {
-		return
+		return nil
 	}
 	effort := ""
 	if v, ok := sel.Options["effort"].(string); ok && strings.TrimSpace(v) != "" {
@@ -842,7 +826,9 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 		effort = strconv.FormatBool(v)
 	}
 	if effort != "" {
-		_, _ = s.client.SetThoughtLevel(ctx, nativeSessionID, effort)
+		if _, err := s.client.SetThoughtLevel(ctx, nativeSessionID, effort); err != nil {
+			return err
+		}
 	}
 
 	keys := make([]string, 0, len(sel.Options))
@@ -854,8 +840,11 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		_, _ = s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k])
+		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {
@@ -903,51 +892,36 @@ func (s *Session) buildThreadMetadata() map[string]any {
 	return meta
 }
 
-func (s *Session) buildPromptBlocks(input provider.StartTurnInput) []ContentBlock {
+func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
+	caps := s.client.AgentCapabilities()
+	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
+	images, notes := provider.SplitAttachments(input.Message.Attachments, func(attachment domain.ChatAttachment) bool {
+		return supportsImages && provider.IsImageAttachment(attachment)
+	})
+
 	var textParts []string
 	for _, note := range input.AppContext {
 		if strings.TrimSpace(note.Text) != "" {
 			textParts = append(textParts, fmt.Sprintf("<external_%s>%s</external_%s>", note.Key, note.Text, note.Key))
 		}
 	}
+	textParts = append(textParts, notes...)
 	if input.Message.Text != "" {
 		textParts = append(textParts, input.Message.Text)
 	}
 
-	caps := s.client.AgentCapabilities()
-	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
-
-	var imageBlocks []ContentBlock
-	var fallbackPaths []string
-	for _, att := range input.Message.Attachments {
-		if att.Kind == "image" && supportsImages && att.Path != "" {
-			if data, err := os.ReadFile(att.Path); err == nil {
-				mime := att.MimeType
-				if mime == "" {
-					mime = "image/png"
-				}
-				imageBlocks = append(imageBlocks, ContentBlock{
-					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(data),
-					MimeType: mime,
-				})
-				continue
-			}
-		}
-		if att.Path != "" {
-			fallbackPaths = append(fallbackPaths, att.Path)
-		}
-	}
-	if len(fallbackPaths) > 0 {
-		textParts = append(textParts, "Attached files:\n- "+strings.Join(fallbackPaths, "\n- "))
-	}
-
-	blocks := make([]ContentBlock, 0, 1+len(imageBlocks))
-	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(imageBlocks) == 0 {
+	blocks := make([]ContentBlock, 0, 1+len(images))
+	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(images) == 0 {
 		blocks = append(blocks, ContentBlock{Type: "text", Text: combined})
 	}
-	blocks = append(blocks, imageBlocks...)
-	return blocks
+	for _, image := range images {
+		data, err := provider.ReadAttachment(image)
+		if err != nil {
+			return nil, err
+		}
+		blocks = append(blocks, ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: image.MimeType})
+	}
+	return blocks, nil
 }
 
 func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateEnvelope) {
@@ -1375,7 +1349,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	domainReq.Status = resolvedStatus
 	domainReq.ResolvedAt = &resolvedAt
 	if acpResp.Outcome.Outcome == "selected" {
-		dec := domain.ApprovalDecision(acpResp.Outcome.OptionID)
+		dec := optionDecision(pending.optIDs[acpResp.Outcome.OptionID])
 		domainReq.Decision = &dec
 	} else {
 		dec := domain.ApprovalCancel
@@ -1738,6 +1712,9 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		ID:               turnID,
 		ProviderThreadID: ptID,
 		NodeID:           nodeID,
+		RunAttemptID:     &ts.attemptID,
+		NativeThreadRef:  ts.nativeThreadRef,
+		Ordinal:          ts.turnOrdinal,
 		Status:           turnStatus,
 		TokenUsage:       turnUsage,
 		Model:            ts.model,
@@ -1765,6 +1742,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		ProviderThreadID:  &ptID,
 		ProviderTurnID:    &turnID,
 		RunOrdinal:        ts.runOrdinal,
+		ProviderTurn:      &pturn,
 		TerminalStatus:    termStatus,
 		Failure:           failure,
 		Reason:            reason,
@@ -1868,19 +1846,8 @@ func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, m
 
 	for _, o := range native {
 		optByID[o.OptionID] = o
-		var dec domain.ApprovalDecision
-		switch o.Kind {
-		case PermissionAllowOnce:
-			dec = domain.ApprovalAccept
-		case PermissionAllowAlways:
-			dec = domain.ApprovalAcceptAlways
-		case PermissionRejectOnce, PermissionRejectAlways:
-			dec = domain.ApprovalDecline
-			hasDecline = true
-		default:
-			// Pass unknown native option IDs directly as the decision value.
-			dec = domain.ApprovalDecision(o.OptionID)
-		}
+		dec := optionDecision(o)
+		hasDecline = hasDecline || o.Kind == PermissionRejectOnce || o.Kind == PermissionRejectAlways
 		if _, exists := decToOpt[dec]; !exists {
 			decToOpt[dec] = o.OptionID
 		}
@@ -1902,6 +1869,19 @@ func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, m
 		})
 	}
 	return opts, decToOpt, optByID
+}
+
+func optionDecision(option PermissionOption) domain.ApprovalDecision {
+	switch option.Kind {
+	case PermissionAllowOnce:
+		return domain.ApprovalAccept
+	case PermissionAllowAlways:
+		return domain.ApprovalAcceptAlways
+	case PermissionRejectOnce, PermissionRejectAlways:
+		return domain.ApprovalDecline
+	default:
+		return domain.ApprovalDecision(option.OptionID)
+	}
 }
 
 func mapApprovalInputToACPResponse(pending *pendingPermission, input provider.RespondToRequestInput) RequestPermissionResponse {
@@ -1930,9 +1910,6 @@ func mapApprovalInputToACPResponse(pending *pendingPermission, input provider.Re
 		return SelectedPermissionResponse(nativeID)
 	}
 	if dec == domain.ApprovalAcceptForSession {
-		if nativeID, ok := pending.decisionToOptID[domain.ApprovalAcceptAlways]; ok {
-			return SelectedPermissionResponse(nativeID)
-		}
 		if nativeID, ok := pending.decisionToOptID[domain.ApprovalAccept]; ok {
 			return SelectedPermissionResponse(nativeID)
 		}
@@ -2159,6 +2136,15 @@ func buildPlanEvents(upd *SessionUpdateEnvelope, planID domain.PlanID, itemID do
 		UpdatedAt:        now,
 	}
 	return artifact, item
+}
+
+func classifyResumeError(err error) error {
+	failure := classifyACPError(err, true)
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && failure.Class == domain.FailureClassProviderError {
+		failure.Err = fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err)
+	}
+	return failure
 }
 
 func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {

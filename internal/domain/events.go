@@ -99,10 +99,9 @@ type StoredEvent struct {
 type OutboxEffectType string
 
 const (
-	EffectProviderRuntimeContinue     OutboxEffectType = "provider-runtime.continue"
 	EffectProviderSessionDetach       OutboxEffectType = "provider-session.detach"
 	EffectProviderApplyModelSelection OutboxEffectType = "provider-session.apply-model-selection"
-	EffectProviderApplyThreadTitle    OutboxEffectType = "provider-session.apply-thread-title"
+	EffectProviderApplyPermissionMode OutboxEffectType = "provider-session.apply-permission-mode"
 	EffectProviderTurnStart           OutboxEffectType = "provider-turn.start"
 	EffectProviderTurnInterrupt       OutboxEffectType = "provider-turn.interrupt"
 	EffectProviderTurnSteer           OutboxEffectType = "provider-turn.steer"
@@ -113,27 +112,32 @@ const (
 	EffectDelegatedTasksStop          OutboxEffectType = "delegated-tasks.stop"
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
+	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
+	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
+	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
 )
 
 // ProcessBoundEffectTypes are tied to a live child provider process and MUST be
 // cancelled/retired on startup recovery after process loss (never blindly replayed).
 var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderApplyModelSelection,
-	EffectProviderApplyThreadTitle,
+	EffectProviderApplyPermissionMode,
 	EffectProviderTurnStart,
 	EffectProviderTurnInterrupt,
 	EffectProviderTurnSteer,
 	EffectProviderTurnRestart,
 	EffectRuntimeRequestRespond,
+	EffectProviderSubagentsStop,
 }
 
 // ReplaySafeEffectTypes can be safely requeued after process loss.
 var ReplaySafeEffectTypes = []OutboxEffectType{
-	EffectProviderRuntimeContinue,
 	EffectProviderSessionDetach,
 	EffectProviderThreadRollback,
 	EffectCheckpointCapture,
 	EffectDelegatedTasksStop,
+	EffectDelegatedTasksTighten,
+	EffectSubagentDeliver,
 	EffectThreadContentPurge,
 	EffectWorktreeCleanup,
 }
@@ -190,6 +194,8 @@ type OutboxEffectRequest struct {
 	// Subagent targeting (for subagent interrupt)
 	SubagentID   *NodeID `json:"subagentId,omitempty"`
 	NativeTaskID string  `json:"nativeTaskId,omitempty"`
+
+	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
 
 	// Worktree cleanup
 	WorktreePath string `json:"worktreePath,omitempty"`

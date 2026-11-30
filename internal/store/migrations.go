@@ -141,58 +141,78 @@ CREATE TABLE IF NOT EXISTS workflow_asks (
 CREATE INDEX IF NOT EXISTS idx_workflow_asks_run_status ON workflow_asks (workflow_run_id, status);
 `,
 	},
+	{
+		version: 2,
+		name:    "cross_process_relay",
+		sql: `
+CREATE TABLE home_owner (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	epoch TEXT NOT NULL
+);
+
+CREATE TABLE relay_requests (
+	request_id TEXT PRIMARY KEY,
+	owner_epoch TEXT NOT NULL,
+	command_type TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	status TEXT NOT NULL,
+	error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_relay_requests_status ON relay_requests (status, owner_epoch);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	const createTable = `
+	pending, err := pendingMigrations(ctx, s.db)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	return s.WithTx(ctx, func(tx *Tx) error {
+		const createTable = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER PRIMARY KEY,
 	name TEXT NOT NULL,
 	applied_at TEXT NOT NULL
 );`
-	if _, err := s.db.ExecContext(ctx, createTable); err != nil {
-		return fmt.Errorf("store: ensure schema_migrations: %w", err)
-	}
-
-	applied := make(map[int]bool)
-	rows, err := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
-	if err != nil {
-		return fmt.Errorf("store: query schema_migrations: %w", err)
-	}
-	for rows.Next() {
-		var v int
-		if err := rows.Scan(&v); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("store: scan schema_migrations: %w", err)
+		if _, err := tx.tx.ExecContext(ctx, createTable); err != nil {
+			return fmt.Errorf("store: ensure schema_migrations: %w", err)
 		}
-		applied[v] = true
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("store: iterate schema_migrations: %w", err)
-	}
-	_ = rows.Close()
-
-	for _, m := range migrations {
-		if applied[m.version] {
-			continue
+		pending, err := pendingMigrations(ctx, tx.tx)
+		if err != nil {
+			return err
 		}
-		err := s.WithTx(ctx, func(tx *Tx) error {
+		for _, m := range pending {
 			if _, err := tx.tx.ExecContext(ctx, m.sql); err != nil {
-				return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+				return fmt.Errorf("store: apply migration %d (%s): %w", m.version, m.name, err)
 			}
 			if _, err := tx.tx.ExecContext(
 				ctx,
 				"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
 				m.version, m.name, formatTime(time.Now()),
 			); err != nil {
-				return fmt.Errorf("record migration %d (%s): %w", m.version, m.name, err)
+				return fmt.Errorf("store: record migration %d (%s): %w", m.version, m.name, err)
 			}
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("store: %w", err)
 		}
+		return nil
+	})
+}
+
+func pendingMigrations(ctx context.Context, exec dbExecutor) ([]migration, error) {
+	var tables int
+	if err := exec.QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+	).Scan(&tables); err != nil {
+		return nil, fmt.Errorf("store: find schema_migrations: %w", err)
 	}
-	return nil
+	if tables == 0 {
+		return migrations, nil
+	}
+	var current int
+	if err := exec.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
+		return nil, fmt.Errorf("store: query schema_migrations: %w", err)
+	}
+	return migrations[min(current, len(migrations)):], nil
 }

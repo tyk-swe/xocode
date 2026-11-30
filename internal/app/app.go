@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 
 	"github.com/gofrs/flock"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
@@ -39,6 +42,7 @@ type openConfig struct {
 	maxHandoffChars    int
 	clock              func() time.Time
 	sharedRead         bool
+	relayClaimTimeout  time.Duration
 }
 
 // WithHomeDir overrides the xocode home directory (taking precedence over XOCODE_HOME and ~/.xocode).
@@ -102,6 +106,12 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+func WithRelayClaimTimeout(d time.Duration) Option {
+	return func(c *openConfig) {
+		c.relayClaimTimeout = d
+	}
+}
+
 func WithSharedRead() Option {
 	return func(c *openConfig) {
 		c.sharedRead = true
@@ -117,10 +127,15 @@ type App struct {
 	store       *store.Store
 	checkpoints *checkpoint.Store
 	registry    *provider.Registry
+	attachments attachment.Store
+	tools       *mcpserver.Server
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
 	lock        *flock.Flock
+
+	inbox             *relayServer
+	relayClaimTimeout time.Duration
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -211,6 +226,18 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	cpStore := checkpoint.NewStore()
 	disableCP := oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled()
 
+	attachments, err := attachment.New(cfg.HomeDir)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
+	tools, err := newToolServer(cfg.HomeDir)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
 	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{
 		Store:              st,
 		Registry:           reg,
@@ -220,37 +247,47 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		DisableCheckpoints: disableCP,
 		MaxHandoffChars:    oc.maxHandoffChars,
 		Clock:              oc.clock,
+		Attachments:        attachments,
+		Tools:              tools,
 	})
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	lock, summary, err := startEngine(ctx, eng, dbPath, oc.sharedRead)
-	if err != nil {
-		_ = eng.Close(context.Background())
-		_ = st.Close()
-		return nil, fmt.Errorf("app: %w", err)
-	}
-
-	agentRunner := NewOrchestratorAgentRunner(eng, cfg)
 	var wfOpts []workflow.RunnerOption
 	if oc.clock != nil {
 		wfOpts = append(wfOpts, workflow.WithClock(oc.clock))
 	}
-	wfRunner := workflow.NewRunner(st, agentRunner, wfOpts...)
+	wfRunner := workflow.NewRunner(st, NewOrchestratorAgentRunner(eng, cfg), wfOpts...)
 
-	return &App{
+	a := &App{
+		attachments: attachments,
 		cfg:         cfg,
 		store:       st,
 		checkpoints: cpStore,
 		registry:    reg,
+		tools:       tools,
 		engine:      eng,
 		workflows:   wfRunner,
-		recovery:    summary,
-		lock:        lock,
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
-	}, nil
+
+		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
+	}
+	lock, summary, err := startEngine(ctx, eng, st, wfRunner, oc.sharedRead, a.serveTools)
+	if err != nil {
+		_ = tools.Close()
+		_ = eng.Close(context.Background())
+		_ = st.Close()
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	a.recovery, a.lock = summary, lock
+	if lock != nil {
+		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
+			return nil, fmt.Errorf("app: %w", errors.Join(err, a.Close(context.Background())))
+		}
+	}
+	return a, nil
 }
 
 // Close gracefully stops EffectWorker lanes, closes active provider sessions,
@@ -266,6 +303,16 @@ func (a *App) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+		if a.inbox != nil {
+			if err := a.inbox.close(ctx, a.store); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if a.tools != nil {
+			if err := a.tools.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if a.engine != nil {
 			if err := a.engine.Close(ctx); err != nil {
 				errs = append(errs, err)
@@ -590,6 +637,36 @@ func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRu
 		return domain.ThreadProjection{}, err
 	}
 	return a.loadThreadProjection(ctx, input.ThreadID)
+}
+
+func (a *App) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.ResumeQueue(ctx, domain.QueueResumeCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
+func (a *App) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+		RunID:       runID,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
+}
+
+func (a *App) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
+	if _, err := a.engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+		RunID:       runID,
+		BeforeRunID: before,
+	}); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return a.loadThreadProjection(ctx, threadID)
 }
 
 func (a *App) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {

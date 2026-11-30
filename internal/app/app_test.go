@@ -2,21 +2,27 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/gofrs/flock"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -60,6 +66,7 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 
 	// Persist a custom ACP provider in config.toml to verify registry auto-loading.
 	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeAutoAcceptEdits
 	cfg.Providers["my-acp"] = config.ProviderInstanceConfig{
 		Driver:       domain.DriverACP,
 		DisplayName:  "My Custom ACP",
@@ -167,6 +174,10 @@ steps:
 	if agentThreadID == "" {
 		t.Fatalf("agent_review step missing")
 	}
+	agentThread, _, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
+	if err != nil || agentThread.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("agent step should use the configured permission mode, got %q err=%v", agentThread.Thread.RuntimeMode, err)
+	}
 
 	agentProj, ok, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
 	if err != nil || !ok {
@@ -264,6 +275,12 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 		TextDeltas:   []string{"Hello from ", "real App backend!"},
 		DelayPerStep: 5 * time.Millisecond,
 	})
+
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
 
 	a, err := app.Open(ctx,
 		app.WithHomeDir(homeDir),
@@ -369,6 +386,9 @@ doneWaiting:
 
 	if !m.IsDraftMode() || m.ActiveThreadID() != "" {
 		t.Fatal("expected Home on launch with a saved thread")
+	}
+	if home := ansi.Strip(m.View().Content); !strings.Contains(home, "Full access") {
+		t.Fatalf("a new thread should start in the configured permission mode, got:\n%s", home)
 	}
 	leader, _ := m.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
 	threads, _ := leader.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
@@ -557,11 +577,7 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	mockAdapter.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"part 1 ", "part 2"},
-		DelayPerStep: 150 * time.Millisecond,
-	})
-	mockAdapter.EnqueueScript(mock.TurnScript{
-		TextDeltas:   []string{"steered done"},
-		DelayPerStep: 5 * time.Millisecond,
+		WaitForSteer: true,
 	})
 
 	a, err := app.Open(ctx,
@@ -637,6 +653,13 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 	tid := created.Thread.ID
+	if _, err := a.Engine().WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	}); err != nil {
+		t.Fatalf("waiting for the first turn to run: %v", err)
+	}
 
 	renamed, err := backend.RenameThread(ctx, tid, "Renamed In App")
 	if err != nil || renamed.Thread.Title != "Renamed In App" {
@@ -646,11 +669,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	if err != nil || pinned.Thread.PinnedAt == nil {
 		t.Fatalf("SetThreadPinned: pinnedAt=%v err=%v", pinned.Thread.PinnedAt, err)
 	}
-	settled, err := backend.SetThreadSettled(ctx, tid, true)
-	if err != nil || settled.Thread.SettledAt == nil {
-		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
-	}
-
 	// Queue two messages while the first turn is active, then edit one and cancel the other.
 	if err := backend.SendMessage(ctx, tui.SendMessageInput{
 		ThreadID:     tid,
@@ -723,8 +741,613 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 
+	settled, err := backend.SetThreadSettled(ctx, tid, true)
+	if err != nil || settled.Thread.SettledAt == nil {
+		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
+	}
+
 	readProj, err := backend.MarkThreadRead(ctx, tid)
 	if err != nil || readProj.Thread.LastReadAt == nil {
 		t.Fatalf("MarkThreadRead: lastReadAt=%v err=%v", readProj.Thread.LastReadAt, err)
+	}
+}
+
+func openRelayApp(t *testing.T, ctx context.Context, homeDir string, adapter provider.ProviderAdapter, opts ...app.Option) *app.App {
+	t.Helper()
+	opened, err := app.Open(ctx, append([]app.Option{
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(adapter),
+		app.WithWorkerPollInterval(10 * time.Millisecond),
+	}, opts...)...)
+	if err != nil {
+		t.Fatalf("open app: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close(context.Background()) })
+	return opened
+}
+
+func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "relay")
+	initTestGitRepo(t, repoDir)
+	adapter := mock.New(mock.WithInstanceID("mock"))
+
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := earlier.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := earlier.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Relayed",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	dbPath := earlier.Store().Path()
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close earlier owner: %v", err)
+	}
+	message := func(text string) domain.MessageDispatchCommand {
+		return domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
+			MessageID:   domain.NewMessageID(),
+			Text:        text,
+		}
+	}
+	crashed, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	stale := message("stale")
+	payload, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := crashed.Relay().SetOwner(ctx, "crashed-owner"); err != nil {
+		t.Fatalf("record owner: %v", err)
+	}
+	if submitted, err := crashed.Relay().Submit(ctx, stale.CommandID, stale.Type, payload); err != nil || !submitted {
+		t.Fatalf("leave a request behind: submitted=%v err=%v", submitted, err)
+	}
+	if err := crashed.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	second := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	if !second.IsReader() {
+		t.Fatalf("the second app should not own the home")
+	}
+	fresh := message("fresh")
+	sent, err := second.SendMessage(ctx, fresh)
+	if err != nil || sent.RunID == nil || sent.DispatchMode.Type != domain.DispatchStartImmediately {
+		t.Fatalf("send through the owner: %+v (err=%v)", sent, err)
+	}
+	run, _, err := second.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID)
+	if err != nil || run.Status != domain.RunStatusCompleted {
+		t.Fatalf("wait for the relayed run: %s (err=%v)", run.Status, err)
+	}
+	proj, _, err := owner.Engine().GetThreadProjection(ctx, created.Thread.ID)
+	if err != nil || len(proj.Runs) != 1 || proj.Runs[0].UserMessageID != fresh.MessageID {
+		t.Fatalf("only the fresh message should have run, got %+v (err=%v)", proj.Runs, err)
+	}
+	left, _, err := owner.Store().Relay().Get(ctx, stale.CommandID)
+	if err != nil || left.Status != store.RelayExpired {
+		t.Fatalf("the request left for the crashed owner should be expired, got %q (err=%v)", left.Status, err)
+	}
+
+	accept := domain.ApprovalAccept
+	_, err = second.Submit(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   "req_missing",
+		Decision:    &accept,
+	})
+	if !errors.Is(err, app.ErrRelayRejected) {
+		t.Fatalf("the owner's refusal should reach the second process, got %v", err)
+	}
+}
+
+func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	lock := flock.New(earlier.Store().Path() + ".lock")
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close earlier owner: %v", err)
+	}
+	if held, err := lock.TryLock(); err != nil || !held {
+		t.Fatalf("hold the home: held=%v err=%v", held, err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	stop := func() domain.ThreadStopCommand {
+		return domain.ThreadStopCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: "thr_relayed", Type: domain.CmdThreadStop},
+		}
+	}
+	expectExpired := func(from *app.App, id domain.CommandID) {
+		t.Helper()
+		request, _, err := from.Store().Relay().Get(ctx, id)
+		if err != nil || request.Status != store.RelayExpired {
+			t.Fatalf("an abandoned request must not be applied later, got %q (err=%v)", request.Status, err)
+		}
+	}
+
+	impatient := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead(), app.WithRelayClaimTimeout(300*time.Millisecond))
+	if _, err := impatient.Submit(ctx, stop()); !errors.Is(err, app.ErrRelayUnclaimed) {
+		t.Fatalf("a process that takes no requests should be reported, got %v", err)
+	}
+	if err := impatient.Store().Relay().SetOwner(ctx, "stuck-owner"); err != nil {
+		t.Fatalf("record owner: %v", err)
+	}
+	unclaimed := stop()
+	if _, err := impatient.Submit(ctx, unclaimed); !errors.Is(err, app.ErrRelayUnclaimed) {
+		t.Fatalf("an owner that never picks the request up should be reported, got %v", err)
+	}
+	expectExpired(impatient, unclaimed.CommandID)
+
+	patient := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	orphaned := stop()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := patient.Submit(ctx, orphaned)
+		answered <- err
+	}()
+	for {
+		if request, found, err := patient.Store().Relay().Get(ctx, orphaned.CommandID); err == nil && found &&
+			request.Status == store.RelayPending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("the request was never left for the owner")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("release the home: %v", err)
+	}
+	if err := <-answered; !errors.Is(err, app.ErrRelayOwnerGone) {
+		t.Fatalf("an owner that exits should be reported, got %v", err)
+	}
+	expectExpired(patient, orphaned.CommandID)
+}
+
+func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	open := func(opts ...app.Option) error {
+		opened, err := app.Open(ctx, append([]app.Option{app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter)}, opts...)...)
+		if err != nil {
+			return err
+		}
+		return opened.Close(ctx)
+	}
+	if err := open(); err != nil {
+		t.Fatalf("create the home: %v", err)
+	}
+
+	stop := make(chan struct{})
+	readerFailures := make(chan error, 2)
+	var readers sync.WaitGroup
+	for range cap(readerFailures) {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := open(app.WithSharedRead()); err != nil {
+					readerFailures <- err
+					return
+				}
+			}
+		})
+	}
+	var writerFailure error
+	for range 20 {
+		if writerFailure = open(); writerFailure != nil {
+			break
+		}
+	}
+	close(stop)
+	readers.Wait()
+	close(readerFailures)
+	if writerFailure != nil {
+		t.Fatalf("a process that runs work was turned away by readers: %v", writerFailure)
+	}
+	for err := range readerFailures {
+		t.Fatalf("reader: %v", err)
+	}
+}
+
+func TestWorkflowAgentStepsAreNotSentTwiceAfterACrash(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "crash")
+	initTestGitRepo(t, repoDir)
+	def, err := workflow.Parse([]byte(`
+name: review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    prompt: "Review the change"
+`), "review.yaml")
+	if err != nil {
+		t.Fatalf("parse workflow: %v", err)
+	}
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}})
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Looks good"}, WaitForSteer: true})
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+
+	paused, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+	if !errors.Is(err, workflow.ErrStepFailed) {
+		t.Fatalf("a failed agent run should pause the workflow, got %s: %v", paused.Status, err)
+	}
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := owner.Workflows().Resume(ctx, paused.ID)
+		finished <- err
+	}()
+	var running domain.ThreadProjection
+	for running.Thread.ID == "" {
+		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatalf("list threads: %v", err)
+		}
+		for _, shell := range shells {
+			proj, _, err := owner.Engine().GetThreadProjection(ctx, shell.ID)
+			if err != nil {
+				t.Fatalf("read thread: %v", err)
+			}
+			if slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+				return turn.Status == domain.ProviderTurnRunning
+			}) {
+				running = proj
+			}
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("the workflow ended before the second attempt was running: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the second attempt")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if prompts := len(adapter.StartCalls()); prompts != 2 {
+		t.Fatalf("retrying a failed agent step should send the prompt again, sent %d times", prompts)
+	}
+
+	crashedRun, _, err := owner.Store().Workflows().GetRun(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	crashedSteps, err := owner.Store().Workflows().ListSteps(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read steps: %v", err)
+	}
+	reader := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	if seen, _, err := reader.Workflows().GetRun(ctx, paused.ID); err != nil || seen.Run.Status != domain.WorkflowRunRunning {
+		t.Fatalf("reading while the owner works should leave the run alone: %s %v", seen.Run.Status, err)
+	}
+
+	if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: running.Thread.ID, Type: domain.CmdMessageDispatch},
+		Text:         "finish",
+		DispatchMode: domain.DispatchMode{Type: domain.DispatchSteerActive},
+		CreatedBy:    domain.ActorUser,
+	}); err != nil {
+		t.Fatalf("finish the running turn: %v", err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+	answered, _, err := owner.Workflows().GetRun(ctx, paused.ID)
+	if err != nil || !strings.Contains(answered.Steps[0].Output, "Looks good") {
+		t.Fatalf("second attempt should record the answer: %+v %v", answered.Steps, err)
+	}
+
+	if err := owner.Store().Workflows().UpsertRun(ctx, crashedRun); err != nil {
+		t.Fatalf("restore crashed run: %v", err)
+	}
+	for _, step := range crashedSteps {
+		if err := owner.Store().Workflows().UpsertStep(ctx, step); err != nil {
+			t.Fatalf("restore crashed step: %v", err)
+		}
+	}
+	if err := owner.Close(ctx); err != nil {
+		t.Fatalf("close owner: %v", err)
+	}
+
+	restarted := mock.New(mock.WithInstanceID("mock"))
+	lister := openRelayApp(t, ctx, homeDir, restarted, app.WithSharedRead())
+	if recovered, _, err := lister.Workflows().GetRun(ctx, paused.ID); err != nil || recovered.Run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("a run left running by a dead process should be paused: %s %v", recovered.Run.Status, err)
+	}
+	next := openRelayApp(t, ctx, homeDir, restarted)
+	resumed, err := next.Workflows().Resume(ctx, paused.ID)
+	if err != nil || resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("resume after the crash: %s %v", resumed.Status, err)
+	}
+	detail, _, err := next.Workflows().GetRun(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read resumed run: %v", err)
+	}
+	if prompts := len(restarted.StartCalls()); prompts != 0 || detail.Steps[0].Output != answered.Steps[0].Output {
+		t.Fatalf("resume should reuse the finished answer, sent the prompt %d more times and got %q", prompts, detail.Steps[0].Output)
+	}
+}
+
+func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repoDir := filepath.Join(t.TempDir(), "queued-attachments")
+	initTestGitRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	a, err := app.Open(ctx, app.WithHomeDir(t.TempDir()), app.WithExtraAdapters(mockAdapter))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	file := func(name string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	backend := a.TUIBackend()
+	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:       project.ID,
+		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
+		AttachmentPaths: []string{file("first.txt")},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	tid := created.Thread.ID
+	if err := backend.SendMessage(ctx, tui.SendMessageInput{
+		ThreadID:        tid,
+		Text:            "later",
+		DispatchMode:    domain.DispatchQueueAfterActive,
+		AttachmentPaths: []string{file("second.txt")},
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	queuedPrompt := func() (domain.RunID, []string) {
+		proj, err := backend.GetThread(ctx, tid)
+		if err != nil {
+			t.Fatalf("GetThread: %v", err)
+		}
+		queued := proj.Runs[len(proj.Runs)-1]
+		var names []string
+		for _, message := range proj.Messages {
+			if message.ID == queued.UserMessageID {
+				for _, attachment := range message.Attachments {
+					names = append(names, attachment.Name)
+				}
+			}
+		}
+		return queued.ID, names
+	}
+	runID, _ := queuedPrompt()
+
+	for _, edit := range []struct {
+		text  string
+		paths []string
+	}{
+		{text: "later with more", paths: []string{file("third.txt")}},
+		{text: "later reworded"},
+	} {
+		if _, err := backend.EditQueuedRun(ctx, tui.EditQueuedRunInput{
+			ThreadID: tid, RunID: runID, Text: edit.text, AttachmentPaths: edit.paths,
+		}); err != nil {
+			t.Fatalf("EditQueuedRun %q: %v", edit.text, err)
+		}
+		if _, names := queuedPrompt(); !slices.Equal(names, []string{"second.txt", "third.txt"}) {
+			t.Fatalf("after %q the queued prompt has %v", edit.text, names)
+		}
+	}
+}
+
+func TestWaitingCommandsAndWorkflowStepsIncludeDelegatedWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "delegating")
+	initTestGitRepo(t, repoDir)
+	def, err := workflow.Parse([]byte(`
+name: review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    prompt: "Review the change"
+`), "review.yaml")
+	if err != nil {
+		t.Fatalf("parse workflow: %v", err)
+	}
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"Asked a helper"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Helper findings"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Review including the findings"}},
+	)
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	finished := make(chan error, 1)
+	var workflowRun domain.WorkflowRun
+	go func() {
+		run, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+		workflowRun = run
+		finished <- err
+	}()
+	until := func(waitingFor string, ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case err := <-finished:
+				t.Fatalf("the workflow ended while waiting for %s: %v", waitingFor, err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s", waitingFor)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	read := func(threadID domain.ThreadID) domain.ThreadProjection {
+		t.Helper()
+		proj, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
+		if err != nil {
+			t.Fatalf("read thread: %v", err)
+		}
+		return proj
+	}
+	hasRunningTurn := func(proj domain.ThreadProjection) bool {
+		return slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	}
+	var parent domain.ThreadProjection
+	until("the step to start", func() bool {
+		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatalf("list threads: %v", err)
+		}
+		if len(shells) == 1 {
+			parent = read(shells[0].ID)
+		}
+		return hasRunningTurn(parent)
+	})
+	task, err := owner.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		ParentThreadID: parent.Thread.ID,
+		Task:           "Look closer",
+	})
+	if err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	until("the task to start", func() bool { return hasRunningTurn(read(task.ChildThreadID)) })
+	snapshot, err := owner.TUIBackend().LoadSnapshot(ctx)
+	if err != nil || !slices.ContainsFunc(snapshot.Threads, func(shell domain.ThreadShell) bool { return shell.ID == task.ChildThreadID }) {
+		t.Fatalf("the terminal interface cannot see the delegated thread: %+v %v", snapshot.Threads, err)
+	}
+	finish := func(threadID domain.ThreadID) {
+		t.Helper()
+		if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
+			Text:         "finish",
+			DispatchMode: domain.DispatchMode{Type: domain.DispatchSteerActive},
+			CreatedBy:    domain.ActorUser,
+		}); err != nil {
+			t.Fatalf("finish the turn: %v", err)
+		}
+	}
+	finish(parent.Thread.ID)
+	until("the step's turn to complete", func() bool {
+		return read(parent.Thread.ID).Runs[0].Status == domain.RunStatusCompleted
+	})
+
+	reader := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	waited := make(chan domain.ThreadProjection, 1)
+	go func() {
+		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, read(parent.Thread.ID).Runs[0].UserMessageID)
+		if err != nil {
+			t.Errorf("wait from another process: %v", err)
+		}
+		waited <- proj
+	}()
+	select {
+	case <-waited:
+		t.Fatal("a second process stopped waiting while the delegated task was running")
+	case err := <-finished:
+		t.Fatalf("the workflow ended while its delegated task was running: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	finish(task.ChildThreadID)
+	if err := <-finished; err != nil {
+		t.Fatalf("workflow: %v", err)
+	}
+	detail, _, err := owner.Workflows().GetRun(ctx, workflowRun.ID)
+	if err != nil || !strings.Contains(detail.Steps[0].Output, "Review including the findings") {
+		t.Fatalf("expected the step to record the answer given after the task reported back: %+v %v", detail.Steps, err)
+	}
+	if seen := <-waited; len(seen.Runs) != 2 || seen.Runs[1].Status != domain.RunStatusCompleted {
+		t.Fatalf("expected the second process to wait for the result turn, got %+v", seen.Runs)
+	}
+
+	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	followUp := domain.MessageID("msg_with_background_agent")
+	if _, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: parent.Thread.ID, Type: domain.CmdMessageDispatch},
+		MessageID:   followUp,
+		Text:        "explore in the background",
+		CreatedBy:   domain.ActorUser,
+	}); err != nil {
+		t.Fatalf("start another turn: %v", err)
+	}
+	until("the next turn to start", func() bool { return hasRunningTurn(read(parent.Thread.ID)) })
+	current := read(parent.Thread.ID)
+	run := current.Runs[len(current.Runs)-1]
+	attempt := current.Attempts[slices.IndexFunc(current.Attempts, func(a domain.RunAttempt) bool { return a.ID == *run.ActiveAttemptID })]
+	started := time.Now().UTC()
+	background := domain.Subagent{
+		ID: domain.NewNodeID(), RunID: &run.ID, ParentNodeID: attempt.RootNodeID,
+		Status: domain.SubagentStatusRunning, StartedAt: &started,
+	}
+	report := func() {
+		t.Helper()
+		if err := owner.Engine().IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type: provider.EventSubagentUpdated, ThreadID: parent.Thread.ID, RunID: &run.ID,
+			ProviderSessionID: *attempt.ProviderSessionID, Subagent: &background,
+		}); err != nil {
+			t.Fatalf("report the background agent: %v", err)
+		}
+	}
+	report()
+	go func() {
+		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, followUp)
+		if err != nil {
+			t.Errorf("wait from another process: %v", err)
+		}
+		waited <- proj
+	}()
+	finish(parent.Thread.ID)
+	until("that turn to complete", func() bool {
+		runs := read(parent.Thread.ID).Runs
+		return runs[len(runs)-1].Status == domain.RunStatusCompleted
+	})
+	select {
+	case <-waited:
+		t.Fatal("a second process stopped waiting while a background agent was running")
+	case <-time.After(300 * time.Millisecond):
+	}
+	background.Status = domain.SubagentStatusCompleted
+	report()
+	if seen := <-waited; len(seen.RunningSubagents()) != 0 {
+		t.Fatalf("expected the second process to see the agent finished, got %+v", seen.Subagents)
 	}
 }

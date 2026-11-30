@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
@@ -141,7 +143,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 		cmd.Dir = spec.Cwd
 	}
 	cmd.Env = buildProcessEnv(spec.Env)
-	configureProcessGroup(cmd)
+	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

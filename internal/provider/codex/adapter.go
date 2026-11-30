@@ -75,7 +75,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
-			CanReadThreadSnapshot:     true,
+			CanReadThreadSnapshot:     false,
 			CanRollbackThread:         true,
 			CanForkThread:             true,
 			CanForkFromTurn:           true,
@@ -90,6 +90,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			ActiveSteeringInterruptsTools:      false,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
@@ -108,7 +109,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			EmitsToolCompleted:           true,
 			EmitsToolOutput:              true,
 			SupportsMCPTools:             true,
-			SupportsDynamicToolCallbacks: true,
+			SupportsDynamicToolCallbacks: false,
 			SupportsBackgroundWait:       false,
 		},
 		Approvals: domain.ApprovalCapabilities{
@@ -226,6 +227,9 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		activeByNative:  make(map[string]*activeTurnState),
 		activeByAppID:   make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread: make(map[string]*activeTurnState),
+		ownThreads:      make(map[string]struct{}),
+		toolThreads:     make(map[string]struct{}),
+		agents:          make(map[string]*nativeAgent),
 		pendingReqs:     make(map[domain.RuntimeRequestID]*pendingRequest),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
@@ -341,6 +345,13 @@ func codexOptionsFromSelection(opts map[string]any) (effort string, serviceTier 
 	return effort, serviceTier, summary
 }
 
+func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string) string {
+	if approval == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan {
+		return "workspace-write"
+	}
+	return threadSandbox
+}
+
 func codexSandboxPolicyObject(sandbox string) map[string]any {
 	switch sandbox {
 	case "read-only":
@@ -355,6 +366,7 @@ func codexSandboxPolicyObject(sandbox string) map[string]any {
 type pendingRequest struct {
 	request    domain.RuntimeRequest
 	turnItem   domain.TurnItem
+	agentID    string
 	decisionCh chan provider.RespondToRequestInput
 	cancelCh   chan struct{}
 	cancelOnce sync.Once
@@ -425,6 +437,9 @@ type Session struct {
 	activeByNative  map[string]*activeTurnState
 	activeByAppID   map[domain.ProviderTurnID]*activeTurnState
 	pendingByThread map[string]*activeTurnState
+	ownThreads      map[string]struct{}
+	toolThreads     map[string]struct{}
+	agents          map[string]*nativeAgent
 	pendingReqs     map[domain.RuntimeRequestID]*pendingRequest
 	rateLimitSnap   *RateLimitSnapshot
 	closed          bool
@@ -510,17 +525,6 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.mu.Unlock()
 
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread &&
-		input.ExistingProviderThread.NativeThreadRef != nil &&
-		strings.TrimSpace(input.ExistingProviderThread.NativeThreadRef.NativeID) != "" {
-		return s.ResumeThread(ctx, provider.ResumeThreadInput{
-			ProviderThread: *input.ExistingProviderThread,
-			ThreadID:       input.ThreadID,
-			ModelSelection: &input.ModelSelection,
-			RuntimePolicy:  &input.RuntimePolicy,
-		})
-	}
-
 	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	if cwd == "" {
 		cwd = s.cwd
@@ -537,9 +541,11 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		ApprovalsReviewer: reviewer,
 		Sandbox:           sandbox,
 		ServiceTier:       serviceTier,
+		Config:            toolConfig(input.Tools),
 	}, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(res.Thread.ID, input.Tools)
 	if resModel := NormalizeModel(res.Thread.Model); resModel != "" {
 		s.mu.Lock()
 		if s.model == "" {
@@ -580,6 +586,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	nativeID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 	params := ThreadResumeParams{
 		ThreadID: nativeID,
+		Config:   toolConfig(input.Tools),
 	}
 	if input.ModelSelection != nil {
 		params.Model = NormalizeModel(input.ModelSelection.Model)
@@ -595,6 +602,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	if err := s.client.Request(ctx, "thread/resume", params, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(nativeID, input.Tools)
 
 	pt := input.ProviderThread
 	pt.ProviderSessionID = &s.sessionID
@@ -639,6 +647,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return provider.ErrSessionStopped
 	}
 	s.pendingByThread[nativeThreadID] = turn
+	s.ownThreads[nativeThreadID] = struct{}{}
 	s.activeByAppID[turnID] = turn
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.UpdatedAt = now
@@ -659,35 +668,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	s.mu.Unlock()
 
-	var textParts []string
-	for _, note := range input.AppContext {
-		if t := strings.TrimSpace(note.Text); t != "" {
-			textParts = append(textParts, t)
-		}
-	}
-	textParts = append(textParts, input.Message.Text)
-
-	userInput := []UserInputItem{{
-		Type: "text",
-		Text: strings.Join(textParts, "\n\n"),
-	}}
-	for _, att := range input.Message.Attachments {
-		if att.Kind == "image" && att.Path != "" {
-			userInput = append(userInput, UserInputItem{
-				Type: "localImage",
-				Path: att.Path,
-			})
-		}
-	}
-
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
-		Input:             userInput,
+		Input:             userInput(input.Message, input.AppContext),
 		Model:             model,
 		CWD:               cwd,
 		ApprovalPolicy:    approval,
 		ApprovalsReviewer: reviewer,
-		SandboxPolicy:     codexSandboxPolicyObject(sandbox),
+		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox)),
 		Effort:            effort,
 		ServiceTier:       serviceTier,
 		Summary:           summary,
@@ -800,19 +788,18 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	if err := s.client.Request(ctx, "turn/steer", TurnSteerParams{
 		ThreadID:       nativeThreadID,
 		ExpectedTurnID: nativeTurnID,
-		Input: []UserInputItem{{
-			Type: "text",
-			Text: input.Message.Text,
-		}},
+		Input:          userInput(input.Message, nil),
 	}, &res); err != nil {
 		return wrapRPCError(err)
 	}
 
 	runID := input.RunID
+	messageID := input.Message.MessageID
 	ptID := input.ProviderThread.ID
 	turnID := turn.providerTurnID
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventSteerUpdated,
+		MessageID:        &messageID,
 		ThreadID:         input.ThreadID,
 		RunID:            &runID,
 		ProviderThreadID: &ptID,
@@ -825,6 +812,13 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
 	s.mu.Lock()
 	turn := s.activeByAppID[input.ProviderTurnID]
+	var parentThreadID string
+	if input.ProviderThread.NativeThreadRef != nil {
+		parentThreadID = input.ProviderThread.NativeThreadRef.NativeID
+	}
+	if turn != nil {
+		parentThreadID = turn.nativeThreadID
+	}
 	if turn == nil && input.ProviderThread.NativeThreadRef != nil {
 		nativeThreadID := input.ProviderThread.NativeThreadRef.NativeID
 		turn = s.pendingByThread[nativeThreadID]
@@ -839,24 +833,26 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 	}
 	s.mu.Unlock()
 
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.adapter.cfg.InterruptTimeout)
+		defer cancel()
+	}
+	return errors.Join(s.interruptTurn(ctx, turn), s.interruptAgents(ctx, parentThreadID))
+}
+
+func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) error {
 	if turn == nil || turn.settled.Load() {
 		return nil
 	}
 	turn.interruptReq.Store(true)
 
 	// Critical V2 rule: gate early Stop on provider's turn/started signal.
-	interruptCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		interruptCtx, cancel = context.WithTimeout(ctx, s.adapter.cfg.InterruptTimeout)
-		defer cancel()
-	}
-
 	select {
 	case <-turn.turnStartedCh:
 	case <-s.client.Done():
 		return nil
-	case <-interruptCtx.Done():
+	case <-ctx.Done():
 		return provider.ErrInterruptTimeout
 	}
 
@@ -869,7 +865,11 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 		return nil
 	}
 
-	if err := s.client.Request(interruptCtx, "turn/interrupt", TurnInterruptParams{
+	return s.requestInterrupt(ctx, nativeThreadID, nativeTurnID)
+}
+
+func (s *Session) requestInterrupt(ctx context.Context, nativeThreadID, nativeTurnID string) error {
+	if err := s.client.Request(ctx, "turn/interrupt", TurnInterruptParams{
 		ThreadID: nativeThreadID,
 		TurnID:   nativeTurnID,
 	}, nil); err != nil {
@@ -917,12 +917,17 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	case "thread_start":
 		turnsToRemove = append(turnsToRemove, input.ProviderThreadTurns...)
 	case "provider_turn":
-		if input.Target.ProviderTurn != nil {
-			headRef = input.Target.ProviderTurn.NativeTurnRef
-			for _, t := range input.ProviderThreadTurns {
-				if t.Ordinal > input.Target.ProviderTurn.Ordinal {
-					turnsToRemove = append(turnsToRemove, t)
-				}
+		if input.Target.ProviderTurn == nil {
+			return provider.ThreadSnapshot{}, &provider.AdapterError{
+				Driver:  domain.DriverCodex,
+				Class:   domain.FailureClassValidationError,
+				Message: "cannot roll back Codex thread without a target turn",
+			}
+		}
+		headRef = input.Target.ProviderTurn.NativeTurnRef
+		for _, t := range input.ProviderThreadTurns {
+			if t.Ordinal > input.Target.ProviderTurn.Ordinal {
+				turnsToRemove = append(turnsToRemove, t)
 			}
 		}
 	default:
@@ -942,9 +947,11 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
-	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{ThreadID: nativeThreadID}, &ThreadResumeResult{}); err != nil {
+	resume := ThreadResumeParams{ThreadID: nativeThreadID, Config: toolConfig(input.Tools)}
+	if err := s.client.Request(ctx, "thread/resume", resume, &ThreadResumeResult{}); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(nativeThreadID, input.Tools)
 
 	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
 	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
@@ -1022,6 +1029,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	params := ThreadForkParams{
 		ThreadID: strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID),
+		Config:   toolConfig(input.Tools),
 	}
 	if input.ProviderTurnID != nil {
 		for _, t := range input.SourceProviderTurns {
@@ -1045,6 +1053,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	if err := s.client.Request(ctx, "thread/fork", params, &res); err != nil {
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
+	s.rememberToolThread(res.Thread.ID, input.Tools)
 
 	now := time.Now().UTC()
 	targetThreadID := input.TargetThreadID
@@ -1145,6 +1154,7 @@ func (s *Session) registerHandlers(c *Client) {
 	c.HandleServerRequest("item/tool/requestUserInput", s.onUserInputRequest)
 	c.HandleServerRequest("execCommandApproval", s.onLegacyExecApprovalRequest)
 	c.HandleServerRequest("applyPatchApproval", s.onLegacyApplyPatchApprovalRequest)
+	c.HandleServerRequest("mcpServer/elicitation/request", s.onElicitationRequest)
 }
 
 func (s *Session) findActiveTurn(threadID, nativeTurnID string) *activeTurnState {
@@ -1178,6 +1188,9 @@ func (s *Session) onTurnStarted(params json.RawMessage) {
 	if err := json.Unmarshal(params, &n); err != nil {
 		return
 	}
+	if s.startAgentTurn(n.ThreadID, n.Turn.ID) {
+		return
+	}
 	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
 	if turn == nil {
 		return
@@ -1188,6 +1201,9 @@ func (s *Session) onTurnStarted(params json.RawMessage) {
 func (s *Session) onTurnCompleted(params json.RawMessage) {
 	var n TurnCompletedNotification
 	if err := json.Unmarshal(params, &n); err != nil {
+		return
+	}
+	if s.endAgentTurn(n.ThreadID, n.Turn) {
 		return
 	}
 	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
@@ -1326,6 +1342,9 @@ func (s *Session) onItemStarted(params json.RawMessage) {
 	if err := json.Unmarshal(params, &n); err != nil {
 		return
 	}
+	if s.handleAgentItem(n, false) {
+		return
+	}
 	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
 	if turn == nil {
 		return
@@ -1337,6 +1356,9 @@ func (s *Session) onItemStarted(params json.RawMessage) {
 func (s *Session) onItemCompleted(params json.RawMessage) {
 	var n ItemNotification
 	if err := json.Unmarshal(params, &n); err != nil {
+		return
+	}
+	if s.handleAgentItem(n, true) {
 		return
 	}
 	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
@@ -2004,11 +2026,13 @@ func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain
 func (s *Session) awaitApproval(
 	ctx context.Context,
 	turn *activeTurnState,
+	asking *agentAsker,
 	nativeReqID string,
 	nativeItemID string,
 	kind domain.RequestKind,
 	prompt string,
 	reason string,
+	options []domain.ApprovalOption,
 ) (domain.ApprovalDecision, error) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
@@ -2017,12 +2041,6 @@ func (s *Session) awaitApproval(
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
 	turnID := turn.providerTurnID
-
-	options := []domain.ApprovalOption{
-		{Decision: domain.ApprovalAccept, Label: "Allow once"},
-		{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
-		{Decision: domain.ApprovalDecline, Label: "Decline"},
-	}
 
 	rtReq := domain.RuntimeRequest{
 		ID:             reqID,
@@ -2066,15 +2084,17 @@ func (s *Session) awaitApproval(
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
+		agentID:    asking.thread(),
 		decisionCh: make(chan provider.RespondToRequestInput, 1),
 		cancelCh:   make(chan struct{}),
 	}
 
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && s.askerLocked(pending.agentID) == nil {
 		s.mu.Unlock()
 		return domain.ApprovalCancel, provider.ErrSessionStopped
 	}
@@ -2154,12 +2174,18 @@ func (s *Session) awaitApproval(
 	}
 }
 
+var nativeApprovalOptions = []domain.ApprovalOption{
+	{Decision: domain.ApprovalAccept, Label: "Allow once"},
+	{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+	{Decision: domain.ApprovalDecline, Label: "Decline"},
+}
+
 func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
 	var p CommandExecutionRequestApprovalParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2168,7 +2194,7 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 		nativeID = p.ItemID
 	}
 	prompt := FormatCommandApprovalPrompt(p.Command, p.CWD, p.NetworkApprovalContext)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, asking, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2180,7 +2206,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2188,7 +2214,7 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 	kinds := turn.fileChangeKinds[p.ItemID]
 	s.mu.Unlock()
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, kinds)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2200,7 +2226,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2213,7 +2239,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 		}
 	}
 	prompt := FormatPermissionsApprovalPrompt(p.Permissions)
-	decision, err := s.awaitApproval(ctx, turn, p.ItemID, p.ItemID, kind, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2238,7 +2264,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ConversationID, "")
+	turn, asking := s.findRequestTurn(p.ConversationID, "")
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
@@ -2247,7 +2273,7 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 		nativeID = p.CallID
 	}
 	prompt := FormatCommandApprovalPrompt(strings.Join(p.Command, " "), p.CWD, nil)
-	decision, err := s.awaitApproval(ctx, turn, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, asking, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2259,12 +2285,12 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ConversationID, "")
+	turn, asking := s.findRequestTurn(p.ConversationID, "")
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
 	}
 	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, nil)
-	decision, err := s.awaitApproval(ctx, turn, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2276,7 +2302,7 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn := s.findActiveTurn(p.ThreadID, p.TurnID)
+	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
 	}
@@ -2346,15 +2372,17 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
+		agentID:    asking.thread(),
 		decisionCh: make(chan provider.RespondToRequestInput, 1),
 		cancelCh:   make(chan struct{}),
 	}
 
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && s.askerLocked(pending.agentID) == nil {
 		s.mu.Unlock()
 		return nil, provider.ErrSessionStopped
 	}
@@ -2488,7 +2516,7 @@ func (s *Session) cancelPendingRequestsForTurn(turnID domain.ProviderTurnID, sta
 	s.mu.Lock()
 	var toCancel []*pendingRequest
 	for id, pr := range s.pendingReqs {
-		if pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turnID {
+		if pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turnID && s.askerLocked(pr.agentID) == nil {
 			toCancel = append(toCancel, pr)
 			delete(s.pendingReqs, id)
 		}
@@ -2673,6 +2701,15 @@ func wrapRPCError(err error) error {
 				Class:   domain.FailureClassProviderError,
 				Message: rpcErr.Message,
 				Err:     provider.ErrThreadInUse,
+			}
+		}
+		if rpcErr.Code == -32600 && strings.Contains(rpcErr.Message, "no rollout found") {
+			return &provider.AdapterError{
+				Driver:  domain.DriverCodex,
+				Code:    provider.FailureNativeThreadUnavailable,
+				Class:   domain.FailureClassProviderError,
+				Message: rpcErr.Message,
+				Err:     provider.ErrNativeThreadUnavailable,
 			}
 		}
 		return &provider.AdapterError{

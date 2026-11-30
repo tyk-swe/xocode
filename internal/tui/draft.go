@@ -144,9 +144,6 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 				m.draft.Options = cloneOptionMap(proj.DefaultModelSelection.Options)
 			}
 		}
-		if proj.DefaultRuntimeMode != "" {
-			m.draft.RuntimeMode = proj.DefaultRuntimeMode
-		}
 		if proj.DefaultUseWorktree {
 			m.draft.UseWorktree = true
 		}
@@ -241,6 +238,7 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 		InteractionMode: m.draft.InteractionMode,
 		UseWorktree:     m.draft.UseWorktree,
 		InitialMessage:  text,
+		AttachmentPaths: draft.Files(),
 	}
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef

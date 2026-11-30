@@ -1,8 +1,10 @@
 package composer_test
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,5 +207,49 @@ func TestStashAndHistoryKeepPastedContent(t *testing.T) {
 	m, _ = m.Recall(-1)
 	if got := m.Draft(); got.Value() != "[Pasted ~3 lines]" || got.Text() != "a\nb\nc" {
 		t.Fatalf("a recalled prompt lost the paste: %q %q", got.Value(), got.Text())
+	}
+}
+
+func TestPastedFilePathsBecomeAttachments(t *testing.T) {
+	root := workspace(t, "diagram.png", "main.go")
+	outside := workspace(t, "crash report.log", "shot.PNG")
+	image := filepath.Join(root, "diagram.png")
+	source := filepath.Join(root, "main.go")
+	report := filepath.Join(outside, "crash report.log")
+	shot := filepath.Join(outside, "shot.PNG")
+
+	for pasted, want := range map[string]string{
+		image:                                 image,
+		"'" + report + "'":                    report,
+		`"` + report + `"`:                    report,
+		strings.ReplaceAll(report, " ", `\ `): report,
+		(&url.URL{Scheme: "file", Path: report}).String(): report,
+		shot + "\n":                          shot,
+		source:                               "",
+		outside:                              "",
+		filepath.Join(outside, "absent.png"): "",
+		"diagram.png":                        "",
+		"open " + shot:                       "",
+	} {
+		draft := paste(rooted(newModel(), root), pasted).Draft()
+		if want == "" {
+			if len(draft.Files()) != 0 || draft.Text() != pasted {
+				t.Errorf("%q should stay text, got %q with files %v", pasted, draft.Text(), draft.Files())
+			}
+			continue
+		}
+		label := "[Attached " + filepath.Base(want) + "]"
+		if draft.Text() != label || !slices.Equal(draft.Files(), []string{want}) {
+			t.Errorf("%q should attach %s, got %q with files %v", pasted, want, draft.Text(), draft.Files())
+		}
+	}
+
+	m := paste(paste(rooted(newModel(), root), image), image)
+	if got := m.Draft().Files(); !slices.Equal(got, []string{image, image}) {
+		t.Fatalf("expected both pasted attachments, got %v", got)
+	}
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if got := m.Draft(); got.Value() != "[Attached diagram.png]" || !slices.Equal(got.Files(), []string{image}) {
+		t.Fatalf("deleting a chip should drop its attachment, got %q %v", got.Value(), got.Files())
 	}
 }

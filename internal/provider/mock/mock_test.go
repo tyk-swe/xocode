@@ -196,18 +196,14 @@ loop1:
 	}); err != nil {
 		t.Fatalf("StartTurn 2: %v", err)
 	}
+	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
+		t.Fatalf("InterruptTurn before the turn ID is known: %v", err)
+	}
 	timeout2 := time.After(3 * time.Second)
 loop2:
 	for {
 		select {
 		case ev := <-sess.Events():
-			if ev.Type == provider.EventTurnStarted {
-				if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{
-					ProviderThread: pt, ProviderTurnID: *ev.ProviderTurnID,
-				}); err != nil {
-					t.Fatalf("InterruptTurn: %v", err)
-				}
-			}
 			if ev.Type == provider.EventTurnTerminal {
 				if ev.TerminalStatus != domain.RunStatusInterrupted {
 					t.Fatalf("expected interrupted, got %s", ev.TerminalStatus)
@@ -309,5 +305,26 @@ func TestMockAdapterCatalogAndOptions(t *testing.T) {
 	cat, err := adapter.DiscoverModels(ctx)
 	if err != nil || len(cat.Models) != 2 || cat.DefaultModel != probe.DefaultModel {
 		t.Fatalf("unexpected DiscoverModels result: %+v err=%v", cat, err)
+	}
+}
+
+func TestMockAdapterCloseReportsTheSessionExit(t *testing.T) {
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	sess, err := mock.New().OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var exits []provider.ProviderEvent
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventSessionExited {
+			exits = append(exits, ev)
+		}
+	}
+	if len(exits) != 1 || exits[0].ThreadID != threadID || exits[0].ProviderSessionID != sess.SessionID() {
+		t.Fatalf("expected one exit for the closed session, got %+v", exits)
 	}
 }

@@ -264,12 +264,13 @@ type ThreadStartResult struct {
 }
 
 type ThreadResumeParams struct {
-	ThreadID       string `json:"threadId"`
-	Model          string `json:"model,omitempty"`
-	CWD            string `json:"cwd,omitempty"`
-	ApprovalPolicy any    `json:"approvalPolicy,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
-	ExcludeTurns   *bool  `json:"excludeTurns,omitempty"`
+	ThreadID       string         `json:"threadId"`
+	Model          string         `json:"model,omitempty"`
+	CWD            string         `json:"cwd,omitempty"`
+	ApprovalPolicy any            `json:"approvalPolicy,omitempty"`
+	Sandbox        string         `json:"sandbox,omitempty"`
+	ExcludeTurns   *bool          `json:"excludeTurns,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
 }
 
 type ThreadResumeResult struct {
@@ -277,13 +278,14 @@ type ThreadResumeResult struct {
 }
 
 type ThreadForkParams struct {
-	ThreadID       string `json:"threadId"`
-	LastTurnID     string `json:"lastTurnId,omitempty"`
-	ExcludeTurns   *bool  `json:"excludeTurns,omitempty"`
-	Model          string `json:"model,omitempty"`
-	CWD            string `json:"cwd,omitempty"`
-	ApprovalPolicy any    `json:"approvalPolicy,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
+	ThreadID       string         `json:"threadId"`
+	LastTurnID     string         `json:"lastTurnId,omitempty"`
+	ExcludeTurns   *bool          `json:"excludeTurns,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	CWD            string         `json:"cwd,omitempty"`
+	ApprovalPolicy any            `json:"approvalPolicy,omitempty"`
+	Sandbox        string         `json:"sandbox,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
 }
 
 type ThreadForkResult struct {
@@ -431,6 +433,20 @@ type ThreadItem struct {
 	ContentItems     json.RawMessage    `json:"contentItems,omitempty"`
 	Success          *bool              `json:"success,omitempty"`
 	CommandActions   []CommandAction    `json:"commandActions,omitempty"`
+
+	Phase             string                      `json:"phase,omitempty"`
+	Kind              string                      `json:"kind,omitempty"`
+	AgentThreadID     string                      `json:"agentThreadId,omitempty"`
+	AgentPath         string                      `json:"agentPath,omitempty"`
+	Model             string                      `json:"model,omitempty"`
+	Prompt            string                      `json:"prompt,omitempty"`
+	ReceiverThreadIDs []string                    `json:"receiverThreadIds,omitempty"`
+	AgentsStates      map[string]CollabAgentState `json:"agentsStates,omitempty"`
+}
+
+type CollabAgentState struct {
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
 }
 
 type CommandAction struct {

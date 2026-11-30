@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +58,8 @@ type TurnScript struct {
 	FailWith         *domain.ProviderFailure
 	SimulateExitCode *int
 	DropPromptOnFail bool
+	DropSession      bool
+	BackgroundWork   bool
 }
 
 // RecordedResponse captures a runtime-request response received by a mock session.
@@ -86,6 +89,36 @@ type Adapter struct {
 	responses  []RecordedResponse
 	forks      []provider.ForkThreadInput
 	rollbacks  []provider.RollbackThreadInput
+
+	respondErr    error
+	interruptHook func(context.Context) error
+	openHook      func(context.Context) error
+	rollbackHook  func(context.Context) error
+	resumeHook    func(context.Context) error
+
+	livePermissions bool
+	permissionErr   error
+	appliedPolicies []provider.RuntimePolicy
+	toolServers     map[domain.ThreadID]provider.ToolServer
+}
+
+func (a *Adapter) ToolServer(threadID domain.ThreadID) (provider.ToolServer, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	tools, offered := a.toolServers[threadID]
+	return tools, offered
+}
+
+func (a *Adapter) offerTools(threadID domain.ThreadID, tools *provider.ToolServer) {
+	if tools == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.toolServers == nil {
+		a.toolServers = map[domain.ThreadID]provider.ToolServer{}
+	}
+	a.toolServers[threadID] = *tools
 }
 
 // DefaultCapabilities returns full Orchestrator V2 capabilities for the mock adapter.
@@ -115,6 +148,7 @@ func DefaultCapabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
 			TerminalStatusQuality:              domain.TerminalStatusStrong,
@@ -220,6 +254,47 @@ func WithDefaultScript(script TurnScript) Option {
 
 func WithScripts(scripts ...TurnScript) Option {
 	return func(a *Adapter) { a.scripts = append(a.scripts, scripts...) }
+}
+
+func WithRespondError(err error) Option {
+	return func(a *Adapter) { a.respondErr = err }
+}
+
+func WithInterruptHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.interruptHook = hook }
+}
+
+func WithOpenHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.openHook = hook }
+}
+
+func WithRollbackHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.rollbackHook = hook }
+}
+
+func WithResumeHook(hook func(context.Context) error) Option {
+	return func(a *Adapter) { a.resumeHook = hook }
+}
+
+func WithLivePermissions(err error) Option {
+	return func(a *Adapter) {
+		a.livePermissions, a.permissionErr = true, err
+	}
+}
+
+func (a *Adapter) AppliedPolicies() []provider.RuntimePolicy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.appliedPolicies)
+}
+
+type liveSession struct{ *Session }
+
+func (s liveSession) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
+	s.adapter.mu.Lock()
+	defer s.adapter.mu.Unlock()
+	s.adapter.appliedPolicies = append(s.adapter.appliedPolicies, policy)
+	return s.adapter.permissionErr
 }
 
 func WithProbeResult(res provider.ProbeResult) Option {
@@ -344,7 +419,12 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	}, nil
 }
 
-func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	if a.openHook != nil {
+		if err := a.openHook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now().UTC()
 	sessID := input.ProviderSessionID
 	if sessID == "" {
@@ -368,9 +448,11 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		threads:         make(map[domain.ProviderThreadID]*mockThreadState),
 		pendingReqs:     make(map[domain.RuntimeRequestID]chan provider.RespondToRequestInput),
 		interruptCh:     make(map[domain.ProviderTurnID]chan struct{}),
+		latestTurns:     make(map[domain.ProviderThreadID]domain.ProviderTurnID),
 		steerCh:         make(map[domain.ProviderTurnID]chan provider.SteerTurnInput),
 		done:            make(chan struct{}),
 		eventsClosed:    make(chan struct{}),
+		threadID:        input.ThreadID,
 	}
 
 	a.mu.Lock()
@@ -385,6 +467,9 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		Timestamp:         now,
 		ProviderSession:   &ps,
 	})
+	if a.livePermissions {
+		return liveSession{s}, nil
+	}
 	return s, nil
 }
 
@@ -441,8 +526,11 @@ type Session struct {
 	threads         map[domain.ProviderThreadID]*mockThreadState
 	pendingReqs     map[domain.RuntimeRequestID]chan provider.RespondToRequestInput
 	interruptCh     map[domain.ProviderTurnID]chan struct{}
+	latestTurns     map[domain.ProviderThreadID]domain.ProviderTurnID
 	steerCh         map[domain.ProviderTurnID]chan provider.SteerTurnInput
+	threadID        domain.ThreadID
 	closed          atomic.Bool
+	exitReported    atomic.Bool
 	closeOnce       sync.Once
 	done            chan struct{}
 	eventsClosed    chan struct{}
@@ -473,26 +561,13 @@ func (s *Session) emit(ev provider.ProviderEvent) {
 }
 
 func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
+	s.adapter.offerTools(input.ThreadID, input.Tools)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
 	now := time.Now().UTC()
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread {
-		pt := *input.ExistingProviderThread
-		sessID := s.providerSession.ID
-		pt.ProviderSessionID = &sessID
-		pt.Status = domain.ProviderThreadIdle
-		pt.UpdatedAt = now
-		if _, ok := s.threads[pt.ID]; !ok {
-			s.threads[pt.ID] = &mockThreadState{thread: pt}
-		} else {
-			s.threads[pt.ID].thread = pt
-		}
-		return pt, nil
-	}
-
 	ptID := domain.NewProviderThreadID()
 	sessID := s.providerSession.ID
 	appTID := input.ThreadID
@@ -516,10 +591,30 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 }
 
 func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadInput) (domain.ProviderThread, error) {
-	return s.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:               input.ThreadID,
-		ExistingProviderThread: &input.ProviderThread,
-	})
+	if hook := s.adapter.resumeHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return domain.ProviderThread{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return domain.ProviderThread{}, provider.ErrSessionStopped
+	}
+	pt := input.ProviderThread
+	if pt.AppThreadID != nil {
+		s.adapter.offerTools(*pt.AppThreadID, input.Tools)
+	}
+	sessID := s.providerSession.ID
+	pt.ProviderSessionID = &sessID
+	pt.Status = domain.ProviderThreadIdle
+	pt.UpdatedAt = time.Now().UTC()
+	if state, ok := s.threads[pt.ID]; ok {
+		state.thread = pt
+	} else {
+		s.threads[pt.ID] = &mockThreadState{thread: pt}
+	}
+	return pt, nil
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
@@ -553,16 +648,16 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		s.threads[ptID] = &mockThreadState{thread: input.ProviderThread}
 	}
 	s.interruptCh[turnID] = intCh
+	s.latestTurns[ptID] = turnID
 	s.steerCh[turnID] = strCh
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	go s.runTurn(ctx, input, turnID, script, intCh, strCh)
+	go s.runTurn(input, turnID, script, intCh, strCh)
 	return nil
 }
 
 func (s *Session) runTurn(
-	ctx context.Context,
 	input provider.StartTurnInput,
 	turnID domain.ProviderTurnID,
 	script TurnScript,
@@ -634,8 +729,6 @@ func (s *Session) runTurn(
 		select {
 		case <-intCh:
 			return true
-		case <-ctx.Done():
-			return true
 		case <-s.done:
 			return true
 		default:
@@ -653,8 +746,6 @@ func (s *Session) runTurn(
 		case <-t.C:
 			return true
 		case <-intCh:
-			return false
-		case <-ctx.Done():
 			return false
 		case <-s.done:
 			return false
@@ -684,8 +775,14 @@ func (s *Session) runTurn(
 	}
 
 	// Optional abrupt process exit simulation (crash / unexpected exit).
+	if script.DropSession {
+		s.exitReported.Store(true)
+		s.closeInternal()
+		return
+	}
 	if script.SimulateExitCode != nil {
 		code := *script.SimulateExitCode
+		s.exitReported.Store(true)
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventSessionExited,
 			Driver:            s.adapter.driver,
@@ -822,9 +919,6 @@ func (s *Session) runTurn(
 		case <-intCh:
 			emitInterrupted()
 			return
-		case <-ctx.Done():
-			emitInterrupted()
-			return
 		case <-s.done:
 			return
 		}
@@ -890,9 +984,6 @@ func (s *Session) runTurn(
 				Timestamp:         resolvedAt,
 			})
 		case <-intCh:
-			emitInterrupted()
-			return
-		case <-ctx.Done():
 			emitInterrupted()
 			return
 		case <-s.done:
@@ -1051,9 +1142,6 @@ func (s *Session) runTurn(
 		case <-intCh:
 			emitInterrupted()
 			return
-		case <-ctx.Done():
-			emitInterrupted()
-			return
 		case <-s.done:
 			return
 		}
@@ -1063,9 +1151,6 @@ func (s *Session) runTurn(
 	if script.WaitForInterrupt {
 		select {
 		case <-intCh:
-			emitInterrupted()
-			return
-		case <-ctx.Done():
 			emitInterrupted()
 			return
 		case <-s.done:
@@ -1177,6 +1262,43 @@ func (s *Session) runTurn(
 		})
 	}
 
+	background := domain.Subagent{
+		ID:        domain.NewNodeID(),
+		RunID:     &runID,
+		Title:     "background work",
+		Status:    domain.SubagentStatusRunning,
+		StartedAt: &doneAt,
+	}
+	reportBackground := func() {
+		reported := background
+		s.emit(provider.ProviderEvent{
+			Type:              provider.EventSubagentUpdated,
+			Driver:            s.adapter.driver,
+			ProviderSessionID: s.providerSession.ID,
+			ThreadID:          input.ThreadID,
+			RunID:             &runID,
+			ProviderThreadID:  &ptID,
+			Subagent:          &reported,
+			Timestamp:         doneAt,
+		})
+	}
+	if script.BackgroundWork {
+		reportBackground()
+		defer func() {
+			s.emit(provider.ProviderEvent{
+				Type:              provider.EventContinuationRequested,
+				Driver:            s.adapter.driver,
+				ProviderSessionID: s.providerSession.ID,
+				ThreadID:          input.ThreadID,
+				ProviderThreadID:  &ptID,
+				Timestamp:         doneAt,
+			})
+			background.Status = domain.SubagentStatusCompleted
+			background.CompletedAt = &doneAt
+			reportBackground()
+		}()
+	}
+
 	ptDone.Status = domain.ProviderTurnCompleted
 	ptDone.CompletedAt = &doneAt
 	s.emit(provider.ProviderEvent{
@@ -1217,18 +1339,27 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 	}
 }
 
-func (s *Session) InterruptTurn(_ context.Context, input provider.InterruptTurnInput) error {
+func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
 	if !s.adapter.capabilities.Turns.SupportsInterrupt {
 		return provider.ErrUnsupported
 	}
 	s.adapter.mu.Lock()
 	s.adapter.interrupts = append(s.adapter.interrupts, input)
 	s.adapter.mu.Unlock()
+	if hook := s.adapter.interruptHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
+	}
 
 	s.mu.Lock()
-	ch, ok := s.interruptCh[input.ProviderTurnID]
+	turnID := input.ProviderTurnID
+	if turnID == "" {
+		turnID = s.latestTurns[input.ProviderThread.ID]
+	}
+	ch, ok := s.interruptCh[turnID]
 	if ok {
-		delete(s.interruptCh, input.ProviderTurnID)
+		delete(s.interruptCh, turnID)
 	}
 	s.mu.Unlock()
 	if ok {
@@ -1245,7 +1376,11 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 		Feedback:  input.Feedback,
 		Answers:   input.Answers,
 	})
+	respondErr := s.adapter.respondErr
 	s.adapter.mu.Unlock()
+	if respondErr != nil {
+		return respondErr
+	}
 
 	s.mu.Lock()
 	ch, ok := s.pendingReqs[input.RequestID]
@@ -1260,13 +1395,18 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	return nil
 }
 
-func (s *Session) RollbackThread(_ context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
 	if !s.adapter.capabilities.CanRollbackWithConversation() {
 		return provider.ThreadSnapshot{}, provider.ErrRollbackUnsupported
 	}
 	s.adapter.mu.Lock()
 	s.adapter.rollbacks = append(s.adapter.rollbacks, input)
 	s.adapter.mu.Unlock()
+	if hook := s.adapter.rollbackHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return provider.ThreadSnapshot{}, err
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1301,6 +1441,7 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	s.adapter.mu.Lock()
 	s.adapter.forks = append(s.adapter.forks, input)
 	s.adapter.mu.Unlock()
+	s.adapter.offerTools(input.TargetThreadID, input.Tools)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1361,6 +1502,19 @@ func (s *Session) beginShutdown() {
 		go func() {
 			s.wg.Wait()
 			s.emitMu.Lock()
+			if s.exitReported.CompareAndSwap(false, true) {
+				select {
+				case s.events <- provider.ProviderEvent{
+					Type:              provider.EventSessionExited,
+					Driver:            s.adapter.driver,
+					ProviderSessionID: s.providerSession.ID,
+					ThreadID:          s.threadID,
+					Reason:            "mock session closed",
+					Timestamp:         time.Now().UTC(),
+				}:
+				default:
+				}
+			}
 			close(s.events)
 			s.emitMu.Unlock()
 			close(s.eventsClosed)

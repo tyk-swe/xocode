@@ -31,6 +31,7 @@ type scanTickMsg struct{}
 type queuedRun struct {
 	id   domain.RunID
 	text string
+	held bool
 }
 
 func (m Model) placeholder() string {
@@ -181,16 +182,20 @@ func keyHint(palette ui.Palette, key, label string) string {
 }
 
 func (m Model) followUpHint() string {
-	canSteer := true
+	steersLive, restarts := true, false
 	if caps := m.activeCapabilities(); caps != nil {
-		canSteer = caps.Turns.SupportsActiveSteering
+		steersLive = caps.Turns.SupportsActiveSteering
+		restarts = !steersLive && caps.Turns.SteersByRestart()
 	}
 	verb, other := "queue", "steer"
-	if canSteer && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
+	if restarts {
+		other = "interrupt and send"
+	}
+	if steersLive && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
 		verb, other = other, verb
 	}
 	hint := keyHint(m.palette, "↵", verb)
-	if canSteer {
+	if steersLive || restarts {
 		hint += "  " + keyHint(m.palette, keymap.LeaderKey+" ↵", other)
 	}
 	return hint
@@ -248,28 +253,54 @@ func (m Model) queuedRuns() []queuedRun {
 	for _, message := range m.activeProj.Messages {
 		messages[message.ID] = message.Text
 	}
-	var fallbacks []string
-	for _, item := range m.activeProj.TurnItems {
-		if item.Type == domain.TurnItemUserMessage && item.InputIntent == domain.InputIntentQueuedTurn {
-			fallbacks = append(fallbacks, item.Text)
-		}
-	}
-	var queued []queuedRun
-	for _, run := range m.activeProj.Runs {
-		if run.Status != domain.RunStatusQueued {
-			continue
-		}
-		text := messages[run.UserMessageID]
-		if text == "" && len(queued) < len(fallbacks) {
-			text = fallbacks[len(queued)]
-		}
-		queued = append(queued, queuedRun{id: run.ID, text: text})
+	runs := m.activeProj.QueuedPrompts()
+	queued := make([]queuedRun, len(runs))
+	for i, run := range runs {
+		queued[i] = queuedRun{id: run.ID, text: messages[run.UserMessageID], held: run.QueueHeld}
 	}
 	return queued
 }
 
 func (m Model) queuedRow(width int, queued []queuedRun) string {
-	return composer.QueuedRow(m.palette, width, len(queued), oneLine(queued[0].text), m.modeColor(m.interactionMode()))
+	stalled := !slices.ContainsFunc(queued, func(run queuedRun) bool { return !run.held })
+	return composer.QueuedRow(m.palette, width, len(queued), stalled, oneLine(queued[0].text), m.modeColor(m.interactionMode()))
+}
+
+func (m Model) resumeQueue() (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, m.setToast(toastError, "No active thread")
+	}
+	return m, m.resumeQueueCmd(m.activeThreadID)
+}
+
+func (m Model) startQueuedRun(id domain.RunID) (Model, tea.Cmd) {
+	return m, m.startQueuedRunCmd(m.activeThreadID, id)
+}
+
+func (m Model) moveQueuedRunUp(id domain.RunID) (Model, tea.Cmd) {
+	return m.moveQueuedRun(id, -1)
+}
+
+func (m Model) moveQueuedRunDown(id domain.RunID) (Model, tea.Cmd) {
+	return m.moveQueuedRun(id, 1)
+}
+
+func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
+	queued := m.queuedRuns()
+	from := slices.IndexFunc(queued, func(run queuedRun) bool { return run.id == id })
+	to := from + step
+	if from < 0 || to < 0 || to >= len(queued) {
+		return m, nil
+	}
+	after := to
+	if step > 0 {
+		after = to + 1
+	}
+	var before *domain.RunID
+	if after < len(queued) {
+		before = &queued[after].id
+	}
+	return m, m.moveQueuedRunCmd(m.activeThreadID, id, before)
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
@@ -330,6 +361,10 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 	}
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
 		dialog.Action[intent]{Key: "ctrl+s", Label: "steer now", Intent: selected(Model.steerQueuedRun)},
+		dialog.Action[intent]{Key: "ctrl+g", Label: "start now", Intent: selected(Model.startQueuedRun)},
+		dialog.Action[intent]{Key: "ctrl+r", Label: "resume", Intent: func(string) intent { return Model.resumeQueue }},
+		dialog.Action[intent]{Key: "shift+up", Label: "move up", Intent: selected(Model.moveQueuedRunUp)},
+		dialog.Action[intent]{Key: "shift+down", Label: "move down", Intent: selected(Model.moveQueuedRunDown)},
 		dialog.Action[intent]{Key: "ctrl+d", Label: "cancel", Confirm: true, Intent: selected(Model.cancelQueuedRun)},
 	)
 }
@@ -338,10 +373,14 @@ func (m Model) queuedItems() []dialog.Item[intent] {
 	queued := m.queuedRuns()
 	items := make([]dialog.Item[intent], len(queued))
 	for i, run := range queued {
+		hint := "edit"
+		if run.held {
+			hint = "held · edit"
+		}
 		items[i] = dialog.Item[intent]{
 			Key:   string(run.id),
 			Title: oneLine(run.text),
-			Hint:  "edit",
+			Hint:  hint,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				return m.editQueuedRun(run.id)
 			},

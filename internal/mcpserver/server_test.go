@@ -1,0 +1,385 @@
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/mcpserver"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit"
+)
+
+type bearer string
+
+func (b bearer) RoundTrip(request *http.Request) (*http.Response, error) {
+	signed := request.Clone(request.Context())
+	signed.Header.Set("Authorization", string(b))
+	return http.DefaultTransport.RoundTrip(signed)
+}
+
+func serveHarness(t *testing.T, runDir string) (*testkit.ScenarioHarness, *mcpserver.Server) {
+	t.Helper()
+	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
+	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
+	if err := server.Serve(mcpserver.Backend{
+		Orchestrator: h.Engine,
+		Instances:    []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Providers: func(ctx context.Context) []provider.ProbeResult {
+			return []provider.ProbeResult{h.Mock.Probe(ctx)}
+		},
+	}); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return h, server
+}
+
+func runningThread(t *testing.T, h *testkit.ScenarioHarness, title string) (domain.ThreadID, provider.ToolServer) {
+	t.Helper()
+	thread := h.CreateThread(title).Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(thread, "plan the work")
+	h.WaitFor(thread, "provider turn is running", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	tools, offered := h.Mock.ToolServer(thread)
+	if !offered {
+		t.Fatalf("thread %s was not offered the tool server", thread)
+	}
+	return thread, tools
+}
+
+func agent(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1"}, nil)
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("connect to the tool server: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func overHTTP(tools provider.ToolServer) mcp.Transport {
+	return &mcp.StreamableClientTransport{
+		Endpoint:             tools.URL,
+		HTTPClient:           &http.Client{Transport: bearer(tools.Authorization())},
+		DisableStandaloneSSE: true,
+	}
+}
+
+type taskReply struct {
+	TaskID        domain.NodeID         `json:"taskId"`
+	ChildThreadID domain.ThreadID       `json:"childThreadId"`
+	Status        domain.SubagentStatus `json:"status"`
+	Summary       string                `json:"summary"`
+
+	PendingApproval bool `json:"pendingApproval"`
+	PendingQuestion bool `json:"pendingQuestion"`
+}
+
+func call(t *testing.T, session *mcp.ClientSession, tool string, arguments map[string]any) (string, bool) {
+	t.Helper()
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: arguments})
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	var text strings.Builder
+	for _, content := range result.Content {
+		if block, ok := content.(*mcp.TextContent); ok {
+			text.WriteString(block.Text)
+		}
+	}
+	return text.String(), result.IsError
+}
+
+func reply[T any](t *testing.T, session *mcp.ClientSession, tool string, arguments map[string]any) T {
+	t.Helper()
+	text, failed := call(t, session, tool, arguments)
+	if failed {
+		t.Fatalf("%s failed: %s", tool, text)
+	}
+	var decoded T
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		t.Fatalf("%s reply %q: %v", tool, text, err)
+	}
+	return decoded
+}
+
+func waitForStatus(t *testing.T, h *testkit.ScenarioHarness, parent domain.ThreadID, task domain.NodeID, status domain.SubagentStatus) {
+	t.Helper()
+	h.WaitFor(parent, "task to be "+string(status), func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.Subagents, func(sub domain.Subagent) bool {
+			return sub.ID == task && sub.Status == status
+		})
+	})
+}
+
+func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	parent, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+
+	capabilities := reply[struct {
+		Thread struct {
+			ThreadID domain.ThreadID `json:"threadId"`
+		} `json:"thread"`
+		Providers []struct {
+			ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId"`
+			Models             []string                  `json:"models"`
+			RuntimeModes       []domain.RuntimeMode      `json:"runtimeModes"`
+		} `json:"providers"`
+	}](t, session, "orchestrator_capabilities", map[string]any{"search": "model-2"})
+	if capabilities.Thread.ThreadID != parent || len(capabilities.Providers) != 1 ||
+		!slices.Equal(capabilities.Providers[0].Models, []string{"mock-model-2"}) ||
+		len(capabilities.Providers[0].RuntimeModes) == 0 {
+		t.Fatalf("capabilities = %+v", capabilities)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"The library is permissively licensed"}})
+	request := map[string]any{
+		"task":            "check the license",
+		"role":            "research",
+		"target":          map[string]any{"driverKind": string(h.Mock.Driver()), "model": "mock-model-2"},
+		"isolation":       "worktree",
+		"runtimeMode":     "inherit",
+		"clientRequestId": "license",
+	}
+	started := reply[taskReply](t, session, "delegate_task", request)
+	if again := reply[taskReply](t, session, "delegate_task", request); again.TaskID != started.TaskID {
+		t.Fatalf("a retried call started another task: %s and %s", started.TaskID, again.TaskID)
+	}
+	waitForStatus(t, h, parent, started.TaskID, domain.SubagentStatusCompleted)
+
+	finished := reply[taskReply](t, session, "task_status", map[string]any{"taskId": string(started.TaskID)})
+	if finished.Status != domain.SubagentStatusCompleted || !strings.Contains(finished.Summary, "permissively licensed") {
+		t.Fatalf("task_status = %+v", finished)
+	}
+	child := h.WaitFor(started.ChildThreadID, "child", func(domain.ThreadProjection) bool { return true })
+	parentProj := h.WaitFor(parent, "parent", func(domain.ThreadProjection) bool { return true })
+	if child.Thread.ModelSelection.Model != "mock-model-2" ||
+		child.Thread.WorktreePath == parentProj.Thread.WorktreePath ||
+		!strings.Contains(child.Messages[0].Text, "research sub-agent") {
+		t.Fatalf("child thread = %+v, first message %q", child.Thread, child.Messages[0].Text)
+	}
+	if !slices.ContainsFunc(parentProj.Messages, func(m domain.ConversationMessage) bool {
+		return strings.Contains(m.Text, string(started.TaskID))
+	}) {
+		t.Fatalf("the parent was not told about %s: %+v", started.TaskID, parentProj.Messages)
+	}
+	if _, offered := h.Mock.ToolServer(started.ChildThreadID); offered {
+		t.Fatal("a delegated thread was offered tools to delegate further")
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	slow := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "wait forever"})
+	waitForStatus(t, h, parent, slow.TaskID, domain.SubagentStatusRunning)
+	h.WaitFor(slow.ChildThreadID, "child turn is running", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	reply[taskReply](t, session, "task_cancel", map[string]any{"taskId": string(slow.TaskID)})
+	h.WaitFor(parent, "task to stop", func(p domain.ThreadProjection) bool { return len(p.RunningTasks()) == 0 })
+
+	h.Mock.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."}})
+	blocked := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "run the tests"})
+	h.WaitFor(blocked.ChildThreadID, "child approval", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+			return r.Status == domain.RuntimeRequestPending
+		})
+	})
+	if waiting := reply[taskReply](t, session, "task_status", map[string]any{"taskId": string(blocked.TaskID)}); !waiting.PendingApproval || waiting.PendingQuestion {
+		t.Fatalf("task_status should say the task waits for an approval, got %+v", waiting)
+	}
+	reply[taskReply](t, session, "task_cancel", map[string]any{"taskId": string(blocked.TaskID)})
+	h.WaitFor(parent, "blocked task to stop", func(p domain.ThreadProjection) bool { return len(p.RunningTasks()) == 0 })
+
+	for name, arguments := range map[string]map[string]any{
+		"a mode above the parent's": {"task": "escalate", "runtimeMode": "full-access"},
+		"an unknown role":           {"task": "x", "role": "boss"},
+		"an unknown isolation":      {"task": "x", "isolation": "container"},
+		"an unknown driver":         {"task": "x", "target": map[string]any{"driverKind": "nope"}},
+	} {
+		if text, failed := call(t, session, "delegate_task", arguments); !failed {
+			t.Errorf("delegate_task accepted %s: %s", name, text)
+		}
+	}
+}
+
+func TestTheToolServerOnlyAnswersLiveSessionsAboutTheirOwnTasks(t *testing.T) {
+	t.Parallel()
+	runDir := filepath.Join(t.TempDir(), "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale, kept := filepath.Join(runDir, "mcp-123.json"), filepath.Join(runDir, "notes.txt")
+	for _, path := range []string{stale, kept} {
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, _ := serveHarness(t, runDir)
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("a config left by an earlier process survived: %v", err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Errorf("an unrelated file was removed: %v", err)
+	}
+
+	owner, ownerTools := runningThread(t, h, "Owner")
+	_, strangerTools := runningThread(t, h, "Stranger")
+	if address, err := url.Parse(ownerTools.URL); err != nil || address.Hostname() != "127.0.0.1" {
+		t.Fatalf("the tool server must only listen on loopback, got %q (%v)", ownerTools.URL, err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	task := reply[taskReply](t, agent(t, overHTTP(ownerTools)), "delegate_task", map[string]any{"task": "private"})
+	stranger := agent(t, overHTTP(strangerTools))
+	for _, tool := range []string{"task_status", "task_cancel"} {
+		if text, failed := call(t, stranger, tool, map[string]any{"taskId": string(task.TaskID)}); !failed {
+			t.Errorf("%s let another thread reach the task: %s", tool, text)
+		}
+	}
+
+	status := func(authorization string, change func(*http.Request)) int {
+		t.Helper()
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+		request, err := http.NewRequest(http.MethodPost, ownerTools.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		if authorization != "" {
+			request.Header.Set("Authorization", authorization)
+		}
+		change(request)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		_, _ = io.Copy(io.Discard, response.Body)
+		return response.StatusCode
+	}
+	unchanged := func(*http.Request) {}
+	valid := ownerTools.Authorization()
+	if got := status(valid, unchanged); got != http.StatusOK {
+		t.Fatalf("a valid request got %d", got)
+	}
+	for name, got := range map[string]int{
+		"no token":    status("", unchanged),
+		"wrong token": status("Bearer wrong", unchanged),
+		"bare token":  status(ownerTools.Token, unchanged),
+	} {
+		if got != http.StatusUnauthorized {
+			t.Errorf("%s got %d", name, got)
+		}
+	}
+	for name, got := range map[string]int{
+		"a foreign origin": status(valid, func(r *http.Request) { r.Header.Set("Origin", "https://attacker.example") }),
+		"a foreign host":   status(valid, func(r *http.Request) { r.Host = "attacker.example" }),
+	} {
+		if got != http.StatusForbidden {
+			t.Errorf("%s got %d", name, got)
+		}
+	}
+
+	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: owner, Type: domain.CmdThreadDelete},
+	}); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for status(valid, unchanged) != http.StatusUnauthorized {
+		if time.Now().After(deadline) {
+			t.Fatal("the token still works after its provider session closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	thread, tools := runningThread(t, h, "Bridged")
+	fromAgent, toBridge := io.Pipe()
+	fromBridge, toAgent := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
+
+	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
+	listed, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	names := []string{}
+	for _, tool := range listed.Tools {
+		names = append(names, tool.Name)
+	}
+	for _, want := range []string{"orchestrator_capabilities", "delegate_task", "task_status", "task_cancel"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("the bridge does not offer %s, only %v", want, names)
+		}
+	}
+	if text, failed := call(t, session, "orchestrator_capabilities", map[string]any{}); failed || !strings.Contains(text, string(thread)) {
+		t.Fatalf("orchestrator_capabilities over the bridge: failed=%v %s", failed, text)
+	}
+
+	_ = session.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the bridge kept running after its agent disconnected")
+	}
+}
+
+func TestClosingTheToolServerDoesNotWaitForAgentsToHangUp(t *testing.T) {
+	h, server := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "listening")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	listening := mcp.NewClient(&mcp.Implementation{Name: "listening-agent", Version: "1"}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {},
+	})
+	session, err := listening.Connect(ctx, overHTTP(tools), nil)
+	if err != nil {
+		t.Fatalf("connect to the tool server: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	if _, err := session.ListTools(ctx, nil); err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- server.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an agent holding a stream open must not stop xocode from closing")
+	}
+}

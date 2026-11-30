@@ -1,0 +1,143 @@
+package orchestrator
+
+import (
+	"context"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+const permissionApplyTimeout = 10 * time.Second
+
+type permissionOutcome int
+
+const (
+	permissionUnchanged permissionOutcome = iota
+	permissionApplied
+	permissionDeferred
+	permissionFailed
+)
+
+func (m *SessionManager) TightenPermissions(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	runtimeMode domain.RuntimeMode,
+	interactionMode domain.InteractionMode,
+) permissionOutcome {
+	m.mu.RLock()
+	ms := m.byThread[threadID]
+	var current provider.RuntimePolicy
+	if ms != nil {
+		current = ms.policy
+	}
+	m.mu.RUnlock()
+	if ms == nil {
+		return permissionUnchanged
+	}
+	applier, ok := ms.handle.(provider.PermissionApplier)
+	if !ok {
+		return permissionDeferred
+	}
+	target := current
+	target.RuntimeMode = domain.StricterRuntimeMode(current.RuntimeMode, runtimeMode)
+	if interactionMode == domain.InteractionModePlan {
+		target.InteractionMode = interactionMode
+	}
+	if target.RuntimeMode == current.RuntimeMode && target.InteractionMode == current.InteractionMode {
+		return permissionUnchanged
+	}
+	if err := applier.ApplyRuntimePolicy(ctx, target); err != nil {
+		return permissionFailed
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms.policy = target
+	return permissionApplied
+}
+
+func (e *Engine) tighteningEffects(
+	cmdID domain.CommandID,
+	before domain.AppThread,
+	proj *domain.ThreadProjection,
+) []domain.PendingOutboxEffect {
+	run := e.workingRun(proj)
+	if run == nil || !domain.TightensPermissions(
+		before.RuntimeMode, proj.Thread.RuntimeMode,
+		before.InteractionMode, proj.Thread.InteractionMode,
+	) {
+		return nil
+	}
+	return []domain.PendingOutboxEffect{{
+		ID:        domain.NewEffectID(),
+		CommandID: cmdID,
+		ThreadID:  proj.Thread.ID,
+		Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderApplyPermissionMode, RunID: &run.ID},
+	}}
+}
+
+func (e *Engine) workingRun(proj *domain.ThreadProjection) *domain.Run {
+	if active := e.policy.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
+		return active
+	}
+	for _, sub := range runningNativeSubagents(proj) {
+		if sub.RunID != nil {
+			return findRun(proj, *sub.RunID)
+		}
+	}
+	return nil
+}
+
+func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || eff.Request.RunID == nil {
+		return err
+	}
+	working := w.engine.workingRun(&proj)
+	if working == nil || working.ID != *eff.Request.RunID {
+		return nil
+	}
+	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
+	defer cancel()
+	outcome := w.engine.sessions.TightenPermissions(applyCtx, eff.ThreadID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
+	if outcome == permissionUnchanged {
+		return nil
+	}
+	cmdID := domain.CommandID("cmd_permissions_" + string(eff.ID))
+	_, err = w.engine.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
+		func(change *threadChange) error {
+			run := findRun(change.proj, *eff.Request.RunID)
+			if run == nil {
+				return nil
+			}
+			return change.emitItem(permissionNotice(change, *run, outcome))
+		})
+	return err
+}
+
+func permissionNotice(change *threadChange, run domain.Run, outcome permissionOutcome) domain.TurnItem {
+	target, remedy := "the running turn", "Interrupt the run to apply them now"
+	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+		target, remedy = "the background subagents", "Stop the thread to end them"
+	}
+	level, text := "warning", "Tighter permissions apply from the next turn. "+remedy
+	switch outcome {
+	case permissionApplied:
+		level, text = "info", "Tighter permissions now apply to "+target
+	case permissionFailed:
+		text = "Tighter permissions could not be applied to " + target + ". " + remedy
+	}
+	return domain.TurnItem{
+		ID:          domain.NewTurnItemID(),
+		Type:        domain.TurnItemSystemNotice,
+		ThreadID:    change.proj.Thread.ID,
+		RunID:       &run.ID,
+		NodeID:      run.RootNodeID,
+		Status:      domain.TurnItemStatusCompleted,
+		Text:        text,
+		NoticeLevel: level,
+		CreatedBy:   domain.ActorSystem,
+		CompletedAt: &change.now,
+		UpdatedAt:   change.now,
+	}
+}

@@ -38,6 +38,7 @@ const maxShellOutputBytes = 1 << 20 // 1 MiB cap per stream
 // (e.g., internal/app wired to orchestrator.Engine) without introducing circular imports.
 type AgentStepRequest struct {
 	RunID           domain.WorkflowRunID
+	ThreadID        domain.ThreadID
 	WorkflowName    string
 	StepID          string
 	StepName        string
@@ -60,6 +61,7 @@ type AgentStepResult struct {
 
 // AgentRunner executes `type: agent` workflow steps.
 type AgentRunner interface {
+	AdoptAgentStep(ctx context.Context, req AgentStepRequest) (AgentStepResult, bool, error)
 	RunAgentStep(ctx context.Context, req AgentStepRequest) (AgentStepResult, error)
 }
 
@@ -1481,7 +1483,34 @@ func (r *Runner) runAgentStep(
 		UseWorktree:     spec.Worktree,
 	}
 
+	previous := step.ThreadID
+	if previous != nil {
+		req.ThreadID = *previous
+		res, adopted, err := r.agentRunner.AdoptAgentStep(ctx, req)
+		if err != nil {
+			return err
+		}
+		if adopted {
+			recordAgentResult(step, res)
+			return nil
+		}
+	}
+
+	req.ThreadID = domain.NewThreadID()
+	step.ThreadID = &req.ThreadID
+	if err := r.workflows.UpsertStep(context.WithoutCancel(ctx), *step); err != nil {
+		return err
+	}
+
 	res, err := r.agentRunner.RunAgentStep(ctx, req)
+	if err != nil && res.ThreadID == "" {
+		step.ThreadID = previous
+	}
+	recordAgentResult(step, res)
+	return err
+}
+
+func recordAgentResult(step *domain.WorkflowStep, res AgentStepResult) {
 	if res.ThreadID != "" {
 		tid := res.ThreadID
 		step.ThreadID = &tid
@@ -1492,10 +1521,6 @@ func (r *Runner) runAgentStep(
 	if res.Result != nil {
 		step.Result = res.Result
 	}
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 func encodePersistedMetadata(def Definition, workDir, dedupeKey string) (string, error) {

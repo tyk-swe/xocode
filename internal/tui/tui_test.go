@@ -65,6 +65,7 @@ type fakeBackend struct {
 	cancelledQueuedRuns []domain.RunID
 	editedQueuedRuns    []EditQueuedRunInput
 	promotedQueuedRuns  []domain.RunID
+	queueActions        []string
 	diffCheckpointHits  []domain.CheckpointID
 	diffThreadHits      []domain.ThreadID
 	uncommittedDiffHits int
@@ -607,6 +608,21 @@ func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (doma
 	return cp, nil
 }
 
+func (f *fakeBackend) MergeBackThread(_ context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fork, ok := f.threads[forkID]
+	if !ok || fork.Thread.ForkedFrom == nil {
+		return domain.ThreadProjection{}, errors.New("thread is not a fork")
+	}
+	f.mutationOrder = append(f.mutationOrder, "merge-back:"+string(forkID))
+	parent, ok := f.threads[fork.Thread.ForkedFrom.ThreadID]
+	if !ok {
+		return domain.ThreadProjection{}, errors.New("parent thread not found")
+	}
+	return *parent, nil
+}
+
 func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -684,11 +700,14 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 		intent := domain.InputIntentTurnStart
 		if input.DispatchMode == domain.DispatchQueueAfterActive {
 			intent = domain.InputIntentQueuedTurn
+			messageID := domain.MessageID(fmt.Sprintf("msg_sent_%d", len(f.sentMessages)))
+			p.Messages = append(p.Messages, domain.ConversationMessage{ID: messageID, Role: domain.MessageRoleUser, Text: input.Text})
 			p.Runs = append(p.Runs, domain.Run{
-				ID:       domain.RunID(fmt.Sprintf("run_q_%d", len(f.sentMessages))),
-				ThreadID: input.ThreadID,
-				Ordinal:  len(p.Runs) + 1,
-				Status:   domain.RunStatusQueued,
+				ID:            domain.RunID(fmt.Sprintf("run_q_%d", len(f.sentMessages))),
+				ThreadID:      input.ThreadID,
+				Ordinal:       len(p.Runs) + 1,
+				UserMessageID: messageID,
+				Status:        domain.RunStatusQueued,
 			})
 		} else if input.DispatchMode == domain.DispatchSteerActive {
 			intent = domain.InputIntentSteer
@@ -704,6 +723,43 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 		})
 	}
 	return nil
+}
+
+func (f *fakeBackend) ResumeQueue(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	f.queueActions = append(f.queueActions, "resume")
+	p.Runs = slices.Clone(p.Runs)
+	for i := range p.Runs {
+		p.Runs[i].QueueHeld = false
+	}
+	return *p, nil
+}
+
+func (f *fakeBackend) StartQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
+	return f.recordQueueAction(threadID, "start "+string(runID))
+}
+
+func (f *fakeBackend) MoveQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
+	if before == nil {
+		return f.recordQueueAction(threadID, fmt.Sprintf("move %s to the end", runID))
+	}
+	return f.recordQueueAction(threadID, fmt.Sprintf("move %s before %s", runID, *before))
+}
+
+func (f *fakeBackend) recordQueueAction(threadID domain.ThreadID, action string) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	f.queueActions = append(f.queueActions, action)
+	return *p, nil
 }
 
 func (f *fakeBackend) InterruptRun(_ context.Context, _ domain.ThreadID, runID domain.RunID, _ string) error {
@@ -1932,6 +1988,33 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 	assertScreen(t, m, []string{"Verify styles and layout", "Checking narrow terminals"}, nil)
 }
 
+func TestDelegatedThreadsAreListedForPendingRequestsAndOpenFromTheirParent(t *testing.T) {
+	fb := newFakeBackend()
+	child := domain.ThreadID("thr_sub_hidden")
+	fb.threads["thr_1"].Subagents[0].ChildThreadID = &child
+	fb.threads[child].RuntimeRequests = []domain.RuntimeRequest{{
+		ID:     "req_child",
+		Kind:   domain.RequestKindCommand,
+		Status: domain.RuntimeRequestPending,
+		Prompt: "Delete the build cache?",
+	}}
+	m := bootModel(t, fb, 100, 60)
+	defer m.Close()
+
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"Hidden Subagent Thread"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "subagents")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != child {
+		t.Fatalf("expected the delegated thread to open, got %q:\n%s", m.ActiveThreadID(), screen(m))
+	}
+	assertScreen(t, m, []string{"Delete the build cache?"}, nil)
+}
+
 func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
 	fb := newFakeBackend()
 	for i, item := range fb.threads["thr_1"].TurnItems {
@@ -2031,6 +2114,39 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "first line\nsecond line" {
 		t.Fatalf("expected the pasted draft to be sent unchanged, got %+v", fb.sentMessages)
+	}
+}
+
+func TestPastedAttachmentsAreSubmittedWithPromptsAndNewThreads(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "diagram.png")
+	if err := os.WriteFile(image, []byte("pixels"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	paste := func(content string) {
+		next, cmd := m.Update(tea.PasteMsg{Content: content})
+		m = runCmd(t, next.(Model), cmd)
+	}
+	const chip = "[Attached diagram.png]"
+
+	paste(image)
+	assertScreen(t, m, []string{chip}, []string{filepath.Dir(image)})
+	fb.failSend = errors.New("provider offline")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"provider offline", chip}, nil)
+	fb.failSend = nil
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != chip || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{image}) {
+		t.Fatalf("expected the attachment to be sent with the prompt, got %+v", fb.sentMessages)
+	}
+
+	m = leader(t, m, 'n')
+	paste(image)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 1 || !slices.Equal(fb.createdInputs[0].AttachmentPaths, []string{image}) {
+		t.Fatalf("expected the new thread to receive the attachment, got %+v", fb.createdInputs)
 	}
 }
 
@@ -2616,12 +2732,18 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 
 	m = typeText(t, m, "follow up while running")
-	if view := screen(m); !strings.Contains(view, "↵ queue") || strings.Contains(view, "steer") {
-		t.Fatalf("composer must only offer to queue when the provider lacks active steering:\n%s", view)
+	if view := screen(m); !strings.Contains(view, "↵ queue") || !strings.Contains(view, "interrupt and send") || strings.Contains(view, "steer") {
+		t.Fatalf("composer must queue by default and offer to interrupt when the provider lacks active steering:\n%s", view)
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
+	}
+
+	m = typeText(t, m, "drop that and do this")
+	m = leader(t, m, tea.KeyEnter)
+	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
+		t.Fatalf("expected the other follow-up to steer by restarting, got %+v", fb.sentMessages)
 	}
 
 }
@@ -3057,12 +3179,67 @@ func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
 	}
 	m = typeText(t, m, " edited")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_1" || fb.editedQueuedRuns[0].Text != "first queued edited" {
+	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_1" || fb.editedQueuedRuns[0].Text != "first queued edited" ||
+		len(fb.editedQueuedRuns[0].AttachmentPaths) != 0 {
 		t.Fatalf("expected the edit to be saved, got %+v", fb.editedQueuedRuns)
 	}
 	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "unsent draft" {
 		t.Fatalf("expected the stashed draft back, got %q", m.composer.Value())
+	}
+}
+
+func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testing.T) {
+	fb := newFakeBackend()
+	for i, queued := range []struct {
+		id       string
+		text     string
+		position int
+	}{{"1", "first sent", 2}, {"2", "moved ahead", 1}, {"3", "last sent", 3}} {
+		messageID := domain.MessageID("msg_q_" + queued.id)
+		fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+			domain.ConversationMessage{ID: messageID, Role: domain.MessageRoleUser, Text: queued.text})
+		fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+			ID: domain.RunID("run_q_" + queued.id), ThreadID: "thr_1", Ordinal: i + 2, Status: domain.RunStatusQueued,
+			UserMessageID: messageID, QueuePosition: &queued.position, QueueHeld: true,
+		})
+	}
+	head := 0
+	session := domain.ProviderSessionID("pses_background")
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID: "run_wake", ThreadID: "thr_1", Ordinal: 5, Status: domain.RunStatusQueued,
+		QueuePosition: &head, ContinuesSessionID: &session,
+	})
+	m := bootModel(t, fb, 100, 32)
+	defer m.Close()
+	assertScreen(t, m, []string{"3 queued (held, /resume) · moved ahead"}, nil)
+
+	m = clickOn(t, m, "3 queued")
+	assertScreen(t, m, []string{"held · edit", "start now", "resume", "move up", "move down"}, nil)
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	m = sendKey(t, m, press('g', tea.ModCtrl))
+	m = sendKey(t, m, press('r', tea.ModCtrl))
+	want := []string{
+		"move run_q_2 before run_q_3",
+		"move run_q_1 before run_q_2",
+		"move run_q_1 to the end",
+		"start run_q_1",
+		"resume",
+	}
+	if !slices.Equal(fb.queueActions, want) {
+		t.Fatalf("queue actions = %q, want %q", fb.queueActions, want)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"3 queued · moved ahead"}, []string{"held"})
+
+	m = typeText(t, m, "/resume")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.queueActions) != len(want)+1 || fb.queueActions[len(want)] != "resume" {
+		t.Fatalf("expected /resume to resume the queue, got %q", fb.queueActions)
 	}
 }
 
@@ -3363,4 +3540,29 @@ func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
 			t.Errorf("%s: true color output = %v, want %v: %q", tc.name, got, tc.want, out.String())
 		}
 	}
+}
+
+func TestMergeBackCommandReturnsToTheParentThread(t *testing.T) {
+	fb := newFakeBackend()
+	fork, err := fb.ForkThread(context.Background(), ForkThreadInput{SourceThreadID: "thr_1", Title: "Side quest"})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, open := m.selectThread(fork.Thread.ID)
+	m = runCmd(t, m, open)
+
+	m = typeText(t, m, "/merge-back")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Contains(fb.mutationOrder, "merge-back:"+string(fork.Thread.ID)) {
+		t.Fatalf("expected the fork to be merged back, got %q", fb.mutationOrder)
+	}
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected the parent thread to open, got %q", m.ActiveThreadID())
+	}
+
+	m = typeText(t, m, "/merge-back")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Merge back failed: thread is not a fork"}, nil)
 }

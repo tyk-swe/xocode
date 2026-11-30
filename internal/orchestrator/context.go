@@ -1,0 +1,263 @@
+package orchestrator
+
+import (
+	"context"
+	"regexp"
+	"slices"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+var slashCommand = regexp.MustCompile(`^\s*/[A-Za-z][\w:-]*(\s|$)`)
+
+type contextDelivery struct {
+	transfer domain.ContextTransferID
+	handoff  *domain.ContextHandoffID
+	outcome  domain.ContextTransferStatus
+}
+
+func (e *Engine) updateThread(ctx context.Context, threadID domain.ThreadID, update func(*threadChange) error) error {
+	unlock := e.lockThread(threadID)
+	defer unlock()
+
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
+	if err != nil || !ok {
+		return err
+	}
+	change := &threadChange{proj: &proj, now: e.now()}
+	if err := update(change); err != nil {
+		return err
+	}
+	if len(change.events) == 0 {
+		return nil
+	}
+	_, err = e.sink.Commit(ctx, CommitInput{Events: change.events, Projections: []domain.ThreadProjection{proj}})
+	return err
+}
+
+func pendingContext(proj *domain.ThreadProjection) *domain.ContextTransfer {
+	for _, transfer := range slices.Backward(proj.ContextTransfers) {
+		if carriesContext(proj.Thread.ID, transfer) {
+			if awaitsDelivery(transfer) {
+				return &transfer
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func carriesContext(threadID domain.ThreadID, transfer domain.ContextTransfer) bool {
+	if transfer.TargetThreadID != threadID || transfer.Resolution == nil {
+		return false
+	}
+	switch transfer.Type {
+	case domain.ContextTransferFork:
+		return true
+	case domain.ContextTransferProviderHandoff:
+		return !resolvedNatively(transfer)
+	default:
+		return false
+	}
+}
+
+func awaitsDelivery(transfer domain.ContextTransfer) bool {
+	return transfer.ConsumedAt == nil &&
+		(transfer.Status == domain.ContextTransferResolvedNative || transfer.Status == domain.ContextTransferResolvedPortable)
+}
+
+func resolvedNatively(transfer domain.ContextTransfer) bool {
+	return transfer.Resolution.Strategy == string(handoff.StrategyNativeFork)
+}
+
+func acceptsContext(prompt string) bool {
+	return !slashCommand.MatchString(prompt)
+}
+
+func transferHandoff(proj *domain.ThreadProjection, transfer domain.ContextTransfer) *domain.ContextHandoff {
+	if transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
+		return nil
+	}
+	index := slices.IndexFunc(proj.ContextHandoffs, func(h domain.ContextHandoff) bool {
+		return h.ID == *transfer.Resolution.ContextHandoffID
+	})
+	if index < 0 {
+		return nil
+	}
+	found := proj.ContextHandoffs[index]
+	return &found
+}
+
+func appendTransfer(change *threadChange, transfer domain.ContextTransfer, history domain.ContextHandoff, origin *domain.ThreadForkOrigin) (domain.ContextTransfer, domain.ContextHandoff, error) {
+	history.ThreadID = transfer.TargetThreadID
+	history.TransferID = &transfer.ID
+	resolution := *transfer.Resolution
+	resolution.ContextHandoffID = &history.ID
+	transfer.Resolution = &resolution
+
+	if err := change.emit(domain.EventContextHandoffUpdated, history, nil, nil); err != nil {
+		return transfer, history, err
+	}
+	if !resolvedNatively(transfer) {
+		if err := change.emitItem(domain.TurnItem{
+			ID:               domain.NewTurnItemID(),
+			Type:             domain.TurnItemHandoff,
+			ThreadID:         transfer.TargetThreadID,
+			Status:           domain.TurnItemStatusCompleted,
+			ContextHandoffID: &history.ID,
+			HandoffStrategy:  history.Strategy,
+			Summary:          history.SummaryText,
+			ForkSource:       origin,
+			UpdatedAt:        change.now,
+		}); err != nil {
+			return transfer, history, err
+		}
+	}
+	return transfer, history, change.emit(domain.EventContextTransferCreated, transfer, nil, nil)
+}
+
+func supersedeContext(change *threadChange) error {
+	for _, transfer := range slices.Clone(change.proj.ContextTransfers) {
+		if !carriesContext(change.proj.Thread.ID, transfer) || !awaitsDelivery(transfer) {
+			continue
+		}
+		if err := supersedeTransfer(change, transfer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func supersedeTransfer(change *threadChange, transfer domain.ContextTransfer) error {
+	transfer.Status = domain.ContextTransferSuperseded
+	transfer.UpdatedAt = change.now
+	return change.emit(domain.EventContextTransferUpdated, transfer, nil, nil)
+}
+
+func retireConversation(change *threadChange, instanceID domain.ProviderInstanceID) error {
+	conversation := activeProviderThread(change.proj, instanceID)
+	if conversation == nil {
+		return nil
+	}
+	conversation.Status = domain.ProviderThreadClosed
+	conversation.UpdatedAt = change.now
+	return change.emit(domain.EventProviderThreadUpdated, *conversation, nil, nil)
+}
+
+func conversationRetired(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) bool {
+	return activeProviderThread(proj, instanceID) == nil &&
+		slices.ContainsFunc(proj.ProviderThreads, func(thread domain.ProviderThread) bool {
+			return thread.ProviderInstanceID == instanceID && thread.Status == domain.ProviderThreadClosed
+		})
+}
+
+func (e *Engine) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+	if err := retireConversation(change, instanceID); err != nil {
+		return err
+	}
+	return e.rebuildPendingContext(change, instanceID, history)
+}
+
+func (e *Engine) appendHistory(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+	adapter, err := e.registry.MustGet(instanceID)
+	if err != nil {
+		return err
+	}
+	summary := handoff.BuildHandoff(&history, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+	if len(summary.History.Messages) == 0 {
+		return nil
+	}
+	threadID := change.proj.Thread.ID
+	_, _, err = appendTransfer(change, domain.ContextTransfer{
+		ID:                       domain.NewContextTransferID(),
+		Type:                     domain.ContextTransferProviderHandoff,
+		SourceThreadID:           threadID,
+		TargetThreadID:           threadID,
+		SourcePoint:              domain.ContextSourcePoint{ThreadID: threadID},
+		TargetProviderInstanceID: &instanceID,
+		Status:                   domain.ContextTransferResolvedPortable,
+		Resolution:               &domain.ContextTransferResolution{Strategy: string(handoff.StrategyPortableContext)},
+		CreatedBy:                domain.ActorSystem,
+		CreatedAt:                change.now,
+		UpdatedAt:                change.now,
+	}, *summary, nil)
+	return err
+}
+
+func (e *Engine) rebuildPendingContext(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+	if err := supersedeContext(change); err != nil {
+		return err
+	}
+	return e.appendHistory(change, instanceID, history)
+}
+
+func historyWithout(proj domain.ThreadProjection, runID domain.RunID) domain.ThreadProjection {
+	proj.Runs = slices.DeleteFunc(slices.Clone(proj.Runs), func(run domain.Run) bool { return run.ID == runID })
+	return proj
+}
+
+func lostConversation(failure *domain.ProviderFailure) bool {
+	return failure != nil && failure.Code == provider.FailureNativeThreadUnavailable
+}
+
+func fallBackToPortable(change *threadChange, transferID domain.ContextTransferID, built *domain.ContextHandoff) error {
+	index := slices.IndexFunc(change.proj.ContextTransfers, func(transfer domain.ContextTransfer) bool {
+		return transfer.ID == transferID
+	})
+	if index < 0 {
+		return nil
+	}
+	transfer := change.proj.ContextTransfers[index]
+	resolution := *transfer.Resolution
+	resolution.Strategy = string(handoff.StrategyPortableContext)
+	if resolution.ContextHandoffID == nil && built != nil {
+		history := *built
+		history.ThreadID = change.proj.Thread.ID
+		history.TransferID = &transfer.ID
+		if err := change.emit(domain.EventContextHandoffUpdated, history, nil, nil); err != nil {
+			return err
+		}
+		resolution.ContextHandoffID = &history.ID
+	}
+	transfer.Resolution = &resolution
+	transfer.Status = domain.ContextTransferResolvedPortable
+	transfer.UpdatedAt = change.now
+	return change.emit(domain.EventContextTransferUpdated, transfer, nil, nil)
+}
+
+func (d contextDelivery) record(change *threadChange, runID domain.RunID, conversation domain.ProviderThread) error {
+	for _, transfer := range slices.Clone(change.proj.ContextTransfers) {
+		if transfer.ID != d.transfer || !awaitsDelivery(transfer) {
+			continue
+		}
+		transfer.Status = d.outcome
+		transfer.TargetRunID = &runID
+		transfer.ConsumedAt = &change.now
+		transfer.UpdatedAt = change.now
+		if err := change.emit(domain.EventContextTransferUpdated, transfer, &runID, nil); err != nil {
+			return err
+		}
+	}
+	if d.handoff == nil {
+		return nil
+	}
+	for _, history := range slices.Clone(change.proj.ContextHandoffs) {
+		if history.ID != *d.handoff {
+			continue
+		}
+		delivery := &domain.ContextHandoffDelivery{Status: "injected"}
+		if conversation.NativeThreadRef != nil {
+			delivery.NativeThreadID = conversation.NativeThreadRef.NativeID
+		}
+		history.TargetRunID = runID
+		history.ToProviderThreadID = conversation.ID
+		history.Delivery = delivery
+		history.UpdatedAt = change.now
+		if err := change.emit(domain.EventContextHandoffUpdated, history, &runID, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

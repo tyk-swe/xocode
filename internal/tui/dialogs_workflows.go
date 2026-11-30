@@ -182,12 +182,19 @@ func (m Model) subagentItems() []dialog.Item[intent] {
 	items := make([]dialog.Item[intent], len(m.activeProj.Subagents))
 	for i, agent := range m.activeProj.Subagents {
 		id, name := agent.ID, oneLine(subagentName(agent))
+		var child domain.ThreadID
+		if agent.Origin == domain.SubagentOriginAppOwned && agent.ChildThreadID != nil {
+			child = *agent.ChildThreadID
+		}
 		items[i] = dialog.Item[intent]{
 			Key:         string(id),
 			Title:       name,
 			Description: oneLine(strings.TrimSpace(string(agent.ProviderInstanceID) + " " + agent.Model)),
 			Hint:        string(agent.Status),
 			Intent: func(m Model) (Model, tea.Cmd) {
+				if child != "" {
+					return m.selectThread(child)
+				}
 				return m.openText(name, dialog.Large, func(m Model, width int) []string {
 					return m.subagentBody(id, width)
 				}), nil

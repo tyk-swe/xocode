@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -28,6 +30,7 @@ type Config struct {
 	FlushInterval    time.Duration
 	IncludePartials  *bool
 	InterruptTimeout time.Duration
+	WakeGrace        time.Duration
 }
 
 // Adapter implements provider.ProviderAdapter for the Claude Code CLI over NDJSON stdio.
@@ -51,6 +54,9 @@ func NewAdapter(cfg Config) *Adapter {
 	}
 	if cfg.InterruptTimeout <= 0 {
 		cfg.InterruptTimeout = 10 * time.Second
+	}
+	if cfg.WakeGrace <= 0 {
+		cfg.WakeGrace = 2 * time.Second
 	}
 	return &Adapter{cfg: cfg}
 }
@@ -91,6 +97,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
+			ActiveSteeringAcceptsAttachments:   true,
 			ActiveSteeringInterruptsTools:      false,
 			SupportsSteeringByInterruptRestart: false,
 			SupportsQueuedMessages:             true,
@@ -123,7 +130,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Planning: domain.PlanningCapabilities{
 			EmitsPlanUpdated:            true,
-			EmitsTodoList:               true,
+			EmitsTodoList:               false,
 			EmitsProposedPlan:           true,
 			SupportsStructuredQuestions: true,
 			PlanDeltasHaveItemIDs:       false,
@@ -223,10 +230,13 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		model:         model,
 		runtimePolicy: input.RuntimePolicy,
 		nativeSessID:  strings.TrimSpace(input.InitialNativeThread),
+		attached:      make(map[string]struct{}),
 		events:        make(chan provider.ProviderEvent, 256),
 		stopEmitCh:    make(chan struct{}),
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
+		tasks:         make(map[string]*nativeTask),
+		noticedShells: make(map[string]struct{}),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
 			Driver:             domain.DriverClaude,
@@ -263,12 +273,15 @@ func PermissionModeForPolicy(policy provider.RuntimePolicy) string {
 	}
 }
 
+const pendingForkKey = "forkSession"
+
 type pendingRequest struct {
 	request    domain.RuntimeRequest
 	turnItem   domain.TurnItem
 	toolName   string
 	toolUseID  string
 	toolInput  json.RawMessage
+	taskID     string
 	decisionCh chan provider.RespondToRequestInput
 	cancelCh   chan struct{}
 	cancelOnce sync.Once
@@ -325,6 +338,9 @@ type activeTurnState struct {
 	usageLimited     bool
 	rateLimitResetAt *time.Time
 	finalText        string
+	promptCommand    string
+	commands         map[string]bool
+	deferredResult   *ResultMessage
 }
 
 func (t *activeTurnState) markStarted() {
@@ -387,9 +403,7 @@ func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
 
 type parsedClaudeOptions struct {
 	effort                string
-	hasFastMode           bool
 	fastMode              bool
-	hasUltracode          bool
 	ultracode             bool
 	thinking              *bool
 	showThinkingSummaries *bool
@@ -406,38 +420,31 @@ func parseClaudeOptions(raw map[string]any) parsedClaudeOptions {
 		out.effort = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v, ok := raw["fastMode"].(bool); ok {
-		out.hasFastMode = true
 		out.fastMode = v
 	}
 	if v, ok := raw["ultracode"].(bool); ok {
-		out.hasUltracode = true
 		out.ultracode = v
 	}
 	if v, ok := raw["thinking"].(bool); ok {
-		cp := v
-		out.thinking = &cp
+		out.thinking = &v
 	}
 	if v, ok := raw["showThinkingSummaries"].(bool); ok {
-		cp := v
-		out.showThinkingSummaries = &cp
+		out.showThinkingSummaries = &v
 	}
 	return out
 }
 
-func cloneBoolPtr(v *bool) *bool {
-	if v == nil {
-		return nil
-	}
-	c := *v
-	return &c
-}
+const effortSetting = "effortLevel"
 
-func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
+func flagSettings(opts parsedClaudeOptions) map[string]any {
 	settings := make(map[string]any)
-	if opts.hasFastMode && opts.fastMode {
+	if IsValidCLIEffort(opts.effort) {
+		settings[effortSetting] = opts.effort
+	}
+	if opts.fastMode {
 		settings["fastMode"] = true
 	}
-	if opts.hasUltracode && opts.ultracode {
+	if opts.ultracode {
 		settings["ultracode"] = true
 	}
 	if opts.thinking != nil {
@@ -449,27 +456,35 @@ func buildLaunchSettings(opts parsedClaudeOptions) map[string]any {
 	if opts.showThinkingSummaries != nil {
 		settings["showThinkingSummaries"] = *opts.showThinkingSummaries
 	}
-	if len(settings) == 0 {
-		return nil
-	}
 	return settings
+}
+
+func changedSettings(applied, wanted map[string]any) map[string]any {
+	changes := make(map[string]any)
+	for key, value := range wanted {
+		if applied[key] != value {
+			changes[key] = value
+		}
+	}
+	for key := range applied {
+		if _, kept := wanted[key]; !kept {
+			changes[key] = nil
+		}
+	}
+	return changes
 }
 
 // Session implements provider.SessionHandle for one live Claude CLI session.
 type Session struct {
-	adapter               *Adapter
-	sessionID             domain.ProviderSessionID
-	threadID              domain.ThreadID
-	cwd                   string
-	model                 string
-	effort                string
-	fastMode              bool
-	ultracode             bool
-	thinking              *bool
-	showThinkingSummaries *bool
-	runtimePolicy         provider.RuntimePolicy
-	nativeSessID          string
-	forkOnLaunch          bool
+	adapter         *Adapter
+	sessionID       domain.ProviderSessionID
+	threadID        domain.ThreadID
+	cwd             string
+	model           string
+	appliedModel    string
+	appliedSettings map[string]any
+	runtimePolicy   provider.RuntimePolicy
+	nativeSessID    string
 
 	mu             sync.Mutex
 	providerSess   domain.ProviderSession
@@ -479,6 +494,17 @@ type Session struct {
 	activeTurn     *activeTurnState
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
 	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
+	tasks          map[string]*nativeTask
+	lastInput      provider.StartTurnInput
+	reportsCommand bool
+	idleInit       bool
+	wake           *bufferedWake
+	reportTimer    *time.Timer
+	shells         []string
+	noticedShells  map[string]struct{}
+	attached       map[string]struct{}
+	tools          *provider.ToolServer
+	toolConfig     string
 	closed         bool
 
 	coalescer    *TextDeltaCoalescer
@@ -488,6 +514,7 @@ type Session struct {
 	eventsMu     sync.RWMutex
 	eventsClosed bool
 	settleMu     sync.Mutex
+	frameMu      sync.Mutex
 	closeOnce    sync.Once
 	exitNotified atomic.Bool
 }
@@ -553,18 +580,7 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 		s.providerSess.Model = model
 	}
 	s.runtimePolicy = input.RuntimePolicy
-
-	if input.ExistingProviderThread != nil && !input.ForceNewNativeThread {
-		pt := *input.ExistingProviderThread
-		pt.ProviderSessionID = &s.sessionID
-		pt.Status = domain.ProviderThreadIdle
-		pt.UpdatedAt = time.Now().UTC()
-		if pt.NativeThreadRef != nil && pt.NativeThreadRef.NativeID != "" {
-			s.nativeSessID = pt.NativeThreadRef.NativeID
-		}
-		s.providerThread = &pt
-		return pt, nil
-	}
+	s.tools = input.Tools
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
@@ -578,7 +594,7 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-	if s.nativeSessID != "" && !input.ForceNewNativeThread {
+	if s.nativeSessID != "" {
 		pt.NativeThreadRef = &domain.ProviderRef{
 			Driver:   domain.DriverClaude,
 			NativeID: s.nativeSessID,
@@ -595,6 +611,7 @@ func (s *Session) ResumeThread(_ context.Context, input provider.ResumeThreadInp
 	if s.closed {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
+	s.tools = input.Tools
 	pt := input.ProviderThread
 	pt.ProviderSessionID = &s.sessionID
 	pt.Status = domain.ProviderThreadIdle
@@ -639,45 +656,37 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	if resumeID == "" && input.ProviderThread.NativeThreadRef != nil {
 		resumeID = strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 	}
-	forkSession := s.forkOnLaunch
-	if !forkSession && input.ProviderThread.Metadata != nil {
-		if flag, ok := input.ProviderThread.Metadata["forkSession"].(bool); ok && flag {
-			forkSession = true
-		}
-	}
-	s.forkOnLaunch = false
 
 	includePartials := true
 	if s.adapter.cfg.IncludePartials != nil {
 		includePartials = *s.adapter.cfg.IncludePartials
 	}
 
-	var sysNotes []string
-	for _, note := range input.AppContext {
-		if trimmed := strings.TrimSpace(note.Text); trimmed != "" {
-			sysNotes = append(sysNotes, trimmed)
-		}
-	}
-
-	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
-	launchEffort := ""
-	if IsValidCLIEffort(parsedOpts.effort) {
-		launchEffort = parsedOpts.effort
-	}
+	settings := flagSettings(parseClaudeOptions(input.ModelSelection.Options))
+	launchEffort, _ := settings[effortSetting].(string)
+	launchSettings := maps.Clone(settings)
+	delete(launchSettings, effortSetting)
 
 	opts := LaunchOptions{
-		Binary:             s.adapter.cfg.Binary,
-		ExtraArgs:          s.adapter.cfg.ExtraArgs,
-		CWD:                cwd,
-		Env:                s.adapter.cfg.Env,
-		Model:              model,
-		Effort:             launchEffort,
-		Settings:           buildLaunchSettings(parsedOpts),
-		PermissionMode:     PermissionModeForPolicy(input.RuntimePolicy),
-		ResumeSessionID:    resumeID,
-		ForkSession:        forkSession,
-		AppendSystemPrompt: strings.Join(sysNotes, "\n\n"),
-		IncludePartials:    includePartials,
+		Binary:          s.adapter.cfg.Binary,
+		ExtraArgs:       s.adapter.cfg.ExtraArgs,
+		CWD:             cwd,
+		Env:             s.adapter.cfg.Env,
+		Model:           model,
+		Effort:          launchEffort,
+		Settings:        launchSettings,
+		PermissionMode:  PermissionModeForPolicy(input.RuntimePolicy),
+		ResumeSessionID: resumeID,
+		ForkSession:     awaitsFork(input.ProviderThread, resumeID),
+		IncludePartials: includePartials,
+	}
+
+	if s.tools != nil {
+		path, err := writeToolConfig(*s.tools)
+		if err != nil {
+			return nil, err
+		}
+		opts.ToolConfig = path
 	}
 
 	clientCtx, cancel := context.WithCancel(context.Background())
@@ -688,16 +697,21 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	})
 	if err != nil {
 		cancel()
+		removeToolConfig(opts.ToolConfig)
 		return nil, err
 	}
+	if opts.ToolConfig != "" {
+		go func() {
+			<-client.Done()
+			removeToolConfig(opts.ToolConfig)
+		}()
+	}
 	s.client = client
+	s.toolConfig = opts.ToolConfig
 	s.clientCancel = cancel
 	s.model = model
-	s.effort = parsedOpts.effort
-	s.fastMode = parsedOpts.fastMode
-	s.ultracode = parsedOpts.ultracode
-	s.thinking = cloneBoolPtr(parsedOpts.thinking)
-	s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
+	s.appliedModel = model
+	s.appliedSettings = settings
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.Cwd = cwd
 	s.providerSess.Model = model
@@ -706,6 +720,25 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
+	if input.Continuation {
+		return s.continueTurn(input)
+	}
+	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
+	promptText := input.Message.Text
+	if IsUltrathinkEffort(parsedOpts.effort) {
+		promptText = ApplyUltrathinkPrefix(promptText)
+	}
+	prompt, err := userMessage(input.Message.Attachments, promptText, promptContext(input.AppContext))
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverClaude,
+			Class:               domain.FailureClassValidationError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -721,47 +754,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	requestedModel := NormalizeModel(input.ModelSelection.Model)
-	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
-	existingClient := s.client
-	needModelSwitch := existingClient != nil && requestedModel != "" && requestedModel != s.model
-
-	var flagUpdates map[string]any
-	if existingClient != nil {
-		flagUpdates = make(map[string]any)
-		if IsValidCLIEffort(parsedOpts.effort) && parsedOpts.effort != s.effort {
-			flagUpdates["effortLevel"] = parsedOpts.effort
-		} else if parsedOpts.effort == "" && IsValidCLIEffort(s.effort) {
-			flagUpdates["effortLevel"] = nil
-		}
-		if parsedOpts.hasFastMode && parsedOpts.fastMode != s.fastMode {
-			if parsedOpts.fastMode {
-				flagUpdates["fastMode"] = true
-			} else {
-				flagUpdates["fastMode"] = nil
-			}
-		}
-		if parsedOpts.hasUltracode && parsedOpts.ultracode != s.ultracode {
-			if parsedOpts.ultracode {
-				flagUpdates["ultracode"] = true
-			} else {
-				flagUpdates["ultracode"] = nil
-			}
-		}
-		if parsedOpts.thinking != nil && (s.thinking == nil || *parsedOpts.thinking != *s.thinking) {
-			flagUpdates["alwaysThinkingEnabled"] = *parsedOpts.thinking
-			if *parsedOpts.thinking {
-				flagUpdates["showThinkingSummaries"] = true
-			} else if parsedOpts.showThinkingSummaries == nil {
-				flagUpdates["showThinkingSummaries"] = false
-			}
-		}
-		if parsedOpts.showThinkingSummaries != nil && (s.showThinkingSummaries == nil || *parsedOpts.showThinkingSummaries != *s.showThinkingSummaries) {
-			flagUpdates["showThinkingSummaries"] = *parsedOpts.showThinkingSummaries
-		}
-		if len(flagUpdates) == 0 {
-			flagUpdates = nil
-		}
-	}
 
 	client, err := s.ensureClientLocked(input)
 	if err != nil {
@@ -774,86 +766,44 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			Err:                 err,
 		}
 	}
+	s.runtimePolicy = input.RuntimePolicy
+	s.mu.Unlock()
 
-	now := time.Now().UTC()
-	turnID := domain.NewProviderTurnID()
-	turn := &activeTurnState{
-		input:          input,
-		providerTurnID: turnID,
-		startedAt:      now,
-		turnStartedCh:  make(chan struct{}),
-		streamBlocks:   make(map[int]*activeStreamBlock),
-		openTools:      make(map[string]*activeToolState),
+	if err := s.applySelection(ctx, client, requestedModel, flagSettings(parsedOpts)); err != nil {
+		return &provider.AdapterError{
+			Driver:              domain.DriverClaude,
+			Class:               domain.FailureClassProviderError,
+			Message:             err.Error(),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
 	}
-	s.activeTurn = turn
-	s.turnsByID[turnID] = turn
+
+	commandID := uuid.NewString()
+	s.frameMu.Lock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.frameMu.Unlock()
+		return provider.ErrSessionStopped
+	}
+	turn := s.beginTurnLocked(input)
+	turn.promptCommand = commandID
+	turn.commands[commandID] = false
 	nativeSessionID := s.nativeSessID
 	if nativeSessionID == "" && input.ProviderThread.NativeThreadRef != nil {
 		nativeSessionID = input.ProviderThread.NativeThreadRef.NativeID
 	}
-	effectiveEffort := parsedOpts.effort
+	wake := s.takeWakeLocked()
 	s.mu.Unlock()
 
-	if needModelSwitch && existingClient != nil && existingClient == client {
-		if err := existingClient.SetModel(ctx, requestedModel); err == nil {
-			s.mu.Lock()
-			s.model = requestedModel
-			s.providerSess.Model = requestedModel
-			s.mu.Unlock()
-		}
-	}
-	if len(flagUpdates) > 0 && existingClient != nil && existingClient == client {
-		if err := existingClient.ApplyFlagSettings(ctx, flagUpdates); err == nil {
-			s.mu.Lock()
-			s.effort = parsedOpts.effort
-			if parsedOpts.hasFastMode {
-				s.fastMode = parsedOpts.fastMode
-			}
-			if parsedOpts.hasUltracode {
-				s.ultracode = parsedOpts.ultracode
-			}
-			if parsedOpts.thinking != nil {
-				s.thinking = cloneBoolPtr(parsedOpts.thinking)
-			}
-			if parsedOpts.showThinkingSummaries != nil {
-				s.showThinkingSummaries = cloneBoolPtr(parsedOpts.showThinkingSummaries)
-			}
-			s.mu.Unlock()
-		}
-	} else if existingClient != nil && existingClient == client {
-		s.mu.Lock()
-		s.effort = parsedOpts.effort
-		s.mu.Unlock()
-	}
+	s.emitTurnStarted(turn, requestedModel)
+	s.allowReadingOf(input.Message.Attachments)
+	s.replay(wake)
+	s.frameMu.Unlock()
+	s.releaseReports()
 
-	// Emit turn.started so the orchestrator tracks the ProviderTurnID.
-	runID := input.RunID
-	ptID := input.ProviderThread.ID
-	attemptID := input.AttemptID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnStarted,
-		ThreadID:         input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		ProviderTurn: &domain.ProviderTurn{
-			ID:               turnID,
-			ProviderThreadID: ptID,
-			NodeID:           input.RootNodeID,
-			RunAttemptID:     &attemptID,
-			Ordinal:          input.ProviderTurnOrdinal,
-			Status:           domain.ProviderTurnRunning,
-			Model:            requestedModel,
-			StartedAt:        &now,
-		},
-	})
-
-	promptText := input.Message.Text
-	if IsUltrathinkEffort(effectiveEffort) {
-		promptText = ApplyUltrathinkPrefix(promptText)
-	}
-
-	if err := client.SendUserMessage(nativeSessionID, promptText); err != nil {
+	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
 		s.activeTurn = nil
@@ -870,17 +820,112 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	return nil
 }
 
+func (s *Session) beginTurnLocked(input provider.StartTurnInput) *activeTurnState {
+	turn := &activeTurnState{
+		input:          input,
+		providerTurnID: domain.NewProviderTurnID(),
+		startedAt:      time.Now().UTC(),
+		turnStartedCh:  make(chan struct{}),
+		streamBlocks:   make(map[int]*activeStreamBlock),
+		openTools:      make(map[string]*activeToolState),
+		commands:       make(map[string]bool),
+	}
+	s.activeTurn = turn
+	s.turnsByID[turn.providerTurnID] = turn
+	s.lastInput = input
+	return turn
+}
+
+func (s *Session) emitTurnStarted(turn *activeTurnState, model string) {
+	input := turn.input
+	runID := input.RunID
+	ptID := input.ProviderThread.ID
+	attemptID := input.AttemptID
+	turnID := turn.providerTurnID
+	startedAt := turn.startedAt
+	s.emit(provider.ProviderEvent{
+		Type:             provider.EventTurnStarted,
+		ThreadID:         input.ThreadID,
+		RunID:            &runID,
+		ProviderThreadID: &ptID,
+		ProviderTurnID:   &turnID,
+		ProviderTurn: &domain.ProviderTurn{
+			ID:               turnID,
+			ProviderThreadID: ptID,
+			NodeID:           input.RootNodeID,
+			RunAttemptID:     &attemptID,
+			Ordinal:          input.ProviderTurnOrdinal,
+			Status:           domain.ProviderTurnRunning,
+			Model:            model,
+			StartedAt:        &startedAt,
+		},
+	})
+}
+
+func (s *Session) applySelection(ctx context.Context, client *Client, model string, settings map[string]any) error {
+	s.mu.Lock()
+	appliedModel, changes := s.appliedModel, changedSettings(s.appliedSettings, settings)
+	s.mu.Unlock()
+
+	if model != "" && model != appliedModel {
+		if err := client.SetModel(ctx, model); err != nil {
+			return fmt.Errorf("claude could not switch to model %s: %w", model, err)
+		}
+		s.mu.Lock()
+		s.model, s.appliedModel, s.providerSess.Model = model, model, model
+		s.mu.Unlock()
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	if err := client.ApplyFlagSettings(ctx, changes); err != nil {
+		return fmt.Errorf("claude could not apply the model options: %w", err)
+	}
+	s.mu.Lock()
+	s.appliedSettings = settings
+	s.mu.Unlock()
+	return nil
+}
+
+func promptContext(notes []provider.AppContextNote) []string {
+	var blocks []string
+	for _, note := range notes {
+		if text := strings.TrimSpace(note.Text); text != "" {
+			blocks = append(blocks, text)
+		}
+	}
+	return blocks
+}
+
 func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) error {
+	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, nil)
+	commandID := uuid.NewString()
 	s.mu.Lock()
 	client := s.client
 	turn := s.activeTurn
 	nativeSessionID := s.nativeSessID
+	attended := client != nil && s.attendedLocked()
+	if attended && err == nil {
+		turn.commands[commandID] = false
+	}
 	s.mu.Unlock()
 
-	if client == nil || turn == nil || turn.settled.Load() {
+	if !attended {
 		return provider.ErrSteerDeclined
 	}
-	if err := client.SendUserMessage(nativeSessionID, input.Message.Text); err != nil {
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	s.allowReadingOf(input.Message.Attachments)
+	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
+		s.mu.Lock()
+		delete(turn.commands, commandID)
+		s.mu.Unlock()
 		return &provider.AdapterError{
 			Driver:  domain.DriverClaude,
 			Class:   domain.FailureClassTransportError,
@@ -889,10 +934,12 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 		}
 	}
 	runID := input.RunID
+	messageID := input.Message.MessageID
 	ptID := input.ProviderThread.ID
 	turnID := turn.providerTurnID
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventSteerUpdated,
+		MessageID:        &messageID,
 		ThreadID:         input.ThreadID,
 		RunID:            &runID,
 		ProviderThreadID: &ptID,
@@ -906,10 +953,17 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	s.mu.Lock()
 	client := s.client
 	turn := s.activeTurn
+	background := s.hasRunningTaskLocked()
 	s.mu.Unlock()
 
-	if client == nil || turn == nil || turn.settled.Load() {
+	if client == nil {
 		return nil
+	}
+	if turn == nil || turn.settled.Load() {
+		if !background {
+			return nil
+		}
+		return s.interrupt(ctx, client)
 	}
 	turn.interruptReq.Store(true)
 
@@ -930,7 +984,19 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 		return provider.ErrInterruptTimeout
 	}
 
-	if err := client.Interrupt(interruptCtx); err != nil {
+	for _, commandID := range s.queuedCommands(turn) {
+		_ = client.CancelQueuedMessage(interruptCtx, commandID)
+	}
+	return s.interrupt(interruptCtx, client)
+}
+
+func (s *Session) interrupt(ctx context.Context, client *Client) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.adapter.cfg.InterruptTimeout)
+		defer cancel()
+	}
+	if err := client.Interrupt(ctx); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return provider.ErrInterruptTimeout
 		}
@@ -983,12 +1049,7 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	srcID := input.SourceProviderThread.ID
 	nativeID := strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID)
 
-	s.mu.Lock()
-	s.nativeSessID = nativeID
-	s.forkOnLaunch = true
-	s.mu.Unlock()
-
-	return domain.ProviderThread{
+	forked := domain.ProviderThread{
 		ID:                 domain.NewProviderThreadID(),
 		Driver:             domain.DriverClaude,
 		ProviderInstanceID: s.adapter.cfg.InstanceID,
@@ -1003,12 +1064,24 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 		ForkedFrom: &domain.ProviderThreadForkOrigin{
 			ProviderThreadID: srcID,
 		},
-		Metadata: map[string]any{
-			"forkSession": true,
-		},
+		Metadata:  map[string]any{pendingForkKey: true},
 		CreatedAt: now,
 		UpdatedAt: now,
-	}, nil
+	}
+	tracked := forked
+
+	s.mu.Lock()
+	s.nativeSessID = nativeID
+	s.providerThread = &tracked
+	s.tools = input.Tools
+	s.mu.Unlock()
+
+	return forked, nil
+}
+
+func awaitsFork(pt domain.ProviderThread, resumeID string) bool {
+	pending, _ := pt.Metadata[pendingForkKey].(bool)
+	return pending && pt.NativeThreadRef != nil && strings.TrimSpace(pt.NativeThreadRef.NativeID) == resumeID
 }
 
 func (s *Session) ReadThreadSnapshot(_ context.Context, _ domain.ProviderThread) (provider.ThreadSnapshot, error) {
@@ -1034,6 +1107,9 @@ func (s *Session) Close(_ context.Context) error {
 		if client != nil {
 			_ = client.Close()
 		}
+		s.mu.Lock()
+		removeToolConfig(s.toolConfig)
+		s.mu.Unlock()
 
 		// Settle any active turn that did not get a terminal result before Close.
 		s.settleMu.Lock()
@@ -1180,10 +1256,31 @@ func (s *Session) handleFrame(frame *Frame) {
 	if frame == nil {
 		return
 	}
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
 	if frame.SessionID != "" {
 		s.recordNativeSessionID(frame.SessionID)
 	}
 
+	switch {
+	case frame.Task != nil:
+		s.handleTask(frame.Task)
+	case frame.Command != nil:
+		s.handleCommand(*frame.Command)
+	case frame.Background != nil:
+		s.trackShells(frame.Background)
+	default:
+		s.route(frame)
+	}
+}
+
+func (s *Session) route(frame *Frame) {
+	if !s.holdFrame(frame) {
+		s.deliver(frame)
+	}
+}
+
+func (s *Session) deliver(frame *Frame) {
 	switch {
 	case frame.SystemInit != nil:
 		s.handleSystemInit(frame.SystemInit)
@@ -1217,6 +1314,9 @@ func (s *Session) recordNativeSessionID(nativeID string) {
 				NativeID: nativeID,
 				Strength: domain.NativeRefStrong,
 			}
+			metadata := maps.Clone(s.providerThread.Metadata)
+			delete(metadata, pendingForkKey)
+			s.providerThread.Metadata = metadata
 			s.providerThread.UpdatedAt = time.Now().UTC()
 			cp := *s.providerThread
 			ptCopy = &cp
@@ -1276,11 +1376,14 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		return
 	}
 	turn.markStarted()
+	if ev.ParentToolUseID != nil {
+		return
+	}
 
 	body := ev.Event
 	switch body.Type {
 	case "message_start":
-		if ev.ParentToolUseID != nil || body.Message == nil {
+		if body.Message == nil {
 			return
 		}
 		s.mu.Lock()
@@ -1395,7 +1498,11 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.mu.Unlock()
 	}
 
-	if msg.ParentToolUseID == nil && msg.Message.Usage != nil {
+	if msg.ParentToolUseID != nil {
+		return
+	}
+
+	if msg.Message.Usage != nil {
 		s.mu.Lock()
 		turn.currentUsage = MergeStreamUsage(turn.currentUsage, *msg.Message.Usage)
 		usageCopy := turn.currentUsage
@@ -1403,17 +1510,14 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 		s.emitTokenUsage(turn, usageCopy, nil)
 	}
 
-	if msg.ParentToolUseID == nil {
-		s.mu.Lock()
-		turn.beginAPIMessage(msg.Message.ID)
-		s.mu.Unlock()
-	}
+	s.mu.Lock()
+	turn.beginAPIMessage(msg.Message.ID)
+	s.mu.Unlock()
 
 	for _, blk := range msg.Message.Content {
 		switch {
 		case blk.Type == "tool_use" && blk.ID != "":
 			s.ensureToolStarted(turn, blk.ID, blk.Name, blk.Input)
-		case msg.ParentToolUseID != nil:
 		case blk.Type == "text":
 			s.completeReply(turn, blk.Type, blk.Text)
 		case blk.Type == "thinking":
@@ -1435,7 +1539,7 @@ func (s *Session) handleUserMessage(msg *UserMessage) {
 	s.mu.Lock()
 	turn := s.activeTurn
 	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	if turn == nil || turn.settled.Load() || msg.ParentToolUseID != nil {
 		return
 	}
 	results := slices.DeleteFunc(msg.ContentBlocks(), func(blk ContentBlock) bool {
@@ -1466,11 +1570,12 @@ func (s *Session) handleRateLimitEvent(ev *RateLimitEventMessage) {
 func (s *Session) handleResultMessage(res *ResultMessage) {
 	s.mu.Lock()
 	turn := s.activeTurn
-	if turn == nil || !turn.settled.CompareAndSwap(false, true) {
+	if turn == nil || !s.settlesLocked(turn, res) || !turn.settled.CompareAndSwap(false, true) {
 		s.mu.Unlock()
 		return
 	}
 	s.activeTurn = nil
+	s.idleInit = false
 	usageLimited := turn.usageLimited
 	rateLimitResetAt := turn.rateLimitResetAt
 	finalUsage := turn.currentUsage
@@ -1519,7 +1624,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	var toolStatus domain.TurnItemStatus
 	var domFailure *domain.ProviderFailure
 
-	if turn.interruptReq.Load() && failureInfo == nil {
+	if turn.interruptReq.Load() && (failureInfo == nil || strings.HasPrefix(res.TerminalReason, "aborted")) {
 		termStatus = domain.RunStatusInterrupted
 		turnStatus = domain.ProviderTurnInterrupted
 		toolStatus = domain.TurnItemStatusInterrupted
@@ -1547,7 +1652,10 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 
 	// Settle any still-open tool calls and pending runtime requests on terminal path.
 	s.settleOpenTools(turn, toolStatus)
-	s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
+	s.noticeShells(turn)
+	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
+		return !s.outlivesTurnLocked(pr)
+	})
 
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -1585,10 +1693,18 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 
+	if s.holdRequest(req) {
+		return
+	}
+
 	s.mu.Lock()
 	turn := s.activeTurn
+	asking := s.askerLocked(req.Request.AgentID)
 	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	if asking != nil {
+		turn = asking.turn
+	}
+	if turn == nil || asking == nil && turn.settled.Load() {
 		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "No active turn for tool approval request.",
@@ -1618,21 +1734,30 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	}
 
 	// Ensure the corresponding tool call exists in the timeline.
-	if toolName != "AskUserQuestion" {
+	if toolName != "AskUserQuestion" && req.Request.AgentID == "" {
 		s.ensureToolStarted(turn, toolUseID, toolName, req.Request.Input)
 	}
 
 	// Structured user input via AskUserQuestion.
 	if toolName == "AskUserQuestion" {
-		s.handleAskUserQuestion(turn, req)
+		s.handleAskUserQuestion(turn, req, asking)
+		return
+	}
+
+	if toolName == "Read" && s.readsAttachment(req.Request.Input) {
+		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			Behavior:     "allow",
+			UpdatedInput: req.Request.Input,
+			ToolUseID:    req.Request.ToolUseID,
+		})
 		return
 	}
 
 	// Standard tool approval request — never auto-approve to fake a permission mode!
-	s.handleToolApproval(turn, req, toolUseID)
+	s.handleToolApproval(turn, req, toolUseID, asking)
 }
 
-func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage) {
+func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
 	var parsed AskUserQuestionInput
 	_ = json.Unmarshal(req.Request.Input, &parsed)
 
@@ -1706,6 +1831,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
@@ -1716,8 +1842,9 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 		cancelCh:   make(chan struct{}),
 	}
 
+	pending.taskID = asking.task()
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
 		s.mu.Unlock()
 		return
 	}
@@ -1799,7 +1926,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 	}
 }
 
-func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestMessage, toolUseID string) {
+func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *taskAsker) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
 	itemID := domain.NewTurnItemID()
@@ -1817,6 +1944,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 	if reason == "" {
 		reason = strings.TrimSpace(req.Request.Description)
 	}
+	prompt = asking.attribute(prompt)
 
 	options := []domain.ApprovalOption{
 		{Decision: domain.ApprovalAccept, Label: "Allow once"},
@@ -1868,6 +1996,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 		UpdatedAt:        now,
 	}
 
+	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
 		turnItem:   turnItem,
@@ -1878,8 +2007,9 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 		cancelCh:   make(chan struct{}),
 	}
 
+	pending.taskID = asking.task()
 	s.mu.Lock()
-	if s.closed || turn.settled.Load() {
+	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
 		s.mu.Unlock()
 		return
 	}
@@ -1932,8 +2062,11 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 				UpdatedInput: req.Request.Input,
 				ToolUseID:    req.Request.ToolUseID,
 			}
-			if (decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways) && len(req.Request.PermissionSuggestions) > 0 {
+			switch decision {
+			case domain.ApprovalAcceptAlways:
 				permRes.UpdatedPermissions = req.Request.PermissionSuggestions
+			case domain.ApprovalAcceptForSession:
+				permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn))
 			}
 			_ = s.client.RespondControlSuccess(req.RequestID, permRes)
 
@@ -2186,9 +2319,16 @@ func toolItemEvent(turn *activeTurnState, state activeToolState, status domain.T
 }
 
 func (s *Session) cancelAllPendingRequests(status domain.RuntimeRequestStatus) {
+	s.cancelPendingRequests(status, func(*pendingRequest) bool { return true })
+}
+
+func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, covers func(*pendingRequest) bool) {
 	s.mu.Lock()
 	reqs := make([]*pendingRequest, 0, len(s.pendingReqs))
 	for id, pr := range s.pendingReqs {
+		if !covers(pr) {
+			continue
+		}
 		reqs = append(reqs, pr)
 		delete(s.pendingReqs, id)
 	}
@@ -2261,7 +2401,9 @@ func (s *Session) handleProcessExit(exitErr error) {
 }
 
 func (s *Session) settleOnExit(exitErr error, intentionalClose bool) {
+	s.releaseReports()
 	s.mu.Lock()
+	s.wake, s.idleInit, s.shells = nil, false, nil
 	turn := s.activeTurn
 	if turn != nil && turn.settled.CompareAndSwap(false, true) {
 		s.activeTurn = nil

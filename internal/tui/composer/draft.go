@@ -2,6 +2,7 @@ package composer
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -19,6 +20,7 @@ const (
 type paste struct {
 	label string
 	text  string
+	file  string
 }
 
 type Draft struct {
@@ -42,6 +44,16 @@ func (d Draft) Text() string {
 	return strings.NewReplacer(pairs...).Replace(d.value)
 }
 
+func (d Draft) Files() []string {
+	var files []string
+	for _, p := range d.pastes {
+		if p.file != "" && strings.Contains(d.value, p.label) {
+			files = append(files, p.file)
+		}
+	}
+	return files
+}
+
 func (d Draft) Empty() bool {
 	return strings.TrimSpace(d.value) == ""
 }
@@ -57,15 +69,27 @@ func (m Model) Restore(draft Draft) Model {
 
 func (m Model) paste(content string) (Model, tea.Cmd) {
 	content = cleanPaste(content)
+	if file, ok := attachableFile(content, m.root); ok {
+		taken := m.presentPastes()
+		label := uniqueLabel("[Attached "+filepath.Base(file), taken)
+		return m.insertPaste(taken, paste{label: label, text: label, file: file}), nil
+	}
 	if strings.Count(content, "\n")+1 < pasteSummaryLines && utf8.RuneCountInString(content) <= pasteSummaryRunes {
 		return m.edit(tea.PasteMsg{Content: content})
 	}
-	m.pastes = slices.DeleteFunc(slices.Clone(m.pastes), func(p paste) bool { return !strings.Contains(m.input.Value(), p.label) })
-	label := pasteLabel(content, m.pastes)
-	m.pastes = append(m.pastes, paste{label: label, text: content})
-	m.input.InsertString(label)
+	taken := m.presentPastes()
+	return m.insertPaste(taken, paste{label: pasteLabel(content, taken), text: content}), nil
+}
+
+func (m Model) presentPastes() []paste {
+	return slices.DeleteFunc(slices.Clone(m.pastes), func(p paste) bool { return !strings.Contains(m.input.Value(), p.label) })
+}
+
+func (m Model) insertPaste(taken []paste, added paste) Model {
+	m.pastes = append(taken, added)
+	m.input.InsertString(added.label)
 	m.recall = -1
-	return m.sync(), nil
+	return m.sync()
 }
 
 func cleanPaste(content string) string {
@@ -84,7 +108,10 @@ func pasteLabel(content string, taken []paste) string {
 	if lines == 1 {
 		noun = "line"
 	}
-	base := fmt.Sprintf("[Pasted ~%d %s", lines, noun)
+	return uniqueLabel(fmt.Sprintf("[Pasted ~%d %s", lines, noun), taken)
+}
+
+func uniqueLabel(base string, taken []paste) string {
 	label := base + "]"
 	for n := 2; slices.ContainsFunc(taken, func(p paste) bool { return p.label == label }); n++ {
 		label = fmt.Sprintf("%s #%d]", base, n)

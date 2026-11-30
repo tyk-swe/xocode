@@ -3,14 +3,20 @@ package claude
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,6 +49,10 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 
+	if path := os.Getenv("XOCODE_FAKE_PID_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+
 	mode := os.Getenv("XOCODE_CLAUDE_FAKE_MODE")
 	enc := json.NewEncoder(os.Stdout)
 	writeLine := func(v any) {
@@ -64,6 +74,41 @@ func TestHelperProcess(t *testing.T) {
 	cwd, _ := os.Getwd()
 
 	switch mode {
+	case "option_changes":
+		var controls []string
+		prompts := 0
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] == "control_request" {
+				reqID, _ := frame["request_id"].(string)
+				body, _ := frame["request"].(map[string]any)
+				settings, _ := body["settings"].(map[string]any)
+				encoded, _ := json.Marshal(body)
+				response := map[string]any{"subtype": "success", "request_id": reqID, "response": map[string]any{}}
+				if body["model"] == "model-missing" || settings["ultracode"] == true {
+					response = map[string]any{"subtype": "error", "request_id": reqID, "error": "Model 'model-missing' not found"}
+				} else {
+					controls = append(controls, string(encoded))
+				}
+				writeLine(map[string]any{"type": "control_response", "response": response})
+				continue
+			}
+			if frame["type"] == "user" {
+				prompts++
+				writeLine(map[string]any{
+					"type":       "result",
+					"subtype":    "success",
+					"is_error":   false,
+					"session_id": "sess_changes",
+					"result":     fmt.Sprintf("prompts=%d controls=%s", prompts, strings.Join(controls, " ")),
+				})
+				controls = nil
+			}
+		}
+
 	case "stream_and_tools":
 		userMsg := readFrame()
 		if userMsg == nil {
@@ -478,6 +523,74 @@ func TestHelperProcess(t *testing.T) {
 			"result":     "Steered: " + text,
 		})
 
+	case "echo_prompt":
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] != "user" {
+				continue
+			}
+			message, _ := frame["message"].(map[string]any)
+			content, _ := json.Marshal(message["content"])
+			writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_prompt"})
+			writeLine(map[string]any{
+				"type":       "result",
+				"subtype":    "success",
+				"is_error":   false,
+				"session_id": "sess_prompt",
+				"result":     fmt.Sprintf("content=%s args=%s", content, strings.Join(args, " ")),
+			})
+		}
+
+	case "attachments":
+		userContent := func() []any {
+			for {
+				frame := readFrame()
+				if frame == nil {
+					os.Exit(0)
+				}
+				if frame["type"] == "user" {
+					message, _ := frame["message"].(map[string]any)
+					content, _ := message["content"].([]any)
+					return content
+				}
+			}
+		}
+		started := userContent()
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_attach"})
+		steered := userContent()
+		var reads []string
+		for _, path := range strings.Split(os.Getenv("XOCODE_FAKE_READS"), string(os.PathListSeparator)) {
+			writeLine(map[string]any{
+				"type":       "control_request",
+				"request_id": "cli_req_" + path,
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Read", "tool_use_id": "toolu_" + path,
+					"input": map[string]any{"file_path": path},
+				},
+			})
+			body, _ := readFrame()["response"].(map[string]any)
+			inner, _ := body["response"].(map[string]any)
+			reads = append(reads, fmt.Sprint(inner["behavior"]))
+		}
+		report, _ := json.Marshal(map[string]any{"started": started, "steered": steered, "reads": reads})
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_attach", "result": string(report)})
+
+	case "missing_conversation":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{
+			"type":     "result",
+			"subtype":  "error_during_execution",
+			"is_error": true,
+			// Claude Code 2.1.332 failed --resume this way on 2026-11-29.
+			"errors": []string{"No conversation found with session ID: sess_gone"},
+		})
+		os.Exit(1)
+
 	case "crash_mid_turn":
 		if readFrame() == nil {
 			return
@@ -532,6 +645,243 @@ func TestHelperProcess(t *testing.T) {
 			"session_id":       "sess_limit",
 			"api_error_status": 429,
 			"result":           "You have hit your 5-hour usage limit.",
+		})
+
+	case "background_agent", "background_interrupt":
+		if readFrame() == nil {
+			return
+		}
+		system := func(subtype string, fields map[string]any) {
+			frame := map[string]any{"type": "system", "subtype": subtype, "session_id": "sess_bg"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		message := func(role string, parent any, content map[string]any) {
+			writeLine(map[string]any{
+				"type": role, "session_id": "sess_bg", "parent_tool_use_id": parent,
+				"message": map[string]any{"role": role, "content": []map[string]any{content}},
+			})
+		}
+		system("init", nil)
+		message("assistant", nil, map[string]any{"type": "tool_use", "id": "toolu_agent", "name": "Agent", "input": map[string]any{}})
+		system("task_started", map[string]any{
+			"task_id": "agent1", "tool_use_id": "toolu_agent", "task_type": "local_agent",
+			"description": "Explore", "prompt": "look around",
+		})
+		system("task_started", map[string]any{"task_id": "shell1", "task_type": "local_bash", "description": "sleep"})
+		message("user", "toolu_agent", map[string]any{"type": "text", "text": "look around"})
+		message("assistant", "toolu_agent", map[string]any{
+			"type": "tool_use", "id": "toolu_child", "name": "Bash", "input": map[string]any{"command": "ls"},
+		})
+		message("user", nil, map[string]any{"type": "tool_result", "tool_use_id": "toolu_agent", "content": "launched"})
+		ask := func(requestID string) {
+			writeLine(map[string]any{
+				"type": "control_request", "request_id": requestID,
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_" + requestID,
+					"agent_id": "agent1", "input": map[string]any{"command": "ls"},
+				},
+			})
+		}
+		if mode == "background_agent" {
+			ask("cli_req_early")
+			for range 1000 {
+				if _, err := os.Stat(os.Getenv("XOCODE_FAKE_GATE")); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_bg", "result": "launched"})
+		if mode == "background_interrupt" {
+			control := readFrame()
+			request, _ := control["request"].(map[string]any)
+			if request["subtype"] != "interrupt" {
+				return
+			}
+			writeLine(map[string]any{
+				"type":     "control_response",
+				"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+			})
+			system("task_updated", map[string]any{"task_id": "agent1", "patch": map[string]any{"status": "killed"}})
+			system("task_notification", map[string]any{"task_id": "agent1", "status": "stopped", "summary": "Explore"})
+		} else {
+			ask("cli_req_late")
+			answers := map[any]any{}
+			for range 2 {
+				body, _ := readFrame()["response"].(map[string]any)
+				inner, _ := body["response"].(map[string]any)
+				answers[body["request_id"]] = inner["behavior"]
+			}
+			system("task_updated", map[string]any{"task_id": "agent1", "patch": map[string]any{"status": "completed"}})
+			system("task_notification", map[string]any{
+				"task_id": "agent1", "status": "completed",
+				"summary": fmt.Sprintf("agent report: %v %v", answers["cli_req_early"], answers["cli_req_late"]),
+			})
+		}
+		for readFrame() != nil {
+		}
+
+	case "lingering":
+		if readFrame() == nil {
+			return
+		}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGTERM)
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_lingering"})
+		select {
+		case <-signals:
+			_ = os.WriteFile(os.Getenv("XOCODE_FAKE_GATE"), nil, 0o600)
+		case <-time.After(30 * time.Second):
+		}
+
+	case "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming":
+		prompt := readFrame()
+		if prompt == nil {
+			return
+		}
+		system := func(subtype string, fields map[string]any) {
+			frame := map[string]any{"type": "system", "subtype": subtype, "session_id": "sess_wake"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		say := func(id, text string) {
+			writeLine(map[string]any{
+				"type": "assistant", "session_id": "sess_wake",
+				"message": map[string]any{"id": id, "role": "assistant", "content": []map[string]any{{"type": "text", "text": text}}},
+			})
+		}
+		lifecycle := func(command any, state string) {
+			if mode == "wake_absorbed_unreported" {
+				return
+			}
+			writeLine(map[string]any{"type": "command_lifecycle", "session_id": "sess_wake", "command_uuid": command, "state": state})
+		}
+		result := func(fields map[string]any) {
+			frame := map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_wake"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		fromTask := map[string]any{"origin": map[string]any{"kind": "task-notification"}}
+		// Claude Code 2.1.332 ended an interrupted turn this way on 2026-11-29.
+		aborted := map[string]any{"subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming"}
+		acknowledge := func(control map[string]any) map[string]any {
+			writeLine(map[string]any{
+				"type":     "control_response",
+				"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+			})
+			request, _ := control["request"].(map[string]any)
+			return request
+		}
+		switch mode {
+		case "interrupt_queued":
+			lifecycle(prompt["uuid"], "queued")
+			if acknowledge(readFrame())["message_uuid"] != prompt["uuid"] {
+				lifecycle(prompt["uuid"], "started")
+				system("init", nil)
+				say("msg_prompt", "ran anyway")
+				result(nil)
+				break
+			}
+			lifecycle(prompt["uuid"], "cancelled")
+			acknowledge(readFrame())
+		case "interrupt_streaming":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			acknowledge(readFrame())
+			result(aborted)
+		case "late_steer":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			say("msg_prompt", "first answer")
+			steer := readFrame()
+			lifecycle(steer["uuid"], "queued")
+			result(nil)
+			lifecycle(prompt["uuid"], "completed")
+			lifecycle(steer["uuid"], "started")
+			system("init", nil)
+			say("msg_steer", "steered answer")
+			result(nil)
+		default:
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			system("task_started", map[string]any{"task_id": "agent1", "task_type": "local_agent", "description": "Explore"})
+			system("background_tasks_changed", map[string]any{"tasks": []map[string]any{{"task_id": "shell1", "task_type": "local_bash"}}})
+			result(nil)
+			lifecycle(prompt["uuid"], "completed")
+			system("task_notification", map[string]any{"task_id": "agent1", "status": "completed", "summary": "agent report"})
+			system("init", nil)
+			say("msg_first", "first wake")
+			if strings.HasPrefix(mode, "wake_absorbed") {
+				next := readFrame()
+				result(fromTask)
+				lifecycle(next["uuid"], "started")
+				system("init", nil)
+				say("msg_answer", "user answer")
+				result(nil)
+				break
+			}
+			result(fromTask)
+			system("init", nil)
+			say("msg_second", "second wake")
+			writeLine(map[string]any{
+				"type": "control_request", "request_id": "cli_req_wake",
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_wake",
+					"input": map[string]any{"command": "ls"},
+				},
+			})
+			if gate := os.Getenv("XOCODE_FAKE_GATE"); gate != "" {
+				_ = os.WriteFile(gate, nil, 0o600)
+			}
+			body, _ := readFrame()["response"].(map[string]any)
+			inner, _ := body["response"].(map[string]any)
+			say("msg_allowed", fmt.Sprintf("answered: %v", inner["behavior"]))
+			result(fromTask)
+		}
+		for readFrame() != nil {
+		}
+
+	case "permission_grant":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_grant"})
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_grant",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "Write",
+				"tool_use_id": "toolu_grant",
+				"input":       map[string]any{"file_path": "notes.txt"},
+				"permission_suggestions": []map[string]any{
+					{"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+					{"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+					{"type": "addRules", "behavior": "allow", "destination": "projectSettings", "rules": []map[string]any{{"toolName": "Write"}}},
+				},
+			},
+		})
+		reply := readFrame()
+		body, _ := reply["response"].(map[string]any)
+		inner, _ := body["response"].(map[string]any)
+		granted, _ := json.Marshal(inner["updatedPermissions"])
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_grant", "result": string(granted)})
+
+	case "permission_switch":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_switch"})
+		control := readFrame()
+		request, _ := control["request"].(map[string]any)
+		writeLine(map[string]any{
+			"type":     "control_response",
+			"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+		})
+		writeLine(map[string]any{
+			"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_switch",
+			"result": fmt.Sprintf("%v %v", request["subtype"], request["mode"]),
 		})
 
 	case "echo_args":
@@ -1215,7 +1565,8 @@ loop:
 }
 
 func TestSteerTurn(t *testing.T) {
-	adapter := newFakeClaudeAdapter(t, "steer")
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	adapter := newFakeClaudeAdapter(t, "steer", "XOCODE_FAKE_PID_FILE="+pidFile)
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
@@ -1226,9 +1577,11 @@ func TestSteerTurn(t *testing.T) {
 	defer sess.Close(ctx)
 	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
 	in := makeTurnInput(threadID, pt, "initial", policy, "")
-	if err := sess.StartTurn(ctx, in); err != nil {
+	startCtx, startReturned := context.WithCancel(ctx)
+	if err := sess.StartTurn(startCtx, in); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
+	startReturned()
 
 	// Wait for session init before steering.
 	var turnID domain.ProviderTurnID
@@ -1247,39 +1600,60 @@ func TestSteerTurn(t *testing.T) {
 		}
 	}
 doSteer:
+	assertOwnProcessGroup(t, pidFile)
+	steerID := domain.NewMessageID()
 	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
 		ThreadID:       threadID,
 		RunID:          in.RunID,
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
-		Message:        provider.TurnMessage{Text: "focus on tests"},
+		Message:        provider.TurnMessage{MessageID: steerID, Text: "focus on tests"},
 	}); err != nil {
 		t.Fatalf("SteerTurn: %v", err)
 	}
 
 	var gotText string
-	var gotSteerEvent bool
-	for {
+	var gotSteerEvent, gotTerminal bool
+	for !gotSteerEvent || !gotTerminal {
 		select {
 		case ev, ok := <-sess.Events():
 			if !ok {
 				t.Fatal("events closed unexpectedly")
 			}
 			if ev.Type == provider.EventSteerUpdated && ev.SteerStatus == "completed" {
+				if ev.MessageID == nil || *ev.MessageID != steerID {
+					t.Fatalf("the steer update should name its message, got %v", ev.MessageID)
+				}
 				gotSteerEvent = true
 			}
 			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
 				gotText = ev.Message.Text
 			}
-			if ev.Type == provider.EventTurnTerminal {
-				if !gotSteerEvent || gotText != "Steered: focus on tests" {
-					t.Fatalf("unexpected steer result: steerEvent=%v text=%q", gotSteerEvent, gotText)
-				}
-				return
-			}
+			gotTerminal = gotTerminal || ev.Type == provider.EventTurnTerminal
 		case <-timeout:
-			t.Fatal("timed out waiting for steer completion")
+			t.Fatalf("timed out waiting for steer completion: steerEvent=%v terminal=%v", gotSteerEvent, gotTerminal)
 		}
+	}
+	if gotText != "Steered: focus on tests" {
+		t.Fatalf("steered turn replied %q", gotText)
+	}
+}
+
+func assertOwnProcessGroup(t *testing.T, pidFile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	pid, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read provider pid: %v", err)
+	}
+	group, err := exec.Command("ps", "-o", "pgid=", "-p", string(pid)).Output()
+	if err != nil {
+		t.Fatalf("read process group: %v", err)
+	}
+	if strings.TrimSpace(string(group)) != string(pid) {
+		t.Fatalf("provider process %s is in group %s, so Ctrl-C in the terminal would reach it", pid, strings.TrimSpace(string(group)))
 	}
 }
 
@@ -1425,17 +1799,212 @@ func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 		t.Fatalf("StartTurn on fork: %v", err)
 	}
 
-	var resultText string
-	for ev := range sess.Events() {
-		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
-			resultText = ev.Message.Text
-		}
-		if ev.Type == provider.EventTurnTerminal {
-			break
-		}
-	}
+	resultText, persisted := finishTurn(t, sess, nil)
 	if !strings.Contains(resultText, "--resume sess_parent_99") || !strings.Contains(resultText, "--fork-session") {
 		t.Fatalf("expected --resume sess_parent_99 --fork-session, got %q", resultText)
+	}
+	if persisted.NativeThreadRef == nil || persisted.NativeThreadRef.NativeID != "sess_args" {
+		t.Fatalf("the fork's own native session was not recorded: %+v", persisted)
+	}
+
+	relaunched, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer relaunched.Close(ctx)
+	if err := relaunched.StartTurn(ctx, makeTurnInput(threadID, persisted, "after a restart", policy, "")); err != nil {
+		t.Fatalf("StartTurn after restart: %v", err)
+	}
+	resumed, _ := finishTurn(t, relaunched, nil)
+	if !strings.Contains(resumed, "--resume sess_args") || strings.Contains(resumed, "--fork-session") {
+		t.Fatalf("a restarted fork must resume its own session without forking again, got %q", resumed)
+	}
+}
+
+func TestHandoffContextTravelsWithThePrompt(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "echo_prompt")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	for _, turn := range []struct{ context, prompt string }{
+		{context: "history-at-launch", prompt: "first prompt"},
+		{context: "history-for-the-live-process", prompt: "second prompt"},
+		{context: "", prompt: "third prompt"},
+	} {
+		input := makeTurnInput(threadID, thread, turn.prompt, policy, "")
+		want := `content="` + turn.prompt + `"`
+		if turn.context != "" {
+			input.AppContext = []provider.AppContextNote{{Key: "note", Text: turn.context}}
+			want = `content=[{"text":"` + turn.context + `","type":"text"},{"text":"` + turn.prompt + `","type":"text"}]`
+		}
+		if err := sess.StartTurn(ctx, input); err != nil {
+			t.Fatalf("StartTurn %q: %v", turn.prompt, err)
+		}
+		sent, _ := finishTurn(t, sess, nil)
+		content, args, _ := strings.Cut(sent, " args=")
+		if content != want {
+			t.Fatalf("prompt %q was sent as %s, want %s", turn.prompt, content, want)
+		}
+		if strings.Contains(args, "history-") {
+			t.Fatalf("handoff context must not depend on launch flags: %s", args)
+		}
+	}
+}
+
+func TestResumingAMissingConversationIsReportedAsLost(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "missing_conversation")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		Driver:          domain.DriverClaude,
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverClaude, NativeID: "sess_gone", Strength: domain.NativeRefStrong},
+	}
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "continue", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type != provider.EventTurnTerminal {
+				continue
+			}
+			if ev.Failure == nil || ev.Failure.Code != provider.FailureNativeThreadUnavailable {
+				t.Fatalf("a missing conversation was reported as %+v", ev.Failure)
+			}
+			return
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to fail")
+		}
+	}
+}
+
+func finishTurn(t *testing.T, sess provider.SessionHandle, decide *domain.ApprovalDecision) (string, domain.ProviderThread) {
+	t.Helper()
+	var text string
+	var thread domain.ProviderThread
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type == provider.EventThreadUpdated && ev.ProviderThread != nil {
+				thread = *ev.ProviderThread
+			}
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				text = ev.Message.Text
+			}
+			if decide != nil && ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil &&
+				ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				response := provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: decide}
+				if err := sess.RespondToRuntimeRequest(context.Background(), response); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				return text, thread
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+}
+
+func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     domain.InteractionMode
+		decision domain.ApprovalDecision
+		want     []string
+		refused  []string
+	}{
+		{"for session", domain.InteractionModeDefault, domain.ApprovalAcceptForSession,
+			[]string{`"toolName":"Write"`, `"mode":"acceptEdits"`}, []string{"projectSettings", "bypassPermissions"}},
+		{"for session while planning", domain.InteractionModePlan, domain.ApprovalAcceptForSession,
+			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
+		{"once", domain.InteractionModeDefault, domain.ApprovalAccept,
+			[]string{"null"}, []string{"toolName", "setMode"}},
+		{"always", domain.InteractionModeDefault, domain.ApprovalAcceptAlways,
+			[]string{"projectSettings"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := newFakeClaudeAdapter(t, "permission_grant")
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: tc.mode, Cwd: t.TempDir()}
+			sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "write notes", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			granted, _ := finishTurn(t, sess, &tc.decision)
+			for _, want := range tc.want {
+				if !strings.Contains(granted, want) {
+					t.Errorf("granted %s, want it to contain %s", granted, want)
+				}
+			}
+			for _, refused := range tc.refused {
+				if strings.Contains(granted, refused) {
+					t.Errorf("granted %s, must not contain %s", granted, refused)
+				}
+			}
+		})
+	}
+}
+
+func TestPermissionModeChangesInARunningTurn(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "permission_switch")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "keep working", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	applier, ok := sess.(provider.PermissionApplier)
+	if !ok {
+		t.Fatal("a Claude session must be able to apply permissions to a running turn")
+	}
+	policy.RuntimeMode = domain.RuntimeModeApprovalRequired
+	applyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := applier.ApplyRuntimePolicy(applyCtx, policy); err != nil {
+		t.Fatalf("ApplyRuntimePolicy: %v", err)
+	}
+	if sent, _ := finishTurn(t, sess, nil); sent != "set_permission_mode default" {
+		t.Fatalf("Claude was told %q", sent)
 	}
 }
 
@@ -1859,5 +2428,637 @@ func TestParseInitializeModelsLegacyClassification(t *testing.T) {
 		if m.ID == "claude-opus-4-7" && !m.IsLegacy {
 			t.Fatalf("non-default older model must be marked legacy: %+v", m)
 		}
+	}
+}
+
+func TestModelAndOptionChangesReachARunningSession(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "option_changes")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	start := func(model string, options map[string]any) error {
+		t.Helper()
+		in := makeTurnInput(threadID, pt, "prompt", policy, model)
+		in.ModelSelection.Options = options
+		resumed := provider.ResumeThreadInput{
+			ProviderThread: pt, ThreadID: threadID, ModelSelection: &in.ModelSelection, RuntimePolicy: &policy,
+		}
+		if _, err := sess.ResumeThread(ctx, resumed); err != nil {
+			t.Fatalf("ResumeThread: %v", err)
+		}
+		return sess.StartTurn(ctx, in)
+	}
+	expect := func(model string, options map[string]any, prompts string, controls ...string) {
+		t.Helper()
+		if err := start(model, options); err != nil {
+			t.Fatalf("StartTurn %s %v: %v", model, options, err)
+		}
+		reply, _ := finishTurn(t, sess, nil)
+		if !strings.HasPrefix(reply, prompts+" ") {
+			t.Fatalf("expected %s, got %q", prompts, reply)
+		}
+		if len(controls) == 0 && !strings.HasSuffix(reply, "controls=") {
+			t.Fatalf("expected no changes, got %q", reply)
+		}
+		for _, control := range controls {
+			if !strings.Contains(reply, control) {
+				t.Fatalf("expected the session to receive %s, got %q", control, reply)
+			}
+		}
+	}
+
+	expect("model-a", nil, "prompts=1")
+	expect("model-b", nil, "prompts=2", `"model":"model-b"`)
+	if err := start("model-missing", nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("a rejected model change should fail the turn, got %v", err)
+	}
+	expect("model-b", nil, "prompts=3")
+	expect("model-b", map[string]any{"effort": "high", "fastMode": true}, "prompts=4", `"effortLevel":"high"`, `"fastMode":true`)
+	expect("model-b", nil, "prompts=5", `"effortLevel":null`, `"fastMode":null`)
+	expect("model-b", map[string]any{"effort": "high"}, "prompts=6", `"effortLevel":"high"`)
+	expect("model-b", map[string]any{"effort": "ultrathink"}, "prompts=7", `"effortLevel":null`)
+	if err := start("model-b", map[string]any{"ultracode": true}); err == nil {
+		t.Fatal("a rejected option change should fail the turn")
+	}
+	expect("model-b", nil, "prompts=8")
+}
+
+func TestAttachmentsAreSentAndOnlyThoseFilesMayBeReadUnasked(t *testing.T) {
+	dir := t.TempDir()
+	imagePath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(imagePath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attached := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: filepath.Join(dir, "notes.txt")}
+	steered := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "more.txt", Path: filepath.Join(dir, "more.txt")}
+	image := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imagePath, MimeType: "image/png"}
+	secret := filepath.Join(dir, "secret.txt")
+	reads := strings.Join([]string{attached.Path, steered.Path, secret}, string(os.PathListSeparator))
+
+	adapter := newFakeClaudeAdapter(t, "attachments", "XOCODE_FAKE_READS="+reads)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	unreadable := makeTurnInput(threadID, thread, "look", policy, "")
+	unreadable.Message.Attachments = []domain.ChatAttachment{{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "gone.png", Path: filepath.Join(dir, "gone.png"), MimeType: "image/png"}}
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(ctx, unreadable); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an unreadable image should refuse the prompt, got %v", err)
+	}
+
+	input := makeTurnInput(threadID, thread, "look", policy, "")
+	input.Message.Attachments = []domain.ChatAttachment{attached}
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{
+		ThreadID:       threadID,
+		RunID:          input.RunID,
+		ProviderThread: thread,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "and these", Attachments: []domain.ChatAttachment{image, steered}},
+	}); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+
+	var asked []string
+	var report string
+	timeout := time.After(5 * time.Second)
+	for finished := false; !finished; {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed before the turn finished")
+			}
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				report = ev.Message.Text
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				asked = append(asked, ev.RuntimeRequest.Prompt+" "+ev.RuntimeRequest.Reason)
+				decline := domain.ApprovalDecline
+				if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &decline}); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			finished = ev.Type == provider.EventTurnTerminal
+		case <-timeout:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+
+	var got struct {
+		Started []map[string]any `json:"started"`
+		Steered []map[string]any `json:"steered"`
+		Reads   []string         `json:"reads"`
+	}
+	if err := json.Unmarshal([]byte(report), &got); err != nil {
+		t.Fatalf("decode %q: %v", report, err)
+	}
+	if !slices.Equal(got.Reads, []string{"allow", "allow", "deny"}) || len(asked) != 1 {
+		t.Fatalf("only the attached files should be readable without asking, got %v after asking %v", got.Reads, asked)
+	}
+	texts := func(blocks []map[string]any) (all string) {
+		for _, block := range blocks {
+			all += fmt.Sprint(block["text"]) + "\n"
+		}
+		return all
+	}
+	if !strings.Contains(texts(got.Started), provider.AttachmentNote(attached)) || !strings.Contains(texts(got.Steered), provider.AttachmentNote(steered)) {
+		t.Fatalf("files should be named in the prompt, got %v then %v", got.Started, got.Steered)
+	}
+	var source map[string]any
+	for _, block := range got.Steered {
+		if block["type"] == "image" {
+			source, _ = block["source"].(map[string]any)
+		}
+	}
+	want := map[string]any{"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString([]byte("png-bytes"))}
+	if !maps.Equal(source, want) {
+		t.Fatalf("a steered image should be sent inline, got %v", got.Steered)
+	}
+}
+
+func TestAgentToolsReachClaudeWithoutExposingTheToken(t *testing.T) {
+	ctx := context.Background()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	open := func(t *testing.T, mode string) (provider.SessionHandle, domain.ThreadID, *provider.ToolServer) {
+		t.Helper()
+		threadID := domain.NewThreadID()
+		sess, err := newFakeClaudeAdapter(t, mode).OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close(ctx) })
+		return sess, threadID, &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", ConfigDir: t.TempDir()}
+	}
+	source := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		Driver:          domain.DriverClaude,
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverClaude, NativeID: "sess_source", Strength: domain.NativeRefStrong},
+	}
+	prepare := map[string]func(provider.SessionHandle, domain.ThreadID, *provider.ToolServer) (domain.ProviderThread, error){
+		"new conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+		},
+		"resumed conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.ResumeThread(ctx, provider.ResumeThreadInput{ThreadID: threadID, ProviderThread: source, Tools: tools})
+		},
+		"forked conversation": func(sess provider.SessionHandle, threadID domain.ThreadID, tools *provider.ToolServer) (domain.ProviderThread, error) {
+			return sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: source, TargetThreadID: threadID, Tools: tools})
+		},
+	}
+	for name, prepareThread := range prepare {
+		t.Run(name, func(t *testing.T) {
+			sess, threadID, tools := open(t, "echo_prompt")
+			thread, err := prepareThread(sess, threadID, tools)
+			if err != nil {
+				t.Fatalf("prepare thread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			sent, _ := finishTurn(t, sess, nil)
+			_, launched, _ := strings.Cut(sent, " args=")
+			args := strings.Fields(launched)
+			flag := slices.Index(args, "--mcp-config")
+			if flag < 0 || flag+1 >= len(args) || !strings.Contains(launched, "--allowedTools mcp__xocode__*") || strings.Contains(launched, tools.Token) {
+				t.Fatalf("Claude should get the tools from a config file and may call them unasked, args: %s", launched)
+			}
+			path := args[flag+1]
+			if matched, err := filepath.Match(filepath.Join(tools.ConfigDir, provider.ToolConfigPattern), path); err != nil || !matched {
+				t.Fatalf("the config file should be one that startup cleanup removes, got %s", path)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("the config file holds a token and must be private: %v %v", info, err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var written struct {
+				Servers map[string]struct {
+					Type    string            `json:"type"`
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"headers"`
+				} `json:"mcpServers"`
+			}
+			if err := json.Unmarshal(raw, &written); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			server := written.Servers[provider.ToolServerName]
+			if server.Type != "http" || server.URL != tools.URL || server.Headers["Authorization"] != tools.Authorization() {
+				t.Fatalf("unexpected tool server config: %s", raw)
+			}
+			if err := sess.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("closing the session should remove the token file: %v", err)
+			}
+		})
+	}
+	t.Run("process exit", func(t *testing.T) {
+		sess, threadID, tools := open(t, "echo_args")
+		thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if err := sess.StartTurn(ctx, makeTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		finishTurn(t, sess, nil)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			left, err := os.ReadDir(tools.ConfigDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(left) == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("a Claude process that exited left its token file behind: %v", left)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+}
+
+func startBackgroundAgentTurn(t *testing.T, mode string, extraEnv ...string) (provider.SessionHandle, provider.StartTurnInput) {
+	t.Helper()
+	adapter := newFakeClaudeAdapter(t, mode, extraEnv...)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close(ctx) })
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	input := makeTurnInput(threadID, thread, "explore", policy, "")
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	return sess, input
+}
+
+func nextEvent(t *testing.T, sess provider.SessionHandle) provider.ProviderEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-sess.Events():
+		if !ok {
+			t.Fatal("events closed early")
+		}
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a provider event")
+		return provider.ProviderEvent{}
+	}
+}
+
+func TestBackgroundAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "asked")
+	sess, input := startBackgroundAgentTurn(t, "background_agent", "XOCODE_FAKE_GATE="+gate)
+	var started, finished domain.Subagent
+	var asked []domain.RuntimeRequestID
+	turnEnded, resolved := false, 0
+	for finished.Result == "" || resolved < 2 {
+		if turnEnded && len(asked) == 2 {
+			for _, requestID := range asked {
+				decision := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: requestID, Decision: &decision}); err != nil {
+					t.Fatalf("answer the subagent after its parent turn ended: %v", err)
+				}
+			}
+			asked = nil
+		}
+		ev := nextEvent(t, sess)
+		switch {
+		case ev.Type == provider.EventTurnTerminal:
+			turnEnded = true
+		case ev.Subagent != nil:
+			if started.ID == "" {
+				started = *ev.Subagent
+			}
+			if ev.Subagent.ID != started.ID {
+				t.Fatalf("only the agent is a subagent, not its background shell: %+v", ev.Subagent)
+			}
+			if !ev.Subagent.IsRunning() {
+				finished = *ev.Subagent
+			}
+		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution:
+			t.Fatalf("a subagent's tool calls must stay out of the parent transcript: %+v", ev.TurnItem)
+		case ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending:
+			if ev.RuntimeRequest.SubagentID == nil || *ev.RuntimeRequest.SubagentID != started.ID ||
+				!strings.Contains(ev.RuntimeRequest.Prompt, "Explore") {
+				t.Fatalf("the approval should name the subagent asking: %+v", ev.RuntimeRequest)
+			}
+			asked = append(asked, ev.RuntimeRequest.ID)
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatalf("let the parent turn finish: %v", err)
+			}
+		case ev.RuntimeRequest != nil:
+			if ev.RuntimeRequest.Status != domain.RuntimeRequestResolved {
+				t.Fatalf("the subagent's approval should be resolved, got %s", ev.RuntimeRequest.Status)
+			}
+			resolved++
+		}
+	}
+	if started.Title != "Explore" || started.Prompt != "look around" || started.ParentNodeID != input.RootNodeID ||
+		started.RunID == nil || *started.RunID != input.RunID || started.Status != domain.SubagentStatusRunning {
+		t.Fatalf("unexpected subagent: %+v", started)
+	}
+	if finished.Status != domain.SubagentStatusCompleted || finished.Result != "agent report: allow allow" {
+		t.Fatalf("the subagent should finish with its report after being allowed: %+v", finished)
+	}
+}
+
+func TestInterruptingAnIdleSessionStopsItsBackgroundAgents(t *testing.T) {
+	sess, _ := startBackgroundAgentTurn(t, "background_interrupt")
+	for nextEvent(t, sess).Type != provider.EventTurnTerminal {
+	}
+	if err := sess.InterruptTurn(context.Background(), provider.InterruptTurnInput{}); err != nil {
+		t.Fatalf("InterruptTurn: %v", err)
+	}
+	for reports := 0; reports < 2; {
+		ev := nextEvent(t, sess)
+		if ev.Subagent == nil || ev.Subagent.IsRunning() {
+			continue
+		}
+		if ev.Subagent.Status != domain.SubagentStatusCancelled || ev.Subagent.Result != "" {
+			t.Fatalf("the interrupted agent should be cancelled without a report: %+v", ev.Subagent)
+		}
+		reports++
+	}
+}
+
+type claudeTurn struct {
+	status   domain.RunStatus
+	text     string
+	notices  []string
+	asked    []domain.RuntimeRequestID
+	subagent []domain.SubagentStatus
+}
+
+func followTurn(t *testing.T, sess provider.SessionHandle, runID domain.RunID, answer bool) claudeTurn {
+	t.Helper()
+	turn := claudeTurn{}
+	texts := map[domain.TurnItemID]string{}
+	var order []domain.TurnItemID
+	for turn.status == "" {
+		ev := nextEvent(t, sess)
+		if ev.Type == provider.EventContinuationRequested {
+			t.Fatalf("a continuation was requested while run %s was still being followed", runID)
+		}
+		if ev.Subagent != nil {
+			turn.subagent = append(turn.subagent, ev.Subagent.Status)
+		}
+		if item := ev.TurnItem; item != nil && item.Type == domain.TurnItemAssistantMessage {
+			if *ev.RunID != runID {
+				t.Fatalf("output %q belongs to run %s, want %s", item.Text, *ev.RunID, runID)
+			}
+			if _, seen := texts[item.ID]; !seen {
+				order = append(order, item.ID)
+			}
+			texts[item.ID] = item.Text
+		}
+		if item := ev.TurnItem; item != nil && item.Type == domain.TurnItemSystemNotice {
+			turn.notices = append(turn.notices, item.Text)
+		}
+		if request := ev.RuntimeRequest; request != nil && request.Status == domain.RuntimeRequestPending {
+			turn.asked = append(turn.asked, request.ID)
+			if answer {
+				decision := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: request.ID, Decision: &decision}); err != nil {
+					t.Fatalf("answer %s: %v", request.ID, err)
+				}
+			}
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if *ev.RunID != runID {
+				t.Fatalf("run %s ended while following %s", *ev.RunID, runID)
+			}
+			turn.status = ev.TerminalStatus
+		}
+	}
+	for _, id := range order {
+		turn.text += "[" + texts[id] + "]"
+	}
+	return turn
+}
+
+func awaitContinuationRequest(t *testing.T, sess provider.SessionHandle) {
+	t.Helper()
+	for {
+		ev := nextEvent(t, sess)
+		if ev.Type == provider.EventContinuationRequested {
+			return
+		}
+		if ev.Subagent != nil && !ev.Subagent.IsRunning() {
+			t.Fatalf("a finished background agent must stay running until its wake-up is announced: %+v", ev.Subagent)
+		}
+		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemAssistantMessage {
+			t.Fatalf("wake-up output was delivered without a turn: %q", ev.TurnItem.Text)
+		}
+	}
+}
+
+func nextRun(input provider.StartTurnInput, text string, continuation bool) provider.StartTurnInput {
+	next := input
+	next.RunID = domain.NewRunID()
+	next.AttemptID = domain.NewRunAttemptID()
+	next.Message.MessageID = domain.NewMessageID()
+	next.Message.Text = text
+	next.Continuation = continuation
+	return next
+}
+
+func TestEachBackgroundWakeUpIsReplayedIntoItsOwnTurn(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "written")
+	sess, input := startBackgroundAgentTurn(t, "wake", "XOCODE_FAKE_GATE="+gate)
+	prompted := followTurn(t, sess, input.RunID, false)
+	if prompted.status != domain.RunStatusCompleted || prompted.text != "" || len(prompted.notices) != 1 {
+		t.Fatalf("the prompted turn should end alone with one notice about its background command: %+v", prompted)
+	}
+	awaitContinuationRequest(t, sess)
+	for range 1000 {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	first := nextRun(input, "", true)
+	if err := sess.StartTurn(context.Background(), first); err != nil {
+		t.Fatalf("start the first continuation: %v", err)
+	}
+	var woke claudeTurn
+	var requestedAgain bool
+	for woke.status == "" || !requestedAgain {
+		ev := nextEvent(t, sess)
+		switch {
+		case ev.Type == provider.EventContinuationRequested:
+			requestedAgain = true
+		case ev.Type == provider.EventTurnTerminal && *ev.RunID == first.RunID:
+			woke.status = ev.TerminalStatus
+		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemAssistantMessage:
+			if *ev.RunID != first.RunID || ev.TurnItem.Text != "first wake" {
+				t.Fatalf("the first continuation holds only its own wake-up, got %q for %s", ev.TurnItem.Text, *ev.RunID)
+			}
+		case ev.RuntimeRequest != nil:
+			t.Fatalf("the second wake-up must wait for its own turn: %+v", ev.RuntimeRequest)
+		}
+	}
+
+	second := nextRun(input, "", true)
+	if err := sess.StartTurn(context.Background(), second); err != nil {
+		t.Fatalf("start the second continuation: %v", err)
+	}
+	last := followTurn(t, sess, second.RunID, true)
+	if last.status != domain.RunStatusCompleted || len(last.asked) != 1 ||
+		last.text != "[second wake][answered: allow]" || len(last.notices) != 0 {
+		t.Fatalf("the second continuation should ask for approval and finish: %+v", last)
+	}
+}
+
+func TestAUserPromptTakesOverAWakeUpWithoutEndingOnItsResult(t *testing.T) {
+	for _, mode := range []string{"wake_absorbed", "wake_absorbed_unreported"} {
+		t.Run(mode, func(t *testing.T) {
+			sess, input := startBackgroundAgentTurn(t, mode)
+			followTurn(t, sess, input.RunID, false)
+			awaitContinuationRequest(t, sess)
+
+			prompted := nextRun(input, "and now?", false)
+			if err := sess.StartTurn(context.Background(), prompted); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			turn := followTurn(t, sess, prompted.RunID, false)
+			if turn.status != domain.RunStatusCompleted || turn.text != "[first wake][user answer]" {
+				t.Fatalf("the user turn should absorb the wake-up and end with its own answer: %+v", turn)
+			}
+
+			late := nextRun(input, "", true)
+			if err := sess.StartTurn(context.Background(), late); err != nil {
+				t.Fatalf("start the superseded continuation: %v", err)
+			}
+			if empty := followTurn(t, sess, late.RunID, false); empty.status != domain.RunStatusCompleted || empty.text != "" {
+				t.Fatalf("a continuation with nothing left should just complete: %+v", empty)
+			}
+		})
+	}
+}
+
+func TestASteerAnsweredAfterThePromptStaysInTheTurn(t *testing.T) {
+	sess, input := startBackgroundAgentTurn(t, "late_steer")
+	steer := provider.SteerTurnInput{ThreadID: input.ThreadID, RunID: input.RunID, Message: provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "also this"}}
+	if err := sess.SteerTurn(context.Background(), steer); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+	turn := followTurn(t, sess, input.RunID, false)
+	if turn.status != domain.RunStatusCompleted || turn.text != "[first answer][steered answer]" {
+		t.Fatalf("the steered answer was lost: %+v", turn)
+	}
+}
+
+func TestClosingASessionLetsClaudeStopItsBackgroundCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows has no polite termination signal")
+	}
+	stopped := filepath.Join(t.TempDir(), "stopped")
+	sess, input := startBackgroundAgentTurn(t, "lingering", "XOCODE_FAKE_GATE="+stopped)
+	followTurn(t, sess, input.RunID, false)
+
+	if err := sess.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(stopped); err != nil {
+		t.Fatalf("Claude was killed before it could stop its commands: %v", err)
+	}
+}
+
+func TestClaudeIsToldToStopWhenXocodeIsKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only linux can signal a child when its parent dies")
+	}
+	if dir := os.Getenv("XOCODE_FAKE_PARENT_DIR"); dir != "" {
+		sess, input := startBackgroundAgentTurn(t, "lingering", "XOCODE_FAKE_GATE="+filepath.Join(dir, "stopped"))
+		followTurn(t, sess, input.RunID, false)
+		if err := os.WriteFile(filepath.Join(dir, "running"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	dir := t.TempDir()
+	awaitFile := func(name string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Claude was never reported as %s", name)
+			}
+		}
+	}
+	xocode := exec.Command(os.Args[0], "-test.run=^TestClaudeIsToldToStopWhenXocodeIsKilled$")
+	xocode.Env = append(os.Environ(), "XOCODE_FAKE_PARENT_DIR="+dir, "TMPDIR="+dir)
+	if err := xocode.Start(); err != nil {
+		t.Fatalf("start the parent process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = xocode.Process.Kill()
+		_ = xocode.Wait()
+	})
+	awaitFile("running")
+	if err := xocode.Process.Kill(); err != nil {
+		t.Fatalf("kill the parent process: %v", err)
+	}
+	awaitFile("stopped")
+}
+
+func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
+	for _, mode := range []string{"interrupt_queued", "interrupt_streaming"} {
+		t.Run(mode, func(t *testing.T) {
+			sess, input := startBackgroundAgentTurn(t, mode)
+			for nextEvent(t, sess).Type != provider.EventTurnStarted {
+			}
+			interrupted := make(chan error, 1)
+			go func() {
+				interrupted <- sess.InterruptTurn(context.Background(), provider.InterruptTurnInput{ProviderThread: input.ProviderThread})
+			}()
+			if turn := followTurn(t, sess, input.RunID, false); turn.status != domain.RunStatusInterrupted || turn.text != "" {
+				t.Fatalf("an interrupted prompt must not still be answered: %+v", turn)
+			}
+			if err := <-interrupted; err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+		})
 	}
 }

@@ -59,6 +59,18 @@ func IsRuntimeModeAbove(mode, ceiling RuntimeMode) bool {
 	return mr > cr
 }
 
+func StricterRuntimeMode(a, b RuntimeMode) RuntimeMode {
+	if IsRuntimeModeAbove(a, b) {
+		return b
+	}
+	return a
+}
+
+func TightensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, toInteraction InteractionMode) bool {
+	return IsRuntimeModeAbove(fromRuntime, toRuntime) ||
+		(fromInteraction != InteractionModePlan && toInteraction == InteractionModePlan)
+}
+
 // InteractionMode controls whether the agent runs normally or in planning mode.
 type InteractionMode string
 
@@ -153,14 +165,4 @@ type ModelSelection struct {
 	InstanceID ProviderInstanceID `json:"instanceId"`
 	Model      string             `json:"model"`
 	Options    map[string]any     `json:"options,omitempty"`
-}
-
-// ChatAttachment references an image or file attached to a user or assistant message.
-type ChatAttachment struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"` // "image" | "file"
-	Name     string `json:"name"`
-	Path     string `json:"path,omitempty"`
-	MimeType string `json:"mimeType,omitempty"`
-	Size     int64  `json:"size,omitempty"`
 }

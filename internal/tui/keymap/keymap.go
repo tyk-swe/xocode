@@ -15,6 +15,7 @@ const (
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
 	ThreadFork       ID = "thread.fork"
+	ThreadMergeBack  ID = "thread.merge-back"
 	ThreadsOpen      ID = "threads.open"
 	OpenProject      ID = "open.open"
 	ThreadUndo       ID = "thread.undo"
@@ -24,6 +25,7 @@ const (
 	QueuePromote     ID = "queue.promote"
 	QueueEdit        ID = "queue.edit"
 	QueueCancel      ID = "queue.cancel"
+	QueueResume      ID = "queue.resume"
 	ModelsOpen       ID = "models.open"
 	ModelsRefresh    ID = "models.refresh"
 	ProvidersOpen    ID = "providers.open"
@@ -114,15 +116,17 @@ var commands = []Command{
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
+	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back"},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 
 	{ID: RunStop, Category: CategoryPrompt, Title: "Stop run", Slash: "stop", Args: "[reason]"},
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},
 	{ID: RunQueue, Category: CategoryPrompt, Title: "Queue a follow-up", Slash: "queue", Args: "<message>", NeedsArgs: true, Hidden: true},
 	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up"},
-	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the oldest queued prompt", Keys: []string{"alt+s"}},
+	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the next queued prompt", Keys: []string{"alt+s"}},
 	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
+	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
 

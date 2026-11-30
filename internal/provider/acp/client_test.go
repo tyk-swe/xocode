@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -548,6 +549,7 @@ func runFakeACPAgent(scenario string) {
 
 	var cancelMu sync.Mutex
 	var cancelCh chan struct{}
+	var offeredServers json.RawMessage
 
 	for reader.Scan() {
 		line := strings.TrimSpace(reader.Text())
@@ -584,6 +586,14 @@ func runFakeACPAgent(scenario string) {
 			}
 			cancelMu.Unlock()
 			continue
+		}
+
+		if msg.Method == MethodSessionNew || msg.Method == MethodSessionLoad {
+			var params struct {
+				MCPServers json.RawMessage `json:"mcpServers"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			offeredServers = params.MCPServers
 		}
 
 		switch msg.Method {
@@ -773,14 +783,29 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionLoad:
+			if scenario == "load_errors" {
+				var req LoadSessionRequest
+				_ = json.Unmarshal(msg.Params, &req)
+				rejection := &RPCError{Code: ErrCodeAuthRequired, Message: "sign in first"}
+				if req.SessionID == "sess-gone" {
+					rejection = &RPCError{Code: -32602, Message: "unknown session"}
+				}
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: rejection})
+				continue
+			}
 			resRaw, _ := json.Marshal(map[string]any{})
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionSetMode, MethodSessionSetModel:
+			if scenario == "reject_model" && msg.Method == MethodSessionSetModel {
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32603, Message: "model is not available"}})
+				continue
+			}
 			resRaw, _ := json.Marshal(map[string]any{})
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionPrompt:
+			offered := slices.Clone(offeredServers)
 			// Handle prompt asynchronously so we keep reading client responses and session/cancel!
 			idCopy := append(json.RawMessage(nil), msg.ID...)
 			paramsCopy := append(json.RawMessage(nil), msg.Params...)
@@ -790,6 +815,27 @@ func runFakeACPAgent(scenario string) {
 				text := ""
 				if len(req.Prompt) > 0 {
 					text = req.Prompt[0].Text
+				}
+
+				if scenario == "echo_mcp" {
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": string(offered)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					return
+				}
+
+				if scenario == "echo_prompt" {
+					blocks, _ := json.Marshal(req.Prompt)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": string(blocks)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					return
 				}
 
 				switch text {
@@ -939,6 +985,24 @@ func runFakeACPAgent(scenario string) {
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "ask_permission_allow_always":
+					reply := callClient(MethodSessionRequestPermission, map[string]any{
+						"sessionId": req.SessionID,
+						"toolCall":  map[string]any{"toolCallId": "tc-perm-3", "title": "Write file", "kind": "edit"},
+						"options": []map[string]any{
+							{"optionId": "persist_opt", "name": "Always allow", "kind": "allow_always"},
+							{"optionId": "once_opt", "name": "Allow once", "kind": "allow_once"},
+						},
+					})
+					var permResp RequestPermissionResponse
+					_ = json.Unmarshal(reply.Result, &permResp)
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "approved:" + permResp.Outcome.OptionID},
 					})
 					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})

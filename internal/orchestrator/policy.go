@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -68,28 +69,12 @@ func (CommandPolicy) NextQueuedRun(proj *domain.ThreadProjection) *domain.Run {
 		if r.Status != domain.RunStatusQueued || r.QueueHeld {
 			continue
 		}
-		if best == nil || compareQueueOrder(r, best) < 0 {
+		if best == nil || domain.CompareQueueOrder(*r, *best) < 0 {
 			cp := *r
 			best = &cp
 		}
 	}
 	return best
-}
-
-func compareQueueOrder(a, b *domain.Run) int {
-	if a.QueuePosition != nil && b.QueuePosition != nil && *a.QueuePosition != *b.QueuePosition {
-		if *a.QueuePosition < *b.QueuePosition {
-			return -1
-		}
-		return 1
-	}
-	if a.Ordinal < b.Ordinal {
-		return -1
-	}
-	if a.Ordinal > b.Ordinal {
-		return 1
-	}
-	return 0
 }
 
 // ResolveMessageDispatch purely determines whether an incoming message should start immediately,
@@ -114,8 +99,9 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
-	// No active run and no pending checkpoint -> start immediately unless explicitly deferred.
-	if active == nil && !pendingCheckpoint {
+	mustWait := slices.ContainsFunc(proj.Runs, isQueued) ||
+		cmd.CreatedBy != domain.ActorUser && queueIsHeld(proj)
+	if active == nil && !pendingCheckpoint && (!mustWait || !caps.Turns.SupportsQueuedMessages) {
 		if cmd.DispatchMode.Type == domain.DispatchDeferStart {
 			return domain.DispatchMode{Type: domain.DispatchDeferStart}, nil
 		}
@@ -130,9 +116,8 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
-	// Determine whether caller wants live steering.
-	wantsSteer := cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer"
-	if wantsSteer {
+	wantsRestart := cmd.DispatchMode.Type == domain.DispatchRestartActive || cmd.DeliveryIntent == "restart"
+	if wantsRestart || cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer" {
 		if active == nil {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
@@ -144,22 +129,32 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		if isSlashMaintenanceText(cmd.Text) && len(cmd.Attachments) == 0 {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
-		if !caps.Turns.SupportsActiveSteering {
+		if caps.Turns.SupportsActiveSteering && !wantsRestart {
+			targetID := active.ID
+			if cmd.DispatchMode.TargetRunID != nil && *cmd.DispatchMode.TargetRunID != "" {
+				targetID = *cmd.DispatchMode.TargetRunID
+			}
+			return domain.DispatchMode{
+				Type:        domain.DispatchSteerActive,
+				TargetRunID: &targetID,
+			}, nil
+		}
+		if !caps.Turns.SteersByRestart() {
 			return domain.DispatchMode{}, &PolicyError{
 				Err:        ErrCapabilityUnsupported,
 				CommandID:  cmd.CommandID,
 				ThreadID:   cmd.ThreadID,
 				InstanceID: proj.Thread.ProviderInstanceID,
 				Capability: "active_steering",
-				Detail:     fmt.Sprintf("provider %s does not support live active-run steering", proj.Thread.ProviderInstanceID),
+				Detail:     fmt.Sprintf("provider %s cannot steer an active run", proj.Thread.ProviderInstanceID),
 			}
 		}
-		targetID := active.ID
-		if cmd.DispatchMode.TargetRunID != nil && *cmd.DispatchMode.TargetRunID != "" {
-			targetID = *cmd.DispatchMode.TargetRunID
+		if !p.HasRunningProviderTurn(proj, active) {
+			return p.ensureQueuedMode(proj, cmd, caps)
 		}
+		targetID := active.ID
 		return domain.DispatchMode{
-			Type:        domain.DispatchSteerActive,
+			Type:        domain.DispatchRestartActive,
 			TargetRunID: &targetID,
 		}, nil
 	}
@@ -305,6 +300,15 @@ func (p CommandPolicy) ValidateRollbackEligibility(
 			ThreadID:   cmd.ThreadID,
 			InstanceID: proj.Thread.ProviderInstanceID,
 			Detail:     fmt.Sprintf("cannot roll back while run %s is %s", active.ID, active.Status),
+		}
+	}
+	if len(proj.RunningSubagents()) > 0 {
+		return domain.Checkpoint{}, &PolicyError{
+			Err:        ErrActiveRunInProgress,
+			CommandID:  cmd.CommandID,
+			ThreadID:   cmd.ThreadID,
+			InstanceID: proj.Thread.ProviderInstanceID,
+			Detail:     "cannot roll back while a subagent is running",
 		}
 	}
 	if proj.Thread.RollbackRequestID != nil {

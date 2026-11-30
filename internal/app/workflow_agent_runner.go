@@ -1,9 +1,11 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,13 +77,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 
 	runtimeMode := req.RuntimeMode
 	if runtimeMode == "" {
-		if project != nil && project.DefaultRuntimeMode != "" {
-			runtimeMode = project.DefaultRuntimeMode
-		} else if r.cfg.Defaults.RuntimeMode != "" {
-			runtimeMode = r.cfg.Defaults.RuntimeMode
-		} else {
-			runtimeMode = domain.DefaultRuntimeMode
-		}
+		runtimeMode = cmp.Or(r.cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode)
 	}
 
 	interactionMode := req.InteractionMode
@@ -99,10 +95,9 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	}
 	title := fmt.Sprintf("[%s] %s", req.WorkflowName, stepLabel)
 
-	threadID := domain.NewThreadID()
 	proj, err := r.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
 		CommandID:       domain.NewCommandID(),
-		ThreadID:        threadID,
+		ThreadID:        req.ThreadID,
 		ProjectID:       projectID,
 		Title:           title,
 		ModelSelection:  modelSel,
@@ -110,7 +105,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		InteractionMode: interactionMode,
 		CreateWorktree:  req.UseWorktree,
 		Lineage: &domain.ThreadLineage{
-			RootThreadID: threadID,
+			RootThreadID: req.ThreadID,
 			WorkflowStep: true,
 		},
 		WorkflowOrigin: &domain.ThreadWorkflowOrigin{
@@ -132,50 +127,92 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	if len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{ThreadID: proj.Thread.ID}, fmt.Errorf("workflow agent step %q: initial run was not created", req.StepID)
 	}
-	runID := proj.Runs[len(proj.Runs)-1].ID
+	return r.finishStep(ctx, req.StepID, proj.Thread.ID, proj.Runs[len(proj.Runs)-1].ID)
+}
 
-	finalRun, waitErr := r.engine.WaitForRun(ctx, proj.Thread.ID, runID)
-	if waitErr != nil {
-		// Propagate cancellation/timeout to the underlying thread cleanly.
-		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = r.engine.StopThread(stopCtx, domain.ThreadStopCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  proj.Thread.ID,
-				Type:      domain.CmdThreadStop,
-			},
-			Reason:             waitErr.Error(),
-			StopDelegatedTasks: true,
-		})
-		cancel()
-		return workflow.AgentStepResult{ThreadID: proj.Thread.ID}, waitErr
+func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, bool, error) {
+	if r == nil || r.engine == nil {
+		return workflow.AgentStepResult{}, false, workflow.ErrNoAgentRunner
 	}
+	proj, ok, err := r.engine.GetThreadProjection(ctx, req.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil || len(proj.Runs) == 0 {
+		return workflow.AgentStepResult{}, false, err
+	}
+	if err := r.awaitThread(ctx, req.ThreadID); err != nil {
+		return workflow.AgentStepResult{}, false, err
+	}
+	proj, ok, err = r.engine.GetThreadProjection(ctx, req.ThreadID)
+	if err != nil || !ok || len(proj.Runs) == 0 {
+		return workflow.AgentStepResult{}, false, err
+	}
+	last := proj.Runs[len(proj.Runs)-1]
+	if last.Status != domain.RunStatusCompleted {
+		return workflow.AgentStepResult{}, false, nil
+	}
+	return agentStepResult(&proj, last), true, nil
+}
 
-	finalProj, ok, err := r.engine.GetThreadProjection(context.Background(), proj.Thread.ID)
+func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID domain.ThreadID) error {
+	waitErr := r.engine.WaitThreadSettled(ctx, threadID)
+	if waitErr == nil {
+		return nil
+	}
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, _ = r.engine.StopThread(stopCtx, domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  threadID,
+			Type:      domain.CmdThreadStop,
+		},
+		Reason:             waitErr.Error(),
+		StopDelegatedTasks: true,
+	})
+	return waitErr
+}
+
+func (r *OrchestratorAgentRunner) finishStep(
+	ctx context.Context,
+	stepID string,
+	threadID domain.ThreadID,
+	runID domain.RunID,
+) (workflow.AgentStepResult, error) {
+	created := workflow.AgentStepResult{ThreadID: threadID}
+	if err := r.awaitThread(ctx, threadID); err != nil {
+		return created, err
+	}
+	proj, ok, err := r.engine.GetThreadProjection(context.WithoutCancel(ctx), threadID)
 	if err != nil || !ok {
-		finalProj = proj
+		return created, fmt.Errorf("workflow agent step %q: read result: %w", stepID, cmp.Or(err, orchestrator.ErrThreadNotFound))
 	}
+	index := slices.IndexFunc(proj.Runs, func(run domain.Run) bool { return run.ID == runID })
+	if index < 0 {
+		return created, fmt.Errorf("workflow agent step %q: initial run disappeared", stepID)
+	}
+	run := proj.Runs[index]
+	if latest, started := proj.LatestStartedRun(); started && latest.Ordinal > run.Ordinal {
+		run = latest
+	}
+	res := agentStepResult(&proj, run)
+	if run.Status == domain.RunStatusCompleted {
+		return res, nil
+	}
+	if detail := RunFailureDetail(proj, run); detail != "" {
+		return res, fmt.Errorf("agent step %q ended with status %s: %s", stepID, run.Status, detail)
+	}
+	return res, fmt.Errorf("agent step %q ended with status %s", stepID, run.Status)
+}
 
-	output := extractRunAssistantOutput(&finalProj, runID, finalRun)
-	res := workflow.AgentStepResult{
+func agentStepResult(proj *domain.ThreadProjection, run domain.Run) workflow.AgentStepResult {
+	return workflow.AgentStepResult{
 		ThreadID: proj.Thread.ID,
-		Output:   output,
+		Output:   extractRunAssistantOutput(proj, run.ID, run),
 		Result: map[string]any{
 			"threadId": string(proj.Thread.ID),
-			"runId":    string(runID),
-			"status":   string(finalRun.Status),
+			"runId":    string(run.ID),
+			"status":   string(run.Status),
 		},
 	}
-
-	if finalRun.Status != domain.RunStatusCompleted {
-		detail := extractRunErrorDetail(&finalProj, runID, finalRun)
-		if detail != "" {
-			return res, fmt.Errorf("agent step %q ended with status %s: %s", req.StepID, finalRun.Status, detail)
-		}
-		return res, fmt.Errorf("agent step %q ended with status %s", req.StepID, finalRun.Status)
-	}
-
-	return res, nil
 }
 
 func (r *OrchestratorAgentRunner) resolveModelSelection(
@@ -222,10 +259,10 @@ func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID
 	return ""
 }
 
-func extractRunErrorDetail(proj *domain.ThreadProjection, runID domain.RunID, run domain.Run) string {
+func RunFailureDetail(proj domain.ThreadProjection, run domain.Run) string {
 	for i := len(proj.TurnItems) - 1; i >= 0; i-- {
 		it := proj.TurnItems[i]
-		if it.RunID != nil && *it.RunID != runID {
+		if it.RunID != nil && *it.RunID != run.ID {
 			continue
 		}
 		if it.Type == domain.TurnItemError {

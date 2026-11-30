@@ -286,6 +286,9 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	switch item.Type {
 	case domain.TurnItemUserMessage:
 		user := User{Text: ui.SanitizeText(item.Text), Mode: domain.InteractionModeDefault}
+		for _, attachment := range item.Attachments {
+			user.Attachments = append(user.Attachments, ui.Sanitize(attachment.Name))
+		}
 		if item.InputIntent == domain.InputIntentSteer || item.InputIntent == domain.InputIntentPromotedQueuedToSteer {
 			user.Tag = "steer"
 		}
@@ -341,7 +344,11 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	case domain.TurnItemApprovalRequest, domain.TurnItemUserInputRequest:
 		return b.resolved(item)
 	case domain.TurnItemHandoff:
-		return Notice{Text: "Context handed off", Body: ui.SanitizeText(cmp.Or(item.Summary, item.Text))}, true
+		title := "Context handed off"
+		if item.HandoffStrategy == domain.HandoffForkDeltaSummary {
+			title = "Fork merged back, sent with the next message"
+		}
+		return Notice{Text: title, Body: ui.SanitizeText(cmp.Or(item.Summary, item.Text))}, true
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:

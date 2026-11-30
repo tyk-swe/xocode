@@ -1,0 +1,146 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+type threadWorkspace struct {
+	branch       string
+	worktreePath string
+	repoDir      string
+	created      *checkpoint.WorktreeInfo
+}
+
+func provisionThreadWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, error) {
+	if !input.CreateWorktree {
+		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil
+	}
+	branch := cmp.Or(input.Branch, fmt.Sprintf("xocode/%s", threadID))
+	path := cmp.Or(input.WorktreePath, filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID)))
+	info, err := checkpoint.CreateWorktree(ctx, project.WorkspaceRoot, input.BaseBranch, branch, path)
+	if err != nil {
+		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
+	}
+	return threadWorkspace{
+		branch:       cmp.Or(info.Branch, branch),
+		worktreePath: info.Path,
+		repoDir:      project.WorkspaceRoot,
+		created:      info,
+	}, nil
+}
+
+func (w threadWorkspace) discard(ctx context.Context) error {
+	if w.created == nil {
+		return nil
+	}
+	return checkpoint.DiscardWorktree(context.WithoutCancel(ctx), w.repoDir, *w.created)
+}
+
+type AttachmentRemover interface {
+	Remove(ids ...string) error
+}
+
+func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
+	if w.engine.attachments == nil {
+		return nil
+	}
+	content, err := json.Marshal(proj)
+	if err != nil {
+		return fmt.Errorf("orchestrator: encode deleted thread %s: %w", proj.Thread.ID, err)
+	}
+	for _, id := range domain.AttachmentIDs(string(content)) {
+		referenced, err := w.engine.store.Projections().ReferencedByLiveThread(ctx, id)
+		if err != nil {
+			return err
+		}
+		if referenced {
+			continue
+		}
+		if err := w.engine.attachments.Remove(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	if err := w.removeUnreferencedAttachments(ctx, proj); err != nil {
+		return err
+	}
+	if w.engine.checkpoints == nil {
+		return nil
+	}
+	project, _, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{project.WorkspaceRoot, proj.Thread.WorktreePath} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		_, _ = w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(eff.ThreadID))
+	}
+	return nil
+}
+
+func (w *EffectWorker) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {
+	path := strings.TrimSpace(eff.Request.WorktreePath)
+	if path == "" {
+		return nil
+	}
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	project, found, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	if err != nil {
+		return err
+	}
+	if !found || strings.TrimSpace(project.WorkspaceRoot) == "" {
+		return nil
+	}
+	target, err := checkpoint.CanonicalizePath(path)
+	if err != nil {
+		return err
+	}
+	shells, err := w.engine.store.Projections().ListShells(ctx, store.ThreadListFilter{
+		IncludeArchived:  true,
+		IncludeSubagents: true,
+	})
+	if err != nil {
+		return err
+	}
+	keep := []string{project.WorkspaceRoot}
+	for _, shell := range shells {
+		keep = append(keep, shell.WorktreePath)
+	}
+	inUse := slices.ContainsFunc(keep, func(other string) bool {
+		if strings.TrimSpace(other) == "" {
+			return false
+		}
+		canonical, err := checkpoint.CanonicalizePath(other)
+		return err == nil && canonical == target
+	})
+	if inUse {
+		return nil
+	}
+	return checkpoint.RemoveWorktree(ctx, project.WorkspaceRoot, path, true)
+}

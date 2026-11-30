@@ -9,12 +9,21 @@
   - **Atomic SQLite WAL Commits**: Domain events, materialized projections, command receipts, and outbox effects commit in a single SQLite transaction (`modernc.org/sqlite`, zero CGO).
   - **Per-Thread Ordered Effect Lanes**: Background `EffectWorker` processes provider turns, runtime request responses, checkpoint captures, and rollbacks strictly in FIFO order per thread.
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
+  - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
+  - **Steering by Restart**: A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
   - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml`)
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
+  - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
+  - Allowing a Claude Code request for the session never writes persistent settings, and it cannot leave Plan mode or turn on full access.
+  - Confirmation requests from Codex MCP servers show up as approvals. Requests that need typed input are cancelled with a notice.
+  - In `Supervised` mode, Codex asks before every command and file change, and what you approve can write inside the project. Approved commands that run for more than a moment still cannot write outside it or reach the network. Plan mode stays read-only.
+  - A provider switch hands the thread history to the new provider with your next prompt, and queued messages move to that provider too. Switching models within one provider keeps its conversation. A slash command is sent on its own, so the history waits for the next regular prompt.
+  - If a provider no longer has a conversation, xocode starts a new one and hands it the thread history. Claude Code only reports this after receiving the prompt, so that run fails and your next message carries the history. Other resume errors fail the run and keep the conversation for another try.
 - **Terminal workspace**
   - A layout adapted from [OpenCode](https://github.com/anomalyco/opencode), without tabs. Home is the draft for a new thread, and a searchable dialog switches between threads grouped by date or project, where you can pin, settle, archive, rename, and delete them.
   - The transcript folds file reads and searches into one row, shows file edits as syntax highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.
@@ -22,11 +31,26 @@
   - Approvals, agent questions, and ready plans take the place of the composer until you answer them. The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
   - A full screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits.
   - Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
+- **Merge Back**
+  - `thread merge-back <fork-thread-id>`, or `/merge-back` inside a fork, hands the work done in the fork to its parent with the parent's next regular prompt. It covers the fork up to its latest completed run, or up to the run you pass with `--run`. Only the conversation moves, so no Git merge happens.
+  - The parent must have no active run or queued message. Merging the same fork again replaces what is still waiting, and a different fork has to wait until the parent has received it. If you roll back the run that received it, it is sent again with your next prompt.
+- **Attachments**
+  - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. A queued prompt keeps its attachments when you edit it, and pasting more adds to them.
+  - xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
+  - PNG, JPEG, GIF, and WebP images, recognized by their content, are sent to Claude Code, Codex, and ACP agents that accept images. Other files are passed to the agent by path. Claude Code can read exactly the files you attached without asking.
+  - A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB in total, and other files up to 50 MiB each.
 - **Hidden-Ref Git Checkpoints & Worktrees**
   - Captures workspace snapshots into `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE` without mutating your Git index, stash, or branches.
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
+  - A rollback to a point that the current provider conversation does not cover, such as one before a provider switch, starts a new conversation from the remaining history.
 - **Subagents & Durable Workflows**
-  - First-class child subagent lineage (`relationship: subagent`) nested under parent threads.
+  - Claude Code, Codex and ACP agents get the `orchestrator_capabilities`, `delegate_task`, `task_status` and `task_cancel` tools from an MCP server that xocode runs on `127.0.0.1`. Agents can call them without asking for approval. Delegated threads do not get these tools.
+  - Each provider session has its own token, which stops working when the session ends. Claude Code reads it from a private file in `~/.xocode/run`, Codex receives it in its thread settings, and ACP agents start `xocode mcp-bridge` with it in the environment. Any program running as your user that can read the token can call these tools for that thread.
+  - A delegated task runs in its own child thread, in the parent's checkout or in a worktree created from the parent's last commit. It never has more permissions than its parent and cannot delegate further. A thread can have 8 tasks running at a time.
+  - The parent is told once when a task finishes, and continues from there. Interrupting or stopping the parent stops its tasks, tighter parent permissions reach them, and deleting the parent deletes their threads. Forks are kept. Rollback waits until the tasks have finished.
+  - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
+  - Subagents that Claude Code and Codex start themselves appear in the transcript, the subagents dialog and `thread show` with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
+  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when xocode exits. Outside Linux, force-quitting xocode can leave them running until they finish.
   - Resumable YAML workflows (`.xocode/workflows/*.yaml` and `~/.xocode/workflows/*.yaml`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build
@@ -59,7 +83,7 @@ xocode .
 
 # 2. Or drive xocode headlessly from the CLI
 xocode project add /path/to/repo
-xocode thread start "Add unit tests for parser" --project /path/to/repo --provider claude --worktree --wait
+xocode thread start "Add unit tests for parser" --project /path/to/repo --provider claude --worktree
 xocode thread list
 xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id>
@@ -71,7 +95,25 @@ Global flags available on every command:
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
 - `--json`: Emit machine-readable JSON output.
 
-Only one process at a time can run work against a home. The TUI, every command that changes state, and `doctor --fix` fail while another of them is using it. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it. To run a second instance, pass a different `--home`.
+Only one process at a time can run work against a home. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it.
+
+These commands also work from a second terminal, which hands them to the running process and reports its answer:
+
+- `thread approve` and `thread answer`
+- `thread stop`
+- `thread send` with `--steer` or `--queue`, including the model flags
+- `thread queue resume`, `start`, `move` and `cancel` (`thread queue list` only reads)
+- `workflow cancel`
+
+The TUI, every other command that changes state, and `doctor --fix` fail while another process is using the home. To run a second instance, pass a different `--home`.
+
+There is no background daemon, so a command that changes state stays open until the work it started has finished. `thread start` with a prompt and `thread send` wait for their run and print the reply. The old `--wait` flag is still accepted and has no effect. Both exit with an error when the run fails, is interrupted or ends up held in the queue, and a held run comes with the command that resumes it. A command also exits with an error if nothing can finish the remaining work, and starting a provider session times out after two minutes.
+
+A command that is waiting on a run prints each pending approval or question to stderr, along with the exact command that answers it.
+
+Press `Ctrl+C` once to stop the threads a command is waiting on, and again to kill the command. In a second terminal it only stops waiting, because the running process owns the work.
+
+The handoff goes through the SQLite database in the home and has no authentication of its own. Anyone who can write to the home can answer approvals and send prompts, so keep it private to your user.
 
 ### Interactive TUI
 
@@ -96,20 +138,27 @@ xocode thread start [prompt] [--project <id|path>] [--provider <id>] [--model <i
                              [--effort <low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                              [--mode <runtime-mode>] [--interaction <default|plan>]
                              [--worktree] [--branch <name>] [--base <ref>]
-                             [--title <title>] [--wait]
-xocode thread send <thread-id> <message> [--model <id>]
+                             [--title <title>] [--attach <path>]...
+xocode thread send <thread-id> [message] [--model <id>]
                                          [--effort <low|medium|high|xhigh|max|ultra|ultrathink>]
-                                         [--fast] [--steer] [--queue] [--wait]
+                                         [--fast] [--steer] [--queue]
+                                         [--attach <path>]...
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread fork <thread-id> [--run <run-id>] [--checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
+xocode thread merge-back <fork-thread-id> [--run <run-id>]
 xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
 xocode thread stop <thread-id> [--reason <text>]
 xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel>]
                                                [--option <index|label>] [--feedback <text>]
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
 xocode thread delete <thread-id> [--force]
+xocode thread queue list <thread-id>
+xocode thread queue resume <thread-id>
+xocode thread queue start <thread-id> <run-id>
+xocode thread queue move <thread-id> <run-id> [--before <run-id>]
+xocode thread queue cancel <thread-id> <run-id>
 ```
 
 ### Checkpoints
@@ -132,6 +181,8 @@ xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--t
 xocode workflow resume <run-id>
 xocode workflow cancel <run-id> [--reason <text>]
 ```
+
+If the process running a workflow dies, the next xocode process to start while the home is unused marks the run as paused, and `workflow resume` continues from the interrupted step. A resumed agent step reuses the answer when its thread already finished, and otherwise sends the prompt again in a new thread. An interrupted shell step runs again.
 
 ### Providers, Configuration & Diagnostics
 
@@ -190,6 +241,7 @@ xocode version
 | --- | --- |
 | Threads | `Ctrl+F` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Ctrl+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
 | Models | `Ctrl+T` effort, `Ctrl+L` show legacy models, `Ctrl+R` refresh |
+| Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
 | Diff viewer | `J` / `K` scroll, `N` / `P` file, `]` / `[` hunk, `S` single file, `B` file list, `D` source, `R` roll back a turn, `Q` or `Esc` close |
 
@@ -204,6 +256,7 @@ xocode version
 | `/rename [title]` | Rename the thread |
 | `/pin`, `/settle` | Pin or settle the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
+| `/merge-back` | Hand this fork's work to its parent thread |
 | `/models [model-id]` | Pick a model, or switch to the one you name |
 | `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
 | `/effort [level]` | Change reasoning effort |
@@ -218,6 +271,7 @@ xocode version
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |
 | `/queue <message>` | Queue a follow-up after the running turn |
+| `/resume` | Resume a held queue |
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 

@@ -19,10 +19,12 @@ const (
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
 	CmdThreadStop               CommandType = "thread.stop"
 	CmdThreadFork               CommandType = "thread.fork"
+	CmdThreadMergeBack          CommandType = "thread.merge_back"
 	CmdProviderSwitch           CommandType = "provider.switch"
 
 	CmdMessageDispatch         CommandType = "message.dispatch"
 	CmdRunInterrupt            CommandType = "run.interrupt"
+	CmdWorkflowCancel          CommandType = "workflow.cancel"
 	CmdQueuedRunPromoteToSteer CommandType = "queued-message.promote-to-steer"
 	CmdQueueResume             CommandType = "queue.resume"
 	CmdQueuedRunStart          CommandType = "queued-run.start"
@@ -31,7 +33,6 @@ const (
 	CmdQueuedRunEdit           CommandType = "queued-run.edit"
 
 	CmdRuntimeRequestRespond CommandType = "runtime-request.respond"
-	CmdRuntimeRequestDismiss CommandType = "thread.user-input.dismiss"
 
 	CmdCheckpointRollback         CommandType = "checkpoint.rollback"
 	CmdCheckpointCaptureComplete  CommandType = "checkpoint.capture.complete"
@@ -43,11 +44,9 @@ const (
 	CmdSubagentStop          CommandType = "subagent.stop"
 
 	// Internal commands emitted by EffectWorker, Provider adapters, and Recovery.
-	CmdProviderSessionDetach  CommandType = "provider-session.detach"
-	CmdProviderEventApply     CommandType = "provider.event.apply"
-	CmdProviderTurnFailed     CommandType = "provider-turn.failed"
-	CmdProviderRecoverySettle CommandType = "provider-recovery.settle"
-	CmdRunOutputSubmit        CommandType = "run.output.submit"
+	CmdProviderSessionDetach CommandType = "provider-session.detach"
+	CmdProviderTurnFailed    CommandType = "provider-turn.failed"
+	CmdRunOutputSubmit       CommandType = "run.output.submit"
 )
 
 // DispatchModeType determines how a dispatched message interacts with any active run.
@@ -158,6 +157,12 @@ type ThreadModelSelectionSetCommand struct {
 	ModelSelection ModelSelection `json:"modelSelection"`
 }
 
+type WorkflowCancelCommand struct {
+	BaseCommand
+	RunID  WorkflowRunID `json:"runId"`
+	Reason string        `json:"reason,omitempty"`
+}
+
 type ThreadStopCommand struct {
 	BaseCommand
 	Reason             string `json:"reason,omitempty"`
@@ -173,6 +178,11 @@ type ThreadForkCommand struct {
 	ModelSelection *ModelSelection       `json:"modelSelection,omitempty"`
 	CreatedBy      Actor                 `json:"createdBy"`
 	CreationSource CreationSource        `json:"creationSource"`
+}
+
+type ThreadMergeBackCommand struct {
+	BaseCommand
+	SourceRunID *RunID `json:"sourceRunId,omitempty"`
 }
 
 type ProviderSwitchCommand struct {
@@ -197,9 +207,8 @@ type MessageDispatchCommand struct {
 
 type RunInterruptCommand struct {
 	BaseCommand
-	RunID     RunID  `json:"runId"`
-	Reason    string `json:"reason,omitempty"`
-	HoldQueue bool   `json:"holdQueue,omitempty"`
+	RunID  RunID  `json:"runId"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type QueuedRunPromoteToSteerCommand struct {
@@ -215,6 +224,12 @@ type QueueResumeCommand struct {
 type QueuedRunStartCommand struct {
 	BaseCommand
 	RunID RunID `json:"runId"`
+}
+
+type QueuedRunReorderCommand struct {
+	BaseCommand
+	RunID       RunID  `json:"runId"`
+	BeforeRunID *RunID `json:"beforeRunId,omitempty"`
 }
 
 type QueuedRunCancelCommand struct {
@@ -238,11 +253,6 @@ type RuntimeRequestRespondCommand struct {
 	Answers   UserInputAnswers  `json:"answers,omitempty"`
 }
 
-type RuntimeRequestDismissCommand struct {
-	BaseCommand
-	RequestID RuntimeRequestID `json:"requestId"`
-}
-
 type CheckpointRollbackCommand struct {
 	BaseCommand
 	ScopeID      CheckpointScopeID `json:"scopeId"`
@@ -258,10 +268,11 @@ type CheckpointCaptureCompleteCommand struct {
 
 type CheckpointRollbackCompleteCommand struct {
 	BaseCommand
-	RequestID    CommandID         `json:"requestId"`
-	ScopeID      CheckpointScopeID `json:"scopeId"`
-	CheckpointID CheckpointID      `json:"checkpointId"`
-	RestoredRef  CheckpointRef     `json:"restoredRef,omitempty"`
+	RequestID         CommandID         `json:"requestId"`
+	ScopeID           CheckpointScopeID `json:"scopeId"`
+	CheckpointID      CheckpointID      `json:"checkpointId"`
+	RestoredRef       CheckpointRef     `json:"restoredRef,omitempty"`
+	ResetConversation bool              `json:"resetConversation,omitempty"`
 }
 
 type CheckpointRollbackFailCommand struct {
@@ -312,11 +323,6 @@ type ProviderTurnFailedCommand struct {
 	AttemptID           *RunAttemptID   `json:"attemptId,omitempty"`
 	Failure             ProviderFailure `json:"failure"`
 	RefusedBeforePrompt bool            `json:"refusedBeforePrompt,omitempty"`
-}
-
-type ProviderRecoverySettleCommand struct {
-	BaseCommand
-	Reason string `json:"reason"`
 }
 
 type RunOutputSubmitCommand struct {

@@ -11,16 +11,17 @@ import (
 
 // Sentinel errors for capability-driven handling and classification in the orchestrator.
 var (
-	ErrUnsupported         = errors.New("provider operation unsupported")
-	ErrSteerUnsupported    = errors.New("provider does not support active-run steering")
-	ErrSteerDeclined       = errors.New("provider declined active-run steer")
-	ErrRollbackUnsupported = errors.New("provider does not support conversation rollback")
-	ErrForkUnsupported     = errors.New("provider does not support native thread fork")
-	ErrSessionStopped      = errors.New("provider session stopped")
-	ErrThreadInUse         = errors.New("provider native thread is in use")
-	ErrInterruptTimeout    = errors.New("provider did not confirm turn interrupt in time")
-	ErrRequiresSignIn      = errors.New("provider requires sign-in or authentication")
-	ErrProtocol            = errors.New("provider protocol error")
+	ErrUnsupported             = errors.New("provider operation unsupported")
+	ErrSteerUnsupported        = errors.New("provider does not support active-run steering")
+	ErrSteerDeclined           = errors.New("provider declined active-run steer")
+	ErrRollbackUnsupported     = errors.New("provider does not support conversation rollback")
+	ErrForkUnsupported         = errors.New("provider does not support native thread fork")
+	ErrSessionStopped          = errors.New("provider session stopped")
+	ErrNativeThreadUnavailable = errors.New("provider conversation is no longer available")
+	ErrThreadInUse             = errors.New("provider native thread is in use")
+	ErrInterruptTimeout        = errors.New("provider did not confirm turn interrupt in time")
+	ErrRequiresSignIn          = errors.New("provider requires sign-in or authentication")
+	ErrProtocol                = errors.New("provider protocol error")
 )
 
 // AdapterError carries structured diagnostic context from a provider adapter.
@@ -139,8 +140,10 @@ type RuntimePolicy struct {
 	Cwd             string                 `json:"cwd"`
 	ApprovalPolicy  domain.ApprovalPolicy  `json:"approvalPolicy,omitempty"`
 	SandboxPolicy   domain.SandboxMode     `json:"sandboxPolicy,omitempty"`
-	MaxRuntimeMode  domain.RuntimeMode     `json:"maxRuntimeMode,omitempty"`
-	ExtraRoots      []string               `json:"extraRoots,omitempty"`
+}
+
+type PermissionApplier interface {
+	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
 }
 
 // TurnMessage carries the user/system prompt payload passed to StartTurn or SteerTurn.
@@ -170,14 +173,15 @@ type OpenSessionInput struct {
 	InitialNativeThread string                   `json:"initialNativeThreadId,omitempty"`
 }
 
+const FailureNativeThreadUnavailable = "native_thread_unavailable"
+
 // EnsureThreadInput creates or attaches a provider-native thread inside a live session.
 type EnsureThreadInput struct {
-	ThreadID               domain.ThreadID        `json:"threadId"`
-	Title                  string                 `json:"title,omitempty"`
-	ModelSelection         domain.ModelSelection  `json:"modelSelection"`
-	RuntimePolicy          RuntimePolicy          `json:"runtimePolicy"`
-	ExistingProviderThread *domain.ProviderThread `json:"existingProviderThread,omitempty"`
-	ForceNewNativeThread   bool                   `json:"forceNewNativeThread,omitempty"`
+	ThreadID       domain.ThreadID       `json:"threadId"`
+	Title          string                `json:"title,omitempty"`
+	ModelSelection domain.ModelSelection `json:"modelSelection"`
+	RuntimePolicy  RuntimePolicy         `json:"runtimePolicy"`
+	Tools          *ToolServer           `json:"-"`
 }
 
 // ResumeThreadInput resumes an existing provider-native thread inside a live session.
@@ -186,6 +190,7 @@ type ResumeThreadInput struct {
 	ThreadID       domain.ThreadID        `json:"threadId,omitempty"`
 	ModelSelection *domain.ModelSelection `json:"modelSelection,omitempty"`
 	RuntimePolicy  *RuntimePolicy         `json:"runtimePolicy,omitempty"`
+	Tools          *ToolServer            `json:"-"`
 }
 
 // StartTurnInput starts a new provider turn on an ensured/resumed provider thread.
@@ -204,6 +209,7 @@ type StartTurnInput struct {
 	RuntimePolicy       RuntimePolicy         `json:"runtimePolicy"`
 	AppContext          []AppContextNote      `json:"appContext,omitempty"`
 	Resume              bool                  `json:"resume,omitempty"`
+	Continuation        bool                  `json:"continuation,omitempty"`
 }
 
 // SteerTurnInput steers an active provider turn mid-flight.
@@ -245,6 +251,7 @@ type RollbackThreadInput struct {
 	ProviderThread      domain.ProviderThread `json:"providerThread"`
 	Target              RollbackTarget        `json:"target"`
 	ProviderThreadTurns []domain.ProviderTurn `json:"providerThreadTurns,omitempty"`
+	Tools               *ToolServer           `json:"-"`
 }
 
 // ForkThreadInput asks the provider to natively fork a conversation thread.
@@ -255,6 +262,7 @@ type ForkThreadInput struct {
 	TargetThreadID       domain.ThreadID        `json:"targetThreadId"`
 	ModelSelection       *domain.ModelSelection `json:"modelSelection,omitempty"`
 	RuntimePolicy        *RuntimePolicy         `json:"runtimePolicy,omitempty"`
+	Tools                *ToolServer            `json:"-"`
 }
 
 // ThreadSnapshot represents a conversation snapshot read back from a provider.
@@ -269,23 +277,24 @@ type ThreadSnapshot struct {
 type ProviderEventType string
 
 const (
-	EventSessionUpdated       ProviderEventType = "provider_session.updated"
-	EventThreadUpdated        ProviderEventType = "provider_thread.updated"
-	EventTurnStarted          ProviderEventType = "turn.started"
-	EventTurnUpdated          ProviderEventType = "provider_turn.updated"
-	EventTurnTerminal         ProviderEventType = "turn.terminal"
-	EventMessageUpdated       ProviderEventType = "message.updated"
-	EventTextDelta            ProviderEventType = "text.delta"
-	EventReasoningDelta       ProviderEventType = "reasoning.delta"
-	EventTurnItemUpdated      ProviderEventType = "turn_item.updated"
-	EventCommandOutputDelta   ProviderEventType = "command_output.delta"
-	EventRuntimeRequestUpdate ProviderEventType = "runtime_request.updated"
-	EventPlanUpdated          ProviderEventType = "plan.updated"
-	EventSubagentUpdated      ProviderEventType = "subagent.updated"
-	EventNodeUpdated          ProviderEventType = "node.updated"
-	EventSteerUpdated         ProviderEventType = "steer.updated"
-	EventTokenUsageUpdated    ProviderEventType = "token_usage.updated"
-	EventSessionExited        ProviderEventType = "session.exited"
+	EventSessionUpdated        ProviderEventType = "provider_session.updated"
+	EventThreadUpdated         ProviderEventType = "provider_thread.updated"
+	EventTurnStarted           ProviderEventType = "turn.started"
+	EventTurnUpdated           ProviderEventType = "provider_turn.updated"
+	EventTurnTerminal          ProviderEventType = "turn.terminal"
+	EventMessageUpdated        ProviderEventType = "message.updated"
+	EventTextDelta             ProviderEventType = "text.delta"
+	EventReasoningDelta        ProviderEventType = "reasoning.delta"
+	EventTurnItemUpdated       ProviderEventType = "turn_item.updated"
+	EventCommandOutputDelta    ProviderEventType = "command_output.delta"
+	EventRuntimeRequestUpdate  ProviderEventType = "runtime_request.updated"
+	EventPlanUpdated           ProviderEventType = "plan.updated"
+	EventSubagentUpdated       ProviderEventType = "subagent.updated"
+	EventNodeUpdated           ProviderEventType = "node.updated"
+	EventSteerUpdated          ProviderEventType = "steer.updated"
+	EventTokenUsageUpdated     ProviderEventType = "token_usage.updated"
+	EventSessionExited         ProviderEventType = "session.exited"
+	EventContinuationRequested ProviderEventType = "continuation.requested"
 )
 
 // TurnTerminalDisposition indicates whether the provider thread remains reusable after turn end.

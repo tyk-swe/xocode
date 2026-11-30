@@ -23,6 +23,7 @@ type harnessConfig struct {
 	adapters           []provider.ProviderAdapter
 	disableCheckpoints bool
 	maxHandoffChars    int
+	configureEngine    func(*orchestrator.EngineConfig)
 }
 
 // WithAdapters registers additional or custom ProviderAdapters in the harness registry.
@@ -43,6 +44,12 @@ func WithDisableCheckpoints(disable bool) HarnessOption {
 func WithMaxHandoffChars(n int) HarnessOption {
 	return func(c *harnessConfig) {
 		c.maxHandoffChars = n
+	}
+}
+
+func WithEngineConfig(configure func(*orchestrator.EngineConfig)) HarnessOption {
+	return func(c *harnessConfig) {
+		c.configureEngine = configure
 	}
 }
 
@@ -99,7 +106,7 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 	}
 
 	cpStore := checkpoint.NewStore()
-	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{
+	engineConfig := orchestrator.EngineConfig{
 		Store:              st,
 		Registry:           reg,
 		Checkpoints:        cpStore,
@@ -107,7 +114,11 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 		WorkerPollInterval: 10 * time.Millisecond,
 		DisableCheckpoints: cfg.disableCheckpoints,
 		MaxHandoffChars:    cfg.maxHandoffChars,
-	})
+	}
+	if cfg.configureEngine != nil {
+		cfg.configureEngine(&engineConfig)
+	}
+	eng, err := orchestrator.NewEngine(engineConfig)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
 	}
@@ -122,7 +133,6 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 			InstanceID: primaryMock.InstanceID(),
 			Model:      "mock-model-1",
 		},
-		DefaultRuntimeMode: domain.RuntimeModeApprovalRequired,
 	})
 	if err != nil {
 		t.Fatalf("add project: %v", err)

@@ -43,6 +43,10 @@ func (f *fakeAgentRunner) RunAgentStep(ctx context.Context, req workflow.AgentSt
 	}, nil
 }
 
+func (f *fakeAgentRunner) AdoptAgentStep(context.Context, workflow.AgentStepRequest) (workflow.AgentStepResult, bool, error) {
+	return workflow.AgentStepResult{}, false, nil
+}
+
 func (f *fakeAgentRunner) Calls() []workflow.AgentStepRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -572,6 +576,17 @@ steps:
 	}
 	if err := st2.Workflows().UpsertStep(ctx, crashedStep); err != nil {
 		t.Fatalf("UpsertStep failed: %v", err)
+	}
+
+	if err := runner2.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup failed: %v", err)
+	}
+	recovered, ok, err := runner2.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun failed: %v", err)
+	}
+	if recovered.Run.Status != domain.WorkflowRunPaused || recovered.Steps[2].Status != domain.WorkflowStepFailed || recovered.Steps[0].Status != domain.WorkflowStepCompleted {
+		t.Fatalf("expected the interrupted step failed and the run paused, got run=%s steps=%+v", recovered.Run.Status, recovered.Steps)
 	}
 
 	// Resume on runner2 should skip prepare & ask_confirm, re-execute crashed agent_work, and run finalize!

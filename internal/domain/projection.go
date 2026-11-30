@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -89,6 +90,7 @@ type ThreadShell struct {
 	LatestRunID            *RunID                        `json:"latestRunId,omitempty"`
 	ActiveRunID            *RunID                        `json:"activeRunId,omitempty"`
 	QueuedRunCount         int                           `json:"queuedRunCount"`
+	HeldQueuedRunCount     int                           `json:"heldQueuedRunCount,omitempty"`
 	Status                 ShellThreadStatus             `json:"status"`
 	LastError              string                        `json:"lastError,omitempty"`
 	LastErrorClass         ProviderFailureClass          `json:"lastErrorClass,omitempty"`
@@ -105,6 +107,8 @@ type ThreadShell struct {
 	ItemCount              int                           `json:"itemCount"`
 	CheckpointCount        int                           `json:"checkpointCount"`
 	SubagentCount          int                           `json:"subagentCount"`
+	RunningTaskCount       int                           `json:"runningTaskCount,omitempty"`
+	RunningNativeCount     int                           `json:"runningNativeCount,omitempty"`
 	CreatedAt              time.Time                     `json:"createdAt"`
 	UpdatedAt              time.Time                     `json:"updatedAt"`
 	ArchivedAt             *time.Time                    `json:"archivedAt,omitempty"`
@@ -154,6 +158,54 @@ func runFinishedAt(r *Run, fallback time.Time) time.Time {
 	return fallback
 }
 
+func (p ThreadProjection) RunningSubagents() []Subagent {
+	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunning() })
+}
+
+func (p ThreadProjection) RunningTasks() []Subagent {
+	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunningTask() })
+}
+
+func (p ThreadProjection) LatestStartedRun() (Run, bool) {
+	var latest Run
+	found := false
+	for _, run := range p.Runs {
+		started := run.Status != RunStatusQueued && run.Status != RunStatusRolledBack &&
+			(run.Status != RunStatusCancelled || run.StartedAt != nil)
+		if started && (!found || run.Ordinal > latest.Ordinal) {
+			latest, found = run, true
+		}
+	}
+	return latest, found
+}
+
+func (p ThreadProjection) QueuedPrompts() []Run {
+	queued := slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
+		return run.Status != RunStatusQueued || run.IsContinuation()
+	})
+	slices.SortFunc(queued, CompareQueueOrder)
+	return queued
+}
+
+func (p ThreadProjection) reportsTaskResult(run Run) bool {
+	return run.IsContinuation() || slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
+		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
+	})
+}
+
+func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
+	return slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
+		return run.Ordinal <= sent.Ordinal || !IsRunTerminal(run.Status) || !p.reportsTaskResult(run)
+	})
+}
+
+func (p ThreadProjection) AwaitsDelegatedWork() bool {
+	return len(p.RunningSubagents()) > 0 || slices.ContainsFunc(p.Runs, func(run Run) bool {
+		pending := IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld
+		return pending && p.reportsTaskResult(run)
+	})
+}
+
 // BuildThreadShell derives a ThreadShell summary from a full ThreadProjection.
 func BuildThreadShell(p ThreadProjection) ThreadShell {
 	shell := ThreadShell{
@@ -180,6 +232,8 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		ItemCount:              len(p.TurnItems),
 		CheckpointCount:        len(p.Checkpoints),
 		SubagentCount:          len(p.Subagents),
+		RunningTaskCount:       len(p.RunningTasks()),
+		RunningNativeCount:     len(p.RunningSubagents()) - len(p.RunningTasks()),
 		CreatedAt:              p.Thread.CreatedAt,
 		UpdatedAt:              p.UpdatedAt,
 		ArchivedAt:             p.Thread.ArchivedAt,
@@ -205,6 +259,9 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 		if r.Status == RunStatusQueued {
 			shell.QueuedRunCount++
+			if r.QueueHeld {
+				shell.HeldQueuedRunCount++
+			}
 		}
 	}
 	if latestRun != nil {

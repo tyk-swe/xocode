@@ -340,6 +340,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(toastCmd, projCmd)
 
+	case threadMergedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Merge back failed: "+msg.err.Error())
+		}
+		toastCmd := m.setToast(toastSuccess, "Merged back. Your next message here carries the fork's work")
+		m, openCmd := m.selectThread(msg.parent.Thread.ID)
+		return m, tea.Batch(toastCmd, openCmd)
+
 	case threadMutatedMsg:
 		if msg.err != nil {
 			m = m.recover(msg.lost)
@@ -683,9 +691,10 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			runID := m.editingQueuedRunID
 			m.editingQueuedRunID = ""
 			return m, m.editQueuedRunCmd(EditQueuedRunInput{
-				ThreadID: m.activeThreadID,
-				RunID:    runID,
-				Text:     text,
+				ThreadID:        m.activeThreadID,
+				RunID:           runID,
+				Text:            text,
+				AttachmentPaths: draft.Files(),
 			}, restore{draft: draft})
 		}
 
@@ -832,7 +841,7 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 		return domain.DispatchQueueAfterActive
 	}
 	caps := m.activeCapabilities()
-	if caps != nil && !caps.Turns.SupportsActiveSteering {
+	if caps != nil && !caps.Turns.CanSteer() {
 		return domain.DispatchQueueAfterActive
 	}
 	return domain.DispatchSteerActive
@@ -851,9 +860,10 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 		}
 	}
 	return m, m.sendMessageCmd(SendMessageInput{
-		ThreadID:     m.activeThreadID,
-		Text:         strings.TrimSpace(draft.Text()),
-		DispatchMode: mode,
+		ThreadID:        m.activeThreadID,
+		Text:            strings.TrimSpace(draft.Text()),
+		AttachmentPaths: draft.Files(),
+		DispatchMode:    mode,
 	}, restore{draft: draft})
 }
 

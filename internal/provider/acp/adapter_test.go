@@ -2,9 +2,13 @@ package acp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -50,6 +54,29 @@ func startInput(threadID domain.ThreadID, pt domain.ProviderThread, text string)
 			InstanceID: "acp-test",
 			Model:      "model-default",
 		},
+	}
+}
+
+func TestResumeOnlyReportsARejectedSessionAsLost(t *testing.T) {
+	adapter := newTestACPAdapter(t, "load_errors")
+	ctx := context.Background()
+	cwd := t.TempDir()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{Cwd: cwd},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	for nativeID, lost := range map[string]bool{"sess-gone": true, "sess-locked": false} {
+		_, err := sess.ResumeThread(ctx, provider.ResumeThreadInput{ProviderThread: domain.ProviderThread{
+			ID:              domain.NewProviderThreadID(),
+			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverACP, NativeID: nativeID, Strength: domain.NativeRefStrong},
+		}})
+		if err == nil || errors.Is(err, provider.ErrNativeThreadUnavailable) != lost {
+			t.Fatalf("resuming %s returned %v, want lost=%v", nativeID, err, lost)
+		}
 	}
 }
 
@@ -191,8 +218,8 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 			ID:              domain.NewProviderThreadID(),
 			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverACP, NativeID: "other-sess", Strength: domain.NativeRefStrong},
 		},
-	}); !errors.Is(err, provider.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported when loadSession unadvertised, got %v", err)
+	}); !errors.Is(err, provider.ErrUnsupported) || !errors.Is(err, provider.ErrNativeThreadUnavailable) {
+		t.Fatalf("expected an unsupported, unavailable session when loadSession is unadvertised, got %v", err)
 	}
 }
 
@@ -338,6 +365,15 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	}
 }
 
+func resolvedDecision(events []provider.ProviderEvent) domain.ApprovalDecision {
+	for _, ev := range events {
+		if request := ev.RuntimeRequest; request != nil && request.Status == domain.RuntimeRequestResolved && request.Decision != nil {
+			return *request.Decision
+		}
+	}
+	return ""
+}
+
 func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -404,6 +440,9 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	if !strings.Contains(text.String(), "approved:native_allow_once_42") {
 		t.Fatalf("expected native optionId passed through unchanged, got %q", text.String())
 	}
+	if got := resolvedDecision(afterApprove); got != domain.ApprovalAccept {
+		t.Fatalf("an approved request was recorded as %q", got)
+	}
 
 	// 2. Decline when agent offers only allow options -> must always offer Decline and send cancelled!
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_no_reject")); err != nil {
@@ -446,6 +485,37 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	if !strings.Contains(declineText.String(), "outcome:cancelled") {
 		t.Fatalf("expected outcome:cancelled on decline fallback, got %q", declineText.String())
 	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_allow_always")); err != nil {
+		t.Fatalf("StartTurn(ask_permission_allow_always): %v", err)
+	}
+	var permReq3 *domain.RuntimeRequest
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			permReq3 = ev.RuntimeRequest
+			return true
+		}
+		return false
+	})
+	forSession := domain.ApprovalAcceptForSession
+	if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: permReq3.ID, Decision: &forSession}); err != nil {
+		t.Fatalf("RespondToRuntimeRequest(for session): %v", err)
+	}
+	var sessionText strings.Builder
+	afterSessionGrant := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+	if got := resolvedDecision(afterSessionGrant); got != domain.ApprovalAccept {
+		t.Fatalf("a one-time grant was recorded as %q", got)
+	}
+	for _, ev := range afterSessionGrant {
+		if ev.Type == provider.EventTextDelta {
+			sessionText.WriteString(ev.Delta)
+		}
+	}
+	if !strings.Contains(sessionText.String(), "approved:once_opt") {
+		t.Fatalf("allow for session chose %q, want the one-time option", sessionText.String())
+	}
 }
 
 func TestAdapterInterruptAndToolSettlement(t *testing.T) {
@@ -471,7 +541,8 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	if err := sess.StartTurn(ctx, startInput(threadID, pt, "slow_wait_cancel")); err != nil {
+	input := startInput(threadID, pt, "slow_wait_cancel")
+	if err := sess.StartTurn(ctx, input); err != nil {
 		t.Fatalf("StartTurn(slow_wait_cancel): %v", err)
 	}
 
@@ -497,6 +568,13 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 		}
 		if ev.Type == provider.EventTurnTerminal && ev.TerminalStatus == domain.RunStatusCancelled {
 			turnCancelled = true
+		}
+		if ev.ProviderTurn != nil && (ev.ProviderTurn.RunAttemptID == nil || *ev.ProviderTurn.RunAttemptID != input.AttemptID ||
+			ev.ProviderTurn.Ordinal != input.ProviderTurnOrdinal) {
+			t.Fatalf("settled turn lost its attempt: %+v", ev.ProviderTurn)
+		}
+		if ev.Type == provider.EventTurnTerminal && ev.ProviderTurn == nil {
+			t.Fatalf("terminal event does not name the turn it ends: %+v", ev)
 		}
 	}
 	if !toolCancelled {
@@ -825,5 +903,155 @@ func TestAdapterBooleanThinkingOptionApplied(t *testing.T) {
 	}
 	if !found || !thinkingVal {
 		t.Fatalf("expected boolean effort=true applied to ACP thinking config option, found=%v val=%v", found, thinkingVal)
+	}
+}
+
+func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	adapter := newTestACPAdapter(t, "reject_model")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	in := startInput(threadID, pt, "hello")
+	in.ModelSelection.Model = "model-fast"
+	err = sess.StartTurn(ctx, in)
+	var refused *provider.AdapterError
+	if !errors.As(err, &refused) || !refused.RefusedBeforePrompt || !strings.Contains(err.Error(), "model is not available") {
+		t.Fatalf("a rejected model change should refuse the prompt, got %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "hello")); err != nil {
+		t.Fatalf("the session should stay usable on its current model: %v", err)
+	}
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+}
+
+func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	adapter := newTestACPAdapter(t, "echo_prompt")
+	threadID := domain.NewThreadID()
+	dir := t.TempDir()
+	policy := provider.RuntimePolicy{Cwd: dir}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	imagePath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(imagePath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notesPath := filepath.Join(dir, "notes.txt")
+	in := startInput(threadID, pt, "look at these")
+	in.Message.Attachments = []domain.ChatAttachment{
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imagePath, MimeType: "image/png"},
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: notesPath},
+	}
+	if err := sess.StartTurn(ctx, in); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	var echoed strings.Builder
+	for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	}) {
+		if ev.Type == provider.EventTextDelta {
+			echoed.WriteString(ev.Delta)
+		}
+	}
+	var blocks []ContentBlock
+	if err := json.Unmarshal([]byte(echoed.String()), &blocks); err != nil {
+		t.Fatalf("decode the prompt the agent received from %q: %v", echoed.String(), err)
+	}
+	if len(blocks) != 2 || blocks[1].Type != "image" || blocks[1].MimeType != "image/png" || blocks[1].Data != base64.StdEncoding.EncodeToString([]byte("png-bytes")) {
+		t.Fatalf("the agent should receive the image inline, got %+v", blocks)
+	}
+	note := provider.AttachmentNote(in.Message.Attachments[1])
+	if !strings.Contains(blocks[0].Text, note) || !strings.Contains(blocks[0].Text, "look at these") || strings.Contains(blocks[0].Text, imagePath) {
+		t.Fatalf("the text should name only the file that was not sent inline, got %q", blocks[0].Text)
+	}
+
+	if err := os.Remove(imagePath); err != nil {
+		t.Fatal(err)
+	}
+	missing := startInput(threadID, pt, "again")
+	missing.Message.Attachments = in.Message.Attachments[:1]
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(ctx, missing); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an unreadable image should refuse the prompt, got %v", err)
+	}
+}
+
+func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tools := &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", Bridge: []string{"/opt/xocode", "mcp-bridge"}}
+	want := []MCPServer{{
+		Name:    provider.ToolServerName,
+		Command: "/opt/xocode",
+		Args:    []string{"mcp-bridge"},
+		Env: []EnvVariable{
+			{Name: provider.ToolServerURLEnv, Value: tools.URL},
+			{Name: provider.ToolServerTokenEnv, Value: tools.Token},
+		},
+	}}
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%t", resumed), func(t *testing.T) {
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+			sess, err := newTestACPAdapter(t, "echo_mcp").OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer func() { _ = sess.Close(context.Background()) }()
+			var thread domain.ProviderThread
+			if resumed {
+				saved := domain.ProviderThread{
+					ID:              domain.NewProviderThreadID(),
+					NativeThreadRef: &domain.ProviderRef{NativeID: "sess-saved", Strength: domain.NativeRefStrong},
+				}
+				thread, err = sess.ResumeThread(ctx, provider.ResumeThreadInput{ThreadID: threadID, ProviderThread: saved, RuntimePolicy: &policy, Tools: tools})
+			} else {
+				thread, err = sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+			}
+			if err != nil {
+				t.Fatalf("prepare thread: %v", err)
+			}
+			if err := sess.StartTurn(ctx, startInput(threadID, thread, "delegate this")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			var echoed strings.Builder
+			for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+				return ev.Type == provider.EventTurnTerminal
+			}) {
+				if ev.Type == provider.EventTextDelta {
+					echoed.WriteString(ev.Delta)
+				}
+			}
+			var got []MCPServer
+			if err := json.Unmarshal([]byte(echoed.String()), &got); err != nil {
+				t.Fatalf("decode the servers the agent received from %q: %v", echoed.String(), err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("tool servers = %+v, want %+v", got, want)
+			}
+		})
 	}
 }

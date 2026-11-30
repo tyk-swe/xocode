@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/aymanbagabas/go-udiff"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 // DriverName is the canonical provider driver identifier for Claude Code.
@@ -17,18 +19,18 @@ const DriverName = "claude"
 
 // LaunchOptions configures spawning the Claude CLI in bidirectional stream-json mode.
 type LaunchOptions struct {
-	Binary             string
-	ExtraArgs          []string
-	CWD                string
-	Env                []string
-	Model              string
-	Effort             string
-	Settings           map[string]any
-	PermissionMode     string
-	ResumeSessionID    string
-	ForkSession        bool
-	AppendSystemPrompt string
-	IncludePartials    bool
+	Binary          string
+	ExtraArgs       []string
+	CWD             string
+	Env             []string
+	Model           string
+	Effort          string
+	Settings        map[string]any
+	PermissionMode  string
+	ResumeSessionID string
+	ForkSession     bool
+	IncludePartials bool
+	ToolConfig      string
 }
 
 func IsValidCLIEffort(effort string) bool {
@@ -108,6 +110,9 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 			args = append(args, "--settings", string(encoded))
 		}
 	}
+	if opts.ToolConfig != "" {
+		args = append(args, "--mcp-config", opts.ToolConfig, "--allowedTools", "mcp__"+provider.ToolServerName+"__*")
+	}
 	if mode := strings.TrimSpace(opts.PermissionMode); mode != "" {
 		args = append(args, "--permission-mode", mode)
 		if mode == "bypassPermissions" {
@@ -119,9 +124,6 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 		if opts.ForkSession {
 			args = append(args, "--fork-session")
 		}
-	}
-	if prompt := strings.TrimSpace(opts.AppendSystemPrompt); prompt != "" {
-		args = append(args, "--append-system-prompt", prompt)
 	}
 	return args
 }
@@ -146,6 +148,45 @@ type Frame struct {
 	RateLimitEvent  *RateLimitEventMessage  `json:"-"`
 	ControlRequest  *ControlRequestMessage  `json:"-"`
 	ControlResponse *ControlResponseMessage `json:"-"`
+	Task            *TaskMessage            `json:"-"`
+	Command         *CommandLifecycle       `json:"-"`
+	Background      *BackgroundTasksMessage `json:"-"`
+}
+
+type CommandLifecycle struct {
+	CommandUUID string `json:"command_uuid"`
+	State       string `json:"state"`
+}
+
+type BackgroundTasksMessage struct {
+	Tasks []BackgroundTask `json:"tasks"`
+}
+
+type BackgroundTask struct {
+	TaskID   string `json:"task_id"`
+	TaskType string `json:"task_type"`
+}
+
+type ResultOrigin struct {
+	Kind string `json:"kind"`
+}
+
+type TaskMessage struct {
+	Subtype      string     `json:"subtype"`
+	TaskID       string     `json:"task_id"`
+	ParentTaskID string     `json:"parent_task_id,omitempty"`
+	TaskType     string     `json:"task_type,omitempty"`
+	SubagentType string     `json:"subagent_type,omitempty"`
+	Description  string     `json:"description,omitempty"`
+	Prompt       string     `json:"prompt,omitempty"`
+	LastToolName string     `json:"last_tool_name,omitempty"`
+	Status       string     `json:"status,omitempty"`
+	Summary      string     `json:"summary,omitempty"`
+	Patch        *TaskPatch `json:"patch,omitempty"`
+}
+
+type TaskPatch struct {
+	Status string `json:"status,omitempty"`
 }
 
 // SystemInitMessage is emitted as {"type":"system","subtype":"init",...}.
@@ -386,6 +427,8 @@ type ResultMessage struct {
 	Usage          *Usage   `json:"usage,omitempty"`
 	TerminalReason string   `json:"terminal_reason,omitempty"`
 	APIErrorStatus *int     `json:"api_error_status,omitempty"`
+
+	Origin *ResultOrigin `json:"origin,omitempty"`
 }
 
 // RateLimitInfo describes a Claude rate-limit window or rejection.
@@ -413,6 +456,8 @@ type ControlRequestBody struct {
 	BlockedPath           string          `json:"blocked_path,omitempty"`
 	DecisionReason        string          `json:"decision_reason,omitempty"`
 	ToolUseID             string          `json:"tool_use_id,omitempty"`
+	AgentID               string          `json:"agent_id,omitempty"`
+	MessageUUID           string          `json:"message_uuid,omitempty"`
 	Title                 string          `json:"title,omitempty"`
 	Description           string          `json:"description,omitempty"`
 	Mode                  string          `json:"mode,omitempty"`
@@ -473,27 +518,62 @@ type AskUserQuestionOption struct {
 // OutgoingUserMessage is the NDJSON frame sent to Claude CLI stdin to start or steer a turn.
 type OutgoingUserMessage struct {
 	Type            string              `json:"type"`
+	UUID            string              `json:"uuid,omitempty"`
 	SessionID       string              `json:"session_id,omitempty"`
 	ParentToolUseID *string             `json:"parent_tool_use_id"`
 	Message         OutgoingMessageBody `json:"message"`
 }
 
-// OutgoingMessageBody is the message payload of OutgoingUserMessage.
 type OutgoingMessageBody struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Context []string
+	Images  []ImageSource
+	Text    string
+}
+
+type ImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+type outgoingBlock struct {
+	Type   string       `json:"type"`
+	Text   string       `json:"text,omitempty"`
+	Source *ImageSource `json:"source,omitempty"`
+}
+
+func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
+	if len(b.Context) == 0 && len(b.Images) == 0 {
+		return json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{b.Role, b.Text})
+	}
+	blocks := make([]outgoingBlock, 0, len(b.Context)+len(b.Images)+1)
+	for _, text := range b.Context {
+		blocks = append(blocks, outgoingBlock{Type: "text", Text: text})
+	}
+	for _, image := range b.Images {
+		blocks = append(blocks, outgoingBlock{Type: "image", Source: &image})
+	}
+	if b.Text != "" {
+		blocks = append(blocks, outgoingBlock{Type: "text", Text: b.Text})
+	}
+	return json.Marshal(struct {
+		Role    string          `json:"role"`
+		Content []outgoingBlock `json:"content"`
+	}{b.Role, blocks})
 }
 
 // NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
-func NewUserPromptFrame(sessionID, text string) OutgoingUserMessage {
+func NewUserPromptFrame(sessionID, commandID string, body OutgoingMessageBody) OutgoingUserMessage {
 	return OutgoingUserMessage{
 		Type:            "user",
+		UUID:            commandID,
 		SessionID:       sessionID,
 		ParentToolUseID: nil,
-		Message: OutgoingMessageBody{
-			Role:    "user",
-			Content: text,
-		},
+		Message:         body,
 	}
 }
 
@@ -559,7 +639,25 @@ func ParseFrame(line []byte) (*Frame, error) {
 				return nil, fmt.Errorf("decode system status: %w", err)
 			}
 			frame.SystemStatus = &msg
+		case "task_started", "task_progress", "task_updated", "task_notification":
+			var msg TaskMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
+			}
+			frame.Task = &msg
+		case "background_tasks_changed":
+			var msg BackgroundTasksMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
+			}
+			frame.Background = &msg
 		}
+	case "command_lifecycle":
+		var msg CommandLifecycle
+		if err := json.Unmarshal(line, &msg); err != nil {
+			return nil, fmt.Errorf("decode command_lifecycle: %w", err)
+		}
+		frame.Command = &msg
 	case "stream_event":
 		var msg StreamEventMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
@@ -707,6 +805,10 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		code = fmt.Sprintf("api_error_%d", *msg.APIErrorStatus)
 	} else if msg.TerminalReason != "" {
 		code = msg.TerminalReason
+	}
+
+	if strings.Contains(textLower, "no conversation found with session id") {
+		code = provider.FailureNativeThreadUnavailable
 	}
 
 	message := strings.TrimSpace(msg.Result)

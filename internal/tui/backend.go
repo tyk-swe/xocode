@@ -49,13 +49,15 @@ type CreateThreadInput struct {
 	Branch          string
 	BaseRef         string
 	InitialMessage  string
+	AttachmentPaths []string
 }
 
 // SendMessageInput dispatches a user message to a thread.
 type SendMessageInput struct {
-	ThreadID     domain.ThreadID
-	Text         string
-	DispatchMode domain.DispatchModeType
+	ThreadID        domain.ThreadID
+	Text            string
+	AttachmentPaths []string
+	DispatchMode    domain.DispatchModeType
 }
 
 // ForkThreadInput forks an existing thread from a specific point.
@@ -92,11 +94,11 @@ type AnswerWorkflowAskInput struct {
 }
 
 type EditQueuedRunInput struct {
-	ThreadID       domain.ThreadID
-	RunID          domain.RunID
-	Text           string
-	ModelSelection *domain.ModelSelection
-	Attachments    []domain.ChatAttachment
+	ThreadID        domain.ThreadID
+	RunID           domain.RunID
+	Text            string
+	ModelSelection  *domain.ModelSelection
+	AttachmentPaths []string
 }
 
 // Backend decouples the Bubble Tea UI from the concrete orchestrator, workflow,
@@ -114,6 +116,7 @@ type Backend interface {
 	UnarchiveThread(ctx context.Context, threadID domain.ThreadID) error
 	DeleteThread(ctx context.Context, threadID domain.ThreadID) error
 	ForkThread(ctx context.Context, input ForkThreadInput) (domain.ThreadProjection, error)
+	MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error)
 
 	// Thread runtime & model settings
 	SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error
@@ -126,6 +129,9 @@ type Backend interface {
 	CancelQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error)
 	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
 	PromoteQueuedRunToSteer(ctx context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, targetRunID domain.RunID) (domain.ThreadProjection, error)
+	ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
+	StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error)
+	MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error)
 	InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error
 	StopThread(ctx context.Context, threadID domain.ThreadID, reason string) error
 

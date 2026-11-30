@@ -20,6 +20,8 @@ type ProjectionStore struct {
 // ThreadListFilter filters thread shell queries.
 type ThreadListFilter struct {
 	ProjectID        domain.ProjectID
+	ThreadID         domain.ThreadID
+	Busy             bool
 	ParentThreadID   domain.ThreadID
 	RootThreadID     domain.ThreadID
 	WorktreePath     string
@@ -114,6 +116,18 @@ func (s *ProjectionStore) Upsert(
 	return nil
 }
 
+func (s *ProjectionStore) ReferencedByLiveThread(ctx context.Context, token string) (bool, error) {
+	var referenced bool
+	err := s.exec.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM thread_projections WHERE deleted_at IS NULL AND instr(projection_json, ?) > 0)",
+		token,
+	).Scan(&referenced)
+	if err != nil {
+		return false, fmt.Errorf("store: look up references to %s: %w", token, err)
+	}
+	return referenced, nil
+}
+
 // Get loads the full ThreadProjection for threadID.
 func (s *ProjectionStore) Get(
 	ctx context.Context,
@@ -191,6 +205,16 @@ func (s *ProjectionStore) ListShells(
 	if filter.RootThreadID != "" {
 		where = append(where, "root_thread_id = ?")
 		args = append(args, string(filter.RootThreadID))
+	}
+	if filter.ThreadID != "" {
+		where = append(where, "thread_id = ?")
+		args = append(args, string(filter.ThreadID))
+	}
+	if filter.Busy {
+		where = append(where, "(json_extract(shell_json, '$.activeRunId') IS NOT NULL OR "+
+			"json_extract(shell_json, '$.queuedRunCount') > COALESCE(json_extract(shell_json, '$.heldQueuedRunCount'), 0) OR "+
+			"COALESCE(json_extract(shell_json, '$.runningTaskCount'), 0) > 0 OR "+
+			"COALESCE(json_extract(shell_json, '$.runningNativeCount'), 0) > 0)")
 	}
 	if filter.WorktreePath != "" {
 		where = append(where, "worktree_path = ?")

@@ -28,10 +28,15 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadFork,
 		keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
+	case keymap.ThreadMergeBack:
+		return m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil &&
+			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
 	case keymap.Rollback:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
 		return len(m.queuedRuns()) > 0
+	case keymap.QueueResume:
+		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })
 	case keymap.InputAlternate:
 		return m.activeRunInProgress()
 	case keymap.DraftWorktree:
@@ -268,6 +273,12 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			Title:          sc.Raw,
 		}, "")
 
+	case keymap.ThreadMergeBack:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to merge back")
+		}
+		return m, m.mergeBackCmd(m.activeThreadID)
+
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread for diff")
@@ -341,7 +352,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw == "" {
 			return m, m.setToast(toastError, "Usage: /steer <instruction>")
 		}
-		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.SupportsActiveSteering {
+		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.CanSteer() {
 			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
 		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchSteerActive)
@@ -363,6 +374,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 
 	case keymap.QueueCancel:
 		return m.cancelLatestQueuedRun()
+
+	case keymap.QueueResume:
+		return m.resumeQueue()
 
 	case keymap.InputStash:
 		next, notice := m.composer.Stash()

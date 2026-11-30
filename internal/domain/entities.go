@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"cmp"
 	"strings"
 	"time"
 )
@@ -11,7 +12,6 @@ type Project struct {
 	Title                 string          `json:"title"`
 	WorkspaceRoot         string          `json:"workspaceRoot"`
 	DefaultModelSelection *ModelSelection `json:"defaultModelSelection,omitempty"`
-	DefaultRuntimeMode    RuntimeMode     `json:"defaultRuntimeMode,omitempty"`
 	DefaultUseWorktree    bool            `json:"defaultUseWorktree,omitempty"`
 	CreatedAt             time.Time       `json:"createdAt"`
 	UpdatedAt             time.Time       `json:"updatedAt"`
@@ -33,6 +33,10 @@ type ThreadLineage struct {
 	RelationshipToParent *ThreadRelationship `json:"relationshipToParent,omitempty"`
 	RootThreadID         ThreadID            `json:"rootThreadId"`
 	WorkflowStep         bool                `json:"workflowStep,omitempty"`
+}
+
+func (l ThreadLineage) IsDelegatedTask() bool {
+	return l.ParentThreadID != nil && l.RelationshipToParent != nil && *l.RelationshipToParent == ThreadRelationshipSubagent
 }
 
 // IsListedThreadLineage reports whether the thread belongs in the primary sidebar thread list.
@@ -73,6 +77,8 @@ type ThreadForkSourcePoint struct {
 }
 
 // WorkspaceStrategy defines where a newly launched thread executes.
+const WorkspaceStrategyWorktree = "worktree"
+
 type WorkspaceStrategy struct {
 	Type         string `json:"type"` // "root" | "existing_worktree" | "worktree"
 	Branch       string `json:"branch,omitempty"`
@@ -232,6 +238,7 @@ type ContextHandoff struct {
 	SummaryMessageID            *MessageID              `json:"summaryMessageId,omitempty"`
 	SummaryText                 string                  `json:"summaryText"`
 	History                     *ContextHandoffHistory  `json:"history,omitempty"`
+	Attachments                 []ChatAttachment        `json:"attachments,omitempty"`
 	Delivery                    *ContextHandoffDelivery `json:"delivery,omitempty"`
 	CreatedByProviderInstanceID *ProviderInstanceID     `json:"createdByProviderInstanceId,omitempty"`
 	CreatedAt                   time.Time               `json:"createdAt"`
@@ -253,6 +260,13 @@ const (
 	RunStatusCancelled   RunStatus = "cancelled"
 	RunStatusRolledBack  RunStatus = "rolled_back"
 )
+
+func CompareQueueOrder(a, b Run) int {
+	if a.QueuePosition != nil && b.QueuePosition != nil && *a.QueuePosition != *b.QueuePosition {
+		return cmp.Compare(*a.QueuePosition, *b.QueuePosition)
+	}
+	return cmp.Compare(a.Ordinal, b.Ordinal)
+}
 
 func IsRunActive(s RunStatus) bool {
 	switch s {
@@ -298,6 +312,7 @@ type Run struct {
 	RestartContinuationOfRunID *RunID             `json:"restartContinuationOfRunId,omitempty"`
 	ManualContinuationOfRunID  *RunID             `json:"manualContinuationOfRunId,omitempty"`
 	DelegatedTaskID            *NodeID            `json:"delegatedTaskId,omitempty"`
+	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
@@ -340,6 +355,7 @@ type RunAttempt struct {
 	RootNodeID         NodeID             `json:"rootNodeId"`
 	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId"`
 	ProviderThreadID   ProviderThreadID   `json:"providerThreadId"`
+	ProviderSessionID  *ProviderSessionID `json:"providerSessionId,omitempty"`
 	ProviderTurnID     *ProviderTurnID    `json:"providerTurnId,omitempty"`
 	NativeThreadID     string             `json:"nativeThreadId,omitempty"`
 	Reason             RunAttemptReason   `json:"reason"`
@@ -526,6 +542,7 @@ type RuntimeRequest struct {
 	ThreadID           ThreadID                         `json:"threadId"`
 	RunID              *RunID                           `json:"runId,omitempty"`
 	NodeID             NodeID                           `json:"nodeId"`
+	SubagentID         *NodeID                          `json:"subagentId,omitempty"`
 	ProviderTurnID     *ProviderTurnID                  `json:"providerTurnId,omitempty"`
 	NativeRequestRef   *ProviderRef                     `json:"nativeRequestRef,omitempty"`
 	ToolItemID         *TurnItemID                      `json:"toolItemId,omitempty"`
@@ -698,6 +715,7 @@ type Subagent struct {
 	ThreadID           ThreadID           `json:"threadId"`
 	RunID              *RunID             `json:"runId,omitempty"`
 	ParentNodeID       NodeID             `json:"parentNodeId"`
+	StopRequested      bool               `json:"stopRequested,omitempty"`
 	Origin             SubagentOrigin     `json:"origin"`
 	CreatedBy          Actor              `json:"createdBy"`
 	Driver             ProviderDriverKind `json:"driver"`
@@ -715,6 +733,18 @@ type Subagent struct {
 	StartedAt          *time.Time         `json:"startedAt,omitempty"`
 	CompletedAt        *time.Time         `json:"completedAt,omitempty"`
 	UpdatedAt          time.Time          `json:"updatedAt"`
+}
+
+func (s Subagent) IsRunning() bool {
+	return s.Status == SubagentStatusPending || s.Status == SubagentStatusRunning || s.Status == SubagentStatusWaiting
+}
+
+func (r Run) IsContinuation() bool {
+	return r.ContinuesSessionID != nil
+}
+
+func (s Subagent) IsRunningTask() bool {
+	return s.Origin == SubagentOriginAppOwned && s.IsRunning()
 }
 
 type ProviderFailureClass string

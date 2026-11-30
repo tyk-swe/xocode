@@ -54,6 +54,21 @@ func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
 		t.Fatalf("expected rollback rejection with ErrCapabilityUnsupported, got %v", err)
 	}
 
+	rewindable := restricted
+	rewindable.Threads.CanRollbackThread = true
+	rewindable.Checkpointing.ProviderCanRollbackConversation = true
+	delegating := *proj
+	delegating.Subagents = []domain.Subagent{{
+		ID: domain.NewNodeID(), Origin: domain.SubagentOriginAppOwned, Status: domain.SubagentStatusRunning,
+	}}
+	_, err = policy.ValidateRollbackEligibility(&delegating, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: proj.Thread.ID},
+		CheckpointID: cpID,
+	}, rewindable)
+	if !errors.Is(err, ErrActiveRunInProgress) {
+		t.Fatalf("expected rollback to wait for delegated tasks, got %v", err)
+	}
+
 	// Waiting run (checkpoint capture pending) must cause auto dispatch to queue, not steer.
 	runID := domain.NewRunID()
 	proj.Runs = []domain.Run{{ID: runID, Ordinal: 1, Status: domain.RunStatusWaiting}}
