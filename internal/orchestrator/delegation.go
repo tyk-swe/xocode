@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -164,10 +165,19 @@ func (e *Engine) delegatingRun(parent *domain.ThreadProjection, cmd domain.Deleg
 
 func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
 	instance := cmp.Or(requested.InstanceID, parent.InstanceID)
-	if instance == parent.InstanceID && requested.Model == "" && len(requested.Options) == 0 {
+	if instance != parent.InstanceID || cmp.Or(requested.Model, parent.Model) != parent.Model {
+		return domain.ModelSelection{InstanceID: instance, Model: requested.Model, Options: requested.Options}
+	}
+	if len(requested.Options) == 0 {
 		return parent
 	}
-	return domain.ModelSelection{InstanceID: instance, Model: requested.Model, Options: requested.Options}
+	options := maps.Clone(requested.Options)
+	for name, value := range parent.Options {
+		if _, overridden := options[name]; !overridden {
+			options[name] = value
+		}
+	}
+	return domain.ModelSelection{InstanceID: instance, Model: parent.Model, Options: options}
 }
 
 func (e *Engine) taskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand) (taskSettings, error) {
@@ -426,7 +436,7 @@ func taskTighteningEffects(
 func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 	var effects []domain.PendingOutboxEffect
 	for _, proj := range input.Projections {
-		if !proj.Thread.Lineage.IsDelegatedTask() || !changesRuns(input.Events, proj.Thread.ID) || !taskFinished(proj) {
+		if !proj.Thread.Lineage.IsDelegatedTask() || !changesTaskWork(input.Events, proj.Thread.ID) || !taskFinished(proj) {
 			continue
 		}
 		childID := proj.Thread.ID
@@ -444,10 +454,10 @@ func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 	return effects
 }
 
-func changesRuns(events []domain.DomainEvent, threadID domain.ThreadID) bool {
+func changesTaskWork(events []domain.DomainEvent, threadID domain.ThreadID) bool {
 	return slices.ContainsFunc(events, func(ev domain.DomainEvent) bool {
-		return ev.ThreadID == threadID && (ev.Type == domain.EventRunCreated ||
-			ev.Type == domain.EventRunUpdated || ev.Type == domain.EventThreadDeleted)
+		return ev.ThreadID == threadID && (ev.Type == domain.EventRunCreated || ev.Type == domain.EventRunUpdated ||
+			ev.Type == domain.EventSubagentUpdated || ev.Type == domain.EventThreadDeleted)
 	})
 }
 
@@ -457,6 +467,7 @@ func taskFinished(child domain.ThreadProjection) bool {
 	}
 	return (CommandPolicy{}).ActiveRun(&child) == nil &&
 		child.Thread.RollbackRequestID == nil &&
+		len(child.RunningSubagents()) == 0 &&
 		!slices.ContainsFunc(child.Runs, func(run domain.Run) bool { return isQueued(run) && !isHeld(run) })
 }
 

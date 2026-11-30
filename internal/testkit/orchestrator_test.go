@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -767,6 +768,65 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 	texts := startedTexts(h.Mock)
 	if len(texts) != 3 || !strings.Contains(texts[2], string(task.SubagentID)) {
 		t.Fatalf("expected the parent to be told which task finished, got %q", texts)
+	}
+}
+
+func TestScenario7_ADelegatedTaskWaitsForItsBackgroundSubagents(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(
+		mock.TurnScript{WaitForInterrupt: true},
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Started a helper."}},
+	)
+	startTurn(h, pid, "audit this")
+	task := mustDelegate(h, pid, "Audit security headers")
+	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
+	running := waitForRunningRun(h, task.ChildThreadID, task.ChildRunID)
+	child := nativeSubagentRun{
+		h: h, threadID: task.ChildThreadID, runID: task.ChildRunID,
+		attempt: activeAttempt(running, task.ChildRunID),
+	}
+	helper := child.start("helper")
+	child.finishTurn()
+	waitForSettledEffects(t, h, pid)
+
+	parent, _, _ := h.Engine.GetThreadProjection(context.Background(), pid)
+	if status := taskByID(parent, task.SubagentID).Status; status != domain.SubagentStatusRunning {
+		t.Fatalf("expected the task to wait for its background subagent, got %s", status)
+	}
+
+	helper.Status = domain.SubagentStatusCompleted
+	child.report(helper)
+	waitForTask(h, pid, task.SubagentID, domain.SubagentStatusCompleted)
+}
+
+func TestScenario7_ATaskThatChangesOnlyOptionsKeepsTheParentModel(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	selection := domain.ModelSelection{
+		InstanceID: h.Mock.InstanceID(),
+		Model:      "chosen-model",
+		Options:    map[string]any{"effort": "low", "fastMode": true},
+	}
+	pid := h.CreateThread("Parent thread", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = selection
+	}).Thread.ID
+	startTurn(h, pid, "coordinate")
+	task := mustDelegate(h, pid, "think harder", func(c *domain.DelegatedTaskRequestCommand) {
+		c.ModelSelection = domain.ModelSelection{Options: map[string]any{"effort": "high"}}
+	})
+
+	child, _, err := h.Engine.GetThreadProjection(context.Background(), task.ChildThreadID)
+	if err != nil {
+		t.Fatalf("load the task thread: %v", err)
+	}
+	want := domain.ModelSelection{
+		InstanceID: selection.InstanceID,
+		Model:      selection.Model,
+		Options:    map[string]any{"effort": "high", "fastMode": true},
+	}
+	if !reflect.DeepEqual(child.Thread.ModelSelection, want) {
+		t.Fatalf("expected the parent model with the new option, got %+v", child.Thread.ModelSelection)
 	}
 }
 
