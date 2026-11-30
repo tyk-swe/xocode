@@ -1001,7 +1001,7 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	}
 	now := e.now()
 	change := &threadChange{proj: &proj, now: now}
-	if err := cancelQueuedRuns(change, cmd.CommandID); err != nil {
+	if err := cancelQueuedRuns(change, cmd.CommandID, everyRun); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: now}, nil, nil); err != nil {
@@ -1020,6 +1020,12 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 		Receipt:     &receipt,
 		Events:      change.events,
 		Projections: []domain.ThreadProjection{proj},
+		Effects: []domain.PendingOutboxEffect{{
+			ID:        domain.NewEffectID(),
+			CommandID: cmd.CommandID,
+			ThreadID:  cmd.ThreadID,
+			Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach},
+		}},
 	})
 	if err != nil {
 		return domain.CommandReceipt{}, err
@@ -1110,7 +1116,7 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 
 	now := e.now()
 	change := &threadChange{proj: &proj, now: now}
-	if err := cancelQueuedRuns(change, cmd.CommandID); err != nil {
+	if err := cancelQueuedRuns(change, cmd.CommandID, everyRun); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	for _, run := range proj.Runs {
@@ -2098,6 +2104,9 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	if err := holdQueue(change); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	if err := cancelQueuedRuns(change, cmd.CommandID, domain.Run.IsContinuation); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	effects = append(effects, e.subagentStopEffects(cmd, &proj)...)
 
 	if cmd.StopDelegatedTasks {
@@ -2856,6 +2865,11 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 			}
 		}
 
+	case provider.EventContinuationRequested:
+		if err := e.requestContinuation(change, ev.ProviderSessionID); err != nil {
+			return err
+		}
+
 	case provider.EventSubagentUpdated:
 		if ev.Subagent != nil {
 			if err := recordNativeSubagent(change, *ev.Subagent); err != nil {
@@ -3020,8 +3034,15 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 		}); err != nil {
 			return err
 		}
+		continuesSession := func(run domain.Run) bool {
+			return run.ContinuesSessionID != nil && *run.ContinuesSessionID == ev.ProviderSessionID
+		}
+		if err := cancelQueuedRuns(change, domain.NewCommandID(), continuesSession); err != nil {
+			return err
+		}
 		active := e.policy.ActiveRun(&proj)
-		if active != nil && active.Status != domain.RunStatusWaiting && runsOnSession(&proj, *active, ev.ProviderSessionID) {
+		if active != nil && active.Status != domain.RunStatusWaiting &&
+			(runsOnSession(&proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
 			failure := sessionExitFailure(ev)
 			err = e.concludeRun(change, active.ID, runOutcome{
 				status:       domain.RunStatusFailed,

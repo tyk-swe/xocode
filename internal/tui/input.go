@@ -253,10 +253,7 @@ func (m Model) queuedRuns() []queuedRun {
 	for _, message := range m.activeProj.Messages {
 		messages[message.ID] = message.Text
 	}
-	runs := slices.DeleteFunc(slices.Clone(m.activeProj.Runs), func(run domain.Run) bool {
-		return run.Status != domain.RunStatusQueued
-	})
-	slices.SortFunc(runs, domain.CompareQueueOrder)
+	runs := m.activeProj.QueuedPrompts()
 	queued := make([]queuedRun, len(runs))
 	for i, run := range runs {
 		queued[i] = queuedRun{id: run.ID, text: messages[run.UserMessageID], held: run.QueueHeld}

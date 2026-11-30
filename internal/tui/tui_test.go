@@ -3204,6 +3204,12 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 			UserMessageID: messageID, QueuePosition: &queued.position, QueueHeld: true,
 		})
 	}
+	head := 0
+	session := domain.ProviderSessionID("pses_background")
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID: "run_wake", ThreadID: "thr_1", Ordinal: 5, Status: domain.RunStatusQueued,
+		QueuePosition: &head, ContinuesSessionID: &session,
+	})
 	m := bootModel(t, fb, 100, 32)
 	defer m.Close()
 	assertScreen(t, m, []string{"3 queued (held, /resume) · moved ahead"}, nil)

@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -275,12 +276,14 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 	if run == nil || domain.IsRunTerminal(run.Status) {
 		return nil
 	}
-	stopped := interruptRequested(change.proj, runID)
+	holds := outcome.status != domain.RunStatusCompleted && !run.IsContinuation() && !interruptRequested(change.proj, runID)
 	if err := settleRun(change, runID, outcome); err != nil {
 		return err
 	}
-	if outcome.status != domain.RunStatusCompleted && !stopped {
-		return holdQueue(change)
+	if holds {
+		if err := holdQueue(change); err != nil {
+			return err
+		}
 	}
 	return e.promoteQueue(change)
 }
@@ -311,9 +314,11 @@ func runsOnSession(proj *domain.ThreadProjection, run domain.Run, sessionID doma
 	return false
 }
 
-func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID) error {
-	for _, run := range change.proj.Runs {
-		if run.Status != domain.RunStatusQueued {
+func everyRun(domain.Run) bool { return true }
+
+func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID, covers func(domain.Run) bool) error {
+	for _, run := range slices.Clone(change.proj.Runs) {
+		if run.Status != domain.RunStatusQueued || !covers(run) {
 			continue
 		}
 		decision, err := CommandPolicy{}.DecideQueuedRunCancel(*change.proj, domain.QueuedRunCancelCommand{

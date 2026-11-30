@@ -50,6 +50,11 @@ func printSentResult(out io.Writer, proj domain.ThreadProjection, sent domain.Ru
 
 func printRunResult(out io.Writer, proj domain.ThreadProjection, run domain.Run) {
 	fmt.Fprintf(out, "Run %s status: %s\n", run.ID, run.Status)
+	for _, item := range proj.TurnItems {
+		if item.Type == domain.TurnItemSystemNotice && item.RunID != nil && *item.RunID == run.ID {
+			fmt.Fprintf(out, "Note: %s\n", item.Text)
+		}
+	}
 	if reply := latestAssistantMessage(proj, &run.ID); reply != "" {
 		fmt.Fprintf(out, "\n%s\n", reply)
 	}

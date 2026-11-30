@@ -61,8 +61,8 @@ func (e *Engine) tighteningEffects(
 	before domain.AppThread,
 	proj *domain.ThreadProjection,
 ) []domain.PendingOutboxEffect {
-	active := e.policy.ActiveRun(proj)
-	if active == nil || active.Status == domain.RunStatusWaiting || !domain.TightensPermissions(
+	run := e.workingRun(proj)
+	if run == nil || !domain.TightensPermissions(
 		before.RuntimeMode, proj.Thread.RuntimeMode,
 		before.InteractionMode, proj.Thread.InteractionMode,
 	) {
@@ -72,8 +72,20 @@ func (e *Engine) tighteningEffects(
 		ID:        domain.NewEffectID(),
 		CommandID: cmdID,
 		ThreadID:  proj.Thread.ID,
-		Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderApplyPermissionMode, RunID: &active.ID},
+		Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderApplyPermissionMode, RunID: &run.ID},
 	}}
+}
+
+func (e *Engine) workingRun(proj *domain.ThreadProjection) *domain.Run {
+	if active := e.policy.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
+		return active
+	}
+	for _, sub := range runningNativeSubagents(proj) {
+		if sub.RunID != nil {
+			return findRun(proj, *sub.RunID)
+		}
+	}
+	return nil
 }
 
 func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
@@ -81,8 +93,8 @@ func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain
 	if err != nil || !ok || eff.Request.RunID == nil {
 		return err
 	}
-	active := w.engine.policy.ActiveRun(&proj)
-	if active == nil || active.ID != *eff.Request.RunID || active.Status == domain.RunStatusWaiting {
+	working := w.engine.workingRun(&proj)
+	if working == nil || working.ID != *eff.Request.RunID {
 		return nil
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
@@ -104,12 +116,16 @@ func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain
 }
 
 func permissionNotice(change *threadChange, run domain.Run, outcome permissionOutcome) domain.TurnItem {
-	level, text := "warning", "Tighter permissions apply from the next turn. Interrupt the run to apply them now"
+	target, remedy := "the running turn", "Interrupt the run to apply them now"
+	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+		target, remedy = "the background subagents", "Stop the thread to end them"
+	}
+	level, text := "warning", "Tighter permissions apply from the next turn. "+remedy
 	switch outcome {
 	case permissionApplied:
-		level, text = "info", "Tighter permissions now apply to the running turn"
+		level, text = "info", "Tighter permissions now apply to "+target
 	case permissionFailed:
-		text = "Tighter permissions could not be applied to the running turn. Interrupt the run to apply them now"
+		text = "Tighter permissions could not be applied to " + target + ". " + remedy
 	}
 	return domain.TurnItem{
 		ID:          domain.NewTurnItemID(),

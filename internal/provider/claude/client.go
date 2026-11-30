@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -22,6 +23,7 @@ const (
 	MaxIncomingLineBytes = 16 * 1024 * 1024
 	stderrTailLimit      = 2048
 	probeDefaultTimeout  = 5 * time.Second
+	closeGrace           = 1500 * time.Millisecond
 )
 
 // ClientHooks receives parsed frames and lifecycle notifications from a live Claude CLI process.
@@ -285,8 +287,13 @@ func (c *Client) WriteFrame(v any) error {
 }
 
 // SendUserMessage sends a user prompt NDJSON message to Claude CLI stdin.
-func (c *Client) SendUserMessage(sessionID string, body OutgoingMessageBody) error {
-	return c.WriteFrame(NewUserPromptFrame(sessionID, body))
+func (c *Client) SendUserMessage(sessionID, commandID string, body OutgoingMessageBody) error {
+	return c.WriteFrame(NewUserPromptFrame(sessionID, commandID, body))
+}
+
+func (c *Client) CancelQueuedMessage(ctx context.Context, commandID string) error {
+	_, err := c.SendControlRequest(ctx, ControlRequestBody{Subtype: "cancel_async_message", MessageUUID: commandID})
+	return err
 }
 
 // SendControlRequest sends a control_request and awaits its matching control_response.
@@ -397,15 +404,23 @@ func (c *Client) Close() error {
 	_ = c.stdin.Close()
 	c.writeMu.Unlock()
 
+	if c.exitsWithin(closeGrace) {
+		return nil
+	}
+	if c.cmd.Process.Signal(syscall.SIGTERM) == nil && c.exitsWithin(closeGrace) {
+		return nil
+	}
+	_ = c.cmd.Process.Kill()
+	<-c.doneCh
+	return nil
+}
+
+func (c *Client) exitsWithin(grace time.Duration) bool {
 	select {
 	case <-c.doneCh:
-		return nil
-	case <-time.After(1500 * time.Millisecond):
-		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
-		<-c.doneCh
-		return nil
+		return true
+	case <-time.After(grace):
+		return false
 	}
 }
 

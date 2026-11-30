@@ -2736,7 +2736,7 @@ func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
 	}
 }
 
-func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffectType) {
+func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffectType) (restore func()) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -2748,6 +2748,11 @@ func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffec
 			"' BEGIN DELETE FROM outbox_effects WHERE seq = NEW.seq; END",
 	); err != nil {
 		t.Fatalf("create trigger: %v", err)
+	}
+	return func() {
+		if _, err := db.ExecContext(context.Background(), "DROP TRIGGER lose_effects"); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
 	}
 }
 
@@ -3610,4 +3615,348 @@ func TestScenario8_NativeSubagentsEndWithTheirProviderSession(t *testing.T) {
 	if status, _, _ := subagentStates(n.projection(), lost.ID); status != domain.SubagentStatusInterrupted {
 		t.Fatalf("recovery should end subagents lost with the process, got %s", status)
 	}
+}
+
+func continueAfterBackground(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, sessionID domain.ProviderSessionID) {
+	t.Helper()
+	if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+		Type:              provider.EventContinuationRequested,
+		ThreadID:          threadID,
+		ProviderSessionID: sessionID,
+	}); err != nil {
+		t.Fatalf("request a continuation: %v", err)
+	}
+}
+
+func continuations(proj domain.ThreadProjection) []domain.Run {
+	var runs []domain.Run
+	for _, run := range proj.Runs {
+		if run.IsContinuation() {
+			runs = append(runs, run)
+		}
+	}
+	return runs
+}
+
+func completedRun(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, text string) (domain.RunID, domain.ProviderSessionID) {
+	t.Helper()
+	runID := *h.Send(threadID, text).RunID
+	h.WaitForRun(threadID, runID)
+	proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	return runID, sessionOf(t, proj, runID)
+}
+
+func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	threadID := h.CreateThread("Background").Thread.ID
+	h.Mock.EnqueueScript(
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"started"}},
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"background report"}},
+	)
+	first := startTurn(h, threadID, "watch the build")
+	running := waitForRunningRun(h, threadID, first)
+	session := sessionOf(t, running, first)
+
+	continueAfterBackground(t, h, threadID, session)
+	if during, _, err := h.Engine.GetThreadProjection(context.Background(), threadID); err != nil || len(during.Runs) != 1 {
+		t.Fatalf("a running turn reads its own background results, got %d runs (err=%v)", len(during.Runs), err)
+	}
+	h.Send(threadID, "go on", steer)
+	h.WaitForRun(threadID, first)
+
+	continueAfterBackground(t, h, threadID, session)
+	proj := h.WaitFor(threadID, "the continuation is running", func(p domain.ThreadProjection) bool {
+		runs := continuations(p)
+		return len(runs) == 1 && runs[0].Status == domain.RunStatusRunning && activeAttempt(p, runs[0].ID).ProviderThreadID != ""
+	})
+	continuation := continuations(proj)[0]
+	continueAfterBackground(t, h, threadID, session)
+	h.Send(threadID, "thanks", steer)
+	if run := h.WaitForRun(threadID, continuation.ID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("continuation ended %s", run.Status)
+	}
+
+	proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+	if err != nil || len(proj.Runs) != 2 {
+		t.Fatalf("one wake-up should add exactly one run, got %d (err=%v)", len(proj.Runs), err)
+	}
+	if starts := h.Mock.StartCalls(); len(starts) != 2 || !starts[1].Continuation || starts[1].Message.Text != "" {
+		t.Fatalf("the continuation must reach the provider without a prompt: %+v", starts)
+	}
+	var reported, announced bool
+	for _, message := range proj.Messages {
+		if message.RunID == nil || *message.RunID != continuation.ID {
+			continue
+		}
+		reported = reported || message.Role == domain.MessageRoleAssistant && strings.Contains(message.Text, "background report")
+		announced = announced || message.ID == continuation.UserMessageID && message.Role == domain.MessageRoleSystem
+	}
+	if !reported || !announced {
+		t.Fatalf("the continuation should be announced by xocode and hold the report, reported=%v announced=%v", reported, announced)
+	}
+}
+
+func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
+	t.Run("a held queue stays held", func(t *testing.T) {
+		h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+		threadID := h.CreateThread("Held").Thread.ID
+		h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{TextDeltas: []string{"report"}})
+		first := startTurn(h, threadID, "work")
+		waiting := *h.Send(threadID, "next please", queued).RunID
+		if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
+		}); err != nil {
+			t.Fatalf("InterruptTurn: %v", err)
+		}
+		h.WaitForRun(threadID, first)
+		proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+		if err != nil {
+			t.Fatalf("GetThreadProjection: %v", err)
+		}
+
+		continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
+		proj = h.WaitFor(threadID, "the continuation finishes", func(p domain.ThreadProjection) bool {
+			runs := continuations(p)
+			return len(runs) == 1 && runs[0].Status == domain.RunStatusCompleted
+		})
+		if run := runByID(proj, waiting); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+			t.Fatalf("a continuation must not release the held queue, run is %s held=%v", run.Status, run.QueueHeld)
+		}
+	})
+
+	t.Run("a failed continuation does not hold the queue", func(t *testing.T) {
+		h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+		threadID := h.CreateThread("Failing").Thread.ID
+		h.Mock.EnqueueScript(
+			mock.TurnScript{},
+			mock.TurnScript{WaitForSteer: true, FailWith: &domain.ProviderFailure{Message: "could not read the results"}},
+			mock.TurnScript{TextDeltas: []string{"ran"}},
+		)
+		_, session := completedRun(t, h, threadID, "work")
+		continueAfterBackground(t, h, threadID, session)
+		proj := h.WaitFor(threadID, "the continuation is running", func(p domain.ThreadProjection) bool {
+			runs := continuations(p)
+			return len(runs) == 1 && runs[0].Status == domain.RunStatusRunning && activeAttempt(p, runs[0].ID).ProviderThreadID != ""
+		})
+		waiting := *h.Send(threadID, "next please", queued).RunID
+		h.Send(threadID, "go on", steer)
+		if run := h.WaitForRun(threadID, continuations(proj)[0].ID); run.Status != domain.RunStatusFailed {
+			t.Fatalf("continuation ended %s", run.Status)
+		}
+		if run := h.WaitForRun(threadID, waiting); run.Status != domain.RunStatusCompleted {
+			t.Fatalf("the queued message should still run, ended %s", run.Status)
+		}
+	})
+}
+
+func TestScenario7_AContinuationFollowsTheFinishingTurnAheadOfTheQueue(t *testing.T) {
+	for name, interrupted := range map[string]bool{"queued messages run after it": false, "an interrupt holds the messages but not the report": true} {
+		t.Run(name, func(t *testing.T) {
+			h := NewScenarioHarness(t)
+			restore := loseEffects(t, h, domain.EffectCheckpointCapture)
+			threadID := h.CreateThread("Finishing").Thread.ID
+			first := *h.Send(threadID, "work").RunID
+			proj := h.WaitFor(threadID, "the turn waits for its checkpoint", func(p domain.ThreadProjection) bool {
+				return runByID(p, first).Status == domain.RunStatusWaiting
+			})
+			restore()
+			next := *h.Send(threadID, "next please", queued).RunID
+			continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
+			if interrupted {
+				if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+					BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
+				}); err != nil {
+					t.Fatalf("InterruptTurn: %v", err)
+				}
+			}
+			if _, err := h.Engine.Dispatch(context.Background(), domain.CheckpointCaptureCompleteCommand{
+				BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdCheckpointCaptureComplete},
+				Checkpoint: domain.Checkpoint{
+					ID: domain.NewCheckpointID(), ThreadID: threadID, RunID: &first,
+					Status: domain.CheckpointStatusError, CapturedAt: time.Now().UTC(),
+				},
+			}); err != nil {
+				t.Fatalf("finish the checkpoint: %v", err)
+			}
+
+			proj = h.WaitFor(threadID, "the continuation finishes", func(p domain.ThreadProjection) bool {
+				runs := continuations(p)
+				return len(runs) == 1 && runs[0].Status == domain.RunStatusCompleted
+			})
+			if interrupted {
+				if run := runByID(proj, next); run.Status != domain.RunStatusQueued || !run.QueueHeld {
+					t.Fatalf("the interrupt should hold the queued message, run is %s held=%v", run.Status, run.QueueHeld)
+				}
+				return
+			}
+			h.WaitForRun(threadID, next)
+			if texts := startedTexts(h.Mock); !slices.Equal(texts, []string{"work", "", "next please"}) {
+				t.Fatalf("the report belongs to the turn that finished, so it runs first: %q", texts)
+			}
+		})
+	}
+}
+
+func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) {
+	for name, whileRunning := range map[string]bool{"while it runs": true, "after it finishes": false} {
+		t.Run(name, func(t *testing.T) {
+			h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+			threadID := h.CreateThread("Interrupted").Thread.ID
+			h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForSteer: true})
+			first := startTurn(h, threadID, "work")
+			if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
+			}); err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+			h.WaitForRun(threadID, first)
+			proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+			if err != nil {
+				t.Fatalf("GetThreadProjection: %v", err)
+			}
+			continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
+			proj = h.WaitFor(threadID, "the continuation is running", func(p domain.ThreadProjection) bool {
+				runs := continuations(p)
+				return len(runs) == 1 && runs[0].Status == domain.RunStatusRunning && activeAttempt(p, runs[0].ID).ProviderThreadID != ""
+			})
+			if !whileRunning {
+				h.Send(threadID, "go on", steer)
+				h.WaitForRun(threadID, continuations(proj)[0].ID)
+			}
+
+			report := *h.Send(threadID, "a delegated task finished", queued, func(c *domain.MessageDispatchCommand) {
+				c.CreatedBy = domain.ActorAgent
+			}).RunID
+			proj, _, err = h.Engine.GetThreadProjection(context.Background(), threadID)
+			if run := runByID(proj, report); err != nil || run.Status != domain.RunStatusQueued || !run.QueueHeld {
+				t.Fatalf("only the user resumes an interrupted thread, run is %s held=%v (err=%v)", run.Status, run.QueueHeld, err)
+			}
+		})
+	}
+}
+
+func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T) {
+	for name, end := range map[string]func(*testing.T, *ScenarioHarness, domain.ThreadID, domain.ProviderSessionID){
+		"stopping the thread": func(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, _ domain.ProviderSessionID) {
+			if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadStop},
+			}); err != nil {
+				t.Fatalf("StopThread: %v", err)
+			}
+		},
+		"the session exiting": func(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, session domain.ProviderSessionID) {
+			if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+				Type: provider.EventSessionExited, ThreadID: threadID, ProviderSessionID: session,
+			}); err != nil {
+				t.Fatalf("ingest the exit: %v", err)
+			}
+		},
+		"a crash": func(t *testing.T, h *ScenarioHarness, _ domain.ThreadID, _ domain.ProviderSessionID) {
+			heal := rejectEvents(t, h, "crash", "1 = 1")
+			h.Close()
+			heal()
+			h.Restart()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := NewScenarioHarness(t)
+			loseEffects(t, h, domain.EffectCheckpointCapture)
+			threadID := h.CreateThread("Waiting").Thread.ID
+			first := *h.Send(threadID, "work").RunID
+			proj := h.WaitFor(threadID, "the turn waits for its checkpoint", func(p domain.ThreadProjection) bool {
+				return runByID(p, first).Status == domain.RunStatusWaiting
+			})
+			session := sessionOf(t, proj, first)
+			continueAfterBackground(t, h, threadID, session)
+			continueAfterBackground(t, h, threadID, session)
+			proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+			if runs := continuations(proj); err != nil || len(runs) != 1 || runs[0].Status != domain.RunStatusQueued {
+				t.Fatalf("expected one queued continuation, got %+v (err=%v)", runs, err)
+			}
+
+			end(t, h, threadID, session)
+			proj, _, err = h.Engine.GetThreadProjection(context.Background(), threadID)
+			if runs := continuations(proj); err != nil || runs[0].Status != domain.RunStatusCancelled {
+				t.Fatalf("expected the continuation to be cancelled, got %+v (err=%v)", runs, err)
+			}
+		})
+	}
+}
+
+func TestScenario4_TighteningPermissionsReachesBackgroundSubagents(t *testing.T) {
+	adapter := mock.New(mock.WithInstanceID("live"), mock.WithLivePermissions(nil))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	threadID := h.CreateThread("native subagents", onInstance(adapter), withFullAccess).Thread.ID
+	runID := startTurn(h, threadID, "explore the code")
+	n := nativeSubagentRun{h: h, threadID: threadID, runID: runID, attempt: activeAttempt(waitForRunningRun(h, threadID, runID), runID)}
+	n.start("explore")
+	n.finishTurn()
+
+	setRuntimeMode(h, threadID, domain.RuntimeModeApprovalRequired)
+	h.WaitFor(threadID, "the subagent is held to the tighter permissions", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.TurnItems, func(item domain.TurnItem) bool {
+			return item.Type == domain.TurnItemSystemNotice && strings.Contains(item.Text, "background subagents")
+		})
+	})
+	applied := adapter.AppliedPolicies()
+	if len(applied) != 1 || applied[0].RuntimeMode != domain.RuntimeModeApprovalRequired {
+		t.Fatalf("expected the live session to receive the stricter mode, got %+v", applied)
+	}
+}
+
+func TestScenario3_ArchivingAThreadClosesItsProviderSession(t *testing.T) {
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	threadID := h.CreateThread("Done").Thread.ID
+	_, session := completedRun(t, h, threadID, "work")
+	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID},
+	}); err != nil {
+		t.Fatalf("ArchiveThread: %v", err)
+	}
+	h.WaitFor(threadID, "the session is detached", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderSessions, func(ps domain.ProviderSession) bool {
+			return ps.ID == session && ps.Status == domain.ProviderSessionStopped
+		})
+	})
+}
+
+func TestScenario4_AContinuationRunsUnderTheCurrentPermissions(t *testing.T) {
+	continueAfterTightening := func(t *testing.T, adapter *mock.Adapter) domain.Run {
+		t.Helper()
+		h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+		threadID := h.CreateThread("Background", onInstance(adapter), withFullAccess).Thread.ID
+		_, session := completedRun(t, h, threadID, "watch the build")
+		setRuntimeMode(h, threadID, domain.RuntimeModeApprovalRequired)
+		continueAfterBackground(t, h, threadID, session)
+		proj := h.WaitFor(threadID, "the continuation ends", func(p domain.ThreadProjection) bool {
+			runs := continuations(p)
+			return len(runs) == 1 && domain.IsRunTerminal(runs[0].Status)
+		})
+		return continuations(proj)[0]
+	}
+
+	t.Run("a live session is tightened first", func(t *testing.T) {
+		adapter := mock.New(mock.WithInstanceID("live"), mock.WithLivePermissions(nil))
+		if run := continueAfterTightening(t, adapter); run.Status != domain.RunStatusCompleted {
+			t.Fatalf("continuation ended %s", run.Status)
+		}
+		applied := adapter.AppliedPolicies()
+		if len(applied) != 1 || applied[0].RuntimeMode != domain.RuntimeModeApprovalRequired {
+			t.Fatalf("expected the stricter mode before continuing, got %+v", applied)
+		}
+	})
+
+	t.Run("a session that cannot be tightened is not continued", func(t *testing.T) {
+		adapter := mock.New(mock.WithInstanceID("fixed"))
+		if run := continueAfterTightening(t, adapter); run.Status != domain.RunStatusFailed {
+			t.Fatalf("continuation ended %s under looser permissions", run.Status)
+		}
+		if starts := adapter.StartCalls(); len(starts) != 1 {
+			t.Fatalf("the provider must not be resumed, got %d turn starts", len(starts))
+		}
+	})
 }

@@ -59,6 +59,7 @@ type TurnScript struct {
 	SimulateExitCode *int
 	DropPromptOnFail bool
 	DropSession      bool
+	BackgroundWork   bool
 }
 
 // RecordedResponse captures a runtime-request response received by a mock session.
@@ -1259,6 +1260,43 @@ func (s *Session) runTurn(
 			TokenUsage:        &uEmit,
 			Timestamp:         doneAt,
 		})
+	}
+
+	background := domain.Subagent{
+		ID:        domain.NewNodeID(),
+		RunID:     &runID,
+		Title:     "background work",
+		Status:    domain.SubagentStatusRunning,
+		StartedAt: &doneAt,
+	}
+	reportBackground := func() {
+		reported := background
+		s.emit(provider.ProviderEvent{
+			Type:              provider.EventSubagentUpdated,
+			Driver:            s.adapter.driver,
+			ProviderSessionID: s.providerSession.ID,
+			ThreadID:          input.ThreadID,
+			RunID:             &runID,
+			ProviderThreadID:  &ptID,
+			Subagent:          &reported,
+			Timestamp:         doneAt,
+		})
+	}
+	if script.BackgroundWork {
+		reportBackground()
+		defer func() {
+			s.emit(provider.ProviderEvent{
+				Type:              provider.EventContinuationRequested,
+				Driver:            s.adapter.driver,
+				ProviderSessionID: s.providerSession.ID,
+				ThreadID:          input.ThreadID,
+				ProviderThreadID:  &ptID,
+				Timestamp:         doneAt,
+			})
+			background.Status = domain.SubagentStatusCompleted
+			background.CompletedAt = &doneAt
+			reportBackground()
+		}()
 	}
 
 	ptDone.Status = domain.ProviderTurnCompleted

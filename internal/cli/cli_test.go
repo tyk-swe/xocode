@@ -1598,3 +1598,27 @@ func TestTheBridgeRefusesToRunWithoutItsServer(t *testing.T) {
 		t.Fatalf("running the bridge by hand should explain what it needs, got %v", err)
 	}
 }
+
+func TestAWaitingCommandCoversBackgroundWorkAndItsContinuation(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "background")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+		mock.TurnScript{BackgroundWork: true, TextDeltas: []string{"Started the build."}},
+		mock.TurnScript{DelayPerStep: 50 * time.Millisecond, TextDeltas: []string{"The build passed."}},
+	))}
+
+	stdout, stderr, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "build it", "--project", repoDir, "--provider", "mock", "--model", "mock-1")
+	if err != nil {
+		t.Fatalf("thread start: %v\n%s", err, stderr)
+	}
+	for _, want := range []string{"Started the build.", "Note: Continuing after background work finished", "The build passed."} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("the command should report %q, got:\n%s", want, stdout)
+		}
+	}
+	if left := unsettledEffects(t, homeDir); left != 0 {
+		t.Fatalf("the command left %d effects unfinished", left)
+	}
+}

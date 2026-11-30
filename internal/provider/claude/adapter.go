@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -29,6 +30,7 @@ type Config struct {
 	FlushInterval    time.Duration
 	IncludePartials  *bool
 	InterruptTimeout time.Duration
+	WakeGrace        time.Duration
 }
 
 // Adapter implements provider.ProviderAdapter for the Claude Code CLI over NDJSON stdio.
@@ -52,6 +54,9 @@ func NewAdapter(cfg Config) *Adapter {
 	}
 	if cfg.InterruptTimeout <= 0 {
 		cfg.InterruptTimeout = 10 * time.Second
+	}
+	if cfg.WakeGrace <= 0 {
+		cfg.WakeGrace = 2 * time.Second
 	}
 	return &Adapter{cfg: cfg}
 }
@@ -231,6 +236,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
 		tasks:         make(map[string]*nativeTask),
+		noticedShells: make(map[string]struct{}),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
 			Driver:             domain.DriverClaude,
@@ -332,6 +338,9 @@ type activeTurnState struct {
 	usageLimited     bool
 	rateLimitResetAt *time.Time
 	finalText        string
+	promptCommand    string
+	commands         map[string]bool
+	deferredResult   *ResultMessage
 }
 
 func (t *activeTurnState) markStarted() {
@@ -486,6 +495,13 @@ type Session struct {
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
 	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
 	tasks          map[string]*nativeTask
+	lastInput      provider.StartTurnInput
+	reportsCommand bool
+	idleInit       bool
+	wake           *bufferedWake
+	reportTimer    *time.Timer
+	shells         []string
+	noticedShells  map[string]struct{}
 	attached       map[string]struct{}
 	tools          *provider.ToolServer
 	toolConfig     string
@@ -498,6 +514,7 @@ type Session struct {
 	eventsMu     sync.RWMutex
 	eventsClosed bool
 	settleMu     sync.Mutex
+	frameMu      sync.Mutex
 	closeOnce    sync.Once
 	exitNotified atomic.Bool
 }
@@ -703,6 +720,9 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
+	if input.Continuation {
+		return s.continueTurn(input)
+	}
 	parsedOpts := parseClaudeOptions(input.ModelSelection.Options)
 	promptText := input.Message.Text
 	if IsUltrathinkEffort(parsedOpts.effort) {
@@ -759,53 +779,31 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
+	commandID := uuid.NewString()
+	s.frameMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.frameMu.Unlock()
 		return provider.ErrSessionStopped
 	}
-	now := time.Now().UTC()
-	turnID := domain.NewProviderTurnID()
-	turn := &activeTurnState{
-		input:          input,
-		providerTurnID: turnID,
-		startedAt:      now,
-		turnStartedCh:  make(chan struct{}),
-		streamBlocks:   make(map[int]*activeStreamBlock),
-		openTools:      make(map[string]*activeToolState),
-	}
-	s.activeTurn = turn
-	s.turnsByID[turnID] = turn
+	turn := s.beginTurnLocked(input)
+	turn.promptCommand = commandID
+	turn.commands[commandID] = false
 	nativeSessionID := s.nativeSessID
 	if nativeSessionID == "" && input.ProviderThread.NativeThreadRef != nil {
 		nativeSessionID = input.ProviderThread.NativeThreadRef.NativeID
 	}
+	wake := s.takeWakeLocked()
 	s.mu.Unlock()
 
-	// Emit turn.started so the orchestrator tracks the ProviderTurnID.
-	runID := input.RunID
-	ptID := input.ProviderThread.ID
-	attemptID := input.AttemptID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnStarted,
-		ThreadID:         input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		ProviderTurn: &domain.ProviderTurn{
-			ID:               turnID,
-			ProviderThreadID: ptID,
-			NodeID:           input.RootNodeID,
-			RunAttemptID:     &attemptID,
-			Ordinal:          input.ProviderTurnOrdinal,
-			Status:           domain.ProviderTurnRunning,
-			Model:            requestedModel,
-			StartedAt:        &now,
-		},
-	})
-
+	s.emitTurnStarted(turn, requestedModel)
 	s.allowReadingOf(input.Message.Attachments)
-	if err := client.SendUserMessage(nativeSessionID, prompt); err != nil {
+	s.replay(wake)
+	s.frameMu.Unlock()
+	s.releaseReports()
+
+	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
 		s.activeTurn = nil
@@ -820,6 +818,48 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 
 	return nil
+}
+
+func (s *Session) beginTurnLocked(input provider.StartTurnInput) *activeTurnState {
+	turn := &activeTurnState{
+		input:          input,
+		providerTurnID: domain.NewProviderTurnID(),
+		startedAt:      time.Now().UTC(),
+		turnStartedCh:  make(chan struct{}),
+		streamBlocks:   make(map[int]*activeStreamBlock),
+		openTools:      make(map[string]*activeToolState),
+		commands:       make(map[string]bool),
+	}
+	s.activeTurn = turn
+	s.turnsByID[turn.providerTurnID] = turn
+	s.lastInput = input
+	return turn
+}
+
+func (s *Session) emitTurnStarted(turn *activeTurnState, model string) {
+	input := turn.input
+	runID := input.RunID
+	ptID := input.ProviderThread.ID
+	attemptID := input.AttemptID
+	turnID := turn.providerTurnID
+	startedAt := turn.startedAt
+	s.emit(provider.ProviderEvent{
+		Type:             provider.EventTurnStarted,
+		ThreadID:         input.ThreadID,
+		RunID:            &runID,
+		ProviderThreadID: &ptID,
+		ProviderTurnID:   &turnID,
+		ProviderTurn: &domain.ProviderTurn{
+			ID:               turnID,
+			ProviderThreadID: ptID,
+			NodeID:           input.RootNodeID,
+			RunAttemptID:     &attemptID,
+			Ordinal:          input.ProviderTurnOrdinal,
+			Status:           domain.ProviderTurnRunning,
+			Model:            model,
+			StartedAt:        &startedAt,
+		},
+	})
 }
 
 func (s *Session) applySelection(ctx context.Context, client *Client, model string, settings map[string]any) error {
@@ -858,16 +898,21 @@ func promptContext(notes []provider.AppContextNote) []string {
 }
 
 func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) error {
+	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, nil)
+	commandID := uuid.NewString()
 	s.mu.Lock()
 	client := s.client
 	turn := s.activeTurn
 	nativeSessionID := s.nativeSessID
+	attended := client != nil && s.attendedLocked()
+	if attended && err == nil {
+		turn.commands[commandID] = false
+	}
 	s.mu.Unlock()
 
-	if client == nil || turn == nil || turn.settled.Load() {
+	if !attended {
 		return provider.ErrSteerDeclined
 	}
-	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, nil)
 	if err != nil {
 		return &provider.AdapterError{
 			Driver:  domain.DriverClaude,
@@ -877,7 +922,10 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 		}
 	}
 	s.allowReadingOf(input.Message.Attachments)
-	if err := client.SendUserMessage(nativeSessionID, prompt); err != nil {
+	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
+		s.mu.Lock()
+		delete(turn.commands, commandID)
+		s.mu.Unlock()
 		return &provider.AdapterError{
 			Driver:  domain.DriverClaude,
 			Class:   domain.FailureClassTransportError,
@@ -936,6 +984,9 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 		return provider.ErrInterruptTimeout
 	}
 
+	for _, commandID := range s.queuedCommands(turn) {
+		_ = client.CancelQueuedMessage(interruptCtx, commandID)
+	}
 	return s.interrupt(interruptCtx, client)
 }
 
@@ -1205,10 +1256,31 @@ func (s *Session) handleFrame(frame *Frame) {
 	if frame == nil {
 		return
 	}
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
 	if frame.SessionID != "" {
 		s.recordNativeSessionID(frame.SessionID)
 	}
 
+	switch {
+	case frame.Task != nil:
+		s.handleTask(frame.Task)
+	case frame.Command != nil:
+		s.handleCommand(*frame.Command)
+	case frame.Background != nil:
+		s.trackShells(frame.Background)
+	default:
+		s.route(frame)
+	}
+}
+
+func (s *Session) route(frame *Frame) {
+	if !s.holdFrame(frame) {
+		s.deliver(frame)
+	}
+}
+
+func (s *Session) deliver(frame *Frame) {
 	switch {
 	case frame.SystemInit != nil:
 		s.handleSystemInit(frame.SystemInit)
@@ -1222,8 +1294,6 @@ func (s *Session) handleFrame(frame *Frame) {
 		s.handleRateLimitEvent(frame.RateLimitEvent)
 	case frame.Result != nil:
 		s.handleResultMessage(frame.Result)
-	case frame.Task != nil:
-		s.handleTask(frame.Task)
 	}
 }
 
@@ -1500,11 +1570,12 @@ func (s *Session) handleRateLimitEvent(ev *RateLimitEventMessage) {
 func (s *Session) handleResultMessage(res *ResultMessage) {
 	s.mu.Lock()
 	turn := s.activeTurn
-	if turn == nil || !turn.settled.CompareAndSwap(false, true) {
+	if turn == nil || !s.settlesLocked(turn, res) || !turn.settled.CompareAndSwap(false, true) {
 		s.mu.Unlock()
 		return
 	}
 	s.activeTurn = nil
+	s.idleInit = false
 	usageLimited := turn.usageLimited
 	rateLimitResetAt := turn.rateLimitResetAt
 	finalUsage := turn.currentUsage
@@ -1553,7 +1624,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	var toolStatus domain.TurnItemStatus
 	var domFailure *domain.ProviderFailure
 
-	if turn.interruptReq.Load() && failureInfo == nil {
+	if turn.interruptReq.Load() && (failureInfo == nil || strings.HasPrefix(res.TerminalReason, "aborted")) {
 		termStatus = domain.RunStatusInterrupted
 		turnStatus = domain.ProviderTurnInterrupted
 		toolStatus = domain.TurnItemStatusInterrupted
@@ -1581,6 +1652,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 
 	// Settle any still-open tool calls and pending runtime requests on terminal path.
 	s.settleOpenTools(turn, toolStatus)
+	s.noticeShells(turn)
 	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
 		return !s.outlivesTurnLocked(pr)
 	})
@@ -1618,6 +1690,10 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	}
 	if req.Request.Subtype != "can_use_tool" {
 		_ = s.client.RespondControlError(req.RequestID, fmt.Sprintf("unsupported control_request subtype: %s", req.Request.Subtype))
+		return
+	}
+
+	if s.holdRequest(req) {
 		return
 	}
 
@@ -2325,7 +2401,9 @@ func (s *Session) handleProcessExit(exitErr error) {
 }
 
 func (s *Session) settleOnExit(exitErr error, intentionalClose bool) {
+	s.releaseReports()
 	s.mu.Lock()
+	s.wake, s.idleInit, s.shells = nil, false, nil
 	turn := s.activeTurn
 	if turn != nil && turn.settled.CompareAndSwap(false, true) {
 		s.activeTurn = nil

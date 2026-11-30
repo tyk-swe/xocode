@@ -17,10 +17,14 @@ func queueIsHeld(proj *domain.ThreadProjection) bool {
 	if slices.ContainsFunc(proj.Runs, isHeld) {
 		return true
 	}
-	if active := (CommandPolicy{}).ActiveRun(proj); active != nil {
+	if active := (CommandPolicy{}).ActiveRun(proj); active != nil &&
+		(!active.IsContinuation() || interruptRequested(proj, active.ID)) {
 		return interruptRequested(proj, active.ID)
 	}
 	for _, run := range slices.Backward(proj.Runs) {
+		if run.IsContinuation() && run.Status != domain.RunStatusInterrupted {
+			continue
+		}
 		switch run.Status {
 		case domain.RunStatusQueued, domain.RunStatusCancelled, domain.RunStatusRolledBack:
 			continue
@@ -46,7 +50,7 @@ func releaseQueue(change *threadChange) error {
 
 func setQueueHeld(change *threadChange, held bool) error {
 	for _, run := range slices.Clone(change.proj.Runs) {
-		if !isQueued(run) || run.QueueHeld == held {
+		if !isQueued(run) || run.QueueHeld == held || run.IsContinuation() {
 			continue
 		}
 		run.QueueHeld = held

@@ -11,7 +11,7 @@
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
   - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
   - **Steering by Restart**: A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
-  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages, and an archived thread accepts no new work until you unarchive it.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -49,6 +49,7 @@
   - The parent is told once when a task finishes, and continues from there. Interrupting or stopping the parent stops its tasks, tighter parent permissions reach them, and deleting the parent deletes their threads. Forks are kept. Rollback waits until the tasks have finished.
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
   - Subagents that Claude Code and Codex start themselves appear in the transcript and the subagents dialog with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
+  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when xocode exits normally.
   - Resumable YAML workflows (`.xocode/workflows/*.yaml` and `~/.xocode/workflows/*.yaml`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build

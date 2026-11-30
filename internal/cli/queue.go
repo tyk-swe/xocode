@@ -35,16 +35,8 @@ type queuedEntry struct {
 	Text      string           `json:"text"`
 }
 
-func queuedRuns(proj domain.ThreadProjection) []domain.Run {
-	queued := slices.DeleteFunc(slices.Clone(proj.Runs), func(run domain.Run) bool {
-		return run.Status != domain.RunStatusQueued
-	})
-	slices.SortFunc(queued, domain.CompareQueueOrder)
-	return queued
-}
-
 func queuedEntries(proj domain.ThreadProjection) []queuedEntry {
-	runs := queuedRuns(proj)
+	runs := proj.QueuedPrompts()
 	entries := make([]queuedEntry, len(runs))
 	for i, run := range runs {
 		entries[i] = queuedEntry{RunID: run.ID, MessageID: run.UserMessageID, Held: run.QueueHeld}
@@ -242,7 +234,7 @@ func (s *rootState) runQueued(
 	if err != nil {
 		return errors.Join(drainErr, err)
 	}
-	wanted := slices.DeleteFunc(queuedRuns(before), func(run domain.Run) bool { return !selected(run) })
+	wanted := slices.DeleteFunc(before.QueuedPrompts(), func(run domain.Run) bool { return !selected(run) })
 	ran := make([]domain.Run, 0, len(wanted))
 	failures := make([]error, 0, len(wanted))
 	for _, queued := range wanted {

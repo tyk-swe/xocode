@@ -152,6 +152,9 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		}
 	}
 
+	if err := cancelQueuedRuns(change, domain.NewCommandID(), domain.Run.IsContinuation); err != nil {
+		return summary, err
+	}
 	if err := holdQueue(change); err != nil {
 		return summary, err
 	}

@@ -149,6 +149,26 @@ type Frame struct {
 	ControlRequest  *ControlRequestMessage  `json:"-"`
 	ControlResponse *ControlResponseMessage `json:"-"`
 	Task            *TaskMessage            `json:"-"`
+	Command         *CommandLifecycle       `json:"-"`
+	Background      *BackgroundTasksMessage `json:"-"`
+}
+
+type CommandLifecycle struct {
+	CommandUUID string `json:"command_uuid"`
+	State       string `json:"state"`
+}
+
+type BackgroundTasksMessage struct {
+	Tasks []BackgroundTask `json:"tasks"`
+}
+
+type BackgroundTask struct {
+	TaskID   string `json:"task_id"`
+	TaskType string `json:"task_type"`
+}
+
+type ResultOrigin struct {
+	Kind string `json:"kind"`
 }
 
 type TaskMessage struct {
@@ -407,6 +427,8 @@ type ResultMessage struct {
 	Usage          *Usage   `json:"usage,omitempty"`
 	TerminalReason string   `json:"terminal_reason,omitempty"`
 	APIErrorStatus *int     `json:"api_error_status,omitempty"`
+
+	Origin *ResultOrigin `json:"origin,omitempty"`
 }
 
 // RateLimitInfo describes a Claude rate-limit window or rejection.
@@ -435,6 +457,7 @@ type ControlRequestBody struct {
 	DecisionReason        string          `json:"decision_reason,omitempty"`
 	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
+	MessageUUID           string          `json:"message_uuid,omitempty"`
 	Title                 string          `json:"title,omitempty"`
 	Description           string          `json:"description,omitempty"`
 	Mode                  string          `json:"mode,omitempty"`
@@ -495,6 +518,7 @@ type AskUserQuestionOption struct {
 // OutgoingUserMessage is the NDJSON frame sent to Claude CLI stdin to start or steer a turn.
 type OutgoingUserMessage struct {
 	Type            string              `json:"type"`
+	UUID            string              `json:"uuid,omitempty"`
 	SessionID       string              `json:"session_id,omitempty"`
 	ParentToolUseID *string             `json:"parent_tool_use_id"`
 	Message         OutgoingMessageBody `json:"message"`
@@ -543,9 +567,10 @@ func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
 }
 
 // NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
-func NewUserPromptFrame(sessionID string, body OutgoingMessageBody) OutgoingUserMessage {
+func NewUserPromptFrame(sessionID, commandID string, body OutgoingMessageBody) OutgoingUserMessage {
 	return OutgoingUserMessage{
 		Type:            "user",
+		UUID:            commandID,
 		SessionID:       sessionID,
 		ParentToolUseID: nil,
 		Message:         body,
@@ -620,7 +645,19 @@ func ParseFrame(line []byte) (*Frame, error) {
 				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
 			}
 			frame.Task = &msg
+		case "background_tasks_changed":
+			var msg BackgroundTasksMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
+			}
+			frame.Background = &msg
 		}
+	case "command_lifecycle":
+		var msg CommandLifecycle
+		if err := json.Unmarshal(line, &msg); err != nil {
+			return nil, fmt.Errorf("decode command_lifecycle: %w", err)
+		}
+		frame.Command = &msg
 	case "stream_event":
 		var msg StreamEventMessage
 		if err := json.Unmarshal(line, &msg); err != nil {

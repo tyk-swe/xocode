@@ -209,6 +209,7 @@ type StartTurnInput struct {
 	RuntimePolicy       RuntimePolicy         `json:"runtimePolicy"`
 	AppContext          []AppContextNote      `json:"appContext,omitempty"`
 	Resume              bool                  `json:"resume,omitempty"`
+	Continuation        bool                  `json:"continuation,omitempty"`
 }
 
 // SteerTurnInput steers an active provider turn mid-flight.
@@ -276,23 +277,24 @@ type ThreadSnapshot struct {
 type ProviderEventType string
 
 const (
-	EventSessionUpdated       ProviderEventType = "provider_session.updated"
-	EventThreadUpdated        ProviderEventType = "provider_thread.updated"
-	EventTurnStarted          ProviderEventType = "turn.started"
-	EventTurnUpdated          ProviderEventType = "provider_turn.updated"
-	EventTurnTerminal         ProviderEventType = "turn.terminal"
-	EventMessageUpdated       ProviderEventType = "message.updated"
-	EventTextDelta            ProviderEventType = "text.delta"
-	EventReasoningDelta       ProviderEventType = "reasoning.delta"
-	EventTurnItemUpdated      ProviderEventType = "turn_item.updated"
-	EventCommandOutputDelta   ProviderEventType = "command_output.delta"
-	EventRuntimeRequestUpdate ProviderEventType = "runtime_request.updated"
-	EventPlanUpdated          ProviderEventType = "plan.updated"
-	EventSubagentUpdated      ProviderEventType = "subagent.updated"
-	EventNodeUpdated          ProviderEventType = "node.updated"
-	EventSteerUpdated         ProviderEventType = "steer.updated"
-	EventTokenUsageUpdated    ProviderEventType = "token_usage.updated"
-	EventSessionExited        ProviderEventType = "session.exited"
+	EventSessionUpdated        ProviderEventType = "provider_session.updated"
+	EventThreadUpdated         ProviderEventType = "provider_thread.updated"
+	EventTurnStarted           ProviderEventType = "turn.started"
+	EventTurnUpdated           ProviderEventType = "provider_turn.updated"
+	EventTurnTerminal          ProviderEventType = "turn.terminal"
+	EventMessageUpdated        ProviderEventType = "message.updated"
+	EventTextDelta             ProviderEventType = "text.delta"
+	EventReasoningDelta        ProviderEventType = "reasoning.delta"
+	EventTurnItemUpdated       ProviderEventType = "turn_item.updated"
+	EventCommandOutputDelta    ProviderEventType = "command_output.delta"
+	EventRuntimeRequestUpdate  ProviderEventType = "runtime_request.updated"
+	EventPlanUpdated           ProviderEventType = "plan.updated"
+	EventSubagentUpdated       ProviderEventType = "subagent.updated"
+	EventNodeUpdated           ProviderEventType = "node.updated"
+	EventSteerUpdated          ProviderEventType = "steer.updated"
+	EventTokenUsageUpdated     ProviderEventType = "token_usage.updated"
+	EventSessionExited         ProviderEventType = "session.exited"
+	EventContinuationRequested ProviderEventType = "continuation.requested"
 )
 
 // TurnTerminalDisposition indicates whether the provider thread remains reusable after turn end.

@@ -10,11 +10,13 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -715,6 +717,125 @@ func TestHelperProcess(t *testing.T) {
 				"task_id": "agent1", "status": "completed",
 				"summary": fmt.Sprintf("agent report: %v %v", answers["cli_req_early"], answers["cli_req_late"]),
 			})
+		}
+		for readFrame() != nil {
+		}
+
+	case "lingering":
+		if readFrame() == nil {
+			return
+		}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGTERM)
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_lingering"})
+		select {
+		case <-signals:
+			_ = os.WriteFile(os.Getenv("XOCODE_FAKE_GATE"), nil, 0o600)
+		case <-time.After(30 * time.Second):
+		}
+
+	case "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming":
+		prompt := readFrame()
+		if prompt == nil {
+			return
+		}
+		system := func(subtype string, fields map[string]any) {
+			frame := map[string]any{"type": "system", "subtype": subtype, "session_id": "sess_wake"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		say := func(id, text string) {
+			writeLine(map[string]any{
+				"type": "assistant", "session_id": "sess_wake",
+				"message": map[string]any{"id": id, "role": "assistant", "content": []map[string]any{{"type": "text", "text": text}}},
+			})
+		}
+		lifecycle := func(command any, state string) {
+			if mode == "wake_absorbed_unreported" {
+				return
+			}
+			writeLine(map[string]any{"type": "command_lifecycle", "session_id": "sess_wake", "command_uuid": command, "state": state})
+		}
+		result := func(fields map[string]any) {
+			frame := map[string]any{"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_wake"}
+			maps.Copy(frame, fields)
+			writeLine(frame)
+		}
+		fromTask := map[string]any{"origin": map[string]any{"kind": "task-notification"}}
+		aborted := map[string]any{"subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming"}
+		acknowledge := func(control map[string]any) map[string]any {
+			writeLine(map[string]any{
+				"type":     "control_response",
+				"response": map[string]any{"subtype": "success", "request_id": control["request_id"], "response": map[string]any{}},
+			})
+			request, _ := control["request"].(map[string]any)
+			return request
+		}
+		switch mode {
+		case "interrupt_queued":
+			lifecycle(prompt["uuid"], "queued")
+			if acknowledge(readFrame())["message_uuid"] != prompt["uuid"] {
+				lifecycle(prompt["uuid"], "started")
+				system("init", nil)
+				say("msg_prompt", "ran anyway")
+				result(nil)
+				break
+			}
+			lifecycle(prompt["uuid"], "cancelled")
+			acknowledge(readFrame())
+		case "interrupt_streaming":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			acknowledge(readFrame())
+			result(aborted)
+		case "late_steer":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			say("msg_prompt", "first answer")
+			steer := readFrame()
+			lifecycle(steer["uuid"], "queued")
+			result(nil)
+			lifecycle(prompt["uuid"], "completed")
+			lifecycle(steer["uuid"], "started")
+			system("init", nil)
+			say("msg_steer", "steered answer")
+			result(nil)
+		default:
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			system("task_started", map[string]any{"task_id": "agent1", "task_type": "local_agent", "description": "Explore"})
+			system("background_tasks_changed", map[string]any{"tasks": []map[string]any{{"task_id": "shell1", "task_type": "local_bash"}}})
+			result(nil)
+			lifecycle(prompt["uuid"], "completed")
+			system("task_notification", map[string]any{"task_id": "agent1", "status": "completed", "summary": "agent report"})
+			system("init", nil)
+			say("msg_first", "first wake")
+			if strings.HasPrefix(mode, "wake_absorbed") {
+				next := readFrame()
+				result(fromTask)
+				lifecycle(next["uuid"], "started")
+				system("init", nil)
+				say("msg_answer", "user answer")
+				result(nil)
+				break
+			}
+			result(fromTask)
+			system("init", nil)
+			say("msg_second", "second wake")
+			writeLine(map[string]any{
+				"type": "control_request", "request_id": "cli_req_wake",
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_wake",
+					"input": map[string]any{"command": "ls"},
+				},
+			})
+			if gate := os.Getenv("XOCODE_FAKE_GATE"); gate != "" {
+				_ = os.WriteFile(gate, nil, 0o600)
+			}
+			body, _ := readFrame()["response"].(map[string]any)
+			inner, _ := body["response"].(map[string]any)
+			say("msg_allowed", fmt.Sprintf("answered: %v", inner["behavior"]))
+			result(fromTask)
 		}
 		for readFrame() != nil {
 		}
@@ -2690,5 +2811,210 @@ func TestInterruptingAnIdleSessionStopsItsBackgroundAgents(t *testing.T) {
 			t.Fatalf("the interrupted agent should be cancelled without a report: %+v", ev.Subagent)
 		}
 		reports++
+	}
+}
+
+type claudeTurn struct {
+	status   domain.RunStatus
+	text     string
+	notices  []string
+	asked    []domain.RuntimeRequestID
+	subagent []domain.SubagentStatus
+}
+
+func followTurn(t *testing.T, sess provider.SessionHandle, runID domain.RunID, answer bool) claudeTurn {
+	t.Helper()
+	turn := claudeTurn{}
+	texts := map[domain.TurnItemID]string{}
+	var order []domain.TurnItemID
+	for turn.status == "" {
+		ev := nextEvent(t, sess)
+		if ev.Type == provider.EventContinuationRequested {
+			t.Fatalf("a continuation was requested while run %s was still being followed", runID)
+		}
+		if ev.Subagent != nil {
+			turn.subagent = append(turn.subagent, ev.Subagent.Status)
+		}
+		if item := ev.TurnItem; item != nil && item.Type == domain.TurnItemAssistantMessage {
+			if *ev.RunID != runID {
+				t.Fatalf("output %q belongs to run %s, want %s", item.Text, *ev.RunID, runID)
+			}
+			if _, seen := texts[item.ID]; !seen {
+				order = append(order, item.ID)
+			}
+			texts[item.ID] = item.Text
+		}
+		if item := ev.TurnItem; item != nil && item.Type == domain.TurnItemSystemNotice {
+			turn.notices = append(turn.notices, item.Text)
+		}
+		if request := ev.RuntimeRequest; request != nil && request.Status == domain.RuntimeRequestPending {
+			turn.asked = append(turn.asked, request.ID)
+			if answer {
+				decision := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: request.ID, Decision: &decision}); err != nil {
+					t.Fatalf("answer %s: %v", request.ID, err)
+				}
+			}
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if *ev.RunID != runID {
+				t.Fatalf("run %s ended while following %s", *ev.RunID, runID)
+			}
+			turn.status = ev.TerminalStatus
+		}
+	}
+	for _, id := range order {
+		turn.text += "[" + texts[id] + "]"
+	}
+	return turn
+}
+
+func awaitContinuationRequest(t *testing.T, sess provider.SessionHandle) {
+	t.Helper()
+	for {
+		ev := nextEvent(t, sess)
+		if ev.Type == provider.EventContinuationRequested {
+			return
+		}
+		if ev.Subagent != nil && !ev.Subagent.IsRunning() {
+			t.Fatalf("a finished background agent must stay running until its wake-up is announced: %+v", ev.Subagent)
+		}
+		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemAssistantMessage {
+			t.Fatalf("wake-up output was delivered without a turn: %q", ev.TurnItem.Text)
+		}
+	}
+}
+
+func nextRun(input provider.StartTurnInput, text string, continuation bool) provider.StartTurnInput {
+	next := input
+	next.RunID = domain.NewRunID()
+	next.AttemptID = domain.NewRunAttemptID()
+	next.Message.MessageID = domain.NewMessageID()
+	next.Message.Text = text
+	next.Continuation = continuation
+	return next
+}
+
+func TestEachBackgroundWakeUpIsReplayedIntoItsOwnTurn(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "written")
+	sess, input := startBackgroundAgentTurn(t, "wake", "XOCODE_FAKE_GATE="+gate)
+	prompted := followTurn(t, sess, input.RunID, false)
+	if prompted.status != domain.RunStatusCompleted || prompted.text != "" || len(prompted.notices) != 1 {
+		t.Fatalf("the prompted turn should end alone with one notice about its background command: %+v", prompted)
+	}
+	awaitContinuationRequest(t, sess)
+	for range 1000 {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	first := nextRun(input, "", true)
+	if err := sess.StartTurn(context.Background(), first); err != nil {
+		t.Fatalf("start the first continuation: %v", err)
+	}
+	var woke claudeTurn
+	var requestedAgain bool
+	for woke.status == "" || !requestedAgain {
+		ev := nextEvent(t, sess)
+		switch {
+		case ev.Type == provider.EventContinuationRequested:
+			requestedAgain = true
+		case ev.Type == provider.EventTurnTerminal && *ev.RunID == first.RunID:
+			woke.status = ev.TerminalStatus
+		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemAssistantMessage:
+			if *ev.RunID != first.RunID || ev.TurnItem.Text != "first wake" {
+				t.Fatalf("the first continuation holds only its own wake-up, got %q for %s", ev.TurnItem.Text, *ev.RunID)
+			}
+		case ev.RuntimeRequest != nil:
+			t.Fatalf("the second wake-up must wait for its own turn: %+v", ev.RuntimeRequest)
+		}
+	}
+
+	second := nextRun(input, "", true)
+	if err := sess.StartTurn(context.Background(), second); err != nil {
+		t.Fatalf("start the second continuation: %v", err)
+	}
+	last := followTurn(t, sess, second.RunID, true)
+	if last.status != domain.RunStatusCompleted || len(last.asked) != 1 ||
+		last.text != "[second wake][answered: allow]" || len(last.notices) != 0 {
+		t.Fatalf("the second continuation should ask for approval and finish: %+v", last)
+	}
+}
+
+func TestAUserPromptTakesOverAWakeUpWithoutEndingOnItsResult(t *testing.T) {
+	for _, mode := range []string{"wake_absorbed", "wake_absorbed_unreported"} {
+		t.Run(mode, func(t *testing.T) {
+			sess, input := startBackgroundAgentTurn(t, mode)
+			followTurn(t, sess, input.RunID, false)
+			awaitContinuationRequest(t, sess)
+
+			prompted := nextRun(input, "and now?", false)
+			if err := sess.StartTurn(context.Background(), prompted); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			turn := followTurn(t, sess, prompted.RunID, false)
+			if turn.status != domain.RunStatusCompleted || turn.text != "[first wake][user answer]" {
+				t.Fatalf("the user turn should absorb the wake-up and end with its own answer: %+v", turn)
+			}
+
+			late := nextRun(input, "", true)
+			if err := sess.StartTurn(context.Background(), late); err != nil {
+				t.Fatalf("start the superseded continuation: %v", err)
+			}
+			if empty := followTurn(t, sess, late.RunID, false); empty.status != domain.RunStatusCompleted || empty.text != "" {
+				t.Fatalf("a continuation with nothing left should just complete: %+v", empty)
+			}
+		})
+	}
+}
+
+func TestASteerAnsweredAfterThePromptStaysInTheTurn(t *testing.T) {
+	sess, input := startBackgroundAgentTurn(t, "late_steer")
+	steer := provider.SteerTurnInput{ThreadID: input.ThreadID, RunID: input.RunID, Message: provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "also this"}}
+	if err := sess.SteerTurn(context.Background(), steer); err != nil {
+		t.Fatalf("SteerTurn: %v", err)
+	}
+	turn := followTurn(t, sess, input.RunID, false)
+	if turn.status != domain.RunStatusCompleted || turn.text != "[first answer][steered answer]" {
+		t.Fatalf("the steered answer was lost: %+v", turn)
+	}
+}
+
+func TestClosingASessionLetsClaudeStopItsBackgroundCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows has no polite termination signal")
+	}
+	stopped := filepath.Join(t.TempDir(), "stopped")
+	sess, input := startBackgroundAgentTurn(t, "lingering", "XOCODE_FAKE_GATE="+stopped)
+	followTurn(t, sess, input.RunID, false)
+
+	if err := sess.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(stopped); err != nil {
+		t.Fatalf("Claude was killed before it could stop its commands: %v", err)
+	}
+}
+
+func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
+	for _, mode := range []string{"interrupt_queued", "interrupt_streaming"} {
+		t.Run(mode, func(t *testing.T) {
+			sess, input := startBackgroundAgentTurn(t, mode)
+			for nextEvent(t, sess).Type != provider.EventTurnStarted {
+			}
+			interrupted := make(chan error, 1)
+			go func() {
+				interrupted <- sess.InterruptTurn(context.Background(), provider.InterruptTurnInput{ProviderThread: input.ProviderThread})
+			}()
+			if turn := followTurn(t, sess, input.RunID, false); turn.status != domain.RunStatusInterrupted || turn.text != "" {
+				t.Fatalf("an interrupted prompt must not still be answered: %+v", turn)
+			}
+			if err := <-interrupted; err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+		})
 	}
 }

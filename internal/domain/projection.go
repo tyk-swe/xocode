@@ -179,8 +179,16 @@ func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 	return latest, found
 }
 
+func (p ThreadProjection) QueuedPrompts() []Run {
+	queued := slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
+		return run.Status != RunStatusQueued || run.IsContinuation()
+	})
+	slices.SortFunc(queued, CompareQueueOrder)
+	return queued
+}
+
 func (p ThreadProjection) reportsTaskResult(run Run) bool {
-	return slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
+	return run.IsContinuation() || slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
 		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
 	})
 }

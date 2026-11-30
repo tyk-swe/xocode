@@ -327,6 +327,10 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		return nil
 	}
 
+	if run.IsContinuation() {
+		return w.continueRun(ctx, proj, *run)
+	}
+
 	restarted := eff.Request.Type == domain.EffectProviderTurnRestart
 	promptID := run.UserMessageID
 	if restarted {

@@ -3,6 +3,8 @@ package claude
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -12,8 +14,9 @@ import (
 const localAgentTask = "local_agent"
 
 type nativeTask struct {
-	turn     *activeTurnState
-	subagent domain.Subagent
+	turn       *activeTurnState
+	subagent   domain.Subagent
+	unreported bool
 }
 
 type taskAsker struct {
@@ -60,7 +63,7 @@ func (s *Session) outlivesTurnLocked(pending *pendingRequest) bool {
 
 func (s *Session) hasRunningTaskLocked() bool {
 	for _, task := range s.tasks {
-		if task.subagent.IsRunning() {
+		if task.subagent.IsRunning() || task.unreported {
 			return true
 		}
 	}
@@ -141,15 +144,71 @@ func (s *Session) endTask(taskID, nativeStatus, result string) {
 	default:
 		return
 	}
-	s.updateTask(taskID, func(sub *domain.Subagent) {
-		now := time.Now().UTC()
-		sub.Status = status
-		sub.Result = cmp.Or(result, sub.Result)
-		sub.CompletedAt = cmp.Or(sub.CompletedAt, &now)
-	})
+	s.mu.Lock()
+	task, known := s.tasks[taskID]
+	if !known {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now().UTC()
+	task.subagent.Status = status
+	task.subagent.Result = cmp.Or(result, task.subagent.Result)
+	task.subagent.CompletedAt = cmp.Or(task.subagent.CompletedAt, &now)
+	task.subagent.UpdatedAt = now
+	userWaiting := s.attendedLocked() && !s.activeTurn.input.Continuation
+	task.unreported = status != domain.SubagentStatusCancelled && !userWaiting
+	if task.unreported {
+		s.armReportTimerLocked()
+		s.mu.Unlock()
+		return
+	}
+	sub := task.subagent
+	s.mu.Unlock()
+	s.reportEndedTask(taskID, sub)
+}
+
+func (s *Session) reportEndedTask(taskID string, sub domain.Subagent) {
+	s.emitSubagent(sub)
 	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pending *pendingRequest) bool {
 		return pending.taskID == taskID
 	})
+}
+
+func (s *Session) armReportTimerLocked() {
+	if s.reportTimer != nil {
+		s.reportTimer.Stop()
+	}
+	s.reportTimer = time.AfterFunc(s.adapter.cfg.WakeGrace, s.reportOverdueTasks)
+}
+
+func (s *Session) reportOverdueTasks() {
+	s.mu.Lock()
+	if s.attendedLocked() && s.activeTurn.input.Continuation {
+		s.armReportTimerLocked()
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.releaseReports()
+}
+
+func (s *Session) releaseReports() {
+	s.mu.Lock()
+	if s.reportTimer != nil {
+		s.reportTimer.Stop()
+		s.reportTimer = nil
+	}
+	ended := make(map[string]domain.Subagent)
+	for taskID, task := range s.tasks {
+		if task.unreported {
+			task.unreported = false
+			ended[taskID] = task.subagent
+		}
+	}
+	s.mu.Unlock()
+	for _, taskID := range slices.Sorted(maps.Keys(ended)) {
+		s.reportEndedTask(taskID, ended[taskID])
+	}
 }
 
 func (s *Session) updateTask(taskID string, apply func(*domain.Subagent)) {
@@ -161,9 +220,11 @@ func (s *Session) updateTask(taskID string, apply func(*domain.Subagent)) {
 	}
 	apply(&task.subagent)
 	task.subagent.UpdatedAt = time.Now().UTC()
-	sub := task.subagent
+	sub, unreported := task.subagent, task.unreported
 	s.mu.Unlock()
-	s.emitSubagent(sub)
+	if !unreported {
+		s.emitSubagent(sub)
+	}
 }
 
 func (s *Session) emitSubagent(sub domain.Subagent) {

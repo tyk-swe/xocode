@@ -313,6 +313,7 @@ type Run struct {
 	RestartContinuationOfRunID *RunID             `json:"restartContinuationOfRunId,omitempty"`
 	ManualContinuationOfRunID  *RunID             `json:"manualContinuationOfRunId,omitempty"`
 	DelegatedTaskID            *NodeID            `json:"delegatedTaskId,omitempty"`
+	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
@@ -737,6 +738,10 @@ type Subagent struct {
 
 func (s Subagent) IsRunning() bool {
 	return s.Status == SubagentStatusPending || s.Status == SubagentStatusRunning || s.Status == SubagentStatusWaiting
+}
+
+func (r Run) IsContinuation() bool {
+	return r.ContinuesSessionID != nil
 }
 
 func (s Subagent) IsRunningTask() bool {
