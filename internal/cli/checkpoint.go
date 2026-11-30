@@ -120,11 +120,7 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fromOrd := cp.OrdinalWithinScope - 1
-				if fullFlag || fromOrd < 0 {
-					fromOrd = 0
-				}
-				res, err = a.Engine().DiffCheckpoint(ctx, tid, fromOrd, cp.OrdinalWithinScope, diffOpts...)
+				res, err = a.Engine().DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
 				if err != nil {
 					return err
 				}

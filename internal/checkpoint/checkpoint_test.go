@@ -465,6 +465,10 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 	writeTestFile(t, filepath.Join(repo, ".gitignore"), "*.log\nignored_dir/\n*.tmp\n")
 	writeTestFile(t, filepath.Join(repo, "newly_hidden.tmp"), "should be cleaned once .gitignore restored\n")
 	writeTestFile(t, filepath.Join(repo, "turn2_new.txt"), "new in turn 2\n")
+	writeTestFile(t, filepath.Join(repo, "staged.txt"), "staged addition\n")
+	runTestGit(t, repo, "add", "README.md", "staged.txt")
+	writeTestFile(t, filepath.Join(repo, "README.md"), "unstaged edit\n")
+	stagedBefore := runTestGit(t, repo, "diff", "--cached", "--binary")
 	cp2, err := store.CaptureTurn(ctx, repo, "rb-thread", 2)
 	if err != nil {
 		t.Fatalf("CaptureTurn(2): %v", err)
@@ -474,7 +478,7 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 	if err := store.RestoreRef(ctx, repo, "refs/xocode/checkpoints/rb-thread/99"); !errors.Is(err, ErrCheckpointNotFound) {
 		t.Fatalf("RestoreRef missing err = %v, want ErrCheckpointNotFound", err)
 	}
-	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "turn 2 edit\n" {
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "unstaged edit\n" {
 		t.Fatalf("failed restore mutated README.md: %q", got)
 	}
 
@@ -491,7 +495,7 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 		t.Fatalf("keep_untracked.txt = %q, want baseline untracked", got)
 	}
 	// Post-checkpoint untracked files (including newly_hidden.tmp exposed when .gitignore reverted) must be gone.
-	for _, gone := range []string{"sub/turn1_new.txt", "turn2_new.txt", "newly_hidden.tmp"} {
+	for _, gone := range []string{"sub/turn1_new.txt", "turn2_new.txt", "newly_hidden.tmp", "staged.txt"} {
 		if _, err := os.Stat(filepath.Join(repo, gone)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be deleted after restore, stat err = %v", gone, err)
 		}
@@ -500,10 +504,8 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 	if got := readTestFile(t, filepath.Join(repo, "keep.log")); got != "ignored must survive\n" {
 		t.Fatalf("ignored keep.log lost or changed: %q", got)
 	}
-	// keep_untracked.txt must be untracked (not left staged in index).
-	status := runTestGit(t, repo, "status", "--porcelain=v1", "-uall")
-	if strings.TrimSpace(status) != "?? keep_untracked.txt" {
-		t.Fatalf("unexpected git status after restore:\n%s", status)
+	if stagedAfter := runTestGit(t, repo, "diff", "--cached", "--binary"); stagedAfter != stagedBefore {
+		t.Fatalf("staged diff changed after restore:\nbefore:\n%s\nafter:\n%s", stagedBefore, stagedAfter)
 	}
 
 	// Hidden refs must still exist after RestoreRef.

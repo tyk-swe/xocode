@@ -2,9 +2,13 @@ package checkpoint
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 )
 
 // RestoreOption configures RestoreRef.
@@ -68,111 +72,81 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 		return fmt.Errorf("%w: %s", ErrCheckpointNotFound, targetRef)
 	}
 
-	headOID, headExists, err := resolveHeadCommit(ctx, workspaceDir, timeout)
+	tmpDir, err := os.MkdirTemp("", "xocode-checkpoint-index-*")
 	if err != nil {
+		return fmt.Errorf("checkpoint restore: create temp index dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	indexPath := filepath.Join(tmpDir, "index")
+	if err := copyRestoreIndex(ctx, workspaceDir, indexPath, timeout); err != nil {
 		return err
 	}
 
 	scope := append([]string{"."}, normalizeExcludePathspecs(cfg.excludePaths)...)
+	env := map[string]string{"GIT_INDEX_FILE": indexPath, "LC_ALL": "C"}
 
-	// Determine whether the current index or target snapshot tree contains any files in scope.
-	// git restore rejects a pathspec when neither the index nor the source tree has matching entries.
-	lsArgs := append([]string{"ls-files", "--cached", "--with-tree=" + commitOID, "-z", "--"}, scope...)
-	lsRes, err := runGit(ctx, gitExecOptions{
-		op:      "restore.ls-files",
-		dir:     workspaceDir,
-		args:    lsArgs,
-		timeout: timeout,
-	})
+	run := func(op string, args []string) (*gitExecResult, error) {
+		return runGit(ctx, gitExecOptions{
+			op:      op,
+			dir:     workspaceDir,
+			args:    slices.Concat(scratchIndexConfigFlags, args, scope),
+			env:     env,
+			timeout: timeout,
+		})
+	}
+
+	files, err := run("restore.ls-files", []string{"ls-files", "--cached", "--with-tree=" + commitOID, "-z", "--"})
 	if err != nil {
 		return err
 	}
-
-	// Also check if the current index has entries that need to be removed when target tree is empty.
-	indexRes, err := runGit(ctx, gitExecOptions{
-		op:      "restore.ls-index",
-		dir:     workspaceDir,
-		args:    append([]string{"ls-files", "--cached", "-z", "--"}, scope...),
-		timeout: timeout,
-	})
-	if err != nil {
-		return err
+	if len(files.stdout) > 0 {
+		if _, err := run("restore.checkout", []string{"restore", "--source", commitOID, "--worktree", "--staged", "--ignore-skip-worktree-bits", "--"}); err != nil {
+			return err
+		}
 	}
 
-	resetIndex := func() error {
+	for range 4 {
 		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
 			return fmt.Errorf("checkpoint restore: recreate workspace dir: %w", err)
 		}
-		if headExists {
-			args := append([]string{"reset", "--quiet", headOID, "--"}, scope...)
-			_, err := runGit(ctx, gitExecOptions{
-				op:      "restore.reset-index",
-				dir:     workspaceDir,
-				args:    args,
-				timeout: timeout,
-			})
+		result, err := run("restore.clean", []string{"clean", "-fd", "--"})
+		if err != nil {
 			return err
 		}
-		// Unborn repository (no HEAD commit): unstage everything without deleting restored files.
-		args := append([]string{"rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--"}, scope...)
-		_, err := runGit(ctx, gitExecOptions{
-			op:      "restore.clear-unborn-index",
-			dir:     workspaceDir,
-			args:    args,
-			timeout: timeout,
-		})
-		return err
-	}
-
-	// Step 1: Restore both worktree and index from the checkpoint commit.
-	// Staging restored files temporarily prevents `git clean -fd` from deleting files
-	// that were untracked at checkpoint time.
-	if len(lsRes.stdout) > 0 || len(indexRes.stdout) > 0 {
-		restoreArgs := []string{"restore", "--source", commitOID, "--worktree", "--staged", "--ignore-skip-worktree-bits", "--"}
-		restoreArgs = append(restoreArgs, scope...)
-		if _, err := runGit(ctx, gitExecOptions{
-			op:      "restore.checkout",
-			dir:     workspaceDir,
-			args:    restoreArgs,
-			timeout: timeout,
-		}); err != nil {
-			return err
+		if !hasRemovingLine(string(result.stdout)) {
+			return nil
 		}
 	}
-
 	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
-		return fmt.Errorf("checkpoint restore: ensure workspace dir: %w", err)
+		return fmt.Errorf("checkpoint restore: recreate workspace dir: %w", err)
 	}
+	return nil
+}
 
-	// Step 2: Remove untracked files/directories created after the checkpoint.
-	// Multi-pass loop handles the case where restoring or deleting a .gitignore exposes
-	// previously ignored files that were not present at checkpoint time.
-	cleanArgs := append([]string{"clean", "-fd", "--"}, scope...)
-	cleanEnv := map[string]string{"LC_ALL": "C"}
-	for pass := 0; pass < 4; pass++ {
-		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
-			_ = resetIndex()
-			return fmt.Errorf("checkpoint restore: recreate workspace dir: %w", err)
-		}
-		cleanRes, cleanErr := runGit(ctx, gitExecOptions{
-			op:      "restore.clean",
-			dir:     workspaceDir,
-			args:    cleanArgs,
-			env:     cleanEnv,
-			timeout: timeout,
-		})
-		if cleanErr != nil {
-			_ = resetIndex()
-			return cleanErr
-		}
-		if !hasRemovingLine(string(cleanRes.stdout)) {
-			break
-		}
+func copyRestoreIndex(ctx context.Context, workspaceDir, dest string, timeout time.Duration) error {
+	result, err := runGit(ctx, gitExecOptions{
+		op:      "restore.index-path",
+		dir:     workspaceDir,
+		args:    []string{"rev-parse", "--absolute-git-dir"},
+		timeout: timeout,
+	})
+	if err != nil {
+		return err
 	}
+	source := filepath.Join(strings.TrimSuffix(string(result.stdout), "\n"), "index")
 
-	// Step 3: Reset index back to HEAD (or empty index on unborn repos) so files that
-	// were untracked at checkpoint time return to untracked status with their content intact.
-	return resetIndex()
+	data, err := os.ReadFile(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checkpoint restore: read Git index: %w", err)
+	}
+	if err := os.WriteFile(dest, data, 0o600); err != nil {
+		return fmt.Errorf("checkpoint restore: copy Git index: %w", err)
+	}
+	return nil
 }
 
 func hasRemovingLine(stdout string) bool {

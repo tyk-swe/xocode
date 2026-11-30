@@ -115,7 +115,7 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 	}
 
 	// Inspect diff between baseline (0) and turn 1.
-	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, 0, 1)
+	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, *finalRun.CheckpointID, false)
 	if err != nil {
 		t.Fatalf("DiffCheckpoint: %v", err)
 	}
@@ -597,6 +597,27 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	}
 	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
 		t.Fatalf("expected refs [0, 1] after pruning ordinal 2, got %+v", refs)
+	}
+
+	h.WriteFile("app.txt", "version 3\n")
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 3 ok"}})
+	nextRun := h.WaitForRun(tid, *h.Send(tid, "Make a change after rollback").RunID)
+	if nextRun.CheckpointID == nil {
+		t.Fatal("expected a checkpoint for the turn after rollback")
+	}
+	turnDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, false)
+	if err != nil {
+		t.Fatalf("diff after rollback: %v", err)
+	}
+	if !strings.Contains(turnDiff.Patch, "-version 1\n+version 3\n") {
+		t.Fatalf("turn diff did not use the surviving checkpoint:\n%s", turnDiff.Patch)
+	}
+	fullDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, true)
+	if err != nil {
+		t.Fatalf("full diff after rollback: %v", err)
+	}
+	if !strings.Contains(fullDiff.Patch, "-version 0\n+version 3\n") {
+		t.Fatalf("full diff did not use the baseline:\n%s", fullDiff.Patch)
 	}
 }
 

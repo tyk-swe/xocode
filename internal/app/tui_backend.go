@@ -430,26 +430,7 @@ func (b *TUIBackend) ListCheckpoints(ctx context.Context, threadID domain.Thread
 }
 
 func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
-	proj, err := b.GetThread(ctx, threadID)
-	if err != nil {
-		return nil, err
-	}
-	var target *domain.Checkpoint
-	for i := range proj.Checkpoints {
-		if proj.Checkpoints[i].ID == checkpointID {
-			cp := proj.Checkpoints[i]
-			target = &cp
-			break
-		}
-	}
-	if target == nil {
-		return nil, fmt.Errorf("%w: %s", orchestrator.ErrCheckpointNotFound, checkpointID)
-	}
-	fromOrd := target.OrdinalWithinScope - 1
-	if fromOrd < 0 {
-		fromOrd = 0
-	}
-	return b.app.engine.DiffCheckpoint(ctx, threadID, fromOrd, target.OrdinalWithinScope)
+	return b.app.engine.DiffCheckpoint(ctx, threadID, checkpointID, false)
 }
 
 func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error) {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -74,8 +75,8 @@ func (s *WorkflowStore) GetRun(ctx context.Context, runID domain.WorkflowRunID) 
 		}
 		return domain.WorkflowRun{}, false, fmt.Errorf("workflow store get run (%s): %w", runID, err)
 	}
-	var run domain.WorkflowRun
-	if err := json.Unmarshal([]byte(raw), &run); err != nil {
+	run, err := decodeWorkflowRun(raw)
+	if err != nil {
 		return domain.WorkflowRun{}, false, fmt.Errorf("workflow store unmarshal run: %w", err)
 	}
 	return run, true, nil
@@ -118,8 +119,8 @@ func (s *WorkflowStore) ListRuns(ctx context.Context, filter WorkflowRunFilter) 
 		if err := rows.Scan(&raw); err != nil {
 			return nil, fmt.Errorf("workflow store scan run: %w", err)
 		}
-		var run domain.WorkflowRun
-		if err := json.Unmarshal([]byte(raw), &run); err != nil {
+		run, err := decodeWorkflowRun(raw)
+		if err != nil {
 			return nil, fmt.Errorf("workflow store unmarshal run: %w", err)
 		}
 		out = append(out, run)
@@ -128,6 +129,26 @@ func (s *WorkflowStore) ListRuns(ctx context.Context, filter WorkflowRunFilter) 
 		return nil, err
 	}
 	return out, nil
+}
+
+func decodeWorkflowRun(raw string) (domain.WorkflowRun, error) {
+	var run domain.WorkflowRun
+	payload := struct {
+		*domain.WorkflowRun
+		Inputs json.RawMessage `json:"inputs"`
+	}{WorkflowRun: &run}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return domain.WorkflowRun{}, err
+	}
+	if len(payload.Inputs) == 0 {
+		return run, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload.Inputs))
+	decoder.UseNumber()
+	if err := decoder.Decode(&run.Inputs); err != nil {
+		return domain.WorkflowRun{}, err
+	}
+	return run, nil
 }
 
 // UpsertStep persists or updates a WorkflowStep checkpoint.

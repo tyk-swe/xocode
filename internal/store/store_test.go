@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -420,7 +421,8 @@ func TestConcurrentFirstOpensAllSucceed(t *testing.T) {
 }
 
 func TestOpenWaitsForAWriterOnANewDatabase(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*busyTimeout)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 	other, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -432,7 +434,11 @@ func TestOpenWaitsForAWriterOnANewDatabase(t *testing.T) {
 		t.Fatalf("Conn: %v", err)
 	}
 	t.Cleanup(func() { _ = writer.Close() })
-	for _, statement := range []string{"BEGIN IMMEDIATE", "CREATE TABLE unrelated (id INTEGER)"} {
+	for _, statement := range []string{
+		fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()),
+		"BEGIN IMMEDIATE",
+		"CREATE TABLE unrelated (id INTEGER)",
+	} {
 		if _, err := writer.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
 		}
