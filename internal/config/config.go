@@ -27,6 +27,24 @@ func ValidFollowUpBehavior(v string) bool {
 	return v == FollowUpBehaviorSteer || v == FollowUpBehaviorQueue
 }
 
+func builtinDriverForID(id domain.ProviderInstanceID) (domain.ProviderDriverKind, bool) {
+	switch domain.ProviderDriverKind(id) {
+	case domain.DriverClaude,
+		domain.DriverCodex,
+		domain.DriverAntigravity,
+		domain.DriverGrok,
+		domain.DriverFx,
+		domain.DriverKiro,
+		domain.DriverACPRegistry,
+		domain.DriverOpenCode,
+		domain.DriverPi,
+		domain.DriverMuse:
+		return domain.ProviderDriverKind(id), true
+	default:
+		return "", false
+	}
+}
+
 // ProviderInstanceConfig configures one registered provider instance (built-in or custom ACP).
 type ProviderInstanceConfig struct {
 	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
@@ -212,6 +230,8 @@ func LoadFromDir(homeDir string) (Config, error) {
 			// Default built-in driver when editing a built-in provider section.
 			if base, ok := cfg.Providers[id]; ok {
 				inst.Driver = base.Driver
+			} else if inferred, ok := builtinDriverForID(id); ok {
+				inst.Driver = inferred
 			} else {
 				return Config{}, fmt.Errorf("provider %q missing required driver field", id)
 			}

@@ -737,6 +737,18 @@ func (w *EffectWorker) handleApplyModelSelection(ctx context.Context, eff domain
 	// If provider does not support switching models inside a live session, detach so the next turn opens cleanly.
 	if !adapter.Capabilities().Sessions.SupportsModelSwitchInSession {
 		_ = w.engine.sessions.DetachThread(ctx, eff.ThreadID)
+		return nil
+	}
+	if handle, live := w.engine.sessions.GetByThread(eff.ThreadID); live {
+		if applier, ok := handle.(provider.ModelApplier); ok {
+			sel := proj.Thread.ModelSelection
+			if eff.Request.ModelSelection != nil {
+				sel = *eff.Request.ModelSelection
+			}
+			if err := applier.ApplyModelSelection(ctx, sel); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

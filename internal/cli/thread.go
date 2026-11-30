@@ -181,7 +181,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
-	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, antigravity, grok, fx, kiro, acp-registry, opencode, pi, muse, or custom ACP ID)")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")

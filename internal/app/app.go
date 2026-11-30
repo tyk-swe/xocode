@@ -22,8 +22,16 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
+	"github.com/tyk-swe/xocode/internal/provider/acpregistry"
+	"github.com/tyk-swe/xocode/internal/provider/antigravity"
 	"github.com/tyk-swe/xocode/internal/provider/claude"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
+	"github.com/tyk-swe/xocode/internal/provider/fx"
+	"github.com/tyk-swe/xocode/internal/provider/grok"
+	"github.com/tyk-swe/xocode/internal/provider/kiro"
+	"github.com/tyk-swe/xocode/internal/provider/muse"
+	"github.com/tyk-swe/xocode/internal/provider/opencode"
+	"github.com/tyk-swe/xocode/internal/provider/pi"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -867,6 +875,9 @@ func cloneConfig(cfg config.Config) config.Config {
 			if len(p.Args) > 0 {
 				pCopy.Args = append([]string(nil), p.Args...)
 			}
+			if len(p.ExtraArgs) > 0 {
+				pCopy.ExtraArgs = append([]string(nil), p.ExtraArgs...)
+			}
 			if len(p.Models) > 0 {
 				pCopy.Models = append([]string(nil), p.Models...)
 			}
@@ -876,6 +887,9 @@ func cloneConfig(cfg config.Config) config.Config {
 					envCopy[k] = v
 				}
 				pCopy.Env = envCopy
+			}
+			if len(p.Options) > 0 {
+				pCopy.Options = cloneOptionsMap(p.Options)
 			}
 			providers[id] = pCopy
 		}
@@ -898,14 +912,22 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 		if !p.IsEnabled() {
 			continue
 		}
+		if p.StateDir == "" && cfg.HomeDir != "" {
+			p.StateDir = cfg.HomeDir
+		}
+		bin := cmp.Or(strings.TrimSpace(p.BinaryPath), strings.TrimSpace(p.Command))
+		combinedArgs := make([]string, 0, len(p.Args)+len(p.ExtraArgs))
+		combinedArgs = append(combinedArgs, p.Args...)
+		combinedArgs = append(combinedArgs, p.ExtraArgs...)
+
 		var adapter provider.ProviderAdapter
 		switch p.Driver {
 		case domain.DriverClaude:
 			adapter = claude.NewAdapter(claude.Config{
 				InstanceID:   id,
 				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    append([]string(nil), p.Args...),
+				Binary:       bin,
+				ExtraArgs:    combinedArgs,
 				Env:          envMapToSlice(p.Env),
 				DefaultModel: p.DefaultModel,
 				Models:       append([]string(nil), p.Models...),
@@ -914,14 +936,47 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 			adapter = codex.NewAdapter(codex.Config{
 				InstanceID:   id,
 				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    append([]string(nil), p.Args...),
+				Binary:       bin,
+				ExtraArgs:    combinedArgs,
 				Env:          envMapToSlice(p.Env),
 				DefaultModel: p.DefaultModel,
 				Models:       append([]string(nil), p.Models...),
 			})
 		case domain.DriverACP:
 			adapter = acp.NewAdapterFromConfig(id, p)
+		case domain.DriverAntigravity:
+			adapter = antigravity.NewAdapterFromConfig(id, p)
+		case domain.DriverGrok:
+			adapter = grok.NewAdapterFromConfig(id, p)
+		case domain.DriverFx:
+			adapter = fx.NewAdapterFromConfig(id, p)
+		case domain.DriverKiro:
+			adapter = kiro.NewAdapterFromConfig(id, p)
+		case domain.DriverACPRegistry:
+			adapter = acpregistry.NewAdapterFromConfig(id, p)
+		case domain.DriverOpenCode:
+			adapter = opencode.NewAdapterFromConfig(id, p)
+		case domain.DriverPi:
+			adapter = pi.NewAdapter(pi.Config{
+				InstanceID:   id,
+				DisplayName:  p.DisplayName,
+				Binary:       bin,
+				Args:         combinedArgs,
+				Env:          envMapToSlice(p.Env),
+				DefaultModel: p.DefaultModel,
+				Models:       append([]string(nil), p.Models...),
+				CacheDir:     filepath.Join(p.StateDir, "providers", "pi"),
+			})
+		case domain.DriverMuse:
+			adapter = muse.NewAdapter(muse.Config{
+				InstanceID:   id,
+				DisplayName:  p.DisplayName,
+				Binary:       bin,
+				Args:         combinedArgs,
+				Env:          envMapToSlice(p.Env),
+				DefaultModel: p.DefaultModel,
+				Models:       append([]string(nil), p.Models...),
+			})
 		default:
 			return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 		}

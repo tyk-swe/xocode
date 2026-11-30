@@ -126,8 +126,9 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 		Use:   "xocode [path]",
 		Short: "Single-binary Go CLI & TUI coding-agent orchestrator",
 		Long: `xocode is an embedded Orchestrator V2 coding-agent CLI and TUI supporting
-Claude Code, Codex, and custom ACP agents with hidden-ref Git checkpoints,
-worktrees, approvals, steering, forking, subagents, and durable workflows.`,
+Claude Code, Codex, Antigravity, Grok, Fx, Kiro, ACP Registry, OpenCode, Pi,
+Muse Code, and custom ACP agents with hidden-ref Git checkpoints, worktrees,
+approvals, steering, forking, subagents, and durable workflows.`,
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,

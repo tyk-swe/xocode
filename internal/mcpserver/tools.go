@@ -179,7 +179,7 @@ func describeProvider(probe provider.ProbeResult, search string) (providerOption
 
 type delegateTarget struct {
 	ProviderInstanceID string         `json:"providerInstanceId,omitempty" jsonschema:"provider instance listed by orchestrator_capabilities"`
-	DriverKind         string         `json:"driverKind,omitempty" jsonschema:"claude, codex or acp, used when no instance is named"`
+	DriverKind         string         `json:"driverKind,omitempty" jsonschema:"claude, codex, antigravity, grok, fx, kiro, acp-registry, opencode, pi, muse, or acp, used when no instance is named"`
 	Model              string         `json:"model,omitempty"`
 	Options            map[string]any `json:"options,omitempty" jsonschema:"model options such as reasoning effort"`
 }
