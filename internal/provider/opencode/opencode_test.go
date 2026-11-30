@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -207,13 +208,26 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":{"id":"ses_v2_1","location":{"directory":"/tmp"}}}`))
 
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_v2_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"id":"ses_v2_1","location":{"directory":"/tmp"}}}`))
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/session/ses_v2_1":
+			http.Error(w, "session permission update rejected", http.StatusForbidden)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_v2_1/model":
 			var body struct {
 				Model map[string]string `json:"model"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
-				body.Model["id"] != "agent-model" || body.Model["providerID"] != "test" {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model["providerID"] != "test" {
 				t.Errorf("unexpected model switch: %+v, err=%v", body.Model, err)
+			}
+			if body.Model["id"] == "missing-model" {
+				http.Error(w, "requested model is unavailable", http.StatusUnprocessableEntity)
+				return
+			}
+			if body.Model["id"] != "agent-model" {
+				t.Errorf("unexpected model switch: %+v", body.Model)
 			}
 			w.WriteHeader(http.StatusOK)
 
@@ -243,6 +257,11 @@ func TestOpenCodeV2LifecycleAndControls(t *testing.T) {
 				Delivery string `json:"delivery"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.Contains(body.Text, "try unavailable model") {
+				t.Error("submitted prompt after model selection failed")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if !strings.Contains(body.Text, attachment.Path) {
 				t.Errorf("prompt lost the attached file: %q", body.Text)
 			}
@@ -386,6 +405,30 @@ sleep 30
 	})
 	if err != nil {
 		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	_, resumeErr := handle.ResumeThread(ctx, provider.ResumeThreadInput{
+		ThreadID:       threadID,
+		ProviderThread: pt,
+		RuntimePolicy:  &provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: "/tmp"},
+	})
+	var permissionErr *HTTPError
+	if !errors.As(resumeErr, &permissionErr) || permissionErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("ResumeThread should return the permission update failure, got %v", resumeErr)
+	}
+
+	modelErr := handle.StartTurn(ctx, provider.StartTurnInput{
+		ThreadID:       threadID,
+		RunID:          domain.NewRunID(),
+		AttemptID:      domain.NewRunAttemptID(),
+		ProviderThread: pt,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "try unavailable model"},
+		ModelSelection: domain.ModelSelection{Model: "test/missing-model"},
+		RuntimePolicy:  provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: "/tmp"},
+	})
+	var rejectedModel *HTTPError
+	if !errors.As(modelErr, &rejectedModel) || rejectedModel.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("StartTurn should return the model switch failure, got %v", modelErr)
 	}
 
 	turnAttempt := domain.NewRunAttemptID()

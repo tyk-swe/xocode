@@ -1145,6 +1145,14 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 			Err:     provider.ErrRollbackUnsupported,
 		}
 	}
+	if input.Target.Type != "thread_start" {
+		return provider.ThreadSnapshot{}, &provider.AdapterError{
+			Driver:  s.Driver(),
+			Class:   domain.FailureClassValidationError,
+			Message: "ACP can only reset the conversation to thread start",
+			Err:     provider.ErrRollbackUnsupported,
+		}
+	}
 	if err := s.ensureOpen(); err != nil {
 		return provider.ThreadSnapshot{}, err
 	}

@@ -557,7 +557,10 @@ func TestFlavorSteersWithPromptAndRollbackByFreshSession(t *testing.T) {
 	})
 
 	// Rollback must be rejected while a turn is active.
-	if _, err := sessHandle.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrThreadInUse) {
+	if _, err := sessHandle.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread: pt,
+		Target:         provider.RollbackTarget{Type: "thread_start"},
+	}); !errors.Is(err, provider.ErrThreadInUse) {
 		t.Fatalf("expected ErrThreadInUse during active turn rollback, got %v", err)
 	}
 
@@ -590,9 +593,40 @@ func TestFlavorSteersWithPromptAndRollbackByFreshSession(t *testing.T) {
 		t.Fatalf("expected accumulated usage 30 tokens across steered prompts, got %d", totalTokens)
 	}
 
-	// Now that the turn is idle, rollback-by-fresh-session must succeed with a brand new native session ID.
+	if _, err := sessHandle.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread: pt,
+		Target:         provider.RollbackTarget{Type: "provider_turn", AppRunOrdinal: 1},
+	}); !errors.Is(err, provider.ErrRollbackUnsupported) {
+		t.Fatalf("expected ErrRollbackUnsupported for rollback to a turn, got %v", err)
+	}
+	if err := sessHandle.StartTurn(ctx, provider.StartTurnInput{
+		ThreadID:            threadID,
+		RunID:               domain.NewRunID(),
+		RunOrdinal:          2,
+		ProviderTurnOrdinal: 2,
+		AttemptID:           domain.NewRunAttemptID(),
+		RootNodeID:          domain.NewNodeID(),
+		ProviderThread:      pt,
+		Message:             provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "Continue after rejected rollback"},
+	}); err != nil {
+		t.Fatalf("StartTurn after rejected rollback: %v", err)
+	}
+	collectEventsUntil(t, sessHandle.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type != provider.EventTurnTerminal {
+			return false
+		}
+		if ev.TerminalStatus != domain.RunStatusCompleted || ev.ProviderTurn == nil ||
+			ev.ProviderTurn.NativeThreadRef == nil || ev.ProviderTurn.NativeThreadRef.NativeID != pt.NativeThreadRef.NativeID {
+			t.Fatalf("expected a completed turn in the original session, got %+v", ev)
+		}
+		return true
+	})
+
 	oldNativeID := pt.NativeThreadRef.NativeID
-	snap, err := sessHandle.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt})
+	snap, err := sessHandle.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread: pt,
+		Target:         provider.RollbackTarget{Type: "thread_start"},
+	})
 	if err != nil {
 		t.Fatalf("RollbackThread: %v", err)
 	}

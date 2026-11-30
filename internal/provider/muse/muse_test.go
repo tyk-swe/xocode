@@ -116,11 +116,13 @@ func TestMuseHelperProcess(t *testing.T) {
 
 		// Handle client response to our server requests (approval/request, userInput/request)
 		if method == "" && id != nil {
+			result, ok := frame["result"].(map[string]any)
+			acked := ok && len(result) == 0
 			if fmt.Sprint(id) == "srv-approval-1" {
-				approvalAcked = true
+				approvalAcked = acked
 			}
 			if fmt.Sprint(id) == "srv-input-1" {
-				userInputAcked = true
+				userInputAcked = acked
 			}
 			continue
 		}

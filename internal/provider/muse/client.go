@@ -533,7 +533,7 @@ func (c *MSPClient) handleLine(line []byte) {
 
 	// Incoming server request
 	if hasID && env.Method != "" {
-		go c.handleServerRequest(env.ID, env.Method, env.Params)
+		c.handleServerRequest(env.ID, env.Method, env.Params)
 		return
 	}
 

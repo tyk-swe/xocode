@@ -840,7 +840,9 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	} else {
 		perms = buildPermissionsV2(policy, mcpName)
 	}
-	_ = s.client.UpdateSessionPermissions(ctx, nativeID, cwd, perms)
+	if err := s.client.UpdateSessionPermissions(ctx, nativeID, cwd, perms); err != nil {
+		return domain.ProviderThread{}, fmt.Errorf("update OpenCode session permissions: %w", err)
+	}
 
 	ptID := input.ProviderThread.ID
 	if ptID == "" {
@@ -983,6 +985,11 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		if err := s.client.SwitchAgentV2(ctx, nativeID, agent); err != nil {
 			return err
 		}
+		if model := parseModelSlug(input.ModelSelection.Model, GenerationV2); model != nil {
+			if err := s.client.SwitchModelV2(ctx, nativeID, model); err != nil {
+				return fmt.Errorf("select OpenCode model: %w", err)
+			}
+		}
 	}
 
 	turnID := domain.NewProviderTurnID()
@@ -1069,9 +1076,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		if len(notes) > 0 {
 			_ = s.client.PutSessionInstructions(ctx, nativeID, strings.Join(notes, "\n\n"))
 		}
-	}
-	if m := parseModelSlug(input.ModelSelection.Model, GenerationV2); m != nil {
-		_ = s.client.SwitchModelV2(ctx, nativeID, m)
 	}
 	text, files := buildPrompt(input.Message, nil)
 	promptID := fmt.Sprintf("msg_t3_turn_%s:%s", nativeID, input.AttemptID)
