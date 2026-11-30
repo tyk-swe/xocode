@@ -35,8 +35,12 @@ func TestHelperProcess(t *testing.T) {
 		args = nil
 	}
 
+	fakeVer := os.Getenv("XOCODE_CODEX_FAKE_VERSION")
+	if fakeVer == "" {
+		fakeVer = "0.156.0"
+	}
 	if slices.Contains(args, "--version") {
-		fmt.Println("codex-cli 0.156.0")
+		fmt.Println("codex-cli " + fakeVer)
 		return
 	}
 
@@ -77,7 +81,9 @@ func TestHelperProcess(t *testing.T) {
 	turnSeq := 0
 	threadSandbox := ""
 	loaded := make(map[string]bool)
+	unarchived := make(map[string]bool)
 	var offered []string
+	var lastInitParams json.RawMessage
 
 	for {
 		msg := readMsg()
@@ -106,11 +112,12 @@ func TestHelperProcess(t *testing.T) {
 
 		switch msg.Method {
 		case "initialize":
+			lastInitParams = append([]byte(nil), msg.Params...)
 			sendResult(id, map[string]any{
 				"codexHome":      "/tmp/codex",
 				"platformFamily": "unix",
 				"platformOs":     "linux",
-				"userAgent":      "codex-app-server/0.156.0",
+				"userAgent":      "codex-app-server/" + fakeVer,
 			})
 
 		case "model/list":
@@ -209,9 +216,21 @@ func TestHelperProcess(t *testing.T) {
 				},
 			})
 
+		case "thread/unarchive":
+			var p struct {
+				ThreadID string `json:"threadId"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			unarchived[p.ThreadID] = true
+			sendResult(id, map[string]any{})
+
 		case "thread/fork":
 			var p ThreadForkParams
 			_ = json.Unmarshal(msg.Params, &p)
+			if mode == "fork_archived" && !unarchived[p.ThreadID] {
+				sendError(id, -32600, "session "+p.ThreadID+" is archived")
+				continue
+			}
 			sendResult(id, map[string]any{
 				"thread": map[string]any{
 					"id":  p.ThreadID + "_fork_" + p.LastTurnID,
@@ -822,6 +841,56 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID,
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
+
+			case "inspect_handshake":
+				nowSec := time.Now().Unix()
+				payload, _ := json.Marshal(map[string]any{
+					"initialize": json.RawMessage(lastInitParams),
+					"originator": os.Getenv(CodexOriginatorEnvVar),
+					"codexHome":  os.Getenv("CODEX_HOME"),
+				})
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_hs", "type": "agentMessage", "text": string(payload)},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
+			case "full_access_approvals":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				ask := func(reqID string, params map[string]any) string {
+					send(map[string]any{"jsonrpc": "2.0", "id": reqID, "method": "item/commandExecution/requestApproval", "params": params})
+					reply := readMsg()
+					if reply == nil || !reply.IsResponse() {
+						return "no reply"
+					}
+					var result map[string]any
+					_ = json.Unmarshal(reply.Result, &result)
+					return fmt.Sprint(result["decision"])
+				}
+				plain := ask("srv_plain", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_plain", "command": "rm -rf /tmp/scratch",
+				})
+				network := ask("srv_net", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID, "itemId": "itm_net", "command": "curl https://example.com",
+					"networkApprovalContext": map[string]any{"protocol": "https", "host": "example.com"},
+				})
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_fa", "type": "agentMessage", "text": plain + " " + network},
+				})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
 			}
 		}
 	}
@@ -1126,7 +1195,7 @@ func TestSubagentAndMCPRequestsReachTheUser(t *testing.T) {
 		{"declined", domain.RuntimeModeApprovalRequired, domain.ApprovalDecline, "decline decline cancel",
 			[]domain.RequestKind{domain.RequestKindCommand, domain.RequestKindMCPElicitation}},
 		{"full access", domain.RuntimeModeFullAccess, domain.ApprovalAccept, "accept accept cancel",
-			[]domain.RequestKind{domain.RequestKindCommand}},
+			nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1620,15 +1689,32 @@ func TestCodexPolicyParamsNeverEmitsOnFailure(t *testing.T) {
 
 	for _, pol := range policies {
 		approval, sandbox, reviewer := CodexPolicyParams(pol)
-		if approval == "on-failure" {
-			t.Fatalf("CodexPolicyParams(%+v) emitted rejected approvalPolicy 'on-failure'", pol)
-		}
-		if !validApproval[approval] {
-			t.Fatalf("CodexPolicyParams(%+v) emitted invalid approvalPolicy %q", pol, approval)
+		switch v := approval.(type) {
+		case string:
+			if v == "on-failure" {
+				t.Fatalf("CodexPolicyParams(%+v) emitted rejected approvalPolicy 'on-failure'", pol)
+			}
+			if !validApproval[v] {
+				t.Fatalf("CodexPolicyParams(%+v) emitted invalid approvalPolicy %q", pol, v)
+			}
+		case GranularApprovalPolicy:
+			if !v.Granular.MCPElicitations || v.Granular.RequestPermissions || v.Granular.Rules || v.Granular.SandboxApproval || v.Granular.SkillApproval {
+				t.Fatalf("CodexPolicyParams(%+v) emitted unexpected granular policy %+v", pol, v)
+			}
+		default:
+			t.Fatalf("CodexPolicyParams(%+v) emitted unexpected approvalPolicy type %T", pol, approval)
 		}
 		if sandbox == "" || reviewer == "" {
 			t.Fatalf("CodexPolicyParams(%+v) returned empty sandbox=%q or reviewer=%q", pol, sandbox, reviewer)
 		}
+	}
+
+	fullApproval, fullSandbox, fullReviewer := CodexPolicyParams(provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess})
+	if _, isStr := fullApproval.(string); isStr {
+		t.Fatalf("RuntimeModeFullAccess must use granular approval policy, never string %q", fullApproval)
+	}
+	if fullApproval != FullAccessApprovalPolicy() || fullSandbox != "danger-full-access" || fullReviewer != "user" {
+		t.Fatalf("RuntimeModeFullAccess mismatch: approval=%+v sandbox=%q reviewer=%q", fullApproval, fullSandbox, fullReviewer)
 	}
 
 	approval, sandbox, reviewer := CodexPolicyParams(provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto})
@@ -1802,13 +1888,13 @@ func TestApprovedCommandsCanWriteWithoutTrustingTheProject(t *testing.T) {
 		name          string
 		mode          domain.RuntimeMode
 		interaction   domain.InteractionMode
-		approval      string
+		approval      any
 		threadSandbox string
 		turnSandbox   string
 	}{
 		{"supervised", domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault, "untrusted", "read-only", "workspaceWrite"},
 		{"supervised plan", domain.RuntimeModeApprovalRequired, domain.InteractionModePlan, "untrusted", "read-only", "readOnly"},
-		{"full access", domain.RuntimeModeFullAccess, domain.InteractionModeDefault, "never", "danger-full-access", "dangerFullAccess"},
+		{"full access", domain.RuntimeModeFullAccess, domain.InteractionModeDefault, FullAccessApprovalPolicy(), "danger-full-access", "dangerFullAccess"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1835,9 +1921,11 @@ func TestApprovedCommandsCanWriteWithoutTrustingTheProject(t *testing.T) {
 			if err := json.Unmarshal([]byte(echoed), &sent); err != nil {
 				t.Fatalf("unmarshal turn params (%q): %v", echoed, err)
 			}
+			wantApprovalJSON, _ := json.Marshal(tc.approval)
+			gotApprovalJSON, _ := json.Marshal(sent.ApprovalPolicy)
 			turnPolicy, _ := sent.SandboxPolicy.(map[string]any)
-			if sent.ApprovalPolicy != tc.approval || sent.ThreadSandbox != tc.threadSandbox || turnPolicy["type"] != tc.turnSandbox {
-				t.Fatalf("got approval=%q thread sandbox=%q turn sandbox=%v", sent.ApprovalPolicy, sent.ThreadSandbox, sent.SandboxPolicy)
+			if string(gotApprovalJSON) != string(wantApprovalJSON) || sent.ThreadSandbox != tc.threadSandbox || turnPolicy["type"] != tc.turnSandbox {
+				t.Fatalf("got approval=%s (want %s) thread sandbox=%q turn sandbox=%v", gotApprovalJSON, wantApprovalJSON, sent.ThreadSandbox, sent.SandboxPolicy)
 			}
 		})
 	}
@@ -2147,5 +2235,262 @@ func TestInterruptingAThreadStopsItsChildAgents(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestCodexOriginatorEnvAndHomeExpansion(t *testing.T) {
+	home := "/home/tester"
+	env := BuildCodexEnv(
+		[]string{"PATH=/usr/bin", "CODEX_HOME=~/.codex-alt"},
+		nil,
+		"",
+		home,
+	)
+	got := envSliceToMap(env)
+	if got[CodexOriginatorEnvVar] != CodexClientName {
+		t.Fatalf("%s = %q, want %q", CodexOriginatorEnvVar, got[CodexOriginatorEnvVar], CodexClientName)
+	}
+	if got["CODEX_HOME"] != filepath.Join(home, ".codex-alt") {
+		t.Fatalf("CODEX_HOME = %q, want %q", got["CODEX_HOME"], filepath.Join(home, ".codex-alt"))
+	}
+
+	overridden := BuildCodexEnv(
+		[]string{"PATH=/usr/bin"},
+		[]string{CodexOriginatorEnvVar + "=Custom Origin"},
+		"~/custom-codex",
+		home,
+	)
+	gotOverride := envSliceToMap(overridden)
+	if gotOverride[CodexOriginatorEnvVar] != "Custom Origin" {
+		t.Fatalf("explicit originator override must win, got %q", gotOverride[CodexOriginatorEnvVar])
+	}
+	if gotOverride["CODEX_HOME"] != filepath.Join(home, "custom-codex") {
+		t.Fatalf("HomePath ~ expansion = %q, want %q", gotOverride["CODEX_HOME"], filepath.Join(home, "custom-codex"))
+	}
+}
+
+func envSliceToMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestCodexAppServerArgsStrictConfig(t *testing.T) {
+	gotDefault := BuildAppServerArgs(nil, []string{"--profile", "work"}, "")
+	wantDefault := []string{"app-server", "-c", "thread_unload_delay_secs=0", "--profile", "work"}
+	if !slices.Equal(gotDefault, wantDefault) {
+		t.Fatalf("default args = %v, want %v", gotDefault, wantDefault)
+	}
+
+	gotStrictUnknown := BuildAppServerArgs(nil, []string{"--strict-config"}, "")
+	wantStrictOmitted := []string{"app-server", "--strict-config"}
+	if !slices.Equal(gotStrictUnknown, wantStrictOmitted) {
+		t.Fatalf("strict-config unknown version = %v, want %v", gotStrictUnknown, wantStrictOmitted)
+	}
+
+	gotStrictOld := BuildAppServerArgs(nil, []string{"--strict-config"}, "0.153.9")
+	if !slices.Equal(gotStrictOld, wantStrictOmitted) {
+		t.Fatalf("strict-config 0.153.9 = %v, want %v", gotStrictOld, wantStrictOmitted)
+	}
+
+	gotStrictNew := BuildAppServerArgs(nil, []string{"--strict-config"}, "0.154.0")
+	wantStrictIncluded := []string{"app-server", "-c", "thread_unload_delay_secs=0", "--strict-config"}
+	if !slices.Equal(gotStrictNew, wantStrictIncluded) {
+		t.Fatalf("strict-config 0.154.0 = %v, want %v", gotStrictNew, wantStrictIncluded)
+	}
+}
+
+func TestCodexInitializeHandshakeAndEnvVerbatim(t *testing.T) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	adapter := newFakeCodexAdapter(t, "inspect_handshake", "CODEX_HOME=~/.codex-parity-test")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "check handshake", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	text, _, _ := finishCodexTurn(t, sess, domain.ApprovalAccept)
+
+	var report struct {
+		Initialize InitializeParams `json:"initialize"`
+		Originator string           `json:"originator"`
+		CodexHome  string           `json:"codexHome"`
+	}
+	if err := json.Unmarshal([]byte(text), &report); err != nil {
+		t.Fatalf("unmarshal handshake report %q: %v", text, err)
+	}
+	if report.Originator != CodexClientName {
+		t.Fatalf("originator = %q, want %q", report.Originator, CodexClientName)
+	}
+	if report.CodexHome != filepath.Join(homeDir, ".codex-parity-test") {
+		t.Fatalf("CODEX_HOME = %q, want expanded path", report.CodexHome)
+	}
+	if report.Initialize.ClientInfo.Name != CodexClientName ||
+		report.Initialize.ClientInfo.Title != CodexClientTitle ||
+		report.Initialize.ClientInfo.Version != CodexClientVersion {
+		t.Fatalf("unexpected clientInfo: %+v", report.Initialize.ClientInfo)
+	}
+	if report.Initialize.Capabilities == nil ||
+		!report.Initialize.Capabilities.ExperimentalAPI ||
+		!slices.Equal(report.Initialize.Capabilities.OptOutNotificationMethods, []string{"turn/diff/updated"}) {
+		t.Fatalf("unexpected initialize capabilities: %+v", report.Initialize.Capabilities)
+	}
+	if _, ok := report.Initialize.Capabilities.Extensions[MCPAppExtensionID]; !ok {
+		t.Fatalf("missing MCP app extension %q in capabilities: %+v", MCPAppExtensionID, report.Initialize.Capabilities.Extensions)
+	}
+}
+
+func TestCodexVersionCompatibilityProbeAndSession(t *testing.T) {
+	if got := CodexVersionCompatibility("0.156.0"); got != VersionSupported {
+		t.Fatalf("0.156.0 = %q, want supported", got)
+	}
+	if got := CodexVersionCompatibility("0.155.9"); got != VersionUnsupported {
+		t.Fatalf("0.155.9 = %q, want unsupported", got)
+	}
+	if got := CodexVersionCompatibility("0.148.9"); got != VersionBroken {
+		t.Fatalf("0.148.9 = %q, want broken", got)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	brokenAdapter := NewAdapter(Config{
+		Binary:    exe,
+		Args:      []string{"-test.run=TestHelperProcess", "--", "app-server"},
+		ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+		Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1", "XOCODE_CODEX_FAKE_VERSION=0.148.0"),
+	})
+	probe := brokenAdapter.Probe(context.Background())
+	if !probe.Installed || probe.Available || probe.Error == "" {
+		t.Fatalf("expected broken <0.149.0 version to probe installed=true available=false, got %+v", probe)
+	}
+
+	brokenSessionAdapter := newFakeCodexAdapter(t, "stream_tools_plan", "XOCODE_CODEX_FAKE_VERSION=0.148.0")
+	if _, err := brokenSessionAdapter.OpenSession(context.Background(), provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()},
+	}); err == nil {
+		t.Fatal("expected OpenSession to refuse Codex <0.149.0")
+	}
+}
+
+func TestCodexFullAccessGranularAndNetworkApproval(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "full_access_approvals")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "run", policy, "synth-codex-1")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	text, asked, _ := finishCodexTurn(t, sess, domain.ApprovalDecline)
+	if text != "accept decline" {
+		t.Fatalf("expected plain command auto-accepted and network approval declined by user, got %q", text)
+	}
+	if !slices.Equal(asked, []domain.RequestKind{domain.RequestKindCommand}) {
+		t.Fatalf("expected only network command approval to prompt user, got %v", asked)
+	}
+}
+
+func TestCodexCollaborationModeAlwaysSentWithoutModel(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "inspect_turn_params")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             t.TempDir(),
+	}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "hello", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	raw, _, _ := finishCodexTurn(t, sess, domain.ApprovalAccept)
+	var got TurnStartParams
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("unmarshal turn params %q: %v", raw, err)
+	}
+	if got.CollaborationMode == nil || got.CollaborationMode.Mode != "default" {
+		t.Fatalf("expected collaborationMode=default even without explicit model, got %+v", got.CollaborationMode)
+	}
+	if got.Summary != "auto" {
+		t.Fatalf("expected summary=auto, got %q", got.Summary)
+	}
+}
+
+func TestCodexForkUnarchivesArchivedSession(t *testing.T) {
+	adapter := newFakeCodexAdapter(t, "fork_archived")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	src := domain.ProviderThread{
+		ID:     domain.NewProviderThreadID(),
+		Driver: domain.DriverCodex,
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   domain.DriverCodex,
+			NativeID: "codex_archived_1",
+			Strength: domain.NativeRefStrong,
+		},
+	}
+	forked, err := sess.ForkThread(ctx, provider.ForkThreadInput{
+		SourceProviderThread: src,
+		TargetThreadID:       threadID,
+	})
+	if err != nil {
+		t.Fatalf("ForkThread archived retry failed: %v", err)
+	}
+	if forked.NativeThreadRef == nil || !strings.HasPrefix(forked.NativeThreadRef.NativeID, "codex_archived_1_fork_") {
+		t.Fatalf("unexpected forked thread: %+v", forked)
+	}
+}
+
+func TestCodexCapabilitiesReflectSubagentsAndSnapshot(t *testing.T) {
+	caps := NewAdapter(Config{}).Capabilities()
+	if !caps.Subagents.SupportsSubagents || !caps.Subagents.ExposesSubagentThreadIDs || !caps.Subagents.EmitsSubagentLifecycle {
+		t.Fatalf("expected Codex subagent capabilities enabled, got %+v", caps.Subagents)
+	}
+	if !caps.Approvals.ApprovalsCanOriginateFromSubagent {
+		t.Fatal("expected Codex ApprovalsCanOriginateFromSubagent=true")
+	}
+	if !caps.Threads.CanReadThreadSnapshot {
+		t.Fatal("expected Codex CanReadThreadSnapshot=true")
 	}
 }

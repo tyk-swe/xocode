@@ -3,24 +3,241 @@ package codex
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// DriverName is the canonical provider driver identifier for Codex.
-const DriverName = "codex"
+const (
+	DriverName                = "codex"
+	CodexClientName           = "T3 Code"
+	CodexClientTitle          = "T3 Code"
+	CodexClientVersion        = "0.1.13"
+	CodexOriginatorEnvVar     = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
+	MCPAppExtensionID         = "io.modelcontextprotocol/ui"
+	MCPAppMIMEType            = "text/html;profile=mcp-app"
+	CodexMinSupportedVersion  = "0.156.0"
+	CodexMinNonBrokenVersion  = "0.149.0"
+	CodexStrictConfigUnloadOK = "0.154.0"
+)
 
-// LaunchOptions configures spawning `codex app-server`.
+type VersionCompatibility string
+
+const (
+	VersionSupported   VersionCompatibility = "supported"
+	VersionUnsupported VersionCompatibility = "unsupported"
+	VersionBroken      VersionCompatibility = "broken"
+	VersionUnknown     VersionCompatibility = "unknown"
+)
+
+type GranularApprovalSettings struct {
+	MCPElicitations    bool `json:"mcp_elicitations"`
+	RequestPermissions bool `json:"request_permissions"`
+	Rules              bool `json:"rules"`
+	SandboxApproval    bool `json:"sandbox_approval"`
+	SkillApproval      bool `json:"skill_approval"`
+}
+
+type GranularApprovalPolicy struct {
+	Granular GranularApprovalSettings `json:"granular"`
+}
+
+func FullAccessApprovalPolicy() GranularApprovalPolicy {
+	return GranularApprovalPolicy{
+		Granular: GranularApprovalSettings{
+			MCPElicitations:    true,
+			RequestPermissions: false,
+			Rules:              false,
+			SandboxApproval:    false,
+			SkillApproval:      false,
+		},
+	}
+}
+
 type LaunchOptions struct {
-	Binary    string
-	Args      []string // defaults to ["app-server"] when empty
-	ExtraArgs []string
-	CWD       string
-	Env       []string
+	Binary              string
+	Args                []string
+	ExtraArgs           []string
+	CWD                 string
+	Env                 []string
+	HomePath            string
+	StrictConfigVersion string
+}
+
+var (
+	codexCLIVersionPattern  = regexp.MustCompile(`(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\s|$)`)
+	codexUserAgentVerRegexp = regexp.MustCompile(`/([^\s]+)`)
+)
+
+func ParseCodexVersion(output string) string {
+	m := codexCLIVersionPattern.FindStringSubmatch(output)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+func ParseUserAgentVersion(userAgent string) string {
+	m := codexUserAgentVerRegexp.FindStringSubmatch(userAgent)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+type semver struct {
+	major int
+	minor int
+	patch int
+	pre   string
+}
+
+func parseSemver(raw string) (semver, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if trimmed == "" {
+		return semver{}, false
+	}
+	core, pre, _ := strings.Cut(trimmed, "-")
+	core, _, _ = strings.Cut(core, "+")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return semver{}, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+		return semver{}, false
+	}
+	return semver{major: major, minor: minor, patch: patch, pre: pre}, true
+}
+
+func compareSemver(a, b semver) int {
+	if a.major != b.major {
+		if a.major < b.major {
+			return -1
+		}
+		return 1
+	}
+	if a.minor != b.minor {
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	}
+	if a.patch != b.patch {
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func CodexVersionCompatibility(raw string) VersionCompatibility {
+	v, ok := parseSemver(raw)
+	if !ok || v.pre != "" {
+		return VersionUnknown
+	}
+	minSupported, _ := parseSemver(CodexMinSupportedVersion)
+	minNonBroken, _ := parseSemver(CodexMinNonBrokenVersion)
+	if compareSemver(v, minNonBroken) < 0 {
+		return VersionBroken
+	}
+	if compareSemver(v, minSupported) < 0 {
+		return VersionUnsupported
+	}
+	return VersionSupported
+}
+
+func BuildAppServerArgs(baseArgs, extraArgs []string, strictConfigVersion string) []string {
+	if len(baseArgs) > 0 {
+		out := make([]string, 0, len(baseArgs)+len(extraArgs))
+		out = append(out, baseArgs...)
+		out = append(out, extraArgs...)
+		return out
+	}
+	setUnloadDelay := true
+	if slices.Contains(extraArgs, "--strict-config") {
+		v, ok := parseSemver(strictConfigVersion)
+		minOK, _ := parseSemver(CodexStrictConfigUnloadOK)
+		setUnloadDelay = ok && compareSemver(v, minOK) >= 0
+	}
+	out := make([]string, 0, 3+len(extraArgs))
+	out = append(out, "app-server")
+	if setUnloadDelay {
+		out = append(out, "-c", "thread_unload_delay_secs=0")
+	}
+	out = append(out, extraArgs...)
+	return out
+}
+
+func expandHomePath(raw, homeDir string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || homeDir == "" {
+		return trimmed
+	}
+	if trimmed == "~" {
+		return homeDir
+	}
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return filepath.Join(homeDir, trimmed[2:])
+	}
+	return trimmed
+}
+
+func BuildCodexEnv(hostEnv, overrideEnv []string, homePath, homeDir string) []string {
+	entries := make(map[string]string, len(hostEnv)+len(overrideEnv)+2)
+	order := make([]string, 0, len(hostEnv)+len(overrideEnv)+2)
+	set := func(k, v string) {
+		if _, exists := entries[k]; !exists {
+			order = append(order, k)
+		}
+		entries[k] = v
+	}
+
+	set(CodexOriginatorEnvVar, CodexClientName)
+	for _, entry := range hostEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			set(k, v)
+		}
+	}
+	for _, entry := range overrideEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			set(k, v)
+		}
+	}
+	if expandedHome := expandHomePath(homePath, homeDir); expandedHome != "" {
+		set("CODEX_HOME", expandedHome)
+	} else if cur, ok := entries["CODEX_HOME"]; ok && strings.TrimSpace(cur) != "" {
+		set("CODEX_HOME", expandHomePath(cur, homeDir))
+	}
+
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		out = append(out, k+"="+entries[k])
+	}
+	return out
+}
+
+func prepareCodexEnv(cfgEnv []string, homePath string) []string {
+	homeDir, _ := os.UserHomeDir()
+	if len(cfgEnv) == 0 {
+		return BuildCodexEnv(os.Environ(), nil, homePath, homeDir)
+	}
+	hasPath := slices.ContainsFunc(cfgEnv, func(e string) bool {
+		k, _, ok := strings.Cut(e, "=")
+		return ok && strings.EqualFold(k, "PATH")
+	})
+	if hasPath {
+		return BuildCodexEnv(cfgEnv, nil, homePath, homeDir)
+	}
+	return BuildCodexEnv(os.Environ(), cfgEnv, homePath, homeDir)
 }
 
 // NormalizeModel strips the "Default" sentinel (case-insensitive) and whitespace
@@ -184,8 +401,9 @@ type ClientInfo struct {
 }
 
 type InitializeCapabilities struct {
-	ExperimentalAPI           bool     `json:"experimentalApi,omitempty"`
-	OptOutNotificationMethods []string `json:"optOutNotificationMethods,omitempty"`
+	ExperimentalAPI           bool           `json:"experimentalApi,omitempty"`
+	OptOutNotificationMethods []string       `json:"optOutNotificationMethods,omitempty"`
+	Extensions                map[string]any `json:"extensions,omitempty"`
 }
 
 type InitializeParams struct {
@@ -539,14 +757,15 @@ type NetworkApprovalContext struct {
 }
 
 type CommandExecutionRequestApprovalParams struct {
-	ThreadID               string                  `json:"threadId"`
-	TurnID                 string                  `json:"turnId"`
-	ItemID                 string                  `json:"itemId"`
-	ApprovalID             string                  `json:"approvalId,omitempty"`
-	Command                string                  `json:"command,omitempty"`
-	CWD                    string                  `json:"cwd,omitempty"`
-	Reason                 string                  `json:"reason,omitempty"`
-	NetworkApprovalContext *NetworkApprovalContext `json:"networkApprovalContext,omitempty"`
+	ThreadID                        string                  `json:"threadId"`
+	TurnID                          string                  `json:"turnId"`
+	ItemID                          string                  `json:"itemId"`
+	ApprovalID                      string                  `json:"approvalId,omitempty"`
+	Command                         string                  `json:"command,omitempty"`
+	CWD                             string                  `json:"cwd,omitempty"`
+	Reason                          string                  `json:"reason,omitempty"`
+	NetworkApprovalContext          *NetworkApprovalContext `json:"networkApprovalContext,omitempty"`
+	ProposedNetworkPolicyAmendments []json.RawMessage       `json:"proposedNetworkPolicyAmendments,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {

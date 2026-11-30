@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -18,13 +19,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// Config configures a Claude Code ProviderAdapter instance.
 type Config struct {
 	InstanceID       domain.ProviderInstanceID
 	DisplayName      string
 	Binary           string
 	ExtraArgs        []string
 	Env              []string
+	HomePath         string
 	DefaultModel     string
 	Models           []string
 	FlushInterval    time.Duration
@@ -83,10 +84,10 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
 			CanReadThreadSnapshot:     false,
-			CanRollbackThread:         false,
+			CanRollbackThread:         true,
 			CanForkThread:             true,
-			CanForkFromTurn:           false,
-			CanForkWhileSourceRunning: false,
+			CanForkFromTurn:           true,
+			CanForkWhileSourceRunning: true,
 			CanForkFromSubagentThread: false,
 			ExposesNativeThreadID:     true,
 		},
@@ -116,8 +117,8 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			EmitsToolCompleted:           true,
 			EmitsToolOutput:              true,
 			SupportsMCPTools:             true,
-			SupportsDynamicToolCallbacks: false,
-			SupportsBackgroundWait:       false,
+			SupportsDynamicToolCallbacks: true,
+			SupportsBackgroundWait:       true,
 		},
 		Approvals: domain.ApprovalCapabilities{
 			SupportsCommandApproval:           true,
@@ -136,9 +137,9 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			PlanDeltasHaveItemIDs:       false,
 		},
 		Subagents: domain.SubagentCapabilities{
-			SupportsSubagents:        false,
+			SupportsSubagents:        true,
 			ExposesSubagentThreadIDs: false,
-			EmitsSubagentLifecycle:   false,
+			EmitsSubagentLifecycle:   true,
 		},
 		Context: domain.ContextCapabilities{
 			AcceptsSystemContext:        true,
@@ -152,8 +153,8 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem:      true,
 			SupportsNestedCheckpointScopes:  true,
-			ProviderCanRollbackConversation: false,
-			ProviderRollbackReturnsSnapshot: false,
+			ProviderCanRollbackConversation: true,
+			ProviderRollbackReturnsSnapshot: true,
 			ProviderCanReadConversationSnap: false,
 		},
 		Identity: domain.IdentityCapabilities{
@@ -199,16 +200,29 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res.ExecutablePath = execPath
 	res.Installed = true
 
-	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
+	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, prepareClaudeEnv(a.cfg.Env, a.cfg.HomePath))
 	if err != nil {
 		res.Detail = "Claude CLI found but version probe failed"
 		res.Error = err.Error()
 		return res
 	}
 	res.Version = version
-	res.Available = true
-	res.Detail = fmt.Sprintf("Claude CLI %s ready", version)
-	return res
+	parsedVer := ParseClaudeVersion(version)
+	switch ClaudeVersionCompatibility(parsedVer) {
+	case VersionUnsupported:
+		res.Available = false
+		res.Error = fmt.Sprintf("Claude CLI %s is below the minimum supported version (%s); upgrade to %s or newer", parsedVer, ClaudeMinGracefulVersion, ClaudeMinSupportedVersion)
+		res.Detail = res.Error
+		return res
+	case VersionGraceful:
+		res.Available = true
+		res.Detail = fmt.Sprintf("Claude CLI %s ready (upgrade to %s+ recommended)", version, ClaudeMinSupportedVersion)
+		return res
+	default:
+		res.Available = true
+		res.Detail = fmt.Sprintf("Claude CLI %s ready", version)
+		return res
+	}
 }
 
 // OpenSession creates a live SessionHandle backed by the Claude CLI.
@@ -223,20 +237,21 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 	model := NormalizeModel(input.ModelSelection.Model)
 
 	sess := &Session{
-		adapter:       a,
-		sessionID:     sessionID,
-		threadID:      input.ThreadID,
-		cwd:           cwd,
-		model:         model,
-		runtimePolicy: input.RuntimePolicy,
-		nativeSessID:  strings.TrimSpace(input.InitialNativeThread),
-		attached:      make(map[string]struct{}),
-		events:        make(chan provider.ProviderEvent, 256),
-		stopEmitCh:    make(chan struct{}),
-		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
-		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
-		tasks:         make(map[string]*nativeTask),
-		noticedShells: make(map[string]struct{}),
+		adapter:              a,
+		sessionID:            sessionID,
+		threadID:             input.ThreadID,
+		cwd:                  cwd,
+		model:                model,
+		runtimePolicy:        input.RuntimePolicy,
+		nativeSessID:         strings.TrimSpace(input.InitialNativeThread),
+		attached:             make(map[string]struct{}),
+		events:               make(chan provider.ProviderEvent, 256),
+		stopEmitCh:           make(chan struct{}),
+		turnsByID:            make(map[domain.ProviderTurnID]*activeTurnState),
+		pendingReqs:          make(map[domain.RuntimeRequestID]*pendingRequest),
+		tasks:                make(map[string]*nativeTask),
+		noticedShells:        make(map[string]struct{}),
+		mcpElicitationGrants: make(map[string]struct{}),
 		providerSess: domain.ProviderSession{
 			ID:                 sessionID,
 			Driver:             domain.DriverClaude,
@@ -273,7 +288,10 @@ func PermissionModeForPolicy(policy provider.RuntimePolicy) string {
 	}
 }
 
-const pendingForkKey = "forkSession"
+const (
+	pendingForkKey   = "forkSession"
+	forkHeadMsgIDKey = "forkHeadMessageId"
+)
 
 type pendingRequest struct {
 	request    domain.RuntimeRequest
@@ -321,26 +339,27 @@ type activeStreamBlock struct {
 }
 
 type activeTurnState struct {
-	input            provider.StartTurnInput
-	providerTurnID   domain.ProviderTurnID
-	startedAt        time.Time
-	turnStartedOnce  sync.Once
-	turnStartedCh    chan struct{}
-	interruptReq     atomic.Bool
-	settled          atomic.Bool
-	itemSeq          atomic.Int64
-	streamBlocks     map[int]*activeStreamBlock
-	openTools        map[string]*activeToolState
-	currentUsage     Usage
-	apiMessageID     string
-	replies          []replyItem
-	messageStart     int
-	usageLimited     bool
-	rateLimitResetAt *time.Time
-	finalText        string
-	promptCommand    string
-	commands         map[string]bool
-	deferredResult   *ResultMessage
+	input             provider.StartTurnInput
+	providerTurnID    domain.ProviderTurnID
+	startedAt         time.Time
+	turnStartedOnce   sync.Once
+	turnStartedCh     chan struct{}
+	interruptReq      atomic.Bool
+	settled           atomic.Bool
+	itemSeq           atomic.Int64
+	streamBlocks      map[int]*activeStreamBlock
+	openTools         map[string]*activeToolState
+	currentUsage      Usage
+	apiMessageID      string
+	replies           []replyItem
+	messageStart      int
+	usageLimited      bool
+	rateLimitResetAt  *time.Time
+	finalText         string
+	lastAssistantUUID string
+	promptCommand     string
+	commands          map[string]bool
+	deferredResult    *ResultMessage
 }
 
 func (t *activeTurnState) markStarted() {
@@ -486,26 +505,28 @@ type Session struct {
 	runtimePolicy   provider.RuntimePolicy
 	nativeSessID    string
 
-	mu             sync.Mutex
-	providerSess   domain.ProviderSession
-	providerThread *domain.ProviderThread
-	client         *Client
-	clientCancel   context.CancelFunc
-	activeTurn     *activeTurnState
-	turnsByID      map[domain.ProviderTurnID]*activeTurnState
-	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
-	tasks          map[string]*nativeTask
-	lastInput      provider.StartTurnInput
-	reportsCommand bool
-	idleInit       bool
-	wake           *bufferedWake
-	reportTimer    *time.Timer
-	shells         []string
-	noticedShells  map[string]struct{}
-	attached       map[string]struct{}
-	tools          *provider.ToolServer
-	toolConfig     string
-	closed         bool
+	mu                   sync.Mutex
+	providerSess         domain.ProviderSession
+	providerThread       *domain.ProviderThread
+	client               *Client
+	clientCancel         context.CancelFunc
+	clientGen            uint64
+	activeTurn           *activeTurnState
+	turnsByID            map[domain.ProviderTurnID]*activeTurnState
+	pendingReqs          map[domain.RuntimeRequestID]*pendingRequest
+	tasks                map[string]*nativeTask
+	lastInput            provider.StartTurnInput
+	reportsCommand       bool
+	idleInit             bool
+	wake                 *bufferedWake
+	reportTimer          *time.Timer
+	shells               []string
+	noticedShells        map[string]struct{}
+	mcpElicitationGrants map[string]struct{}
+	attached             map[string]struct{}
+	tools                *provider.ToolServer
+	toolConfig           string
+	closed               bool
 
 	coalescer    *TextDeltaCoalescer
 	events       chan provider.ProviderEvent
@@ -656,6 +677,10 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	if resumeID == "" && input.ProviderThread.NativeThreadRef != nil {
 		resumeID = strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 	}
+	resumeAt := ""
+	if input.ProviderThread.NativeConversationHeadRef != nil {
+		resumeAt = strings.TrimSpace(input.ProviderThread.NativeConversationHeadRef.NativeID)
+	}
 
 	includePartials := true
 	if s.adapter.cfg.IncludePartials != nil {
@@ -672,11 +697,13 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,
 		CWD:             cwd,
 		Env:             s.adapter.cfg.Env,
+		HomePath:        s.adapter.cfg.HomePath,
 		Model:           model,
 		Effort:          launchEffort,
 		Settings:        launchSettings,
 		PermissionMode:  PermissionModeForPolicy(input.RuntimePolicy),
 		ResumeSessionID: resumeID,
+		ResumeSessionAt: resumeAt,
 		ForkSession:     awaitsFork(input.ProviderThread, resumeID),
 		IncludePartials: includePartials,
 	}
@@ -690,10 +717,14 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	}
 
 	clientCtx, cancel := context.WithCancel(context.Background())
+	s.clientGen++
+	gen := s.clientGen
 	client, err := StartClient(clientCtx, opts, ClientHooks{
 		OnFrame:          s.handleFrame,
 		OnControlRequest: s.handleControlRequest,
-		OnExit:           s.handleProcessExit,
+		OnExit: func(exitErr error) {
+			s.handleClientExit(gen, exitErr)
+		},
 	})
 	if err != nil {
 		cancel()
@@ -922,7 +953,7 @@ func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) er
 		}
 	}
 	s.allowReadingOf(input.Message.Attachments)
-	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
+	if err := client.SendSteerUserMessage(nativeSessionID, commandID, prompt); err != nil {
 		s.mu.Lock()
 		delete(turn.commands, commandID)
 		s.mu.Unlock()
@@ -1025,14 +1056,136 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	}
 }
 
-// RollbackThread honestly returns ErrRollbackUnsupported because native Claude CLI stdio
-// does not expose conversation rollback; orchestration checks Capabilities() before touching files.
-func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, provider.ErrRollbackUnsupported
+func (s *Session) closeLiveClient() {
+	s.mu.Lock()
+	client := s.client
+	cancel := s.clientCancel
+	toolConfig := s.toolConfig
+	s.client = nil
+	s.clientCancel = nil
+	s.toolConfig = ""
+	s.clientGen++
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	removeToolConfig(toolConfig)
 }
 
-// ForkThread prepares a forked provider thread referencing the source's native Claude session ID.
-// When the forked thread starts its next turn on a new session, `--resume <id> --fork-session` is passed.
+func (s *Session) RollbackThread(_ context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return provider.ThreadSnapshot{}, provider.ErrSessionStopped
+	}
+	if s.attendedLocked() {
+		s.mu.Unlock()
+		return provider.ThreadSnapshot{}, &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: "cannot roll back Claude provider thread while a turn is active",
+		}
+	}
+	s.mu.Unlock()
+
+	s.closeLiveClient()
+
+	now := time.Now().UTC()
+	pt := input.ProviderThread
+	pt.ProviderSessionID = &s.sessionID
+	pt.Status = domain.ProviderThreadIdle
+	pt.UpdatedAt = now
+
+	switch input.Target.Type {
+	case "thread_start":
+		forkHead, _ := pt.Metadata[forkHeadMsgIDKey].(string)
+		forkHead = strings.TrimSpace(forkHead)
+		if forkHead == "" {
+			pt.ID = domain.NewProviderThreadID()
+			pt.NativeThreadRef = nil
+			pt.NativeConversationHeadRef = nil
+			s.mu.Lock()
+			s.nativeSessID = ""
+			cp := pt
+			s.providerThread = &cp
+			s.tools = input.Tools
+			s.mu.Unlock()
+			return provider.ThreadSnapshot{ProviderThread: pt}, nil
+		}
+		pt.NativeConversationHeadRef = &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: forkHead,
+			Strength: domain.NativeRefWeak,
+		}
+		s.mu.Lock()
+		cp := pt
+		s.providerThread = &cp
+		s.tools = input.Tools
+		s.mu.Unlock()
+		return provider.ThreadSnapshot{ProviderThread: pt}, nil
+
+	case "provider_turn":
+		if input.Target.ProviderTurn == nil {
+			return provider.ThreadSnapshot{}, &provider.AdapterError{
+				Driver:  domain.DriverClaude,
+				Class:   domain.FailureClassValidationError,
+				Message: "cannot roll back Claude thread without a target turn",
+			}
+		}
+		if input.Target.ProviderTurn.ProviderThreadID != input.ProviderThread.ID {
+			return provider.ThreadSnapshot{}, &provider.AdapterError{
+				Driver:  domain.DriverClaude,
+				Class:   domain.FailureClassValidationError,
+				Message: fmt.Sprintf("cannot roll back Claude thread %s to turn from thread %s", input.ProviderThread.ID, input.Target.ProviderTurn.ProviderThreadID),
+			}
+		}
+		cursor := ""
+		if input.Target.ProviderTurn.NativeTurnRef != nil {
+			cursor = strings.TrimSpace(input.Target.ProviderTurn.NativeTurnRef.NativeID)
+		}
+		if cursor == "" {
+			hasLaterTerminal := false
+			for _, t := range input.ProviderThreadTurns {
+				if t.Ordinal > input.Target.ProviderTurn.Ordinal && t.Status != domain.ProviderTurnRunning {
+					hasLaterTerminal = true
+					break
+				}
+			}
+			if hasLaterTerminal {
+				return provider.ThreadSnapshot{}, &provider.AdapterError{
+					Driver:  domain.DriverClaude,
+					Class:   domain.FailureClassProviderError,
+					Message: fmt.Sprintf("cannot roll back Claude thread %s to provider turn %s: no assistant message cursor recorded", input.ProviderThread.ID, input.Target.ProviderTurn.ID),
+				}
+			}
+			pt.NativeConversationHeadRef = nil
+		} else {
+			pt.NativeConversationHeadRef = &domain.ProviderRef{
+				Driver:   domain.DriverClaude,
+				NativeID: cursor,
+				Strength: domain.NativeRefWeak,
+			}
+		}
+		s.mu.Lock()
+		cp := pt
+		s.providerThread = &cp
+		s.tools = input.Tools
+		s.mu.Unlock()
+		return provider.ThreadSnapshot{ProviderThread: pt}, nil
+
+	default:
+		return provider.ThreadSnapshot{}, &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: fmt.Sprintf("unsupported rollback target type: %s", input.Target.Type),
+		}
+	}
+}
+
 func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
 	if input.SourceProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID) == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
@@ -1041,13 +1194,54 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 			Message: "cannot fork Claude thread without a native session ID",
 		}
 	}
+	var upToMessageID string
 	if input.ProviderTurnID != nil {
-		return domain.ProviderThread{}, provider.ErrForkUnsupported
+		sourceTurns := make([]domain.ProviderTurn, 0, len(input.SourceProviderTurns))
+		for _, t := range input.SourceProviderTurns {
+			if t.ProviderThreadID == input.SourceProviderThread.ID {
+				sourceTurns = append(sourceTurns, t)
+			}
+		}
+		slices.SortFunc(sourceTurns, func(a, b domain.ProviderTurn) int {
+			return a.Ordinal - b.Ordinal
+		})
+		boundaryIdx := slices.IndexFunc(sourceTurns, func(t domain.ProviderTurn) bool {
+			return t.ID == *input.ProviderTurnID
+		})
+		if boundaryIdx < 0 {
+			return domain.ProviderThread{}, &provider.AdapterError{
+				Driver:  domain.DriverClaude,
+				Class:   domain.FailureClassValidationError,
+				Message: fmt.Sprintf("cannot fork Claude thread from provider turn %s: source turn not found", *input.ProviderTurnID),
+			}
+		}
+		if ref := sourceTurns[boundaryIdx].NativeTurnRef; ref != nil && strings.TrimSpace(ref.NativeID) != "" {
+			upToMessageID = strings.TrimSpace(ref.NativeID)
+		} else if boundaryIdx == len(sourceTurns)-1 && input.SourceProviderThread.NativeConversationHeadRef != nil {
+			upToMessageID = strings.TrimSpace(input.SourceProviderThread.NativeConversationHeadRef.NativeID)
+		} else {
+			return domain.ProviderThread{}, &provider.AdapterError{
+				Driver:  domain.DriverClaude,
+				Class:   domain.FailureClassProviderError,
+				Message: fmt.Sprintf("cannot fork Claude thread from prior provider turn %s: no assistant message cursor recorded", *input.ProviderTurnID),
+			}
+		}
 	}
 	now := time.Now().UTC()
 	targetThreadID := input.TargetThreadID
 	srcID := input.SourceProviderThread.ID
 	nativeID := strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID)
+
+	metadata := map[string]any{pendingForkKey: true}
+	var headRef *domain.ProviderRef
+	if upToMessageID != "" {
+		metadata[forkHeadMsgIDKey] = upToMessageID
+		headRef = &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: upToMessageID,
+			Strength: domain.NativeRefWeak,
+		}
+	}
 
 	forked := domain.ProviderThread{
 		ID:                 domain.NewProviderThreadID(),
@@ -1060,11 +1254,13 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 			NativeID: nativeID,
 			Strength: domain.NativeRefStrong,
 		},
-		Status: domain.ProviderThreadIdle,
+		NativeConversationHeadRef: headRef,
+		Status:                    domain.ProviderThreadIdle,
 		ForkedFrom: &domain.ProviderThreadForkOrigin{
 			ProviderThreadID: srcID,
+			ProviderTurnID:   input.ProviderTurnID,
 		},
-		Metadata:  map[string]any{pendingForkKey: true},
+		Metadata:  metadata,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -1317,6 +1513,7 @@ func (s *Session) recordNativeSessionID(nativeID string) {
 			metadata := maps.Clone(s.providerThread.Metadata)
 			delete(metadata, pendingForkKey)
 			s.providerThread.Metadata = metadata
+			s.providerThread.NativeConversationHeadRef = nil
 			s.providerThread.UpdatedAt = time.Now().UTC()
 			cp := *s.providerThread
 			ptCopy = &cp
@@ -1501,6 +1698,11 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 	if msg.ParentToolUseID != nil {
 		return
 	}
+	if uuid := strings.TrimSpace(msg.UUID); uuid != "" {
+		s.mu.Lock()
+		turn.lastAssistantUUID = uuid
+		s.mu.Unlock()
+	}
 
 	if msg.Message.Usage != nil {
 		s.mu.Lock()
@@ -1661,6 +1863,17 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	ptID := turn.input.ProviderThread.ID
 	turnID := turn.providerTurnID
 	attemptID := turn.input.AttemptID
+	s.mu.Lock()
+	assistantUUID := turn.lastAssistantUUID
+	s.mu.Unlock()
+	var nativeTurnRef *domain.ProviderRef
+	if assistantUUID != "" {
+		nativeTurnRef = &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: assistantUUID,
+			Strength: domain.NativeRefWeak,
+		}
+	}
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventTurnTerminal,
 		ThreadID:          turn.input.ThreadID,
@@ -1676,6 +1889,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 			ProviderThreadID: ptID,
 			NodeID:           turn.input.RootNodeID,
 			RunAttemptID:     &attemptID,
+			NativeTurnRef:    nativeTurnRef,
 			Ordinal:          turn.input.ProviderTurnOrdinal,
 			Status:           turnStatus,
 			StartedAt:        &turn.startedAt,
@@ -1684,8 +1898,29 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	})
 }
 
+var (
+	ansiEscapePattern       = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	dangerousRmLeadPattern  = regexp.MustCompile(`(?i)^Dangerous rm(?:dir)?\b`)
+	dangerousRemovalPattern = regexp.MustCompile(`(?i)\bdangerous removal\b`)
+)
+
+func isClaudeDangerousRemovalReason(reason string) bool {
+	cleaned := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(reason, ""))
+	if cleaned == "" {
+		return false
+	}
+	return dangerousRmLeadPattern.MatchString(cleaned) ||
+		dangerousRemovalPattern.MatchString(cleaned) ||
+		cleaned == "This shell -c script runs rm and could not be checked" ||
+		cleaned == "A permission rule denies a command in this shell -c script"
+}
+
 func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	if req == nil || s.client == nil {
+		return
+	}
+	if req.Request.Subtype == "elicitation" {
+		s.handleElicitation(req)
 		return
 	}
 	if req.Request.Subtype != "can_use_tool" {
@@ -1700,6 +1935,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	s.mu.Lock()
 	turn := s.activeTurn
 	asking := s.askerLocked(req.Request.AgentID)
+	activePermMode := PermissionModeForPolicy(s.runtimePolicy)
 	s.mu.Unlock()
 	if asking != nil {
 		turn = asking.turn
@@ -1720,7 +1956,6 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		toolUseID = req.RequestID
 	}
 
-	// ExitPlanMode captures the proposed plan and denies the tool so Claude stops and waits for user feedback.
 	if toolName == "ExitPlanMode" {
 		if md := ExtractProposedPlanMarkdown(req.Request.Input); md != "" {
 			s.emitProposedPlan(turn, md)
@@ -1733,12 +1968,10 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 
-	// Ensure the corresponding tool call exists in the timeline.
 	if toolName != "AskUserQuestion" && req.Request.AgentID == "" {
 		s.ensureToolStarted(turn, toolUseID, toolName, req.Request.Input)
 	}
 
-	// Structured user input via AskUserQuestion.
 	if toolName == "AskUserQuestion" {
 		s.handleAskUserQuestion(turn, req, asking)
 		return
@@ -1753,8 +1986,172 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 
-	// Standard tool approval request — never auto-approve to fake a permission mode!
+	if turn.input.RuntimePolicy.InteractionMode == domain.InteractionModePlan &&
+		turn.input.RuntimePolicy.ApprovalPolicy == domain.ApprovalPolicyNever {
+		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			Behavior:  "deny",
+			Message:   "This tool requires approval in Plan mode, but approvals are disabled for this thread.",
+			ToolUseID: req.Request.ToolUseID,
+		})
+		return
+	}
+
+	if toolName == "Bash" &&
+		activePermMode == "bypassPermissions" &&
+		(len(req.Request.MatchedAskRule) == 0 || string(req.Request.MatchedAskRule) == "null") &&
+		isClaudeDangerousRemovalReason(req.Request.DecisionReason) {
+		safetyReason := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(req.Request.DecisionReason, ""))
+		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			Behavior:  "deny",
+			Message:   fmt.Sprintf("Claude Code's removal safety check denied this command; the user did not reject it. The command did not run. Do not bypass the check by splitting the removal, putting it in a script, or using another tool or shell. If the warning below supplies a safe rewrite, use it and let the same check evaluate it. Otherwise continue the rest of the task without the removal and tell the user what you needed to delete and why. Warning: %s", safetyReason),
+			ToolUseID: req.Request.ToolUseID,
+		})
+		return
+	}
+
 	s.handleToolApproval(turn, req, toolUseID, asking)
+}
+
+func (s *Session) handleElicitation(req *ControlRequestMessage) {
+	if req.Request.Mode == "url" {
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+		return
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if len(req.Request.RequestedSchema) > 0 && (json.Unmarshal(req.Request.RequestedSchema, &schema) != nil || len(schema.Properties) > 0) {
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+		return
+	}
+
+	s.mu.Lock()
+	turn := s.activeTurn
+	grantKey := req.Request.MCPServerName + "\x00" + req.Request.Message
+	_, grantedForSession := s.mcpElicitationGrants[grantKey]
+	s.mu.Unlock()
+	if turn == nil || turn.settled.Load() {
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+		return
+	}
+	if grantedForSession {
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "accept", Content: json.RawMessage(`{}`)})
+		return
+	}
+
+	now := time.Now().UTC()
+	reqID := domain.NewRuntimeRequestID()
+	itemID := domain.NewTurnItemID()
+	nodeID := domain.NewNodeID()
+	runID := turn.input.RunID
+	ptID := turn.input.ProviderThread.ID
+	turnID := turn.providerTurnID
+	prompt := req.Request.Message
+	if req.Request.MCPServerName != "" {
+		prompt = fmt.Sprintf("MCP server %s: %s", req.Request.MCPServerName, req.Request.Message)
+	}
+	options := []domain.ApprovalOption{
+		{Decision: domain.ApprovalAccept, Label: "Allow once"},
+		{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+		{Decision: domain.ApprovalDecline, Label: "Decline"},
+	}
+
+	rtReq := domain.RuntimeRequest{
+		ID:             reqID,
+		ThreadID:       turn.input.ThreadID,
+		RunID:          &runID,
+		NodeID:         nodeID,
+		ProviderTurnID: &turnID,
+		NativeRequestRef: &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: "mcp-elicitation:" + req.RequestID,
+			Strength: domain.NativeRefStrong,
+		},
+		Kind:    domain.RequestKindMCPElicitation,
+		Status:  domain.RuntimeRequestPending,
+		Prompt:  prompt,
+		Options: options,
+		ResponseCapability: domain.RuntimeRequestResponseCapability{
+			Type:              "live",
+			ProviderSessionID: &s.sessionID,
+		},
+		CreatedAt: now,
+	}
+	turnItem := domain.TurnItem{
+		ID:               itemID,
+		Type:             domain.TurnItemApprovalRequest,
+		ThreadID:         turn.input.ThreadID,
+		RunID:            &runID,
+		NodeID:           &nodeID,
+		ProviderThreadID: &ptID,
+		ProviderTurnID:   &turnID,
+		Ordinal:          turn.nextOrdinal(),
+		Status:           domain.TurnItemStatusWaiting,
+		RequestID:        &reqID,
+		RequestKind:      domain.RequestKindMCPElicitation,
+		Prompt:           prompt,
+		Options:          options,
+		StartedAt:        &now,
+		UpdatedAt:        now,
+	}
+
+	pending := &pendingRequest{
+		request:    rtReq,
+		turnItem:   turnItem,
+		decisionCh: make(chan provider.RespondToRequestInput, 1),
+		cancelCh:   make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	if s.closed || turn.settled.Load() {
+		s.mu.Unlock()
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+		return
+	}
+	s.pendingReqs[reqID] = pending
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingReqs, reqID)
+		s.mu.Unlock()
+	}()
+
+	s.emitResolvedRequest(turn, rtReq, turnItem)
+
+	select {
+	case resp := <-pending.decisionCh:
+		resolvedAt := time.Now().UTC()
+		decision := domain.ApprovalDecline
+		if resp.Decision != nil {
+			decision = *resp.Decision
+		}
+		rtReq.Decision = &decision
+		rtReq.Status = domain.RuntimeRequestResolved
+		rtReq.ResolvedAt = &resolvedAt
+		turnItem.CompletedAt = &resolvedAt
+		turnItem.UpdatedAt = resolvedAt
+		switch decision {
+		case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
+			turnItem.Status = domain.TurnItemStatusCompleted
+			if decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
+				s.mu.Lock()
+				s.mcpElicitationGrants[grantKey] = struct{}{}
+				s.mu.Unlock()
+			}
+			s.emitResolvedRequest(turn, rtReq, turnItem)
+			_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "accept", Content: json.RawMessage(`{}`)})
+		case domain.ApprovalCancel:
+			turnItem.Status = domain.TurnItemStatusCancelled
+			s.emitResolvedRequest(turn, rtReq, turnItem)
+			_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+		default:
+			turnItem.Status = domain.TurnItemStatusCancelled
+			s.emitResolvedRequest(turn, rtReq, turnItem)
+			_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "decline"})
+		}
+	case <-pending.cancelCh:
+		_ = s.client.RespondControlSuccess(req.RequestID, ElicitationResult{Action: "cancel"})
+	}
 }
 
 func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
@@ -2057,16 +2454,21 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			turnItem.UpdatedAt = resolvedAt
 			s.emitResolvedRequest(turn, rtReq, turnItem)
 
+			classification := "user_temporary"
+			if decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
+				classification = "user_permanent"
+			}
 			permRes := PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: req.Request.Input,
-				ToolUseID:    req.Request.ToolUseID,
+				Behavior:               "allow",
+				UpdatedInput:           req.Request.Input,
+				DecisionClassification: classification,
+				ToolUseID:              req.Request.ToolUseID,
 			}
 			switch decision {
 			case domain.ApprovalAcceptAlways:
 				permRes.UpdatedPermissions = req.Request.PermissionSuggestions
 			case domain.ApprovalAcceptForSession:
-				permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn))
+				permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn), req.Request.ToolName)
 			}
 			_ = s.client.RespondControlSuccess(req.RequestID, permRes)
 
@@ -2077,15 +2479,19 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			turnItem.UpdatedAt = resolvedAt
 			s.emitResolvedRequest(turn, rtReq, turnItem)
 
-			denyMsg := strings.TrimSpace(resp.Feedback)
-			if denyMsg == "" {
-				denyMsg = "User declined tool execution."
+			feedback := strings.TrimSpace(resp.Feedback)
+			denyMsg := "User declined tool execution."
+			if feedback != "" {
+				denyMsg = "The user declined this tool call and said:\n" + feedback
+			} else if decision == domain.ApprovalCancel {
+				denyMsg = "User cancelled tool execution."
 			}
 			_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
-				Behavior:  "deny",
-				Message:   denyMsg,
-				Interrupt: decision == domain.ApprovalCancel,
-				ToolUseID: req.Request.ToolUseID,
+				Behavior:               "deny",
+				DecisionClassification: "user_reject",
+				Message:                denyMsg,
+				Interrupt:              decision == domain.ApprovalCancel,
+				ToolUseID:              req.Request.ToolUseID,
 			})
 		}
 
@@ -2385,6 +2791,16 @@ func (s *Session) emitTokenUsage(turn *activeTurnState, usage Usage, costUSD *fl
 			UpdatedAt:         now,
 		},
 	})
+}
+
+func (s *Session) handleClientExit(gen uint64, exitErr error) {
+	s.mu.Lock()
+	current := s.clientGen == gen
+	s.mu.Unlock()
+	if !current {
+		return
+	}
+	s.handleProcessExit(exitErr)
 }
 
 func (s *Session) handleProcessExit(exitErr error) {

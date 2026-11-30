@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,14 +17,14 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// Config configures a Codex ProviderAdapter instance.
 type Config struct {
 	InstanceID       domain.ProviderInstanceID
 	DisplayName      string
 	Binary           string
-	Args             []string // defaults to ["app-server"]
+	Args             []string
 	ExtraArgs        []string
 	Env              []string
+	HomePath         string
 	DefaultModel     string
 	Models           []string
 	FlushInterval    time.Duration
@@ -75,7 +77,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
-			CanReadThreadSnapshot:     false,
+			CanReadThreadSnapshot:     true,
 			CanRollbackThread:         true,
 			CanForkThread:             true,
 			CanForkFromTurn:           true,
@@ -119,7 +121,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsApplyPatchApproval:        true,
 			ApprovalsHaveNativeRequestIDs:     true,
 			ApprovalCallbacksAreLiveOnly:      true,
-			ApprovalsCanOriginateFromSubagent: false,
+			ApprovalsCanOriginateFromSubagent: true,
 		},
 		Planning: domain.PlanningCapabilities{
 			EmitsPlanUpdated:            true,
@@ -129,9 +131,9 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			PlanDeltasHaveItemIDs:       true,
 		},
 		Subagents: domain.SubagentCapabilities{
-			SupportsSubagents:        false,
-			ExposesSubagentThreadIDs: false,
-			EmitsSubagentLifecycle:   false,
+			SupportsSubagents:        true,
+			ExposesSubagentThreadIDs: true,
+			EmitsSubagentLifecycle:   true,
 		},
 		Context: domain.ContextCapabilities{
 			AcceptsSystemContext:        true,
@@ -192,16 +194,29 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res.ExecutablePath = execPath
 	res.Installed = true
 
-	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
+	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, prepareCodexEnv(a.cfg.Env, a.cfg.HomePath))
 	if err != nil {
 		res.Detail = "Codex CLI found but version probe failed"
 		res.Error = err.Error()
 		return res
 	}
 	res.Version = version
-	res.Available = true
-	res.Detail = fmt.Sprintf("Codex CLI %s ready", version)
-	return res
+	parsedVer := ParseCodexVersion(version)
+	switch CodexVersionCompatibility(parsedVer) {
+	case VersionBroken:
+		res.Available = false
+		res.Error = fmt.Sprintf("Codex CLI %s is below the minimum compatible version (%s); upgrade to %s or newer", parsedVer, CodexMinNonBrokenVersion, CodexMinSupportedVersion)
+		res.Detail = res.Error
+		return res
+	case VersionUnsupported:
+		res.Available = true
+		res.Detail = fmt.Sprintf("Codex CLI %s is older than recommended (%s+)", version, CodexMinSupportedVersion)
+		return res
+	default:
+		res.Available = true
+		res.Detail = fmt.Sprintf("Codex CLI %s ready", version)
+		return res
+	}
 }
 
 // OpenSession spawns `codex app-server`, runs the `initialize` / `initialized` handshake,
@@ -245,13 +260,22 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	}
 	sess.coalescer = NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
+	strictVersion := ""
+	if slices.Contains(a.cfg.ExtraArgs, "--strict-config") {
+		if ver, verErr := ProbeVersion(ctx, a.cfg.Binary, nil, prepareCodexEnv(a.cfg.Env, a.cfg.HomePath)); verErr == nil {
+			strictVersion = ParseCodexVersion(ver)
+		}
+	}
+
 	clientCtx, cancel := context.WithCancel(context.Background())
 	client, err := StartClient(clientCtx, LaunchOptions{
-		Binary:    a.cfg.Binary,
-		Args:      a.cfg.Args,
-		ExtraArgs: a.cfg.ExtraArgs,
-		CWD:       cwd,
-		Env:       a.cfg.Env,
+		Binary:              a.cfg.Binary,
+		Args:                a.cfg.Args,
+		ExtraArgs:           a.cfg.ExtraArgs,
+		CWD:                 cwd,
+		Env:                 a.cfg.Env,
+		HomePath:            a.cfg.HomePath,
+		StrictConfigVersion: strictVersion,
 	}, sess.handleProcessExit)
 	if err != nil {
 		cancel()
@@ -268,13 +292,23 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sess.clientCancel = cancel
 	sess.registerHandlers(client)
 
-	if _, err := client.Initialize(ctx); err != nil {
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
 		_ = sess.Close(context.Background())
 		return nil, &provider.AdapterError{
 			Driver:  domain.DriverCodex,
 			Class:   domain.FailureClassTransportError,
 			Message: fmt.Sprintf("codex initialize handshake failed: %v", err),
 			Err:     err,
+		}
+	}
+	if uaVer := ParseUserAgentVersion(initRes.UserAgent); CodexVersionCompatibility(uaVer) == VersionBroken {
+		_ = sess.Close(context.Background())
+		return nil, &provider.AdapterError{
+			Driver:  domain.DriverCodex,
+			Class:   domain.FailureClassProviderError,
+			Code:    "unsupported_runtime_version",
+			Message: fmt.Sprintf("Codex CLI %s is below the minimum compatible version (%s); upgrade to %s or newer", uaVer, CodexMinNonBrokenVersion, CodexMinSupportedVersion),
 		}
 	}
 
@@ -286,9 +320,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	return sess, nil
 }
 
-// CodexPolicyParams maps RuntimePolicy onto valid codex-cli 0.172.0 approvalPolicy,
-// sandbox, and approvalsReviewer values (never emitting rejected "on-failure").
-func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sandbox string, approvalsReviewer string) {
+func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy any, sandbox string, approvalsReviewer string) {
 	switch policy.RuntimeMode {
 	case domain.RuntimeModeApprovalRequired:
 		approvalPolicy = "untrusted"
@@ -303,7 +335,7 @@ func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sa
 		sandbox = "workspace-write"
 		approvalsReviewer = "auto_review"
 	case domain.RuntimeModeFullAccess:
-		approvalPolicy = "never"
+		approvalPolicy = FullAccessApprovalPolicy()
 		sandbox = "danger-full-access"
 		approvalsReviewer = "user"
 	default:
@@ -345,8 +377,9 @@ func codexOptionsFromSelection(opts map[string]any) (effort string, serviceTier 
 	return effort, serviceTier, summary
 }
 
-func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string) string {
-	if approval == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan {
+func turnSandbox(policy provider.RuntimePolicy, approval any, threadSandbox string) string {
+	approvalStr, _ := approval.(string)
+	if approvalStr == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan {
 		return "workspace-write"
 	}
 	return threadSandbox
@@ -584,9 +617,11 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		}
 	}
 	nativeID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
+	excludeTurns := true
 	params := ThreadResumeParams{
-		ThreadID: nativeID,
-		Config:   toolConfig(input.Tools),
+		ThreadID:     nativeID,
+		ExcludeTurns: &excludeTurns,
+		Config:       toolConfig(input.Tools),
 	}
 	if input.ModelSelection != nil {
 		params.Model = NormalizeModel(input.ModelSelection.Model)
@@ -680,21 +715,20 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		ServiceTier:       serviceTier,
 		Summary:           summary,
 	}
+	collabMode := "default"
+	if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
+		collabMode = "plan"
+	}
+	collabSettings := map[string]any{}
 	if effectiveModel != "" {
-		collabMode := "default"
-		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
-			collabMode = "plan"
-		}
-		settings := map[string]any{
-			"model": effectiveModel,
-		}
-		if effort != "" {
-			settings["reasoning_effort"] = effort
-		}
-		params.CollaborationMode = &CollaborationMode{
-			Mode:     collabMode,
-			Settings: settings,
-		}
+		collabSettings["model"] = effectiveModel
+	}
+	if effort != "" {
+		collabSettings["reasoning_effort"] = effort
+	}
+	params.CollaborationMode = &CollaborationMode{
+		Mode:     collabMode,
+		Settings: collabSettings,
 	}
 
 	var res TurnStartResult
@@ -947,14 +981,13 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
-	resume := ThreadResumeParams{ThreadID: nativeThreadID, Config: toolConfig(input.Tools)}
+	excludeTurns := true
+	resume := ThreadResumeParams{ThreadID: nativeThreadID, ExcludeTurns: &excludeTurns, Config: toolConfig(input.Tools)}
 	if err := s.client.Request(ctx, "thread/resume", resume, &ThreadResumeResult{}); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(nativeThreadID, input.Tools)
 
-	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
-	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
 	var res ThreadRevertResult
 	err := s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
 		ThreadID: nativeThreadID,
@@ -971,27 +1004,28 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 				}
 			}
 			if beforeTurnID == "" {
-				var listRes ThreadTurnsListResult
-				if listErr := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
-					ThreadID:      nativeThreadID,
-					Limit:         numTurns,
-					SortDirection: "desc",
-					ItemsView:     "summary",
-				}, &listRes); listErr != nil {
-					return provider.ThreadSnapshot{}, wrapRPCError(listErr)
+				keptTurnID := ""
+				if headRef != nil {
+					keptTurnID = strings.TrimSpace(headRef.NativeID)
 				}
-				if len(listRes.Data) > 0 {
-					beforeTurnID = listRes.Data[len(listRes.Data)-1].ID
+				var revertErr error
+				if keptTurnID != "" {
+					beforeTurnID, revertErr = s.findBeforeTurnAfterKept(ctx, nativeThreadID, keptTurnID, numTurns)
+				} else {
+					beforeTurnID, revertErr = s.findBeforeTurnByCount(ctx, nativeThreadID, numTurns)
+				}
+				if revertErr != nil {
+					return provider.ThreadSnapshot{}, wrapRPCError(revertErr)
 				}
 			}
 			if beforeTurnID == "" {
-				return provider.ThreadSnapshot{}, &provider.AdapterError{
-					Driver:  domain.DriverCodex,
-					Class:   domain.FailureClassProviderError,
-					Message: "could not determine native turn ID for thread/revert",
+				if err = s.client.Request(ctx, "thread/read", map[string]any{
+					"threadId":     nativeThreadID,
+					"includeTurns": false,
+				}, &res); err != nil {
+					return provider.ThreadSnapshot{}, wrapRPCError(err)
 				}
-			}
-			if err = s.client.Request(ctx, "thread/revert", ThreadRevertParams{
+			} else if err = s.client.Request(ctx, "thread/revert", ThreadRevertParams{
 				ThreadID:     nativeThreadID,
 				BeforeTurnID: beforeTurnID,
 			}, &res); err != nil {
@@ -1019,6 +1053,128 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}, nil
 }
 
+func (s *Session) findBeforeTurnAfterKept(ctx context.Context, threadID, keptTurnID string, expected int) (string, error) {
+	var oldestReverted string
+	var cursor *string
+	visited := make(map[string]struct{})
+	for {
+		cursorKey := ""
+		if cursor != nil {
+			cursorKey = *cursor
+		}
+		if _, seen := visited[cursorKey]; seen {
+			return "", errors.New("thread history pagination repeated a cursor")
+		}
+		visited[cursorKey] = struct{}{}
+		limit := min(max(expected+1, 1), 100)
+		var page ThreadTurnsListResult
+		if err := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
+			ThreadID:      threadID,
+			Cursor:        cursor,
+			Limit:         limit,
+			SortDirection: "desc",
+			ItemsView:     "summary",
+		}, &page); err != nil {
+			return "", err
+		}
+		for _, turn := range page.Data {
+			if turn.ID == keptTurnID {
+				return oldestReverted, nil
+			}
+			oldestReverted = turn.ID
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			return "", fmt.Errorf("turn %s is not in Codex thread %s", keptTurnID, threadID)
+		}
+		next := *page.NextCursor
+		cursor = &next
+	}
+}
+
+func (s *Session) findBeforeTurnFromKnown(ctx context.Context, threadID string, nativeTurnIDs []string) (string, error) {
+	remaining := make(map[string]struct{}, len(nativeTurnIDs))
+	for _, id := range nativeTurnIDs {
+		remaining[id] = struct{}{}
+	}
+	var beforeTurnID string
+	var cursor *string
+	visited := make(map[string]struct{})
+	for len(remaining) > 0 {
+		cursorKey := ""
+		if cursor != nil {
+			cursorKey = *cursor
+		}
+		if _, seen := visited[cursorKey]; seen {
+			return "", errors.New("thread history pagination repeated a cursor")
+		}
+		visited[cursorKey] = struct{}{}
+		var page ThreadTurnsListResult
+		if err := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
+			ThreadID:      threadID,
+			Cursor:        cursor,
+			Limit:         100,
+			SortDirection: "desc",
+			ItemsView:     "summary",
+		}, &page); err != nil {
+			return "", err
+		}
+		for _, turn := range page.Data {
+			if _, ok := remaining[turn.ID]; ok {
+				delete(remaining, turn.ID)
+				beforeTurnID = turn.ID
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			break
+		}
+		next := *page.NextCursor
+		cursor = &next
+	}
+	return beforeTurnID, nil
+}
+
+func (s *Session) findBeforeTurnByCount(ctx context.Context, threadID string, numTurns int) (string, error) {
+	remaining := numTurns
+	var beforeTurnID string
+	var cursor *string
+	visited := make(map[string]struct{})
+	for remaining > 0 {
+		cursorKey := ""
+		if cursor != nil {
+			cursorKey = *cursor
+		}
+		if _, seen := visited[cursorKey]; seen {
+			return "", errors.New("thread history pagination repeated a cursor")
+		}
+		visited[cursorKey] = struct{}{}
+		var page ThreadTurnsListResult
+		if err := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
+			ThreadID:      threadID,
+			Cursor:        cursor,
+			Limit:         min(remaining, 100),
+			SortDirection: "desc",
+			ItemsView:     "summary",
+		}, &page); err != nil {
+			return "", err
+		}
+		for _, turn := range page.Data {
+			beforeTurnID = turn.ID
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			break
+		}
+		next := *page.NextCursor
+		cursor = &next
+	}
+	return beforeTurnID, nil
+}
+
+var archivedSessionPattern = regexp.MustCompile(`(?i)\bsession \S+ is archived\b|\bcodex unarchive\b`)
+
 func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
 	if input.SourceProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID) == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
@@ -1027,9 +1183,12 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 			Message: "cannot fork Codex thread without nativeThreadRef",
 		}
 	}
+	excludeTurns := true
+	sourceThreadID := strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID)
 	params := ThreadForkParams{
-		ThreadID: strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID),
-		Config:   toolConfig(input.Tools),
+		ThreadID:     sourceThreadID,
+		ExcludeTurns: &excludeTurns,
+		Config:       toolConfig(input.Tools),
 	}
 	if input.ProviderTurnID != nil {
 		for _, t := range input.SourceProviderTurns {
@@ -1051,7 +1210,17 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 
 	var res ThreadForkResult
 	if err := s.client.Request(ctx, "thread/fork", params, &res); err != nil {
-		return domain.ProviderThread{}, wrapRPCError(err)
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && archivedSessionPattern.MatchString(rpcErr.Message) {
+			if unarchiveErr := s.client.Request(ctx, "thread/unarchive", map[string]any{"threadId": sourceThreadID}, nil); unarchiveErr != nil {
+				return domain.ProviderThread{}, wrapRPCError(unarchiveErr)
+			}
+			if retryErr := s.client.Request(ctx, "thread/fork", params, &res); retryErr != nil {
+				return domain.ProviderThread{}, wrapRPCError(retryErr)
+			}
+		} else {
+			return domain.ProviderThread{}, wrapRPCError(err)
+		}
 	}
 	s.rememberToolThread(res.Thread.ID, input.Tools)
 
@@ -2188,6 +2357,14 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
 	if turn == nil {
 		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
+	}
+	policy := turn.input.RuntimePolicy
+	if policy.RuntimeMode == domain.RuntimeModeFullAccess &&
+		policy.ApprovalPolicy == "" &&
+		policy.SandboxPolicy == "" &&
+		p.NetworkApprovalContext == nil &&
+		len(p.ProposedNetworkPolicyAmendments) == 0 {
+		return ApprovalDecisionResponse{Decision: "accept"}, nil
 	}
 	nativeID := p.ApprovalID
 	if nativeID == "" {

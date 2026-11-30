@@ -32,24 +32,36 @@ func (s *Session) isPlanning(turn *activeTurnState) bool {
 		s.runtimePolicy.InteractionMode == domain.InteractionModePlan
 }
 
-func sessionScopedPermissions(suggestions json.RawMessage, planning bool) json.RawMessage {
+func sessionScopedPermissions(suggestions json.RawMessage, planning bool, toolName string) json.RawMessage {
 	var updates []map[string]json.RawMessage
-	if json.Unmarshal(suggestions, &updates) != nil {
-		return nil
-	}
-	scoped := make([]map[string]json.RawMessage, 0, len(updates))
-	for _, update := range updates {
-		if jsonString(update["type"]) == "setMode" && (planning || jsonString(update["mode"]) == "bypassPermissions") {
-			continue
+	if len(suggestions) > 0 && json.Unmarshal(suggestions, &updates) == nil {
+		scoped := make([]map[string]json.RawMessage, 0, len(updates))
+		for _, update := range updates {
+			if jsonString(update["type"]) == "setMode" && (planning || jsonString(update["mode"]) == "bypassPermissions") {
+				continue
+			}
+			sessionOnly := maps.Clone(update)
+			sessionOnly["destination"] = json.RawMessage(`"session"`)
+			scoped = append(scoped, sessionOnly)
 		}
-		sessionOnly := maps.Clone(update)
-		sessionOnly["destination"] = json.RawMessage(`"session"`)
-		scoped = append(scoped, sessionOnly)
+		if len(scoped) > 0 {
+			if encoded, err := json.Marshal(scoped); err == nil {
+				return encoded
+			}
+		}
 	}
-	if len(scoped) == 0 {
+	if toolName == "" {
 		return nil
 	}
-	encoded, err := json.Marshal(scoped)
+	fallback := []map[string]any{
+		{
+			"type":        "addRules",
+			"rules":       []map[string]string{{"toolName": toolName}},
+			"behavior":    "allow",
+			"destination": "session",
+		},
+	}
+	encoded, err := json.Marshal(fallback)
 	if err != nil {
 		return nil
 	}

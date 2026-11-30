@@ -66,9 +66,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	if cwd := CanonicalizeCWD(opts.CWD); cwd != "" {
 		cmd.Dir = cwd
 	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
+	cmd.Env = prepareClaudeEnv(opts.Env, opts.HomePath)
 	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -286,9 +284,12 @@ func (c *Client) WriteFrame(v any) error {
 	return nil
 }
 
-// SendUserMessage sends a user prompt NDJSON message to Claude CLI stdin.
 func (c *Client) SendUserMessage(sessionID, commandID string, body OutgoingMessageBody) error {
 	return c.WriteFrame(NewUserPromptFrame(sessionID, commandID, body))
+}
+
+func (c *Client) SendSteerUserMessage(sessionID, commandID string, body OutgoingMessageBody) error {
+	return c.WriteFrame(NewSteerUserPromptFrame(sessionID, commandID, body))
 }
 
 func (c *Client) CancelQueuedMessage(ctx context.Context, commandID string) error {
@@ -383,6 +384,13 @@ func (c *Client) ApplyFlagSettings(ctx context.Context, settings map[string]any)
 	return err
 }
 
+func (c *Client) SetMcpServers(ctx context.Context, servers map[string]any) (ControlResponseBody, error) {
+	return c.SendControlRequest(ctx, ControlRequestBody{
+		Subtype: "mcp_set_servers",
+		Servers: servers,
+	})
+}
+
 // RespondControlSuccess writes a success control_response for a CLI-initiated control_request.
 func (c *Client) RespondControlSuccess(requestID string, payload any) error {
 	msg, err := NewControlSuccessResponse(requestID, payload)
@@ -443,9 +451,7 @@ func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []
 	args = append(args, "--version")
 
 	cmd := exec.CommandContext(probeCtx, bin, args...)
-	if len(env) > 0 {
-		cmd.Env = env
-	}
+	cmd.Env = prepareClaudeEnv(env, "")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("claude --version failed: %w (%s)", err, strings.TrimSpace(string(out)))

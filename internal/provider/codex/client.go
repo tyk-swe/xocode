@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	// MaxIncomingMessageBytes bounds a single JSON-RPC line from codex app-server.
-	MaxIncomingMessageBytes  = 32 * 1024 * 1024
+	MaxIncomingMessageBytes  = 128 * 1024 * 1024
 	maxConcurrentServerReqs  = 32
 	stderrTailLimit          = 2048
 	probeDefaultTimeout      = 5 * time.Second
 	defaultInitializeTimeout = 30 * time.Second
+	closeForceKillGrace      = 2 * time.Second
 )
 
 // ServerRequestHandler handles a server-initiated JSON-RPC request.
@@ -80,21 +80,13 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	if binary == "" {
 		binary = "codex"
 	}
-	baseArgs := opts.Args
-	if len(baseArgs) == 0 {
-		baseArgs = []string{"app-server"}
-	}
-	args := make([]string, 0, len(baseArgs)+len(opts.ExtraArgs))
-	args = append(args, baseArgs...)
-	args = append(args, opts.ExtraArgs...)
+	args := BuildAppServerArgs(opts.Args, opts.ExtraArgs, opts.StrictConfigVersion)
 
 	cmd := exec.Command(binary, args...)
 	if cwd := CanonicalizeCWD(opts.CWD); cwd != "" {
 		cmd.Dir = cwd
 	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
+	cmd.Env = prepareCodexEnv(opts.Env, opts.HomePath)
 	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -113,7 +105,8 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 		return nil, fmt.Errorf("codex stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	wait, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("spawn codex (%s): %w", binary, err)
 	}
 
@@ -151,8 +144,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	}()
 	go func() {
 		wg.Wait()
-		waitErr := c.cmd.Wait()
-		c.finish(waitErr)
+		c.finish(wait())
 	}()
 
 	return c, nil
@@ -183,18 +175,26 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 
 	params := InitializeParams{
 		ClientInfo: ClientInfo{
-			Name:    "xocode",
-			Title:   "xocode",
-			Version: "0.1.0",
+			Name:    CodexClientName,
+			Title:   CodexClientTitle,
+			Version: CodexClientVersion,
 		},
 		Capabilities: &InitializeCapabilities{
 			ExperimentalAPI:           true,
 			OptOutNotificationMethods: []string{"turn/diff/updated"},
+			Extensions: map[string]any{
+				MCPAppExtensionID: map[string]any{
+					"mimeTypes": []string{MCPAppMIMEType},
+				},
+			},
 		},
 	}
 	var res InitializeResult
 	if err := c.Request(initCtx, "initialize", params, &res); err != nil {
-		return nil, err
+		var rpcErr *RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32600 || rpcErr.Message != "Already initialized" {
+			return nil, err
+		}
 	}
 	if err := c.Notify("initialized", nil); err != nil {
 		return nil, err
@@ -547,7 +547,7 @@ func (c *Client) Close() error {
 	select {
 	case <-c.doneCh:
 		return nil
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(closeForceKillGrace):
 		if c.cmd != nil && c.cmd.Process != nil {
 			_ = c.cmd.Process.Kill()
 		}
@@ -556,8 +556,6 @@ func (c *Client) Close() error {
 	}
 }
 
-// ProbeVersion runs a passive `codex --version` check without opening a session,
-// starting MCP servers, or triggering hooks.
 func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
 	bin := strings.TrimSpace(binary)
 	if bin == "" {
@@ -575,9 +573,7 @@ func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []
 	args = append(args, "--version")
 
 	cmd := exec.CommandContext(probeCtx, bin, args...)
-	if len(env) > 0 {
-		cmd.Env = env
-	}
+	cmd.Env = prepareCodexEnv(env, "")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("codex --version failed: %w (%s)", err, strings.TrimSpace(string(out)))

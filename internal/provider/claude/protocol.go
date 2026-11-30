@@ -3,8 +3,10 @@ package claude
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,23 +16,209 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// DriverName is the canonical provider driver identifier for Claude Code.
-const DriverName = "claude"
+const (
+	DriverName                = "claude"
+	ClaudeEntrypointEnvVar    = "CLAUDE_CODE_ENTRYPOINT"
+	ClaudeEntrypointValue     = "t3-code"
+	ClaudeMinSupportedVersion = "2.1.280"
+	ClaudeMinGracefulVersion  = "2.1.111"
+)
 
-// LaunchOptions configures spawning the Claude CLI in bidirectional stream-json mode.
+type VersionCompatibility string
+
+const (
+	VersionSupported   VersionCompatibility = "supported"
+	VersionGraceful    VersionCompatibility = "graceful"
+	VersionUnsupported VersionCompatibility = "unsupported"
+	VersionUnknown     VersionCompatibility = "unknown"
+)
+
+var claudeHostSessionVars = []string{
+	"CLAUDECODE",
+	"CLAUDE_CODE_SESSION_ID",
+	"CLAUDE_CODE_HOST_SESSION_ID",
+	"CLAUDE_CODE_CHILD_SESSION",
+	"CLAUDE_CODE_SESSION_ATTENDED",
+	"CLAUDE_CODE_MESSAGING_SOCKET",
+	"CLAUDE_CODE_MESSAGING_TOKEN",
+	"CLAUDE_CODE_EXECPATH",
+	"CLAUDE_CODE_DESKTOP_APP_VERSION",
+	"CLAUDE_EFFORT",
+	"CLAUDE_PID",
+	"CLAUDE_AGENT_SDK_VERSION",
+	"ELECTRON_RUN_AS_NODE",
+}
+
 type LaunchOptions struct {
 	Binary          string
 	ExtraArgs       []string
 	CWD             string
 	Env             []string
+	HomePath        string
 	Model           string
 	Effort          string
 	Settings        map[string]any
 	PermissionMode  string
 	ResumeSessionID string
+	ResumeSessionAt string
 	ForkSession     bool
 	IncludePartials bool
 	ToolConfig      string
+}
+
+var claudeVersionPattern = regexp.MustCompile(`(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)
+
+func ParseClaudeVersion(output string) string {
+	m := claudeVersionPattern.FindStringSubmatch(output)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+type claudeSemver struct {
+	major int
+	minor int
+	patch int
+	pre   string
+}
+
+func parseClaudeSemver(raw string) (claudeSemver, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if trimmed == "" {
+		return claudeSemver{}, false
+	}
+	core, pre, _ := strings.Cut(trimmed, "-")
+	core, _, _ = strings.Cut(core, "+")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return claudeSemver{}, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+		return claudeSemver{}, false
+	}
+	return claudeSemver{major: major, minor: minor, patch: patch, pre: pre}, true
+}
+
+func compareClaudeSemver(a, b claudeSemver) int {
+	if a.major != b.major {
+		if a.major < b.major {
+			return -1
+		}
+		return 1
+	}
+	if a.minor != b.minor {
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	}
+	if a.patch != b.patch {
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func ClaudeVersionCompatibility(raw string) VersionCompatibility {
+	v, ok := parseClaudeSemver(raw)
+	if !ok || v.pre != "" {
+		return VersionUnknown
+	}
+	minSupported, _ := parseClaudeSemver(ClaudeMinSupportedVersion)
+	minGraceful, _ := parseClaudeSemver(ClaudeMinGracefulVersion)
+	if compareClaudeSemver(v, minGraceful) < 0 {
+		return VersionUnsupported
+	}
+	if compareClaudeSemver(v, minSupported) < 0 {
+		return VersionGraceful
+	}
+	return VersionSupported
+}
+
+func expandClaudeHomePath(raw, homeDir string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || homeDir == "" {
+		return trimmed
+	}
+	if trimmed == "~" {
+		return homeDir
+	}
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return filepath.Join(homeDir, trimmed[2:])
+	}
+	return trimmed
+}
+
+func isScrubbedClaudeVar(name string) bool {
+	return slices.Contains(claudeHostSessionVars, name)
+}
+
+func BuildClaudeEnv(hostEnv, overrideEnv []string, homePath, homeDir string) []string {
+	entries := make(map[string]string, len(hostEnv)+len(overrideEnv)+2)
+	order := make([]string, 0, len(hostEnv)+len(overrideEnv)+2)
+	set := func(k, v string) {
+		if _, exists := entries[k]; !exists {
+			order = append(order, k)
+		}
+		entries[k] = v
+	}
+
+	for _, entry := range hostEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || isScrubbedClaudeVar(k) {
+			continue
+		}
+		set(k, v)
+	}
+	set(ClaudeEntrypointEnvVar, ClaudeEntrypointValue)
+	for _, entry := range overrideEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			set(k, v)
+		}
+	}
+	if expandedHome := expandClaudeHomePath(homePath, homeDir); expandedHome != "" {
+		set("CLAUDE_CONFIG_DIR", expandedHome)
+	}
+
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		out = append(out, k+"="+entries[k])
+	}
+	return out
+}
+
+func prepareClaudeEnv(cfgEnv []string, homePath string) []string {
+	homeDir, _ := os.UserHomeDir()
+	if len(cfgEnv) == 0 {
+		return BuildClaudeEnv(os.Environ(), nil, homePath, homeDir)
+	}
+	hasPath := slices.ContainsFunc(cfgEnv, func(e string) bool {
+		k, _, ok := strings.Cut(e, "=")
+		return ok && strings.EqualFold(k, "PATH")
+	})
+	if !hasPath {
+		return BuildClaudeEnv(os.Environ(), cfgEnv, homePath, homeDir)
+	}
+	hostEntrypoint, hostHasEntrypoint := os.LookupEnv(ClaudeEntrypointEnvVar)
+	entrypointCount := 0
+	var lastEntrypoint string
+	for _, entry := range cfgEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == ClaudeEntrypointEnvVar {
+			entrypointCount++
+			lastEntrypoint = v
+		}
+	}
+	var overrides []string
+	if entrypointCount > 1 || (entrypointCount == 1 && (!hostHasEntrypoint || lastEntrypoint != hostEntrypoint)) {
+		overrides = append(overrides, ClaudeEntrypointEnvVar+"="+lastEntrypoint)
+	}
+	return BuildClaudeEnv(cfgEnv, overrides, homePath, homeDir)
 }
 
 func IsValidCLIEffort(effort string) bool {
@@ -121,6 +309,9 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	}
 	if resume := strings.TrimSpace(opts.ResumeSessionID); resume != "" {
 		args = append(args, "--resume", resume)
+		if resumeAt := strings.TrimSpace(opts.ResumeSessionAt); resumeAt != "" {
+			args = append(args, "--resume-session-at", resumeAt)
+		}
 		if opts.ForkSession {
 			args = append(args, "--fork-session")
 		}
@@ -447,7 +638,6 @@ type RateLimitEventMessage struct {
 	RateLimitInfo RateLimitInfo `json:"rate_limit_info"`
 }
 
-// ControlRequestBody is the inner "request" object inside a control_request frame.
 type ControlRequestBody struct {
 	Subtype               string          `json:"subtype"`
 	ToolName              string          `json:"tool_name,omitempty"`
@@ -455,6 +645,7 @@ type ControlRequestBody struct {
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
 	BlockedPath           string          `json:"blocked_path,omitempty"`
 	DecisionReason        string          `json:"decision_reason,omitempty"`
+	MatchedAskRule        json.RawMessage `json:"matched_ask_rule,omitempty"`
 	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
 	MessageUUID           string          `json:"message_uuid,omitempty"`
@@ -463,6 +654,12 @@ type ControlRequestBody struct {
 	Mode                  string          `json:"mode,omitempty"`
 	Model                 string          `json:"model,omitempty"`
 	Settings              map[string]any  `json:"settings,omitempty"`
+	Servers               map[string]any  `json:"servers,omitempty"`
+	MCPServerName         string          `json:"mcp_server_name,omitempty"`
+	Message               string          `json:"message,omitempty"`
+	URL                   string          `json:"url,omitempty"`
+	ElicitationID         string          `json:"elicitation_id,omitempty"`
+	RequestedSchema       json.RawMessage `json:"requested_schema,omitempty"`
 }
 
 // ControlRequestMessage is sent in either direction as {"type":"control_request",...}.
@@ -486,14 +683,19 @@ type ControlResponseMessage struct {
 	Response ControlResponseBody `json:"response"`
 }
 
-// PermissionResult is the payload returned in response to a `can_use_tool` control_request.
 type PermissionResult struct {
-	Behavior           string          `json:"behavior"` // "allow" or "deny"
-	UpdatedInput       json.RawMessage `json:"updatedInput,omitempty"`
-	UpdatedPermissions json.RawMessage `json:"updatedPermissions,omitempty"`
-	Message            string          `json:"message,omitempty"`
-	Interrupt          bool            `json:"interrupt,omitempty"`
-	ToolUseID          string          `json:"toolUseID,omitempty"`
+	Behavior               string          `json:"behavior"`
+	UpdatedInput           json.RawMessage `json:"updatedInput,omitempty"`
+	UpdatedPermissions     json.RawMessage `json:"updatedPermissions,omitempty"`
+	DecisionClassification string          `json:"decisionClassification,omitempty"`
+	Message                string          `json:"message,omitempty"`
+	Interrupt              bool            `json:"interrupt,omitempty"`
+	ToolUseID              string          `json:"toolUseID,omitempty"`
+}
+
+type ElicitationResult struct {
+	Action  string          `json:"action"`
+	Content json.RawMessage `json:"content,omitempty"`
 }
 
 // AskUserQuestionInput decodes the tool input of Claude's AskUserQuestion tool.
@@ -515,12 +717,12 @@ type AskUserQuestionOption struct {
 	Description string `json:"description,omitempty"`
 }
 
-// OutgoingUserMessage is the NDJSON frame sent to Claude CLI stdin to start or steer a turn.
 type OutgoingUserMessage struct {
 	Type            string              `json:"type"`
 	UUID            string              `json:"uuid,omitempty"`
 	SessionID       string              `json:"session_id,omitempty"`
 	ParentToolUseID *string             `json:"parent_tool_use_id"`
+	Priority        string              `json:"priority,omitempty"`
 	Message         OutgoingMessageBody `json:"message"`
 }
 
@@ -566,13 +768,23 @@ func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
 	}{b.Role, blocks})
 }
 
-// NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
 func NewUserPromptFrame(sessionID, commandID string, body OutgoingMessageBody) OutgoingUserMessage {
 	return OutgoingUserMessage{
 		Type:            "user",
 		UUID:            commandID,
 		SessionID:       sessionID,
 		ParentToolUseID: nil,
+		Message:         body,
+	}
+}
+
+func NewSteerUserPromptFrame(sessionID, commandID string, body OutgoingMessageBody) OutgoingUserMessage {
+	return OutgoingUserMessage{
+		Type:            "user",
+		UUID:            commandID,
+		SessionID:       sessionID,
+		ParentToolUseID: nil,
+		Priority:        "next",
 		Message:         body,
 	}
 }

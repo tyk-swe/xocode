@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -423,16 +424,20 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		defer cancel()
 	}
 
-	args := a.cfg.Args
-	if len(args) == 0 {
-		args = []string{"app-server", "--stdio"}
+	strictVersion := ""
+	if slices.Contains(a.cfg.ExtraArgs, "--strict-config") {
+		if ver, verErr := ProbeVersion(discoverCtx, a.cfg.Binary, nil, prepareCodexEnv(a.cfg.Env, a.cfg.HomePath)); verErr == nil {
+			strictVersion = ParseCodexVersion(ver)
+		}
 	}
 
 	client, err := StartClient(discoverCtx, LaunchOptions{
-		Binary:    a.cfg.Binary,
-		Args:      args,
-		ExtraArgs: a.cfg.ExtraArgs,
-		Env:       a.cfg.Env,
+		Binary:              a.cfg.Binary,
+		Args:                a.cfg.Args,
+		ExtraArgs:           a.cfg.ExtraArgs,
+		Env:                 a.cfg.Env,
+		HomePath:            a.cfg.HomePath,
+		StrictConfigVersion: strictVersion,
 	}, nil)
 	if err != nil {
 		return a.fallbackCatalog(), nil

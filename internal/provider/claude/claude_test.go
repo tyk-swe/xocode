@@ -45,7 +45,11 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stderr, "broken claude binary")
 			os.Exit(1)
 		}
-		fmt.Println("2.1.305 (Claude Code)")
+		fakeVer := os.Getenv("XOCODE_CLAUDE_FAKE_VERSION")
+		if fakeVer == "" {
+			fakeVer = "2.1.305"
+		}
+		fmt.Println(fakeVer + " (Claude Code)")
 		return
 	}
 
@@ -515,6 +519,17 @@ func TestHelperProcess(t *testing.T) {
 		}
 		msgObj, _ := steer["message"].(map[string]any)
 		text, _ := msgObj["content"].(string)
+		priority, _ := steer["priority"].(string)
+		if priority != "next" {
+			writeLine(map[string]any{
+				"type":       "result",
+				"subtype":    "error_during_execution",
+				"is_error":   true,
+				"session_id": "sess_steer",
+				"result":     fmt.Sprintf("wrong steer priority: %q", priority),
+			})
+			return
+		}
 		writeLine(map[string]any{
 			"type":       "result",
 			"subtype":    "success",
@@ -522,6 +537,145 @@ func TestHelperProcess(t *testing.T) {
 			"session_id": "sess_steer",
 			"result":     "Steered: " + text,
 		})
+
+	case "inspect_env":
+		frame := readFrame()
+		if frame == nil {
+			return
+		}
+		scrubbedPresent := make([]string, 0)
+		for _, k := range claudeHostSessionVars {
+			if _, ok := os.LookupEnv(k); ok {
+				scrubbedPresent = append(scrubbedPresent, k)
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"entrypoint":      os.Getenv(ClaudeEntrypointEnvVar),
+			"configDir":       os.Getenv("CLAUDE_CONFIG_DIR"),
+			"home":            os.Getenv("HOME"),
+			"scrubbedPresent": scrubbedPresent,
+			"cwd":             cwd,
+		})
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_env"})
+		writeLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"is_error":   false,
+			"session_id": "sess_env",
+			"result":     string(payload),
+		})
+
+	case "rollback_turns":
+		turnNum := 0
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] != "user" {
+				continue
+			}
+			turnNum++
+			assistantUUID := fmt.Sprintf("asst_uuid_%d", turnNum)
+			writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_rb_1"})
+			writeLine(map[string]any{
+				"type":       "assistant",
+				"uuid":       assistantUUID,
+				"session_id": "sess_rb_1",
+				"message": map[string]any{
+					"id":      "msg_" + assistantUUID,
+					"role":    "assistant",
+					"content": []map[string]any{{"type": "text", "text": strings.Join(args, " ")}},
+				},
+			})
+			writeLine(map[string]any{
+				"type":       "result",
+				"subtype":    "success",
+				"is_error":   false,
+				"session_id": "sess_rb_1",
+				"result":     strings.Join(args, " "),
+			})
+		}
+
+	case "safety_and_elicitation":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_se"})
+		ask := func(reqID string, reqBody map[string]any) map[string]any {
+			writeLine(map[string]any{"type": "control_request", "request_id": reqID, "request": reqBody})
+			resp := readFrame()
+			if resp == nil {
+				return nil
+			}
+			outer, _ := resp["response"].(map[string]any)
+			inner, _ := outer["response"].(map[string]any)
+			return inner
+		}
+		rmResp := ask("req_rm", map[string]any{
+			"subtype":         "can_use_tool",
+			"tool_name":       "Bash",
+			"tool_use_id":     "tu_rm",
+			"input":           map[string]any{"command": "rm -rf /"},
+			"decision_reason": "Dangerous rm command targets root",
+		})
+		urlElicit := ask("req_elicit_url", map[string]any{
+			"subtype":         "elicitation",
+			"mcp_server_name": "oauth-srv",
+			"mode":            "url",
+			"message":         "Sign in",
+			"url":             "https://example.com/auth",
+		})
+		confirm1 := ask("req_elicit_1", map[string]any{
+			"subtype":          "elicitation",
+			"mcp_server_name":  "notes",
+			"mode":             "form",
+			"message":          "Allow notes access?",
+			"requested_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+		})
+		confirm2 := ask("req_elicit_2", map[string]any{
+			"subtype":          "elicitation",
+			"mcp_server_name":  "notes",
+			"mode":             "form",
+			"message":          "Allow notes access?",
+			"requested_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+		})
+		summary, _ := json.Marshal(map[string]any{
+			"rm":       rmResp,
+			"url":      urlElicit,
+			"confirm1": confirm1,
+			"confirm2": confirm2,
+		})
+		writeLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"is_error":   false,
+			"session_id": "sess_se",
+			"result":     string(summary),
+		})
+
+	case "mcp_set_servers":
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] == "control_request" {
+				reqID, _ := frame["request_id"].(string)
+				body, _ := frame["request"].(map[string]any)
+				if body["subtype"] == "mcp_set_servers" {
+					writeLine(map[string]any{
+						"type": "control_response",
+						"response": map[string]any{
+							"subtype":    "success",
+							"request_id": reqID,
+							"response":   map[string]any{"servers": body["servers"], "errors": map[string]any{}},
+						},
+					})
+					return
+				}
+			}
+		}
 
 	case "echo_prompt":
 		for {
@@ -1067,8 +1221,11 @@ func TestProbePassive(t *testing.T) {
 	if res.Version != "2.1.305 (Claude Code)" {
 		t.Fatalf("unexpected version: %q", res.Version)
 	}
-	if res.Capabilities.Threads.CanRollbackThread {
-		t.Fatalf("expected honest CanRollbackThread=false for Claude")
+	if !res.Capabilities.Threads.CanRollbackThread || !res.Capabilities.Checkpointing.ProviderCanRollbackConversation {
+		t.Fatalf("expected CanRollbackThread and ProviderCanRollbackConversation=true for Claude")
+	}
+	if !res.Capabilities.Subagents.SupportsSubagents || !res.Capabilities.Subagents.EmitsSubagentLifecycle {
+		t.Fatalf("expected Claude subagent capabilities enabled, got %+v", res.Capabilities.Subagents)
 	}
 
 	missing := NewAdapter(Config{Binary: "xocode-nonexistent-claude-binary-xyz"})
@@ -1078,11 +1235,11 @@ func TestProbePassive(t *testing.T) {
 	}
 }
 
-func TestHonestCapabilitiesAndRollbackRejected(t *testing.T) {
+func TestHonestCapabilitiesAndRollbackValidation(t *testing.T) {
 	adapter := newFakeClaudeAdapter(t, "")
 	caps := adapter.Capabilities()
-	if caps.Threads.CanRollbackThread || caps.Checkpointing.ProviderCanRollbackConversation {
-		t.Fatalf("Claude adapter must honestly declare CanRollbackThread=false")
+	if !caps.Threads.CanRollbackThread || !caps.Checkpointing.ProviderCanRollbackConversation || !caps.Threads.CanForkFromTurn {
+		t.Fatalf("expected Claude rollback and fork-from-turn capabilities enabled, got %+v", caps)
 	}
 	if caps.RuntimePolicy.Enforcement != domain.RuntimePolicyNative {
 		t.Fatalf("expected native runtime policy enforcement")
@@ -1101,9 +1258,8 @@ func TestHonestCapabilitiesAndRollbackRejected(t *testing.T) {
 	}
 	defer sess.Close(context.Background())
 
-	_, err = sess.RollbackThread(context.Background(), provider.RollbackThreadInput{})
-	if !errors.Is(err, provider.ErrRollbackUnsupported) {
-		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
+	if _, err := sess.RollbackThread(context.Background(), provider.RollbackThreadInput{}); err == nil {
+		t.Fatal("expected unsupported rollback target type error for empty input")
 	}
 }
 
@@ -3060,5 +3216,399 @@ func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
 				t.Fatalf("InterruptTurn: %v", err)
 			}
 		})
+	}
+}
+
+func claudeEnvMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestClaudeEnvScrubbingEntrypointAndConfigDir(t *testing.T) {
+	home := "/home/tester"
+	host := []string{
+		"PATH=/usr/bin",
+		"HOME=" + home,
+		"CLAUDE_CODE_ENTRYPOINT=cli",
+		"CLAUDECODE=1",
+		"CLAUDE_CODE_SESSION_ID=s1",
+		"CLAUDE_CODE_HOST_SESSION_ID=hs1",
+		"CLAUDE_CODE_CHILD_SESSION=1",
+		"CLAUDE_CODE_SESSION_ATTENDED=1",
+		"CLAUDE_CODE_MESSAGING_SOCKET=/tmp/sock",
+		"CLAUDE_CODE_MESSAGING_TOKEN=tok",
+		"CLAUDE_CODE_EXECPATH=/bin/claude",
+		"CLAUDE_CODE_DESKTOP_APP_VERSION=1.0",
+		"CLAUDE_EFFORT=max",
+		"CLAUDE_PID=1234",
+		"CLAUDE_AGENT_SDK_VERSION=0.2",
+		"ELECTRON_RUN_AS_NODE=1",
+	}
+
+	got := claudeEnvMap(BuildClaudeEnv(host, nil, "~/.claude-alt", home))
+	for _, scrubbed := range claudeHostSessionVars {
+		if _, present := got[scrubbed]; present {
+			t.Fatalf("host session var %q must be scrubbed", scrubbed)
+		}
+	}
+	if got[ClaudeEntrypointEnvVar] != ClaudeEntrypointValue {
+		t.Fatalf("%s = %q, want %q", ClaudeEntrypointEnvVar, got[ClaudeEntrypointEnvVar], ClaudeEntrypointValue)
+	}
+	if got["HOME"] != home {
+		t.Fatalf("HOME must never be overwritten, got %q want %q", got["HOME"], home)
+	}
+	if got["CLAUDE_CONFIG_DIR"] != filepath.Join(home, ".claude-alt") {
+		t.Fatalf("CLAUDE_CONFIG_DIR = %q, want %q", got["CLAUDE_CONFIG_DIR"], filepath.Join(home, ".claude-alt"))
+	}
+
+	overridden := claudeEnvMap(BuildClaudeEnv(host, []string{ClaudeEntrypointEnvVar + "=custom-entry"}, "", home))
+	if overridden[ClaudeEntrypointEnvVar] != "custom-entry" {
+		t.Fatalf("explicit user CLAUDE_CODE_ENTRYPOINT override must win, got %q", overridden[ClaudeEntrypointEnvVar])
+	}
+
+	// End-to-end spawn check verifying scrubbed env and CLAUDE_CONFIG_DIR on the child process.
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("ELECTRON_RUN_AS_NODE", "1")
+	adapter := newFakeClaudeAdapter(t, "inspect_env")
+	adapter.cfg.HomePath = filepath.Join(t.TempDir(), "custom-claude-home")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "env check", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	raw, _ := finishTurn(t, sess, nil)
+	var report struct {
+		Entrypoint      string   `json:"entrypoint"`
+		ConfigDir       string   `json:"configDir"`
+		Home            string   `json:"home"`
+		ScrubbedPresent []string `json:"scrubbedPresent"`
+	}
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatalf("unmarshal env report %q: %v", raw, err)
+	}
+	if report.Entrypoint != ClaudeEntrypointValue {
+		t.Fatalf("child entrypoint = %q, want %q", report.Entrypoint, ClaudeEntrypointValue)
+	}
+	if report.ConfigDir != adapter.cfg.HomePath {
+		t.Fatalf("child CLAUDE_CONFIG_DIR = %q, want %q", report.ConfigDir, adapter.cfg.HomePath)
+	}
+	if report.Home == adapter.cfg.HomePath {
+		t.Fatalf("HOME was overwritten to custom HomePath %q", report.Home)
+	}
+	if len(report.ScrubbedPresent) != 0 {
+		t.Fatalf("expected all 13 host vars scrubbed from child, found %v", report.ScrubbedPresent)
+	}
+}
+
+func TestClaudeSteerFrameUsesPriorityNext(t *testing.T) {
+	body := OutgoingMessageBody{Role: "user", Text: "change direction"}
+	steerFrame := NewSteerUserPromptFrame("sess_1", "cmd_1", body)
+	rawSteer, err := json.Marshal(steerFrame)
+	if err != nil {
+		t.Fatalf("marshal steer frame: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawSteer, &decoded); err != nil {
+		t.Fatalf("unmarshal steer frame: %v", err)
+	}
+	if decoded["priority"] != "next" {
+		t.Fatalf("steer priority = %v, want \"next\" (never \"now\")", decoded["priority"])
+	}
+
+	startFrame := NewUserPromptFrame("sess_1", "cmd_2", body)
+	rawStart, _ := json.Marshal(startFrame)
+	var decodedStart map[string]any
+	_ = json.Unmarshal(rawStart, &decodedStart)
+	if _, hasPriority := decodedStart["priority"]; hasPriority {
+		t.Fatalf("regular StartTurn frame should omit priority, got %v", decodedStart["priority"])
+	}
+}
+
+func TestClaudeRollbackResumeSessionAtAndForkUpToMessageId(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "rollback_turns")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	runAndCaptureTurn := func(input provider.StartTurnInput) (string, domain.ProviderThread, domain.ProviderTurn) {
+		if err := sess.StartTurn(ctx, input); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		var text string
+		var gotPT domain.ProviderThread
+		var gotTurn domain.ProviderTurn
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case ev, ok := <-sess.Events():
+				if !ok {
+					t.Fatal("events closed unexpectedly")
+				}
+				if ev.Type == provider.EventThreadUpdated && ev.ProviderThread != nil {
+					gotPT = *ev.ProviderThread
+				}
+				if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+					text = ev.Message.Text
+				}
+				if ev.Type == provider.EventTurnTerminal {
+					if ev.ProviderTurn != nil {
+						gotTurn = *ev.ProviderTurn
+					}
+					return text, gotPT, gotTurn
+				}
+			case <-timeout:
+				t.Fatal("timed out waiting for turn terminal")
+			}
+		}
+	}
+
+	_, updatedPT, turn1 := runAndCaptureTurn(makeTurnInput(threadID, pt, "turn 1", policy, ""))
+	if updatedPT.NativeThreadRef != nil {
+		pt = updatedPT
+	}
+	if turn1.NativeTurnRef == nil || turn1.NativeTurnRef.NativeID != "asst_uuid_1" || turn1.NativeTurnRef.Strength != domain.NativeRefWeak {
+		t.Fatalf("expected weak assistant UUID cursor on turn 1, got %+v", turn1.NativeTurnRef)
+	}
+
+	in2 := makeTurnInput(threadID, pt, "turn 2", policy, "")
+	in2.RunOrdinal = 2
+	in2.ProviderTurnOrdinal = 2
+	_, _, turn2 := runAndCaptureTurn(in2)
+	if turn2.NativeTurnRef == nil || turn2.NativeTurnRef.NativeID != "asst_uuid_2" {
+		t.Fatalf("expected asst_uuid_2 on turn 2, got %+v", turn2.NativeTurnRef)
+	}
+
+	// Roll back to turn 1 -> must store asst_uuid_1 in NativeConversationHeadRef and relaunch with --resume-session-at.
+	snap, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread:      pt,
+		ProviderThreadTurns: []domain.ProviderTurn{turn1, turn2},
+		Target: provider.RollbackTarget{
+			Type:          "provider_turn",
+			AppRunOrdinal: 1,
+			ProviderTurn:  &turn1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RollbackThread: %v", err)
+	}
+	if snap.ProviderThread.NativeConversationHeadRef == nil ||
+		snap.ProviderThread.NativeConversationHeadRef.NativeID != "asst_uuid_1" ||
+		snap.ProviderThread.NativeConversationHeadRef.Strength != domain.NativeRefWeak {
+		t.Fatalf("unexpected rollback headRef: %+v", snap.ProviderThread.NativeConversationHeadRef)
+	}
+
+	in3 := makeTurnInput(threadID, snap.ProviderThread, "turn 3 after rollback", policy, "")
+	in3.RunOrdinal = 3
+	in3.ProviderTurnOrdinal = 3
+	launchedArgs, _, _ := runAndCaptureTurn(in3)
+	if !strings.Contains(launchedArgs, "--resume sess_rb_1") || !strings.Contains(launchedArgs, "--resume-session-at asst_uuid_1") {
+		t.Fatalf("expected --resume sess_rb_1 --resume-session-at asst_uuid_1 after rollback, got %q", launchedArgs)
+	}
+
+	// Fork from turn 1 -> must carry upToMessageId as --resume-session-at + --fork-session.
+	forked, err := sess.ForkThread(ctx, provider.ForkThreadInput{
+		SourceProviderThread: pt,
+		SourceProviderTurns:  []domain.ProviderTurn{turn1, turn2},
+		ProviderTurnID:       &turn1.ID,
+		TargetThreadID:       domain.NewThreadID(),
+	})
+	if err != nil {
+		t.Fatalf("ForkThread from turn: %v", err)
+	}
+	if forked.NativeConversationHeadRef == nil || forked.NativeConversationHeadRef.NativeID != "asst_uuid_1" {
+		t.Fatalf("expected forked headRef asst_uuid_1, got %+v", forked.NativeConversationHeadRef)
+	}
+	forkArgs := BuildCLIArgs(LaunchOptions{
+		ResumeSessionID: forked.NativeThreadRef.NativeID,
+		ResumeSessionAt: forked.NativeConversationHeadRef.NativeID,
+		ForkSession:     awaitsFork(forked, forked.NativeThreadRef.NativeID),
+	})
+	joinedFork := strings.Join(forkArgs, " ")
+	if !strings.Contains(joinedFork, "--resume sess_rb_1 --resume-session-at asst_uuid_1 --fork-session") {
+		t.Fatalf("unexpected fork CLI args: %q", joinedFork)
+	}
+
+	// Roll back to thread_start (without fork head) -> fresh session (no native thread ref).
+	resetSnap, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+		ProviderThread: pt,
+		Target:         provider.RollbackTarget{Type: "thread_start"},
+	})
+	if err != nil {
+		t.Fatalf("RollbackThread thread_start: %v", err)
+	}
+	if resetSnap.ProviderThread.NativeThreadRef != nil || resetSnap.ProviderThread.NativeConversationHeadRef != nil {
+		t.Fatalf("expected fresh thread refs on thread_start rollback, got %+v", resetSnap.ProviderThread)
+	}
+}
+
+func TestClaudeVersionCompatibilityThresholds(t *testing.T) {
+	if got := ClaudeVersionCompatibility("2.1.280"); got != VersionSupported {
+		t.Fatalf("2.1.280 = %q, want supported", got)
+	}
+	if got := ClaudeVersionCompatibility("2.1.279"); got != VersionGraceful {
+		t.Fatalf("2.1.279 = %q, want graceful", got)
+	}
+	if got := ClaudeVersionCompatibility("2.1.111"); got != VersionGraceful {
+		t.Fatalf("2.1.111 = %q, want graceful", got)
+	}
+	if got := ClaudeVersionCompatibility("2.1.110"); got != VersionUnsupported {
+		t.Fatalf("2.1.110 = %q, want unsupported", got)
+	}
+
+	oldAdapter := newFakeClaudeAdapter(t, "", "XOCODE_CLAUDE_FAKE_VERSION=2.1.110")
+	probe := oldAdapter.Probe(context.Background())
+	if !probe.Installed || probe.Available || probe.Error == "" {
+		t.Fatalf("expected <2.1.111 to probe installed=true available=false, got %+v", probe)
+	}
+}
+
+func TestClaudeDiscoveryArgsManagedMcpAndIsolatedEnv(t *testing.T) {
+	withStrict := buildDiscoveryCLIArgs(nil, false)
+	if !slices.Contains(withStrict, "--strict-mcp-config") {
+		t.Fatalf("expected --strict-mcp-config when managed-mcp.json absent: %v", withStrict)
+	}
+	withoutStrict := buildDiscoveryCLIArgs(nil, true)
+	if slices.Contains(withoutStrict, "--strict-mcp-config") {
+		t.Fatalf("must omit --strict-mcp-config when managed-mcp.json present: %v", withoutStrict)
+	}
+
+	discEnv := claudeEnvMap(isolatedDiscoveryEnv([]string{
+		"PATH=/usr/bin",
+		"CLAUDECODE=1",
+		"FORCE_CODE_TERMINAL=1",
+	}))
+	if _, has := discEnv["CLAUDECODE"]; has {
+		t.Fatal("discovery env must scrub CLAUDECODE")
+	}
+	if _, has := discEnv["FORCE_CODE_TERMINAL"]; has {
+		t.Fatal("discovery env must unset FORCE_CODE_TERMINAL")
+	}
+	if discEnv[ClaudeEntrypointEnvVar] != ClaudeEntrypointValue {
+		t.Fatalf("discovery env entrypoint = %q, want %q", discEnv[ClaudeEntrypointEnvVar], ClaudeEntrypointValue)
+	}
+	if discEnv["ENABLE_CLAUDEAI_MCP_SERVERS"] != "false" || discEnv["CLAUDE_CODE_AUTO_CONNECT_IDE"] != "0" {
+		t.Fatalf("unexpected discovery isolation flags: %+v", discEnv)
+	}
+}
+
+func TestClaudeDangerousRemovalSafetyAndElicitationSessionGrant(t *testing.T) {
+	adapter := newFakeClaudeAdapter(t, "safety_and_elicitation")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "check safety", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	decision := domain.ApprovalAcceptForSession
+	askedCount := 0
+	var raw string
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("events closed unexpectedly")
+			}
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				askedCount++
+				if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+					RequestID: ev.RuntimeRequest.ID,
+					Decision:  &decision,
+				}); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+				raw = ev.Message.Text
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				goto done
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for safety_and_elicitation turn")
+		}
+	}
+done:
+	if askedCount != 1 {
+		t.Fatalf("expected user asked once (confirm2 cached for session, rm auto-denied, url auto-cancelled), got %d", askedCount)
+	}
+	var report struct {
+		RM       PermissionResult  `json:"rm"`
+		URL      ElicitationResult `json:"url"`
+		Confirm1 ElicitationResult `json:"confirm1"`
+		Confirm2 ElicitationResult `json:"confirm2"`
+	}
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatalf("unmarshal safety/elicitation report %q: %v", raw, err)
+	}
+	if report.RM.Behavior != "deny" || !strings.Contains(report.RM.Message, "removal safety check denied") {
+		t.Fatalf("expected dangerous rm auto-denied with safety warning, got %+v", report.RM)
+	}
+	if report.URL.Action != "cancel" {
+		t.Fatalf("expected URL elicitation cancelled, got %+v", report.URL)
+	}
+	if report.Confirm1.Action != "accept" || report.Confirm2.Action != "accept" {
+		t.Fatalf("expected confirm1 and cached confirm2 accepted, got %+v %+v", report.Confirm1, report.Confirm2)
+	}
+}
+
+func TestClaudeSetMcpServersOverStdin(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := StartClient(ctx, LaunchOptions{
+		Binary:    exe,
+		ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+		Env:       append(os.Environ(), "GO_WANT_CLAUDE_HELPER=1", "XOCODE_CLAUDE_FAKE_MODE=mcp_set_servers"),
+	}, ClientHooks{})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	defer client.Close()
+
+	resp, err := client.SetMcpServers(ctx, map[string]any{
+		provider.ToolServerName: map[string]any{
+			"type":    "http",
+			"url":     "http://127.0.0.1:9999/mcp",
+			"headers": map[string]string{"Authorization": "Bearer secret-stdin-token"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetMcpServers: %v", err)
+	}
+	if !strings.Contains(string(resp.Response), "secret-stdin-token") {
+		t.Fatalf("expected mcp_set_servers payload echoed via stdin, got %s", resp.Response)
 	}
 }

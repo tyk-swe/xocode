@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -404,11 +405,40 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 	return discovered, defaultSlug, nil
 }
 
-func isolatedDiscoveryEnv(baseEnv []string) []string {
-	src := baseEnv
-	if len(src) == 0 {
-		src = os.Environ()
+func hasClaudeManagedMcpConfig() bool {
+	var path string
+	switch runtime.GOOS {
+	case "darwin":
+		path = "/Library/Application Support/ClaudeCode/managed-mcp.json"
+	case "windows":
+		path = `C:\Program Files\ClaudeCode\managed-mcp.json`
+	default:
+		path = "/etc/claude-code/managed-mcp.json"
 	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func buildDiscoveryCLIArgs(extraArgs []string, managedMcpConfig bool) []string {
+	args := make([]string, 0, len(extraArgs)+14)
+	args = append(args, extraArgs...)
+	args = append(args,
+		"--print",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--no-session-persistence",
+		"--settings", `{"disableAllHooks":true}`,
+	)
+	if !managedMcpConfig {
+		args = append(args, "--strict-mcp-config")
+	}
+	args = append(args, "--mcp-config", `{"mcpServers":{}}`)
+	return args
+}
+
+func isolatedDiscoveryEnv(baseEnv []string) []string {
+	src := prepareClaudeEnv(baseEnv, "")
 	overrides := map[string]string{
 		"ENABLE_CLAUDEAI_MCP_SERVERS":       "false",
 		"CLAUDE_CODE_AUTO_CONNECT_IDE":      "0",
@@ -418,6 +448,9 @@ func isolatedDiscoveryEnv(baseEnv []string) []string {
 	for _, entry := range src {
 		key, _, hasEq := strings.Cut(entry, "=")
 		if hasEq {
+			if key == "FORCE_CODE_TERMINAL" {
+				continue
+			}
 			if _, overridden := overrides[key]; overridden {
 				continue
 			}
@@ -469,21 +502,19 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 	if bin == "" {
 		bin = "claude"
 	}
-	args := make([]string, 0, len(cfg.ExtraArgs)+14)
-	args = append(args, cfg.ExtraArgs...)
-	args = append(args,
-		"--print",
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--verbose",
-		"--no-session-persistence",
-		"--settings", `{"disableAllHooks":true}`,
-		"--strict-mcp-config",
-		"--mcp-config", `{"mcpServers":{}}`,
-	)
+	args := buildDiscoveryCLIArgs(cfg.ExtraArgs, hasClaudeManagedMcpConfig())
+
+	probeDir, dirErr := os.MkdirTemp("", "xocode-claude-probe-*")
+	if dirErr == nil {
+		defer func() { _ = os.RemoveAll(probeDir) }()
+	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = isolatedDiscoveryEnv(cfg.Env)
+	if probeDir != "" {
+		cmd.Dir = probeDir
+	}
+	cmd.Env = isolatedDiscoveryEnv(prepareClaudeEnv(cfg.Env, cfg.HomePath))
+	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -495,7 +526,8 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		return nil, "", fmt.Errorf("claude discovery stdout pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	wait, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		return nil, "", fmt.Errorf("spawn claude discovery: %w", err)
 	}
 	defer func() {
@@ -503,7 +535,7 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		_ = cmd.Wait()
+		_ = wait()
 	}()
 
 	const reqID = "probe_init_1"
