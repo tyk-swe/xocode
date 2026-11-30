@@ -158,6 +158,10 @@ func runFakeAgyHelper() {
 		switch method {
 		case acp.MethodInitialize:
 			rec.Initialize = rawParams
+			if scenario == "stdout_auth_prefix" {
+				_, _ = fmt.Fprintln(os.Stdout, AuthStdoutPrefix+"https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=s1")
+				return
+			}
 			hasLogout := os.Getenv("FAKE_AGY_NO_LOGOUT") != "1"
 			authMethods := []map[string]any{{"id": "oauth-personal", "name": "Log in with Google"}}
 			if os.Getenv("FAKE_AGY_NO_OAUTH") == "1" {
@@ -169,7 +173,9 @@ func runFakeAgyHelper() {
 				"mcpCapabilities":     map[string]any{"http": true},
 				"sessionCapabilities": map[string]any{"resume": map[string]any{}, "list": map[string]any{}},
 			}
-			if hasLogout {
+			if os.Getenv("FAKE_AGY_LOGOUT_FALSE") == "1" {
+				caps["auth"] = map[string]any{"logout": false}
+			} else if hasLogout {
 				caps["auth"] = map[string]any{"logout": true}
 			}
 			if os.Getenv("FAKE_AGY_SYSTEM_PROMPT_APPEND") == "1" {
@@ -1737,4 +1743,133 @@ func TestCLIReleaseParsingAndSessionCleanup(t *testing.T) {
 			t.Fatalf("expected %s removed after cleanup", p)
 		}
 	}
+}
+
+func TestAntigravityWireCapabilitiesLogoutGateAndStdoutAuth(t *testing.T) {
+	t.Parallel()
+
+	agyBin := fakeAgyBinary(t, "agy")
+
+	t.Run("wire_initialize_serializes_explicit_false_fs_and_terminal", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		cwd := t.TempDir()
+		recPath := filepath.Join(t.TempDir(), "rec.json")
+
+		ad := NewAdapter(Config{
+			InstanceID: "antigravity",
+			BinaryPath: agyBin,
+			StateDir:   stateDir,
+			UserHome:   t.TempDir(),
+			Auth:       AuthConfig{AuthMethod: AuthMethodOAuthPersonal},
+			Env: map[string]string{
+				"FAKE_AGY_HELPER":  "1",
+				"FAKE_AGY_VERSION": "1.5.12",
+				"FAKE_AGY_RECORD":  recPath,
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		sess, err := ad.OpenSession(ctx, provider.OpenSessionInput{
+			ThreadID:          domain.NewThreadID(),
+			ProviderSessionID: domain.NewProviderSessionID(),
+			RuntimePolicy:     provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: cwd},
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		_ = sess.Close(ctx)
+
+		raw, err := os.ReadFile(recPath)
+		if err != nil {
+			t.Fatalf("read fake record: %v", err)
+		}
+		var rec fakeAgyRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatalf("unmarshal fake record: %v", err)
+		}
+		wire := string(rec.Initialize)
+		if !strings.Contains(wire, `"writeTextFile":false`) {
+			t.Fatalf("expected explicit writeTextFile:false in initialize wire JSON, got %s", wire)
+		}
+		if !strings.Contains(wire, `"terminal":false`) {
+			t.Fatalf("expected explicit terminal:false in initialize wire JSON, got %s", wire)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "missing_auth_logout", env: map[string]string{"FAKE_AGY_HELPER": "1", "FAKE_AGY_VERSION": "1.5.12", "FAKE_AGY_NO_LOGOUT": "1"}},
+		{name: "false_auth_logout", env: map[string]string{"FAKE_AGY_HELPER": "1", "FAKE_AGY_VERSION": "1.5.12", "FAKE_AGY_LOGOUT_FALSE": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			cwd := t.TempDir()
+
+			ad := NewAdapter(Config{
+				InstanceID: "antigravity",
+				BinaryPath: agyBin,
+				StateDir:   stateDir,
+				UserHome:   t.TempDir(),
+				Auth:       AuthConfig{AuthMethod: AuthMethodOAuthPersonal},
+				Env:        tc.env,
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			_, err := ad.OpenSession(ctx, provider.OpenSessionInput{
+				ThreadID:          domain.NewThreadID(),
+				ProviderSessionID: domain.NewProviderSessionID(),
+				RuntimePolicy:     provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: cwd},
+			})
+			if err == nil {
+				t.Fatalf("expected handshake to reject %s", tc.name)
+			}
+			var ae *provider.AdapterError
+			if !errors.As(err, &ae) || ae.Code != "missing_auth_logout" {
+				t.Fatalf("expected missing_auth_logout AdapterError, got %T: %v", err, err)
+			}
+		})
+	}
+
+	t.Run("stdout_auth_prefix_classified_as_sign_in_required", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		cwd := t.TempDir()
+
+		ad := NewAdapter(Config{
+			InstanceID: "antigravity",
+			BinaryPath: agyBin,
+			StateDir:   stateDir,
+			UserHome:   t.TempDir(),
+			Auth:       AuthConfig{AuthMethod: AuthMethodOAuthPersonal},
+			Env: map[string]string{
+				"FAKE_AGY_HELPER":   "1",
+				"FAKE_AGY_VERSION":  "1.5.12",
+				"FAKE_AGY_SCENARIO": "stdout_auth_prefix",
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		_, err := ad.OpenSession(ctx, provider.OpenSessionInput{
+			ThreadID:          domain.NewThreadID(),
+			ProviderSessionID: domain.NewProviderSessionID(),
+			RuntimePolicy:     provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: cwd},
+		})
+		if err == nil {
+			t.Fatalf("expected OpenSession to fail with ErrRequiresSignIn")
+		}
+		if !errors.Is(err, provider.ErrRequiresSignIn) {
+			t.Fatalf("expected ErrRequiresSignIn, got %T: %v", err, err)
+		}
+		var parseErr *acp.ProtocolParseError
+		if errors.As(err, &parseErr) {
+			t.Fatalf("must not fail with ProtocolParseError: %v", err)
+		}
+	})
 }

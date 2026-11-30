@@ -533,6 +533,7 @@ func (a *Adapter) buildFlavor(state *sessionState, baseEnv map[string]string) ac
 			}
 			spec := BuildSpawnSpec(state.exec.ExecutablePath, state.profile, cwd, baseEnv, a.cfg.Auth)
 			spec.OnStderr = state.stderrObs.Feed
+			spec.OnStdoutLine = interceptAntigravityStdoutLine
 			return spec, nil
 		},
 		OnInitializeResult: func(_ context.Context, resp *acp.InitializeResponse) error {
@@ -775,6 +776,18 @@ func (a *Adapter) applyModelSelection(ctx context.Context, s *acp.Session, nativ
 		}
 	}
 	return nil
+}
+
+func interceptAntigravityStdoutLine(line []byte) (bool, error) {
+	msg := strings.TrimSuffix(string(line), "\r")
+	if !strings.HasPrefix(msg, AuthStdoutPrefix) {
+		return false, nil
+	}
+	rawURL := strings.TrimSpace(msg[len(AuthStdoutPrefix):])
+	if _, err := ParseAuthorizationURL(rawURL, AuthURLKindLoopback); err != nil {
+		return false, nil
+	}
+	return true, fmt.Errorf("%w: %s", provider.ErrRequiresSignIn, SignInRequiredMessage)
 }
 
 func classifyAntigravityError(err error, beforePrompt bool) *provider.AdapterError {

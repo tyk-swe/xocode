@@ -85,12 +85,13 @@ func RequestIDFromContext(ctx context.Context) string {
 
 // ProcessSpec configures how an ACP subprocess is launched.
 type ProcessSpec struct {
-	Command   string
-	Args      []string
-	Cwd       string
-	Env       map[string]string
-	ExtendEnv *bool
-	OnStderr  func(string)
+	Command      string
+	Args         []string
+	Cwd          string
+	Env          map[string]string
+	ExtendEnv    *bool
+	OnStderr     func(string)
+	OnStdoutLine func(line []byte) (handled bool, err error)
 }
 
 // Transport is a strict full-duplex NDJSON JSON-RPC 2.0 client/server transport.
@@ -109,6 +110,7 @@ type Transport struct {
 	onRequest      RequestHandler
 	onNotification NotificationHandler
 	onTermination  TerminationHandler
+	onStdoutLine   func(line []byte) (handled bool, err error)
 
 	// Optional subprocess handle when created via SpawnTransport.
 	cmd        *exec.Cmd
@@ -179,6 +181,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	t := NewTransport(stdout, stdin)
 	t.cmd = cmd
 	t.stderrTail = stderrRing
+	t.onStdoutLine = spec.OnStdoutLine
 	t.waitDone = make(chan struct{})
 
 	go func() {
@@ -400,6 +403,16 @@ func (t *Transport) readLoop() {
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
+				if t.onStdoutLine != nil {
+					handled, filterErr := t.onStdoutLine(trimmed)
+					if filterErr != nil {
+						t.terminate(filterErr)
+						return
+					}
+					if handled {
+						continue
+					}
+				}
 				if handleErr := t.handleLine(trimmed); handleErr != nil {
 					t.terminate(handleErr)
 					return

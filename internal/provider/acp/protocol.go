@@ -102,8 +102,8 @@ type Implementation struct {
 
 // ClientFSCapabilities declares which client filesystem operations are offered.
 type ClientFSCapabilities struct {
-	ReadTextFile  bool `json:"readTextFile,omitempty"`
-	WriteTextFile bool `json:"writeTextFile,omitempty"`
+	ReadTextFile  bool `json:"readTextFile"`
+	WriteTextFile bool `json:"writeTextFile"`
 }
 
 type ClientAuthCapabilities struct {
@@ -118,7 +118,7 @@ type ClientElicitationCapabilities struct {
 // ClientCapabilities declares capabilities honestly offered by the client.
 type ClientCapabilities struct {
 	FS          *ClientFSCapabilities          `json:"fs,omitempty"`
-	Terminal    bool                           `json:"terminal,omitempty"`
+	Terminal    bool                           `json:"terminal"`
 	Auth        *ClientAuthCapabilities        `json:"auth,omitempty"`
 	Elicitation *ClientElicitationCapabilities `json:"elicitation,omitempty"`
 	Meta        map[string]any                 `json:"_meta,omitempty"`
@@ -206,13 +206,22 @@ type SessionCapabilities struct {
 	AdditionalDirectories map[string]any `json:"additionalDirectories,omitempty"`
 }
 
+type AgentAuthCapabilities struct {
+	Logout json.RawMessage `json:"logout,omitempty"`
+}
+
+func (c *AgentAuthCapabilities) SupportsLogout() bool {
+	return c != nil && jsonPresent(c.Logout)
+}
+
 // AgentCapabilities describes capabilities advertised by the agent during initialize.
 type AgentCapabilities struct {
-	LoadSession         bool                 `json:"loadSession,omitempty"`
-	PromptCapabilities  *PromptCapabilities  `json:"promptCapabilities,omitempty"`
-	MCPCapabilities     *MCPCapabilities     `json:"mcpCapabilities,omitempty"`
-	SessionCapabilities *SessionCapabilities `json:"sessionCapabilities,omitempty"`
-	Meta                map[string]any       `json:"_meta,omitempty"`
+	LoadSession         bool                   `json:"loadSession,omitempty"`
+	Auth                *AgentAuthCapabilities `json:"auth,omitempty"`
+	PromptCapabilities  *PromptCapabilities    `json:"promptCapabilities,omitempty"`
+	MCPCapabilities     *MCPCapabilities       `json:"mcpCapabilities,omitempty"`
+	SessionCapabilities *SessionCapabilities   `json:"sessionCapabilities,omitempty"`
+	Meta                map[string]any         `json:"_meta,omitempty"`
 }
 
 type AuthEnvVar struct {
@@ -258,6 +267,7 @@ type v2InitializeResponse struct {
 	ProtocolVersion int             `json:"protocolVersion"`
 	Info            *Implementation `json:"info,omitempty"`
 	Capabilities    *struct {
+		Auth    *AgentAuthCapabilities `json:"auth,omitempty"`
 		Session *struct {
 			Prompt *struct {
 				Image           json.RawMessage `json:"image,omitempty"`
@@ -312,6 +322,9 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 			Meta:               v2.Meta,
 			ProtocolGeneration: 2,
 			AgentCapabilities:  &AgentCapabilities{},
+		}
+		if v2.Capabilities != nil && v2.Capabilities.Auth != nil {
+			resp.AgentCapabilities.Auth = v2.Capabilities.Auth
 		}
 		if v2.Capabilities != nil && v2.Capabilities.Session != nil {
 			sess := v2.Capabilities.Session

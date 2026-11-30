@@ -212,7 +212,7 @@ func ValidateInitializeResponse(resp *acp.InitializeResponse, source ExecutableS
 			Err:                 provider.ErrUnsupported,
 		}
 	}
-	if hasExplicitFalseLogout(caps.Meta) || hasExplicitFalseLogout(resp.Meta) {
+	if !caps.Auth.SupportsLogout() {
 		return &provider.AdapterError{
 			Driver:              domain.DriverAntigravity,
 			Code:                "missing_auth_logout",
@@ -243,22 +243,6 @@ func ValidateInitializeResponse(resp *acp.InitializeResponse, source ExecutableS
 		return refused
 	}
 	return nil
-}
-
-func hasExplicitFalseLogout(meta map[string]any) bool {
-	if meta == nil {
-		return false
-	}
-	authObj, ok := meta["auth"].(map[string]any)
-	if !ok {
-		return false
-	}
-	v, exists := authObj["logout"]
-	if !exists {
-		return false
-	}
-	b, isBool := v.(bool)
-	return isBool && !b
 }
 
 type rawInitializeResult struct {
