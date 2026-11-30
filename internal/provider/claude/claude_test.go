@@ -586,7 +586,8 @@ func TestHelperProcess(t *testing.T) {
 			"type":     "result",
 			"subtype":  "error_during_execution",
 			"is_error": true,
-			"errors":   []string{"No conversation found with session ID: sess_gone"},
+			// Claude Code 2.1.332 failed --resume this way on 2026-11-29.
+			"errors": []string{"No conversation found with session ID: sess_gone"},
 		})
 		os.Exit(1)
 
@@ -762,6 +763,7 @@ func TestHelperProcess(t *testing.T) {
 			writeLine(frame)
 		}
 		fromTask := map[string]any{"origin": map[string]any{"kind": "task-notification"}}
+		// Claude Code 2.1.332 ended an interrupted turn this way on 2026-11-29.
 		aborted := map[string]any{"subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming"}
 		acknowledge := func(control map[string]any) map[string]any {
 			writeLine(map[string]any{

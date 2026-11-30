@@ -194,6 +194,7 @@ func TestHelperProcess(t *testing.T) {
 			_ = json.Unmarshal(msg.Params, &p)
 			if mode == "resume_errors" {
 				if p.ThreadID == "codex_thr_gone" {
+					// codex-cli 0.172.0 answered thread/resume this way on 2026-11-29.
 					sendError(id, -32600, "no rollout found for thread id "+p.ThreadID)
 					continue
 				}
