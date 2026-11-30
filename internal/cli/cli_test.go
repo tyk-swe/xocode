@@ -1536,6 +1536,7 @@ func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 
 func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Setenv("XOCODE_HOME", t.TempDir())
 	repoDir := filepath.Join(t.TempDir(), "delegating")
 	initCLITestRepo(t, repoDir)
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
