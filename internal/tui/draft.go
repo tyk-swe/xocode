@@ -144,9 +144,6 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 				m.draft.Options = cloneOptionMap(proj.DefaultModelSelection.Options)
 			}
 		}
-		if proj.DefaultRuntimeMode != "" {
-			m.draft.RuntimeMode = proj.DefaultRuntimeMode
-		}
 		if proj.DefaultUseWorktree {
 			m.draft.UseWorktree = true
 		}

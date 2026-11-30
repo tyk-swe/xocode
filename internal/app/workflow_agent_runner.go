@@ -77,13 +77,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 
 	runtimeMode := req.RuntimeMode
 	if runtimeMode == "" {
-		if project != nil && project.DefaultRuntimeMode != "" {
-			runtimeMode = project.DefaultRuntimeMode
-		} else if r.cfg.Defaults.RuntimeMode != "" {
-			runtimeMode = r.cfg.Defaults.RuntimeMode
-		} else {
-			runtimeMode = domain.DefaultRuntimeMode
-		}
+		runtimeMode = cmp.Or(r.cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode)
 	}
 
 	interactionMode := req.InteractionMode

@@ -66,6 +66,7 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 
 	// Persist a custom ACP provider in config.toml to verify registry auto-loading.
 	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeAutoAcceptEdits
 	cfg.Providers["my-acp"] = config.ProviderInstanceConfig{
 		Driver:       domain.DriverACP,
 		DisplayName:  "My Custom ACP",
@@ -173,6 +174,10 @@ steps:
 	if agentThreadID == "" {
 		t.Fatalf("agent_review step missing")
 	}
+	agentThread, _, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
+	if err != nil || agentThread.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("agent step should use the configured permission mode, got %q err=%v", agentThread.Thread.RuntimeMode, err)
+	}
 
 	agentProj, ok, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
 	if err != nil || !ok {
@@ -270,6 +275,12 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 		TextDeltas:   []string{"Hello from ", "real App backend!"},
 		DelayPerStep: 5 * time.Millisecond,
 	})
+
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
 
 	a, err := app.Open(ctx,
 		app.WithHomeDir(homeDir),
@@ -375,6 +386,9 @@ doneWaiting:
 
 	if !m.IsDraftMode() || m.ActiveThreadID() != "" {
 		t.Fatal("expected Home on launch with a saved thread")
+	}
+	if home := ansi.Strip(m.View().Content); !strings.Contains(home, "Full access") {
+		t.Fatalf("a new thread should start in the configured permission mode, got:\n%s", home)
 	}
 	leader, _ := m.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
 	threads, _ := leader.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})

@@ -12,7 +12,6 @@ type Project struct {
 	Title                 string          `json:"title"`
 	WorkspaceRoot         string          `json:"workspaceRoot"`
 	DefaultModelSelection *ModelSelection `json:"defaultModelSelection,omitempty"`
-	DefaultRuntimeMode    RuntimeMode     `json:"defaultRuntimeMode,omitempty"`
 	DefaultUseWorktree    bool            `json:"defaultUseWorktree,omitempty"`
 	CreatedAt             time.Time       `json:"createdAt"`
 	UpdatedAt             time.Time       `json:"updatedAt"`

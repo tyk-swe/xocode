@@ -42,7 +42,6 @@ type AddProjectInput struct {
 	Title                 string
 	WorkspaceRoot         string
 	DefaultModelSelection *domain.ModelSelection
-	DefaultRuntimeMode    domain.RuntimeMode
 	DefaultUseWorktree    bool
 }
 
@@ -437,17 +436,11 @@ func (e *Engine) AddProject(ctx context.Context, input AddProjectInput) (domain.
 	if title == "" {
 		title = filepath.Base(root)
 	}
-	runtimeMode := input.DefaultRuntimeMode
-	if runtimeMode == "" {
-		runtimeMode = domain.DefaultRuntimeMode
-	}
-
 	proj := domain.Project{
 		ID:                    id,
 		Title:                 title,
 		WorkspaceRoot:         root,
 		DefaultModelSelection: input.DefaultModelSelection,
-		DefaultRuntimeMode:    runtimeMode,
 		DefaultUseWorktree:    input.DefaultUseWorktree,
 		CreatedAt:             now,
 		UpdatedAt:             now,
@@ -753,11 +746,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 
 	runtimeMode := input.RuntimeMode
 	if runtimeMode == "" {
-		if project.DefaultRuntimeMode != "" {
-			runtimeMode = project.DefaultRuntimeMode
-		} else {
-			runtimeMode = domain.DefaultRuntimeMode
-		}
+		runtimeMode = domain.DefaultRuntimeMode
 	}
 	if err := e.policy.ValidateRuntimeMode(runtimeMode, modelSel.InstanceID, caps); err != nil {
 		return domain.ThreadProjection{}, err

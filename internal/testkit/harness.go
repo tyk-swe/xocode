@@ -133,7 +133,6 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 			InstanceID: primaryMock.InstanceID(),
 			Model:      "mock-model-1",
 		},
-		DefaultRuntimeMode: domain.RuntimeModeApprovalRequired,
 	})
 	if err != nil {
 		t.Fatalf("add project: %v", err)
