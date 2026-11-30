@@ -56,6 +56,7 @@ type ThreadCapabilities struct {
 }
 
 type TurnCapabilities struct {
+	SupportsNativeGoals                bool                  `json:"supportsNativeGoals,omitempty"`
 	ExposesNativeTurnID                bool                  `json:"exposesNativeTurnId"`
 	EmitsTurnStarted                   bool                  `json:"emitsTurnStarted"`
 	EmitsTurnCompleted                 bool                  `json:"emitsTurnCompleted"`
@@ -64,6 +65,7 @@ type TurnCapabilities struct {
 	SupportsActiveSteering             bool                  `json:"supportsActiveSteering"`
 	ActiveSteeringInterruptsTools      bool                  `json:"activeSteeringInterruptsTools,omitempty"`
 	ActiveSteeringAcceptsAttachments   bool                  `json:"activeSteeringAcceptsAttachments,omitempty"`
+	ActiveSteeringDuringCompaction     bool                  `json:"activeSteeringDuringCompaction,omitempty"`
 	SupportsSteeringByInterruptRestart bool                  `json:"supportsSteeringByInterruptRestart"`
 	SupportsQueuedMessages             bool                  `json:"supportsQueuedMessages"`
 	TerminalStatusQuality              TerminalStatusQuality `json:"terminalStatusQuality"`

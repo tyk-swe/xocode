@@ -19,13 +19,21 @@ func derefString(p *string) string {
 }
 
 func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *SessionConfigOption, descriptors []provider.ModelOptionDescriptor, hasReasoning bool) {
-	descriptors = make([]provider.ModelOptionDescriptor, 0, len(configOptions))
+	return mapACPConfigOptionsWithModes(configOptions, nil)
+}
+
+func mapACPConfigOptionsWithModes(configOptions []SessionConfigOption, modeState *SessionModeState) (modelOpt *SessionConfigOption, descriptors []provider.ModelOptionDescriptor, hasReasoning bool) {
+	descriptors = make([]provider.ModelOptionDescriptor, 0, len(configOptions)+1)
+	hasModeCategory := false
 	for i := range configOptions {
 		opt := configOptions[i]
 		cat := strings.ToLower(strings.TrimSpace(opt.Category))
 		if cat == "model" {
 			cp := opt
 			modelOpt = &cp
+			continue
+		}
+		if cat == "collaboration_mode" {
 			continue
 		}
 
@@ -42,6 +50,7 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 			role = "reasoning"
 			hasReasoning = true
 		case "mode":
+			hasModeCategory = true
 			if id == "" {
 				id = "mode"
 			}
@@ -86,21 +95,30 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 				continue
 			}
 			descriptors = append(descriptors, provider.ModelOptionDescriptor{
-				ID:      id,
-				Label:   label,
-				Kind:    provider.ModelOptionSelect,
-				Role:    role,
-				Choices: choices,
+				ID:           id,
+				Label:        label,
+				Description:  derefString(opt.Description),
+				Kind:         provider.ModelOptionSelect,
+				Role:         role,
+				Choices:      choices,
+				CurrentValue: cur,
 			})
 		case "boolean":
 			defBool, _ := opt.CurrentBoolValue()
 			descriptors = append(descriptors, provider.ModelOptionDescriptor{
 				ID:          id,
 				Label:       label,
+				Description: derefString(opt.Description),
 				Kind:        provider.ModelOptionBoolean,
 				Role:        role,
 				DefaultBool: defBool,
 			})
+		}
+	}
+
+	if modeState != nil && !hasModeCategory && len(modeState.AvailableModes) > 1 {
+		for _, d := range ProviderOptionDescriptors(nil, modeState) {
+			descriptors = append(descriptors, d)
 		}
 	}
 	return modelOpt, descriptors, hasReasoning
@@ -122,7 +140,11 @@ func cloneDescriptors(in []provider.ModelOptionDescriptor) []provider.ModelOptio
 }
 
 func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionModelState, configured []string) ([]provider.ModelInfo, string) {
-	modelOpt, descriptors, hasReasoning := mapACPConfigOptions(configOptions)
+	return buildModelsFromACPWithModes(configOptions, models, nil, configured)
+}
+
+func buildModelsFromACPWithModes(configOptions []SessionConfigOption, models *SessionModelState, modeState *SessionModeState, configured []string) ([]provider.ModelInfo, string) {
+	modelOpt, descriptors, hasReasoning := mapACPConfigOptionsWithModes(configOptions, modeState)
 	var discovered []provider.ModelInfo
 	var defaultSlug string
 
@@ -182,8 +204,8 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 	return merged, defaultSlug
 }
 
-func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState) {
-	built, defSlug := buildModelsFromACP(configOptions, models, nil)
+func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState, modeState *SessionModeState) {
+	built, defSlug := buildModelsFromACPWithModes(configOptions, models, modeState, nil)
 	if len(built) == 0 {
 		return
 	}
@@ -201,11 +223,16 @@ func (a *Adapter) cachedModelsAndDefault() ([]provider.ModelInfo, string) {
 	discoveredDef := a.discoveredDefault
 	a.catalogMu.RUnlock()
 
+	configured := append([]string(nil), a.cfg.Models...)
+	if a.flavor != nil && len(a.flavor.CustomModels) > 0 {
+		configured = append(configured, a.flavor.CustomModels...)
+	}
+
 	var merged []provider.ModelInfo
 	if hasDiscovered {
-		merged = provider.MergeModelCatalog(discovered, nil, a.cfg.Models)
+		merged = provider.MergeModelCatalog(discovered, nil, configured)
 	} else {
-		merged = provider.MergeModelCatalog(nil, nil, a.cfg.Models)
+		merged = provider.MergeModelCatalog(nil, nil, configured)
 	}
 
 	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
@@ -239,33 +266,50 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		}
 	}
 
-	tr, err := SpawnTransport(discoverCtx, ProcessSpec{
-		Command: a.cfg.Command,
-		Args:    a.cfg.Args,
-		Cwd:     cwd,
-		Env:     a.cfg.Env,
-	})
+	openInput := provider.OpenSessionInput{
+		RuntimePolicy: provider.RuntimePolicy{Cwd: cwd},
+	}
+	spec, err := a.buildSpawnSpec(discoverCtx, openInput, cwd)
+	if err != nil {
+		return fallback(), nil
+	}
+	tr, err := SpawnTransport(discoverCtx, spec)
 	if err != nil {
 		return fallback(), nil
 	}
 
-	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
-	})
+	clientOpts := ClientOptions{
+		ClientInfo:     a.resolveClientInfo(),
+		InitializeMeta: a.resolveInitializeMeta(discoverCtx, openInput),
+	}
+	client := NewClient(tr, clientOpts)
 	client.Start()
 	defer func() { _ = client.Close() }()
 
-	if _, err := client.Initialize(discoverCtx); err != nil {
+	initResp, err := client.Initialize(discoverCtx)
+	if err != nil {
 		return fallback(), nil
 	}
-	resp, err := client.NewSession(discoverCtx, cwd, nil)
+	if err := a.runHandshakeHooks(discoverCtx, client, initResp); err != nil {
+		return fallback(), nil
+	}
+
+	var sessionMeta map[string]any
+	if a.flavor != nil && a.flavor.BuildSessionMeta != nil {
+		sessionMeta = a.flavor.BuildSessionMeta(initResp, openInput.RuntimePolicy, false)
+	}
+	resp, err := client.NewSessionWithOptions(discoverCtx, SessionSetupOptions{
+		Cwd:  cwd,
+		Meta: sessionMeta,
+	})
 	if err != nil {
 		return fallback(), nil
 	}
 
 	cfgOpts := client.CurrentConfigOptions()
 	modelState := client.CurrentModels()
-	a.cacheDiscoveredCatalog(cfgOpts, modelState)
+	modeState := client.CurrentModes()
+	a.cacheDiscoveredCatalog(cfgOpts, modelState, modeState)
 
 	caps := client.AgentCapabilities()
 	if caps.SessionCapabilities != nil && resp.SessionID != "" {

@@ -194,3 +194,81 @@ follow_up_behavior = "interrupt-everything"
 		})
 	}
 }
+
+func TestProviderInstanceV2FieldsRoundTripAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultConfig(dir)
+	cfg.Providers["antigravity"] = ProviderInstanceConfig{
+		Driver:       domain.DriverAntigravity,
+		DisplayName:  "Antigravity",
+		BinaryPath:   "/usr/local/bin/agy",
+		AuthMethod:   "vertex-ai",
+		APIKey:       "test-key",
+		GCPProject:   "my-proj",
+		GCPLocation:  "us-central1",
+		SetupMode:    "managed",
+		AgentID:      "agy-agent",
+		ExtraArgs:    []string{"--verbose"},
+		StateDir:     "/tmp/agy-state",
+		DefaultModel: "gemini-4-carbon",
+		Options: map[string]any{
+			"tier":     "pro",
+			"thinking": true,
+		},
+	}
+	cfg.Providers["claude"] = ProviderInstanceConfig{
+		Driver:     domain.DriverClaude,
+		BinaryPath: "/opt/bin/claude",
+		ExtraArgs:  []string{"--debug"},
+		Options:    map[string]any{"customFlag": "on"},
+	}
+
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+
+	agy, ok := loaded.Providers["antigravity"]
+	if !ok {
+		t.Fatal("expected antigravity provider")
+	}
+	if agy.BinaryPath != "/usr/local/bin/agy" ||
+		agy.AuthMethod != "vertex-ai" ||
+		agy.APIKey != "test-key" ||
+		agy.GCPProject != "my-proj" ||
+		agy.GCPLocation != "us-central1" ||
+		agy.SetupMode != "managed" ||
+		agy.AgentID != "agy-agent" ||
+		agy.StateDir != "/tmp/agy-state" ||
+		len(agy.ExtraArgs) != 1 || agy.ExtraArgs[0] != "--verbose" ||
+		agy.Options["tier"] != "pro" || agy.Options["thinking"] != true {
+		t.Fatalf("unexpected antigravity provider config: %+v", agy)
+	}
+
+	claude := loaded.Providers["claude"]
+	if claude.Command != "claude" || claude.DefaultModel == "" {
+		t.Fatalf("expected claude defaults preserved during merge: %+v", claude)
+	}
+	if claude.BinaryPath != "/opt/bin/claude" || len(claude.ExtraArgs) != 1 || claude.Options["customFlag"] != "on" {
+		t.Fatalf("expected merged v2 fields on claude: %+v", claude)
+	}
+
+	acpWithBinaryPath := `[providers.bin-acp]
+driver = "acp"
+binary_path = "/usr/local/bin/custom-acp"
+`
+	dir2 := t.TempDir()
+	if err := os.WriteFile(ConfigPath(dir2), []byte(acpWithBinaryPath), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	loaded2, err := LoadFromDir(dir2)
+	if err != nil {
+		t.Fatalf("expected binary_path to satisfy acp command check, got %v", err)
+	}
+	if loaded2.Providers["bin-acp"].BinaryPath != "/usr/local/bin/custom-acp" {
+		t.Fatalf("unexpected bin-acp config: %+v", loaded2.Providers["bin-acp"])
+	}
+}

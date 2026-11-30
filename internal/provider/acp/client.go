@@ -7,30 +7,50 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
-// DefaultModelSentinel is the UI sentinel meaning "unset/default" — never sent to an ACP agent.
 const DefaultModelSentinel = "Default"
 
-// PermissionHandler handles an agent's `session/request_permission` request.
-// It receives the native RequestPermissionRequest (preserving option IDs unchanged)
-// and returns the RequestPermissionResponse to send back.
+const defaultReplayIdleGap = 2 * time.Second
+
 type PermissionHandler func(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError)
-
-// SessionUpdateHandler receives parsed `session/update` notifications in arrival order.
+type ElicitationHandler func(ctx context.Context, req CreateElicitationRequest) (CreateElicitationResponse, *RPCError)
 type SessionUpdateHandler func(notif SessionNotification, update *SessionUpdateEnvelope)
+type ExtRequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
+type ExtNotificationHandler func(method string, params json.RawMessage)
 
-// ClientOptions configures a strict ACP Client.
 type ClientOptions struct {
-	ClientInfo         Implementation
-	ClientCapabilities *ClientCapabilities
-	ClientFS           *ClientFS
-	OnSessionUpdate    SessionUpdateHandler
-	OnPermission       PermissionHandler
-	OnTermination      TerminationHandler
+	ClientInfo              Implementation
+	ClientCapabilities      *ClientCapabilities
+	InitializeMeta          map[string]any
+	AllowTerminalCapability bool
+	ClientFS                *ClientFS
+	TransformSessionUpdate  func(SessionNotification, *SessionUpdateEnvelope) (SessionNotification, *SessionUpdateEnvelope)
+	OnSessionUpdate         SessionUpdateHandler
+	OnPermission            PermissionHandler
+	OnElicitation           ElicitationHandler
+	OnExtRequest            ExtRequestHandler
+	OnExtNotification       ExtNotificationHandler
+	OnTermination           TerminationHandler
 }
 
-// Client implements the strict Agent Client Protocol (ACP) lifecycle over a Transport.
+type SessionSetupOptions struct {
+	Cwd                   string
+	MCPServers            []MCPServer
+	AdditionalDirectories []string
+	Meta                  map[string]any
+	ResumeMethod          string // "", "load", "resume"
+	ReplayFrom            any
+	ReplayIdleReadiness   bool
+	ReplayIdleGap         time.Duration
+}
+
+type PromptOptions struct {
+	Meta                  map[string]any
+	AllowConcurrentPrompt bool
+}
+
 type Client struct {
 	transport *Transport
 	opts      ClientOptions
@@ -43,19 +63,20 @@ type Client struct {
 	configOptions     []SessionConfigOption
 	availableCommands []AvailableCommand
 
-	// Prompt-active gate for safe mid-turn cancellation (avoids Early Stop race).
+	replayMu       sync.Mutex
+	replayActivity chan struct{}
+
 	promptMu          sync.Mutex
 	promptActive      bool
+	activePrompts     int
 	promptSessionID   string
 	cancelRequested   bool
 	pendingPermCancel map[string]func()
 }
 
-// NewClient wraps a Transport with strict ACP lifecycle management.
-// Caller should call Start() before Initialize().
 func NewClient(transport *Transport, opts ClientOptions) *Client {
 	if opts.ClientInfo.Name == "" {
-		opts.ClientInfo = Implementation{Name: "xocode", Version: "0.1.0"}
+		opts.ClientInfo = Implementation{Name: DefaultClientName, Version: DefaultClientVersion}
 	}
 	c := &Client{
 		transport:         transport,
@@ -66,31 +87,31 @@ func NewClient(transport *Transport, opts ClientOptions) *Client {
 	return c
 }
 
-// Start begins processing incoming ACP frames on the underlying transport.
 func (c *Client) Start() {
 	c.transport.Start()
 }
 
-// Close closes the ACP client and terminates its transport/subprocess.
 func (c *Client) Close() error {
 	c.cancelAllPendingPermissions()
 	return c.transport.Close()
 }
 
-// Done returns a channel closed when the underlying transport terminates.
 func (c *Client) Done() <-chan struct{} {
 	return c.transport.Done()
 }
 
-// Initialize performs the ACP `initialize` handshake and records the agent's
-// honestly advertised capabilities.
+func (c *Client) ProtocolGeneration() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.initResp != nil && c.initResp.ProtocolGeneration > 0 {
+		return c.initResp.ProtocolGeneration
+	}
+	return ProtocolVersionV1
+}
+
 func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
 	caps := c.advertisedClientCapabilities()
-	req := InitializeRequest{
-		ProtocolVersion:    ProtocolVersionV1,
-		ClientCapabilities: caps,
-		ClientInfo:         &c.opts.ClientInfo,
-	}
+	req := ToNegotiatingInitializeRequest(c.opts.ClientInfo, caps, c.opts.InitializeMeta)
 
 	var raw json.RawMessage
 	if err := c.transport.Call(ctx, MethodInitialize, req, &raw); err != nil {
@@ -107,15 +128,26 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
 	return resp, nil
 }
 
+func (c *Client) Authenticate(ctx context.Context, methodID string, meta map[string]any) error {
+	req := AuthenticateRequest{
+		MethodID: methodID,
+		Meta:     meta,
+	}
+	if err := c.transport.Call(ctx, MethodAuthenticate, req, nil); err != nil {
+		return fmt.Errorf("acp authenticate: %w", err)
+	}
+	return nil
+}
+
 func (c *Client) advertisedClientCapabilities() *ClientCapabilities {
 	if c.opts.ClientCapabilities != nil {
-		// Defensive copy; never advertise fs if no ClientFS handler is attached.
 		cp := *c.opts.ClientCapabilities
 		if c.opts.ClientFS == nil {
 			cp.FS = nil
 		}
-		// Never advertise client terminals unless implemented.
-		cp.Terminal = false
+		if !c.opts.AllowTerminalCapability {
+			cp.Terminal = false
+		}
 		return &cp
 	}
 	caps := &ClientCapabilities{
@@ -127,17 +159,20 @@ func (c *Client) advertisedClientCapabilities() *ClientCapabilities {
 			WriteTextFile: true,
 		}
 	}
+	if c.opts.OnElicitation != nil {
+		caps.Elicitation = &ClientElicitationCapabilities{
+			Form: map[string]any{},
+		}
+	}
 	return caps
 }
 
-// InitializeResponse returns the negotiated InitializeResponse, or nil if not initialized.
 func (c *Client) InitializeResponse() *InitializeResponse {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.initResp
 }
 
-// AgentCapabilities returns the agent's advertised capabilities (empty struct if uninitialized).
 func (c *Client) AgentCapabilities() AgentCapabilities {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -147,7 +182,6 @@ func (c *Client) AgentCapabilities() AgentCapabilities {
 	return *c.initResp.AgentCapabilities
 }
 
-// CanLoadSession reports whether the agent honestly advertised `loadSession` (or v2 session resume).
 func (c *Client) CanLoadSession() bool {
 	caps := c.AgentCapabilities()
 	if caps.LoadSession {
@@ -156,20 +190,34 @@ func (c *Client) CanLoadSession() bool {
 	return caps.SessionCapabilities != nil && caps.SessionCapabilities.Resume != nil
 }
 
-// CanForkSession reports whether the agent honestly advertised `sessionCapabilities.fork`.
 func (c *Client) CanForkSession() bool {
 	caps := c.AgentCapabilities()
 	return caps.SessionCapabilities != nil && caps.SessionCapabilities.Fork != nil
 }
 
-// NewSession calls `session/new` and records advertised modes, models, and config options.
-func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (*NewSessionResponse, error) {
-	if mcpServers == nil {
-		mcpServers = []MCPServer{}
+func (c *Client) prepareMCPServers(servers []MCPServer) []MCPServer {
+	if c.ProtocolGeneration() == ProtocolVersionV2 {
+		return ToV2MCPServers(servers)
 	}
-	req := NewSessionRequest{
+	if servers == nil {
+		return []MCPServer{}
+	}
+	return servers
+}
+
+func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (*NewSessionResponse, error) {
+	return c.NewSessionWithOptions(ctx, SessionSetupOptions{
 		Cwd:        cwd,
 		MCPServers: mcpServers,
+	})
+}
+
+func (c *Client) NewSessionWithOptions(ctx context.Context, opts SessionSetupOptions) (*NewSessionResponse, error) {
+	req := NewSessionRequest{
+		Cwd:                   opts.Cwd,
+		MCPServers:            c.prepareMCPServers(opts.MCPServers),
+		AdditionalDirectories: opts.AdditionalDirectories,
+		Meta:                  opts.Meta,
 	}
 	var resp NewSessionResponse
 	if err := c.transport.Call(ctx, MethodSessionNew, req, &resp); err != nil {
@@ -179,6 +227,7 @@ func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPSer
 		return nil, errors.New("acp session/new returned empty sessionId")
 	}
 
+	c.normalizeConfigOptions(resp.ConfigOptions)
 	c.mu.Lock()
 	c.sessionID = resp.SessionID
 	c.modes = resp.Modes
@@ -188,35 +237,123 @@ func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPSer
 	return &resp, nil
 }
 
-// LoadSession calls `session/load` (v1) or `session/resume` (v2) ONLY if advertised by the agent.
 func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServers []MCPServer) (*LoadSessionResponse, error) {
-	if !c.CanLoadSession() {
+	return c.LoadSessionWithOptions(ctx, sessionID, SessionSetupOptions{
+		Cwd:        cwd,
+		MCPServers: mcpServers,
+	})
+}
+
+func (c *Client) LoadSessionWithOptions(ctx context.Context, sessionID string, opts SessionSetupOptions) (*LoadSessionResponse, error) {
+	if !c.CanLoadSession() && opts.ResumeMethod == "" {
 		return nil, errors.New("acp agent does not advertise loadSession capability")
 	}
-	if mcpServers == nil {
-		mcpServers = []MCPServer{}
-	}
 	method := MethodSessionLoad
-	c.mu.RLock()
-	gen := 1
-	if c.initResp != nil && c.initResp.ProtocolGeneration == 2 {
-		gen = 2
-	}
-	c.mu.RUnlock()
-	if gen == 2 {
+	switch opts.ResumeMethod {
+	case "resume":
 		method = MethodSessionResume
+	case "load":
+		method = MethodSessionLoad
+	default:
+		if c.ProtocolGeneration() == ProtocolVersionV2 {
+			method = MethodSessionResume
+		}
 	}
 
 	req := LoadSessionRequest{
-		SessionID:  sessionID,
-		Cwd:        cwd,
-		MCPServers: mcpServers,
-	}
-	var resp LoadSessionResponse
-	if err := c.transport.Call(ctx, method, req, &resp); err != nil {
-		return nil, fmt.Errorf("acp %s: %w", method, err)
+		SessionID:             sessionID,
+		Cwd:                   opts.Cwd,
+		MCPServers:            c.prepareMCPServers(opts.MCPServers),
+		AdditionalDirectories: opts.AdditionalDirectories,
+		ReplayFrom:            opts.ReplayFrom,
+		Meta:                  opts.Meta,
 	}
 
+	if !opts.ReplayIdleReadiness {
+		var resp LoadSessionResponse
+		if err := c.transport.Call(ctx, method, req, &resp); err != nil {
+			return nil, fmt.Errorf("acp %s: %w", method, err)
+		}
+		c.applyLoadSessionResponse(sessionID, &resp)
+		return &resp, nil
+	}
+
+	idleGap := opts.ReplayIdleGap
+	if idleGap <= 0 {
+		idleGap = defaultReplayIdleGap
+	}
+
+	activityCh := make(chan struct{}, 1)
+	c.replayMu.Lock()
+	c.replayActivity = activityCh
+	c.replayMu.Unlock()
+	defer func() {
+		c.replayMu.Lock()
+		if c.replayActivity == activityCh {
+			c.replayActivity = nil
+		}
+		c.replayMu.Unlock()
+	}()
+
+	type loadResult struct {
+		resp LoadSessionResponse
+		err  error
+	}
+	doneCh := make(chan loadResult, 1)
+	go func() {
+		var resp LoadSessionResponse
+		err := c.transport.Call(context.Background(), method, req, &resp)
+		if err == nil {
+			c.applyLoadSessionResponse(sessionID, &resp)
+		}
+		doneCh <- loadResult{resp: resp, err: err}
+	}()
+
+	sawReplay := false
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	defer func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case res := <-doneCh:
+			if res.err != nil {
+				return nil, fmt.Errorf("acp %s: %w", method, res.err)
+			}
+			return &res.resp, nil
+		case <-activityCh:
+			sawReplay = true
+			if idleTimer == nil {
+				idleTimer = time.NewTimer(idleGap)
+				idleCh = idleTimer.C
+			} else {
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleTimer.Reset(idleGap)
+			}
+		case <-idleCh:
+			if sawReplay {
+				c.mu.Lock()
+				c.sessionID = sessionID
+				c.mu.Unlock()
+				return &LoadSessionResponse{}, nil
+			}
+		case <-ctx.Done():
+			return nil, fmt.Errorf("acp %s: %w", method, ctx.Err())
+		}
+	}
+}
+
+func (c *Client) applyLoadSessionResponse(sessionID string, resp *LoadSessionResponse) {
+	c.normalizeConfigOptions(resp.ConfigOptions)
 	c.mu.Lock()
 	c.sessionID = sessionID
 	if resp.Modes != nil {
@@ -229,18 +366,33 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServ
 		c.configOptions = resp.ConfigOptions
 	}
 	c.mu.Unlock()
-	return &resp, nil
 }
 
-// ForkSession calls `session/fork` ONLY if advertised by the agent.
+func (c *Client) normalizeConfigOptions(opts []SessionConfigOption) {
+	for i := range opts {
+		if opts[i].ID == "" && opts[i].ConfigID != "" {
+			opts[i].ID = opts[i].ConfigID
+		}
+	}
+}
+
 func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string, mcpServers []MCPServer) (*ForkSessionResponse, error) {
+	return c.ForkSessionWithOptions(ctx, sessionID, SessionSetupOptions{
+		Cwd:        cwd,
+		MCPServers: mcpServers,
+	})
+}
+
+func (c *Client) ForkSessionWithOptions(ctx context.Context, sessionID string, opts SessionSetupOptions) (*ForkSessionResponse, error) {
 	if !c.CanForkSession() {
 		return nil, errors.New("acp agent does not advertise session/fork capability")
 	}
 	req := ForkSessionRequest{
-		SessionID:  sessionID,
-		Cwd:        cwd,
-		MCPServers: mcpServers,
+		SessionID:             sessionID,
+		Cwd:                   opts.Cwd,
+		MCPServers:            c.prepareMCPServers(opts.MCPServers),
+		AdditionalDirectories: opts.AdditionalDirectories,
+		Meta:                  opts.Meta,
 	}
 	var resp ForkSessionResponse
 	if err := c.transport.Call(ctx, MethodSessionFork, req, &resp); err != nil {
@@ -249,6 +401,7 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string, mcpServ
 	if strings.TrimSpace(resp.SessionID) == "" {
 		return nil, errors.New("acp session/fork returned empty sessionId")
 	}
+	c.normalizeConfigOptions(resp.ConfigOptions)
 	c.mu.Lock()
 	c.sessionID = resp.SessionID
 	if resp.Modes != nil {
@@ -264,8 +417,6 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string, mcpServ
 	return &resp, nil
 }
 
-// SetMode applies a session mode lazily: if the agent has not advertised modes
-// or does not offer modeID, it returns (false, nil) without failing.
 func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, error) {
 	modeID = strings.TrimSpace(modeID)
 	if modeID == "" {
@@ -277,7 +428,6 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 	modes := c.modes
 	c.mu.RUnlock()
 
-	// Prefer config option with category "mode" if advertised.
 	if configOpt != nil {
 		if !optionOffersValue(*configOpt, modeID) {
 			return false, nil
@@ -291,7 +441,6 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 		return true, nil
 	}
 
-	// Fall back to v1 session/set_mode only if the mode was advertised in modes.availableModes.
 	if modes == nil || !modeStateOffers(modes, modeID) {
 		return false, nil
 	}
@@ -302,7 +451,6 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 	req := SetSessionModeRequest{SessionID: sessionID, ModeID: modeID}
 	var resp SetSessionModeResponse
 	if err := c.transport.Call(ctx, MethodSessionSetMode, req, &resp); err != nil {
-		// If agent reports method not found, degrade cleanly.
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound {
 			return false, nil
@@ -319,10 +467,11 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 	return true, nil
 }
 
-// SetModel applies a model selection lazily:
-// - Never sends the "Default" sentinel to the agent.
-// - Never fails if the agent does not advertise models or does not offer modelID.
 func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool, error) {
+	return c.SetModelWithOptions(ctx, sessionID, modelID, false, false)
+}
+
+func (c *Client) SetModelWithOptions(ctx context.Context, sessionID, modelID string, allowUnlisted, alwaysSet bool) (bool, error) {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" || strings.EqualFold(modelID, DefaultModelSentinel) {
 		return false, nil
@@ -333,12 +482,11 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool,
 	models := c.models
 	c.mu.RUnlock()
 
-	// Prefer config option with category "model" if advertised.
 	if configOpt != nil {
-		if !optionOffersValue(*configOpt, modelID) {
+		if !allowUnlisted && !optionOffersValue(*configOpt, modelID) {
 			return false, nil
 		}
-		if configOpt.CurrentStringValue() == modelID {
+		if !alwaysSet && configOpt.CurrentStringValue() == modelID {
 			return true, nil
 		}
 		if err := c.SetConfigOption(ctx, sessionID, configOpt.EffectiveID(), modelID); err != nil {
@@ -347,11 +495,10 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool,
 		return true, nil
 	}
 
-	// Fall back to legacy v1 session/set_model only if modelID was advertised.
-	if models == nil || !modelStateOffers(models, modelID) {
+	if models == nil || (!allowUnlisted && !modelStateOffers(models, modelID)) {
 		return false, nil
 	}
-	if models.CurrentModelID == modelID {
+	if !alwaysSet && models.CurrentModelID == modelID {
 		return true, nil
 	}
 
@@ -374,8 +521,10 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool,
 	return true, nil
 }
 
-// SetConfigOption calls `session/set_config_option` and updates cached config options.
 func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string, value any) error {
+	if s, ok := value.(string); ok {
+		value = DecodeOptionValue(s)
+	}
 	req := SetSessionConfigOptionRequest{
 		SessionID: sessionID,
 		ConfigID:  configID,
@@ -389,6 +538,7 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string
 		return fmt.Errorf("acp session/set_config_option(%s): %w", configID, err)
 	}
 	if len(resp.ConfigOptions) > 0 {
+		c.normalizeConfigOptions(resp.ConfigOptions)
 		c.mu.Lock()
 		c.configOptions = resp.ConfigOptions
 		c.mu.Unlock()
@@ -422,15 +572,25 @@ func (c *Client) SetThoughtLevel(ctx context.Context, sessionID, level string) (
 		default:
 			return false, nil
 		}
-		return c.applyConfigOptionValue(ctx, sessionID, *configOpt, boolVal)
+		return c.applyConfigOptionValue(ctx, sessionID, *configOpt, boolVal, false)
 	}
 
-	return c.applyConfigOptionValue(ctx, sessionID, *configOpt, trimmed)
+	return c.applyConfigOptionValue(ctx, sessionID, *configOpt, trimmed, false)
 }
 
 func (c *Client) SetOption(ctx context.Context, sessionID, configID string, value any) (bool, error) {
+	return c.SetOptionWithOptions(ctx, sessionID, configID, value, false)
+}
+
+func (c *Client) SetOptionWithOptions(ctx context.Context, sessionID, configID string, value any, allowUnlisted bool) (bool, error) {
 	id := strings.TrimSpace(configID)
 	if id == "" || value == nil {
+		return false, nil
+	}
+	if id == SessionModeOptionID {
+		if s, ok := value.(string); ok {
+			return c.SetMode(ctx, sessionID, DecodeOptionValue(s))
+		}
 		return false, nil
 	}
 
@@ -448,27 +608,31 @@ func (c *Client) SetOption(ctx context.Context, sessionID, configID string, valu
 		return false, nil
 	}
 
-	return c.applyConfigOptionValue(ctx, sessionID, *target, value)
+	return c.applyConfigOptionValue(ctx, sessionID, *target, value, allowUnlisted)
 }
 
-func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, opt SessionConfigOption, value any) (bool, error) {
+func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, opt SessionConfigOption, value any, allowUnlisted bool) (bool, error) {
 	switch opt.Type {
 	case "select":
 		strVal, ok := value.(string)
 		if !ok {
 			return false, nil
 		}
-		trimmed := strings.TrimSpace(strVal)
-		if trimmed == "" || strings.EqualFold(trimmed, DefaultModelSentinel) {
+		decoded := DecodeOptionValue(strVal)
+		trimmed := strings.TrimSpace(decoded)
+		if decoded != "" && strings.EqualFold(trimmed, DefaultModelSentinel) {
 			return false, nil
 		}
-		if !optionOffersValue(opt, trimmed) {
+		if decoded == "" && strVal != EmptyOptionValue {
 			return false, nil
 		}
-		if opt.CurrentStringValue() == trimmed {
+		if !allowUnlisted && !optionOffersValue(opt, decoded) {
+			return false, nil
+		}
+		if opt.CurrentStringValue() == decoded {
 			return true, nil
 		}
-		if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), trimmed); err != nil {
+		if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), decoded); err != nil {
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound {
 				return false, nil
@@ -499,27 +663,37 @@ func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, o
 	}
 }
 
-// Prompt executes a `session/prompt` turn and returns its PromptResponse.
-// It tracks prompt-active state so Cancel() is safely gated on an active prompt.
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentBlock) (*PromptResponse, error) {
+	return c.PromptWithOptions(ctx, sessionID, blocks, PromptOptions{})
+}
+
+func (c *Client) PromptWithOptions(ctx context.Context, sessionID string, blocks []ContentBlock, opts PromptOptions) (*PromptResponse, error) {
 	c.promptMu.Lock()
-	if c.promptActive {
+	if c.promptActive && !opts.AllowConcurrentPrompt {
 		c.promptMu.Unlock()
 		return nil, errors.New("acp prompt already active on this session")
 	}
+	c.activePrompts++
 	c.promptActive = true
 	c.promptSessionID = sessionID
-	shouldCancelImmediately := c.cancelRequested
+	shouldCancelImmediately := c.cancelRequested && !opts.AllowConcurrentPrompt
 	c.cancelRequested = false
 	c.promptMu.Unlock()
 
 	defer func() {
 		c.promptMu.Lock()
-		c.promptActive = false
-		c.promptSessionID = ""
-		c.cancelRequested = false
+		c.activePrompts--
+		if c.activePrompts <= 0 {
+			c.activePrompts = 0
+			c.promptActive = false
+			c.promptSessionID = ""
+			c.cancelRequested = false
+		}
+		stillActive := c.promptActive
 		c.promptMu.Unlock()
-		c.cancelAllPendingPermissions()
+		if !stillActive {
+			c.cancelAllPendingPermissions()
+		}
 	}()
 
 	if shouldCancelImmediately {
@@ -529,6 +703,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 	req := PromptRequest{
 		SessionID: sessionID,
 		Prompt:    blocks,
+		Meta:      opts.Meta,
 	}
 	var resp PromptResponse
 	err := c.transport.Call(ctx, MethodSessionPrompt, req, &resp)
@@ -538,16 +713,15 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 	return &resp, nil
 }
 
-// Cancel sends `session/cancel` if a prompt is currently active.
-// Per ACP spec, it also cancels any pending `session/request_permission` requests
-// so the agent receives `{outcome: {outcome: "cancelled"}}` immediately.
-// Returns true if a `session/cancel` notification was sent.
 func (c *Client) Cancel(ctx context.Context, sessionID string) (bool, error) {
+	return c.CancelWithMeta(ctx, sessionID, nil)
+}
+
+func (c *Client) CancelWithMeta(ctx context.Context, sessionID string, meta map[string]any) (bool, error) {
 	c.promptMu.Lock()
 	active := c.promptActive
 	activeSess := c.promptSessionID
 	if !active {
-		// Gate cancellation on prompt active — never send spurious session/cancel when idle.
 		c.promptMu.Unlock()
 		return false, nil
 	}
@@ -557,24 +731,28 @@ func (c *Client) Cancel(ctx context.Context, sessionID string) (bool, error) {
 		sessionID = activeSess
 	}
 
-	// Per ACP spec: when cancelling active work, respond to all pending permission
-	// requests with `RequestPermissionOutcome::Cancelled`.
 	c.cancelAllPendingPermissions()
 
-	if err := c.transport.Notify(ctx, MethodSessionCancel, CancelNotification{SessionID: sessionID}); err != nil {
+	if err := c.transport.Notify(ctx, MethodSessionCancel, CancelNotification{SessionID: sessionID, Meta: meta}); err != nil {
 		return false, fmt.Errorf("acp session/cancel: %w", err)
 	}
 	return true, nil
 }
 
-// IsPromptActive reports whether a `session/prompt` request is currently in flight.
+func (c *Client) CallExt(ctx context.Context, method string, params any, out any) error {
+	return c.transport.Call(ctx, method, params, out)
+}
+
+func (c *Client) NotifyExt(ctx context.Context, method string, params any) error {
+	return c.transport.Notify(ctx, method, params)
+}
+
 func (c *Client) IsPromptActive() bool {
 	c.promptMu.Lock()
 	defer c.promptMu.Unlock()
 	return c.promptActive
 }
 
-// CurrentModes returns a snapshot of the agent's advertised modes.
 func (c *Client) CurrentModes() *SessionModeState {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -586,7 +764,6 @@ func (c *Client) CurrentModes() *SessionModeState {
 	return &cp
 }
 
-// CurrentModels returns a snapshot of the agent's advertised models.
 func (c *Client) CurrentModels() *SessionModelState {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -598,14 +775,12 @@ func (c *Client) CurrentModels() *SessionModelState {
 	return &cp
 }
 
-// CurrentConfigOptions returns a snapshot of the agent's advertised config options.
 func (c *Client) CurrentConfigOptions() []SessionConfigOption {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return append([]SessionConfigOption(nil), c.configOptions...)
 }
 
-// AvailableCommands returns a snapshot of the agent's advertised slash commands.
 func (c *Client) AvailableCommands() []AvailableCommand {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -652,22 +827,42 @@ func modelStateOffers(models *SessionModelState, modelID string) bool {
 	return false
 }
 
+func (c *Client) signalReplayActivity() {
+	c.replayMu.Lock()
+	ch := c.replayActivity
+	c.replayMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (c *Client) handleIncomingNotification(method string, params json.RawMessage) {
 	if method != MethodSessionUpdate {
+		if c.opts.OnExtNotification != nil {
+			c.opts.OnExtNotification(method, params)
+		}
 		return
 	}
 	var notif SessionNotification
 	if err := json.Unmarshal(params, &notif); err != nil {
-		// Drop undecodable notifications without terminating working sessions.
 		return
 	}
 	update, err := ParseSessionUpdate(notif.Update)
 	if err != nil {
-		// Newer ACP specs may send unknown/unparseable update shapes; ignore safely.
 		return
 	}
+	if c.opts.TransformSessionUpdate != nil {
+		notif, update = c.opts.TransformSessionUpdate(notif, update)
+		if update == nil {
+			return
+		}
+	}
 
-	// Keep cached session metadata up to date from lazy updates.
+	c.signalReplayActivity()
+
 	switch update.SessionUpdate {
 	case "current_mode_update":
 		if modeID := strings.TrimSpace(update.CurrentModeID); modeID != "" {
@@ -682,6 +877,7 @@ func (c *Client) handleIncomingNotification(method string, params json.RawMessag
 			c.mu.Unlock()
 		}
 	case "config_option_update":
+		c.normalizeConfigOptions(update.ConfigOptions)
 		c.mu.Lock()
 		c.configOptions = update.ConfigOptions
 		c.mu.Unlock()
@@ -699,12 +895,11 @@ func (c *Client) handleIncomingNotification(method string, params json.RawMessag
 func (c *Client) handleIncomingRequest(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 	switch method {
 	case MethodSessionRequestPermission:
-		var req RequestPermissionRequest
-		if err := json.Unmarshal(params, &req); err != nil {
+		req, err := NormalizePermissionRequest(params, RequestIDFromContext(ctx))
+		if err != nil {
 			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid permission request: %v", err))
 		}
 		if c.opts.OnPermission == nil {
-			// Honest fallback: never auto-approve when no handler is registered.
 			return CancelledPermissionResponse(), nil
 		}
 		permCtx, permCancel := context.WithCancel(ctx)
@@ -715,6 +910,27 @@ func (c *Client) handleIncomingRequest(ctx context.Context, method string, param
 			permCancel()
 		}()
 		resp, rpcErr := c.opts.OnPermission(permCtx, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+
+	case MethodSessionElicitation, MethodElicitationCreate:
+		var req CreateElicitationRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid elicitation request: %v", err))
+		}
+		if c.opts.OnElicitation == nil {
+			return CreateElicitationResponse{Action: "decline"}, nil
+		}
+		elicCtx, elicCancel := context.WithCancel(ctx)
+		elicKey := fmt.Sprintf("elic-%p", &req)
+		c.registerPendingPermission(elicKey, elicCancel)
+		defer func() {
+			c.unregisterPendingPermission(elicKey)
+			elicCancel()
+		}()
+		resp, rpcErr := c.opts.OnElicitation(elicCtx, req)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -743,7 +959,9 @@ func (c *Client) handleIncomingRequest(ctx context.Context, method string, param
 		return c.opts.ClientFS.WriteTextFile(req)
 
 	default:
-		// Honest non-advertisement for terminal/* and unknown methods.
+		if c.opts.OnExtRequest != nil {
+			return c.opts.OnExtRequest(ctx, method, params)
+		}
 		return nil, NewRPCError(ErrCodeMethodNotFound, fmt.Sprintf("method not found: %s", method))
 	}
 }

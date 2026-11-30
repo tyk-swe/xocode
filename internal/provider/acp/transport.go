@@ -73,12 +73,24 @@ type NotificationHandler func(method string, params json.RawMessage)
 // TerminationHandler is invoked once when the transport terminates (EOF, parse error, process exit).
 type TerminationHandler func(err error)
 
+type requestIDContextKey struct{}
+
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestIDContextKey{}).(string)
+	return v
+}
+
 // ProcessSpec configures how an ACP subprocess is launched.
 type ProcessSpec struct {
-	Command string
-	Args    []string
-	Cwd     string
-	Env     map[string]string
+	Command   string
+	Args      []string
+	Cwd       string
+	Env       map[string]string
+	ExtendEnv *bool
+	OnStderr  func(string)
 }
 
 // Transport is a strict full-duplex NDJSON JSON-RPC 2.0 client/server transport.
@@ -142,7 +154,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
-	cmd.Env = buildProcessEnv(spec.Env)
+	cmd.Env = buildProcessEnvWithOptions(spec.Env, spec.ExtendEnv)
 	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -154,10 +166,11 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("acp stdout pipe: %w", err)
 	}
-	stderrRing := newStderrRing(maxStderrTailBytes)
+	stderrRing := newStderrRing(maxStderrTailBytes, spec.OnStderr)
 	cmd.Stderr = stderrRing
 
-	if err := cmd.Start(); err != nil {
+	waitFn, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return nil, fmt.Errorf("spawn acp process %q: %w", spec.Command, err)
@@ -169,7 +182,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	t.waitDone = make(chan struct{})
 
 	go func() {
-		t.waitErr = cmd.Wait()
+		t.waitErr = waitFn()
 		close(t.waitDone)
 	}()
 
@@ -188,6 +201,17 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 }
 
 func buildProcessEnv(overrides map[string]string) []string {
+	return buildProcessEnvWithOptions(overrides, nil)
+}
+
+func buildProcessEnvWithOptions(overrides map[string]string, extendEnv *bool) []string {
+	if extendEnv != nil && !*extendEnv {
+		out := make([]string, 0, len(overrides))
+		for k, v := range overrides {
+			out = append(out, k+"="+v)
+		}
+		return out
+	}
 	base := os.Environ()
 	if len(overrides) == 0 {
 		return base
@@ -462,7 +486,8 @@ func (t *Transport) handleLine(line []byte) error {
 				_ = t.writeResponse(idCopy, nil, NewRPCError(ErrCodeMethodNotFound, fmt.Sprintf("method not found: %s", method)))
 				return
 			}
-			result, rpcErr := fn(t.ctx, method, paramsCopy)
+			reqCtx := context.WithValue(t.ctx, requestIDContextKey{}, canonicalIDKey(idCopy))
+			result, rpcErr := fn(reqCtx, method, paramsCopy)
 			_ = t.writeResponse(idCopy, result, rpcErr)
 		}()
 		return nil
@@ -591,21 +616,26 @@ func truncateString(s string, maxLen int) string {
 
 // stderrRing retains the trailing N bytes of stderr output thread-safely.
 type stderrRing struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
+	mu       sync.Mutex
+	max      int
+	buf      []byte
+	onStderr func(string)
 }
 
-func newStderrRing(max int) *stderrRing {
-	return &stderrRing{max: max}
+func newStderrRing(max int, onStderr func(string)) *stderrRing {
+	return &stderrRing{max: max, onStderr: onStderr}
 }
 
 func (r *stderrRing) Write(p []byte) (int, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.buf = append(r.buf, p...)
 	if len(r.buf) > r.max {
 		r.buf = append([]byte(nil), r.buf[len(r.buf)-r.max:]...)
+	}
+	cb := r.onStderr
+	r.mu.Unlock()
+	if cb != nil && len(p) > 0 {
+		cb(string(p))
 	}
 	return len(p), nil
 }

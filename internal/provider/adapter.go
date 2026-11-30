@@ -85,12 +85,14 @@ type ModelOptionChoice struct {
 }
 
 type ModelOptionDescriptor struct {
-	ID          string              `json:"id"`
-	Label       string              `json:"label"`
-	Kind        ModelOptionKind     `json:"kind"`
-	Role        string              `json:"role,omitempty"`
-	Choices     []ModelOptionChoice `json:"choices,omitempty"`
-	DefaultBool bool                `json:"defaultBool,omitempty"`
+	ID           string              `json:"id"`
+	Label        string              `json:"label"`
+	Description  string              `json:"description,omitempty"`
+	Kind         ModelOptionKind     `json:"kind"`
+	Role         string              `json:"role,omitempty"`
+	Choices      []ModelOptionChoice `json:"choices,omitempty"`
+	CurrentValue string              `json:"currentValue,omitempty"`
+	DefaultBool  bool                `json:"defaultBool,omitempty"`
 }
 
 type ModelInfo struct {
@@ -126,6 +128,7 @@ type ProbeResult struct {
 	Available      bool                        `json:"available"`
 	ExecutablePath string                      `json:"executablePath,omitempty"`
 	Version        string                      `json:"version,omitempty"`
+	Compatibility  *CompatibilityAdvisory      `json:"compatibility,omitempty"`
 	DefaultModel   string                      `json:"defaultModel,omitempty"`
 	Models         []ModelInfo                 `json:"models,omitempty"`
 	Capabilities   domain.ProviderCapabilities `json:"capabilities"`
@@ -144,6 +147,18 @@ type RuntimePolicy struct {
 
 type PermissionApplier interface {
 	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
+}
+
+type ModelApplier interface {
+	ApplyModelSelection(ctx context.Context, selection domain.ModelSelection) error
+}
+
+type ThreadCompactor interface {
+	CompactThread(ctx context.Context, providerThread domain.ProviderThread) error
+}
+
+type CompatibilityChecker interface {
+	ChecksVersionAtHandshake() bool
 }
 
 // TurnMessage carries the user/system prompt payload passed to StartTurn or SteerTurn.

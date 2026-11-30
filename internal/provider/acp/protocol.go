@@ -27,15 +27,22 @@ const (
 	MethodSessionSetConfigOption = "session/set_config_option"
 
 	// Client methods (agent -> client).
-	MethodSessionUpdate            = "session/update"
-	MethodSessionRequestPermission = "session/request_permission"
-	MethodFSReadTextFile           = "fs/read_text_file"
-	MethodFSWriteTextFile          = "fs/write_text_file"
-	MethodTerminalCreate           = "terminal/create"
-	MethodTerminalOutput           = "terminal/output"
-	MethodTerminalWaitForExit      = "terminal/wait_for_exit"
-	MethodTerminalKill             = "terminal/kill"
-	MethodTerminalRelease          = "terminal/release"
+	MethodSessionUpdate              = "session/update"
+	MethodSessionRequestPermission   = "session/request_permission"
+	MethodSessionElicitation         = "session/elicitation"
+	MethodSessionElicitationComplete = "session/elicitation/complete"
+	MethodElicitationCreate          = "elicitation/create"
+	MethodElicitationComplete        = "elicitation/complete"
+	MethodMCPConnect                 = "mcp/connect"
+	MethodMCPMessage                 = "mcp/message"
+	MethodMCPDisconnect              = "mcp/disconnect"
+	MethodFSReadTextFile             = "fs/read_text_file"
+	MethodFSWriteTextFile            = "fs/write_text_file"
+	MethodTerminalCreate             = "terminal/create"
+	MethodTerminalOutput             = "terminal/output"
+	MethodTerminalWaitForExit        = "terminal/wait_for_exit"
+	MethodTerminalKill               = "terminal/kill"
+	MethodTerminalRelease            = "terminal/release"
 )
 
 // Standard JSON-RPC 2.0 and ACP error codes.
@@ -49,11 +56,13 @@ const (
 	ErrCodeResourceNotFound = -32002
 )
 
-// JSONRPCVersion is the required JSON-RPC version string.
-const JSONRPCVersion = "2.0"
-
-// ProtocolVersionV1 is the baseline ACP v1 protocol version.
-const ProtocolVersionV1 = 1
+const (
+	JSONRPCVersion       = "2.0"
+	ProtocolVersionV1    = 1
+	ProtocolVersionV2    = 2
+	DefaultClientName    = "t3-code"
+	DefaultClientVersion = "0.0.0"
+)
 
 // RPCError represents a JSON-RPC 2.0 error object.
 type RPCError struct {
@@ -97,19 +106,77 @@ type ClientFSCapabilities struct {
 	WriteTextFile bool `json:"writeTextFile,omitempty"`
 }
 
+type ClientAuthCapabilities struct {
+	Terminal bool `json:"terminal,omitempty"`
+}
+
+type ClientElicitationCapabilities struct {
+	Form map[string]any `json:"form,omitempty"`
+	URL  map[string]any `json:"url,omitempty"`
+}
+
 // ClientCapabilities declares capabilities honestly offered by the client.
 type ClientCapabilities struct {
-	FS       *ClientFSCapabilities `json:"fs,omitempty"`
-	Terminal bool                  `json:"terminal,omitempty"`
-	Meta     map[string]any        `json:"_meta,omitempty"`
+	FS          *ClientFSCapabilities          `json:"fs,omitempty"`
+	Terminal    bool                           `json:"terminal,omitempty"`
+	Auth        *ClientAuthCapabilities        `json:"auth,omitempty"`
+	Elicitation *ClientElicitationCapabilities `json:"elicitation,omitempty"`
+	Meta        map[string]any                 `json:"_meta,omitempty"`
+}
+
+type V2ClientAuthCapabilities struct {
+	Terminal map[string]any `json:"terminal,omitempty"`
+}
+
+type V2ClientCapabilities struct {
+	Auth        *V2ClientAuthCapabilities      `json:"auth,omitempty"`
+	Elicitation *ClientElicitationCapabilities `json:"elicitation,omitempty"`
+	Meta        map[string]any                 `json:"_meta,omitempty"`
 }
 
 // InitializeRequest is sent by the client to begin an ACP connection.
 type InitializeRequest struct {
-	ProtocolVersion    int                 `json:"protocolVersion"`
-	ClientCapabilities *ClientCapabilities `json:"clientCapabilities,omitempty"`
-	ClientInfo         *Implementation     `json:"clientInfo,omitempty"`
-	Meta               map[string]any      `json:"_meta,omitempty"`
+	ProtocolVersion    int                   `json:"protocolVersion"`
+	Info               *Implementation       `json:"info,omitempty"`
+	Capabilities       *V2ClientCapabilities `json:"capabilities,omitempty"`
+	ClientCapabilities *ClientCapabilities   `json:"clientCapabilities,omitempty"`
+	ClientInfo         *Implementation       `json:"clientInfo,omitempty"`
+	Meta               map[string]any        `json:"_meta,omitempty"`
+}
+
+func ToNegotiatingInitializeRequest(info Implementation, clientCaps *ClientCapabilities, meta map[string]any) InitializeRequest {
+	if info.Name == "" {
+		info = Implementation{Name: DefaultClientName, Version: DefaultClientVersion}
+	}
+	v1Caps := &ClientCapabilities{}
+	if clientCaps != nil {
+		cp := *clientCaps
+		v1Caps = &cp
+	}
+	v2Caps := &V2ClientCapabilities{}
+	if v1Caps.Auth != nil && v1Caps.Auth.Terminal {
+		v2Caps.Auth = &V2ClientAuthCapabilities{Terminal: map[string]any{}}
+	}
+	if v1Caps.Elicitation != nil {
+		v2Caps.Elicitation = v1Caps.Elicitation
+	}
+	if len(v1Caps.Meta) > 0 {
+		v2Caps.Meta = v1Caps.Meta
+	}
+	infoCopy := info
+	return InitializeRequest{
+		ProtocolVersion:    ProtocolVersionV2,
+		Info:               &infoCopy,
+		Capabilities:       v2Caps,
+		ClientInfo:         &infoCopy,
+		ClientCapabilities: v1Caps,
+		Meta:               meta,
+	}
+}
+
+type AuthenticateRequest struct {
+	MethodID string         `json:"methodId"`
+	Meta     map[string]any `json:"_meta,omitempty"`
 }
 
 // PromptCapabilities describes non-text prompt content supported by the agent.
@@ -148,6 +215,11 @@ type AgentCapabilities struct {
 	Meta                map[string]any       `json:"_meta,omitempty"`
 }
 
+type AuthEnvVar struct {
+	Name  string `json:"name"`
+	Label string `json:"label,omitempty"`
+}
+
 // AuthMethod describes an authentication method advertised by the agent.
 type AuthMethod struct {
 	ID          string         `json:"id,omitempty"`
@@ -155,7 +227,18 @@ type AuthMethod struct {
 	Name        string         `json:"name"`
 	Description *string        `json:"description,omitempty"`
 	Type        string         `json:"type,omitempty"`
+	Vars        []AuthEnvVar   `json:"vars,omitempty"`
+	Link        string         `json:"link,omitempty"`
+	Args        []string       `json:"args,omitempty"`
+	Env         []EnvVariable  `json:"env,omitempty"`
 	Meta        map[string]any `json:"_meta,omitempty"`
+}
+
+func (m AuthMethod) EffectiveID() string {
+	if m.ID != "" {
+		return m.ID
+	}
+	return m.MethodID
 }
 
 // InitializeResponse is the normalized result of `initialize`.
@@ -215,10 +298,17 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 		if err := json.Unmarshal(raw, &v2); err != nil {
 			return nil, fmt.Errorf("decode v2 initialize response: %w", err)
 		}
+		authMethods := make([]AuthMethod, len(v2.AuthMethods))
+		for i, m := range v2.AuthMethods {
+			if m.ID == "" && m.MethodID != "" {
+				m.ID = m.MethodID
+			}
+			authMethods[i] = m
+		}
 		resp := &InitializeResponse{
 			ProtocolVersion:    v2.ProtocolVersion,
 			AgentInfo:          v2.Info,
-			AuthMethods:        v2.AuthMethods,
+			AuthMethods:        authMethods,
 			Meta:               v2.Meta,
 			ProtocolGeneration: 2,
 			AgentCapabilities:  &AgentCapabilities{},
@@ -276,21 +366,44 @@ type EnvVariable struct {
 	Value string `json:"value"`
 }
 
+type HTTPHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 // MCPServer describes an MCP server passed on session setup.
 type MCPServer struct {
-	Type    string        `json:"type,omitempty"`
-	Name    string        `json:"name"`
-	Command string        `json:"command,omitempty"`
-	Args    []string      `json:"args,omitempty"`
-	Env     []EnvVariable `json:"env,omitempty"`
-	URL     string        `json:"url,omitempty"`
+	Type    string         `json:"type,omitempty"`
+	Name    string         `json:"name"`
+	Command string         `json:"command,omitempty"`
+	Args    []string       `json:"args,omitempty"`
+	Env     []EnvVariable  `json:"env,omitempty"`
+	URL     string         `json:"url,omitempty"`
+	Headers []HTTPHeader   `json:"headers,omitempty"`
+	Meta    map[string]any `json:"_meta,omitempty"`
+}
+
+func ToV2MCPServers(servers []MCPServer) []MCPServer {
+	if len(servers) == 0 {
+		return []MCPServer{}
+	}
+	out := make([]MCPServer, len(servers))
+	for i, srv := range servers {
+		cp := srv
+		if cp.Type == "" {
+			cp.Type = "stdio"
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 // NewSessionRequest is sent to `session/new`.
 type NewSessionRequest struct {
-	Cwd        string         `json:"cwd"`
-	MCPServers []MCPServer    `json:"mcpServers"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	Cwd                   string         `json:"cwd"`
+	MCPServers            []MCPServer    `json:"mcpServers"`
+	AdditionalDirectories []string       `json:"additionalDirectories,omitempty"`
+	Meta                  map[string]any `json:"_meta,omitempty"`
 }
 
 // SessionMode describes an agent-advertised session mode.
@@ -410,12 +523,14 @@ type NewSessionResponse struct {
 	Meta          map[string]any        `json:"_meta,omitempty"`
 }
 
-// LoadSessionRequest is sent to `session/load`.
+// LoadSessionRequest is sent to `session/load` or `session/resume`.
 type LoadSessionRequest struct {
-	SessionID  string         `json:"sessionId"`
-	Cwd        string         `json:"cwd"`
-	MCPServers []MCPServer    `json:"mcpServers"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	SessionID             string         `json:"sessionId"`
+	Cwd                   string         `json:"cwd"`
+	MCPServers            []MCPServer    `json:"mcpServers"`
+	AdditionalDirectories []string       `json:"additionalDirectories,omitempty"`
+	ReplayFrom            any            `json:"replayFrom,omitempty"`
+	Meta                  map[string]any `json:"_meta,omitempty"`
 }
 
 // LoadSessionResponse is returned by `session/load` or `session/resume`.
@@ -428,10 +543,11 @@ type LoadSessionResponse struct {
 
 // ForkSessionRequest is sent to `session/fork`.
 type ForkSessionRequest struct {
-	SessionID  string         `json:"sessionId"`
-	Cwd        string         `json:"cwd"`
-	MCPServers []MCPServer    `json:"mcpServers,omitempty"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	SessionID             string         `json:"sessionId"`
+	Cwd                   string         `json:"cwd"`
+	MCPServers            []MCPServer    `json:"mcpServers,omitempty"`
+	AdditionalDirectories []string       `json:"additionalDirectories,omitempty"`
+	Meta                  map[string]any `json:"_meta,omitempty"`
 }
 
 // ForkSessionResponse is returned by `session/fork`.
@@ -588,6 +704,12 @@ type ToolCallLocation struct {
 	Line *int   `json:"line,omitempty"`
 }
 
+type DiffChange struct {
+	Operation string `json:"operation"`
+	Path      string `json:"path,omitempty"`
+	OldPath   string `json:"oldPath,omitempty"`
+}
+
 // ToolCallContent represents an item inside a tool call's content array.
 type ToolCallContent struct {
 	Type       string        `json:"type"` // "content", "diff", "terminal"
@@ -595,21 +717,23 @@ type ToolCallContent struct {
 	Path       string        `json:"path,omitempty"`
 	OldText    *string       `json:"oldText,omitempty"`
 	NewText    string        `json:"newText,omitempty"`
+	Changes    []DiffChange  `json:"changes,omitempty"`
 	TerminalID string        `json:"terminalId,omitempty"`
 }
 
 // ToolCallUpdate describes fields of a tool_call, tool_call_update, or permission toolCall.
 type ToolCallUpdate struct {
-	ToolCallID string             `json:"toolCallId"`
-	Name       *string            `json:"name,omitempty"`
-	Title      *string            `json:"title,omitempty"`
-	Kind       *string            `json:"kind,omitempty"`   // read, edit, delete, move, search, execute, think, fetch, other
-	Status     *string            `json:"status,omitempty"` // pending, in_progress, completed, failed, cancelled
-	Content    []ToolCallContent  `json:"content,omitempty"`
-	Locations  []ToolCallLocation `json:"locations,omitempty"`
-	RawInput   any                `json:"rawInput,omitempty"`
-	RawOutput  any                `json:"rawOutput,omitempty"`
-	Meta       map[string]any     `json:"_meta,omitempty"`
+	ToolCallID    string             `json:"toolCallId"`
+	Name          *string            `json:"name,omitempty"`
+	Title         *string            `json:"title,omitempty"`
+	Kind          *string            `json:"kind,omitempty"`   // read, edit, delete, move, search, execute, think, fetch, other
+	Status        *string            `json:"status,omitempty"` // pending, in_progress, completed, failed, cancelled
+	Content       []ToolCallContent  `json:"content,omitempty"`
+	Locations     []ToolCallLocation `json:"locations,omitempty"`
+	RawInput      any                `json:"rawInput,omitempty"`
+	RawOutput     any                `json:"rawOutput,omitempty"`
+	CommandResult json.RawMessage    `json:"command_result,omitempty"`
+	Meta          map[string]any     `json:"_meta,omitempty"`
 }
 
 // PlanEntry is a single entry in a `plan` or `plan_update` notification.
@@ -643,20 +767,26 @@ type SessionNotification struct {
 type SessionUpdateEnvelope struct {
 	SessionUpdate string `json:"sessionUpdate"`
 
-	// Message / thought chunks.
-	Content   *ContentBlock `json:"content,omitempty"`
-	MessageID string        `json:"messageId,omitempty"`
+	// Message / thought chunks & v2 whole-message updates.
+	Content       *ContentBlock  `json:"content,omitempty"`
+	ContentBlocks []ContentBlock `json:"-"`
+	MessageID     string         `json:"messageId,omitempty"`
 
 	// Tool call updates (tool_call, tool_call_update, tool_call_content_chunk).
-	ToolCallID string             `json:"toolCallId,omitempty"`
-	Name       *string            `json:"name,omitempty"`
-	Title      *string            `json:"title,omitempty"`
-	Kind       *string            `json:"kind,omitempty"`
-	Status     *string            `json:"status,omitempty"`
-	ToolItems  []ToolCallContent  `json:"-"` // populated for tool_call / tool_call_update
-	Locations  []ToolCallLocation `json:"locations,omitempty"`
-	RawInput   any                `json:"rawInput,omitempty"`
-	RawOutput  any                `json:"rawOutput,omitempty"`
+	ToolCallID    string             `json:"toolCallId,omitempty"`
+	Name          *string            `json:"name,omitempty"`
+	Title         *string            `json:"title,omitempty"`
+	Kind          *string            `json:"kind,omitempty"`
+	Status        *string            `json:"status,omitempty"`
+	ToolItems     []ToolCallContent  `json:"-"` // populated for tool_call / tool_call_update
+	Locations     []ToolCallLocation `json:"locations,omitempty"`
+	RawInput      any                `json:"rawInput,omitempty"`
+	RawOutput     any                `json:"rawOutput,omitempty"`
+	CommandResult json.RawMessage    `json:"command_result,omitempty"`
+
+	// Notice update fields.
+	Severity    string  `json:"severity,omitempty"`
+	Description *string `json:"description,omitempty"`
 
 	// Plan updates.
 	Entries []PlanEntry `json:"entries,omitempty"`
@@ -725,6 +855,7 @@ func ParseSessionUpdate(raw json.RawMessage) (*SessionUpdateEnvelope, error) {
 		env.Locations = tc.Locations
 		env.RawInput = tc.RawInput
 		env.RawOutput = tc.RawOutput
+		env.CommandResult = tc.CommandResult
 		env.Meta = tc.Meta
 	case "tool_call_content_chunk":
 		var chunk struct {
@@ -738,9 +869,46 @@ func ParseSessionUpdate(raw json.RawMessage) (*SessionUpdateEnvelope, error) {
 		env.ToolCallID = chunk.ToolCallID
 		env.ToolItems = []ToolCallContent{chunk.Content}
 		env.Meta = chunk.Meta
+	case "user_message", "agent_message", "agent_thought":
+		var msg struct {
+			MessageID string          `json:"messageId,omitempty"`
+			Content   json.RawMessage `json:"content,omitempty"`
+			Meta      map[string]any  `json:"_meta,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", disc.SessionUpdate, err)
+		}
+		env.MessageID = msg.MessageID
+		env.Meta = msg.Meta
+		if len(msg.Content) > 0 && string(msg.Content) != "null" {
+			var blocks []ContentBlock
+			if err := json.Unmarshal(msg.Content, &blocks); err == nil {
+				env.ContentBlocks = blocks
+			} else {
+				var single ContentBlock
+				if err := json.Unmarshal(msg.Content, &single); err == nil {
+					env.Content = &single
+					env.ContentBlocks = []ContentBlock{single}
+				}
+			}
+		}
 	default:
 		if err := json.Unmarshal(raw, env); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", disc.SessionUpdate, err)
+		}
+		if disc.SessionUpdate == "config_option_update" {
+			for i := range env.ConfigOptions {
+				if env.ConfigOptions[i].ID == "" && env.ConfigOptions[i].ConfigID != "" {
+					env.ConfigOptions[i].ID = env.ConfigOptions[i].ConfigID
+				}
+			}
+		}
+		if disc.SessionUpdate == "available_commands_update" {
+			for i := range env.AvailableCommands {
+				if env.AvailableCommands[i].Input != nil && env.AvailableCommands[i].Input.Type == "" {
+					env.AvailableCommands[i].Input.Type = "text"
+				}
+			}
 		}
 	}
 	return env, nil
@@ -769,9 +937,48 @@ type RequestPermissionRequest struct {
 	SessionID   string             `json:"sessionId"`
 	Title       string             `json:"title,omitempty"`
 	Description *string            `json:"description,omitempty"`
+	Subject     map[string]any     `json:"subject,omitempty"`
 	ToolCall    ToolCallUpdate     `json:"toolCall"`
 	Options     []PermissionOption `json:"options"`
 	Meta        map[string]any     `json:"_meta,omitempty"`
+}
+
+func NormalizePermissionRequest(raw json.RawMessage, requestID string) (RequestPermissionRequest, error) {
+	var req RequestPermissionRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return RequestPermissionRequest{}, err
+	}
+	if req.ToolCall.ToolCallID == "" && req.Subject != nil {
+		subjType, _ := req.Subject["type"].(string)
+		if subjType == "tool_call" {
+			if tcRaw, ok := req.Subject["toolCall"]; ok {
+				if b, err := json.Marshal(tcRaw); err == nil {
+					var tc ToolCallUpdate
+					if err := json.Unmarshal(b, &tc); err == nil {
+						req.ToolCall = tc
+					}
+				}
+			}
+		} else {
+			tcID := requestID
+			if subjType == "command" {
+				if id, ok := req.Subject["toolCallId"].(string); ok && id != "" {
+					tcID = id
+				}
+			}
+			kind := "other"
+			if subjType == "command" {
+				kind = "execute"
+			}
+			title := req.Title
+			req.ToolCall = ToolCallUpdate{
+				ToolCallID: tcID,
+				Title:      &title,
+				Kind:       &kind,
+			}
+		}
+	}
+	return req, nil
 }
 
 // RequestPermissionOutcome is the outcome nested inside RequestPermissionResponse.
@@ -827,3 +1034,24 @@ type WriteTextFileRequest struct {
 
 // WriteTextFileResponse is returned by `fs/write_text_file`.
 type WriteTextFileResponse struct{}
+
+type CreateElicitationRequest struct {
+	SessionID       string         `json:"sessionId,omitempty"`
+	ElicitationID   string         `json:"elicitationId,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	Message         string         `json:"message,omitempty"`
+	URL             string         `json:"url,omitempty"`
+	RequestedSchema any            `json:"requestedSchema,omitempty"`
+	Meta            map[string]any `json:"_meta,omitempty"`
+}
+
+type CreateElicitationResponse struct {
+	Action  string         `json:"action"` // "accept", "decline", "cancel"
+	Content map[string]any `json:"content,omitempty"`
+	Meta    map[string]any `json:"_meta,omitempty"`
+}
+
+type CompleteElicitationNotification struct {
+	ElicitationID string         `json:"elicitationId"`
+	Meta          map[string]any `json:"_meta,omitempty"`
+}

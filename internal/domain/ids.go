@@ -33,10 +33,18 @@ type WorkflowAskID string
 
 // Standard built-in provider driver kinds.
 const (
-	DriverClaude ProviderDriverKind = "claude"
-	DriverCodex  ProviderDriverKind = "codex"
-	DriverACP    ProviderDriverKind = "acp"
-	DriverMock   ProviderDriverKind = "mock"
+	DriverClaude      ProviderDriverKind = "claude"
+	DriverCodex       ProviderDriverKind = "codex"
+	DriverACP         ProviderDriverKind = "acp"
+	DriverAntigravity ProviderDriverKind = "antigravity"
+	DriverGrok        ProviderDriverKind = "grok"
+	DriverFx          ProviderDriverKind = "fx"
+	DriverKiro        ProviderDriverKind = "kiro"
+	DriverACPRegistry ProviderDriverKind = "acp-registry"
+	DriverOpenCode    ProviderDriverKind = "opencode"
+	DriverPi          ProviderDriverKind = "pi"
+	DriverMuse        ProviderDriverKind = "muse"
+	DriverMock        ProviderDriverKind = "mock"
 )
 
 func newPrefixedID(prefix string) string {
@@ -98,5 +106,21 @@ func (id WorkflowAskID) String() string      { return string(id) }
 
 // DefaultInstanceIDForDriver returns the canonical instance ID for a built-in driver.
 func DefaultInstanceIDForDriver(driver ProviderDriverKind) ProviderInstanceID {
-	return ProviderInstanceID(driver)
+	switch driver {
+	case DriverClaude,
+		DriverCodex,
+		DriverACP,
+		DriverAntigravity,
+		DriverGrok,
+		DriverFx,
+		DriverKiro,
+		DriverACPRegistry,
+		DriverOpenCode,
+		DriverPi,
+		DriverMuse,
+		DriverMock:
+		return ProviderInstanceID(driver)
+	default:
+		return ProviderInstanceID(driver)
+	}
 }

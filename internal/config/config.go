@@ -33,11 +33,21 @@ type ProviderInstanceConfig struct {
 	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
 	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
 	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
+	BinaryPath   string                    `toml:"binary_path,omitempty" json:"binaryPath,omitempty"`
 	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
+	ExtraArgs    []string                  `toml:"extra_args,omitempty" json:"extraArgs,omitempty"`
 	Env          map[string]string         `toml:"env,omitempty" json:"env,omitempty"`
 	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
 	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
+	AuthMethod   string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	APIKey       string                    `toml:"api_key,omitempty" json:"apiKey,omitempty"`
+	GCPProject   string                    `toml:"gcp_project,omitempty" json:"gcpProject,omitempty"`
+	GCPLocation  string                    `toml:"gcp_location,omitempty" json:"gcpLocation,omitempty"`
+	SetupMode    string                    `toml:"setup_mode,omitempty" json:"setupMode,omitempty"`
+	AgentID      string                    `toml:"agent_id,omitempty" json:"agentId,omitempty"`
+	StateDir     string                    `toml:"state_dir,omitempty" json:"stateDir,omitempty"`
+	Options      map[string]any            `toml:"options,omitempty" json:"options,omitempty"`
 }
 
 // IsEnabled reports whether this provider instance is enabled (defaults to true when unset).
@@ -220,16 +230,24 @@ func LoadFromDir(homeDir string) (Config, error) {
 			if inst.Command != "" {
 				merged.Command = inst.Command
 			}
+			if inst.BinaryPath != "" {
+				merged.BinaryPath = inst.BinaryPath
+			}
 			if len(inst.Args) > 0 {
 				merged.Args = inst.Args
 			}
+			if len(inst.ExtraArgs) > 0 {
+				merged.ExtraArgs = inst.ExtraArgs
+			}
 			if len(inst.Env) > 0 {
-				if merged.Env == nil {
-					merged.Env = make(map[string]string, len(inst.Env))
+				envCopy := make(map[string]string, len(merged.Env)+len(inst.Env))
+				for k, v := range merged.Env {
+					envCopy[k] = v
 				}
 				for k, v := range inst.Env {
-					merged.Env[k] = v
+					envCopy[k] = v
 				}
+				merged.Env = envCopy
 			}
 			if inst.DefaultModel != "" {
 				merged.DefaultModel = inst.DefaultModel
@@ -240,9 +258,40 @@ func LoadFromDir(homeDir string) (Config, error) {
 			if inst.Workdir != "" {
 				merged.Workdir = inst.Workdir
 			}
+			if inst.AuthMethod != "" {
+				merged.AuthMethod = inst.AuthMethod
+			}
+			if inst.APIKey != "" {
+				merged.APIKey = inst.APIKey
+			}
+			if inst.GCPProject != "" {
+				merged.GCPProject = inst.GCPProject
+			}
+			if inst.GCPLocation != "" {
+				merged.GCPLocation = inst.GCPLocation
+			}
+			if inst.SetupMode != "" {
+				merged.SetupMode = inst.SetupMode
+			}
+			if inst.AgentID != "" {
+				merged.AgentID = inst.AgentID
+			}
+			if inst.StateDir != "" {
+				merged.StateDir = inst.StateDir
+			}
+			if len(inst.Options) > 0 {
+				optsCopy := make(map[string]any, len(merged.Options)+len(inst.Options))
+				for k, v := range merged.Options {
+					optsCopy[k] = v
+				}
+				for k, v := range inst.Options {
+					optsCopy[k] = v
+				}
+				merged.Options = optsCopy
+			}
 			cfg.Providers[id] = merged
 		} else {
-			if inst.Driver == domain.DriverACP && inst.Command == "" {
+			if inst.Driver == domain.DriverACP && inst.Command == "" && inst.BinaryPath == "" {
 				return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
 			}
 			if inst.DisplayName == "" {

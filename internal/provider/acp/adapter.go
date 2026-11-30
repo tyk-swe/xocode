@@ -16,16 +16,15 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// Compile-time interface assertions.
 var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.ModelDiscoverer = (*Adapter)(nil)
-	_ provider.SessionHandle   = (*Session)(nil)
+	_ provider.ProviderAdapter      = (*Adapter)(nil)
+	_ provider.ModelDiscoverer      = (*Adapter)(nil)
+	_ provider.CompatibilityChecker = (*Adapter)(nil)
+	_ provider.SessionHandle        = (*Session)(nil)
+	_ provider.ModelApplier         = (*Session)(nil)
+	_ provider.ThreadCompactor      = (*Session)(nil)
 )
 
-// Config configures a generic strict ACP provider adapter.
-// No vendor-specific fields or agent-ID hacks belong here; any ACP-compliant
-// CLI binary plugs in purely through Command + Args + Env.
 type Config struct {
 	InstanceID     domain.ProviderInstanceID
 	DisplayName    string
@@ -38,9 +37,9 @@ type Config struct {
 	EnableClientFS bool
 }
 
-// Adapter implements provider.ProviderAdapter for any strict ACP JSON-RPC 2.0 CLI agent.
 type Adapter struct {
-	cfg Config
+	cfg    Config
+	flavor *Flavor
 
 	catalogMu         sync.RWMutex
 	discoveredModels  []provider.ModelInfo
@@ -48,7 +47,6 @@ type Adapter struct {
 	hasDiscovered     bool
 }
 
-// NewAdapter creates a strict generic ACP ProviderAdapter.
 func NewAdapter(cfg Config) *Adapter {
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = domain.DefaultInstanceIDForDriver(domain.DriverACP)
@@ -59,17 +57,24 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-// NewAdapterFromConfig constructs an ACP Adapter from a user's ~/.xocode/config.toml provider entry.
 func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.ProviderInstanceConfig) *Adapter {
 	envCopy := make(map[string]string, len(cfg.Env))
 	for k, v := range cfg.Env {
 		envCopy[k] = v
 	}
+	cmd := cfg.Command
+	if cmd == "" {
+		cmd = cfg.BinaryPath
+	}
+	args := append([]string(nil), cfg.Args...)
+	if len(cfg.ExtraArgs) > 0 {
+		args = append(args, cfg.ExtraArgs...)
+	}
 	return NewAdapter(Config{
 		InstanceID:   instanceID,
 		DisplayName:  cfg.DisplayName,
-		Command:      cfg.Command,
-		Args:         append([]string(nil), cfg.Args...),
+		Command:      cmd,
+		Args:         args,
 		Env:          envCopy,
 		DefaultModel: cfg.DefaultModel,
 		Models:       append([]string(nil), cfg.Models...),
@@ -78,11 +83,47 @@ func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.Provi
 }
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
-func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
+func (a *Adapter) Driver() domain.ProviderDriverKind {
+	if a.flavor != nil && a.flavor.DriverKind != "" {
+		return a.flavor.DriverKind
+	}
+	return domain.DriverACP
+}
+
+func (a *Adapter) ChecksVersionAtHandshake() bool {
+	return a.flavor != nil && a.flavor.ChecksVersionAtHandshake
+}
+
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
-	return buildCapabilities(AgentCapabilities{})
+	return a.negotiatedCapabilities(AgentCapabilities{}, nil)
+}
+
+func (a *Adapter) negotiatedCapabilities(agentCaps AgentCapabilities, initResp *InitializeResponse) domain.ProviderCapabilities {
+	var base domain.ProviderCapabilities
+	if a.flavor != nil && a.flavor.Capabilities != nil {
+		base = *a.flavor.Capabilities
+		if agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil) {
+			base.Turns.SupportsNativeResume = true
+		}
+		if agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil {
+			base.Threads.CanForkThread = true
+		}
+	} else {
+		base = buildCapabilities(agentCaps)
+	}
+	if a.flavor != nil && a.flavor.RollbackByFreshSession {
+		base.Threads.CanRollbackThread = true
+		base.Checkpointing.ProviderRollbackReturnsSnapshot = true
+	}
+	if a.flavor != nil && a.flavor.SteersWithPrompt != nil && initResp != nil && a.flavor.SteersWithPrompt(initResp) {
+		base.Turns.SupportsActiveSteering = true
+	}
+	if a.flavor != nil && a.flavor.BuildCapabilities != nil {
+		return a.flavor.BuildCapabilities(base, agentCaps, initResp)
+	}
+	return base
 }
 
 func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities {
@@ -181,14 +222,85 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 	}
 }
 
-// Probe passively verifies the configured ACP binary exists on PATH without
-// launching an agent process, MCP server, hooks, or login flow.
+func (a *Adapter) resolveClientInfo() Implementation {
+	if a.flavor != nil && a.flavor.ClientInfo != nil && a.flavor.ClientInfo.Name != "" {
+		return *a.flavor.ClientInfo
+	}
+	return Implementation{Name: DefaultClientName, Version: DefaultClientVersion}
+}
+
+func (a *Adapter) resolveInitializeMeta(ctx context.Context, input provider.OpenSessionInput) map[string]any {
+	if a.flavor == nil {
+		return nil
+	}
+	if a.flavor.BuildInitializeMeta != nil {
+		return a.flavor.BuildInitializeMeta(ctx, input)
+	}
+	return a.flavor.InitializeMeta
+}
+
+func (a *Adapter) buildSpawnSpec(ctx context.Context, input provider.OpenSessionInput, cwd string) (ProcessSpec, error) {
+	if a.flavor != nil && a.flavor.BuildSpawnSpec != nil {
+		spec, err := a.flavor.BuildSpawnSpec(ctx, a.cfg, input)
+		if err != nil {
+			return ProcessSpec{}, err
+		}
+		if spec.Cwd == "" {
+			spec.Cwd = cwd
+		}
+		if spec.OnStderr == nil && a.flavor.OnStderr != nil {
+			spec.OnStderr = a.flavor.OnStderr
+		}
+		return spec, nil
+	}
+	spec := ProcessSpec{
+		Command: a.cfg.Command,
+		Args:    a.cfg.Args,
+		Cwd:     cwd,
+		Env:     a.cfg.Env,
+	}
+	if a.flavor != nil && a.flavor.OnStderr != nil {
+		spec.OnStderr = a.flavor.OnStderr
+	}
+	return spec, nil
+}
+
+func (a *Adapter) runHandshakeHooks(ctx context.Context, client *Client, initResp *InitializeResponse) error {
+	if a.flavor == nil {
+		return nil
+	}
+	if a.flavor.OnInitializeResult != nil {
+		if err := a.flavor.OnInitializeResult(ctx, initResp); err != nil {
+			return err
+		}
+	}
+	if a.flavor.AuthenticateEagerly {
+		methodID := strings.TrimSpace(a.flavor.AuthMethod)
+		if methodID == "" && initResp != nil && len(initResp.AuthMethods) > 0 {
+			methodID = initResp.AuthMethods[0].EffectiveID()
+		}
+		if methodID != "" {
+			var authMeta map[string]any
+			if a.flavor.BuildAuthMeta != nil {
+				authMeta = a.flavor.BuildAuthMeta(initResp)
+			}
+			if err := client.Authenticate(ctx, methodID, authMeta); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
+	if a.flavor != nil && a.flavor.Probe != nil {
+		return a.flavor.Probe(ctx, a.cfg)
+	}
 	res := ProbeBinary(ctx, a.cfg.Command)
 	models, defModel := a.cachedModelsAndDefault()
 	out := provider.ProbeResult{
 		InstanceID:     a.cfg.InstanceID,
-		Driver:         domain.DriverACP,
+		Driver:         a.Driver(),
 		DisplayName:    a.cfg.DisplayName,
 		Installed:      res.Available,
 		Available:      res.Available,
@@ -205,27 +317,10 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	return out
 }
 
-// OpenSession spawns the configured ACP agent subprocess and completes the
-// `initialize` handshake with honest capability negotiation.
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	cwd := input.RuntimePolicy.Cwd
 	if cwd == "" {
 		cwd = a.cfg.Workdir
-	}
-
-	tr, err := SpawnTransport(context.Background(), ProcessSpec{
-		Command: a.cfg.Command,
-		Args:    a.cfg.Args,
-		Cwd:     cwd,
-		Env:     a.cfg.Env,
-	})
-	if err != nil {
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverACP,
-			Class:   domain.FailureClassTransportError,
-			Message: fmt.Sprintf("failed to launch ACP command %q", a.cfg.Command),
-			Err:     err,
-		}
 	}
 
 	sessID := input.ProviderSessionID
@@ -235,16 +330,18 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	now := time.Now().UTC()
 	s := &Session{
-		adapter:    a,
-		id:         sessID,
-		instanceID: a.cfg.InstanceID,
-		cwd:        cwd,
-		threadID:   input.ThreadID,
-		events:     make(chan provider.ProviderEvent, 256),
-		done:       make(chan struct{}),
+		adapter:       a,
+		id:            sessID,
+		instanceID:    a.cfg.InstanceID,
+		cwd:           cwd,
+		threadID:      input.ThreadID,
+		openInput:     input,
+		runtimePolicy: input.RuntimePolicy,
+		events:        make(chan provider.ProviderEvent, 256),
+		done:          make(chan struct{}),
 		session: domain.ProviderSession{
 			ID:                 sessID,
-			Driver:             domain.DriverACP,
+			Driver:             a.Driver(),
 			ProviderInstanceID: a.cfg.InstanceID,
 			Status:             domain.ProviderSessionStarting,
 			Cwd:                cwd,
@@ -253,32 +350,26 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 			CreatedAt:          now,
 			UpdatedAt:          now,
 		},
-		pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+		pendingPerms:  make(map[domain.RuntimeRequestID]*pendingPermission),
+		pendingCustom: make(map[domain.RuntimeRequestID]*pendingCustomRequest),
 	}
 
-	opts := ClientOptions{
-		ClientInfo:      Implementation{Name: "xocode", Version: "0.1.0"},
-		OnSessionUpdate: s.handleSessionUpdate,
-		OnPermission:    s.handlePermissionRequest,
-		OnTermination:   s.handleTransportTermination,
-	}
-	if a.cfg.EnableClientFS && cwd != "" {
-		opts.ClientFS = &ClientFS{RootDir: cwd}
+	if a.flavor != nil && a.flavor.UseTextCoalescer {
+		s.coalescer = NewTextDeltaCoalescer(a.flavor.TextDeltaCoalesceInterval, s.handleCoalescedDelta)
 	}
 
-	client := NewClient(tr, opts)
-	s.client = client
-	client.Start()
-
-	initResp, err := client.Initialize(ctx)
+	client, initResp, err := s.startClient(ctx, input, cwd)
 	if err != nil {
-		_ = client.Close()
+		if s.coalescer != nil {
+			s.coalescer.Close()
+		}
 		s.closeEvents()
-		return nil, classifyACPError(err, true)
+		return nil, err
 	}
 
-	negotiatedCaps := buildCapabilities(client.AgentCapabilities())
+	negotiatedCaps := a.negotiatedCapabilities(client.AgentCapabilities(), initResp)
 	s.mu.Lock()
+	s.client = client
 	s.initResp = initResp
 	s.session.Capabilities = negotiatedCaps
 	s.session.Status = domain.ProviderSessionReady
@@ -288,7 +379,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventSessionUpdated,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          s.threadID,
 		Timestamp:         time.Now().UTC(),
@@ -298,17 +389,76 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	return s, nil
 }
 
-// Session implements provider.SessionHandle over a live strict ACP Client.
+func (s *Session) startClient(ctx context.Context, input provider.OpenSessionInput, cwd string) (*Client, *InitializeResponse, error) {
+	spec, err := s.adapter.buildSpawnSpec(ctx, input, cwd)
+	if err != nil {
+		return nil, nil, s.classifyError(err, true)
+	}
+	tr, err := SpawnTransport(context.Background(), spec)
+	if err != nil {
+		return nil, nil, &provider.AdapterError{
+			Driver:  s.Driver(),
+			Class:   domain.FailureClassTransportError,
+			Message: fmt.Sprintf("failed to launch ACP command %q", spec.Command),
+			Err:     err,
+		}
+	}
+
+	var clientRef *Client
+	opts := ClientOptions{
+		ClientInfo:        s.adapter.resolveClientInfo(),
+		InitializeMeta:    s.adapter.resolveInitializeMeta(ctx, input),
+		OnSessionUpdate:   s.handleSessionUpdate,
+		OnPermission:      s.handlePermissionRequest,
+		OnElicitation:     s.handleElicitationRequest,
+		OnExtRequest:      s.handleExtRequest,
+		OnExtNotification: s.handleExtNotification,
+		OnTermination: func(termErr error) {
+			s.handleTransportTermination(clientRef, termErr)
+		},
+	}
+	if s.adapter.flavor != nil {
+		fl := s.adapter.flavor
+		if fl.ClientCapabilities != nil {
+			cp := *fl.ClientCapabilities
+			opts.ClientCapabilities = &cp
+		}
+		opts.AllowTerminalCapability = fl.AllowTerminalCapability
+		opts.TransformSessionUpdate = fl.TransformSessionUpdate
+	}
+	if (s.adapter.cfg.EnableClientFS || (opts.ClientCapabilities != nil && opts.ClientCapabilities.FS != nil)) && cwd != "" {
+		opts.ClientFS = &ClientFS{RootDir: cwd}
+	}
+
+	client := NewClient(tr, opts)
+	clientRef = client
+	client.Start()
+
+	initResp, err := client.Initialize(ctx)
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, s.classifyError(err, true)
+	}
+	if err := s.adapter.runHandshakeHooks(ctx, client, initResp); err != nil {
+		_ = client.Close()
+		return nil, nil, s.classifyError(err, true)
+	}
+	return client, initResp, nil
+}
+
 type Session struct {
 	adapter    *Adapter
 	id         domain.ProviderSessionID
 	instanceID domain.ProviderInstanceID
 	cwd        string
 	threadID   domain.ThreadID
-	client     *Client
+	openInput  provider.OpenSessionInput
+	coalescer  *TextDeltaCoalescer
 
 	mu              sync.Mutex
+	client          *Client
 	initResp        *InitializeResponse
+	runtimePolicy   provider.RuntimePolicy
 	session         domain.ProviderSession
 	providerThread  *domain.ProviderThread
 	nativeSessionID string
@@ -318,8 +468,9 @@ type Session struct {
 	closed          bool
 	exitedEmitted   bool
 
-	permMu       sync.Mutex
-	pendingPerms map[domain.RuntimeRequestID]*pendingPermission
+	permMu        sync.Mutex
+	pendingPerms  map[domain.RuntimeRequestID]*pendingPermission
+	pendingCustom map[domain.RuntimeRequestID]*pendingCustomRequest
 
 	eventsMu     sync.Mutex
 	eventsClosed bool
@@ -347,6 +498,8 @@ type turnState struct {
 	mu               sync.Mutex
 	settled          bool
 	interrupted      bool
+	pendingPrompts   int
+	accumulatedUsage *Usage
 	nextOrdinal      int
 	assistantMsgID   *domain.MessageID
 	assistantText    strings.Builder
@@ -361,23 +514,34 @@ type turnState struct {
 }
 
 type trackedTool struct {
-	itemID  domain.TurnItemID
-	ordinal int
-	state   *ToolCallState
-}
-
-type pendingPermission struct {
-	req             RequestPermissionRequest
-	domainReq       domain.RuntimeRequest
-	decisionToOptID map[domain.ApprovalDecision]string
-	optIDs          map[string]PermissionOption
-	ch              chan RequestPermissionResponse
+	itemID       domain.TurnItemID
+	ordinal      int
+	state        *ToolCallState
+	changedPaths ChangedPaths
 }
 
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.id }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.instanceID }
-func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
+func (s *Session) Driver() domain.ProviderDriverKind {
+	if s.adapter != nil {
+		return s.adapter.Driver()
+	}
+	return domain.DriverACP
+}
 func (s *Session) Events() <-chan provider.ProviderEvent { return s.events }
+
+func (s *Session) Emit(ev provider.ProviderEvent) {
+	if ev.Driver == "" {
+		ev.Driver = s.Driver()
+	}
+	if ev.ProviderSessionID == "" {
+		ev.ProviderSessionID = s.id
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	s.emit(ev)
+}
 
 func (s *Session) ProviderSession() domain.ProviderSession {
 	s.mu.Lock()
@@ -385,8 +549,110 @@ func (s *Session) ProviderSession() domain.ProviderSession {
 	return s.session
 }
 
-// Client exposes the underlying strict ACP Client for inspection/testing.
-func (s *Session) Client() *Client { return s.client }
+func (s *Session) Client() *Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client
+}
+
+func (s *Session) InitializeResponse() *InitializeResponse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.initResp
+}
+
+func (s *Session) NativeSessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nativeSessionID
+}
+
+func (s *Session) RuntimePolicy() provider.RuntimePolicy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runtimePolicy
+}
+
+func (s *Session) ActiveTurnContext() (TurnContext, bool) {
+	s.mu.Lock()
+	ts := s.activeTurn
+	nativeID := s.nativeSessionID
+	s.mu.Unlock()
+	if ts == nil {
+		return TurnContext{}, false
+	}
+	return TurnContext{
+		ThreadID:         ts.threadID,
+		RunID:            ts.runID,
+		ProviderThreadID: ts.providerThreadID,
+		ProviderTurnID:   ts.providerTurnID,
+		RootNodeID:       ts.rootNodeID,
+		NativeSessionID:  nativeID,
+	}, true
+}
+
+func (s *Session) selectMCPServers(tools *provider.ToolServer) []MCPServer {
+	client := s.Client()
+	agentCaps := AgentCapabilities{}
+	if client != nil {
+		agentCaps = client.AgentCapabilities()
+	}
+	if s.adapter != nil && s.adapter.flavor != nil {
+		if s.adapter.flavor.BuildMCPServers != nil {
+			return s.adapter.flavor.BuildMCPServers(tools, agentCaps)
+		}
+		return SelectMCPServers(tools, agentCaps, MCPTransportOptions{
+			PreferHTTP:   s.adapter.flavor.PreferHTTPMCP,
+			EnableACPMCP: s.adapter.flavor.EnableACPMCP,
+		})
+	}
+	return mcpServers(tools)
+}
+
+func (s *Session) buildSessionSetupOptions(cwd string, policy provider.RuntimePolicy, tools *provider.ToolServer, isResume bool) SessionSetupOptions {
+	opts := SessionSetupOptions{
+		Cwd:        cwd,
+		MCPServers: s.selectMCPServers(tools),
+	}
+	if s.adapter != nil && s.adapter.flavor != nil {
+		fl := s.adapter.flavor
+		if fl.BuildSessionMeta != nil {
+			opts.Meta = fl.BuildSessionMeta(s.InitializeResponse(), policy, isResume)
+		}
+		if fl.AdditionalDirectories != nil {
+			opts.AdditionalDirectories = fl.AdditionalDirectories(policy)
+		}
+		if isResume {
+			opts.ResumeMethod = fl.ResumeMethod
+			opts.ReplayIdleReadiness = fl.SessionLoadReplayIdleReadiness
+			opts.ReplayIdleGap = fl.SessionLoadReplayIdleGap
+		}
+	}
+	return opts
+}
+
+func (s *Session) applyPolicySettings(ctx context.Context, nativeSessionID string, policy provider.RuntimePolicy) error {
+	if s.adapter == nil || s.adapter.flavor == nil {
+		return nil
+	}
+	fl := s.adapter.flavor
+	client := s.Client()
+	if fl.MapModeToWire != nil {
+		if modeID := strings.TrimSpace(fl.MapModeToWire(policy)); modeID != "" {
+			if _, err := client.SetMode(ctx, nativeSessionID, modeID); err != nil {
+				return err
+			}
+		}
+	}
+	if fl.SessionConfigForPolicy != nil {
+		for _, assign := range fl.SessionConfigForPolicy(policy) {
+			if _, err := client.SetOption(ctx, nativeSessionID, assign.ID, assign.Value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
 	if err := s.ensureOpen(); err != nil {
@@ -397,25 +663,34 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	if cwd == "" {
 		cwd = s.cwd
 	}
+	s.mu.Lock()
+	if input.RuntimePolicy.RuntimeMode != "" || input.RuntimePolicy.Cwd != "" {
+		s.runtimePolicy = input.RuntimePolicy
+	}
+	policy := s.runtimePolicy
+	client := s.client
+	s.mu.Unlock()
 
-	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
+	setupOpts := s.buildSessionSetupOptions(cwd, policy, input.Tools, false)
+	resp, err := client.NewSessionWithOptions(ctx, setupOpts)
 	if err != nil {
-		return domain.ProviderThread{}, classifyACPError(err, true)
+		return domain.ProviderThread{}, s.classifyError(err, true)
 	}
 	s.syncDiscoveredCatalog()
 
-	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
+	_ = s.applyPolicySettings(ctx, resp.SessionID, policy)
+	_ = s.applySessionModelSettings(ctx, resp.SessionID, input.ModelSelection)
 
 	now := time.Now().UTC()
 	appThreadID := input.ThreadID
 	pt := domain.ProviderThread{
 		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverACP,
+		Driver:             s.Driver(),
 		ProviderInstanceID: s.instanceID,
 		ProviderSessionID:  &s.id,
 		AppThreadID:        &appThreadID,
 		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
+			Driver:   s.Driver(),
 			NativeID: resp.SessionID,
 			Strength: domain.NativeRefStrong,
 		},
@@ -434,7 +709,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 	if input.ProviderThread.NativeThreadRef == nil || input.ProviderThread.NativeThreadRef.NativeID == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.Driver(),
 			Class:   domain.FailureClassValidationError,
 			Message: "cannot resume ACP thread without native sessionId",
 			Err:     provider.ErrUnsupported,
@@ -444,29 +719,40 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	nativeID := input.ProviderThread.NativeThreadRef.NativeID
 	s.mu.Lock()
 	alreadyAttached := s.nativeSessionID == nativeID
+	if input.RuntimePolicy != nil {
+		s.runtimePolicy = *input.RuntimePolicy
+	}
+	policy := s.runtimePolicy
+	client := s.client
 	s.mu.Unlock()
 
 	if !alreadyAttached {
-		if !s.client.CanLoadSession() {
+		resumeMethod := ""
+		if s.adapter != nil && s.adapter.flavor != nil {
+			resumeMethod = s.adapter.flavor.ResumeMethod
+		}
+		if !client.CanLoadSession() && resumeMethod == "" {
 			return domain.ProviderThread{}, &provider.AdapterError{
-				Driver:  domain.DriverACP,
+				Driver:  s.Driver(),
 				Class:   domain.FailureClassValidationError,
 				Message: "ACP agent does not advertise loadSession capability",
 				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
 			}
 		}
 		cwd := s.cwd
-		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
-			cwd = input.RuntimePolicy.Cwd
+		if policy.Cwd != "" {
+			cwd = policy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(input.Tools)); err != nil {
-			return domain.ProviderThread{}, classifyResumeError(err)
+		setupOpts := s.buildSessionSetupOptions(cwd, policy, input.Tools, true)
+		if _, err := client.LoadSessionWithOptions(ctx, nativeID, setupOpts); err != nil {
+			return domain.ProviderThread{}, s.classifyResumeError(err)
 		}
 		s.syncDiscoveredCatalog()
 	}
 
+	_ = s.applyPolicySettings(ctx, nativeID, policy)
 	if input.ModelSelection != nil {
-		_ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
+		_ = s.applySessionModelSettings(ctx, nativeID, *input.ModelSelection)
 	}
 
 	pt := input.ProviderThread
@@ -476,6 +762,39 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	pt.UpdatedAt = time.Now().UTC()
 	s.setProviderThread(pt, nativeID)
 	return pt, nil
+}
+
+func (s *Session) ApplyModelSelection(ctx context.Context, selection domain.ModelSelection) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	nativeID := s.NativeSessionID()
+	if nativeID == "" {
+		return nil
+	}
+	if err := s.applySessionModelSettings(ctx, nativeID, selection); err != nil {
+		return s.classifyError(err, true)
+	}
+	s.mu.Lock()
+	s.session.Model = selection.Model
+	s.session.UpdatedAt = time.Now().UTC()
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Session) CompactThread(ctx context.Context, pt domain.ProviderThread) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.CompactThread != nil {
+		return s.adapter.flavor.CompactThread(ctx, s, pt)
+	}
+	return &provider.AdapterError{
+		Driver:  s.Driver(),
+		Class:   domain.FailureClassValidationError,
+		Message: "ACP agent does not support compaction",
+		Err:     provider.ErrUnsupported,
+	}
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
@@ -495,20 +814,33 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		s.mu.Unlock()
 		return provider.ErrThreadInUse
 	}
+	if input.RuntimePolicy.RuntimeMode != "" || input.RuntimePolicy.Cwd != "" {
+		s.runtimePolicy = input.RuntimePolicy
+	}
+	policy := s.runtimePolicy
+	client := s.client
 	s.mu.Unlock()
 
 	if nativeID == "" {
 		return &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.Driver(),
 			Class:   domain.FailureClassValidationError,
 			Message: "ACP session has no native sessionId; call EnsureThread first",
 		}
 	}
 
-	// Lazy config application: never fails on unoffered models or "Default" sentinel.
-	if err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection); err != nil {
+	if err := s.applyPolicySettings(ctx, nativeID, policy); err != nil {
 		return &provider.AdapterError{
-			Driver:              domain.DriverACP,
+			Driver:              s.Driver(),
+			Class:               domain.FailureClassProviderError,
+			Message:             fmt.Sprintf("the ACP agent rejected the session policy: %v", err),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+	if err := s.applySessionModelSettings(ctx, nativeID, input.ModelSelection); err != nil {
+		return &provider.AdapterError{
+			Driver:              s.Driver(),
 			Class:               domain.FailureClassProviderError,
 			Message:             fmt.Sprintf("the ACP agent rejected the model settings: %v", err),
 			RefusedBeforePrompt: true,
@@ -516,10 +848,10 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	blocks, err := s.buildPromptBlocks(input)
+	blocks, err := s.buildPromptBlocksFromMessage(input.Message, input.AppContext)
 	if err != nil {
 		return &provider.AdapterError{
-			Driver:              domain.DriverACP,
+			Driver:              s.Driver(),
 			Class:               domain.FailureClassValidationError,
 			Message:             err.Error(),
 			RefusedBeforePrompt: true,
@@ -544,6 +876,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		startedAt:        now,
 		cancelFunc:       turnCancel,
 		settleDone:       make(chan struct{}),
+		pendingPrompts:   1,
 		tools:            make(map[string]*trackedTool),
 		openRequests:     make(map[domain.RuntimeRequestID]domain.RuntimeRequest),
 	}
@@ -580,7 +913,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventSessionUpdated,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          input.ThreadID,
 		RunID:             &runIDCopy,
@@ -589,7 +922,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	})
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventTurnStarted,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          input.ThreadID,
 		RunID:             &runIDCopy,
@@ -603,27 +936,166 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.turnWg.Add(1)
 	go func() {
 		defer s.turnWg.Done()
-		defer turnCancel()
-		resp, err := s.client.Prompt(turnCtx, nativeID, blocks)
-		s.settleTurn(ts, resp, err)
+		resp, err := client.PromptWithOptions(turnCtx, nativeID, blocks, PromptOptions{})
+		s.completePromptAttempt(ts, resp, err, turnCancel)
 	}()
 
 	return nil
 }
 
-func (s *Session) SteerTurn(_ context.Context, _ provider.SteerTurnInput) error {
+func (s *Session) completePromptAttempt(ts *turnState, resp *PromptResponse, promptErr error, cancelFn context.CancelFunc) {
+	ts.mu.Lock()
+	if resp != nil && resp.Usage != nil {
+		ts.accumulatedUsage = addUsage(ts.accumulatedUsage, resp.Usage)
+	}
+	ts.pendingPrompts--
+	remaining := ts.pendingPrompts
+	mergedUsage := ts.accumulatedUsage
+	ts.mu.Unlock()
+
+	if remaining > 0 && promptErr == nil {
+		return
+	}
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if resp != nil && mergedUsage != nil {
+		cp := *resp
+		cp.Usage = mergedUsage
+		resp = &cp
+	}
+	s.settleTurn(ts, resp, promptErr)
+}
+
+func addUsage(total, sample *Usage) *Usage {
+	if sample == nil {
+		return total
+	}
+	if total == nil {
+		cp := *sample
+		return &cp
+	}
+	out := &Usage{
+		TotalTokens:  total.TotalTokens + sample.TotalTokens,
+		InputTokens:  total.InputTokens + sample.InputTokens,
+		OutputTokens: total.OutputTokens + sample.OutputTokens,
+	}
+	out.ThoughtTokens = addOptInt64(total.ThoughtTokens, sample.ThoughtTokens)
+	out.CachedReadTokens = addOptInt64(total.CachedReadTokens, sample.CachedReadTokens)
+	out.CachedWriteTokens = addOptInt64(total.CachedWriteTokens, sample.CachedWriteTokens)
+	return out
+}
+
+func addOptInt64(a, b *int64) *int64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var sum int64
+	if a != nil {
+		sum += *a
+	}
+	if b != nil {
+		sum += *b
+	}
+	return &sum
+}
+
+func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	if s.adapter != nil && s.adapter.flavor != nil {
+		if s.adapter.flavor.SteerTurn != nil {
+			return s.adapter.flavor.SteerTurn(ctx, s, input)
+		}
+		if s.adapter.flavor.SteersWithPrompt != nil && s.adapter.flavor.SteersWithPrompt(s.InitializeResponse()) {
+			return s.steerWithConcurrentPrompt(ctx, input)
+		}
+	}
 	return &provider.AdapterError{
-		Driver:  domain.DriverACP,
+		Driver:  s.Driver(),
 		Class:   domain.FailureClassValidationError,
 		Message: "strict ACP does not support active-run steering",
 		Err:     provider.ErrSteerUnsupported,
 	}
 }
 
+func (s *Session) steerWithConcurrentPrompt(ctx context.Context, input provider.SteerTurnInput) error {
+	s.mu.Lock()
+	ts := s.activeTurn
+	nativeID := s.nativeSessionID
+	client := s.client
+	s.mu.Unlock()
+
+	if ts == nil {
+		return provider.ErrSteerDeclined
+	}
+	if input.ProviderThread.NativeThreadRef != nil && input.ProviderThread.NativeThreadRef.NativeID != "" {
+		nativeID = input.ProviderThread.NativeThreadRef.NativeID
+	}
+
+	blocks, err := s.buildPromptBlocksFromMessage(input.Message, input.AppContext)
+	if err != nil {
+		return s.classifyError(err, true)
+	}
+
+	ts.mu.Lock()
+	if ts.settled {
+		ts.mu.Unlock()
+		return provider.ErrSteerDeclined
+	}
+	ts.pendingPrompts++
+	runID := ts.runID
+	ptID := ts.providerThreadID
+	turnID := ts.providerTurnID
+	ts.mu.Unlock()
+
+	now := time.Now().UTC()
+	s.emit(provider.ProviderEvent{
+		Type:              provider.EventSteerUpdated,
+		Driver:            s.Driver(),
+		ProviderSessionID: s.id,
+		ThreadID:          ts.threadID,
+		RunID:             &runID,
+		ProviderThreadID:  &ptID,
+		ProviderTurnID:    &turnID,
+		SteerStatus:       "pending",
+		Timestamp:         now,
+	})
+
+	steerCtx, steerCancel := context.WithCancel(context.Background())
+	s.turnWg.Add(1)
+	go func() {
+		defer s.turnWg.Done()
+		resp, promptErr := client.PromptWithOptions(steerCtx, nativeID, blocks, PromptOptions{
+			AllowConcurrentPrompt: true,
+		})
+		status := "completed"
+		if promptErr != nil {
+			status = "cancelled"
+		}
+		s.emit(provider.ProviderEvent{
+			Type:              provider.EventSteerUpdated,
+			Driver:            s.Driver(),
+			ProviderSessionID: s.id,
+			ThreadID:          ts.threadID,
+			RunID:             &runID,
+			ProviderThreadID:  &ptID,
+			ProviderTurnID:    &turnID,
+			SteerStatus:       status,
+			Timestamp:         time.Now().UTC(),
+		})
+		s.completePromptAttempt(ts, resp, promptErr, steerCancel)
+	}()
+
+	return nil
+}
+
 func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
 	s.mu.Lock()
 	ts := s.activeTurn
 	nativeID := s.nativeSessionID
+	client := s.client
 	s.mu.Unlock()
 
 	if ts == nil {
@@ -635,62 +1107,122 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 
 	ts.mu.Lock()
 	ts.interrupted = true
+	cancelFn := ts.cancelFunc
 	ts.mu.Unlock()
 
-	// Cancel pending permission requests immediately and send session/cancel
-	// gated on prompt-active state in Client.Cancel.
 	s.cancelAllPendingPermissions()
-	_, err := s.client.Cancel(ctx, nativeID)
+
+	var cancelMeta map[string]any
+	cancelBehavior := CancelBehaviorWaitForPrompt
+	if s.adapter != nil && s.adapter.flavor != nil {
+		cancelMeta = s.adapter.flavor.CancelMeta
+		if s.adapter.flavor.CancelBehavior != "" {
+			cancelBehavior = s.adapter.flavor.CancelBehavior
+		}
+	}
+
+	if cancelBehavior == CancelBehaviorInterrupt && cancelFn != nil {
+		cancelFn()
+	}
+
+	_, err := client.CancelWithMeta(ctx, nativeID, cancelMeta)
 	if err != nil {
 		var exitErr *ProcessExitedError
 		if errors.As(err, &exitErr) {
 			return nil
 		}
-		return classifyACPError(err, false)
+		return s.classifyError(err, false)
 	}
 	return nil
 }
 
-func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
-	s.permMu.Lock()
-	pending, ok := s.pendingPerms[input.RequestID]
-	if ok {
-		delete(s.pendingPerms, input.RequestID)
-	}
-	s.permMu.Unlock()
-
-	if !ok {
-		return &provider.AdapterError{
-			Driver:  domain.DriverACP,
+func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+	if s.adapter == nil || s.adapter.flavor == nil || !s.adapter.flavor.RollbackByFreshSession {
+		return provider.ThreadSnapshot{}, &provider.AdapterError{
+			Driver:  s.Driver(),
 			Class:   domain.FailureClassValidationError,
-			Message: fmt.Sprintf("runtime request %s is not pending", input.RequestID),
+			Message: "strict ACP does not support conversation rollback",
+			Err:     provider.ErrRollbackUnsupported,
 		}
 	}
-
-	resp := mapApprovalInputToACPResponse(pending, input)
-	select {
-	case pending.ch <- resp:
-	default:
+	if err := s.ensureOpen(); err != nil {
+		return provider.ThreadSnapshot{}, err
 	}
-	return nil
-}
 
-func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, &provider.AdapterError{
-		Driver:  domain.DriverACP,
-		Class:   domain.FailureClassValidationError,
-		Message: "strict ACP does not support conversation rollback",
-		Err:     provider.ErrRollbackUnsupported,
+	s.mu.Lock()
+	if s.activeTurn != nil {
+		activeID := s.activeTurn.providerTurnID
+		s.mu.Unlock()
+		return provider.ThreadSnapshot{}, &provider.AdapterError{
+			Driver:  s.Driver(),
+			Class:   domain.FailureClassValidationError,
+			Message: fmt.Sprintf("cannot roll back ACP provider thread %s while turn %s is active", input.ProviderThread.ID, activeID),
+			Err:     provider.ErrThreadInUse,
+		}
 	}
+	oldClient := s.client
+	policy := s.runtimePolicy
+	cwd := s.cwd
+	if policy.Cwd != "" {
+		cwd = policy.Cwd
+	}
+	s.client = nil
+	s.mu.Unlock()
+
+	if oldClient != nil {
+		_ = oldClient.Close()
+	}
+
+	newClient, initResp, err := s.startClient(ctx, s.openInput, cwd)
+	if err != nil {
+		return provider.ThreadSnapshot{}, err
+	}
+
+	s.mu.Lock()
+	s.client = newClient
+	s.initResp = initResp
+	s.session.Capabilities = s.adapter.negotiatedCapabilities(newClient.AgentCapabilities(), initResp)
+	s.session.Status = domain.ProviderSessionReady
+	s.session.UpdatedAt = time.Now().UTC()
+	s.mu.Unlock()
+
+	setupOpts := s.buildSessionSetupOptions(cwd, policy, input.Tools, false)
+	resp, err := newClient.NewSessionWithOptions(ctx, setupOpts)
+	if err != nil {
+		return provider.ThreadSnapshot{}, s.classifyError(err, true)
+	}
+	s.syncDiscoveredCatalog()
+	_ = s.applyPolicySettings(ctx, resp.SessionID, policy)
+
+	now := time.Now().UTC()
+	pt := input.ProviderThread
+	pt.Driver = s.Driver()
+	pt.ProviderSessionID = &s.id
+	pt.NativeThreadRef = &domain.ProviderRef{
+		Driver:   s.Driver(),
+		NativeID: resp.SessionID,
+		Strength: domain.NativeRefStrong,
+	}
+	pt.Status = domain.ProviderThreadIdle
+	pt.Metadata = s.buildThreadMetadata()
+	pt.UpdatedAt = now
+	s.setProviderThread(pt, resp.SessionID)
+
+	return provider.ThreadSnapshot{
+		ProviderThread:  pt,
+		Messages:        []domain.ConversationMessage{},
+		RuntimeRequests: []domain.RuntimeRequest{},
+	}, nil
 }
 
 func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
 	if err := s.ensureOpen(); err != nil {
 		return domain.ProviderThread{}, err
 	}
-	if !s.client.CanForkSession() {
+	client := s.Client()
+	if !client.CanForkSession() {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.Driver(),
 			Class:   domain.FailureClassValidationError,
 			Message: "ACP agent does not advertise session/fork capability",
 			Err:     provider.ErrForkUnsupported,
@@ -698,38 +1230,44 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if input.SourceProviderThread.NativeThreadRef == nil || input.SourceProviderThread.NativeThreadRef.NativeID == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.Driver(),
 			Class:   domain.FailureClassValidationError,
 			Message: "source ACP thread missing native sessionId",
 			Err:     provider.ErrForkUnsupported,
 		}
 	}
 
+	policy := s.RuntimePolicy()
+	if input.RuntimePolicy != nil {
+		policy = *input.RuntimePolicy
+	}
 	cwd := s.cwd
-	if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
-		cwd = input.RuntimePolicy.Cwd
+	if policy.Cwd != "" {
+		cwd = policy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(input.Tools))
+	setupOpts := s.buildSessionSetupOptions(cwd, policy, input.Tools, false)
+	resp, err := client.ForkSessionWithOptions(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, setupOpts)
 	if err != nil {
-		return domain.ProviderThread{}, classifyACPError(err, true)
+		return domain.ProviderThread{}, s.classifyError(err, true)
 	}
 	s.syncDiscoveredCatalog()
 
+	_ = s.applyPolicySettings(ctx, resp.SessionID, policy)
 	if input.ModelSelection != nil {
-		_ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
+		_ = s.applySessionModelSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
 
 	now := time.Now().UTC()
 	targetID := input.TargetThreadID
 	pt := domain.ProviderThread{
 		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverACP,
+		Driver:             s.Driver(),
 		ProviderInstanceID: s.instanceID,
 		ProviderSessionID:  &s.id,
 		AppThreadID:        &targetID,
 		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
+			Driver:   s.Driver(),
 			NativeID: resp.SessionID,
 			Strength: domain.NativeRefStrong,
 		},
@@ -748,7 +1286,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 
 func (s *Session) ReadThreadSnapshot(_ context.Context, _ domain.ProviderThread) (provider.ThreadSnapshot, error) {
 	return provider.ThreadSnapshot{}, &provider.AdapterError{
-		Driver:  domain.DriverACP,
+		Driver:  s.Driver(),
 		Class:   domain.FailureClassValidationError,
 		Message: "strict ACP does not support reading conversation snapshots",
 		Err:     provider.ErrUnsupported,
@@ -760,6 +1298,7 @@ func (s *Session) Close(_ context.Context) error {
 	alreadyClosed := s.closed
 	s.closed = true
 	ts := s.activeTurn
+	client := s.client
 	s.mu.Unlock()
 
 	if alreadyClosed {
@@ -772,12 +1311,17 @@ func (s *Session) Close(_ context.Context) error {
 		ts.cancelFunc()
 	}
 
-	err := s.client.Close()
+	var err error
+	if client != nil {
+		err = client.Close()
+	}
 	s.turnWg.Wait()
 
-	// Ensure any active turn is cleanly settled before emitting session exit.
 	if ts != nil {
 		s.settleTurn(ts, nil, provider.ErrSessionStopped)
+	}
+	if s.coalescer != nil {
+		s.coalescer.Close()
 	}
 
 	s.emitSessionExited(nil)
@@ -786,30 +1330,46 @@ func (s *Session) Close(_ context.Context) error {
 	return err
 }
 
-// --- Internal helpers ---
-
 func (s *Session) ensureOpen() error {
 	s.mu.Lock()
 	closed := s.closed
+	client := s.client
 	s.mu.Unlock()
 	if closed {
 		return provider.ErrSessionStopped
 	}
-	if termErr := s.client.transport.TerminationError(); termErr != nil {
-		return classifyACPError(termErr, true)
+	if client != nil {
+		if termErr := client.transport.TerminationError(); termErr != nil {
+			return s.classifyError(termErr, true)
+		}
 	}
 	return nil
 }
 
 func (s *Session) syncDiscoveredCatalog() {
-	if s.adapter == nil || s.client == nil {
+	client := s.Client()
+	if s.adapter == nil || client == nil {
 		return
 	}
-	s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
+	s.adapter.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels(), client.CurrentModes())
+}
+
+func (s *Session) applySessionModelSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
+	if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.ApplyModelSelection != nil {
+		return s.adapter.flavor.ApplyModelSelection(ctx, s, nativeSessionID, sel)
+	}
+	return s.applyLazySessionSettings(ctx, nativeSessionID, sel)
 }
 
 func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
-	if _, err := s.client.SetModel(ctx, nativeSessionID, sel.Model); err != nil {
+	allowUnlisted := false
+	alwaysSet := false
+	if s.adapter != nil && s.adapter.flavor != nil {
+		allowUnlisted = s.adapter.flavor.AllowUnlistedModel
+		alwaysSet = s.adapter.flavor.AlwaysSetModel
+	}
+	client := s.Client()
+	if _, err := client.SetModelWithOptions(ctx, nativeSessionID, sel.Model, allowUnlisted, alwaysSet); err != nil {
 		return err
 	}
 	if len(sel.Options) == 0 {
@@ -826,7 +1386,7 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 		effort = strconv.FormatBool(v)
 	}
 	if effort != "" {
-		if _, err := s.client.SetThoughtLevel(ctx, nativeSessionID, effort); err != nil {
+		if _, err := client.SetThoughtLevel(ctx, nativeSessionID, effort); err != nil {
 			return err
 		}
 	}
@@ -840,7 +1400,7 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
+		if _, err := client.SetOptionWithOptions(ctx, nativeSessionID, k, sel.Options[k], allowUnlisted); err != nil {
 			return err
 		}
 	}
@@ -861,7 +1421,7 @@ func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {
 	}
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventThreadUpdated,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          threadID,
 		ProviderThreadID:  &ptID,
@@ -871,19 +1431,23 @@ func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {
 }
 
 func (s *Session) buildThreadMetadata() map[string]any {
+	client := s.Client()
+	if client == nil {
+		return nil
+	}
 	meta := make(map[string]any)
-	if modes := s.client.CurrentModes(); modes != nil {
+	if modes := client.CurrentModes(); modes != nil {
 		meta["currentModeId"] = modes.CurrentModeID
 		meta["availableModes"] = modes.AvailableModes
 	}
-	if models := s.client.CurrentModels(); models != nil {
+	if models := client.CurrentModels(); models != nil {
 		meta["currentModelId"] = models.CurrentModelID
 		meta["availableModels"] = models.AvailableModels
 	}
-	if opts := s.client.CurrentConfigOptions(); len(opts) > 0 {
+	if opts := client.CurrentConfigOptions(); len(opts) > 0 {
 		meta["configOptions"] = opts
 	}
-	if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
+	if cmds := client.AvailableCommands(); len(cmds) > 0 {
 		meta["availableCommands"] = cmds
 	}
 	if len(meta) == 0 {
@@ -893,21 +1457,31 @@ func (s *Session) buildThreadMetadata() map[string]any {
 }
 
 func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
-	caps := s.client.AgentCapabilities()
-	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
-	images, notes := provider.SplitAttachments(input.Message.Attachments, func(attachment domain.ChatAttachment) bool {
+	return s.buildPromptBlocksFromMessage(input.Message, input.AppContext)
+}
+
+func (s *Session) buildPromptBlocksFromMessage(msg provider.TurnMessage, appContext []provider.AppContextNote) ([]ContentBlock, error) {
+	client := s.Client()
+	caps := AgentCapabilities{}
+	if client != nil {
+		caps = client.AgentCapabilities()
+	}
+	supportsImages := (caps.PromptCapabilities != nil && caps.PromptCapabilities.Image) ||
+		(s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.SupportsImagePrompts)
+
+	images, notes := provider.SplitAttachments(msg.Attachments, func(attachment domain.ChatAttachment) bool {
 		return supportsImages && provider.IsImageAttachment(attachment)
 	})
 
 	var textParts []string
-	for _, note := range input.AppContext {
+	for _, note := range appContext {
 		if strings.TrimSpace(note.Text) != "" {
 			textParts = append(textParts, fmt.Sprintf("<external_%s>%s</external_%s>", note.Key, note.Text, note.Key))
 		}
 	}
 	textParts = append(textParts, notes...)
-	if input.Message.Text != "" {
-		textParts = append(textParts, input.Message.Text)
+	if msg.Text != "" {
+		textParts = append(textParts, msg.Text)
 	}
 
 	blocks := make([]ContentBlock, 0, 1+len(images))
@@ -924,10 +1498,126 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 	return blocks, nil
 }
 
-func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateEnvelope) {
+func (s *Session) handleCoalescedDelta(u TextDeltaUpdate) {
+	s.mu.Lock()
+	ts := s.activeTurn
+	if ts == nil || string(ts.providerTurnID) != u.TurnID {
+		ts = s.lastTurn
+	}
+	s.mu.Unlock()
+	if ts == nil || string(ts.providerTurnID) != u.TurnID {
+		return
+	}
+
+	now := time.Now().UTC()
+	runID := ts.runID
+	ptID := ts.providerThreadID
+	turnID := ts.providerTurnID
+	nodeID := ts.rootNodeID
+
+	switch u.Kind {
+	case "text":
+		msgID := domain.MessageID(u.ItemID)
+		if u.Delta != "" {
+			s.emit(provider.ProviderEvent{
+				Type:              provider.EventTextDelta,
+				Driver:            s.Driver(),
+				ProviderSessionID: s.id,
+				ThreadID:          ts.threadID,
+				RunID:             &runID,
+				ProviderThreadID:  &ptID,
+				ProviderTurnID:    &turnID,
+				MessageID:         &msgID,
+				Delta:             u.Delta,
+				Timestamp:         now,
+			})
+		}
+		s.emit(provider.ProviderEvent{
+			Type:              provider.EventMessageUpdated,
+			Driver:            s.Driver(),
+			ProviderSessionID: s.id,
+			ThreadID:          ts.threadID,
+			RunID:             &runID,
+			ProviderThreadID:  &ptID,
+			ProviderTurnID:    &turnID,
+			Timestamp:         now,
+			Message: &domain.ConversationMessage{
+				ID:             msgID,
+				ThreadID:       ts.threadID,
+				RunID:          &runID,
+				NodeID:         &nodeID,
+				Role:           domain.MessageRoleAssistant,
+				Text:           u.Text,
+				Streaming:      !u.Completed,
+				CreatedBy:      domain.ActorAgent,
+				CreationSource: domain.CreationSourceProvider,
+				CreatedAt:      ts.startedAt,
+				UpdatedAt:      now,
+			},
+		})
+
+	case "thinking":
+		itemID := domain.TurnItemID(u.ItemID)
+		ts.mu.Lock()
+		ord := ts.reasoningOrdinal
+		ts.mu.Unlock()
+		if u.Delta != "" {
+			s.emit(provider.ProviderEvent{
+				Type:              provider.EventReasoningDelta,
+				Driver:            s.Driver(),
+				ProviderSessionID: s.id,
+				ThreadID:          ts.threadID,
+				RunID:             &runID,
+				ProviderThreadID:  &ptID,
+				ProviderTurnID:    &turnID,
+				ItemID:            &itemID,
+				Delta:             u.Delta,
+				Timestamp:         now,
+			})
+		}
+		status := domain.TurnItemStatusRunning
+		var completedAt *time.Time
+		if u.Completed {
+			status = domain.TurnItemStatusCompleted
+			completedAt = &now
+		}
+		s.emit(provider.ProviderEvent{
+			Type:              provider.EventTurnItemUpdated,
+			Driver:            s.Driver(),
+			ProviderSessionID: s.id,
+			ThreadID:          ts.threadID,
+			RunID:             &runID,
+			ProviderThreadID:  &ptID,
+			ProviderTurnID:    &turnID,
+			Timestamp:         now,
+			TurnItem: &domain.TurnItem{
+				ID:               itemID,
+				Type:             domain.TurnItemReasoning,
+				ThreadID:         ts.threadID,
+				RunID:            &runID,
+				NodeID:           &nodeID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				Ordinal:          ord,
+				Status:           status,
+				Text:             u.Text,
+				Streaming:        !u.Completed,
+				CompletedAt:      completedAt,
+				UpdatedAt:        now,
+			},
+		})
+	}
+}
+
+func (s *Session) handleSessionUpdate(notif SessionNotification, upd *SessionUpdateEnvelope) {
+	if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.IgnoreSessionUpdate != nil {
+		if s.adapter.flavor.IgnoreSessionUpdate(notif, upd) {
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 
-	// Metadata-level updates can arrive even outside a prompt turn.
 	switch upd.SessionUpdate {
 	case "available_commands_update", "current_mode_update", "config_option_update":
 		if upd.SessionUpdate == "config_option_update" {
@@ -965,12 +1655,8 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 	nodeID := ts.rootNodeID
 
 	switch upd.SessionUpdate {
-	case "agent_message_chunk":
-		if upd.Content == nil {
-			ts.mu.Unlock()
-			return
-		}
-		delta := upd.Content.DisplayText()
+	case "agent_message_chunk", "agent_message":
+		delta := extractUpdateContentText(upd)
 		if delta == "" {
 			ts.mu.Unlock()
 			return
@@ -984,9 +1670,14 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		fullText := ts.assistantText.String()
 		ts.mu.Unlock()
 
+		if s.coalescer != nil {
+			s.coalescer.Append(string(turnID), string(msgID), "text", delta)
+			return
+		}
+
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTextDelta,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -998,7 +1689,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		})
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventMessageUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1020,12 +1711,8 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			},
 		})
 
-	case "agent_thought_chunk":
-		if upd.Content == nil {
-			ts.mu.Unlock()
-			return
-		}
-		delta := upd.Content.DisplayText()
+	case "agent_thought_chunk", "agent_thought":
+		delta := extractUpdateContentText(upd)
 		if delta == "" {
 			ts.mu.Unlock()
 			return
@@ -1042,9 +1729,14 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		fullThought := ts.reasoningText.String()
 		ts.mu.Unlock()
 
+		if s.coalescer != nil {
+			s.coalescer.Append(string(turnID), string(itemID), "thinking", delta)
+			return
+		}
+
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventReasoningDelta,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1056,7 +1748,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		})
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTurnItemUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1096,19 +1788,42 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		} else if tracked.state != nil {
 			prevOutput = tracked.state.Output
 		}
-		tracked.state = MergeToolCallUpdate(tracked.state, upd)
-		item := buildToolTurnItem(tracked, ts, now)
+		nextState := MergeToolCallUpdate(tracked.state, upd)
+		if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.NormalizeToolCall != nil {
+			if normalized := s.adapter.flavor.NormalizeToolCall(nextState, upd); normalized != nil {
+				nextState = normalized
+			}
+		}
+		tracked.state = nextState
+		tracked.changedPaths = MergeChangedPaths(tracked.changedPaths, ExtractChangedPaths(ToolCallUpdate{
+			ToolCallID: upd.ToolCallID,
+			Content:    upd.ToolItems,
+			Locations:  upd.Locations,
+			RawInput:   upd.RawInput,
+		}))
+		item := buildToolTurnItem(tracked, ts, s.Driver(), now)
 		itemID := tracked.itemID
 		outputDelta := ""
 		if len(tracked.state.Output) > len(prevOutput) && strings.HasPrefix(tracked.state.Output, prevOutput) {
 			outputDelta = tracked.state.Output[len(prevOutput):]
 		}
+		stateSnap := *tracked.state
 		ts.mu.Unlock()
+
+		if s.coalescer != nil {
+			s.coalescer.FlushPending(string(turnID))
+		}
+
+		if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.OnToolCall != nil {
+			if s.adapter.flavor.OnToolCall(s, &stateSnap, upd) {
+				return
+			}
+		}
 
 		if outputDelta != "" && item.Type == domain.TurnItemCommandExecution {
 			s.emit(provider.ProviderEvent{
 				Type:              provider.EventCommandOutputDelta,
-				Driver:            domain.DriverACP,
+				Driver:            s.Driver(),
 				ProviderSessionID: s.id,
 				ThreadID:          ts.threadID,
 				RunID:             &runID,
@@ -1121,7 +1836,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		}
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTurnItemUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1151,7 +1866,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		if planArtifact != nil {
 			s.emit(provider.ProviderEvent{
 				Type:              provider.EventPlanUpdated,
-				Driver:            domain.DriverACP,
+				Driver:            s.Driver(),
 				ProviderSessionID: s.id,
 				ThreadID:          ts.threadID,
 				RunID:             &runID,
@@ -1164,7 +1879,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		if turnItem != nil {
 			s.emit(provider.ProviderEvent{
 				Type:              provider.EventTurnItemUpdated,
-				Driver:            domain.DriverACP,
+				Driver:            s.Driver(),
 				ProviderSessionID: s.id,
 				ThreadID:          ts.threadID,
 				RunID:             &runID,
@@ -1194,7 +1909,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		s.mu.Unlock()
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTokenUsageUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1209,6 +1924,20 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 	}
 }
 
+func extractUpdateContentText(upd *SessionUpdateEnvelope) string {
+	if upd.Content != nil {
+		return upd.Content.DisplayText()
+	}
+	if len(upd.ContentBlocks) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, b := range upd.ContentBlocks {
+		sb.WriteString(b.DisplayText())
+	}
+	return sb.String()
+}
+
 func (ts *turnState) toolItemID(toolCallID string) *domain.TurnItemID {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -1220,224 +1949,27 @@ func (ts *turnState) toolItemID(toolCallID string) *domain.TurnItemID {
 	return &id
 }
 
-func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
-	now := time.Now().UTC()
-	reqID := domain.NewRuntimeRequestID()
-
+func (s *Session) handleTransportTermination(source *Client, err error) {
 	s.mu.Lock()
-	ts := s.activeTurn
-	s.session.Status = domain.ProviderSessionWaiting
-	s.session.UpdatedAt = now
-	sessSnap := s.session
-	s.mu.Unlock()
-
-	var (
-		threadID   = s.threadID
-		runID      *domain.RunID
-		ptID       *domain.ProviderThreadID
-		turnID     *domain.ProviderTurnID
-		nodeID     domain.NodeID
-		toolItemID *domain.TurnItemID
-	)
-	if ts != nil {
-		toolItemID = ts.toolItemID(req.ToolCall.ToolCallID)
-		r := ts.runID
-		p := ts.providerThreadID
-		t := ts.providerTurnID
-		threadID = ts.threadID
-		runID = &r
-		ptID = &p
-		turnID = &t
-		nodeID = ts.rootNodeID
+	if source != nil && s.client != source {
+		s.mu.Unlock()
+		return
 	}
-
-	options, decToOpt, optByID := buildApprovalOptions(req.Options)
-	kind := mapToolKindToRequestKind(req.ToolCall.Kind)
-	prompt := FormatPermissionSummary(req)
-	reason := ""
-	if req.Description != nil {
-		reason = *req.Description
-	}
-
-	domainReq := domain.RuntimeRequest{
-		ID:             reqID,
-		ThreadID:       threadID,
-		RunID:          runID,
-		NodeID:         nodeID,
-		ProviderTurnID: turnID,
-		NativeRequestRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
-			NativeID: req.ToolCall.ToolCallID,
-			Strength: domain.NativeRefStrong,
-		},
-		ToolItemID: toolItemID,
-		Kind:       kind,
-		Status:     domain.RuntimeRequestPending,
-		Prompt:     prompt,
-		Reason:     reason,
-		Options:    options,
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:              "live",
-			ProviderSessionID: &s.id,
-			SupportsFeedback:  false,
-		},
-		CreatedAt: now,
-	}
-
-	pending := &pendingPermission{
-		req:             req,
-		domainReq:       domainReq,
-		decisionToOptID: decToOpt,
-		optIDs:          optByID,
-		ch:              make(chan RequestPermissionResponse, 1),
-	}
-
-	s.permMu.Lock()
-	s.pendingPerms[reqID] = pending
-	s.permMu.Unlock()
-
-	if ts != nil {
-		ts.mu.Lock()
-		if !ts.settled {
-			ts.openRequests[reqID] = domainReq
-		}
-		ts.mu.Unlock()
-	}
-
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventSessionUpdated,
-		Driver:            domain.DriverACP,
-		ProviderSessionID: s.id,
-		ThreadID:          threadID,
-		RunID:             runID,
-		Timestamp:         now,
-		ProviderSession:   &sessSnap,
-	})
-	reqCopy := domainReq
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventRuntimeRequestUpdate,
-		Driver:            domain.DriverACP,
-		ProviderSessionID: s.id,
-		ThreadID:          threadID,
-		RunID:             runID,
-		ProviderThreadID:  ptID,
-		ProviderTurnID:    turnID,
-		Timestamp:         now,
-		RuntimeRequest:    &reqCopy,
-	})
-
-	// Wait for user decision OR cancellation/process exit.
-	var acpResp RequestPermissionResponse
-	var resolvedStatus domain.RuntimeRequestStatus
-	select {
-	case acpResp = <-pending.ch:
-		if acpResp.Outcome.Outcome == "cancelled" {
-			resolvedStatus = domain.RuntimeRequestCancelled
-		} else {
-			resolvedStatus = domain.RuntimeRequestResolved
-		}
-	case <-ctx.Done():
-		acpResp = CancelledPermissionResponse()
-		resolvedStatus = domain.RuntimeRequestCancelled
-	}
-
-	s.permMu.Lock()
-	delete(s.pendingPerms, reqID)
-	s.permMu.Unlock()
-
-	resolvedAt := time.Now().UTC()
-	domainReq.Status = resolvedStatus
-	domainReq.ResolvedAt = &resolvedAt
-	if acpResp.Outcome.Outcome == "selected" {
-		dec := optionDecision(pending.optIDs[acpResp.Outcome.OptionID])
-		domainReq.Decision = &dec
-	} else {
-		dec := domain.ApprovalCancel
-		domainReq.Decision = &dec
-	}
-
-	if ts != nil {
-		ts.mu.Lock()
-		delete(ts.openRequests, reqID)
-		settled := ts.settled
-		ts.mu.Unlock()
-		if !settled {
-			reqDone := domainReq
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventRuntimeRequestUpdate,
-				Driver:            domain.DriverACP,
-				ProviderSessionID: s.id,
-				ThreadID:          threadID,
-				RunID:             runID,
-				ProviderThreadID:  ptID,
-				ProviderTurnID:    turnID,
-				Timestamp:         resolvedAt,
-				RuntimeRequest:    &reqDone,
-			})
-			s.mu.Lock()
-			if s.session.Status == domain.ProviderSessionWaiting {
-				s.session.Status = domain.ProviderSessionRunning
-				s.session.UpdatedAt = resolvedAt
-				sn := s.session
-				s.mu.Unlock()
-				s.emit(provider.ProviderEvent{
-					Type:              provider.EventSessionUpdated,
-					Driver:            domain.DriverACP,
-					ProviderSessionID: s.id,
-					ThreadID:          threadID,
-					RunID:             runID,
-					Timestamp:         resolvedAt,
-					ProviderSession:   &sn,
-				})
-			} else {
-				s.mu.Unlock()
-			}
-		}
-	}
-
-	return acpResp, nil
-}
-
-func (s *Session) cancelAllPendingPermissions() {
-	s.permMu.Lock()
-	perms := make([]*pendingPermission, 0, len(s.pendingPerms))
-	for id, p := range s.pendingPerms {
-		perms = append(perms, p)
-		delete(s.pendingPerms, id)
-	}
-	s.permMu.Unlock()
-
-	for _, p := range perms {
-		select {
-		case p.ch <- CancelledPermissionResponse():
-		default:
-		}
-	}
-}
-
-func (s *Session) handleTransportTermination(err error) {
-	s.cancelAllPendingPermissions()
-
-	s.mu.Lock()
 	ts := s.activeTurn
 	last := s.lastTurn
 	s.mu.Unlock()
 
+	s.cancelAllPendingPermissions()
+
 	if ts != nil {
 		s.settleTurn(ts, nil, err)
 	} else if last != nil {
-		// Wait for any concurrently settling turn to finish emitting EventTurnTerminal
-		// before emitting EventSessionExited and closing Events().
 		<-last.settleDone
 	}
 	s.emitSessionExited(err)
 	s.closeEvents()
 }
 
-// settleTurn guarantees clean terminal settlement for every exit path:
-// completion, Stop/Cancel, provider RPC error, or unexpected process crash.
-// All open tool calls, open reasoning/assistant items, and pending runtime
-// requests are settled before EventTurnTerminal is emitted.
 func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr error) {
 	ts.mu.Lock()
 	if ts.settled {
@@ -1448,7 +1980,6 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	ts.settled = true
 	interrupted := ts.interrupted
 
-	// Snapshot open state to settle outside lock.
 	var (
 		assistantMsgID   = ts.assistantMsgID
 		assistantText    = ts.assistantText.String()
@@ -1470,13 +2001,16 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	ts.mu.Unlock()
 	defer close(ts.settleDone)
 
+	if s.coalescer != nil {
+		s.coalescer.FlushTurn(string(ts.providerTurnID))
+	}
+
 	now := time.Now().UTC()
 	runID := ts.runID
 	ptID := ts.providerThreadID
 	turnID := ts.providerTurnID
 	nodeID := ts.rootNodeID
 
-	// Determine terminal status, failure, and thread disposition.
 	var (
 		termStatus        = domain.RunStatusCompleted
 		turnStatus        = domain.ProviderTurnCompleted
@@ -1499,7 +2033,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 			turnStatus = domain.ProviderTurnFailed
 			toolSettleStatus = domain.TurnItemStatusFailed
 			threadDisposition = provider.ThreadDispositionBroken
-			ae := classifyACPError(promptErr, false)
+			ae := s.classifyError(promptErr, false)
 			f := ae.ToProviderFailure()
 			failure = &f
 			reason = exitErr.Error()
@@ -1513,7 +2047,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 			termStatus = domain.RunStatusFailed
 			turnStatus = domain.ProviderTurnFailed
 			toolSettleStatus = domain.TurnItemStatusFailed
-			ae := classifyACPError(promptErr, false)
+			ae := s.classifyError(promptErr, false)
 			f := ae.ToProviderFailure()
 			failure = &f
 			reason = ae.Error()
@@ -1527,7 +2061,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		termStatus = domain.RunStatusFailed
 		turnStatus = domain.ProviderTurnFailed
 		toolSettleStatus = domain.TurnItemStatusFailed
-		ae := classifyACPError(resp.Error, false)
+		ae := s.classifyError(resp.Error, false)
 		f := ae.ToProviderFailure()
 		failure = &f
 		reason = resp.Error.Error()
@@ -1547,11 +2081,10 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		}
 	}
 
-	// 1. Settle streaming assistant message.
-	if assistantMsgID != nil {
+	if assistantMsgID != nil && s.coalescer == nil {
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventMessageUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1574,8 +2107,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		})
 	}
 
-	// 2. Settle open reasoning item.
-	if reasoningItemID != nil {
+	if reasoningItemID != nil && s.coalescer == nil {
 		rStatus := domain.TurnItemStatusCompleted
 		if termStatus == domain.RunStatusCancelled || termStatus == domain.RunStatusInterrupted {
 			rStatus = domain.TurnItemStatusCancelled
@@ -1584,7 +2116,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		}
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTurnItemUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1609,23 +2141,20 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		})
 	}
 
-	// 3. Settle any still-open tool calls cleanly.
 	for _, t := range openTools {
 		if toolSettleStatus == domain.TurnItemStatusCompleted {
-			// A tool still marked pending/in_progress when turn ended cleanly is completed;
-			// on cancel/error/crash it settles as cancelled/failed/interrupted.
 			t.state.Status = "completed"
 		} else if toolSettleStatus == domain.TurnItemStatusCancelled {
 			t.state.Status = "cancelled"
 		} else {
 			t.state.Status = "failed"
 		}
-		item := buildToolTurnItem(t, ts, now)
+		item := buildToolTurnItem(t, ts, s.Driver(), now)
 		item.Status = toolSettleStatus
 		item.CompletedAt = &now
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTurnItemUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1636,7 +2165,6 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		})
 	}
 
-	// 4. Settle any still-pending runtime requests cleanly.
 	for _, r := range openReqs {
 		r.Status = domain.RuntimeRequestCancelled
 		r.ResolvedAt = &now
@@ -1645,7 +2173,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		reqCopy := r
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventRuntimeRequestUpdate,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1656,7 +2184,6 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		})
 	}
 
-	// 5. Emit prompt-level token usage if reported.
 	var turnUsage *domain.TokenUsage
 	if resp != nil && resp.Usage != nil {
 		u := &domain.TokenUsage{
@@ -1680,7 +2207,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		turnUsage = u
 		s.emit(provider.ProviderEvent{
 			Type:              provider.EventTokenUsageUpdated,
-			Driver:            domain.DriverACP,
+			Driver:            s.Driver(),
 			ProviderSessionID: s.id,
 			ThreadID:          ts.threadID,
 			RunID:             &runID,
@@ -1691,7 +2218,6 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		})
 	}
 
-	// 6. Clear active turn & update session state.
 	s.mu.Lock()
 	if s.activeTurn == ts {
 		s.activeTurn = nil
@@ -1724,7 +2250,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventTurnUpdated,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          ts.threadID,
 		RunID:             &runID,
@@ -1735,7 +2261,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	})
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventTurnTerminal,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          ts.threadID,
 		RunID:             &runID,
@@ -1751,7 +2277,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	})
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventSessionUpdated,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          ts.threadID,
 		Timestamp:         now,
@@ -1779,7 +2305,7 @@ func (s *Session) emitSessionExited(err error) {
 			if exitErr.ExitCode != 0 || exitErr.Signal != "" {
 				s.session.Status = domain.ProviderSessionError
 				s.session.LastError = exitErr.Error()
-				ae := classifyACPError(err, false)
+				ae := s.classifyError(err, false)
 				f := ae.ToProviderFailure()
 				failure = &f
 			} else {
@@ -1789,7 +2315,7 @@ func (s *Session) emitSessionExited(err error) {
 			s.session.Status = domain.ProviderSessionError
 			s.session.LastError = err.Error()
 			reason = err.Error()
-			ae := classifyACPError(err, false)
+			ae := s.classifyError(err, false)
 			f := ae.ToProviderFailure()
 			failure = &f
 		}
@@ -1802,7 +2328,7 @@ func (s *Session) emitSessionExited(err error) {
 
 	s.emit(provider.ProviderEvent{
 		Type:              provider.EventSessionExited,
-		Driver:            domain.DriverACP,
+		Driver:            s.Driver(),
 		ProviderSessionID: s.id,
 		ThreadID:          s.threadID,
 		Timestamp:         now,
@@ -1822,7 +2348,6 @@ func (s *Session) emit(ev provider.ProviderEvent) {
 	select {
 	case s.events <- ev:
 	default:
-		// If consumer is slow, block briefly rather than dropping terminal/lifecycle events.
 		s.events <- ev
 	}
 }
@@ -1836,106 +2361,7 @@ func (s *Session) closeEvents() {
 	}
 }
 
-// --- Mapping helpers ---
-
-func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, map[domain.ApprovalDecision]string, map[string]PermissionOption) {
-	decToOpt := make(map[domain.ApprovalDecision]string, len(native))
-	optByID := make(map[string]PermissionOption, len(native))
-	opts := make([]domain.ApprovalOption, 0, len(native)+1)
-	hasDecline := false
-
-	for _, o := range native {
-		optByID[o.OptionID] = o
-		dec := optionDecision(o)
-		hasDecline = hasDecline || o.Kind == PermissionRejectOnce || o.Kind == PermissionRejectAlways
-		if _, exists := decToOpt[dec]; !exists {
-			decToOpt[dec] = o.OptionID
-		}
-		label := strings.TrimSpace(o.Name)
-		if label == "" {
-			label = o.OptionID
-		}
-		opts = append(opts, domain.ApprovalOption{
-			Decision: dec,
-			Label:    label,
-		})
-	}
-
-	// Invariant: every permission request must always allow decline.
-	if !hasDecline {
-		opts = append(opts, domain.ApprovalOption{
-			Decision: domain.ApprovalDecline,
-			Label:    "Decline",
-		})
-	}
-	return opts, decToOpt, optByID
-}
-
-func optionDecision(option PermissionOption) domain.ApprovalDecision {
-	switch option.Kind {
-	case PermissionAllowOnce:
-		return domain.ApprovalAccept
-	case PermissionAllowAlways:
-		return domain.ApprovalAcceptAlways
-	case PermissionRejectOnce, PermissionRejectAlways:
-		return domain.ApprovalDecline
-	default:
-		return domain.ApprovalDecision(option.OptionID)
-	}
-}
-
-func mapApprovalInputToACPResponse(pending *pendingPermission, input provider.RespondToRequestInput) RequestPermissionResponse {
-	if input.Decision == nil {
-		return CancelledPermissionResponse()
-	}
-	dec := *input.Decision
-
-	// 1. Direct native optionId pass-through unchanged!
-	if opt, ok := pending.optIDs[string(dec)]; ok {
-		return SelectedPermissionResponse(opt.OptionID)
-	}
-
-	// 2. Explicit cancel.
-	if dec == domain.ApprovalCancel {
-		return CancelledPermissionResponse()
-	}
-
-	// 3. Explicit decline: use native reject option if offered, otherwise cancelled.
-	if dec == domain.ApprovalDecline {
-		return ResolvePermissionDecision(pending.req, "", true)
-	}
-
-	// 4. Standard accept / acceptForSession / acceptAlways -> exact native optionId.
-	if nativeID, ok := pending.decisionToOptID[dec]; ok {
-		return SelectedPermissionResponse(nativeID)
-	}
-	if dec == domain.ApprovalAcceptForSession {
-		if nativeID, ok := pending.decisionToOptID[domain.ApprovalAccept]; ok {
-			return SelectedPermissionResponse(nativeID)
-		}
-	}
-
-	// Never fabricate an approval if no matching option was offered.
-	return CancelledPermissionResponse()
-}
-
-func mapToolKindToRequestKind(kind *string) domain.RequestKind {
-	if kind == nil {
-		return domain.RequestKindPermission
-	}
-	switch strings.ToLower(strings.TrimSpace(*kind)) {
-	case "execute":
-		return domain.RequestKindCommand
-	case "read":
-		return domain.RequestKindFileRead
-	case "edit", "delete", "move":
-		return domain.RequestKindFileChange
-	default:
-		return domain.RequestKindPermission
-	}
-}
-
-func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domain.TurnItem {
+func buildToolTurnItem(tracked *trackedTool, ts *turnState, driver domain.ProviderDriverKind, now time.Time) domain.TurnItem {
 	st := tracked.state
 	runID := ts.runID
 	ptID := ts.providerThreadID
@@ -2018,7 +2444,7 @@ func buildToolTurnItem(tracked *trackedTool, ts *turnState, now time.Time) domai
 		ProviderThreadID: &ptID,
 		ProviderTurnID:   &turnID,
 		NativeItemRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
+			Driver:   driver,
 			NativeID: st.ToolCallID,
 			Strength: domain.NativeRefStrong,
 		},
@@ -2138,8 +2564,8 @@ func buildPlanEvents(upd *SessionUpdateEnvelope, planID domain.PlanID, itemID do
 	return artifact, item
 }
 
-func classifyResumeError(err error) error {
-	failure := classifyACPError(err, true)
+func (s *Session) classifyResumeError(err error) error {
+	failure := s.classifyError(err, true)
 	var rpcErr *RPCError
 	if errors.As(err, &rpcErr) && failure.Class == domain.FailureClassProviderError {
 		failure.Err = fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err)
@@ -2147,7 +2573,20 @@ func classifyResumeError(err error) error {
 	return failure
 }
 
+func (s *Session) classifyError(err error, beforePrompt bool) *provider.AdapterError {
+	if s.adapter != nil && s.adapter.flavor != nil && s.adapter.flavor.ClassifyError != nil {
+		if custom := s.adapter.flavor.ClassifyError(err, beforePrompt); custom != nil {
+			return custom
+		}
+	}
+	return classifyACPErrorForDriver(s.Driver(), err, beforePrompt)
+}
+
 func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {
+	return classifyACPErrorForDriver(domain.DriverACP, err, beforePrompt)
+}
+
+func classifyACPErrorForDriver(driver domain.ProviderDriverKind, err error, beforePrompt bool) *provider.AdapterError {
 	if err == nil {
 		return nil
 	}
@@ -2157,7 +2596,7 @@ func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {
 	}
 
 	out := &provider.AdapterError{
-		Driver:              domain.DriverACP,
+		Driver:              driver,
 		Class:               domain.FailureClassProviderError,
 		Message:             err.Error(),
 		RefusedBeforePrompt: beforePrompt,

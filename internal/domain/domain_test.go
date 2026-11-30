@@ -259,3 +259,28 @@ func TestThreadShellStatusPillPriorityAndUnseenState(t *testing.T) {
 		t.Fatalf("expected worktree thread to report UsesIsolatedWorktree=true")
 	}
 }
+
+func TestDefaultInstanceIDForAllBuiltInDrivers(t *testing.T) {
+	drivers := []struct {
+		driver ProviderDriverKind
+		want   ProviderInstanceID
+	}{
+		{DriverClaude, "claude"},
+		{DriverCodex, "codex"},
+		{DriverACP, "acp"},
+		{DriverAntigravity, "antigravity"},
+		{DriverGrok, "grok"},
+		{DriverFx, "fx"},
+		{DriverKiro, "kiro"},
+		{DriverACPRegistry, "acp-registry"},
+		{DriverOpenCode, "opencode"},
+		{DriverPi, "pi"},
+		{DriverMuse, "muse"},
+		{DriverMock, "mock"},
+	}
+	for _, tc := range drivers {
+		if got := DefaultInstanceIDForDriver(tc.driver); got != tc.want {
+			t.Fatalf("DefaultInstanceIDForDriver(%q) = %q, want %q", tc.driver, got, tc.want)
+		}
+	}
+}
