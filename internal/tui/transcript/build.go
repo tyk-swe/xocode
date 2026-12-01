@@ -21,14 +21,12 @@ type Source struct {
 }
 
 func Items(p domain.ThreadProjection) []domain.TurnItem {
-	var items []domain.TurnItem
+	items := slices.Clone(p.TurnItems)
 	if len(p.VisibleTurnItems) > 0 {
-		items = make([]domain.TurnItem, 0, len(p.VisibleTurnItems))
-		for _, v := range p.VisibleTurnItems {
-			items = append(items, v.Item)
+		items = make([]domain.TurnItem, len(p.VisibleTurnItems))
+		for i, v := range p.VisibleTurnItems {
+			items[i] = v.Item
 		}
-	} else {
-		items = slices.Clone(p.TurnItems)
 	}
 	mirrored := make(map[domain.MessageID]bool)
 	for _, item := range items {
@@ -36,7 +34,7 @@ func Items(p domain.ThreadProjection) []domain.TurnItem {
 			mirrored[*item.MessageID] = true
 		}
 	}
-	rolledBack := make(map[domain.RunID]bool)
+	rolledBack := make(map[domain.RunID]bool, len(p.Runs))
 	for _, run := range p.Runs {
 		rolledBack[run.ID] = run.Status == domain.RunStatusRolledBack
 	}
@@ -48,12 +46,12 @@ func Items(p domain.ThreadProjection) []domain.TurnItem {
 }
 
 func PlanMarkdown(markdown string, steps []domain.PlanStep, explanation string) string {
-	if strings.TrimSpace(markdown) != "" {
-		return strings.TrimSpace(markdown)
+	if trimmed := strings.TrimSpace(markdown); trimmed != "" {
+		return trimmed
 	}
 	var parts []string
-	if strings.TrimSpace(explanation) != "" {
-		parts = append(parts, strings.TrimSpace(explanation))
+	if trimmed := strings.TrimSpace(explanation); trimmed != "" {
+		parts = append(parts, trimmed)
 	}
 	for i, st := range steps {
 		parts = append(parts, fmt.Sprintf("%d. %s", i+1, st.Text))
@@ -121,16 +119,13 @@ func Build(source Source) []Entry {
 	}
 	entries = append(entries, b.unlisted(lastTodos >= 0, items)...)
 	if len(entries) == 0 {
-		return []Entry{{Key: "empty", Block: Notice{Text: emptyHint(p.Thread)}}}
+		hint := "Send a message to start the conversation."
+		if p.Thread.ForkedFrom != nil {
+			hint = "Send a message to continue the forked conversation."
+		}
+		return []Entry{{Key: "empty", Block: Notice{Text: hint}}}
 	}
 	return entries
-}
-
-func emptyHint(thread domain.AppThread) string {
-	if thread.ForkedFrom != nil {
-		return "Send a message to continue the forked conversation."
-	}
-	return "Send a message to start the conversation."
 }
 
 func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
@@ -172,9 +167,11 @@ func (b builder) switchNotice(previous *domain.Run, next domain.Run) (Entry, boo
 }
 
 func (b builder) mode(run domain.Run) domain.InteractionMode {
-	for _, attempt := range b.source.Projection.Attempts {
-		if run.ActiveAttemptID != nil && attempt.ID == *run.ActiveAttemptID && attempt.StartedModes != nil {
-			return attempt.StartedModes.InteractionMode
+	if run.ActiveAttemptID != nil {
+		if i := slices.IndexFunc(b.source.Projection.Attempts, func(a domain.RunAttempt) bool {
+			return a.ID == *run.ActiveAttemptID && a.StartedModes != nil
+		}); i >= 0 {
+			return b.source.Projection.Attempts[i].StartedModes.InteractionMode
 		}
 	}
 	return domain.InteractionModeDefault
@@ -241,9 +238,7 @@ func (b builder) explored(items []domain.TurnItem) Entry {
 	return Entry{Key: "explored-" + string(items[0].ID), Block: Explored{Calls: calls}}
 }
 
-func (b builder) path(path string) string {
-	return ui.RelativePath(b.source.Root, path)
-}
+func (b builder) path(p string) string { return ui.RelativePath(b.source.Root, p) }
 
 func (b builder) call(item domain.TurnItem) Call {
 	call := Call{State: b.state(item), Output: ui.SanitizeText(strings.TrimRight(item.Output, "\n"))}
@@ -256,8 +251,8 @@ func (b builder) call(item domain.TurnItem) Call {
 		if matches := len(item.FileResults); matches > 0 {
 			call.Label += " (" + plural(matches, "match", "matches") + ")"
 			lines := make([]string, matches)
-			for i, result := range item.FileResults {
-				lines[i] = ui.Sanitize(fmt.Sprintf("%s:%d %s", b.path(result.FileName), result.Line, result.Preview))
+			for i, r := range item.FileResults {
+				lines[i] = ui.Sanitize(fmt.Sprintf("%s:%d %s", b.path(r.FileName), r.Line, r.Preview))
 			}
 			call.Output = cmp.Or(call.Output, strings.Join(lines, "\n"))
 		}
@@ -268,8 +263,8 @@ func (b builder) call(item domain.TurnItem) Call {
 			call.Icon, call.Label = "%", ui.Sanitize(item.ToolName)+" "+query
 		}
 		lines := make([]string, len(item.WebResults))
-		for i, result := range item.WebResults {
-			lines[i] = ui.Sanitize(result.Title + "  " + result.URL)
+		for i, r := range item.WebResults {
+			lines[i] = ui.Sanitize(r.Title + "  " + r.URL)
 		}
 		call.Output = cmp.Or(call.Output, strings.Join(lines, "\n"))
 	default:
@@ -282,12 +277,21 @@ func (b builder) call(item domain.TurnItem) Call {
 	return call
 }
 
+func makeSubagent(title, status, prompt, result string, state State) Subagent {
+	return Subagent{
+		Title:  ui.Sanitize(title),
+		Status: ui.Sanitize(status),
+		Body:   ui.SanitizeText(joinParagraphs(prompt, result)),
+		State:  state,
+	}
+}
+
 func (b builder) block(item domain.TurnItem) (Block, bool) {
 	switch item.Type {
 	case domain.TurnItemUserMessage:
 		user := User{Text: ui.SanitizeText(item.Text), Mode: domain.InteractionModeDefault}
-		for _, attachment := range item.Attachments {
-			user.Attachments = append(user.Attachments, ui.Sanitize(attachment.Name))
+		for _, att := range item.Attachments {
+			user.Attachments = append(user.Attachments, ui.Sanitize(att.Name))
 		}
 		if item.InputIntent == domain.InputIntentSteer || item.InputIntent == domain.InputIntentPromotedQueuedToSteer {
 			user.Tag = "steer"
@@ -327,12 +331,7 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	case domain.TurnItemFileChange:
 		return b.edit(item), true
 	case domain.TurnItemSubagent:
-		return Subagent{
-			Title:  ui.Sanitize(cmp.Or(item.Title, "Subagent")),
-			Status: ui.Sanitize(cmp.Or(item.Progress, string(item.Status))),
-			Body:   ui.SanitizeText(joinParagraphs(item.Prompt, item.Result)),
-			State:  b.state(item),
-		}, true
+		return makeSubagent(cmp.Or(item.Title, "Subagent"), cmp.Or(item.Progress, string(item.Status)), item.Prompt, item.Result, b.state(item)), true
 	case domain.TurnItemProposedPlan:
 		markdown := ui.SanitizeText(PlanMarkdown(item.Markdown, item.Steps, item.Explanation))
 		if item.Status == domain.TurnItemStatusCancelled || !b.claimPlan(item.RunID, markdown) {
@@ -352,16 +351,19 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:
-		message := item.Text
-		if item.Failure != nil {
-			message = cmp.Or(item.Failure.Message, message)
-		}
-		return Failure{Message: ui.SanitizeText(cmp.Or(message, "Unknown provider error"))}, true
+		return Failure{Message: ui.SanitizeText(cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error"))}, true
 	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptRequest, domain.TurnItemRunInterruptResult:
 		return nil, false
 	default:
 		return Notice{Text: ui.SanitizeText(item.Text)}, item.Text != ""
 	}
+}
+
+func failureMessage(f *domain.ProviderFailure) string {
+	if f == nil {
+		return ""
+	}
+	return f.Message
 }
 
 func (b builder) edit(item domain.TurnItem) Edit {
@@ -379,16 +381,14 @@ func (b builder) edit(item domain.TurnItem) Edit {
 		edit.Verb = "Delete"
 	}
 	if edit.State == Failed {
-		edit.Problem = ui.SanitizeText(strings.TrimSpace(item.Output))
-		if item.Failure != nil {
-			edit.Problem = ui.SanitizeText(cmp.Or(item.Failure.Message, edit.Problem))
-		}
+		edit.Problem = ui.SanitizeText(cmp.Or(failureMessage(item.Failure), strings.TrimSpace(item.Output)))
 	}
 	return edit
 }
 
 func (b builder) resolved(item domain.TurnItem) (Block, bool) {
-	if item.Status == domain.TurnItemStatusPending || item.Status == domain.TurnItemStatusRunning || item.Status == domain.TurnItemStatusWaiting {
+	switch item.Status {
+	case domain.TurnItemStatusPending, domain.TurnItemStatusRunning, domain.TurnItemStatusWaiting:
 		return nil, false
 	}
 	if item.RequestID != nil && !b.claim("request\x00"+string(*item.RequestID)) {
@@ -400,21 +400,22 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 	}
 	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(item.Prompt, item.Title, asked)), "\n")
 	var request domain.RuntimeRequest
-	for _, candidate := range b.source.Projection.RuntimeRequests {
-		if item.RequestID != nil && candidate.ID == *item.RequestID {
-			request = candidate
+	if item.RequestID != nil {
+		for _, c := range b.source.Projection.RuntimeRequests {
+			if c.ID == *item.RequestID {
+				request = c
+			}
 		}
 	}
 	if item.Type == domain.TurnItemUserInputRequest {
-		answers := cmp.Or(len(request.Answers), len(item.Answers))
-		if item.Status == domain.TurnItemStatusCancelled || answers == 0 {
+		if item.Status == domain.TurnItemStatusCancelled || cmp.Or(len(request.Answers), len(item.Answers)) == 0 {
 			return Notice{Text: ui.Sanitize("Question dismissed: " + subject)}, true
 		}
 		return Notice{Text: ui.Sanitize("Answered: " + subject), Body: answerSummary(item, request)}, true
 	}
 	verb := "Dismissed"
-	if decision := request.Decision; decision != nil {
-		switch *decision {
+	if request.Decision != nil {
+		switch *request.Decision {
 		case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
 			return nil, false
 		case domain.ApprovalDecline:
@@ -431,17 +432,19 @@ func answerSummary(item domain.TurnItem, request domain.RuntimeRequest) string {
 	}
 	var lines []string
 	for _, question := range item.Questions {
-		if answer, ok := answers[question.ID]; ok {
-			text := fmt.Sprint(answer)
-			if list, isList := answer.([]any); isList {
-				parts := make([]string, len(list))
-				for i, part := range list {
-					parts[i] = fmt.Sprint(part)
-				}
-				text = strings.Join(parts, ", ")
-			}
-			lines = append(lines, cmp.Or(question.Header, question.Question)+": "+text)
+		answer, ok := answers[question.ID]
+		if !ok {
+			continue
 		}
+		text := fmt.Sprint(answer)
+		if list, isList := answer.([]any); isList {
+			parts := make([]string, len(list))
+			for i, part := range list {
+				parts[i] = fmt.Sprint(part)
+			}
+			text = strings.Join(parts, ", ")
+		}
+		lines = append(lines, cmp.Or(question.Header, question.Question)+": "+text)
 	}
 	return ui.SanitizeText(strings.Join(lines, "\n"))
 }
@@ -470,8 +473,7 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 	var entries []Entry
 	var todos *Entry
 	for _, plan := range p.Plans {
-		listed := slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID })
-		if listed {
+		if slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID }) {
 			continue
 		}
 		if plan.Kind != domain.PlanKindProposedPlan {
@@ -501,12 +503,10 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 		case domain.SubagentStatusCancelled, domain.SubagentStatusInterrupted:
 			state = Stopped
 		}
-		entries = append(entries, Entry{Key: "agent-" + string(agent.ID), Block: Subagent{
-			Title:  ui.Sanitize(cmp.Or(agent.Title, string(agent.ID))),
-			Status: ui.Sanitize(cmp.Or(agent.Progress, string(agent.Status))),
-			Body:   ui.SanitizeText(joinParagraphs(agent.Prompt, agent.Result)),
-			State:  state,
-		}})
+		entries = append(entries, Entry{
+			Key:   "agent-" + string(agent.ID),
+			Block: makeSubagent(cmp.Or(agent.Title, string(agent.ID)), cmp.Or(agent.Progress, string(agent.Status)), agent.Prompt, agent.Result, state),
+		})
 	}
 	return entries
 }
