@@ -152,31 +152,30 @@ func (s *ProjectionStore) Get(
 	return proj, true, nil
 }
 
-// GetShell loads the lightweight ThreadShell for threadID.
-func (s *ProjectionStore) GetShell(
-	ctx context.Context,
-	threadID domain.ThreadID,
-) (domain.ThreadShell, bool, error) {
-	var raw string
-	err := s.exec.QueryRowContext(
+func (s *ProjectionStore) ListLiveThreadIDs(ctx context.Context) ([]domain.ThreadID, error) {
+	rows, err := s.exec.QueryContext(
 		ctx,
-		"SELECT shell_json FROM thread_projections WHERE thread_id = ?",
-		string(threadID),
-	).Scan(&raw)
+		"SELECT thread_id FROM thread_projections WHERE deleted_at IS NULL ORDER BY updated_at DESC, thread_id ASC",
+	)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.ThreadShell{}, false, nil
+		return nil, fmt.Errorf("projection store list live thread ids: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []domain.ThreadID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("projection store scan live thread id: %w", err)
 		}
-		return domain.ThreadShell{}, false, fmt.Errorf("projection store get shell (%s): %w", threadID, err)
+		ids = append(ids, domain.ThreadID(id))
 	}
-	var shell domain.ThreadShell
-	if err := json.Unmarshal([]byte(raw), &shell); err != nil {
-		return domain.ThreadShell{}, false, fmt.Errorf("projection store unmarshal shell (%s): %w", threadID, err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("projection store iterate live thread ids: %w", err)
 	}
-	return shell, true, nil
+	return ids, nil
 }
 
-// ListShells returns thread shells ordered by updated_at DESC.
 func (s *ProjectionStore) ListShells(
 	ctx context.Context,
 	filter ThreadListFilter,

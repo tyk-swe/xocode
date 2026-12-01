@@ -3,68 +3,29 @@ package codex
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// DriverName is the canonical provider driver identifier for Codex.
-const DriverName = "codex"
-
-// LaunchOptions configures spawning `codex app-server`.
 type LaunchOptions struct {
 	Binary    string
-	Args      []string // defaults to ["app-server"] when empty
+	Args      []string
 	ExtraArgs []string
 	CWD       string
 	Env       []string
 }
 
-// NormalizeModel strips the "Default" sentinel (case-insensitive) and whitespace
-// so it is never sent to Codex as a literal model ID.
-func NormalizeModel(model string) string {
-	trimmed := strings.TrimSpace(model)
-	if trimmed == "" || strings.EqualFold(trimmed, "default") {
-		return ""
-	}
-	return trimmed
-}
-
-// CanonicalizeCWD resolves symlinks in cwd (e.g. macOS /tmp -> /private/tmp).
-func CanonicalizeCWD(cwd string) string {
-	trimmed := strings.TrimSpace(cwd)
-	if trimmed == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(trimmed)
-	if err != nil {
-		return trimmed
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return abs
-	}
-	return resolved
-}
-
-// RPCID represents a JSON-RPC 2.0 request/response identifier (number or string),
-// preserving its exact wire JSON encoding while providing a canonical map key.
 type RPCID struct {
 	Raw json.RawMessage
 }
 
-// IntRPCID constructs a numeric JSON-RPC ID.
 func IntRPCID(n int64) RPCID {
 	return RPCID{Raw: json.RawMessage(strconv.FormatInt(n, 10))}
-}
-
-// StringRPCID constructs a string JSON-RPC ID.
-func StringRPCID(s string) RPCID {
-	b, _ := json.Marshal(s)
-	return RPCID{Raw: b}
 }
 
 // IsValid reports whether id is a valid JSON string or number (not null/empty).
@@ -900,6 +861,14 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 	}
 
 	lower := strings.ToLower(msg + " " + errPayload.Message)
+	isAuthError := httpStatus == 401 ||
+		code == "unauthorized" ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "invalid_api_key") ||
+		strings.Contains(lower, "invalid api key") ||
+		strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "please sign in") ||
+		strings.Contains(lower, "codex login")
 	isUsageLimit := code == "usageLimitExceeded" ||
 		code == "rateLimitExceeded" ||
 		httpStatus == 429 ||
@@ -909,15 +878,20 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 		strings.Contains(lower, "subscription_sharing_usage_limit_exceeded") ||
 		strings.Contains(lower, "subscription_sharing_workplace_individual_usage_limit_exceeded")
 
-	class := "provider_error"
-	if isUsageLimit {
-		class = "usage_limit"
+	class := string(domain.FailureClassProviderError)
+	if isAuthError {
+		class = string(domain.FailureClassPermissionError)
+		if !strings.Contains(lower, "codex login") && !strings.Contains(lower, "openai_api_key") {
+			msg = msg + " (run `codex login` or check OPENAI_API_KEY)"
+		}
+	} else if isUsageLimit {
+		class = string(domain.FailureClassUsageLimit)
 	} else if (code == "responseStreamDisconnected" || code == "responseStreamConnectionFailed" || code == "httpConnectionFailed") && httpStatus == 0 {
-		class = "transport_error"
+		class = string(domain.FailureClassTransportError)
 	}
 
 	var resetAt *time.Time
-	if class == "usage_limit" {
+	if class == string(domain.FailureClassUsageLimit) {
 		resetAt = UsageLimitResetAt(snap)
 		if resetAt == nil {
 			resetAt = ParseCodexResetText(msg, failedAt, time.Local)
@@ -928,7 +902,7 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 		Class:     class,
 		Code:      code,
 		Message:   msg,
-		Retryable: class == "usage_limit" || class == "transport_error",
+		Retryable: !isAuthError && (class == string(domain.FailureClassUsageLimit) || class == string(domain.FailureClassTransportError)),
 		ResetAt:   resetAt,
 	}
 }

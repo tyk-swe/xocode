@@ -187,7 +187,8 @@ func (m Model) render() string {
 	if len(m.dialogs) > 0 {
 		panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())
 		area := panel.Area
-		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, panel.Content, m.palette.Panel)
+		content := strings.ReplaceAll(panel.Content, ui.SpinnerSlot, ui.SpinnerFrame(m.scanFrame/2))
+		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, content, m.palette.Panel)
 	}
 	if m.toastText != "" {
 		area, content := m.toastPanel()

@@ -567,13 +567,6 @@ func (c *Client) Cancel(ctx context.Context, sessionID string) (bool, error) {
 	return true, nil
 }
 
-// IsPromptActive reports whether a `session/prompt` request is currently in flight.
-func (c *Client) IsPromptActive() bool {
-	c.promptMu.Lock()
-	defer c.promptMu.Unlock()
-	return c.promptActive
-}
-
 // CurrentModes returns a snapshot of the agent's advertised modes.
 func (c *Client) CurrentModes() *SessionModeState {
 	c.mu.RLock()

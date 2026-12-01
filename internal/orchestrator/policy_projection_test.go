@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 )
 
 func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
+	t.Parallel()
 	policy := CommandPolicy{}
 	caps := mock.DefaultCapabilities()
 
@@ -86,6 +88,7 @@ func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
 }
 
 func TestApplyEventDeterministicReplay(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tid := domain.NewThreadID()
 	rid := domain.NewRunID()
@@ -153,6 +156,7 @@ func TestApplyEventDeterministicReplay(t *testing.T) {
 }
 
 func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
+	t.Parallel()
 	first := time.Now().UTC().Truncate(time.Millisecond)
 	later := first.Add(4 * time.Second)
 	tid := domain.NewThreadID()
@@ -187,6 +191,7 @@ func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
 }
 
 func TestApplyEventKeepsLastReportedContextUsage(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tid := domain.NewThreadID()
 	window, cost := 200000, 0.5
@@ -213,5 +218,162 @@ func TestApplyEventKeepsLastReportedContextUsage(t *testing.T) {
 	got := apply(&domain.TokenUsage{UsedTokens: 1500})
 	if got.UsedTokens != 1500 || got.MaxTokens == nil || *got.MaxTokens != window || got.TotalCostUSD == nil || *got.TotalCostUSD != cost {
 		t.Fatalf("a usage report without window or cost must keep the last ones, got %+v", got)
+	}
+}
+
+func TestCloneProjectionDeepIsolationAndTypes(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	rid := domain.NewRunID()
+	window := 128000
+	cost := 0.25
+
+	orig := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        tid,
+			Title:     "Original",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		ProviderThreads: []domain.ProviderThread{
+			{
+				ID: domain.NewProviderThreadID(),
+				ContextUsage: &domain.TokenUsage{
+					UsedTokens:   500,
+					MaxTokens:    &window,
+					TotalCostUSD: &cost,
+				},
+				Metadata: map[string]any{"count": 3, "nested": map[string]any{"flag": true}},
+			},
+		},
+		Runs: []domain.Run{
+			{ID: rid, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now},
+		},
+		TurnItems: []domain.TurnItem{
+			{
+				ID:       domain.NewTurnItemID(),
+				ThreadID: tid,
+				RunID:    &rid,
+				Type:     domain.TurnItemCommandExecution,
+				Text:     "initial",
+			},
+		},
+	}
+	RebuildVisibleTurnItems(&orig)
+
+	cloned := CloneProjection(orig)
+	cloned.TurnItems[0].Text = "mutated"
+	cloned.ProviderThreads[0].Metadata["count"] = 99
+	cloned.ProviderThreads[0].Metadata["nested"].(map[string]any)["flag"] = false
+	*cloned.ProviderThreads[0].ContextUsage.MaxTokens = 1
+	cloned.VisibleTurnItems[0].Item.Text = "changed"
+
+	if orig.TurnItems[0].Text != "initial" {
+		t.Fatalf("orig TurnItems mutated: %q", orig.TurnItems[0].Text)
+	}
+	if count, ok := orig.ProviderThreads[0].Metadata["count"].(int); !ok || count != 3 {
+		t.Fatalf("orig Metadata[count] = %#v (%T), want int(3)", orig.ProviderThreads[0].Metadata["count"], orig.ProviderThreads[0].Metadata["count"])
+	}
+	if flag := orig.ProviderThreads[0].Metadata["nested"].(map[string]any)["flag"]; flag != true {
+		t.Fatalf("orig nested Metadata mutated: %#v", flag)
+	}
+	if *orig.ProviderThreads[0].ContextUsage.MaxTokens != 128000 {
+		t.Fatalf("orig ContextUsage.MaxTokens mutated: %d", *orig.ProviderThreads[0].ContextUsage.MaxTokens)
+	}
+	if orig.VisibleTurnItems[0].Item.Text != "initial" {
+		t.Fatalf("orig VisibleTurnItems mutated: %q", orig.VisibleTurnItems[0].Item.Text)
+	}
+}
+
+func TestApplyEventInPlaceTurnItemUpdatesMatchRebuild(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := domain.NewThreadID()
+	rid := domain.NewRunID()
+	itemA := domain.NewTurnItemID()
+	itemB := domain.NewTurnItemID()
+
+	var proj domain.ThreadProjection
+	events := []domain.DomainEvent{}
+	appendEv := func(typ domain.EventType, payload any, at time.Time) {
+		ev, err := domain.NewDomainEvent(typ, tid, payload, at)
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+		events = append(events, ev)
+	}
+	appendEv(domain.EventRunCreated, domain.Run{
+		ID: rid, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now,
+	}, now)
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &rid, Type: domain.TurnItemCommandExecution, Output: "line 1\n", Status: domain.TurnItemStatusRunning},
+	}, now.Add(time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &rid, Type: domain.TurnItemReasoning, Text: "step 1 ", Status: domain.TurnItemStatusRunning},
+	}, now.Add(2*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item:              domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &rid, Type: domain.TurnItemCommandExecution, Output: "line 2\n", Status: domain.TurnItemStatusRunning},
+		AppendOutputDelta: true,
+	}, now.Add(3*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item:            domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &rid, Type: domain.TurnItemReasoning, Text: "step 2", Status: domain.TurnItemStatusCompleted},
+		AppendTextDelta: true,
+	}, now.Add(4*time.Second))
+
+	for i, ev := range events {
+		if err := ApplyEvent(&proj, ev); err != nil {
+			t.Fatalf("ApplyEvent[%d]: %v", i, err)
+		}
+		rebuilt := CloneProjection(proj)
+		RebuildVisibleTurnItems(&rebuilt)
+		if !reflect.DeepEqual(proj.VisibleTurnItems, rebuilt.VisibleTurnItems) {
+			t.Fatalf("after event %d, VisibleTurnItems diverged from RebuildVisibleTurnItems:\ngot:  %+v\nwant: %+v", i, proj.VisibleTurnItems, rebuilt.VisibleTurnItems)
+		}
+	}
+}
+
+func TestQueuedRunCommandsRejectArchivedThread(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	activeID := domain.NewRunID()
+	queuedID := domain.NewRunID()
+	msgID := domain.NewMessageID()
+	archivedProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProviderInstanceID: "mock",
+			ArchivedAt:         &now,
+		},
+		Runs: []domain.Run{
+			{ID: activeID, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now},
+			{ID: queuedID, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusQueued, UserMessageID: msgID, RequestedAt: now},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: msgID, ThreadID: tid, RunID: &queuedID, Role: domain.MessageRoleUser, Text: "queued"},
+		},
+	}
+
+	policy := CommandPolicy{}
+	if _, err := policy.DecideQueuedRunCancel(archivedProj, domain.QueuedRunCancelCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunCancel},
+		RunID:       queuedID,
+	}, now); !errors.Is(err, ErrThreadArchived) {
+		t.Fatalf("DecideQueuedRunCancel on archived thread = %v, want ErrThreadArchived", err)
+	}
+	if _, err := policy.DecideQueuedRunEdit(archivedProj, domain.QueuedRunEditCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunEdit},
+		RunID:       queuedID,
+		Text:        "edited",
+	}, now); !errors.Is(err, ErrThreadArchived) {
+		t.Fatalf("DecideQueuedRunEdit on archived thread = %v, want ErrThreadArchived", err)
+	}
+	if _, err := policy.DecideQueuedRunPromoteToSteer(archivedProj, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
+		QueuedRunID: queuedID,
+		TargetRunID: activeID,
+	}, mock.DefaultCapabilities(), now); !errors.Is(err, ErrThreadArchived) {
+		t.Fatalf("DecideQueuedRunPromoteToSteer on archived thread = %v, want ErrThreadArchived", err)
 	}
 }

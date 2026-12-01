@@ -63,7 +63,11 @@ func (s *rootState) watchRequests(
 	}
 }
 
-func pendingRequests(ctx context.Context, a *app.App, relevant func(domain.ThreadShell) bool) []domain.RuntimeRequest {
+func pendingRequests(
+	ctx context.Context,
+	a *app.App,
+	relevant func(domain.ThreadShell) bool,
+) []domain.RuntimeRequest {
 	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
 	if err != nil {
 		return nil

@@ -17,27 +17,31 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/tui"
 )
 
-// Option configures CLI command construction (used by tests to inject mock adapters or capture output).
 type Option func(*cliConfig)
+
+type TUIRequest struct {
+	App            *app.App
+	InitialProject domain.ProjectID
+	Version        string
+}
+
+type TUIRunner func(ctx context.Context, req TUIRequest) error
 
 type cliConfig struct {
 	appOpts   []app.Option
 	stdout    io.Writer
 	stderr    io.Writer
-	tuiRunner func(ctx context.Context, backend tui.Backend, opts ...tui.Option) error
+	tuiRunner TUIRunner
 }
 
-// WithAppOptions appends app.Options passed whenever a CLI command boots the embedded App runtime.
 func WithAppOptions(opts ...app.Option) Option {
 	return func(c *cliConfig) {
 		c.appOpts = append(c.appOpts, opts...)
 	}
 }
 
-// WithStreams overrides stdout and stderr writers on the root Cobra command.
 func WithStreams(stdout, stderr io.Writer) Option {
 	return func(c *cliConfig) {
 		c.stdout = stdout
@@ -45,8 +49,7 @@ func WithStreams(stdout, stderr io.Writer) Option {
 	}
 }
 
-// WithTUIRunner overrides the interactive TUI launch function (useful in tests).
-func WithTUIRunner(fn func(ctx context.Context, backend tui.Backend, opts ...tui.Option) error) Option {
+func WithTUIRunner(fn TUIRunner) Option {
 	return func(c *cliConfig) {
 		c.tuiRunner = fn
 	}
@@ -107,12 +110,10 @@ func newTabWriter(w io.Writer) *tabwriter.Writer {
 	return tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 }
 
-// NewRootCommand constructs the complete xocode Cobra command tree.
 func NewRootCommand(opts ...Option) *cobra.Command {
 	cfg := cliConfig{
-		stdout:    os.Stdout,
-		stderr:    os.Stderr,
-		tuiRunner: tui.Run,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -132,6 +133,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if st.cfg.tuiRunner == nil {
+				return fmt.Errorf("interactive TUI runner is not configured")
+			}
+
 			ctx := cmd.Context()
 			a, err := st.openApp(ctx)
 			if err != nil {
@@ -139,7 +144,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 			}
 			defer func() { _ = a.Close(context.Background()) }()
 
-			var tuiOpts []tui.Option
+			req := TUIRequest{
+				App:     a,
+				Version: currentBuildInfo().Version,
+			}
 			targetPath := ""
 			if len(args) == 1 {
 				targetPath = args[0]
@@ -147,7 +155,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				if isRepo, _ := checkpoint.IsGitRepo(ctx, cwd); isRepo {
 					targetPath = cwd
 				} else if existing, ok, _ := a.Store().Projects().FindActiveByWorkspaceRoot(ctx, filepath.Clean(cwd)); ok {
-					tuiOpts = append(tuiOpts, tui.WithInitialProject(existing.ID))
+					req.InitialProject = existing.ID
 				}
 			}
 
@@ -156,15 +164,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				if err != nil {
 					return err
 				}
-				tuiOpts = append(tuiOpts, tui.WithInitialProject(proj.ID))
+				req.InitialProject = proj.ID
 			}
 
-			tuiOpts = append(tuiOpts, tui.WithVersion(Version))
-			runner := st.cfg.tuiRunner
-			if runner == nil {
-				runner = tui.Run
-			}
-			return runner(ctx, a.TUIBackend(), tuiOpts...)
+			return st.cfg.tuiRunner(ctx, req)
 		},
 	}
 
@@ -189,7 +192,6 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	return root
 }
 
-// Execute builds and executes the root xocode command with ctx.
 func Execute(ctx context.Context, opts ...Option) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -200,7 +202,8 @@ func Execute(ctx context.Context, opts ...Option) error {
 
 func resolveProjectForFlag(ctx context.Context, a *app.App, projectFlag string, ensureIfMissing bool) (domain.Project, error) {
 	if strings.TrimSpace(projectFlag) != "" {
-		if p, err := a.ResolveProject(ctx, projectFlag); err == nil {
+		p, resolveErr := a.ResolveProject(ctx, projectFlag)
+		if resolveErr == nil {
 			return p, nil
 		}
 		if ensureIfMissing {
@@ -209,7 +212,7 @@ func resolveProjectForFlag(ctx context.Context, a *app.App, projectFlag string, 
 				return p, err
 			}
 		}
-		return a.ResolveProject(ctx, projectFlag)
+		return domain.Project{}, resolveErr
 	}
 
 	cwd, err := os.Getwd()
@@ -226,11 +229,20 @@ func resolveProjectForFlag(ctx context.Context, a *app.App, projectFlag string, 
 	return domain.Project{}, fmt.Errorf("no registered project found for %s (run `xocode project add .` or pass --project)", cwd)
 }
 
-func shortID(id string) string {
-	if len(id) <= 14 {
-		return id
+func parseKeyValuePairs(pairs []string, flagName string) (map[string]string, error) {
+	if len(pairs) == 0 {
+		return nil, nil
 	}
-	return id[:14]
+	out := make(map[string]string, len(pairs))
+	for _, kv := range pairs {
+		k, v, ok := strings.Cut(kv, "=")
+		key := strings.TrimSpace(k)
+		if !ok || key == "" {
+			return nil, fmt.Errorf("invalid %s %q (expected key=value)", flagName, kv)
+		}
+		out[key] = v
+	}
+	return out, nil
 }
 
 func truncateText(s string, maxLen int) string {

@@ -57,6 +57,7 @@ func runGit(t *testing.T, dir string, args ...string) string {
 }
 
 func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -263,6 +264,7 @@ steps:
 }
 
 func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -421,6 +423,7 @@ func (d *discoveringMockAdapter) DiscoverModels(context.Context) (provider.Model
 }
 
 func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -519,13 +522,12 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 		t.Fatalf("expected ProbeProviders to use cache without re-running discovery, calls=%d", liveAdapter.discoverCalls.Load())
 	}
 
-	// Verify DefaultConfig returns a deep copy.
-	dc1 := a.DefaultConfig()
+	dc1 := a.Config()
 	dc1.Defaults.Effort = "low"
 	dc1.Providers["claude"] = config.ProviderInstanceConfig{Driver: domain.DriverClaude, DefaultModel: "mutated"}
-	dc2 := a.DefaultConfig()
+	dc2 := a.Config()
 	if dc2.Defaults.Effort != "high" || dc2.Providers["claude"].DefaultModel == "mutated" {
-		t.Fatalf("expected DefaultConfig to return isolated copy, got effort=%q model=%q", dc2.Defaults.Effort, dc2.Providers["claude"].DefaultModel)
+		t.Fatalf("expected Config to return isolated copy, got effort=%q model=%q", dc2.Defaults.Effort, dc2.Providers["claude"].DefaultModel)
 	}
 
 	// Verify ResolveModelSelection propagates Defaults.Effort and Defaults.FastMode without overriding project options.
@@ -558,6 +560,7 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 }
 
 func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -767,6 +770,7 @@ func openRelayApp(t *testing.T, ctx context.Context, homeDir string, adapter pro
 }
 
 func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -852,6 +856,7 @@ func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
 }
 
 func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -919,6 +924,7 @@ func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
 }
 
 func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -970,6 +976,7 @@ func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
 }
 
 func TestWorkflowAgentStepsAreNotSentTwiceAfterACrash(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -1096,6 +1103,7 @@ steps:
 }
 
 func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	repoDir := filepath.Join(t.TempDir(), "queued-attachments")
@@ -1172,6 +1180,7 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 }
 
 func TestWaitingCommandsAndWorkflowStepsIncludeDelegatedWork(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -1349,5 +1358,159 @@ steps:
 	report()
 	if seen := <-waited; len(seen.RunningSubagents()) != 0 {
 		t.Fatalf("expected the second process to see the agent finished, got %+v", seen.Subagents)
+	}
+}
+
+type failingDiscoverMockAdapter struct {
+	*mock.Adapter
+}
+
+func (f *failingDiscoverMockAdapter) DiscoverModels(context.Context) (provider.ModelCatalog, error) {
+	return provider.ModelCatalog{}, errors.New("live probe failed")
+}
+
+func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "custom-default-model"
+	disabled := false
+	cfg.Providers["disabled-acp"] = config.ProviderInstanceConfig{
+		Driver:       domain.DriverACP,
+		DisplayName:  "Disabled ACP",
+		Enabled:      &disabled,
+		Command:      "disabled-acp-bin",
+		DefaultModel: "disabled-model",
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	liveAdapter := &discoveringMockAdapter{
+		Adapter: mock.New(mock.WithInstanceID("mock-live")),
+		catalog: provider.ModelCatalog{
+			DefaultModel: "live-model",
+			Source:       "live",
+			Models:       []provider.ModelInfo{{ID: "live-model", DisplayName: "Live Model", IsDefault: true}},
+		},
+	}
+	fallbackAdapter := &failingDiscoverMockAdapter{
+		Adapter: mock.New(mock.WithInstanceID("mock-fallback")),
+	}
+
+	owner, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(liveAdapter, fallbackAdapter),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("app.Open owner: %v", err)
+	}
+	defer func() { _ = owner.Close(context.Background()) }()
+
+	selDefault, err := owner.ResolveModelSelection(nil, "", "")
+	if err != nil {
+		t.Fatalf("ResolveModelSelection default: %v", err)
+	}
+	if selDefault.InstanceID != "claude" || selDefault.Model != "custom-default-model" {
+		t.Fatalf("ResolveModelSelection default = %+v, want claude/custom-default-model", selDefault)
+	}
+
+	selCodex, err := owner.ResolveModelSelection(nil, "codex", "")
+	if err != nil {
+		t.Fatalf("ResolveModelSelection codex: %v", err)
+	}
+	if selCodex.InstanceID != "codex" || selCodex.Model != cfg.Providers["codex"].DefaultModel {
+		t.Fatalf("ResolveModelSelection codex = %+v, want codex/%s", selCodex, cfg.Providers["codex"].DefaultModel)
+	}
+
+	allDiscovered := owner.DiscoverAllProviderModels(ctx)
+	sources := make(map[domain.ProviderInstanceID]string, len(allDiscovered))
+	for _, entry := range allDiscovered {
+		sources[entry.Probe.InstanceID] = entry.Source
+	}
+	if sources["mock-live"] != "live" {
+		t.Fatalf("mock-live source = %q, want live", sources["mock-live"])
+	}
+	if sources["mock-fallback"] != "fallback" {
+		t.Fatalf("mock-fallback source = %q, want fallback even when adapter is available", sources["mock-fallback"])
+	}
+
+	reader, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(liveAdapter, fallbackAdapter),
+		app.WithSharedRead(),
+	)
+	if err != nil {
+		t.Fatalf("app.Open reader: %v", err)
+	}
+	defer func() { _ = reader.Close(context.Background()) }()
+
+	if _, err := reader.Doctor(ctx, true); !errors.Is(err, app.ErrHomeInUse) {
+		t.Fatalf("reader Doctor(fix=true) err = %v, want ErrHomeInUse", err)
+	}
+
+	report, err := reader.Doctor(ctx, false)
+	if err != nil {
+		t.Fatalf("reader Doctor(fix=false): %v", err)
+	}
+	if !report.Git.Available || report.Git.Version == "" || report.Git.Path == "" {
+		t.Fatalf("expected git availability in doctor report, got %+v", report.Git)
+	}
+	var sawMockLive, sawDisabled bool
+	for _, p := range report.Providers {
+		if p.InstanceID == "mock-live" && p.Enabled && p.Available {
+			sawMockLive = true
+		}
+		if p.InstanceID == "disabled-acp" && !p.Enabled {
+			sawDisabled = true
+		}
+	}
+	if !sawMockLive || !sawDisabled {
+		t.Fatalf("expected mock-live (available) and disabled-acp (disabled) in doctor report, got %+v", report.Providers)
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "wf-repo")
+	initTestGitRepo(t, repoDir)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	def, err := workflow.Parse([]byte(`
+name: gate-check
+steps:
+  - id: step1
+    type: shell
+    cmd: "echo ok"
+  - id: ask1
+    type: ask
+    prompt: "Proceed?"
+    choices:
+      - value: yes
+        label: Yes
+      - value: no
+        label: No
+        require_reason: true
+    on_choice:
+      yes: continue
+      no: cancel
+`), "gate-check.yaml")
+	if err != nil {
+		t.Fatalf("workflow.Parse: %v", err)
+	}
+	run, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+	if err != nil {
+		t.Fatalf("Workflows().Start: %v", err)
+	}
+	overviews, err := owner.TUIBackend().ListWorkflows(ctx, project.ID)
+	if err != nil {
+		t.Fatalf("ListWorkflows: %v", err)
+	}
+	if len(overviews) != 1 || overviews[0].Run.ID != run.ID || len(overviews[0].Steps) != 2 || len(overviews[0].Asks) != 1 {
+		t.Fatalf("unexpected ListWorkflows result: %+v", overviews)
 	}
 }

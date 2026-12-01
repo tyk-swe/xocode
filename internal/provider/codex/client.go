@@ -18,19 +18,15 @@ import (
 )
 
 const (
-	// MaxIncomingMessageBytes bounds a single JSON-RPC line from codex app-server.
 	MaxIncomingMessageBytes  = 32 * 1024 * 1024
 	maxConcurrentServerReqs  = 32
 	stderrTailLimit          = 2048
-	probeDefaultTimeout      = 5 * time.Second
 	defaultInitializeTimeout = 30 * time.Second
+	closeGrace               = 1500 * time.Millisecond
 )
 
-// ServerRequestHandler handles a server-initiated JSON-RPC request.
-// Returning an *RPCError sends a JSON-RPC error response; any other error is wrapped as -32603.
 type ServerRequestHandler func(ctx context.Context, id RPCID, params json.RawMessage) (any, error)
 
-// ServerNotificationHandler handles a server-initiated JSON-RPC notification.
 type ServerNotificationHandler func(params json.RawMessage)
 
 type pendingCall struct {
@@ -43,7 +39,6 @@ type rpcCallResult struct {
 	err    error
 }
 
-// Client is a native Go JSON-RPC 2.0 stdio client for `codex app-server`.
 type Client struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -65,8 +60,10 @@ type Client struct {
 	activeReqCanc  map[string]context.CancelFunc
 	activeReqSlots chan struct{}
 
-	stderrMu   sync.Mutex
-	stderrTail []byte
+	stderrTail *provider.StderrRing
+
+	readErrMu sync.Mutex
+	readErr   error
 
 	doneOnce sync.Once
 	doneCh   chan struct{}
@@ -74,7 +71,6 @@ type Client struct {
 	closed   atomic.Bool
 }
 
-// StartClient spawns `codex app-server` and begins reading JSON-RPC 2.0 lines over stdio.
 func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*Client, error) {
 	binary := strings.TrimSpace(opts.Binary)
 	if binary == "" {
@@ -89,7 +85,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	args = append(args, opts.ExtraArgs...)
 
 	cmd := exec.Command(binary, args...)
-	if cwd := CanonicalizeCWD(opts.CWD); cwd != "" {
+	if cwd := provider.CanonicalizeCWD(opts.CWD); cwd != "" {
 		cmd.Dir = cwd
 	}
 	if len(opts.Env) > 0 {
@@ -113,7 +109,8 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 		return nil, fmt.Errorf("codex stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	wait, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("spawn codex (%s): %w", binary, err)
 	}
 
@@ -127,6 +124,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 		notificationHandler: make(map[string][]ServerNotificationHandler),
 		activeReqCanc:       make(map[string]context.CancelFunc),
 		activeReqSlots:      make(chan struct{}, maxConcurrentServerReqs),
+		stderrTail:          provider.NewStderrRing(stderrTailLimit),
 		onExit:              onExit,
 		doneCh:              make(chan struct{}),
 	}
@@ -143,7 +141,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		c.drainStderr()
+		c.stderrTail.Drain(c.stderr)
 	}()
 	go func() {
 		defer wg.Done()
@@ -151,28 +149,24 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	}()
 	go func() {
 		wg.Wait()
-		waitErr := c.cmd.Wait()
-		c.finish(waitErr)
+		c.finish(wait())
 	}()
 
 	return c, nil
 }
 
-// HandleServerRequest registers a handler for a server-initiated JSON-RPC request method.
 func (c *Client) HandleServerRequest(method string, h ServerRequestHandler) {
 	c.handlersMu.Lock()
 	c.requestHandlers[method] = h
 	c.handlersMu.Unlock()
 }
 
-// HandleServerNotification registers a handler for a server-initiated JSON-RPC notification method.
 func (c *Client) HandleServerNotification(method string, h ServerNotificationHandler) {
 	c.handlersMu.Lock()
 	c.notificationHandler[method] = append(c.notificationHandler[method], h)
 	c.handlersMu.Unlock()
 }
 
-// Initialize performs the Codex app-server `initialize` request followed by the `initialized` notification.
 func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	initCtx := ctx
 	var cancel context.CancelFunc
@@ -202,7 +196,6 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	return &res, nil
 }
 
-// Request sends a JSON-RPC 2.0 request and decodes the response into out (if non-nil).
 func (c *Client) Request(ctx context.Context, method string, params any, out any) error {
 	id := IntRPCID(c.nextReqID.Add(1))
 	key := id.Key()
@@ -257,7 +250,6 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 	}
 }
 
-// Notify sends a JSON-RPC 2.0 notification (no response expected).
 func (c *Client) Notify(method string, params any) error {
 	return c.writeJSON(OutgoingNotification{
 		JSONRPC: "2.0",
@@ -266,7 +258,6 @@ func (c *Client) Notify(method string, params any) error {
 	})
 }
 
-// Respond writes a JSON-RPC 2.0 success response for a server-initiated request.
 func (c *Client) Respond(id RPCID, result any) error {
 	return c.writeJSON(OutgoingResponse{
 		JSONRPC: "2.0",
@@ -275,7 +266,6 @@ func (c *Client) Respond(id RPCID, result any) error {
 	})
 }
 
-// RespondError writes a JSON-RPC 2.0 error response for a server-initiated request.
 func (c *Client) RespondError(id RPCID, code int, message string) error {
 	return c.writeJSON(OutgoingResponse{
 		JSONRPC: "2.0",
@@ -304,35 +294,14 @@ func (c *Client) writeJSON(v any) error {
 	return nil
 }
 
-func (c *Client) drainStderr() {
-	buf := make([]byte, 1024)
-	for {
-		n, err := c.stderr.Read(buf)
-		if n > 0 {
-			c.stderrMu.Lock()
-			c.stderrTail = append(c.stderrTail, buf[:n]...)
-			if len(c.stderrTail) > stderrTailLimit {
-				c.stderrTail = append([]byte(nil), c.stderrTail[len(c.stderrTail)-stderrTailLimit:]...)
-			}
-			c.stderrMu.Unlock()
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// StderrTail returns the last up to 2048 bytes captured from codex app-server stderr.
 func (c *Client) StderrTail() string {
-	c.stderrMu.Lock()
-	defer c.stderrMu.Unlock()
-	return strings.TrimSpace(string(c.stderrTail))
+	return c.stderrTail.String()
 }
 
 func (c *Client) readLoop() {
 	reader := bufio.NewReaderSize(c.stdout, 64*1024)
 	for {
-		line, err := readBoundedLine(reader, MaxIncomingMessageBytes)
+		line, err := provider.ReadBoundedLine(reader, MaxIncomingMessageBytes)
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
@@ -343,28 +312,22 @@ func (c *Client) readLoop() {
 			}
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) && !c.closed.Load() {
+				c.readErrMu.Lock()
+				c.readErr = err
+				c.readErrMu.Unlock()
+				go c.abortAfterReadError()
+			}
 			return
 		}
 	}
 }
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
-	var out []byte
-	for {
-		frag, isPrefix, err := r.ReadLine()
-		if len(frag) > 0 {
-			if len(out)+len(frag) > maxBytes {
-				return nil, fmt.Errorf("incoming JSON-RPC line exceeded %d bytes", maxBytes)
-			}
-			out = append(out, frag...)
-		}
-		if err != nil {
-			return out, err
-		}
-		if !isPrefix {
-			return out, nil
-		}
-	}
+func (c *Client) abortAfterReadError() {
+	c.writeMu.Lock()
+	_ = c.stdin.Close()
+	c.writeMu.Unlock()
+	provider.TerminateProcessGroup(c.cmd, c.doneCh)
 }
 
 func (c *Client) routeMessage(msg *RPCMessage) {
@@ -434,7 +397,6 @@ func (c *Client) handleRequest(msg *RPCMessage) {
 
 		result, err := handler(reqCtx, id, msg.Params)
 		if reqCtx.Err() != nil {
-			// Cancelled by serverRequest/resolved or process exit; do not send a stale reply.
 			return
 		}
 		if err != nil {
@@ -481,8 +443,14 @@ func (c *Client) cancelActiveServerRequest(key string) {
 
 func (c *Client) finish(waitErr error) {
 	c.doneOnce.Do(func() {
+		c.readErrMu.Lock()
+		readErr := c.readErr
+		c.readErrMu.Unlock()
+
 		var exitErr error
-		if waitErr != nil && !c.closed.Load() {
+		if readErr != nil && !c.closed.Load() {
+			exitErr = fmt.Errorf("codex stream read failed: %w", readErr)
+		} else if waitErr != nil && !c.closed.Load() {
 			tail := c.StderrTail()
 			if tail != "" {
 				exitErr = fmt.Errorf("codex app-server exited: %w (stderr: %s)", waitErr, tail)
@@ -492,7 +460,6 @@ func (c *Client) finish(waitErr error) {
 		}
 		c.exitErr = exitErr
 
-		// Fail all pending client->server RPC requests immediately.
 		c.pendingMu.Lock()
 		pending := c.pending
 		c.pending = make(map[string]pendingCall)
@@ -506,14 +473,11 @@ func (c *Client) finish(waitErr error) {
 			close(call.ch)
 		}
 
-		// Notify onExit BEFORE cancelling active server-request contexts so
-		// Session.settleAllOnExit can settle every pending RuntimeRequest as
-		// RuntimeRequestExpired instead of racing with <-ctx.Done().
+		// Notify onExit before cancelling server-request contexts so pending requests expire cleanly.
 		if c.onExit != nil {
 			c.onExit(exitErr)
 		}
 
-		// Cancel any remaining in-flight server request handlers so they release immediately.
 		c.reqCancelMu.Lock()
 		cancels := c.activeReqCanc
 		c.activeReqCanc = make(map[string]context.CancelFunc)
@@ -526,65 +490,25 @@ func (c *Client) finish(waitErr error) {
 	})
 }
 
-// Done returns a channel closed once codex app-server exits and stdout/stderr drain.
 func (c *Client) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// ExitError returns the exit error after Done() closes.
 func (c *Client) ExitError() error {
 	<-c.doneCh
 	return c.exitErr
 }
 
-// Close closes stdin and terminates the child process if it does not exit promptly.
 func (c *Client) Close() error {
 	c.closed.Store(true)
 	c.writeMu.Lock()
 	_ = c.stdin.Close()
 	c.writeMu.Unlock()
 
-	select {
-	case <-c.doneCh:
-		return nil
-	case <-time.After(1500 * time.Millisecond):
-		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
-		<-c.doneCh
+	if provider.WaitClosed(c.doneCh, closeGrace) {
 		return nil
 	}
-}
-
-// ProbeVersion runs a passive `codex --version` check without opening a session,
-// starting MCP servers, or triggering hooks.
-func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
-	bin := strings.TrimSpace(binary)
-	if bin == "" {
-		bin = "codex"
-	}
-	probeCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		probeCtx, cancel = context.WithTimeout(ctx, probeDefaultTimeout)
-		defer cancel()
-	}
-
-	args := make([]string, 0, len(extraArgs)+1)
-	args = append(args, extraArgs...)
-	args = append(args, "--version")
-
-	cmd := exec.CommandContext(probeCtx, bin, args...)
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("codex --version failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	version := strings.TrimSpace(string(out))
-	if idx := strings.IndexByte(version, '\n'); idx >= 0 {
-		version = strings.TrimSpace(version[:idx])
-	}
-	return version, nil
+	provider.TerminateProcessGroup(c.cmd, c.doneCh)
+	<-c.doneCh
+	return nil
 }

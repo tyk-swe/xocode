@@ -89,6 +89,9 @@ func (s Store) importFile(source string) (domain.ChatAttachment, error) {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
 		kind, limit = domain.AttachmentKindImage, domain.MaxImageAttachmentBytes
 	}
+	if info.Size() > limit {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %s is larger than the %d MiB %s limit", ErrRejected, source, limit>>20, kind)
+	}
 
 	id := domain.NewAttachmentID()
 	name := safeName(filepath.Base(source))

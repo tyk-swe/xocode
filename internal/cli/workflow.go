@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -100,7 +101,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "run <name>",
+		Use:   "run <name-or-yaml-path>",
 		Short: "Start a durable workflow by definition name or YAML file path",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -125,9 +126,16 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 					args[0], a.Config().HomeDir, project.WorkspaceRoot)
 			}
 
-			inputs, err := parseKeyValuePairs(inputPairs, "--input")
+			rawInputs, err := parseKeyValuePairs(inputPairs, "--input")
 			if err != nil {
 				return err
+			}
+			var inputs map[string]any
+			if len(rawInputs) > 0 {
+				inputs = make(map[string]any, len(rawInputs))
+				for k, v := range rawInputs {
+					inputs[k] = v
+				}
 			}
 
 			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
@@ -155,11 +163,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				if run.Detail != "" {
 					fmt.Fprintf(out, "Detail: %s\n", run.Detail)
 				}
-				for _, ask := range detail.Asks {
-					if ask.Status == domain.WorkflowAskPending {
-						fmt.Fprintf(out, "Pending ask %s (%s): %s\n", ask.ID, ask.StepName, ask.Question)
-					}
-				}
+				printPendingWorkflowAsks(out, st.invocation(), run.ID, detail.Asks)
 			}
 			return runErr
 		},
@@ -182,6 +186,11 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 		Short: "List persisted workflow runs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			status, err := validateWorkflowRunStatus(statusFlag)
+			if err != nil {
+				return err
+			}
+
 			ctx := cmd.Context()
 			a, err := st.openReader(ctx)
 			if err != nil {
@@ -190,7 +199,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 			defer func() { _ = a.Close(context.Background()) }()
 
 			filter := store.WorkflowRunFilter{
-				Status: domain.WorkflowRunStatus(strings.TrimSpace(statusFlag)),
+				Status: status,
 			}
 			if strings.TrimSpace(projectFlag) != "" {
 				p, err := a.ResolveProject(ctx, projectFlag)
@@ -383,21 +392,22 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				Reason: reason,
 			})
 			if err != nil {
-				return errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr()))
+				return errors.Join(err, st.drain(ctx, a))
 			}
 
 			var resumedRun *domain.WorkflowRun
 			var resumeErr error
-			stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
 			if resumeFlag {
+				stopWatching := st.watchRequests(ctx, a, cmd.ErrOrStderr(), everyThread)
 				r, rerr := a.Workflows().Resume(ctx, runID)
 				if r.ID != "" {
 					resumedRun = &r
 				}
-				resumeErr = rerr
+				resumeErr = errors.Join(rerr, a.Drain(ctx))
+				stopWatching()
+			} else {
+				resumeErr = st.drain(ctx, a)
 			}
-			resumeErr = errors.Join(resumeErr, a.Drain(ctx))
-			stopWatching()
 
 			if st.asJSON {
 				payload := map[string]any{
@@ -417,6 +427,9 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "Answered ask %s on run %s (choice=%q)\n", ask.ID, runID, ask.Choice)
 			if resumedRun != nil {
 				fmt.Fprintf(out, "Resumed run %s: %s\n", resumedRun.ID, resumedRun.Status)
+				if detail, ok, derr := a.Workflows().GetRun(context.Background(), runID); derr == nil && ok {
+					printPendingWorkflowAsks(out, st.invocation(), runID, detail.Asks)
+				}
 			}
 			return resumeErr
 		},
@@ -462,10 +475,12 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 				return runErr
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Workflow run %s: %s\n", run.ID, run.Status)
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Workflow run %s: %s\n", run.ID, run.Status)
 			if run.Detail != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Detail: %s\n", run.Detail)
+				fmt.Fprintf(out, "Detail: %s\n", run.Detail)
 			}
+			printPendingWorkflowAsks(out, st.invocation(), run.ID, detail.Asks)
 			return runErr
 		},
 	}
@@ -488,7 +503,7 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 
 			runID := domain.WorkflowRunID(args[0])
 			run, err := a.CancelWorkflow(ctx, runID, reason)
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -504,17 +519,41 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func parseKeyValuePairs(pairs []string, flagName string) (map[string]any, error) {
-	if len(pairs) == 0 {
-		return nil, nil
+func validateWorkflowRunStatus(raw string) (domain.WorkflowRunStatus, error) {
+	status := domain.WorkflowRunStatus(strings.ToLower(strings.TrimSpace(raw)))
+	if status == "" {
+		return "", nil
 	}
-	out := make(map[string]any, len(pairs))
-	for _, kv := range pairs {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			return nil, fmt.Errorf("invalid %s %q (expected key=value)", flagName, kv)
+	switch status {
+	case domain.WorkflowRunRunning,
+		domain.WorkflowRunWaiting,
+		domain.WorkflowRunPaused,
+		domain.WorkflowRunCompleted,
+		domain.WorkflowRunFailed,
+		domain.WorkflowRunCancelled:
+		return status, nil
+	default:
+		return "", fmt.Errorf("invalid --status %q (expected running, waiting, paused, completed, failed, or cancelled)", raw)
+	}
+}
+
+func printPendingWorkflowAsks(out io.Writer, invocation string, runID domain.WorkflowRunID, asks []domain.WorkflowAsk) {
+	for _, ask := range asks {
+		if ask.Status != domain.WorkflowAskPending {
+			continue
 		}
-		out[strings.TrimSpace(k)] = v
+		fmt.Fprintf(out, "Pending ask %s (%s): %s\n", ask.ID, ask.StepName, ask.Question)
+		if len(ask.Choices) == 0 {
+			fmt.Fprintf(out, "  %s workflow answer %s %s --text <value> --resume\n", invocation, runID, ask.ID)
+			continue
+		}
+		for _, ch := range ask.Choices {
+			reasonHint := ""
+			if ch.RequireReason {
+				reasonHint = " --reason <text>"
+			}
+			fmt.Fprintf(out, "  %s workflow answer %s %s --choice %s%s --resume\n",
+				invocation, runID, ask.ID, shellQuote(ch.Value), reasonHint)
+		}
 	}
-	return out, nil
 }

@@ -1059,6 +1059,7 @@ func makeTurnInput(threadID domain.ThreadID, pt domain.ProviderThread, text stri
 }
 
 func TestProbePassive(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "")
 	res := adapter.Probe(context.Background())
 	if !res.Installed || !res.Available {
@@ -1079,6 +1080,7 @@ func TestProbePassive(t *testing.T) {
 }
 
 func TestHonestCapabilitiesAndRollbackRejected(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "")
 	caps := adapter.Capabilities()
 	if caps.Threads.CanRollbackThread || caps.Checkpointing.ProviderCanRollbackConversation {
@@ -1108,11 +1110,12 @@ func TestHonestCapabilitiesAndRollbackRejected(t *testing.T) {
 }
 
 func TestDefaultSentinelAndSymlinkCWD(t *testing.T) {
-	if got := NormalizeModel("Default"); got != "" {
-		t.Fatalf("NormalizeModel(Default) = %q, want empty", got)
+	t.Parallel()
+	if got := provider.NormalizeModelSlug("Default"); got != "" {
+		t.Fatalf("NormalizeModelSlug(Default) = %q, want empty", got)
 	}
-	if got := NormalizeModel("  default "); got != "" {
-		t.Fatalf("NormalizeModel(default) = %q, want empty", got)
+	if got := provider.NormalizeModelSlug("  default "); got != "" {
+		t.Fatalf("NormalizeModelSlug(default) = %q, want empty", got)
 	}
 	args := BuildCLIArgs(LaunchOptions{Model: "Default", PermissionMode: "default"})
 	if slices.Contains(args, "--model") {
@@ -1181,6 +1184,7 @@ func TestDefaultSentinelAndSymlinkCWD(t *testing.T) {
 }
 
 func TestStreamToolsAndTokenUsage(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "stream_and_tools")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1335,6 +1339,7 @@ loop:
 }
 
 func TestRepliesAroundAToolCallStaySeparate(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "replies_around_tool")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1391,6 +1396,7 @@ func TestRepliesAroundAToolCallStaySeparate(t *testing.T) {
 }
 
 func TestApprovalAndAskUserQuestion(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "approval_and_question")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1473,6 +1479,7 @@ loop:
 }
 
 func TestPlanModeExitPlanModeCaptured(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "plan_mode")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1522,6 +1529,7 @@ loop:
 }
 
 func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "early_interrupt")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1565,6 +1573,7 @@ loop:
 }
 
 func TestSteerTurn(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	adapter := newFakeClaudeAdapter(t, "steer", "XOCODE_FAKE_PID_FILE="+pidFile)
 	ctx := context.Background()
@@ -1658,6 +1667,7 @@ func assertOwnProcessGroup(t *testing.T, pidFile string) {
 }
 
 func TestProcessCrashSettlementAndEventsClosed(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "crash_mid_turn")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1729,6 +1739,7 @@ verify:
 }
 
 func TestUsageLimitClassification(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "usage_limit")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1769,6 +1780,7 @@ func TestUsageLimitClassification(t *testing.T) {
 }
 
 func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "echo_args")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1822,6 +1834,7 @@ func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 }
 
 func TestHandoffContextTravelsWithThePrompt(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "echo_prompt")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1862,6 +1875,7 @@ func TestHandoffContextTravelsWithThePrompt(t *testing.T) {
 }
 
 func TestResumingAMissingConversationIsReportedAsLost(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "missing_conversation")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1933,6 +1947,7 @@ func finishTurn(t *testing.T, sess provider.SessionHandle, decide *domain.Approv
 }
 
 func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		mode     domain.InteractionMode
@@ -1980,6 +1995,7 @@ func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
 }
 
 func TestPermissionModeChangesInARunningTurn(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "permission_switch")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -2009,6 +2025,7 @@ func TestPermissionModeChangesInARunningTurn(t *testing.T) {
 }
 
 func TestWireFrameReplayAndGatewayRateLimit(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 2, 0, 0, 0, time.UTC)
 	status503 := 503
 	gw := ClassifyResultFailure(&ResultMessage{
@@ -2069,8 +2086,8 @@ func TestWireFrameReplayAndGatewayRateLimit(t *testing.T) {
 	var gotText, gotThinking string
 	var gotUsage *domain.TokenUsage
 	var gotTerm bool
-	for len(sess.events) > 0 {
-		ev := <-sess.events
+	for len(sess.Events()) > 0 {
+		ev := <-sess.Events()
 		if ev.Type == provider.EventMessageUpdated && ev.Message != nil {
 			gotText = ev.Message.Text
 		}
@@ -2093,6 +2110,7 @@ func TestWireFrameReplayAndGatewayRateLimit(t *testing.T) {
 }
 
 func TestCuratedCatalogAndProbeInvariants(t *testing.T) {
+	t.Parallel()
 	models := CuratedModels()
 	if len(models) == 0 {
 		t.Fatal("expected non-empty curated Claude catalog")
@@ -2149,6 +2167,7 @@ func TestCuratedCatalogAndProbeInvariants(t *testing.T) {
 }
 
 func TestDiscoverModelsLiveAndFallback(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "discover_models")
 	adapter.cfg.Models = []string{"user/custom-model"}
 
@@ -2199,6 +2218,7 @@ func TestDiscoverModelsLiveAndFallback(t *testing.T) {
 }
 
 func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
+	t.Parallel()
 	argsValid := BuildCLIArgs(LaunchOptions{
 		Effort:   "high",
 		Settings: map[string]any{"fastMode": true, "ultracode": true},
@@ -2349,6 +2369,7 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 }
 
 func TestParseInitializeModelsLegacyClassification(t *testing.T) {
+	t.Parallel()
 	payload, err := json.Marshal(map[string]any{
 		"models": []map[string]any{
 			{"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
@@ -2432,6 +2453,7 @@ func TestParseInitializeModelsLegacyClassification(t *testing.T) {
 }
 
 func TestModelAndOptionChangesReachARunningSession(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "option_changes")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -2494,6 +2516,7 @@ func TestModelAndOptionChangesReachARunningSession(t *testing.T) {
 }
 
 func TestAttachmentsAreSentAndOnlyThoseFilesMayBeReadUnasked(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	imagePath := filepath.Join(dir, "shot.png")
 	if err := os.WriteFile(imagePath, []byte("png-bytes"), 0o600); err != nil {
@@ -2598,6 +2621,7 @@ func TestAttachmentsAreSentAndOnlyThoseFilesMayBeReadUnasked(t *testing.T) {
 }
 
 func TestAgentToolsReachClaudeWithoutExposingTheToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
 	open := func(t *testing.T, mode string) (provider.SessionHandle, domain.ThreadID, *provider.ToolServer) {
@@ -2741,6 +2765,7 @@ func nextEvent(t *testing.T, sess provider.SessionHandle) provider.ProviderEvent
 }
 
 func TestBackgroundAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
+	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "asked")
 	sess, input := startBackgroundAgentTurn(t, "background_agent", "XOCODE_FAKE_GATE="+gate)
 	var started, finished domain.Subagent
@@ -2798,6 +2823,7 @@ func TestBackgroundAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.
 }
 
 func TestInterruptingAnIdleSessionStopsItsBackgroundAgents(t *testing.T) {
+	t.Parallel()
 	sess, _ := startBackgroundAgentTurn(t, "background_interrupt")
 	for nextEvent(t, sess).Type != provider.EventTurnTerminal {
 	}
@@ -2898,6 +2924,7 @@ func nextRun(input provider.StartTurnInput, text string, continuation bool) prov
 }
 
 func TestEachBackgroundWakeUpIsReplayedIntoItsOwnTurn(t *testing.T) {
+	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "written")
 	sess, input := startBackgroundAgentTurn(t, "wake", "XOCODE_FAKE_GATE="+gate)
 	prompted := followTurn(t, sess, input.RunID, false)
@@ -2947,6 +2974,7 @@ func TestEachBackgroundWakeUpIsReplayedIntoItsOwnTurn(t *testing.T) {
 }
 
 func TestAUserPromptTakesOverAWakeUpWithoutEndingOnItsResult(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"wake_absorbed", "wake_absorbed_unreported"} {
 		t.Run(mode, func(t *testing.T) {
 			sess, input := startBackgroundAgentTurn(t, mode)
@@ -2974,6 +3002,7 @@ func TestAUserPromptTakesOverAWakeUpWithoutEndingOnItsResult(t *testing.T) {
 }
 
 func TestASteerAnsweredAfterThePromptStaysInTheTurn(t *testing.T) {
+	t.Parallel()
 	sess, input := startBackgroundAgentTurn(t, "late_steer")
 	steer := provider.SteerTurnInput{ThreadID: input.ThreadID, RunID: input.RunID, Message: provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "also this"}}
 	if err := sess.SteerTurn(context.Background(), steer); err != nil {
@@ -2986,6 +3015,7 @@ func TestASteerAnsweredAfterThePromptStaysInTheTurn(t *testing.T) {
 }
 
 func TestClosingASessionLetsClaudeStopItsBackgroundCommands(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("windows has no polite termination signal")
 	}
@@ -3044,6 +3074,7 @@ func TestClaudeIsToldToStopWhenXocodeIsKilled(t *testing.T) {
 }
 
 func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"interrupt_queued", "interrupt_streaming"} {
 		t.Run(mode, func(t *testing.T) {
 			sess, input := startBackgroundAgentTurn(t, mode)
@@ -3060,5 +3091,30 @@ func TestInterruptingClaudeEndsTheTurnAsInterrupted(t *testing.T) {
 				t.Fatalf("InterruptTurn: %v", err)
 			}
 		})
+	}
+}
+
+func TestClassifyAuthErrorAndCapabilitiesAlignment(t *testing.T) {
+	t.Parallel()
+	status401 := 401
+	classified := ClassifyResultFailure(&ResultMessage{
+		Subtype:        "error_during_execution",
+		IsError:        true,
+		Result:         "Invalid API key",
+		APIErrorStatus: &status401,
+	}, time.Now(), nil, false)
+	if classified == nil {
+		t.Fatal("expected auth failure classification")
+	}
+	if classified.Class != string(domain.FailureClassPermissionError) || classified.Retryable {
+		t.Fatalf("expected non-retryable permission_error for 401, got %+v", classified)
+	}
+	if !strings.Contains(classified.Message, "claude login") {
+		t.Fatalf("expected actionable login hint in auth error message, got %q", classified.Message)
+	}
+
+	caps := NewAdapter(Config{}).Capabilities()
+	if !caps.Subagents.SupportsSubagents || !caps.Subagents.EmitsSubagentLifecycle || !caps.Approvals.ApprovalsCanOriginateFromSubagent {
+		t.Fatalf("Claude capabilities must reflect implemented subagent support: %+v", caps)
 	}
 }

@@ -693,11 +693,7 @@ func renderListItem(item parsedListItem, maxWidth int, md Renderer, proseStyle *
 			bullet = "▪"
 		}
 		rawMarker = bullet + " "
-		if depth == 0 {
-			styledMarker = md.muted.Render(bullet) + " "
-		} else {
-			styledMarker = md.muted.Render(bullet) + " "
-		}
+		styledMarker = md.muted.Render(bullet) + " "
 	}
 
 	markerW := ansi.StringWidth(rawMarker)

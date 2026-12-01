@@ -108,14 +108,7 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, err
 	}
 
-	cfg := diffConfig{
-		maxPatchBytes: DefaultMaxPatchBytes,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := resolveDiffConfig(opts)
 
 	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
 	if err != nil {
@@ -138,90 +131,11 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, toRef)
 	}
 
-	result := &DiffResult{
-		FromRef:    fromRef,
-		ToRef:      toRef,
-		FromCommit: fromOID,
-		ToCommit:   toOID,
-		Files:      []FileDiffStat{},
-	}
-
-	if fromOID == toOID {
-		return result, nil
-	}
-
-	pathspecs := buildDiffPathspecs(cfg.filePaths, cfg.excludePaths)
-
-	// 1. Numstat (-z for unambiguous NUL-delimited filenames and renames).
-	numstatArgs := buildBaseDiffArgs(cfg.ignoreWhitespace)
-	numstatArgs = append(numstatArgs, "--numstat", "-z", "-M", fromOID+"^{commit}", toOID+"^{commit}")
-	numstatArgs = append(numstatArgs, pathspecs...)
-
-	numstatRes, err := runGit(ctx, gitExecOptions{
-		op:      "diff.numstat",
-		dir:     workspaceDir,
-		args:    numstatArgs,
-		timeout: s.commandTimeout(),
-	})
+	result, err := diffTreeRefs(ctx, workspaceDir, fromOID+"^{commit}", toOID+"^{commit}", fromRef, toRef, fromOID, toOID, cfg, s.commandTimeout())
 	if err != nil {
 		return nil, err
 	}
-
-	// 2. Name-status (-z for exact A/M/D/R/C/T classification).
-	statusArgs := buildBaseDiffArgs(cfg.ignoreWhitespace)
-	statusArgs = append(statusArgs, "--name-status", "-z", "-M", fromOID+"^{commit}", toOID+"^{commit}")
-	statusArgs = append(statusArgs, pathspecs...)
-
-	statusRes, err := runGit(ctx, gitExecOptions{
-		op:      "diff.name-status",
-		dir:     workspaceDir,
-		args:    statusArgs,
-		timeout: s.commandTimeout(),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	files := mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
-	result.Files = files
-	for _, f := range files {
-		result.TotalInsertions += f.Insertions
-		result.TotalDeletions += f.Deletions
-	}
-
-	// 3. Unified patch text (unless StatOnly requested or no files changed).
-	if !cfg.skipPatch && len(files) > 0 {
-		patchArgs := buildBaseDiffArgs(cfg.ignoreWhitespace)
-		patchArgs = append(patchArgs, "--patch", "-M", fromOID+"^{commit}", toOID+"^{commit}")
-		patchArgs = append(patchArgs, pathspecs...)
-
-		maxBytes := cfg.maxPatchBytes
-		if maxBytes <= 0 {
-			maxBytes = DefaultMaxPatchBytes
-		}
-
-		// Read one extra byte to distinguish exact fit from truncation.
-		patchRes, err := runGit(ctx, gitExecOptions{
-			op:             "diff.patch",
-			dir:            workspaceDir,
-			args:           patchArgs,
-			timeout:        s.commandTimeout(),
-			maxStdoutBytes: maxBytes + 1,
-			truncateStdout: true,
-		})
-		if err != nil {
-			return nil, err
-		}
-
-		if patchRes.stdoutTruncated || len(patchRes.stdout) > maxBytes {
-			result.Truncated = true
-			result.Patch = truncateUTF8WithMarker(patchRes.stdout, maxBytes, diffTruncatedMarker)
-		} else {
-			result.Patch = string(patchRes.stdout)
-		}
-	}
-
-	return result, nil
+	return &result, nil
 }
 
 // DiffTurn computes the per-turn diff between checkpoint (ordinal - 1) and ordinal.

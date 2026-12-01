@@ -39,15 +39,14 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	summary.RetiredEffects = reconcileRes.Cancelled
 	summary.RequeuedEffects = reconcileRes.Requeued
 
-	// 2. Inspect every non-deleted thread projection and settle any stale live runtime state.
-	projections, err := e.store.Projections().ListAllProjections(ctx)
+	threadIDs, err := e.store.Projections().ListLiveThreadIDs(ctx)
 	if err != nil {
-		return summary, fmt.Errorf("recovery: list projections: %w", err)
+		return summary, fmt.Errorf("recovery: list thread ids: %w", err)
 	}
 
-	for _, storedProj := range projections {
-		unlock := e.lockThread(storedProj.Thread.ID)
-		threadSummary, err := e.recoverThreadLocked(ctx, storedProj.Thread.ID)
+	for _, threadID := range threadIDs {
+		unlock := e.lockThread(threadID)
+		threadSummary, err := e.recoverThreadLocked(ctx, threadID)
 		unlock()
 		if err != nil {
 			return summary, err

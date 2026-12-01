@@ -84,7 +84,7 @@ func (w *EffectWorker) forkSession(
 	target forkTarget,
 ) (provider.SessionHandle, bool, error) {
 	if target.adapter.Capabilities().Sessions.SupportsMultipleProviderThreadsPerSession {
-		if shared, ok := w.engine.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy); ok {
+		if shared, ok := w.engine.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy, target.model.Model); ok {
 			return shared, false, nil
 		}
 	}

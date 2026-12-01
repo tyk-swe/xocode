@@ -153,7 +153,6 @@ type Engine struct {
 	recoveredAt time.Time
 	started     bool
 	closed      bool
-	bgWG        sync.WaitGroup
 }
 
 // NewEngine constructs an Orchestrator V2 Engine. Call Start(ctx) to run startup recovery
@@ -255,7 +254,6 @@ func (e *Engine) Close(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	e.bgWG.Wait()
 	e.sink.Close()
 	return nil
 }
@@ -298,6 +296,9 @@ func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID
 		}
 	}
 
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -312,8 +313,14 @@ func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID
 				if r := findRun(live.Projection, runID); r != nil && domain.IsRunTerminal(r.Status) {
 					return *r, nil
 				}
+				continue
 			}
-			// Fallback read when projection was not attached or events coalesced.
+			if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found {
+				if r := findRun(&proj, runID); r != nil && domain.IsRunTerminal(r.Status) {
+					return *r, nil
+				}
+			}
+		case <-ticker.C:
 			if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found {
 				if r := findRun(&proj, runID); r != nil && domain.IsRunTerminal(r.Status) {
 					return *r, nil
@@ -351,8 +358,11 @@ func (e *Engine) WaitForCondition(
 			if !ok {
 				return domain.ThreadProjection{}, ErrEngineClosed
 			}
-			if live.Projection != nil && pred(*live.Projection) {
-				return *live.Projection, nil
+			if live.Projection != nil {
+				if pred(*live.Projection) {
+					return *live.Projection, nil
+				}
+				continue
 			}
 			if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found && pred(proj) {
 				return proj, nil
@@ -559,39 +569,78 @@ func (e *Engine) DiffThread(ctx context.Context, threadID domain.ThreadID, opts 
 	return e.checkpoints.DiffThread(ctx, cwd, string(threadID), opts...)
 }
 
-// CheckRollbackIsolation evaluates checkpoint.CheckRestoreIsolation for threadID against
-// all other non-deleted threads sharing the same workspace.
 func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.ThreadID, requireWorktree ...bool) (checkpoint.RestoreIsolationResult, error) {
-	targetProj, ok, err := e.GetThreadProjection(ctx, threadID)
-	if err != nil {
-		return checkpoint.RestoreIsolationResult{}, err
-	}
-	if !ok {
-		return checkpoint.RestoreIsolationResult{}, ErrThreadNotFound
-	}
-	targetCwd, err := e.worker.resolveThreadCwd(ctx, targetProj)
+	allShells, err := e.store.Projections().ListShells(ctx, store.ThreadListFilter{
+		IncludeArchived:  true,
+		IncludeSubagents: true,
+	})
 	if err != nil {
 		return checkpoint.RestoreIsolationResult{}, err
 	}
 
-	allProjs, err := e.store.Projections().ListAllProjections(ctx)
+	var targetShell *domain.ThreadShell
+	for i := range allShells {
+		if allShells[i].ID == threadID {
+			s := allShells[i]
+			targetShell = &s
+			break
+		}
+	}
+	if targetShell == nil {
+		if _, ok, err := e.GetThreadProjection(ctx, threadID); err != nil {
+			return checkpoint.RestoreIsolationResult{}, err
+		} else if !ok {
+			return checkpoint.RestoreIsolationResult{}, ErrThreadNotFound
+		}
+		return checkpoint.RestoreIsolationResult{}, ErrThreadDeleted
+	}
+
+	projectRoots := make(map[domain.ProjectID]string)
+	resolveShellCwd := func(s domain.ThreadShell) (string, error) {
+		if strings.TrimSpace(s.WorktreePath) != "" {
+			return s.WorktreePath, nil
+		}
+		if s.ProjectID != "" {
+			if root, cached := projectRoots[s.ProjectID]; cached {
+				if root != "" {
+					return root, nil
+				}
+				return ".", nil
+			}
+			p, ok, err := e.store.Projects().Get(ctx, s.ProjectID, true)
+			if err != nil {
+				return "", err
+			}
+			root := ""
+			if ok {
+				root = strings.TrimSpace(p.WorkspaceRoot)
+			}
+			projectRoots[s.ProjectID] = root
+			if root != "" {
+				return root, nil
+			}
+		}
+		return ".", nil
+	}
+
+	targetCwd, err := resolveShellCwd(*targetShell)
 	if err != nil {
 		return checkpoint.RestoreIsolationResult{}, err
 	}
 
-	toWorkspace := func(p domain.ThreadProjection, cwd string) checkpoint.ThreadWorkspace {
-		active := e.policy.ActiveRun(&p) != nil
-		completed := !active && len(p.Runs) > 0 && p.Runs[len(p.Runs)-1].Status == domain.RunStatusCompleted
-		isSub := p.Thread.Lineage.RelationshipToParent != nil && *p.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipSubagent
+	toWorkspace := func(s domain.ThreadShell, cwd string) checkpoint.ThreadWorkspace {
+		active := s.ActiveRunID != nil
+		completed := !active && s.Status == domain.ShellStatusCompleted
+		isSub := s.Lineage.RelationshipToParent != nil && *s.Lineage.RelationshipToParent == domain.ThreadRelationshipSubagent
 		var parentID string
-		if p.Thread.Lineage.ParentThreadID != nil {
-			parentID = string(*p.Thread.Lineage.ParentThreadID)
+		if s.Lineage.ParentThreadID != nil {
+			parentID = string(*s.Lineage.ParentThreadID)
 		}
 		return checkpoint.ThreadWorkspace{
-			ThreadID:       string(p.Thread.ID),
+			ThreadID:       string(s.ID),
 			WorkspaceDir:   cwd,
-			WorktreePath:   p.Thread.WorktreePath,
-			Deleted:        p.Thread.DeletedAt != nil,
+			WorktreePath:   s.WorktreePath,
+			Deleted:        s.DeletedAt != nil,
 			Active:         active,
 			Completed:      completed,
 			IsSubagent:     isSub,
@@ -599,21 +648,21 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 		}
 	}
 
-	others := make([]checkpoint.ThreadWorkspace, 0, len(allProjs))
-	for _, p := range allProjs {
-		if p.Thread.ID == threadID {
+	others := make([]checkpoint.ThreadWorkspace, 0, len(allShells))
+	for _, s := range allShells {
+		if s.ID == threadID {
 			continue
 		}
-		c, err := e.worker.resolveThreadCwd(ctx, p)
+		c, err := resolveShellCwd(s)
 		if err != nil {
 			continue
 		}
-		others = append(others, toWorkspace(p, c))
+		others = append(others, toWorkspace(s, c))
 	}
 
 	reqWT := len(requireWorktree) > 0 && requireWorktree[0]
 	return checkpoint.CheckRestoreIsolation(checkpoint.RestoreIsolationRequest{
-		Target:          toWorkspace(targetProj, targetCwd),
+		Target:          toWorkspace(*targetShell, targetCwd),
 		OtherThreads:    others,
 		RequireWorktree: reqWT,
 	})
@@ -1247,9 +1296,9 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		return ForkThreadResult{}, ErrThreadDeleted
 	}
 
-	// Resolve source run / point.
 	var sourceRun *domain.Run
 	var fromSpecificTurn bool
+	baselineCheckpoint := false
 	switch cmd.SourcePoint.Type {
 	case "run":
 		sourceRun = findRun(&srcProj, cmd.SourcePoint.RunID)
@@ -1264,10 +1313,11 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		}
 		if cp.RunID != nil {
 			sourceRun = findRun(&srcProj, *cp.RunID)
+		} else if cp.OrdinalWithinScope == 0 {
+			baselineCheckpoint = true
 		}
 		fromSpecificTurn = true
 	default:
-		// latest_stable: latest completed or waiting run.
 		for i := len(srcProj.Runs) - 1; i >= 0; i-- {
 			r := srcProj.Runs[i]
 			if r.Status == domain.RunStatusCompleted || r.Status == domain.RunStatusWaiting ||
@@ -1297,15 +1347,24 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 	hasNativeTurnBoundary := sourceRun != nil && srcPT != nil &&
 		nativeTurnOfRun(&srcProj, sourceRun.ID, srcPT.ID) != nil
 
+	handoffSource := &srcProj
+	strategyPT := srcPT
+	if baselineCheckpoint {
+		emptyHistory := domain.ThreadProjection{Thread: srcProj.Thread}
+		handoffSource = &emptyHistory
+		strategyPT = nil
+		hasNativeTurnBoundary = false
+	}
+
 	resolution := handoff.ResolveForkStrategy(handoff.ForkStrategyInput{
-		SourceProjection:      &srcProj,
+		SourceProjection:      handoffSource,
 		SourceDriver:          sourceAdapter.Driver(),
 		SourceInstanceID:      sourceAdapter.InstanceID(),
 		TargetDriver:          targetAdapter.Driver(),
 		TargetInstanceID:      targetAdapter.InstanceID(),
 		TargetCapabilities:    targetAdapter.Capabilities(),
 		SourceRun:             sourceRun,
-		SourceProviderThread:  srcPT,
+		SourceProviderThread:  strategyPT,
 		FromSpecificTurn:      fromSpecificTurn,
 		HasNativeTurnBoundary: hasNativeTurnBoundary,
 		SourceBusy:            sourceBusy,
@@ -1332,12 +1391,17 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		creationSource = domain.CreationSourceCLI
 	}
 
-	// Ensure target thread runtime/interaction modes are valid for target adapter.
 	runtimeMode := srcProj.Thread.RuntimeMode
 	if !targetAdapter.Capabilities().SupportsRuntimeMode(runtimeMode) {
 		runtimeMode = domain.DefaultRuntimeMode
 	}
+	if err := e.policy.ValidateRuntimeMode(runtimeMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
+		return ForkThreadResult{}, err
+	}
 	interactionMode := srcProj.Thread.InteractionMode
+	if interactionMode == "" {
+		interactionMode = domain.DefaultInteractionMode
+	}
 	if err := e.policy.ValidateInteractionMode(interactionMode, targetAdapter.InstanceID(), targetAdapter.Capabilities()); err != nil {
 		return ForkThreadResult{}, err
 	}
@@ -2367,11 +2431,21 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	effects = append(effects, e.tighteningEffects(cmdID, before, &proj)...)
 	effects = append(effects, taskTighteningEffects(cmdID, before, &proj)...)
 
+	cmdType := domain.CmdThreadRuntimeModeSet
+	switch {
+	case input.RuntimeMode != nil:
+		cmdType = domain.CmdThreadRuntimeModeSet
+	case input.InteractionMode != nil:
+		cmdType = domain.CmdThreadInteractionModeSet
+	case input.ModelSelection != nil:
+		cmdType = domain.CmdThreadModelSelectionSet
+	}
+
 	receipt := domain.CommandReceipt{
 		CommandID:     cmdID,
 		AggregateKind: domain.AggregateThread,
 		AggregateID:   string(input.ThreadID),
-		CommandType:   domain.CmdThreadRuntimeModeSet,
+		CommandType:   cmdType,
 		AcceptedAt:    now,
 		Status:        domain.ReceiptAccepted,
 	}
@@ -2388,57 +2462,6 @@ func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePol
 	return *res.Receipt, nil
 }
 
-// ============================================================================
-// Checkpoints & Coordinated Rollback
-// ============================================================================
-
-// CaptureCheckpoint enqueues a manual or baseline/turn checkpoint capture on the thread's FIFO lane.
-func (e *Engine) CaptureCheckpoint(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID) (domain.CommandReceipt, error) {
-	cmdID := domain.NewCommandID()
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-	now := e.now()
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(threadID),
-		CommandType:   domain.CmdCheckpointCaptureComplete,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.NewEffectID(),
-			CommandID: cmdID,
-			ThreadID:  threadID,
-			Request: domain.OutboxEffectRequest{
-				Type:  domain.EffectCheckpointCapture,
-				RunID: runID,
-			},
-		},
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Projections: []domain.ThreadProjection{proj},
-		Effects:     effects,
-	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
-}
-
-// RollbackToCheckpoint validates rollback capability & workspace isolation BEFORE touching
-// any workspace files, then enqueues coordinated provider conversation + workspace rollback.
 func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.CheckpointRollbackCommand, opts ...RollbackOption) (domain.CommandReceipt, error) {
 	if cmd.CommandID == "" {
 		cmd.CommandID = domain.NewCommandID()
@@ -2450,7 +2473,30 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		}
 	}
 
-	// Pre-flight workspace isolation check outside thread lock & DB TX when restoring files.
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+		return domain.CommandReceipt{}, err
+	} else if found {
+		return existing, nil
+	}
+
+	preProj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	if !ok {
+		return domain.CommandReceipt{}, ErrThreadNotFound
+	}
+	if preProj.Thread.ArchivedAt != nil {
+		return domain.CommandReceipt{}, ErrThreadArchived
+	}
+	preAdapter, err := e.registry.MustGet(preProj.Thread.ProviderInstanceID)
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	if _, err := e.policy.ValidateRollbackEligibility(&preProj, cmd, preAdapter.Capabilities()); err != nil {
+		return domain.CommandReceipt{}, err
+	}
+
 	if cmd.RestoreFiles && !cfg.force {
 		isoRes, err := e.CheckRollbackIsolation(ctx, cmd.ThreadID, cfg.requireWorktree)
 		if err != nil {
@@ -3697,6 +3743,3 @@ func mapSubagentToTurnItemStatus(s domain.SubagentStatus) domain.TurnItemStatus 
 		return domain.TurnItemStatusRunning
 	}
 }
-
-// Compile-time guard against unused errors import.
-var _ = errors.Is

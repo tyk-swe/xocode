@@ -77,7 +77,6 @@ type Adapter struct {
 	driver       domain.ProviderDriverKind
 	displayName  string
 	capabilities domain.ProviderCapabilities
-	probeResult  *provider.ProbeResult
 
 	scripts       []TurnScript
 	defaultScript TurnScript
@@ -297,11 +296,6 @@ func (s liveSession) ApplyRuntimePolicy(_ context.Context, policy provider.Runti
 	return s.adapter.permissionErr
 }
 
-func WithProbeResult(res provider.ProbeResult) Option {
-	return func(a *Adapter) { a.probeResult = &res }
-}
-
-// New creates a new deterministic MockAdapter.
 func New(opts ...Option) *Adapter {
 	a := &Adapter{
 		instanceID:   domain.DefaultInstanceIDForDriver(domain.DriverMock),
@@ -374,9 +368,6 @@ func defaultMockOptions() []provider.ModelOptionDescriptor {
 func (a *Adapter) Probe(_ context.Context) provider.ProbeResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.probeResult != nil {
-		return *a.probeResult
-	}
 	return provider.ProbeResult{
 		InstanceID:   a.instanceID,
 		Driver:       a.driver,

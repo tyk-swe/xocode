@@ -12,28 +12,23 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
-	// MaxIncomingLineBytes bounds a single NDJSON frame from Claude CLI stdout.
 	MaxIncomingLineBytes = 16 * 1024 * 1024
 	stderrTailLimit      = 2048
-	probeDefaultTimeout  = 5 * time.Second
 	closeGrace           = 1500 * time.Millisecond
 )
 
-// ClientHooks receives parsed frames and lifecycle notifications from a live Claude CLI process.
 type ClientHooks struct {
 	OnFrame          func(*Frame)
 	OnControlRequest func(*ControlRequestMessage)
 	OnExit           func(error)
 }
 
-// Client manages a single Claude CLI child process speaking bidirectional NDJSON over stdio.
 type Client struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
@@ -46,8 +41,10 @@ type Client struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan ControlResponseBody
 
-	stderrMu   sync.Mutex
-	stderrTail []byte
+	stderrTail *provider.StderrRing
+
+	readErrMu sync.Mutex
+	readErr   error
 
 	doneOnce sync.Once
 	doneCh   chan struct{}
@@ -55,7 +52,6 @@ type Client struct {
 	closed   atomic.Bool
 }
 
-// StartClient spawns the Claude CLI subprocess and begins reading NDJSON frames.
 func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*Client, error) {
 	binary := strings.TrimSpace(opts.Binary)
 	if binary == "" {
@@ -63,7 +59,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	}
 	args := BuildCLIArgs(opts)
 	cmd := exec.Command(binary, args...)
-	if cwd := CanonicalizeCWD(opts.CWD); cwd != "" {
+	if cwd := provider.CanonicalizeCWD(opts.CWD); cwd != "" {
 		cmd.Dir = cwd
 	}
 	if len(opts.Env) > 0 {
@@ -93,16 +89,16 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	}
 
 	c := &Client{
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
-		hooks:   hooks,
-		pending: make(map[string]chan ControlResponseBody),
-		doneCh:  make(chan struct{}),
+		cmd:        cmd,
+		stdin:      stdin,
+		stdout:     stdout,
+		stderr:     stderr,
+		hooks:      hooks,
+		pending:    make(map[string]chan ControlResponseBody),
+		stderrTail: provider.NewStderrRing(stderrTailLimit),
+		doneCh:     make(chan struct{}),
 	}
 
-	// Ensure context cancellation tears down the child if StartClient's lifetime ctx ends.
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -115,7 +111,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		c.drainStderr()
+		c.stderrTail.Drain(c.stderr)
 	}()
 	go func() {
 		defer wg.Done()
@@ -129,35 +125,14 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	return c, nil
 }
 
-func (c *Client) drainStderr() {
-	buf := make([]byte, 1024)
-	for {
-		n, err := c.stderr.Read(buf)
-		if n > 0 {
-			c.stderrMu.Lock()
-			c.stderrTail = append(c.stderrTail, buf[:n]...)
-			if len(c.stderrTail) > stderrTailLimit {
-				c.stderrTail = append([]byte(nil), c.stderrTail[len(c.stderrTail)-stderrTailLimit:]...)
-			}
-			c.stderrMu.Unlock()
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// StderrTail returns the last up to 2048 bytes captured from Claude CLI stderr.
 func (c *Client) StderrTail() string {
-	c.stderrMu.Lock()
-	defer c.stderrMu.Unlock()
-	return strings.TrimSpace(string(c.stderrTail))
+	return c.stderrTail.String()
 }
 
 func (c *Client) readLoop() {
 	reader := bufio.NewReaderSize(c.stdout, 64*1024)
 	for {
-		line, err := readBoundedLine(reader, MaxIncomingLineBytes)
+		line, err := provider.ReadBoundedLine(reader, MaxIncomingLineBytes)
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
@@ -168,28 +143,22 @@ func (c *Client) readLoop() {
 			}
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) && !c.closed.Load() {
+				c.readErrMu.Lock()
+				c.readErr = err
+				c.readErrMu.Unlock()
+				go c.abortAfterReadError()
+			}
 			return
 		}
 	}
 }
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
-	var out []byte
-	for {
-		frag, isPrefix, err := r.ReadLine()
-		if len(frag) > 0 {
-			if len(out)+len(frag) > maxBytes {
-				return nil, fmt.Errorf("incoming NDJSON line exceeded %d bytes", maxBytes)
-			}
-			out = append(out, frag...)
-		}
-		if err != nil {
-			return out, err
-		}
-		if !isPrefix {
-			return out, nil
-		}
-	}
+func (c *Client) abortAfterReadError() {
+	c.writeMu.Lock()
+	_ = c.stdin.Close()
+	c.writeMu.Unlock()
+	provider.TerminateProcessGroup(c.cmd, c.doneCh)
 }
 
 func (c *Client) dispatchFrame(frame *Frame) {
@@ -221,8 +190,14 @@ func (c *Client) dispatchFrame(frame *Frame) {
 
 func (c *Client) finish(waitErr error) {
 	c.doneOnce.Do(func() {
+		c.readErrMu.Lock()
+		readErr := c.readErr
+		c.readErrMu.Unlock()
+
 		var exitErr error
-		if waitErr != nil && !c.closed.Load() {
+		if readErr != nil && !c.closed.Load() {
+			exitErr = fmt.Errorf("claude stream read failed: %w", readErr)
+		} else if waitErr != nil && !c.closed.Load() {
 			tail := c.StderrTail()
 			if tail != "" {
 				exitErr = fmt.Errorf("claude process exited: %w (stderr: %s)", waitErr, tail)
@@ -232,7 +207,6 @@ func (c *Client) finish(waitErr error) {
 		}
 		c.exitErr = exitErr
 
-		// Fail any pending outbound control requests immediately.
 		c.pendingMu.Lock()
 		pending := c.pending
 		c.pending = make(map[string]chan ControlResponseBody)
@@ -257,18 +231,15 @@ func (c *Client) finish(waitErr error) {
 	})
 }
 
-// Done returns a channel closed when the Claude CLI process exits and all stdout/stderr is drained.
 func (c *Client) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// ExitError returns the process exit error after Done() closes.
 func (c *Client) ExitError() error {
 	<-c.doneCh
 	return c.exitErr
 }
 
-// WriteFrame marshals v as a single NDJSON line and writes it to Claude CLI stdin.
 func (c *Client) WriteFrame(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -286,7 +257,6 @@ func (c *Client) WriteFrame(v any) error {
 	return nil
 }
 
-// SendUserMessage sends a user prompt NDJSON message to Claude CLI stdin.
 func (c *Client) SendUserMessage(sessionID, commandID string, body OutgoingMessageBody) error {
 	return c.WriteFrame(NewUserPromptFrame(sessionID, commandID, body))
 }
@@ -296,7 +266,6 @@ func (c *Client) CancelQueuedMessage(ctx context.Context, commandID string) erro
 	return err
 }
 
-// SendControlRequest sends a control_request and awaits its matching control_response.
 func (c *Client) SendControlRequest(ctx context.Context, body ControlRequestBody) (ControlResponseBody, error) {
 	reqID := fmt.Sprintf("req_%d", c.nextReqID.Add(1))
 	ch := make(chan ControlResponseBody, 1)
@@ -340,16 +309,13 @@ func (c *Client) SendControlRequest(ctx context.Context, body ControlRequestBody
 	}
 }
 
-// Interrupt sends an interrupt control_request to the live Claude CLI process.
 func (c *Client) Interrupt(ctx context.Context) error {
 	_, err := c.SendControlRequest(ctx, ControlRequestBody{Subtype: "interrupt"})
 	return err
 }
 
-// SetModel requests an in-session model switch. Passing "" or "Default" is a no-op
-// because "Default" is a sentinel, never a literal model ID.
 func (c *Client) SetModel(ctx context.Context, model string) error {
-	normalized := NormalizeModel(model)
+	normalized := provider.NormalizeModelSlug(model)
 	if normalized == "" {
 		return nil
 	}
@@ -360,7 +326,6 @@ func (c *Client) SetModel(ctx context.Context, model string) error {
 	return err
 }
 
-// SetPermissionMode sends a set_permission_mode control request.
 func (c *Client) SetPermissionMode(ctx context.Context, mode string) error {
 	if strings.TrimSpace(mode) == "" {
 		return nil
@@ -383,7 +348,6 @@ func (c *Client) ApplyFlagSettings(ctx context.Context, settings map[string]any)
 	return err
 }
 
-// RespondControlSuccess writes a success control_response for a CLI-initiated control_request.
 func (c *Client) RespondControlSuccess(requestID string, payload any) error {
 	msg, err := NewControlSuccessResponse(requestID, payload)
 	if err != nil {
@@ -392,67 +356,20 @@ func (c *Client) RespondControlSuccess(requestID string, payload any) error {
 	return c.WriteFrame(msg)
 }
 
-// RespondControlError writes an error control_response for a CLI-initiated control_request.
 func (c *Client) RespondControlError(requestID, errMsg string) error {
 	return c.WriteFrame(NewControlErrorResponse(requestID, errMsg))
 }
 
-// Close gracefully closes stdin and terminates the child process if it does not exit promptly.
 func (c *Client) Close() error {
 	c.closed.Store(true)
 	c.writeMu.Lock()
 	_ = c.stdin.Close()
 	c.writeMu.Unlock()
 
-	if c.exitsWithin(closeGrace) {
+	if provider.WaitClosed(c.doneCh, closeGrace) {
 		return nil
 	}
-	if c.cmd.Process.Signal(syscall.SIGTERM) == nil && c.exitsWithin(closeGrace) {
-		return nil
-	}
-	_ = c.cmd.Process.Kill()
+	provider.TerminateProcessGroup(c.cmd, c.doneCh)
 	<-c.doneCh
 	return nil
-}
-
-func (c *Client) exitsWithin(grace time.Duration) bool {
-	select {
-	case <-c.doneCh:
-		return true
-	case <-time.After(grace):
-		return false
-	}
-}
-
-// ProbeVersion runs a passive `claude --version` check without opening a session,
-// starting MCP servers, or triggering hooks.
-func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
-	bin := strings.TrimSpace(binary)
-	if bin == "" {
-		bin = "claude"
-	}
-	probeCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		probeCtx, cancel = context.WithTimeout(ctx, probeDefaultTimeout)
-		defer cancel()
-	}
-
-	args := make([]string, 0, len(extraArgs)+1)
-	args = append(args, extraArgs...)
-	args = append(args, "--version")
-
-	cmd := exec.CommandContext(probeCtx, bin, args...)
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("claude --version failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	version := strings.TrimSpace(string(out))
-	if idx := strings.IndexByte(version, '\n'); idx >= 0 {
-		version = strings.TrimSpace(version[:idx])
-	}
-	return version, nil
 }

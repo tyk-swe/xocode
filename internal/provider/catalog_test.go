@@ -2,11 +2,13 @@ package provider_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func TestMergeModelCatalogDeduplicatesAndMarksCustom(t *testing.T) {
+	t.Parallel()
 	primary := []provider.ModelInfo{
 		{
 			ID:          "model-a",
@@ -95,6 +97,7 @@ func TestMergeModelCatalogDeduplicatesAndMarksCustom(t *testing.T) {
 }
 
 func TestNormalizeModelSlugStripsDefaultSentinel(t *testing.T) {
+	t.Parallel()
 	if got := provider.NormalizeModelSlug("Default"); got != "" {
 		t.Fatalf("NormalizeModelSlug(Default) = %q, want empty", got)
 	}
@@ -103,5 +106,24 @@ func TestNormalizeModelSlugStripsDefaultSentinel(t *testing.T) {
 	}
 	if got := provider.NormalizeModelSlug("  my-custom/slug:v2  "); got != "my-custom/slug:v2" {
 		t.Fatalf("NormalizeModelSlug(custom) = %q, want trimmed slug", got)
+	}
+}
+
+func TestTextDeltaCoalescerBatchesAndFlushes(t *testing.T) {
+	t.Parallel()
+	var updates []provider.TextDeltaUpdate
+	c := provider.NewTextDeltaCoalescer(20*time.Millisecond, func(u provider.TextDeltaUpdate) {
+		updates = append(updates, u)
+	})
+	defer c.Close()
+
+	c.Append("t1", "i1", "text", "Hello ")
+	c.Append("t1", "i1", "text", "world")
+	got := c.Complete("t1", "i1", "text", "", false)
+	if got != "Hello world" {
+		t.Fatalf("Complete = %q, want %q", got, "Hello world")
+	}
+	if len(updates) != 1 || !updates[0].Completed || updates[0].Text != "Hello world" || updates[0].Delta != "Hello world" {
+		t.Fatalf("unexpected coalescer updates: %+v", updates)
 	}
 }

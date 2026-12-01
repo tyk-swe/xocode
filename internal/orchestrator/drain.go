@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	idlePollInterval    = 25 * time.Millisecond
+	idlePollInterval    = 250 * time.Millisecond
 	defaultStallTimeout = 2 * time.Second
 )
 
@@ -57,7 +57,14 @@ func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
 }
 
 func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID) error {
-	ticker := time.NewTicker(idlePollInterval)
+	sub := e.SubscribeAll()
+	defer sub.Close()
+
+	poll := idlePollInterval
+	if e.stallTimeout > 0 {
+		poll = min(poll, max(e.stallTimeout/4, 10*time.Millisecond))
+	}
+	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	advancedAt := time.Now()
 	for {
@@ -80,6 +87,21 @@ func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-e.health.Done():
+		case _, ok := <-sub.Events():
+			if !ok {
+				return ErrEngineClosed
+			}
+		drain:
+			for {
+				select {
+				case _, more := <-sub.Events():
+					if !more {
+						return ErrEngineClosed
+					}
+				default:
+					break drain
+				}
+			}
 		case <-ticker.C:
 		}
 	}

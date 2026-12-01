@@ -330,42 +330,69 @@ func isNotGitRepoStderr(stderr string) bool {
 		strings.Contains(lower, "must be run in a work tree")
 }
 
-// resolveWorkingDir canonicalizes dir and verifies it exists and is inside a Git working tree.
-func resolveWorkingDir(ctx context.Context, dir string, timeout time.Duration) (string, error) {
+func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (workspaceDir, repoRoot string, isWorktree bool, err error) {
 	canonical, err := CanonicalizePath(dir)
 	if err != nil {
-		return "", err
+		return "", "", false, err
 	}
 	info, err := os.Stat(canonical)
 	if err != nil {
-		return "", err
+		return "", "", false, err
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
+		return "", "", false, fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
 	}
 
 	res, err := runGit(ctx, gitExecOptions{
 		op:      "detect-repo",
 		dir:     canonical,
-		args:    []string{"rev-parse", "--is-inside-work-tree"},
+		args:    []string{"--no-optional-locks", "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir"},
 		timeout: timeout,
 	})
 	if err != nil {
 		if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
-			return "", err
+			return "", "", false, err
 		}
 		if isNotGitRepoStderr(string(res.stderr)) || res.exitCode == 128 {
-			return "", fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+			return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 		}
-		return "", err
+		return "", "", false, err
 	}
-	if strings.TrimSpace(string(res.stdout)) != "true" {
-		return "", fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+	lines := strings.Split(strings.TrimRight(string(res.stdout), "\r\n"), "\n")
+	if len(lines) < 4 || strings.TrimSpace(lines[0]) != "true" {
+		return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 	}
-	return canonical, nil
+	top := strings.TrimSpace(lines[1])
+	if top == "" {
+		return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+	}
+	root, err := CanonicalizePath(top)
+	if err != nil {
+		return "", "", false, err
+	}
+	resolveGitPath := func(raw string) (string, error) {
+		p := strings.TrimSpace(raw)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(canonical, p)
+		}
+		return CanonicalizePath(p)
+	}
+	gitDir, err := resolveGitPath(lines[2])
+	if err != nil {
+		return "", "", false, err
+	}
+	commonDir, err := resolveGitPath(lines[3])
+	if err != nil {
+		return "", "", false, err
+	}
+	return canonical, root, gitDir != commonDir, nil
 }
 
-// IsGitRepo reports whether dir is inside a Git working tree.
+func resolveWorkingDir(ctx context.Context, dir string, timeout time.Duration) (string, error) {
+	canonical, _, _, err := resolveRepoDirs(ctx, dir, timeout)
+	return canonical, err
+}
+
 func IsGitRepo(ctx context.Context, dir string) (bool, error) {
 	_, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
 	if err != nil {
@@ -377,29 +404,9 @@ func IsGitRepo(ctx context.Context, dir string) (bool, error) {
 	return true, nil
 }
 
-// RepoRoot returns the canonical top-level working tree directory for dir.
-// Returns ErrNotGitRepo if dir is not inside a Git working tree.
 func RepoRoot(ctx context.Context, dir string) (string, error) {
-	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
-	if err != nil {
-		return "", err
-	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:   "repo-root",
-		dir:  canonical,
-		args: []string{"rev-parse", "--show-toplevel"},
-	})
-	if err != nil {
-		if isNotGitRepoStderr(string(res.stderr)) {
-			return "", fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
-		}
-		return "", err
-	}
-	top := strings.TrimSpace(string(res.stdout))
-	if top == "" {
-		return "", fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
-	}
-	return CanonicalizePath(top)
+	_, root, _, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	return root, err
 }
 
 // CurrentBranch returns the short name of the currently checked out branch in dir.

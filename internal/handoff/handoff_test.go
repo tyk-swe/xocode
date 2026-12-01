@@ -58,6 +58,7 @@ func sampleProjection() *domain.ThreadProjection {
 }
 
 func TestBuildHandoffExcludesRolledBackAndRespectsBudget(t *testing.T) {
+	t.Parallel()
 	proj := sampleProjection()
 
 	full := BuildHandoff(proj, 8000)
@@ -108,6 +109,7 @@ func TestBuildHandoffExcludesRolledBackAndRespectsBudget(t *testing.T) {
 }
 
 func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
+	t.Parallel()
 	proj := sampleProjection()
 	caps := mock.DefaultCapabilities()
 	pt := &proj.ProviderThreads[0]
@@ -182,6 +184,7 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 }
 
 func TestResolveProviderSwitchStrategy(t *testing.T) {
+	t.Parallel()
 	proj := sampleProjection()
 	caps := mock.DefaultCapabilities()
 	maxCap := 400
@@ -202,5 +205,71 @@ func TestResolveProviderSwitchStrategy(t *testing.T) {
 	}
 	if len(res.Handoff.SummaryText) > maxCap {
 		t.Fatalf("expected summary bounded by MaxRecommendedHandoffChars (%d), got %d", maxCap, len(res.Handoff.SummaryText))
+	}
+}
+
+func TestBuildHandoffContiguousTruncationFileItemsAndDedup(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	run1 := domain.NewRunID()
+	dupMsgID := domain.NewMessageID()
+
+	proj := &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, Title: "Audit"},
+		Runs: []domain.Run{
+			{ID: run1, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: now},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, RunID: &run1, Text: "older small prompt", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run1, Text: "MIDDLE_HUGE_" + strings.Repeat("m", 500), Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemFileRead, ThreadID: tid, RunID: &run1, FileName: "internal/auth.go", Output: "package auth", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemFileSearch, ThreadID: tid, RunID: &run1, Pattern: "VerifyToken", FileName: "internal/", Output: "internal/auth.go:42", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.AssistantMessageItemID(dupMsgID), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run1, MessageID: &dupMsgID, Text: "unique reply once", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run1, MessageID: &dupMsgID, Text: "unique reply once", Status: domain.TurnItemStatusCompleted},
+		},
+		Messages: []domain.ConversationMessage{
+			{
+				ID:    dupMsgID,
+				RunID: &run1,
+				Role:  domain.MessageRoleUser,
+				Text:  "with attachment",
+				Attachments: []domain.ChatAttachment{
+					{ID: "att_1", Kind: domain.AttachmentKindFile, Name: "spec.md", Path: "/tmp/spec.md"},
+					{ID: "att_1", Kind: domain.AttachmentKindFile, Name: "spec.md", Path: "/tmp/spec.md"},
+				},
+			},
+		},
+	}
+
+	full := BuildHandoff(proj, 8000)
+	if !strings.Contains(full.SummaryText, "Read `internal/auth.go` -> package auth") {
+		t.Fatalf("expected FileRead without Command to be preserved, got:\n%s", full.SummaryText)
+	}
+	if !strings.Contains(full.SummaryText, "Search `VerifyToken in internal/` -> internal/auth.go:42") {
+		t.Fatalf("expected FileSearch without Command to be preserved, got:\n%s", full.SummaryText)
+	}
+	if count := strings.Count(full.SummaryText, "unique reply once"); count != 1 {
+		t.Fatalf("expected duplicate TurnItems sharing MessageID to appear once, got %d in:\n%s", count, full.SummaryText)
+	}
+	if len(full.Attachments) != 1 {
+		t.Fatalf("expected carriedAttachments to deduplicate repeated attachments, got %d", len(full.Attachments))
+	}
+
+	bounded := BuildHandoff(proj, 450)
+	if strings.Contains(bounded.SummaryText, "older small prompt") && !strings.Contains(bounded.SummaryText, "MIDDLE_HUGE_") {
+		t.Fatalf("truncation skipped a middle item and kept an older item before the gap:\n%s", bounded.SummaryText)
+	}
+
+	singleBig := &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, Title: "Single"},
+		Runs:   []domain.Run{{ID: run1, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: now}},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemAssistantMessage, ThreadID: tid, RunID: &run1, Text: strings.Repeat("z", 500), Status: domain.TurnItemStatusCompleted},
+		},
+	}
+	truncSingle := BuildHandoff(singleBig, 250)
+	if truncSingle.History == nil || truncSingle.History.Coverage != "truncated" {
+		t.Fatalf("expected single truncated entry to report coverage=truncated, got %+v", truncSingle.History)
 	}
 }

@@ -120,15 +120,41 @@ func answerItems(id domain.WorkflowRunID, ask domain.WorkflowAsk) []dialog.Item[
 	items := make([]dialog.Item[intent], len(choices))
 	for i, choice := range choices {
 		input := AnswerWorkflowAskInput{RunID: id, AskID: ask.ID, Choice: cmp.Or(choice.Value, choice.Label)}
-		items[i] = dialog.Item[intent]{
-			Key:   input.Choice,
-			Title: oneLine(cmp.Or(choice.Label, choice.Value)),
+		title := oneLine(cmp.Or(choice.Label, choice.Value))
+		item := dialog.Item[intent]{
+			Key:         input.Choice,
+			Title:       title,
+			Description: oneLine(choice.Description),
 			Intent: func(m Model) (Model, tea.Cmd) {
+				if choice.RequireReason {
+					return m.openWorkflowAskReason(input, title)
+				}
 				return m, m.answerWorkflowAskCmd(input)
 			},
 		}
+		if choice.RequireReason {
+			item.Hint = "requires reason"
+		}
+		items[i] = item
 	}
 	return items
+}
+
+func (m Model) openWorkflowAskReason(input AnswerWorkflowAskInput, choiceLabel string) (Model, tea.Cmd) {
+	form, cmd := dialog.NewForm(m.palette, "Reason for "+choiceLabel, "submit", []dialog.Field{
+		{Label: "Reason", Placeholder: "Required"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			reason := strings.TrimSpace(values[0])
+			if reason == "" {
+				next, focusCmd := m.openWorkflowAskReason(input, choiceLabel)
+				return next, tea.Batch(focusCmd, next.setToast(toastError, "Reason is required"))
+			}
+			input.Reason = reason
+			return m, m.answerWorkflowAskCmd(input)
+		}
+	})
+	return m.pushDialog(form), cmd
 }
 
 func stepLines(palette ui.Palette, workflow WorkflowOverview, width int) []string {

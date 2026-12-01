@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -46,115 +47,23 @@ func (e *Engine) RenameThread(ctx context.Context, input RenameThreadInput) (dom
 }
 
 func (e *Engine) SetThreadPinned(ctx context.Context, input SetThreadPinnedInput) (domain.CommandReceipt, error) {
-	cmdID := input.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(input.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, input.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	decision, err := e.policy.DecideThreadPinSet(proj, domain.ThreadPinSetCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  input.ThreadID,
-			Type:      domain.CmdThreadPinSet,
-		},
-		Pinned: input.Pinned,
-	}, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(input.ThreadID),
-		CommandType:   domain.CmdThreadPinSet,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadPinSet)
+	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadPinSet(proj, domain.ThreadPinSetCommand{
+			BaseCommand: base,
+			Pinned:      input.Pinned,
+		}, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }
 
 func (e *Engine) SetThreadSettled(ctx context.Context, input SetThreadSettledInput) (domain.CommandReceipt, error) {
-	cmdID := input.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(input.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, input.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	decision, err := e.policy.DecideThreadSettleSet(proj, domain.ThreadSettleSetCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  input.ThreadID,
-			Type:      domain.CmdThreadSettleSet,
-		},
-		Settled: input.Settled,
-	}, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(input.ThreadID),
-		CommandType:   domain.CmdThreadSettleSet,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadSettleSet)
+	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadSettleSet(proj, domain.ThreadSettleSetCommand{
+			BaseCommand: base,
+			Settled:     input.Settled,
+		}, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }
 
 func (e *Engine) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.CommandReceipt, error) {
@@ -168,242 +77,45 @@ func (e *Engine) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (
 }
 
 func (e *Engine) markThreadReadCmd(ctx context.Context, cmd domain.ThreadReadMarkCommand) (domain.CommandReceipt, error) {
-	cmdID := cmd.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(cmd.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	decision, err := e.policy.DecideThreadReadMark(proj, domain.ThreadReadMarkCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  cmd.ThreadID,
-			Type:      domain.CmdThreadReadMark,
-		},
-	}, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(cmd.ThreadID),
-		CommandType:   domain.CmdThreadReadMark,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadReadMark)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadReadMark(proj, cmd, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }
 
 func (e *Engine) CancelQueuedRun(ctx context.Context, cmd domain.QueuedRunCancelCommand) (domain.CommandReceipt, error) {
-	cmdID := cmd.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(cmd.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	normalizedCmd := domain.QueuedRunCancelCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  cmd.ThreadID,
-			Type:      domain.CmdQueuedRunCancel,
-		},
-		RunID: cmd.RunID,
-	}
-	decision, err := e.policy.DecideQueuedRunCancel(proj, normalizedCmd, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(cmd.ThreadID),
-		CommandType:   domain.CmdQueuedRunCancel,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunCancel)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideQueuedRunCancel(proj, cmd, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }
 
 func (e *Engine) EditQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
-	cmdID := cmd.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
-		if _, err := e.registry.MustGet(cmd.ModelSelection.InstanceID); err != nil {
-			return domain.CommandReceipt{}, err
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunEdit)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
+			adapter, err := e.registry.MustGet(cmd.ModelSelection.InstanceID)
+			if err != nil {
+				return CommandDecision{}, err
+			}
+			if err := e.policy.ValidateRuntimeMode(proj.Thread.RuntimeMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
+				return CommandDecision{}, err
+			}
+			if err := e.policy.ValidateInteractionMode(proj.Thread.InteractionMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
+				return CommandDecision{}, err
+			}
 		}
-	}
-
-	unlock := e.lockThread(cmd.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	normalizedCmd := domain.QueuedRunEditCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  cmd.ThreadID,
-			Type:      domain.CmdQueuedRunEdit,
-		},
-		RunID:          cmd.RunID,
-		Text:           cmd.Text,
-		ModelSelection: cmd.ModelSelection,
-		Attachments:    cmd.Attachments,
-	}
-	decision, err := e.policy.DecideQueuedRunEdit(proj, normalizedCmd, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(cmd.ThreadID),
-		CommandType:   domain.CmdQueuedRunEdit,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+		return e.policy.DecideQueuedRunEdit(proj, cmd, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }
 
 func (e *Engine) PromoteQueuedRunToSteer(ctx context.Context, cmd domain.QueuedRunPromoteToSteerCommand) (domain.CommandReceipt, error) {
-	cmdID := cmd.CommandID
-	if cmdID == "" {
-		cmdID = domain.NewCommandID()
-	}
-	unlock := e.lockThread(cmd.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		return existing, nil
-	}
-
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	now := e.now()
-	normalizedCmd := domain.QueuedRunPromoteToSteerCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  cmd.ThreadID,
-			Type:      domain.CmdQueuedRunPromoteToSteer,
-		},
-		QueuedRunID: cmd.QueuedRunID,
-		TargetRunID: cmd.TargetRunID,
-	}
-	decision, err := e.policy.DecideQueuedRunPromoteToSteer(proj, normalizedCmd, adapter.Capabilities(), now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-
-	receipt := domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(cmd.ThreadID),
-		CommandType:   domain.CmdQueuedRunPromoteToSteer,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunPromoteToSteer)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return CommandDecision{}, err
+		}
+		return e.policy.DecideQueuedRunPromoteToSteer(proj, cmd, adapter.Capabilities(), now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
 }

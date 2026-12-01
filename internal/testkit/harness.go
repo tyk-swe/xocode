@@ -16,34 +16,23 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
-// HarnessOption customizes a ScenarioHarness.
 type HarnessOption func(*harnessConfig)
 
 type harnessConfig struct {
 	adapters           []provider.ProviderAdapter
 	disableCheckpoints bool
-	maxHandoffChars    int
 	configureEngine    func(*orchestrator.EngineConfig)
 }
 
-// WithAdapters registers additional or custom ProviderAdapters in the harness registry.
 func WithAdapters(adapters ...provider.ProviderAdapter) HarnessOption {
 	return func(c *harnessConfig) {
 		c.adapters = append(c.adapters, adapters...)
 	}
 }
 
-// WithDisableCheckpoints disables hidden-ref Git checkpoints for tests that don't need them.
 func WithDisableCheckpoints(disable bool) HarnessOption {
 	return func(c *harnessConfig) {
 		c.disableCheckpoints = disable
-	}
-}
-
-// WithMaxHandoffChars sets the Engine's portable context handoff character budget.
-func WithMaxHandoffChars(n int) HarnessOption {
-	return func(c *harnessConfig) {
-		c.maxHandoffChars = n
 	}
 }
 
@@ -53,9 +42,6 @@ func WithEngineConfig(configure func(*orchestrator.EngineConfig)) HarnessOption 
 	}
 }
 
-// ScenarioHarness wires real SQLite (in t.TempDir()), a real temp Git repository with
-// checkpoint.Store, provider.Registry + mock.Adapter, and orchestrator.Engine for deterministic
-// end-to-end Orchestrator V2 scenario tests.
 type ScenarioHarness struct {
 	T           *testing.T
 	TempDir     string
@@ -69,7 +55,6 @@ type ScenarioHarness struct {
 	Project     domain.Project
 
 	disableCheckpoints bool
-	maxHandoffChars    int
 }
 
 // NewScenarioHarness creates and starts a complete deterministic V2 test environment.
@@ -113,7 +98,6 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 		WorkerCount:        2,
 		WorkerPollInterval: 10 * time.Millisecond,
 		DisableCheckpoints: cfg.disableCheckpoints,
-		MaxHandoffChars:    cfg.maxHandoffChars,
 	}
 	if cfg.configureEngine != nil {
 		cfg.configureEngine(&engineConfig)
@@ -150,7 +134,6 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 		Engine:             eng,
 		Project:            project,
 		disableCheckpoints: cfg.disableCheckpoints,
-		maxHandoffChars:    cfg.maxHandoffChars,
 	}
 
 	t.Cleanup(func() {
@@ -202,7 +185,6 @@ func (h *ScenarioHarness) Restart(extraAdapters ...provider.ProviderAdapter) orc
 		WorkerCount:        2,
 		WorkerPollInterval: 10 * time.Millisecond,
 		DisableCheckpoints: h.disableCheckpoints,
-		MaxHandoffChars:    h.maxHandoffChars,
 	})
 	if err != nil {
 		h.T.Fatalf("new restarted engine: %v", err)

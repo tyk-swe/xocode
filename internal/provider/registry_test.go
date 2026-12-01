@@ -10,6 +10,7 @@ import (
 )
 
 func TestRegistryRegisterListAndProbeAll(t *testing.T) {
+	t.Parallel()
 	reg := provider.NewRegistry()
 	a1 := mock.New(mock.WithInstanceID("zeta"), mock.WithDisplayName("Zeta"))
 	a2 := mock.New(mock.WithInstanceID("alpha"), mock.WithDisplayName("Alpha"))

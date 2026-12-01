@@ -42,7 +42,10 @@ func claimDatabase(ctx context.Context, dbPath string) (*flock.Flock, error) {
 	if err != nil {
 		return nil, errors.Join(err, gate.Unlock())
 	}
-	return lock, gate.Unlock()
+	if err := gate.Unlock(); err != nil {
+		return nil, errors.Join(err, lock.Unlock())
+	}
+	return lock, nil
 }
 
 func borrowDatabase(dbPath string) (release func() error, unowned bool, err error) {
@@ -111,7 +114,9 @@ func recoverUnownedHome(
 }
 
 func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {
-	if err := st.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+	if err := st.WithTx(ctx, func(tx *store.Tx) error {
+		return tx.Relay().Reset(ctx, ErrRelayOwnerGone.Error())
+	}); err != nil {
 		return err
 	}
 	return workflows.RecoverOnStartup(ctx)

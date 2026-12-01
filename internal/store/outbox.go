@@ -296,45 +296,6 @@ func (s *OutboxStore) Fail(
 	return n == 1, err
 }
 
-// CancelUnsettled cancels pending or running effects on threadID matching effectTypes.
-func (s *OutboxStore) CancelUnsettled(
-	ctx context.Context,
-	threadID domain.ThreadID,
-	effectTypes []domain.OutboxEffectType,
-	reason string,
-	now time.Time,
-) ([]domain.EffectID, error) {
-	if len(effectTypes) == 0 {
-		return nil, nil
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	nowStr := formatTime(now)
-	placeholders, typeArgs := makeEffectTypePlaceholders(effectTypes)
-
-	args := make([]any, 0, 4+len(typeArgs))
-	args = append(args, nowStr, nowStr, reason, string(threadID))
-	args = append(args, typeArgs...)
-
-	query := fmt.Sprintf(
-		`UPDATE outbox_effects
-		SET status = 'cancelled', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = ?
-		WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type IN (%s)
-		RETURNING effect_id`,
-		placeholders,
-	)
-	rows, err := s.exec.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("outbox cancel unsettled: %w", err)
-	}
-	defer rows.Close()
-	return scanEffectIDs(rows)
-}
-
-// ReconcileAfterProcessLoss enforces V2 invariant #4 (Honest Crash & Exit Recovery):
-//   - Retires (cancels) all unsettled process-bound effects (never blindly re-sending a prompt).
-//   - Requeues running replay-safe effects back to pending so checkpoint/cleanup work finishes.
 func (s *OutboxStore) ReconcileAfterProcessLoss(
 	ctx context.Context,
 	now time.Time,

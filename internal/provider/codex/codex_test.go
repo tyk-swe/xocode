@@ -490,6 +490,43 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "user_input_decline":
+				nowSec := time.Now().Unix()
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				sendNotif("turn/started", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_q_decline",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId":   p.ThreadID,
+						"turnId":     nativeTurnID,
+						"itemId":     "itm_q_decline",
+						"isBlocking": true,
+						"questions": []map[string]any{
+							{
+								"id":       "target_env",
+								"header":   "Environment",
+								"question": "Which environment?",
+							},
+						},
+					},
+				})
+				reply := readMsg()
+				if reply == nil || !reply.IsResponse() || reply.ID.Key() != "srv_q_decline" || reply.Error == nil {
+					fmt.Fprintf(os.Stderr, "expected RPC error on declined user input, got %+v\n", reply)
+					os.Exit(1)
+				}
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
 			case "subagent_and_mcp_requests":
 				sendResult(id, map[string]any{
 					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
@@ -871,6 +908,7 @@ func makeCodexTurnInput(threadID domain.ThreadID, pt domain.ProviderThread, text
 }
 
 func TestProbePassive(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -896,6 +934,7 @@ func TestProbePassive(t *testing.T) {
 }
 
 func TestStreamToolsPlanAndTokens(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "stream_tools_plan")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1012,6 +1051,7 @@ loop:
 }
 
 func TestApprovalsAndUserInput(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "approvals_and_questions")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1114,6 +1154,7 @@ func finishCodexTurn(t *testing.T, sess provider.SessionHandle, decide domain.Ap
 }
 
 func TestSubagentAndMCPRequestsReachTheUser(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		mode     domain.RuntimeMode
@@ -1161,6 +1202,7 @@ func TestSubagentAndMCPRequestsReachTheUser(t *testing.T) {
 }
 
 func TestOnlyUnknownThreadsBorrowTheRunningTurn(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "request_for_idle_thread")
 	ctx := context.Background()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
@@ -1188,6 +1230,7 @@ func TestOnlyUnknownThreadsBorrowTheRunningTurn(t *testing.T) {
 }
 
 func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "early_interrupt")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1249,6 +1292,7 @@ func assertOwnProcessGroup(t *testing.T, pidFile string) {
 }
 
 func TestResumeOnlyReportsAMissingThreadAsLost(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "resume_errors")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1424,6 +1468,7 @@ testForkRollback:
 }
 
 func TestProcessCrashSettlementAndEventsClosed(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "crash_mid_turn")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1495,6 +1540,7 @@ verify:
 }
 
 func TestUsageLimitClassification(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "usage_limit")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1536,8 +1582,9 @@ func TestUsageLimitClassification(t *testing.T) {
 }
 
 func TestDefaultSentinelSymlinkCWDAndWireReplay(t *testing.T) {
-	if got := NormalizeModel("Default"); got != "" {
-		t.Fatalf("NormalizeModel(Default) = %q, want empty", got)
+	t.Parallel()
+	if got := provider.NormalizeModelSlug("Default"); got != "" {
+		t.Fatalf("NormalizeModelSlug(Default) = %q, want empty", got)
 	}
 
 	realDir := t.TempDir()
@@ -1601,6 +1648,7 @@ func TestDefaultSentinelSymlinkCWDAndWireReplay(t *testing.T) {
 }
 
 func TestCodexPolicyParamsNeverEmitsOnFailure(t *testing.T) {
+	t.Parallel()
 	// Valid AskForApproval enum variants per codex-cli 0.172.0 JSON schema (verified 2026-11-29).
 	validApproval := map[string]bool{
 		"untrusted":  true,
@@ -1643,6 +1691,7 @@ func TestCodexPolicyParamsNeverEmitsOnFailure(t *testing.T) {
 }
 
 func TestCuratedCatalogAndDiscoverModels(t *testing.T) {
+	t.Parallel()
 	curated := CuratedModels()
 	if len(curated) == 0 {
 		t.Fatal("expected non-empty curated Codex catalog")
@@ -1717,6 +1766,7 @@ func TestCuratedCatalogAndDiscoverModels(t *testing.T) {
 }
 
 func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "inspect_turn_params")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1798,6 +1848,7 @@ func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
 }
 
 func TestApprovedCommandsCanWriteWithoutTrustingTheProject(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		mode          domain.RuntimeMode
@@ -1844,6 +1895,7 @@ func TestApprovedCommandsCanWriteWithoutTrustingTheProject(t *testing.T) {
 }
 
 func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
+	t.Parallel()
 	items := []ModelListItem{
 		{ID: "gpt-6.2-sol", Model: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol", IsDefault: true},
 		{ID: "gpt-6.2-astra", Model: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra"},
@@ -1904,6 +1956,7 @@ func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
 }
 
 func TestAttachmentsReachTurnsAndSteers(t *testing.T) {
+	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "attachments")
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
@@ -1964,6 +2017,7 @@ func TestAttachmentsReachTurnsAndSteers(t *testing.T) {
 }
 
 func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
 	for _, tools := range []*provider.ToolServer{{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret"}, nil} {
@@ -2077,6 +2131,7 @@ func nextCodexEvent(t *testing.T, sess provider.SessionHandle) provider.Provider
 }
 
 func TestChildAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
+	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "asked")
 	sess, input := startSubagentTurn(t, "subagents", "XOCODE_FAKE_GATE="+gate)
 	var started, finished domain.Subagent
@@ -2134,6 +2189,7 @@ func TestChildAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
 }
 
 func TestInterruptingAThreadStopsItsChildAgents(t *testing.T) {
+	t.Parallel()
 	sess, input := startSubagentTurn(t, "subagent_interrupt")
 	for nextCodexEvent(t, sess).Type != provider.EventTurnTerminal {
 	}
@@ -2147,5 +2203,125 @@ func TestInterruptingAThreadStopsItsChildAgents(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestCodexClassifyAuthErrorAndCapabilitiesAlignment(t *testing.T) {
+	t.Parallel()
+	classified := ClassifyTurnError(&TurnErrorPayload{
+		Message:        "Unauthorized: invalid API key",
+		CodexErrorInfo: json.RawMessage(`{"unauthorized":{"httpStatusCode":401}}`),
+	}, time.Now(), nil)
+	if classified.Class != string(domain.FailureClassPermissionError) || classified.Retryable {
+		t.Fatalf("expected non-retryable permission_error for 401, got %+v", classified)
+	}
+	if !strings.Contains(classified.Message, "codex login") {
+		t.Fatalf("expected actionable login hint in auth error message, got %q", classified.Message)
+	}
+
+	caps := NewAdapter(Config{}).Capabilities()
+	if !caps.Threads.CanReadThreadSnapshot || !caps.Subagents.SupportsSubagents ||
+		!caps.Subagents.ExposesSubagentThreadIDs || !caps.Subagents.EmitsSubagentLifecycle ||
+		!caps.Approvals.ApprovalsCanOriginateFromSubagent {
+		t.Fatalf("Codex capabilities must reflect implemented snapshot and subagent support: %+v", caps)
+	}
+}
+
+func TestCodexUserInputDeclineCancelsRequest(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "user_input_decline")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	input := makeCodexTurnInput(threadID, pt, "ask me", policy, "")
+	if err := sess.StartTurn(ctx, input); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	var questionCancelled bool
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil {
+				req := ev.RuntimeRequest
+				if req.Status == domain.RuntimeRequestPending {
+					if req.Kind == domain.RequestKindUserInput {
+						dec := domain.ApprovalDecline
+						if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &dec}); err != nil {
+							t.Fatalf("decline user input: %v", err)
+						}
+					} else {
+						dec := domain.ApprovalAccept
+						if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: req.ID, Decision: &dec}); err != nil {
+							t.Fatalf("accept approval: %v", err)
+						}
+					}
+				} else if req.Kind == domain.RequestKindUserInput && req.Status == domain.RuntimeRequestCancelled {
+					questionCancelled = true
+				}
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if !questionCancelled {
+					t.Fatal("expected declined user input request to settle as cancelled")
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for turn terminal")
+		}
+	}
+}
+
+func TestCodexPlanModeAppliesWithoutExplicitModel(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "inspect_turn_params")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	planPolicy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeAuto,
+		InteractionMode: domain.InteractionModePlan,
+		Cwd:             t.TempDir(),
+	}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: planPolicy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: planPolicy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	in := makeCodexTurnInput(threadID, pt, "plan without model", planPolicy, "")
+	if err := sess.StartTurn(ctx, in); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	var raw string
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			raw = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			break
+		}
+	}
+	var got TurnStartParams
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("unmarshal turn params (%q): %v", raw, err)
+	}
+	if got.CollaborationMode == nil || got.CollaborationMode.Mode != "plan" {
+		t.Fatalf("expected plan collaborationMode even with unset model, got %+v", got.CollaborationMode)
 	}
 }

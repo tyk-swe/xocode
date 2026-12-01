@@ -223,16 +223,3 @@ func (s *EventStore) LatestSequence(ctx context.Context, threadID domain.ThreadI
 	}
 	return seq.Int64, nil
 }
-
-// PruneBefore removes events older than cutoff and returns the number of deleted rows.
-func (s *EventStore) PruneBefore(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.exec.ExecContext(
-		ctx,
-		"DELETE FROM events WHERE occurred_at < ?",
-		formatTime(cutoff),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("event store prune: %w", err)
-	}
-	return res.RowsAffected()
-}

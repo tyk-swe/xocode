@@ -140,16 +140,16 @@ func (c *AskChoiceSpec) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-// ToDomainOption converts an AskChoiceSpec into a domain.WorkflowAskOption.
 func (c AskChoiceSpec) ToDomainOption() domain.WorkflowAskOption {
 	label := c.Label
 	if label == "" {
 		label = c.Value
 	}
 	return domain.WorkflowAskOption{
-		Value:       c.Value,
-		Label:       label,
-		Description: c.Description,
+		Value:         c.Value,
+		Label:         label,
+		Description:   c.Description,
+		RequireReason: c.RequireReason,
 	}
 }
 
@@ -340,12 +340,24 @@ func Validate(def Definition) error {
 		}
 	}
 
-	// Second pass: validate on_choice targets reference valid actions or subsequent step IDs.
 	for i, step := range def.Steps {
 		if step.Type != StepTypeAsk || len(step.OnChoice) == 0 {
 			continue
 		}
-		for choice, target := range step.OnChoice {
+		validChoices := make(map[string]bool, len(step.Choices))
+		for _, ch := range step.Choices {
+			validChoices[ch.Value] = true
+		}
+		choices := make([]string, 0, len(step.OnChoice))
+		for choice := range step.OnChoice {
+			choices = append(choices, choice)
+		}
+		sort.Strings(choices)
+		for _, choice := range choices {
+			if len(validChoices) > 0 && !validChoices[choice] {
+				return fmt.Errorf("workflow %q: ask step %q on_choice references undeclared choice %q", def.Name, step.ID, choice)
+			}
+			target := step.OnChoice[choice]
 			switch target {
 			case "", "continue", "stop", "cancel":
 				continue

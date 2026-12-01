@@ -453,7 +453,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	}
 
 	merged := provider.MergeModelCatalog(models, nil, a.cfg.Models)
-	defModel := NormalizeModel(a.cfg.DefaultModel)
+	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
 	if defModel == "" {
 		defModel = provider.ResolveDefaultModel(merged, defaultSlug)
 	}
@@ -484,6 +484,7 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = isolatedDiscoveryEnv(cfg.Env)
+	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -498,21 +499,24 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 	if err := cmd.Start(); err != nil {
 		return nil, "", fmt.Errorf("spawn claude discovery: %w", err)
 	}
+
+	readDone := make(chan struct{})
 	defer func() {
 		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		provider.TerminateProcessGroup(cmd, readDone)
+		<-readDone
 		_ = cmd.Wait()
 	}()
 
 	const reqID = "probe_init_1"
 	frameBytes, err := json.Marshal(NewControlRequestFrame(reqID, ControlRequestBody{Subtype: "initialize"}))
 	if err != nil {
+		close(readDone)
 		return nil, "", fmt.Errorf("marshal claude initialize request: %w", err)
 	}
 	frameBytes = append(frameBytes, '\n')
 	if _, err := stdin.Write(frameBytes); err != nil {
+		close(readDone)
 		return nil, "", fmt.Errorf("write claude initialize request: %w", err)
 	}
 
@@ -522,9 +526,10 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 	}
 	resCh := make(chan readResult, 1)
 	go func() {
+		defer close(readDone)
 		reader := bufio.NewReaderSize(stdout, 64*1024)
 		for {
-			line, readErr := readBoundedLine(reader, MaxIncomingLineBytes)
+			line, readErr := provider.ReadBoundedLine(reader, MaxIncomingLineBytes)
 			if len(line) > 0 {
 				trimmed := bytes.TrimSpace(line)
 				if len(trimmed) > 0 {

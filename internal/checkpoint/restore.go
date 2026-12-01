@@ -41,21 +41,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	}
 
 	timeout := s.commandTimeout()
-	workspaceDir, err := resolveWorkingDir(ctx, repoDir, timeout)
-	if err != nil {
-		return err
-	}
-
-	topRes, err := runGit(ctx, gitExecOptions{
-		op:      "restore.repo-root",
-		dir:     workspaceDir,
-		args:    []string{"rev-parse", "--show-toplevel"},
-		timeout: timeout,
-	})
-	if err != nil {
-		return err
-	}
-	repoRoot, err := CanonicalizePath(strings.TrimSpace(string(topRes.stdout)))
+	workspaceDir, repoRoot, _, err := resolveRepoDirs(ctx, repoDir, timeout)
 	if err != nil {
 		return err
 	}

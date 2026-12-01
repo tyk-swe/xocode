@@ -47,6 +47,7 @@ func spawnFakeACPClient(t *testing.T, scenario string, opts ClientOptions) *Clie
 }
 
 func TestACPClientHandshakeAndCapabilities(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -78,6 +79,7 @@ func TestACPClientHandshakeAndCapabilities(t *testing.T) {
 }
 
 func TestACPClientV2InitializeAndNoLoadSession(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -98,6 +100,7 @@ func TestACPClientV2InitializeAndNoLoadSession(t *testing.T) {
 }
 
 func TestACPClientLazyConfigModeAndModel(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -148,6 +151,7 @@ func TestACPClientLazyConfigModeAndModel(t *testing.T) {
 }
 
 func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -233,6 +237,7 @@ func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
 }
 
 func TestACPClientPermissionApproveAndDecline(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -302,6 +307,7 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 }
 
 func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -365,6 +371,7 @@ func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
 }
 
 func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -424,6 +431,7 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 }
 
 func TestACPClientProcessCrashTermination(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -469,7 +477,37 @@ func TestACPClientProcessCrashTermination(t *testing.T) {
 	}
 }
 
+func TestACPClientChildClosingStdoutWithoutExitingTerminatesTransport(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	_, err = client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "close_stdout_wait_stdin"}})
+	if err == nil {
+		t.Fatalf("expected Prompt to fail when child closes stdout")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Prompt hung until context deadline instead of terminating transport: %v", err)
+	}
+
+	select {
+	case <-client.transport.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected Transport.Done() to close promptly after stdout EOF")
+	}
+}
+
 func TestProbeBinaryPassive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Nonexistent binary.
@@ -1075,6 +1113,29 @@ func runFakeACPAgent(scenario string) {
 					_, _ = os.Stdout.WriteString("not-valid-json-frame\n")
 					writeMu.Unlock()
 					time.Sleep(2 * time.Second)
+
+				case "close_stdout_wait_stdin":
+					_ = os.Stdout.Close()
+
+				case "text_before_tool":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Checking tests first."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-order",
+						"title":         "Run go test",
+						"kind":          "execute",
+						"status":        "completed",
+						"rawInput":      map[string]any{"command": "go test ./..."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": " All green."},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "fs_roundtrip":
 					writeReply := callClient(MethodFSWriteTextFile, map[string]any{

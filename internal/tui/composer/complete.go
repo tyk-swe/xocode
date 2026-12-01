@@ -156,11 +156,15 @@ func matchCommands(input string) []keymap.Command {
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
 	var exact, rest []keymap.Command
 	for _, command := range keymap.Commands() {
+		if command.Slash == "" {
+			continue
+		}
 		switch {
-		case command.Slash == "":
-		case command.Slash == prefix:
+		case command.Slash == prefix || slices.Contains(command.Aliases, prefix):
 			exact = append(exact, command)
-		case strings.HasPrefix(command.Slash, prefix):
+		case strings.HasPrefix(command.Slash, prefix) || slices.ContainsFunc(command.Aliases, func(alias string) bool {
+			return strings.HasPrefix(alias, prefix)
+		}):
 			rest = append(rest, command)
 		}
 	}

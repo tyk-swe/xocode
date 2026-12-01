@@ -50,6 +50,7 @@ func rooted(m composer.Model, root string) composer.Model {
 }
 
 func TestMentionCompletesAtTheCursorAndKeepsTheRestOfThePrompt(t *testing.T) {
+	t.Parallel()
 	root := workspace(t, "internal/router.go", "node_modules/router.js", ".git/router")
 	m := typeText(rooted(newModel(), root), "check @rout please")
 	for range len(" please") {
@@ -68,6 +69,7 @@ func TestMentionCompletesAtTheCursorAndKeepsTheRestOfThePrompt(t *testing.T) {
 }
 
 func TestFilesFromAPreviousWorkspaceAreIgnored(t *testing.T) {
+	t.Parallel()
 	m, staleScan := newModel().SetRoot(workspace(t, "stale.go"))
 	m = rooted(m, workspace(t, "fresh.go"))
 	m, _ = m.Update(staleScan())
@@ -80,6 +82,7 @@ func TestFilesFromAPreviousWorkspaceAreIgnored(t *testing.T) {
 }
 
 func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
+	t.Parallel()
 	m, command := typeText(newModel(), "/hel").Accept()
 	if command != "/help" || m.Value() != "" {
 		t.Fatalf("got command %q and prompt %q", command, m.Value())
@@ -96,7 +99,35 @@ func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
 	}
 }
 
+func TestSlashCompletionMatchesAliasesWithoutDuplicates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		typed string
+		want  string
+	}{
+		{"/ex", "/quit"},
+		{"/fast", "/speed"},
+		{"/sess", "/threads"},
+		{"/roll", "/undo"},
+		{"/model", "/models"},
+	}
+	for _, tc := range cases {
+		m := typeText(newModel(), tc.typed)
+		if !m.Completing() {
+			t.Fatalf("expected popup for %q", tc.typed)
+		}
+		popup := ansi.Strip(strings.Join(m.Popup(60, m.PopupHeight(10)), "\n"))
+		if !strings.Contains(popup, tc.want) {
+			t.Fatalf("typing %q should suggest %q, got:\n%s", tc.typed, tc.want, popup)
+		}
+		if strings.Count(popup, tc.want) != 1 {
+			t.Fatalf("typing %q duplicated %q in popup:\n%s", tc.typed, tc.want, popup)
+		}
+	}
+}
+
 func TestRecallWalksHistoryOnlyFromAnEmptyPrompt(t *testing.T) {
+	t.Parallel()
 	m := newModel().Record(composer.Plain("first")).Record(composer.Plain("second")).Record(composer.Plain("/help"))
 
 	m, ok := m.Recall(-1)
@@ -118,6 +149,7 @@ func TestRecallWalksHistoryOnlyFromAnEmptyPrompt(t *testing.T) {
 }
 
 func TestStashRestoresTheDraft(t *testing.T) {
+	t.Parallel()
 	m, _ := typeText(newModel(), "keep me").Stash()
 	if m.Value() != "" {
 		t.Fatalf("got %q", m.Value())
@@ -129,6 +161,7 @@ func TestStashRestoresTheDraft(t *testing.T) {
 }
 
 func TestBoxGrowsWithThePromptUpToTheLimit(t *testing.T) {
+	t.Parallel()
 	meta := composer.Meta{Mode: "Build", Model: "model-a"}
 	m := newModel().Resize(60, 3)
 	empty := len(m.Box(60, false, meta).Lines)
@@ -150,6 +183,7 @@ func press(m composer.Model, key tea.KeyPressMsg) composer.Model {
 }
 
 func TestLargePastesAreSummarizedAndExpandedWhenSent(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("x", 151)
 	m := typeText(newModel(), "compare ")
 	m = paste(m, "one\r\ntwo\rthree\x1b")
@@ -170,6 +204,7 @@ func TestLargePastesAreSummarizedAndExpandedWhenSent(t *testing.T) {
 }
 
 func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
+	t.Parallel()
 	pasted := func() composer.Model { return paste(typeText(newModel(), "see "), "a\nb\nc") }
 	left := func(m composer.Model, count int) composer.Model {
 		for range count {
@@ -194,6 +229,7 @@ func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
 }
 
 func TestStashAndHistoryKeepPastedContent(t *testing.T) {
+	t.Parallel()
 	m := paste(newModel(), "a\nb\nc")
 	m, _ = m.Stash()
 	if !m.Empty() {
@@ -211,6 +247,7 @@ func TestStashAndHistoryKeepPastedContent(t *testing.T) {
 }
 
 func TestPastedFilePathsBecomeAttachments(t *testing.T) {
+	t.Parallel()
 	root := workspace(t, "diagram.png", "main.go")
 	outside := workspace(t, "crash report.log", "shot.PNG")
 	image := filepath.Join(root, "diagram.png")

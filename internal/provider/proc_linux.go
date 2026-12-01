@@ -25,7 +25,9 @@ func StartTerminatedWithParent(cmd *exec.Cmd) (wait func() error, err error) {
 }
 
 func startAndReapOnOneThread(cmd *exec.Cmd, started chan<- error, reap <-chan struct{}, exited chan<- error) {
+	// Pdeathsig fires when the spawning OS thread exits, so keep the thread locked until Wait returns.
 	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	err := cmd.Start()
 	started <- err
 	if err != nil {

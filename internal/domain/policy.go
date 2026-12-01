@@ -1,5 +1,10 @@
 package domain
 
+import (
+	"fmt"
+	"strings"
+)
+
 // Actor identifies who initiated a thread, message, or command.
 type Actor string
 
@@ -165,4 +170,17 @@ type ModelSelection struct {
 	InstanceID ProviderInstanceID `json:"instanceId"`
 	Model      string             `json:"model"`
 	Options    map[string]any     `json:"options,omitempty"`
+}
+
+func NormalizeEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink":
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid effort %q (expected one of none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)", raw)
+	}
 }

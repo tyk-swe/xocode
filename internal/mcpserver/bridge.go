@@ -22,11 +22,20 @@ func (a authorized) RoundTrip(request *http.Request) (*http.Response, error) {
 	return a.base.RoundTrip(signed)
 }
 
+func loopbackTransport() http.RoundTripper {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.Proxy = nil
+		return cloned
+	}
+	return &http.Transport{Proxy: nil}
+}
+
 func connect(ctx context.Context, server provider.ToolServer) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(implementation, nil)
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             server.URL,
-		HTTPClient:           &http.Client{Transport: authorized{header: server.Authorization(), base: http.DefaultTransport}},
+		HTTPClient:           &http.Client{Transport: authorized{header: server.Authorization(), base: loopbackTransport()}},
 		DisableStandaloneSSE: true,
 	}, nil)
 }

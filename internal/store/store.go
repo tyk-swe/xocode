@@ -171,15 +171,14 @@ func (s *Store) Projects() *ProjectStore        { return &ProjectStore{exec: s.d
 func (s *Store) Workflows() *WorkflowStore      { return &WorkflowStore{exec: s.db} }
 func (s *Store) Relay() *RelayStore             { return &RelayStore{exec: s.db} }
 
-// Sub-store accessors on *Tx (participate in the surrounding atomic transaction).
 func (t *Tx) Events() *EventStore            { return &EventStore{exec: t.tx} }
 func (t *Tx) Projections() *ProjectionStore  { return &ProjectionStore{exec: t.tx} }
 func (t *Tx) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: t.tx} }
 func (t *Tx) Outbox() *OutboxStore           { return &OutboxStore{exec: t.tx} }
 func (t *Tx) Projects() *ProjectStore        { return &ProjectStore{exec: t.tx} }
 func (t *Tx) Workflows() *WorkflowStore      { return &WorkflowStore{exec: t.tx} }
+func (t *Tx) Relay() *RelayStore             { return &RelayStore{exec: t.tx} }
 
-// IntegrityCheck runs SQLite's PRAGMA integrity_check and returns "ok" when healthy.
 func (s *Store) IntegrityCheck(ctx context.Context) (string, error) {
 	var res string
 	if err := s.db.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&res); err != nil {
@@ -204,7 +203,10 @@ func formatNullTime(t *time.Time) sql.NullString {
 func parseTime(s string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return time.Parse(time.RFC3339, s)
+		t, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return time.Time{}, err
+		}
 	}
 	return t.UTC(), nil
 }

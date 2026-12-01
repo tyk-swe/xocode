@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -22,6 +24,7 @@ func TestResolveHomeDirUsesEnvOverride(t *testing.T) {
 }
 
 func TestLoadFromDirMissingReturnsDefaults(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg, err := LoadFromDir(dir)
 	if err != nil {
@@ -60,9 +63,9 @@ func TestLoadFromDirMissingReturnsDefaults(t *testing.T) {
 }
 
 func TestDefaultsEffortFastModeAndFollowUpBehavior(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
-	// Backward compatibility: older config.toml without new fields loads cleanly.
 	legacyTOML := `[defaults]
 provider = "claude"
 model = "custom-model"
@@ -105,6 +108,7 @@ interaction_mode = "default"
 }
 
 func TestSaveAndLoadWithCustomACPProvider(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := DefaultConfig(dir)
 	cfg.Defaults.Provider = "my-acp"
@@ -152,6 +156,7 @@ func TestSaveAndLoadWithCustomACPProvider(t *testing.T) {
 }
 
 func TestLoadValidationErrors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		toml string
@@ -180,10 +185,17 @@ command = "foo"
 follow_up_behavior = "interrupt-everything"
 `,
 		},
+		{
+			name: "invalid effort",
+			toml: `[defaults]
+effort = "turbo-max"
+`,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			if err := os.WriteFile(ConfigPath(dir), []byte(tc.toml), 0o600); err != nil {
 				t.Fatalf("write config: %v", err)
@@ -193,4 +205,108 @@ follow_up_behavior = "interrupt-everything"
 			}
 		})
 	}
+}
+
+func TestLoadFromDirDerivesModelAndNormalizesEffort(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provider override derives that provider default model", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw := `[defaults]
+provider = "codex"
+effort = " HIGH "
+`
+		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := LoadFromDir(dir)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		wantModel := cfg.Providers["codex"].DefaultModel
+		if cfg.Defaults.Model != wantModel {
+			t.Fatalf("Defaults.Model = %q, want codex default %q", cfg.Defaults.Model, wantModel)
+		}
+		if sel := cfg.DefaultModelSelection(); sel.InstanceID != "codex" || sel.Model != wantModel {
+			t.Fatalf("DefaultModelSelection = %+v, want codex/%s", sel, wantModel)
+		}
+		if cfg.Defaults.Effort != "high" {
+			t.Fatalf("Defaults.Effort = %q, want high", cfg.Defaults.Effort)
+		}
+	})
+
+	t.Run("provider default_model update propagates when defaults.model omitted", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw := `[providers.claude]
+default_model = "custom-claude-default"
+`
+		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := LoadFromDir(dir)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		if cfg.Defaults.Model != "custom-claude-default" {
+			t.Fatalf("Defaults.Model = %q, want custom-claude-default", cfg.Defaults.Model)
+		}
+	})
+
+	t.Run("custom provider without default_model does not inherit claude model", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw := `[defaults]
+provider = "my-acp"
+
+[providers.my-acp]
+driver = "acp"
+command = "my-acp"
+`
+		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := LoadFromDir(dir)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		if cfg.Defaults.Model != "" {
+			t.Fatalf("Defaults.Model = %q, want empty", cfg.Defaults.Model)
+		}
+	})
+
+	t.Run("save creates private home directory and leaves no temp files", func(t *testing.T) {
+		t.Parallel()
+		home := filepath.Join(t.TempDir(), "xocode-home")
+		cfg := DefaultConfig(home)
+		if err := Save(cfg); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			dirInfo, err := os.Stat(home)
+			if err != nil {
+				t.Fatalf("stat home: %v", err)
+			}
+			if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+				t.Fatalf("home dir perm = %o, want 700", perm)
+			}
+			fileInfo, err := os.Stat(ConfigPath(home))
+			if err != nil {
+				t.Fatalf("stat config: %v", err)
+			}
+			if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("config file perm = %o, want 600", perm)
+			}
+		}
+		entries, err := os.ReadDir(home)
+		if err != nil {
+			t.Fatalf("readdir home: %v", err)
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".tmp") {
+				t.Fatalf("unexpected temp file left behind: %s", entry.Name())
+			}
+		}
+	})
 }

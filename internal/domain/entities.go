@@ -683,13 +683,6 @@ type Checkpoint struct {
 	CapturedAt         time.Time               `json:"capturedAt"`
 }
 
-type CheckpointRollbackRequest struct {
-	ScopeID      CheckpointScopeID `json:"scopeId"`
-	CheckpointID CheckpointID      `json:"checkpointId"`
-	RestoreFiles bool              `json:"restoreFiles"`
-	RequestedAt  time.Time         `json:"requestedAt"`
-}
-
 type SubagentOrigin string
 
 const (

@@ -14,7 +14,6 @@ import (
 const (
 	Medium = 60
 	Large  = 88
-	XLarge = 116
 
 	inset       = 4
 	headerLines = 3

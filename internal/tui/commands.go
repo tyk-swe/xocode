@@ -402,7 +402,16 @@ func (m Model) setEffort(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
 		return m.openEffort()
 	}
-	effort := strings.ToLower(strings.TrimSpace(args[0]))
+	raw := strings.ToLower(strings.TrimSpace(args[0]))
+	if raw == "" || raw == "default" {
+		return m.updateModelOptions("Reasoning effort: default", func(options map[string]any) {
+			applyEffortSlashOption(options, "default")
+		})
+	}
+	effort, err := domain.NormalizeEffort(raw)
+	if err != nil {
+		return m, m.setToast(toastError, err.Error())
+	}
 	return m.updateModelOptions("Reasoning effort: "+effort, func(options map[string]any) {
 		applyEffortSlashOption(options, effort)
 	})
@@ -486,13 +495,16 @@ func (m Model) setMode(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
 		return m.openMode()
 	}
-	arg := strings.ToLower(args[0])
+	arg := strings.ToLower(strings.TrimSpace(args[0]))
+	if arg == "build" {
+		return m.setInteraction(domain.InteractionModeDefault)
+	}
 	if interaction := domain.InteractionMode(arg); interaction == domain.InteractionModeDefault || interaction == domain.InteractionModePlan {
 		return m.setInteraction(interaction)
 	}
 	mode := normalizeRuntimeModeArg(arg)
 	if !domain.ValidRuntimeMode(mode) {
-		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, plan, default)", arg))
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, build, plan)", arg))
 	}
 	return m.setPermissions(mode)
 }

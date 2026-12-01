@@ -32,6 +32,7 @@ func colorOf(lines [][]Span, fragment string) color.Color {
 }
 
 func TestHighlightColorsTokensAndKeepsEveryLine(t *testing.T) {
+	t.Parallel()
 	p := Dark()
 	source := "package main\n\n/* first\n   second */\nfunc greet() string { return \"hi\" }\n"
 	lines := p.Highlight(source, "go")
@@ -51,6 +52,7 @@ func TestHighlightColorsTokensAndKeepsEveryLine(t *testing.T) {
 }
 
 func TestHighlightFallsBackToPlainText(t *testing.T) {
+	t.Parallel()
 	huge := strings.Repeat("func a() {}\n", highlightByteLimit/8)
 	for name, tc := range map[string]struct{ source, language string }{
 		"unknown language": {source: "func a() {}\r\nreturn", language: "no-such-language"},
@@ -68,6 +70,7 @@ func TestHighlightFallsBackToPlainText(t *testing.T) {
 }
 
 func TestWrapKeepsTextColorAndIndentWithinWidth(t *testing.T) {
+	t.Parallel()
 	p := Dark()
 	line := p.Highlight(`    name := "a very long string value 你好 that has to wrap"`, "go")[0]
 	rows := Wrap(line, 20)

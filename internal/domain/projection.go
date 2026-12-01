@@ -200,14 +200,27 @@ func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
 }
 
 func (p ThreadProjection) AwaitsDelegatedWork() bool {
-	return len(p.RunningSubagents()) > 0 || slices.ContainsFunc(p.Runs, func(run Run) bool {
+	return slices.ContainsFunc(p.Subagents, Subagent.IsRunning) || slices.ContainsFunc(p.Runs, func(run Run) bool {
 		pending := IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld
 		return pending && p.reportsTaskResult(run)
 	})
 }
 
-// BuildThreadShell derives a ThreadShell summary from a full ThreadProjection.
 func BuildThreadShell(p ThreadProjection) ThreadShell {
+	runningTasks := 0
+	runningNative := 0
+	for i := range p.Subagents {
+		sub := &p.Subagents[i]
+		if !sub.IsRunning() {
+			continue
+		}
+		if sub.IsRunningTask() {
+			runningTasks++
+		} else {
+			runningNative++
+		}
+	}
+
 	shell := ThreadShell{
 		ID:                     p.Thread.ID,
 		ProjectID:              p.Thread.ProjectID,
@@ -232,8 +245,8 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		ItemCount:              len(p.TurnItems),
 		CheckpointCount:        len(p.Checkpoints),
 		SubagentCount:          len(p.Subagents),
-		RunningTaskCount:       len(p.RunningTasks()),
-		RunningNativeCount:     len(p.RunningSubagents()) - len(p.RunningTasks()),
+		RunningTaskCount:       runningTasks,
+		RunningNativeCount:     runningNative,
 		CreatedAt:              p.Thread.CreatedAt,
 		UpdatedAt:              p.UpdatedAt,
 		ArchivedAt:             p.Thread.ArchivedAt,

@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,15 +50,33 @@ type AttachmentRemover interface {
 	Remove(ids ...string) error
 }
 
+func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
+	var ids []string
+	addAttachments := func(list []domain.ChatAttachment) {
+		for _, a := range list {
+			if domain.IsAttachmentID(a.ID) {
+				ids = append(ids, a.ID)
+			}
+		}
+	}
+	for _, m := range proj.Messages {
+		addAttachments(m.Attachments)
+	}
+	for _, it := range proj.TurnItems {
+		addAttachments(it.Attachments)
+	}
+	for _, h := range proj.ContextHandoffs {
+		addAttachments(h.Attachments)
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
 	if w.engine.attachments == nil {
 		return nil
 	}
-	content, err := json.Marshal(proj)
-	if err != nil {
-		return fmt.Errorf("orchestrator: encode deleted thread %s: %w", proj.Thread.ID, err)
-	}
-	for _, id := range domain.AttachmentIDs(string(content)) {
+	for _, id := range collectProjectionAttachmentIDs(proj) {
 		referenced, err := w.engine.store.Projections().ReferencedByLiveThread(ctx, id)
 		if err != nil {
 			return err
@@ -96,7 +113,9 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 		if _, err := os.Stat(dir); err != nil {
 			continue
 		}
-		_, _ = w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(eff.ThreadID))
+		if _, err := w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(eff.ThreadID)); err == nil {
+			break
+		}
 	}
 	return nil
 }

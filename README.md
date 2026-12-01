@@ -135,23 +135,23 @@ xocode project remove <id-or-path>
 
 ```text
 xocode thread start [prompt] [--project <id|path>] [--provider <id>] [--model <id>]
-                             [--effort <low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
+                             [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                              [--mode <runtime-mode>] [--interaction <default|plan>]
                              [--worktree] [--branch <name>] [--base <ref>]
                              [--title <title>] [--attach <path>]...
 xocode thread send <thread-id> [message] [--model <id>]
-                                         [--effort <low|medium|high|xhigh|max|ultra|ultrathink>]
-                                         [--fast] [--steer] [--queue]
+                                         [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>]
+                                         [--fast] [--steer | --queue]
                                          [--attach <path>]...
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
-xocode thread fork <thread-id> [--run <run-id>] [--checkpoint <cp-id>]
+xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
 xocode thread merge-back <fork-thread-id> [--run <run-id>]
 xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
 xocode thread stop <thread-id> [--reason <text>]
-xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel>]
-                                               [--option <index|label>] [--feedback <text>]
+xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel> | --option <index|label>]
+                                               [--feedback <text>]
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
 xocode thread delete <thread-id> [--force]
 xocode thread queue list <thread-id>
@@ -189,7 +189,7 @@ If the process running a workflow dies, the next xocode process to start while t
 ```text
 xocode provider list
 xocode provider status
-xocode provider models [provider-id] [--live]
+xocode provider models [provider-id] [--live=false]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
                                              [--env K=V ...]
@@ -197,6 +197,8 @@ xocode config show
 xocode doctor [--fix]
 xocode version
 ```
+
+`provider models` runs live model discovery by default, and `--live=false` shows the fallback catalog without querying provider CLIs. `doctor` checks Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs, and `--fix` repairs stale metadata and runs `VACUUM`.
 
 ## Interactive TUI Reference
 
@@ -262,7 +264,7 @@ xocode version
 | `/effort [level]` | Change reasoning effort |
 | `/speed [on\|off]`, `/fast` | Change speed |
 | `/permissions` | Change permissions |
-| `/mode [mode]` | Switch mode, or set `supervised`, `auto-edits`, `auto`, `full`, `plan`, or `default` |
+| `/mode [mode]` | Switch mode, or set `supervised`, `auto-edits`, `auto`, `full`, `plan`, `build`, or `default` |
 | `/plan` | Toggle Plan mode |
 | `/diff [checkpoint-id\|ordinal]` | View the diff |
 | `/undo [checkpoint-id\|ordinal]` | Undo the last turn, or roll back to a checkpoint |

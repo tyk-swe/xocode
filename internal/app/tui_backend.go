@@ -484,7 +484,7 @@ func (b *TUIBackend) DiscoverProviderModels(ctx context.Context) map[domain.Prov
 }
 
 func (b *TUIBackend) DefaultConfig() config.Config {
-	return b.app.DefaultConfig()
+	return b.app.Config()
 }
 
 func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {
@@ -494,17 +494,32 @@ func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.Project
 	if err != nil {
 		return nil, err
 	}
+	if len(runs) == 0 {
+		return []tui.WorkflowOverview{}, nil
+	}
+	pendingAsks, err := b.app.workflows.ListOpenAsks(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	asksByRun := make(map[domain.WorkflowRunID][]domain.WorkflowAsk, len(pendingAsks))
+	for _, ask := range pendingAsks {
+		asksByRun[ask.WorkflowRunID] = append(asksByRun[ask.WorkflowRunID], ask)
+	}
+	wfStore := b.app.store.Workflows()
 	overviews := make([]tui.WorkflowOverview, 0, len(runs))
 	for _, run := range runs {
-		detail, ok, err := b.app.workflows.GetRun(ctx, run.ID)
-		if err != nil || !ok {
-			overviews = append(overviews, tui.WorkflowOverview{Run: run})
+		steps, err := wfStore.ListSteps(ctx, run.ID)
+		if err != nil {
+			overviews = append(overviews, tui.WorkflowOverview{
+				Run:  run,
+				Asks: asksByRun[run.ID],
+			})
 			continue
 		}
 		overviews = append(overviews, tui.WorkflowOverview{
-			Run:   detail.Run,
-			Steps: detail.Steps,
-			Asks:  detail.Asks,
+			Run:   run,
+			Steps: steps,
+			Asks:  asksByRun[run.ID],
 		})
 	}
 	return overviews, nil
@@ -605,9 +620,8 @@ func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
 		ThreadID: live.ThreadID,
 	}
 	if live.Projection != nil {
-		cp := orchestrator.CloneProjection(*live.Projection)
-		shell := domain.BuildThreadShell(cp)
-		ev.Projection = &cp
+		shell := domain.BuildThreadShell(*live.Projection)
+		ev.Projection = live.Projection
 		ev.Shell = &shell
 	}
 	return ev

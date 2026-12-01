@@ -19,13 +19,10 @@ import (
 )
 
 const (
-	// maxLineBytes caps a single NDJSON line from the ACP agent at 32 MiB.
-	maxLineBytes = 32 * 1024 * 1024
-	// maxStderrTailBytes retains the last 32 KiB of stderr for crash diagnostics.
+	maxLineBytes       = 32 * 1024 * 1024
 	maxStderrTailBytes = 32 * 1024
 )
 
-// ProcessExitedError indicates the ACP agent subprocess terminated.
 type ProcessExitedError struct {
 	ExitCode int
 	Signal   string
@@ -52,7 +49,6 @@ func (e *ProcessExitedError) Error() string {
 
 func (e *ProcessExitedError) Unwrap() error { return e.Cause }
 
-// ProtocolParseError indicates a malformed non-JSON line on stdout.
 type ProtocolParseError struct {
 	Line  string
 	Cause error
@@ -64,16 +60,12 @@ func (e *ProtocolParseError) Error() string {
 
 func (e *ProtocolParseError) Unwrap() error { return e.Cause }
 
-// RequestHandler handles an incoming agent -> client JSON-RPC request.
 type RequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
 
-// NotificationHandler handles an incoming agent -> client JSON-RPC notification.
 type NotificationHandler func(method string, params json.RawMessage)
 
-// TerminationHandler is invoked once when the transport terminates (EOF, parse error, process exit).
 type TerminationHandler func(err error)
 
-// ProcessSpec configures how an ACP subprocess is launched.
 type ProcessSpec struct {
 	Command string
 	Args    []string
@@ -81,7 +73,6 @@ type ProcessSpec struct {
 	Env     map[string]string
 }
 
-// Transport is a strict full-duplex NDJSON JSON-RPC 2.0 client/server transport.
 type Transport struct {
 	in  io.ReadCloser
 	out io.WriteCloser
@@ -98,11 +89,15 @@ type Transport struct {
 	onNotification NotificationHandler
 	onTermination  TerminationHandler
 
-	// Optional subprocess handle when created via SpawnTransport.
 	cmd        *exec.Cmd
-	stderrTail *stderrRing
+	waitFn     func() error
+	waitOnce   sync.Once
+	stderrTail *provider.StderrRing
 	waitDone   chan struct{}
 	waitErr    error
+	readDone   chan struct{}
+	started    atomic.Bool
+	closed     atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -119,21 +114,19 @@ type rpcResult struct {
 	err    error
 }
 
-// NewTransport constructs a Transport over raw reader/writer streams (useful for tests or custom pipes).
 func NewTransport(in io.ReadCloser, out io.WriteCloser) *Transport {
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Transport{
-		in:      in,
-		out:     out,
-		pending: make(map[string]chan rpcResult),
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+	return &Transport{
+		in:       in,
+		out:      out,
+		pending:  make(map[string]chan rpcResult),
+		readDone: make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
 	}
-	return t
 }
 
-// SpawnTransport starts an ACP agent subprocess over stdio and returns a started Transport.
 func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	if strings.TrimSpace(spec.Command) == "" {
 		return nil, errors.New("acp command must not be empty")
@@ -154,10 +147,11 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("acp stdout pipe: %w", err)
 	}
-	stderrRing := newStderrRing(maxStderrTailBytes)
+	stderrRing := provider.NewStderrRing(maxStderrTailBytes)
 	cmd.Stderr = stderrRing
 
-	if err := cmd.Start(); err != nil {
+	waitFn, err := provider.StartTerminatedWithParent(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return nil, fmt.Errorf("spawn acp process %q: %w", spec.Command, err)
@@ -165,15 +159,10 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 
 	t := NewTransport(stdout, stdin)
 	t.cmd = cmd
+	t.waitFn = waitFn
 	t.stderrTail = stderrRing
 	t.waitDone = make(chan struct{})
 
-	go func() {
-		t.waitErr = cmd.Wait()
-		close(t.waitDone)
-	}()
-
-	// If caller context cancels before Start/Close, tear down cleanly.
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
 			select {
@@ -208,8 +197,6 @@ func buildProcessEnv(overrides map[string]string) []string {
 	return out
 }
 
-// SetHandlers registers incoming request, notification, and termination handlers.
-// Must be called before Start().
 func (t *Transport) SetHandlers(onReq RequestHandler, onNotif NotificationHandler, onTerm TerminationHandler) {
 	t.handlerMu.Lock()
 	t.onRequest = onReq
@@ -218,25 +205,32 @@ func (t *Transport) SetHandlers(onReq RequestHandler, onNotif NotificationHandle
 	t.handlerMu.Unlock()
 }
 
-// Start begins reading NDJSON JSON-RPC frames from the input stream.
 func (t *Transport) Start() {
+	t.started.Store(true)
 	t.wg.Add(1)
 	go t.readLoop()
 }
 
-// Done returns a channel closed when the transport has terminated.
 func (t *Transport) Done() <-chan struct{} {
 	return t.done
 }
 
-// TerminationError returns the error that terminated the transport, if any.
 func (t *Transport) TerminationError() error {
 	t.termMu.RLock()
 	defer t.termMu.RUnlock()
 	return t.termErr
 }
 
-// Call sends a JSON-RPC 2.0 request and waits for its response.
+func (t *Transport) waitProcess() {
+	if t.waitFn == nil {
+		return
+	}
+	t.waitOnce.Do(func() {
+		t.waitErr = t.waitFn()
+		close(t.waitDone)
+	})
+}
+
 func (t *Transport) Call(ctx context.Context, method string, params any, out any) error {
 	if err := t.TerminationError(); err != nil {
 		return err
@@ -298,7 +292,6 @@ func (t *Transport) Call(ctx context.Context, method string, params any, out any
 	}
 }
 
-// Notify sends a JSON-RPC 2.0 notification (no id, no response expected).
 func (t *Transport) Notify(ctx context.Context, method string, params any) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -369,10 +362,11 @@ func (t *Transport) removePending(key string) {
 
 func (t *Transport) readLoop() {
 	defer t.wg.Done()
+	defer close(t.readDone)
 	reader := bufio.NewReaderSize(t.in, 64*1024)
 
 	for {
-		line, err := readBoundedLine(reader, maxLineBytes)
+		line, err := provider.ReadBoundedLine(reader, maxLineBytes)
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
@@ -383,28 +377,34 @@ func (t *Transport) readLoop() {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				t.terminate(t.classifyProcessExit(nil))
+			if t.closed.Load() {
+				go t.waitProcess()
+				t.terminate(provider.ErrSessionStopped)
 				return
 			}
-			t.terminate(t.classifyProcessExit(err))
+			if !errors.Is(err, io.EOF) {
+				t.terminate(err)
+				if t.cmd != nil {
+					_ = t.out.Close()
+					go t.waitProcess()
+					if !provider.WaitClosed(t.waitDone, 200*time.Millisecond) {
+						provider.TerminateProcessGroup(t.cmd, t.waitDone)
+					}
+				}
+				return
+			}
+			if t.cmd != nil {
+				go t.waitProcess()
+				if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
+					_ = t.out.Close()
+					if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
+						provider.TerminateProcessGroup(t.cmd, t.waitDone)
+					}
+				}
+			}
+			t.terminate(t.classifyProcessExit(nil))
 			return
 		}
-	}
-}
-
-func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
-	var buf []byte
-	for {
-		frag, err := r.ReadSlice('\n')
-		buf = append(buf, frag...)
-		if len(buf) > limit {
-			return nil, fmt.Errorf("acp frame exceeded maximum line size (%d bytes)", limit)
-		}
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-		return buf, err
 	}
 }
 
@@ -414,7 +414,6 @@ func (t *Transport) handleLine(line []byte) error {
 		return &ProtocolParseError{Line: truncateString(string(line), 256), Cause: err}
 	}
 
-	// Response to one of our outgoing requests.
 	if msg.Method == "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
 		key := canonicalIDKey(msg.ID)
 		t.pendingMu.Lock()
@@ -433,7 +432,6 @@ func (t *Transport) handleLine(line []byte) error {
 		return nil
 	}
 
-	// Incoming notification (method present, no id).
 	if msg.Method != "" && (len(msg.ID) == 0 || string(msg.ID) == "null") {
 		t.handlerMu.RLock()
 		fn := t.onNotification
@@ -444,14 +442,11 @@ func (t *Transport) handleLine(line []byte) error {
 		return nil
 	}
 
-	// Incoming server-to-client request (method present + id present).
 	if msg.Method != "" && len(msg.ID) > 0 {
 		idCopy := append(json.RawMessage(nil), msg.ID...)
 		paramsCopy := append(json.RawMessage(nil), msg.Params...)
 		method := msg.Method
 
-		// Handle in a separate goroutine so interactive requests (like permission prompts)
-		// never deadlock the read loop or block session/update / session/cancel.
 		t.wg.Add(1)
 		go func() {
 			defer t.wg.Done()
@@ -482,11 +477,7 @@ func (t *Transport) classifyProcessExit(readErr error) error {
 		return &ProcessExitedError{Cause: io.EOF}
 	}
 
-	// Give cmd.Wait a short moment to observe the exit status if stdout closed first.
-	select {
-	case <-t.waitDone:
-	case <-time.After(2 * time.Second):
-	}
+	provider.WaitClosed(t.waitDone, 250*time.Millisecond)
 
 	stderr := ""
 	if t.stderrTail != nil {
@@ -500,13 +491,12 @@ func (t *Transport) classifyProcessExit(readErr error) error {
 		}
 		var exitErr *exec.ExitError
 		if errors.As(t.waitErr, &exitErr) {
-			pe := &ProcessExitedError{
+			return &ProcessExitedError{
 				ExitCode: exitErr.ExitCode(),
-				Signal:   exitSignal(exitErr),
+				Signal:   provider.ExitSignal(exitErr),
 				Stderr:   stderr,
 				Cause:    t.waitErr,
 			}
-			return pe
 		}
 		return &ProcessExitedError{Stderr: stderr, Cause: t.waitErr}
 	default:
@@ -545,22 +535,37 @@ func (t *Transport) terminate(err error) {
 	})
 }
 
-// Close closes the transport and terminates any spawned subprocess cleanly.
 func (t *Transport) Close() error {
+	t.closed.Store(true)
 	t.cancel()
 	_ = t.out.Close()
 
 	if t.cmd != nil && t.cmd.Process != nil {
-		select {
-		case <-t.waitDone:
-		case <-time.After(250 * time.Millisecond):
-			terminateProcessGroup(t.cmd, t.waitDone)
+		if !t.started.Load() {
+			go t.waitProcess()
+		} else {
+			select {
+			case <-t.readDone:
+				go t.waitProcess()
+			default:
+			}
 		}
+		if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
+			provider.TerminateProcessGroup(t.cmd, t.waitDone)
+			select {
+			case <-t.readDone:
+				go t.waitProcess()
+				provider.WaitClosed(t.waitDone, 500*time.Millisecond)
+			default:
+			}
+		}
+	} else {
+		_ = t.in.Close()
 	}
 
-	_ = t.in.Close()
-	t.terminate(t.classifyProcessExit(nil))
+	t.terminate(provider.ErrSessionStopped)
 	t.wg.Wait()
+	t.waitProcess()
 	return nil
 }
 
@@ -587,31 +592,4 @@ func truncateString(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
-}
-
-// stderrRing retains the trailing N bytes of stderr output thread-safely.
-type stderrRing struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func newStderrRing(max int) *stderrRing {
-	return &stderrRing{max: max}
-}
-
-func (r *stderrRing) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.buf = append(r.buf, p...)
-	if len(r.buf) > r.max {
-		r.buf = append([]byte(nil), r.buf[len(r.buf)-r.max:]...)
-	}
-	return len(p), nil
-}
-
-func (r *stderrRing) String() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return string(r.buf)
 }

@@ -467,7 +467,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	}
 
 	merged := provider.MergeModelCatalog(discovered, nil, a.cfg.Models)
-	defModel := NormalizeModel(a.cfg.DefaultModel)
+	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
 	if defModel == "" {
 		defModel = provider.ResolveDefaultModel(merged, defaultSlug)
 	}

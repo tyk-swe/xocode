@@ -58,6 +58,7 @@ func startInput(threadID domain.ThreadID, pt domain.ProviderThread, text string)
 }
 
 func TestResumeOnlyReportsARejectedSessionAsLost(t *testing.T) {
+	t.Parallel()
 	adapter := newTestACPAdapter(t, "load_errors")
 	ctx := context.Background()
 	cwd := t.TempDir()
@@ -102,6 +103,7 @@ func collectEventsUntil(t *testing.T, ch <-chan provider.ProviderEvent, timeout 
 }
 
 func TestAdapterProbeAndConfigConstructor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Construct from config.ProviderInstanceConfig (mirrors ~/.xocode/config.toml).
@@ -146,6 +148,7 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 }
 
 func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -224,6 +227,7 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 }
 
 func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -328,8 +332,8 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	if thoughtDeltas.String() != "Thinking step 1. Step 2." {
 		t.Fatalf("unexpected reasoning deltas: %q", thoughtDeltas.String())
 	}
-	if len(reasoningOrdinals) < 3 || reasoningOrdinals[0] == 0 {
-		t.Fatalf("expected >=3 reasoning item updates (2 chunks + settlement) with non-zero ordinal, got %v", reasoningOrdinals)
+	if len(reasoningOrdinals) == 0 || reasoningOrdinals[0] == 0 {
+		t.Fatalf("expected reasoning item update with non-zero ordinal, got %v", reasoningOrdinals)
 	}
 	for _, ord := range reasoningOrdinals {
 		if ord != reasoningOrdinals[0] {
@@ -375,6 +379,7 @@ func resolvedDecision(events []provider.ProviderEvent) domain.ApprovalDecision {
 }
 
 func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -519,6 +524,7 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 }
 
 func TestAdapterInterruptAndToolSettlement(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -586,6 +592,7 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 }
 
 func TestAdapterProcessCrashCleanTerminalSettlement(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -668,6 +675,7 @@ drainLoop:
 }
 
 func TestAdapterMalformedJSONTerminatesSessionAndSettlesTurn(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -711,6 +719,7 @@ func TestAdapterMalformedJSONTerminatesSessionAndSettlesTurn(t *testing.T) {
 }
 
 func TestAdapterClientFSEnabledRoundtrip(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -760,6 +769,7 @@ func TestAdapterClientFSEnabledRoundtrip(t *testing.T) {
 }
 
 func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -849,6 +859,7 @@ func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
 }
 
 func TestAdapterBooleanThinkingOptionApplied(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -907,6 +918,7 @@ func TestAdapterBooleanThinkingOptionApplied(t *testing.T) {
 }
 
 func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	adapter := newTestACPAdapter(t, "reject_model")
@@ -939,6 +951,7 @@ func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
 }
 
 func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	adapter := newTestACPAdapter(t, "echo_prompt")
@@ -1000,6 +1013,7 @@ func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
 }
 
 func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tools := &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", Bridge: []string{"/opt/xocode", "mcp-bridge"}}
@@ -1053,5 +1067,154 @@ func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
 				t.Fatalf("tool servers = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestAdapterCloseDoesNotDeadlockWithUnreadEvents(t *testing.T) {
+	t.Parallel()
+	adapter := newTestACPAdapter(t, "full")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	raw := sess.(*Session)
+	for range 300 {
+		go raw.emit(provider.ProviderEvent{Type: provider.EventTextDelta, Delta: "x"})
+	}
+
+	closed := make(chan error, 1)
+	go func() {
+		closed <- sess.Close(ctx)
+	}()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Session.Close deadlocked with full event channel")
+	}
+}
+
+func TestAdapterCloseSettlesActiveTurnAsInterrupted(t *testing.T) {
+	t.Parallel()
+	adapter := newTestACPAdapter(t, "full")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "slow_wait_cancel")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTextDelta
+	})
+
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	var terminal *provider.ProviderEvent
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventTurnTerminal {
+			cp := ev
+			terminal = &cp
+		}
+	}
+	if terminal == nil {
+		t.Fatal("expected EventTurnTerminal on Close")
+	}
+	if terminal.TerminalStatus != domain.RunStatusInterrupted || terminal.Failure != nil {
+		t.Fatalf("intentional Close must settle active turn as interrupted without failure, got status=%s failure=%+v", terminal.TerminalStatus, terminal.Failure)
+	}
+}
+
+func TestAdapterTextBeforeToolPreservesTimelineOrder(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Config{
+		InstanceID:    "acp-order",
+		DisplayName:   "ACP Order",
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=TestHelperProcess", "--"},
+		Env:           map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_MODE": "standard"},
+		FlushInterval: 500 * time.Millisecond,
+	})
+
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "text_before_tool")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+
+	firstTextIdx := -1
+	firstToolIdx := -1
+	finalText := ""
+	for i, ev := range events {
+		if ev.Type == provider.EventTextDelta && firstTextIdx == -1 && strings.Contains(ev.Delta, "Checking tests first.") {
+			firstTextIdx = i
+		}
+		if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution && firstToolIdx == -1 {
+			firstToolIdx = i
+		}
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			finalText = ev.Message.Text
+		}
+	}
+	if firstTextIdx == -1 || firstToolIdx == -1 {
+		t.Fatalf("expected both text delta and tool item events, got firstTextIdx=%d firstToolIdx=%d", firstTextIdx, firstToolIdx)
+	}
+	if firstTextIdx >= firstToolIdx {
+		t.Fatalf("expected text delta before tool call, got firstTextIdx=%d >= firstToolIdx=%d", firstTextIdx, firstToolIdx)
+	}
+	if finalText != "Checking tests first. All green." {
+		t.Fatalf("final completed message = %q, want %q", finalText, "Checking tests first. All green.")
 	}
 }

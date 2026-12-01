@@ -29,7 +29,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
-// Option customizes opening an embedded xocode App runtime.
 type Option func(*openConfig)
 
 type openConfig struct {
@@ -39,20 +38,17 @@ type openConfig struct {
 	disableCheckpoints bool
 	workerCount        int
 	workerPollInterval time.Duration
-	maxHandoffChars    int
 	clock              func() time.Time
 	sharedRead         bool
 	relayClaimTimeout  time.Duration
 }
 
-// WithHomeDir overrides the xocode home directory (taking precedence over XOCODE_HOME and ~/.xocode).
 func WithHomeDir(dir string) Option {
 	return func(c *openConfig) {
 		c.homeDir = strings.TrimSpace(dir)
 	}
 }
 
-// WithConfig provides a pre-loaded config.Config instead of reading config.toml from disk.
 func WithConfig(cfg config.Config) Option {
 	return func(c *openConfig) {
 		cp := cfg
@@ -60,7 +56,6 @@ func WithConfig(cfg config.Config) Option {
 	}
 }
 
-// WithExtraAdapters registers additional or override ProviderAdapters (e.g., mock.Adapter in tests).
 func WithExtraAdapters(adapters ...provider.ProviderAdapter) Option {
 	return func(c *openConfig) {
 		for _, a := range adapters {
@@ -71,35 +66,24 @@ func WithExtraAdapters(adapters ...provider.ProviderAdapter) Option {
 	}
 }
 
-// WithDisableCheckpoints disables automatic hidden-ref Git checkpoint capture in the engine.
 func WithDisableCheckpoints(disable bool) Option {
 	return func(c *openConfig) {
 		c.disableCheckpoints = disable
 	}
 }
 
-// WithWorkerCount configures the number of concurrent outbox EffectWorker goroutines.
 func WithWorkerCount(n int) Option {
 	return func(c *openConfig) {
 		c.workerCount = n
 	}
 }
 
-// WithWorkerPollInterval configures the outbox EffectWorker polling interval.
 func WithWorkerPollInterval(d time.Duration) Option {
 	return func(c *openConfig) {
 		c.workerPollInterval = d
 	}
 }
 
-// WithMaxHandoffChars configures the maximum character budget for portable context handoffs.
-func WithMaxHandoffChars(n int) Option {
-	return func(c *openConfig) {
-		c.maxHandoffChars = n
-	}
-}
-
-// WithClock overrides the clock used by the orchestrator engine and workflow runner.
 func WithClock(clock func() time.Time) Option {
 	return func(c *openConfig) {
 		c.clock = clock
@@ -245,7 +229,6 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		WorkerCount:        oc.workerCount,
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: disableCP,
-		MaxHandoffChars:    oc.maxHandoffChars,
 		Clock:              oc.clock,
 		Attachments:        attachments,
 		Tools:              tools,
@@ -333,31 +316,20 @@ func (a *App) Close(ctx context.Context) error {
 	return a.closeErr
 }
 
-// Config returns a copy of the effective configuration loaded by App.
 func (a *App) Config() config.Config { return cloneConfig(a.cfg) }
 
-// DefaultConfig returns a copy of the effective configuration loaded by App.
-func (a *App) DefaultConfig() config.Config { return cloneConfig(a.cfg) }
-
-// Store returns the backing SQLite store.
 func (a *App) Store() *store.Store { return a.store }
 
-// Checkpoints returns the hidden-ref Git checkpoint store.
 func (a *App) Checkpoints() *checkpoint.Store { return a.checkpoints }
 
-// Registry returns the configured provider adapter registry.
 func (a *App) Registry() *provider.Registry { return a.registry }
 
-// Engine returns the embedded Orchestrator V2 engine.
 func (a *App) Engine() *orchestrator.Engine { return a.engine }
 
-// Workflows returns the durable workflow runner.
 func (a *App) Workflows() *workflow.Runner { return a.workflows }
 
-// RecoverySummary returns the crash/exit recovery summary recorded during boot.
 func (a *App) RecoverySummary() orchestrator.RecoverySummary { return a.recovery }
 
-// TUIBackend returns a tui.Backend bridged to this App runtime.
 func (a *App) TUIBackend() tui.Backend {
 	return NewTUIBackend(a)
 }
@@ -474,30 +446,47 @@ func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
 	return results
 }
 
-func (a *App) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+type DiscoveredProviderModels struct {
+	Probe  provider.ProbeResult
+	Source string
+}
+
+func (a *App) DiscoverAllProviderModels(ctx context.Context) []DiscoveredProviderModels {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	adapters := a.registry.List()
-	results := make([]provider.ProbeResult, len(adapters))
+	results := make([]DiscoveredProviderModels, len(adapters))
 	var wg sync.WaitGroup
 	for i, adapter := range adapters {
 		wg.Add(1)
 		go func(idx int, ad provider.ProviderAdapter) {
 			defer wg.Done()
-			res, _ := a.discoverAdapterModels(ctx, ad)
-			results[idx] = res
+			res, source := a.discoverAdapterModels(ctx, ad)
+			results[idx] = DiscoveredProviderModels{Probe: res, Source: source}
 		}(i, adapter)
 	}
 	wg.Wait()
 
-	out := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(results))
+	out := make([]DiscoveredProviderModels, len(results))
 	a.probeCacheMu.Lock()
-	for _, res := range results {
-		a.probeCache[res.InstanceID] = cloneProbeResult(res)
-		out[res.InstanceID] = cloneProbeResult(res)
+	for i, entry := range results {
+		a.probeCache[entry.Probe.InstanceID] = cloneProbeResult(entry.Probe)
+		out[i] = DiscoveredProviderModels{
+			Probe:  cloneProbeResult(entry.Probe),
+			Source: entry.Source,
+		}
 	}
 	a.probeCacheMu.Unlock()
+	return out
+}
+
+func (a *App) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+	discovered := a.DiscoverAllProviderModels(ctx)
+	out := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(discovered))
+	for _, entry := range discovered {
+		out[entry.Probe.InstanceID] = entry.Probe
+	}
 	return out
 }
 
@@ -742,10 +731,10 @@ func resolveModelSelection(
 	}
 
 	if model == "" {
-		if pcfg, ok := cfg.Providers[instID]; ok && pcfg.DefaultModel != "" {
-			model = pcfg.DefaultModel
-		} else if instID == cfg.Defaults.Provider && cfg.Defaults.Model != "" {
+		if instID == cfg.Defaults.Provider && cfg.Defaults.Model != "" {
 			model = cfg.Defaults.Model
+		} else if pcfg, ok := cfg.Providers[instID]; ok && pcfg.DefaultModel != "" {
+			model = pcfg.DefaultModel
 		}
 	}
 

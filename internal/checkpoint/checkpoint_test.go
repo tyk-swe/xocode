@@ -69,6 +69,7 @@ func readTestFile(t *testing.T, path string) string {
 }
 
 func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -205,6 +206,7 @@ func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T)
 }
 
 func TestNonGitDirectoryReturnsErrNotGitRepo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	nonGit := t.TempDir()
 	store := NewStore()
@@ -233,6 +235,7 @@ func TestNonGitDirectoryReturnsErrNotGitRepo(t *testing.T) {
 }
 
 func TestUnbornRepoCaptureDiffAndRestore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	runTestGit(t, dir, "init", "-b", "main")
@@ -242,6 +245,13 @@ func TestUnbornRepoCaptureDiffAndRestore(t *testing.T) {
 	branch, err := CurrentBranch(ctx, dir)
 	if err != nil || branch != "main" {
 		t.Fatalf("CurrentBranch on unborn repo = (%q, %v), want (\"main\", nil)", branch, err)
+	}
+	unbornStatus, err := InspectWorkspaceGit(ctx, dir)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit on unborn repo: %v", err)
+	}
+	if unbornStatus.Branch != "main" || unbornStatus.DetachedHEAD {
+		t.Fatalf("unexpected unborn workspace status: %+v", unbornStatus)
 	}
 
 	writeTestFile(t, filepath.Join(dir, "draft.txt"), "v1\n")
@@ -289,6 +299,7 @@ func TestUnbornRepoCaptureDiffAndRestore(t *testing.T) {
 }
 
 func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -430,6 +441,7 @@ func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
 }
 
 func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -538,6 +550,7 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 }
 
 func TestSymlinkedWorkspaceCanonicalization(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -593,6 +606,7 @@ func TestSymlinkedWorkspaceCanonicalization(t *testing.T) {
 }
 
 func TestCaptureBoundedTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 
@@ -625,6 +639,7 @@ func TestCaptureBoundedTimeout(t *testing.T) {
 }
 
 func TestCheckRestoreIsolation(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	wtA := filepath.Join(base, "wt-a")
 	wtB := filepath.Join(base, "wt-b")
@@ -816,6 +831,7 @@ func TestCheckRestoreIsolation(t *testing.T) {
 }
 
 func TestWorktreeLifecycleAndCheckpointsInsideWorktree(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	wtBase := t.TempDir()
@@ -933,6 +949,7 @@ func TestWorktreeLifecycleAndCheckpointsInsideWorktree(t *testing.T) {
 }
 
 func TestConcurrentCapturesRaceSafety(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -973,6 +990,7 @@ func TestConcurrentCapturesRaceSafety(t *testing.T) {
 }
 
 func TestRefValidation(t *testing.T) {
+	t.Parallel()
 	badThreadIDs := []string{"", "-flag", ".dot", "dot.", "a..b", "a/b", "a\\b", "a b", "foo.lock", "a@{0}", "a:b"}
 	for _, id := range badThreadIDs {
 		if _, err := RefName(id, 0); !errors.Is(err, ErrInvalidThreadID) {
@@ -992,6 +1010,7 @@ func TestRefValidation(t *testing.T) {
 }
 
 func TestRestoreDeletedTrackedFileAndExcludePaths(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 	store := NewStore()
@@ -1027,6 +1046,7 @@ func TestRestoreDeletedTrackedFileAndExcludePaths(t *testing.T) {
 }
 
 func TestCreateWorktreeExistingBranchAndSymlinkRepo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := initTestRepo(t)
 
@@ -1053,6 +1073,7 @@ func TestCreateWorktreeExistingBranchAndSymlinkRepo(t *testing.T) {
 }
 
 func TestWorkspaceGitInspectAndFourModeDiffs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Create a bare origin remote and local clone so origin/HEAD, upstream, ahead, and behind are real.
@@ -1249,5 +1270,43 @@ func TestWorkspaceGitInspectAndFourModeDiffs(t *testing.T) {
 	}
 	if !wtStatus.IsWorktree || !wtStatus.DetachedHEAD || wtStatus.Branch != "" {
 		t.Fatalf("expected linked detached worktree status, got %+v", wtStatus)
+	}
+}
+
+func TestListAllCheckpointRefsIgnoresInheritedGitEnv(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	if _, err := store.CaptureBaseline(ctx, repo, "thr_alpha"); err != nil {
+		t.Fatalf("CaptureBaseline alpha: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "alpha.txt"), "one\n")
+	if _, err := store.CaptureTurn(ctx, repo, "thr_alpha", 1); err != nil {
+		t.Fatalf("CaptureTurn alpha: %v", err)
+	}
+	if _, err := store.CaptureBaseline(ctx, repo, "thr_beta"); err != nil {
+		t.Fatalf("CaptureBaseline beta: %v", err)
+	}
+
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "bogus.git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "bogus.index"))
+
+	refs, err := store.ListAllCheckpointRefs(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListAllCheckpointRefs: %v", err)
+	}
+	want := []string{
+		"refs/xocode/checkpoints/thr_alpha/0",
+		"refs/xocode/checkpoints/thr_alpha/1",
+		"refs/xocode/checkpoints/thr_beta/0",
+	}
+	if len(refs) != len(want) {
+		t.Fatalf("ListAllCheckpointRefs returned %v, want %v", refs, want)
+	}
+	for i := range want {
+		if refs[i] != want[i] {
+			t.Fatalf("refs[%d] = %q, want %q (all=%v)", i, refs[i], want[i], refs)
+		}
 	}
 }

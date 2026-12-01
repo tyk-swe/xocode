@@ -42,11 +42,8 @@ func (CommandPolicy) DecideQueuedRunCancel(
 	cmd domain.QueuedRunCancelCommand,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
-	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
+	if err := queueableThread(proj); err != nil {
+		return CommandDecision{}, err
 	}
 
 	next := CloneProjection(proj)
@@ -111,11 +108,8 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	cmd domain.QueuedRunEditCommand,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
-	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
+	if err := queueableThread(proj); err != nil {
+		return CommandDecision{}, err
 	}
 	if strings.TrimSpace(cmd.Text) == "" && len(cmd.Attachments) == 0 {
 		return CommandDecision{}, &PolicyError{
@@ -227,11 +221,8 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	caps domain.ProviderCapabilities,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
-	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
+	if err := queueableThread(proj); err != nil {
+		return CommandDecision{}, err
 	}
 
 	next := CloneProjection(proj)

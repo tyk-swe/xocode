@@ -20,6 +20,7 @@ const (
 type managedSession struct {
 	handle     provider.SessionHandle
 	instanceID domain.ProviderInstanceID
+	model      string
 	policy     provider.RuntimePolicy
 	refThreads map[domain.ThreadID]struct{}
 	tools      map[domain.ThreadID]provider.ToolServer
@@ -47,7 +48,6 @@ func newSessionManager(engine *Engine) *SessionManager {
 	}
 }
 
-// GetByThread returns the active live SessionHandle bound to threadID, if any.
 func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.SessionHandle, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -58,22 +58,15 @@ func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.Session
 	return ms.handle, true
 }
 
-// GetBySession returns the active live SessionHandle for sessionID, if any.
-func (m *SessionManager) GetBySession(sessionID domain.ProviderSessionID) (provider.SessionHandle, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	ms, ok := m.bySession[sessionID]
-	if !ok || ms == nil || ms.closed {
-		return nil, false
-	}
-	return ms.handle, true
-}
-
-func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provider.RuntimePolicy) bool {
+func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provider.RuntimePolicy, model string) bool {
 	if ms.closed || ms.instanceID != adapter.InstanceID() || ms.policy.Cwd != policy.Cwd {
 		return false
 	}
-	return adapter.Capabilities().Sessions.SupportsRuntimeModeSwitchInSession ||
+	caps := adapter.Capabilities().Sessions
+	if !caps.SupportsModelSwitchInSession && model != "" && ms.model != "" && ms.model != model {
+		return false
+	}
+	return caps.SupportsRuntimeModeSwitchInSession ||
 		(ms.policy.RuntimeMode == policy.RuntimeMode && ms.policy.InteractionMode == policy.InteractionMode)
 }
 
@@ -81,11 +74,12 @@ func (m *SessionManager) ShareSession(
 	sourceThreadID, threadID domain.ThreadID,
 	adapter provider.ProviderAdapter,
 	policy provider.RuntimePolicy,
+	model string,
 ) (provider.SessionHandle, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ms := m.byThread[sourceThreadID]
-	if m.closed || ms == nil || !ms.serves(adapter, policy) {
+	if m.closed || ms == nil || !ms.serves(adapter, policy, model) {
 		return nil, false
 	}
 	if prev, had := m.byThread[threadID]; had && prev != ms {
@@ -96,8 +90,6 @@ func (m *SessionManager) ShareSession(
 	return ms.handle, true
 }
 
-// EnsureSession returns a reusable live SessionHandle for threadID matching instanceID and cwd,
-// or opens a new session via the adapter and starts its normalized event pump.
 func (m *SessionManager) EnsureSession(
 	ctx context.Context,
 	threadID domain.ThreadID,
@@ -110,14 +102,13 @@ func (m *SessionManager) EnsureSession(
 		return nil, false, ErrEngineClosed
 	}
 	existing := m.byThread[threadID]
-	if existing != nil && existing.serves(adapter, input.RuntimePolicy) {
+	if existing != nil && existing.serves(adapter, input.RuntimePolicy, input.ModelSelection.Model) {
 		h := existing.handle
 		m.mu.RUnlock()
 		return h, false, nil
 	}
 	m.mu.RUnlock()
 
-	// Detach stale session bound to this thread before opening a new one.
 	if existing != nil {
 		_ = m.DetachThread(ctx, threadID)
 	}
@@ -134,6 +125,7 @@ func (m *SessionManager) EnsureSession(
 	ms := &managedSession{
 		handle:     handle,
 		instanceID: adapter.InstanceID(),
+		model:      input.ModelSelection.Model,
 		policy:     input.RuntimePolicy,
 		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
 		tools:      map[domain.ThreadID]provider.ToolServer{},
