@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -21,25 +22,25 @@ const (
 	connectRetryInterval = 10 * time.Millisecond
 )
 
-// dbExecutor abstracts *sql.DB and *sql.Tx so all sub-stores work seamlessly inside or outside transactions.
 type dbExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// Store is the root SQLite persistence handle for xocode.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
 type Store struct {
 	db   *sql.DB
 	path string
 }
 
-// Tx wraps an active SQLite transaction and provides transactional access to all sub-stores.
 type Tx struct {
 	tx *sql.Tx
 }
 
-// Open opens (or creates) a SQLite database at dbPath in WAL mode and runs all migrations.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("store: dbPath must not be empty")
@@ -60,8 +61,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: open sqlite %s: %w", dbPath, err)
 	}
 
-	// SQLite handles concurrent readers well in WAL mode, while a single Go connection
-	// eliminates intra-process SQLITE_BUSY writer races in our embedded single-process engine.
+	// Single connection eliminates intra-process SQLITE_BUSY writer races in this embedded engine.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -115,7 +115,6 @@ func dataSourceName(dbPath string) (string, error) {
 	return uri.String(), nil
 }
 
-// Close closes the underlying SQLite connection.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
@@ -123,14 +122,9 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// Path returns the filesystem path of the SQLite database.
 func (s *Store) Path() string { return s.path }
+func (s *Store) DB() *sql.DB  { return s.db }
 
-// DB exposes the underlying *sql.DB for diagnostics (e.g., doctor integrity checks).
-func (s *Store) DB() *sql.DB { return s.db }
-
-// WithTx executes fn inside an atomic SQLite transaction.
-// If fn returns an error or panics, the transaction is rolled back.
 func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -142,7 +136,6 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 			_ = sqlTx.Rollback()
 		}
 	}()
-
 	if err := fn(&Tx{tx: sqlTx}); err != nil {
 		return err
 	}
@@ -162,7 +155,6 @@ func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
 	return fn(&Tx{tx: sqlTx})
 }
 
-// Sub-store accessors on *Store (non-transactional / auto-commit).
 func (s *Store) Events() *EventStore            { return &EventStore{exec: s.db} }
 func (s *Store) Projections() *ProjectionStore  { return &ProjectionStore{exec: s.db} }
 func (s *Store) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: s.db} }
@@ -188,6 +180,13 @@ func (s *Store) IntegrityCheck(ctx context.Context) (string, error) {
 }
 
 const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+func nowOrUTC(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t
+}
 
 func formatTime(t time.Time) string {
 	return t.UTC().Format(sqliteTimeFormat)
@@ -220,4 +219,134 @@ func parseNullTime(ns sql.NullString) (*time.Time, error) {
 		return nil, err
 	}
 	return &t, nil
+}
+
+func nullString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
+func nullStringPtr[S ~string](p *S) sql.NullString {
+	if p == nil || *p == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: string(*p), Valid: true}
+}
+
+func optStringPtr[S ~string](ns sql.NullString) *S {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	v := S(ns.String)
+	return &v
+}
+
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
+}
+
+func buildSelect(base string, where []string, orderBy string, limit int, args []any) (string, []any) {
+	var b strings.Builder
+	b.WriteString(base)
+	if len(where) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(where, " AND "))
+	}
+	if orderBy != "" {
+		b.WriteString(" ORDER BY ")
+		b.WriteString(orderBy)
+	}
+	if limit > 0 {
+		b.WriteString(" LIMIT ?")
+		args = append(args, limit)
+	}
+	return b.String(), args
+}
+
+func execAffectedOne(ctx context.Context, exec dbExecutor, op, query string, args ...any) (bool, error) {
+	res, err := exec.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", op, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("%s rows affected: %w", op, err)
+	}
+	return n == 1, nil
+}
+
+func queryRows[T any](
+	ctx context.Context,
+	exec dbExecutor,
+	op string,
+	scan func(rowScanner) (T, error),
+	query string,
+	args ...any,
+) ([]T, error) {
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		item, err := scan(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return out, nil
+}
+
+func queryOne[T any](
+	ctx context.Context,
+	exec dbExecutor,
+	op string,
+	scan func(rowScanner) (T, error),
+	query string,
+	args ...any,
+) (T, bool, error) {
+	item, err := scan(exec.QueryRowContext(ctx, query, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		var zero T
+		return zero, false, nil
+	}
+	if err != nil {
+		var zero T
+		return zero, false, fmt.Errorf("%s: %w", op, err)
+	}
+	return item, true, nil
+}
+
+func scanJSON[T any](decode func([]byte) (T, error)) func(rowScanner) (T, error) {
+	return func(r rowScanner) (T, error) {
+		var raw string
+		if err := r.Scan(&raw); err != nil {
+			var zero T
+			return zero, err
+		}
+		if decode != nil {
+			return decode([]byte(raw))
+		}
+		var out T
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			var zero T
+			return zero, err
+		}
+		return out, nil
+	}
+}
+
+func scanStringID[S ~string](r rowScanner) (S, error) {
+	var id string
+	if err := r.Scan(&id); err != nil {
+		return "", err
+	}
+	return S(id), nil
 }

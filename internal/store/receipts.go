@@ -3,62 +3,36 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// CommandReceiptStore provides idempotent command deduplication.
 type CommandReceiptStore struct {
 	exec dbExecutor
 }
 
-// InsertIfAbsent inserts receipt if command_id does not yet exist.
-// Returns true when inserted, false when a receipt for command_id already existed.
-func (s *CommandReceiptStore) InsertIfAbsent(ctx context.Context, r domain.CommandReceipt) (bool, error) {
-	if r.AcceptedAt.IsZero() {
-		r.AcceptedAt = time.Now().UTC()
-	}
-	var errVal sql.NullString
-	if r.Error != "" {
-		errVal = sql.NullString{String: r.Error, Valid: true}
-	}
-	res, err := s.exec.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO command_receipts (
-			command_id, aggregate_kind, aggregate_id, command_type,
-			accepted_at, result_sequence, status, error
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+const receiptColumns = `command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error`
+
+func receiptArgs(r domain.CommandReceipt) []any {
+	return []any{
 		string(r.CommandID), string(r.AggregateKind), r.AggregateID, string(r.CommandType),
-		formatTime(r.AcceptedAt), r.ResultSequence, string(r.Status), errVal,
-	)
-	if err != nil {
-		return false, fmt.Errorf("receipt store insert (%s): %w", r.CommandID, err)
+		formatTime(nowOrUTC(r.AcceptedAt)), r.ResultSequence, string(r.Status), nullString(r.Error),
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("receipt store rows affected: %w", err)
-	}
-	return n == 1, nil
 }
 
-// Upsert inserts or updates a command receipt.
+func (s *CommandReceiptStore) InsertIfAbsent(ctx context.Context, r domain.CommandReceipt) (bool, error) {
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("receipt store insert (%s)", r.CommandID),
+		"INSERT OR IGNORE INTO command_receipts ("+receiptColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		receiptArgs(r)...,
+	)
+}
+
 func (s *CommandReceiptStore) Upsert(ctx context.Context, r domain.CommandReceipt) error {
-	if r.AcceptedAt.IsZero() {
-		r.AcceptedAt = time.Now().UTC()
-	}
-	var errVal sql.NullString
-	if r.Error != "" {
-		errVal = sql.NullString{String: r.Error, Valid: true}
-	}
 	_, err := s.exec.ExecContext(
 		ctx,
-		`INSERT INTO command_receipts (
-			command_id, aggregate_kind, aggregate_id, command_type,
-			accepted_at, result_sequence, status, error
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO command_receipts (`+receiptColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(command_id) DO UPDATE SET
 			aggregate_kind = excluded.aggregate_kind,
 			aggregate_id = excluded.aggregate_id,
@@ -67,8 +41,7 @@ func (s *CommandReceiptStore) Upsert(ctx context.Context, r domain.CommandReceip
 			result_sequence = excluded.result_sequence,
 			status = excluded.status,
 			error = excluded.error`,
-		string(r.CommandID), string(r.AggregateKind), r.AggregateID, string(r.CommandType),
-		formatTime(r.AcceptedAt), r.ResultSequence, string(r.Status), errVal,
+		receiptArgs(r)...,
 	)
 	if err != nil {
 		return fmt.Errorf("receipt store upsert (%s): %w", r.CommandID, err)
@@ -76,33 +49,30 @@ func (s *CommandReceiptStore) Upsert(ctx context.Context, r domain.CommandReceip
 	return nil
 }
 
-// GetByCommandID looks up an existing receipt by command ID.
 func (s *CommandReceiptStore) GetByCommandID(
 	ctx context.Context,
 	commandID domain.CommandID,
 ) (domain.CommandReceipt, bool, error) {
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("receipt store get (%s)", commandID),
+		scanReceiptRow,
+		"SELECT "+receiptColumns+" FROM command_receipts WHERE command_id = ?",
+		string(commandID),
+	)
+}
+
+func scanReceiptRow(r rowScanner) (domain.CommandReceipt, error) {
 	var (
 		cid, aggKind, aggID, cmdType, acceptedStr, status string
 		resultSeq                                         int64
 		errVal                                            sql.NullString
 	)
-	err := s.exec.QueryRowContext(
-		ctx,
-		`SELECT command_id, aggregate_kind, aggregate_id, command_type,
-			accepted_at, result_sequence, status, error
-		FROM command_receipts
-		WHERE command_id = ?`,
-		string(commandID),
-	).Scan(&cid, &aggKind, &aggID, &cmdType, &acceptedStr, &resultSeq, &status, &errVal)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.CommandReceipt{}, false, nil
-		}
-		return domain.CommandReceipt{}, false, fmt.Errorf("receipt store get (%s): %w", commandID, err)
+	if err := r.Scan(&cid, &aggKind, &aggID, &cmdType, &acceptedStr, &resultSeq, &status, &errVal); err != nil {
+		return domain.CommandReceipt{}, err
 	}
 	acceptedAt, err := parseTime(acceptedStr)
 	if err != nil {
-		return domain.CommandReceipt{}, false, fmt.Errorf("receipt store parse accepted_at: %w", err)
+		return domain.CommandReceipt{}, fmt.Errorf("parse accepted_at: %w", err)
 	}
 	return domain.CommandReceipt{
 		CommandID:      domain.CommandID(cid),
@@ -113,5 +83,5 @@ func (s *CommandReceiptStore) GetByCommandID(
 		ResultSequence: resultSeq,
 		Status:         domain.CommandReceiptStatus(status),
 		Error:          errVal.String,
-	}, true, nil
+	}, nil
 }

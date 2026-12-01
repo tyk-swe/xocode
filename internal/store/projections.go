@@ -2,22 +2,16 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// ProjectionStore stores materialized ThreadProjections and lightweight ThreadShells.
 type ProjectionStore struct {
 	exec dbExecutor
 }
 
-// ThreadListFilter filters thread shell queries.
 type ThreadListFilter struct {
 	ProjectID        domain.ProjectID
 	ThreadID         domain.ThreadID
@@ -31,7 +25,6 @@ type ThreadListFilter struct {
 	Limit            int
 }
 
-// Upsert writes or updates a ThreadProjection and its derived ThreadShell.
 func (s *ProjectionStore) Upsert(
 	ctx context.Context,
 	proj domain.ThreadProjection,
@@ -40,9 +33,7 @@ func (s *ProjectionStore) Upsert(
 	if proj.Thread.ID == "" {
 		return fmt.Errorf("projection store upsert: empty thread id")
 	}
-	if proj.UpdatedAt.IsZero() {
-		proj.UpdatedAt = time.Now().UTC()
-	}
+	proj.UpdatedAt = nowOrUTC(proj.UpdatedAt)
 	if proj.Thread.Lineage.RootThreadID == "" {
 		proj.Thread.Lineage.RootThreadID = proj.Thread.ID
 	}
@@ -57,21 +48,10 @@ func (s *ProjectionStore) Upsert(
 		return fmt.Errorf("projection store marshal projection: %w", err)
 	}
 
-	var parentID, rel, wt sql.NullString
-	if proj.Thread.Lineage.ParentThreadID != nil && *proj.Thread.Lineage.ParentThreadID != "" {
-		parentID = sql.NullString{String: string(*proj.Thread.Lineage.ParentThreadID), Valid: true}
-	}
-	if proj.Thread.Lineage.RelationshipToParent != nil && *proj.Thread.Lineage.RelationshipToParent != "" {
-		rel = sql.NullString{String: string(*proj.Thread.Lineage.RelationshipToParent), Valid: true}
-	}
-	if proj.Thread.WorktreePath != "" {
-		wt = sql.NullString{String: proj.Thread.WorktreePath, Valid: true}
-	}
 	wfStep := 0
 	if proj.Thread.Lineage.WorkflowStep {
 		wfStep = 1
 	}
-
 	_, err = s.exec.ExecContext(
 		ctx,
 		`INSERT INTO thread_projections (
@@ -97,11 +77,11 @@ func (s *ProjectionStore) Upsert(
 		string(proj.Thread.ID),
 		string(proj.Thread.ProjectID),
 		string(proj.Thread.Lineage.RootThreadID),
-		parentID,
-		rel,
+		nullStringPtr(proj.Thread.Lineage.ParentThreadID),
+		nullStringPtr(proj.Thread.Lineage.RelationshipToParent),
 		wfStep,
 		string(shell.Status),
-		wt,
+		nullString(proj.Thread.WorktreePath),
 		lastSequence,
 		string(shellBytes),
 		string(projBytes),
@@ -128,52 +108,24 @@ func (s *ProjectionStore) ReferencedByLiveThread(ctx context.Context, token stri
 	return referenced, nil
 }
 
-// Get loads the full ThreadProjection for threadID.
 func (s *ProjectionStore) Get(
 	ctx context.Context,
 	threadID domain.ThreadID,
 ) (domain.ThreadProjection, bool, error) {
-	var raw string
-	err := s.exec.QueryRowContext(
-		ctx,
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("projection store get (%s)", threadID),
+		scanJSON[domain.ThreadProjection](nil),
 		"SELECT projection_json FROM thread_projections WHERE thread_id = ?",
 		string(threadID),
-	).Scan(&raw)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.ThreadProjection{}, false, nil
-		}
-		return domain.ThreadProjection{}, false, fmt.Errorf("projection store get (%s): %w", threadID, err)
-	}
-	var proj domain.ThreadProjection
-	if err := json.Unmarshal([]byte(raw), &proj); err != nil {
-		return domain.ThreadProjection{}, false, fmt.Errorf("projection store unmarshal (%s): %w", threadID, err)
-	}
-	return proj, true, nil
+	)
 }
 
 func (s *ProjectionStore) ListLiveThreadIDs(ctx context.Context) ([]domain.ThreadID, error) {
-	rows, err := s.exec.QueryContext(
-		ctx,
+	return queryRows(
+		ctx, s.exec, "projection store list live thread ids",
+		scanStringID[domain.ThreadID],
 		"SELECT thread_id FROM thread_projections WHERE deleted_at IS NULL ORDER BY updated_at DESC, thread_id ASC",
 	)
-	if err != nil {
-		return nil, fmt.Errorf("projection store list live thread ids: %w", err)
-	}
-	defer rows.Close()
-
-	var ids []domain.ThreadID
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("projection store scan live thread id: %w", err)
-		}
-		ids = append(ids, domain.ThreadID(id))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("projection store iterate live thread ids: %w", err)
-	}
-	return ids, nil
 }
 
 func (s *ProjectionStore) ListShells(
@@ -190,24 +142,19 @@ func (s *ProjectionStore) ListShells(
 		where = append(where, "archived_at IS NULL")
 	}
 	if !filter.IncludeSubagents {
-		where = append(where, "(relationship_to_parent IS NULL OR relationship_to_parent != 'subagent')")
-		where = append(where, "workflow_step = 0")
+		where = append(where, "(relationship_to_parent IS NULL OR relationship_to_parent != 'subagent')", "workflow_step = 0")
 	}
 	if filter.ProjectID != "" {
-		where = append(where, "project_id = ?")
-		args = append(args, string(filter.ProjectID))
+		where, args = append(where, "project_id = ?"), append(args, string(filter.ProjectID))
 	}
 	if filter.ParentThreadID != "" {
-		where = append(where, "parent_thread_id = ?")
-		args = append(args, string(filter.ParentThreadID))
+		where, args = append(where, "parent_thread_id = ?"), append(args, string(filter.ParentThreadID))
 	}
 	if filter.RootThreadID != "" {
-		where = append(where, "root_thread_id = ?")
-		args = append(args, string(filter.RootThreadID))
+		where, args = append(where, "root_thread_id = ?"), append(args, string(filter.RootThreadID))
 	}
 	if filter.ThreadID != "" {
-		where = append(where, "thread_id = ?")
-		args = append(args, string(filter.ThreadID))
+		where, args = append(where, "thread_id = ?"), append(args, string(filter.ThreadID))
 	}
 	if filter.Busy {
 		where = append(where, "(json_extract(shell_json, '$.activeRunId') IS NOT NULL OR "+
@@ -216,84 +163,23 @@ func (s *ProjectionStore) ListShells(
 			"COALESCE(json_extract(shell_json, '$.runningNativeCount'), 0) > 0)")
 	}
 	if filter.WorktreePath != "" {
-		where = append(where, "worktree_path = ?")
-		args = append(args, filter.WorktreePath)
+		where, args = append(where, "worktree_path = ?"), append(args, filter.WorktreePath)
 	}
 
-	var b strings.Builder
-	b.WriteString("SELECT shell_json FROM thread_projections")
-	if len(where) > 0 {
-		b.WriteString(" WHERE ")
-		b.WriteString(strings.Join(where, " AND "))
-	}
-	b.WriteString(" ORDER BY updated_at DESC, thread_id ASC")
-	if filter.Limit > 0 {
-		b.WriteString(" LIMIT ?")
-		args = append(args, filter.Limit)
-	}
-
-	rows, err := s.exec.QueryContext(ctx, b.String(), args...)
-	if err != nil {
-		return nil, fmt.Errorf("projection store list shells: %w", err)
-	}
-	defer rows.Close()
-
-	var out []domain.ThreadShell
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("projection store scan shell: %w", err)
-		}
-		var shell domain.ThreadShell
-		if err := json.Unmarshal([]byte(raw), &shell); err != nil {
-			return nil, fmt.Errorf("projection store unmarshal shell: %w", err)
-		}
-		out = append(out, shell)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("projection store iterate shells: %w", err)
-	}
-	return out, nil
+	query, args := buildSelect("SELECT shell_json FROM thread_projections", where, "updated_at DESC, thread_id ASC", filter.Limit, args)
+	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
 }
 
-// ListAllProjections returns all non-deleted ThreadProjections (including subagents),
-// used by startup crash recovery to settle interrupted sessions, runs, and pending requests.
 func (s *ProjectionStore) ListAllProjections(ctx context.Context) ([]domain.ThreadProjection, error) {
-	rows, err := s.exec.QueryContext(
-		ctx,
+	return queryRows(
+		ctx, s.exec, "projection store list all",
+		scanJSON[domain.ThreadProjection](nil),
 		"SELECT projection_json FROM thread_projections WHERE deleted_at IS NULL ORDER BY updated_at DESC",
 	)
-	if err != nil {
-		return nil, fmt.Errorf("projection store list all: %w", err)
-	}
-	defer rows.Close()
-
-	var out []domain.ThreadProjection
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("projection store scan: %w", err)
-		}
-		var proj domain.ThreadProjection
-		if err := json.Unmarshal([]byte(raw), &proj); err != nil {
-			return nil, fmt.Errorf("projection store unmarshal: %w", err)
-		}
-		out = append(out, proj)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("projection store iterate: %w", err)
-	}
-	return out, nil
 }
 
-// Delete hard-deletes a thread projection row.
 func (s *ProjectionStore) Delete(ctx context.Context, threadID domain.ThreadID) error {
-	_, err := s.exec.ExecContext(
-		ctx,
-		"DELETE FROM thread_projections WHERE thread_id = ?",
-		string(threadID),
-	)
-	if err != nil {
+	if _, err := s.exec.ExecContext(ctx, "DELETE FROM thread_projections WHERE thread_id = ?", string(threadID)); err != nil {
 		return fmt.Errorf("projection store delete (%s): %w", threadID, err)
 	}
 	return nil
