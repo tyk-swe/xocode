@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
-
-// Event payload structs committed to EventStore and applied purely by ApplyEvent.
 
 type ThreadArchivedPayload struct {
 	ArchivedAt time.Time `json:"archivedAt"`
@@ -98,7 +95,49 @@ type CheckpointRollbackFailedPayload struct {
 	Message   string           `json:"message"`
 }
 
-// ApplyEvent purely and deterministically applies ev onto proj (zero I/O).
+func decodePayload[T any](ev domain.DomainEvent) (T, error) {
+	var out T
+	if err := json.Unmarshal(ev.Payload, &out); err != nil {
+		return out, fmt.Errorf("apply %s: %w", ev.Type, err)
+	}
+	return out, nil
+}
+
+func decodeAndUpsert[T any, ID comparable](ev domain.DomainEvent, items *[]T, id func(T) ID) error {
+	item, err := decodePayload[T](ev)
+	if err != nil {
+		return err
+	}
+	upsertByID(items, item, id)
+	return nil
+}
+
+func resolveEventTime(ts, fallback time.Time) time.Time {
+	if ts.IsZero() {
+		return fallback
+	}
+	return ts
+}
+
+func optionalEventTime(enabled bool, ts *time.Time, fallback time.Time) *time.Time {
+	if !enabled {
+		return nil
+	}
+	t := fallback
+	if ts != nil && !ts.IsZero() {
+		t = *ts
+	}
+	return &t
+}
+
+func toSet[T comparable](items []T) map[T]struct{} {
+	out := make(map[T]struct{}, len(items))
+	for _, item := range items {
+		out[item] = struct{}{}
+	}
+	return out
+}
+
 func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	if proj == nil {
 		return fmt.Errorf("apply event: nil projection")
@@ -107,25 +146,20 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	needsVisibleRebuild := false
 	switch ev.Type {
 	case domain.EventThreadCreated:
-		var thread domain.AppThread
-		if err := json.Unmarshal(ev.Payload, &thread); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		thread, err := decodePayload[domain.AppThread](ev)
+		if err != nil {
+			return err
 		}
-		if thread.Lineage.RootThreadID == "" {
-			thread.Lineage.RootThreadID = thread.ID
-		}
+		thread.Lineage.RootThreadID = cmp.Or(thread.Lineage.RootThreadID, thread.ID)
 		proj.Thread = thread
 		needsVisibleRebuild = true
 
 	case domain.EventThreadArchived:
-		var p ThreadArchivedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadArchivedPayload](ev)
+		if err != nil {
+			return err
 		}
-		ts := p.ArchivedAt
-		if ts.IsZero() {
-			ts = ev.OccurredAt
-		}
+		ts := resolveEventTime(p.ArchivedAt, ev.OccurredAt)
 		proj.Thread.ArchivedAt = &ts
 		proj.Thread.UpdatedAt = ts
 
@@ -134,21 +168,18 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadDeleted:
-		var p ThreadDeletedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadDeletedPayload](ev)
+		if err != nil {
+			return err
 		}
-		ts := p.DeletedAt
-		if ts.IsZero() {
-			ts = ev.OccurredAt
-		}
+		ts := resolveEventTime(p.DeletedAt, ev.OccurredAt)
 		proj.Thread.DeletedAt = &ts
 		proj.Thread.UpdatedAt = ts
 
 	case domain.EventThreadMetadataUpdated:
-		var p ThreadMetadataUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadMetadataUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
 		if p.Title != nil {
 			proj.Thread.Title = *p.Title
@@ -162,68 +193,49 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadPinnedUpdated:
-		var p ThreadPinnedUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadPinnedUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
-		if p.Pinned {
-			ts := ev.OccurredAt
-			if p.PinnedAt != nil && !p.PinnedAt.IsZero() {
-				ts = *p.PinnedAt
-			}
-			proj.Thread.PinnedAt = &ts
-		} else {
-			proj.Thread.PinnedAt = nil
-		}
+		proj.Thread.PinnedAt = optionalEventTime(p.Pinned, p.PinnedAt, ev.OccurredAt)
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadSettledUpdated:
-		var p ThreadSettledUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadSettledUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
-		if p.Settled {
-			ts := ev.OccurredAt
-			if p.SettledAt != nil && !p.SettledAt.IsZero() {
-				ts = *p.SettledAt
-			}
-			proj.Thread.SettledAt = &ts
-		} else {
-			proj.Thread.SettledAt = nil
-		}
+		proj.Thread.SettledAt = optionalEventTime(p.Settled, p.SettledAt, ev.OccurredAt)
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadReadMarked:
-		var p ThreadReadMarkedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadReadMarkedPayload](ev)
+		if err != nil {
+			return err
 		}
-		ts := p.ReadAt
-		if ts.IsZero() {
-			ts = ev.OccurredAt
-		}
+		ts := resolveEventTime(p.ReadAt, ev.OccurredAt)
 		proj.Thread.LastReadAt = &ts
 
 	case domain.EventThreadRuntimeModeUpdated:
-		var p ThreadRuntimeModeUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadRuntimeModeUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.RuntimeMode = p.RuntimeMode
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadInteractionModeUpdated:
-		var p ThreadInteractionModeUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadInteractionModeUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.InteractionMode = p.InteractionMode
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadModelSelectionUpdated:
-		var p ThreadModelSelectionUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadModelSelectionUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.ModelSelection = p.ModelSelection
 		if p.ModelSelection.InstanceID != "" {
@@ -232,92 +244,76 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadProviderSwitched:
-		var p ThreadProviderSwitchedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[ThreadProviderSwitchedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.ProviderInstanceID = p.ProviderInstanceID
 		proj.Thread.ModelSelection = p.ModelSelection
 		if p.ClearActiveThread {
 			proj.Thread.ActiveProviderThreadID = nil
 		} else if p.ActiveProviderThreadID != nil {
-			id := *p.ActiveProviderThreadID
-			proj.Thread.ActiveProviderThreadID = &id
+			proj.Thread.ActiveProviderThreadID = clonePtr(p.ActiveProviderThreadID)
 		}
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventRunCreated, domain.EventRunUpdated:
-		var run domain.Run
-		if err := json.Unmarshal(ev.Payload, &run); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		run, err := decodePayload[domain.Run](ev)
+		if err != nil {
+			return err
 		}
-		upsertRun(proj, run)
+		upsertByID(&proj.Runs, run, func(r domain.Run) domain.RunID { return r.ID })
+		slices.SortStableFunc(proj.Runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 		if ev.Type == domain.EventRunCreated || run.Status == domain.RunStatusFailed {
 			proj.Thread.SettledAt = nil
 		}
 		needsVisibleRebuild = true
 
 	case domain.EventRunOutputSubmitted:
-		var p RunOutputSubmittedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[RunOutputSubmittedPayload](ev)
+		if err != nil {
+			return err
 		}
-		for i := range proj.Runs {
-			if proj.Runs[i].ID == p.RunID {
-				out := p.Output
-				proj.Runs[i].Output = &out
-				break
-			}
+		if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == p.RunID }); i >= 0 {
+			out := p.Output
+			proj.Runs[i].Output = &out
 		}
 
 	case domain.EventRunAttemptCreated, domain.EventRunAttemptUpdated:
-		var att domain.RunAttempt
-		if err := json.Unmarshal(ev.Payload, &att); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.Attempts, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID }); err != nil {
+			return err
 		}
-		upsertAttempt(proj, att)
 
 	case domain.EventNodeUpdated:
-		var node domain.ExecutionNode
-		if err := json.Unmarshal(ev.Payload, &node); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.Nodes, func(n domain.ExecutionNode) domain.NodeID { return n.ID }); err != nil {
+			return err
 		}
-		upsertNode(proj, node)
 
 	case domain.EventSubagentUpdated:
-		var sub domain.Subagent
-		if err := json.Unmarshal(ev.Payload, &sub); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.Subagents, func(s domain.Subagent) domain.NodeID { return s.ID }); err != nil {
+			return err
 		}
-		upsertSubagent(proj, sub)
 
 	case domain.EventProviderSessionAttached, domain.EventProviderSessionUpdated:
-		var ps domain.ProviderSession
-		if err := json.Unmarshal(ev.Payload, &ps); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.ProviderSessions, func(s domain.ProviderSession) domain.ProviderSessionID { return s.ID }); err != nil {
+			return err
 		}
-		upsertProviderSession(proj, ps)
 
 	case domain.EventProviderSessionDetached:
-		var det domain.ProviderSessionDetached
-		if err := json.Unmarshal(ev.Payload, &det); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		det, err := decodePayload[domain.ProviderSessionDetached](ev)
+		if err != nil {
+			return err
 		}
-		for i := range proj.ProviderSessions {
-			if proj.ProviderSessions[i].ID == det.ProviderSessionID {
-				proj.ProviderSessions[i].Status = domain.ProviderSessionStopped
-				proj.ProviderSessions[i].UpdatedAt = det.DetachedAt
-				if det.Reason != "" {
-					proj.ProviderSessions[i].LastError = det.Reason
-				}
-				break
-			}
+		if i := slices.IndexFunc(proj.ProviderSessions, func(s domain.ProviderSession) bool { return s.ID == det.ProviderSessionID }); i >= 0 {
+			proj.ProviderSessions[i].Status = domain.ProviderSessionStopped
+			proj.ProviderSessions[i].UpdatedAt = det.DetachedAt
+			proj.ProviderSessions[i].LastError = cmp.Or(det.Reason, proj.ProviderSessions[i].LastError)
 		}
 
 	case domain.EventProviderThreadUpdated:
-		var pt domain.ProviderThread
-		if err := json.Unmarshal(ev.Payload, &pt); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		pt, err := decodePayload[domain.ProviderThread](ev)
+		if err != nil {
+			return err
 		}
 		if known := findProviderThread(proj, pt.ID); known != nil && known.Status == domain.ProviderThreadClosed {
 			pt.Status = domain.ProviderThreadClosed
@@ -326,40 +322,34 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		if pt.Status == domain.ProviderThreadClosed && proj.Thread.ActiveProviderThreadID != nil && *proj.Thread.ActiveProviderThreadID == pt.ID {
 			proj.Thread.ActiveProviderThreadID = nil
 		}
-		if pt.AppThreadID != nil && *pt.AppThreadID == proj.Thread.ID &&
-			pt.Status != domain.ProviderThreadClosed && pt.Status != domain.ProviderThreadArchived {
-			if pt.ProviderInstanceID == "" || pt.ProviderInstanceID == proj.Thread.ProviderInstanceID {
-				id := pt.ID
-				proj.Thread.ActiveProviderThreadID = &id
-			}
+		if pt.AppThreadID != nil && *pt.AppThreadID == proj.Thread.ID && !isRetired(pt) &&
+			(pt.ProviderInstanceID == "" || pt.ProviderInstanceID == proj.Thread.ProviderInstanceID) {
+			id := pt.ID
+			proj.Thread.ActiveProviderThreadID = &id
 		}
 
 	case domain.EventProviderTurnUpdated:
-		var turn domain.ProviderTurn
-		if err := json.Unmarshal(ev.Payload, &turn); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.ProviderTurns, func(t domain.ProviderTurn) domain.ProviderTurnID { return t.ID }); err != nil {
+			return err
 		}
-		upsertProviderTurn(proj, turn)
 
 	case domain.EventRuntimeRequestUpdated:
-		var req domain.RuntimeRequest
-		if err := json.Unmarshal(ev.Payload, &req); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		req, err := decodePayload[domain.RuntimeRequest](ev)
+		if err != nil {
+			return err
 		}
-		upsertRuntimeRequest(proj, req)
+		upsertByID(&proj.RuntimeRequests, req, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
 		if req.Status == domain.RuntimeRequestPending {
 			proj.Thread.SettledAt = nil
 		}
 
 	case domain.EventMessageUpdated:
-		var p MessageUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[MessageUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
-		// Backward-compatible direct ConversationMessage payload fallback.
 		if p.Message.ID == "" {
-			var direct domain.ConversationMessage
-			if err := json.Unmarshal(ev.Payload, &direct); err == nil && direct.ID != "" {
+			if direct, derr := decodePayload[domain.ConversationMessage](ev); derr == nil && direct.ID != "" {
 				p.Message = direct
 			}
 		}
@@ -369,21 +359,17 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 
 	case domain.EventTurnItemUpdated:
-		var p TurnItemUpdatedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[TurnItemUpdatedPayload](ev)
+		if err != nil {
+			return err
 		}
 		if p.Item.ID == "" {
-			var direct domain.TurnItem
-			if err := json.Unmarshal(ev.Payload, &direct); err == nil && direct.ID != "" {
+			if direct, derr := decodePayload[domain.TurnItem](ev); derr == nil && direct.ID != "" {
 				p.Item = direct
 			}
 		}
-		if updated, inPlace := upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt); inPlace {
-			if !syncVisibleTurnItemInPlace(proj, updated) {
-				needsVisibleRebuild = true
-			}
-		} else {
+		updated, inPlace := upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt)
+		if !inPlace || !syncVisibleTurnItemInPlace(proj, updated) {
 			needsVisibleRebuild = true
 		}
 		if p.Item.Type == domain.TurnItemError {
@@ -391,39 +377,32 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 
 	case domain.EventPlanUpdated:
-		var plan domain.PlanArtifact
-		if err := json.Unmarshal(ev.Payload, &plan); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.Plans, func(p domain.PlanArtifact) domain.PlanID { return p.ID }); err != nil {
+			return err
 		}
-		upsertPlan(proj, plan)
 
 	case domain.EventCheckpointScopeCreated:
-		var scope domain.CheckpointScope
-		if err := json.Unmarshal(ev.Payload, &scope); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.CheckpointScopes, func(s domain.CheckpointScope) domain.CheckpointScopeID { return s.ID }); err != nil {
+			return err
 		}
-		upsertCheckpointScope(proj, scope)
 
 	case domain.EventCheckpointCaptured:
-		var cp domain.Checkpoint
-		if err := json.Unmarshal(ev.Payload, &cp); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		cp, err := decodePayload[domain.Checkpoint](ev)
+		if err != nil {
+			return err
 		}
-		upsertCheckpoint(proj, cp)
+		upsertByID(&proj.Checkpoints, cp, func(c domain.Checkpoint) domain.CheckpointID { return c.ID })
 		if cp.RunID != nil && *cp.RunID != "" {
-			for i := range proj.Runs {
-				if proj.Runs[i].ID == *cp.RunID {
-					id := cp.ID
-					proj.Runs[i].CheckpointID = &id
-					break
-				}
+			if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *cp.RunID }); i >= 0 {
+				id := cp.ID
+				proj.Runs[i].CheckpointID = &id
 			}
 		}
 
 	case domain.EventCheckpointRollbackRequested:
-		var p CheckpointRollbackRequestedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[CheckpointRollbackRequestedPayload](ev)
+		if err != nil {
+			return err
 		}
 		reqID := p.RequestID
 		proj.Thread.RollbackRequestID = &reqID
@@ -431,26 +410,20 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventCheckpointRollbackCompleted:
-		var p CheckpointRollbackCompletedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[CheckpointRollbackCompletedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.RollbackRequestID = nil
 		proj.Thread.RollbackFailure = nil
 		proj.Thread.UpdatedAt = ev.OccurredAt
-		rolledBack := make(map[domain.RunID]struct{}, len(p.RolledBackRunIDs))
-		for _, id := range p.RolledBackRunIDs {
-			rolledBack[id] = struct{}{}
-		}
+		rolledBack := toSet(p.RolledBackRunIDs)
 		for i := range proj.Runs {
 			if _, ok := rolledBack[proj.Runs[i].ID]; ok {
 				proj.Runs[i].Status = domain.RunStatusRolledBack
 			}
 		}
-		staleCPs := make(map[domain.CheckpointID]struct{}, len(p.StaleCheckpointIDs))
-		for _, id := range p.StaleCheckpointIDs {
-			staleCPs[id] = struct{}{}
-		}
+		staleCPs := toSet(p.StaleCheckpointIDs)
 		for i := range proj.Checkpoints {
 			if _, ok := staleCPs[proj.Checkpoints[i].ID]; ok {
 				proj.Checkpoints[i].Status = domain.CheckpointStatusStale
@@ -459,9 +432,9 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		needsVisibleRebuild = true
 
 	case domain.EventCheckpointRollbackFailed:
-		var p CheckpointRollbackFailedPayload
-		if err := json.Unmarshal(ev.Payload, &p); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		p, err := decodePayload[CheckpointRollbackFailedPayload](ev)
+		if err != nil {
+			return err
 		}
 		proj.Thread.RollbackRequestID = nil
 		proj.Thread.RollbackFailure = &domain.RollbackFailure{
@@ -471,18 +444,14 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventContextHandoffUpdated:
-		var h domain.ContextHandoff
-		if err := json.Unmarshal(ev.Payload, &h); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.ContextHandoffs, func(c domain.ContextHandoff) domain.ContextHandoffID { return c.ID }); err != nil {
+			return err
 		}
-		upsertContextHandoff(proj, h)
 
 	case domain.EventContextTransferCreated, domain.EventContextTransferUpdated:
-		var xfr domain.ContextTransfer
-		if err := json.Unmarshal(ev.Payload, &xfr); err != nil {
-			return fmt.Errorf("apply %s: %w", ev.Type, err)
+		if err := decodeAndUpsert(ev, &proj.ContextTransfers, func(c domain.ContextTransfer) domain.ContextTransferID { return c.ID }); err != nil {
+			return err
 		}
-		upsertContextTransfer(proj, xfr)
 
 	default:
 		return fmt.Errorf("apply event: unknown event type %q", ev.Type)
@@ -523,15 +492,12 @@ func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
 	}
 	hiddenRuns := make(map[domain.RunID]struct{})
 	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusRolledBack {
-			hiddenRuns[r.ID] = struct{}{}
-		} else if r.Status == domain.RunStatusCancelled && r.StartedAt == nil {
+		if r.Status == domain.RunStatusRolledBack || (r.Status == domain.RunStatusCancelled && r.StartedAt == nil) {
 			hiddenRuns[r.ID] = struct{}{}
 		}
 	}
 
 	visible := make([]domain.ProjectedTurnItem, 0, len(proj.TurnItems))
-	pos := 0
 	for _, item := range proj.TurnItems {
 		if item.RunID != nil {
 			if _, hidden := hiddenRuns[*item.RunID]; hidden {
@@ -539,13 +505,12 @@ func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
 			}
 		}
 		visible = append(visible, domain.ProjectedTurnItem{
-			Position:       pos,
+			Position:       len(visible),
 			Visibility:     "local",
 			SourceThreadID: proj.Thread.ID,
 			SourceItemID:   item.ID,
 			Item:           item,
 		})
-		pos++
 	}
 	proj.VisibleTurnItems = visible
 }
@@ -553,104 +518,25 @@ func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
 func CloneProjection(p domain.ThreadProjection) domain.ThreadProjection {
 	out := p
 	out.Thread = cloneAppThread(p.Thread)
-
-	if p.Runs != nil {
-		out.Runs = make([]domain.Run, len(p.Runs))
-		for i, r := range p.Runs {
-			out.Runs[i] = cloneRun(r)
-		}
-	}
-	if p.Attempts != nil {
-		out.Attempts = make([]domain.RunAttempt, len(p.Attempts))
-		for i, a := range p.Attempts {
-			out.Attempts[i] = cloneRunAttempt(a)
-		}
-	}
-	if p.Nodes != nil {
-		out.Nodes = make([]domain.ExecutionNode, len(p.Nodes))
-		for i, n := range p.Nodes {
-			out.Nodes[i] = cloneExecutionNode(n)
-		}
-	}
-	if p.Subagents != nil {
-		out.Subagents = make([]domain.Subagent, len(p.Subagents))
-		for i, s := range p.Subagents {
-			out.Subagents[i] = cloneSubagent(s)
-		}
-	}
-	if p.ProviderSessions != nil {
-		out.ProviderSessions = make([]domain.ProviderSession, len(p.ProviderSessions))
-		for i, ps := range p.ProviderSessions {
-			out.ProviderSessions[i] = cloneProviderSession(ps)
-		}
-	}
-	if p.ProviderThreads != nil {
-		out.ProviderThreads = make([]domain.ProviderThread, len(p.ProviderThreads))
-		for i, pt := range p.ProviderThreads {
-			out.ProviderThreads[i] = cloneProviderThread(pt)
-		}
-	}
-	if p.ProviderTurns != nil {
-		out.ProviderTurns = make([]domain.ProviderTurn, len(p.ProviderTurns))
-		for i, t := range p.ProviderTurns {
-			out.ProviderTurns[i] = cloneProviderTurn(t)
-		}
-	}
-	if p.RuntimeRequests != nil {
-		out.RuntimeRequests = make([]domain.RuntimeRequest, len(p.RuntimeRequests))
-		for i, req := range p.RuntimeRequests {
-			out.RuntimeRequests[i] = cloneRuntimeRequest(req)
-		}
-	}
-	if p.Messages != nil {
-		out.Messages = make([]domain.ConversationMessage, len(p.Messages))
-		for i, m := range p.Messages {
-			out.Messages[i] = cloneConversationMessage(m)
-		}
-	}
-	if p.Plans != nil {
-		out.Plans = make([]domain.PlanArtifact, len(p.Plans))
-		for i, pl := range p.Plans {
-			out.Plans[i] = clonePlanArtifact(pl)
-		}
-	}
-	if p.TurnItems != nil {
-		out.TurnItems = make([]domain.TurnItem, len(p.TurnItems))
-		for i, it := range p.TurnItems {
-			out.TurnItems[i] = cloneTurnItem(it)
-		}
-	}
-	if p.CheckpointScopes != nil {
-		out.CheckpointScopes = make([]domain.CheckpointScope, len(p.CheckpointScopes))
-		for i, sc := range p.CheckpointScopes {
-			out.CheckpointScopes[i] = cloneCheckpointScope(sc)
-		}
-	}
-	if p.Checkpoints != nil {
-		out.Checkpoints = make([]domain.Checkpoint, len(p.Checkpoints))
-		for i, cp := range p.Checkpoints {
-			out.Checkpoints[i] = cloneCheckpoint(cp)
-		}
-	}
-	if p.ContextHandoffs != nil {
-		out.ContextHandoffs = make([]domain.ContextHandoff, len(p.ContextHandoffs))
-		for i, h := range p.ContextHandoffs {
-			out.ContextHandoffs[i] = cloneContextHandoff(h)
-		}
-	}
-	if p.ContextTransfers != nil {
-		out.ContextTransfers = make([]domain.ContextTransfer, len(p.ContextTransfers))
-		for i, x := range p.ContextTransfers {
-			out.ContextTransfers[i] = cloneContextTransfer(x)
-		}
-	}
-	if p.VisibleTurnItems != nil {
-		out.VisibleTurnItems = make([]domain.ProjectedTurnItem, len(p.VisibleTurnItems))
-		for i, v := range p.VisibleTurnItems {
-			v.Item = cloneTurnItem(v.Item)
-			out.VisibleTurnItems[i] = v
-		}
-	}
+	out.Runs = cloneSlice(p.Runs, cloneRun)
+	out.Attempts = cloneSlice(p.Attempts, cloneRunAttempt)
+	out.Nodes = cloneSlice(p.Nodes, cloneExecutionNode)
+	out.Subagents = cloneSlice(p.Subagents, cloneSubagent)
+	out.ProviderSessions = cloneSlice(p.ProviderSessions, cloneProviderSession)
+	out.ProviderThreads = cloneSlice(p.ProviderThreads, cloneProviderThread)
+	out.ProviderTurns = cloneSlice(p.ProviderTurns, cloneProviderTurn)
+	out.RuntimeRequests = cloneSlice(p.RuntimeRequests, cloneRuntimeRequest)
+	out.Messages = cloneSlice(p.Messages, cloneConversationMessage)
+	out.Plans = cloneSlice(p.Plans, clonePlanArtifact)
+	out.TurnItems = cloneSlice(p.TurnItems, cloneTurnItem)
+	out.CheckpointScopes = cloneSlice(p.CheckpointScopes, cloneCheckpointScope)
+	out.Checkpoints = cloneSlice(p.Checkpoints, cloneCheckpoint)
+	out.ContextHandoffs = cloneSlice(p.ContextHandoffs, cloneContextHandoff)
+	out.ContextTransfers = cloneSlice(p.ContextTransfers, cloneContextTransfer)
+	out.VisibleTurnItems = cloneSlice(p.VisibleTurnItems, func(v domain.ProjectedTurnItem) domain.ProjectedTurnItem {
+		v.Item = cloneTurnItem(v.Item)
+		return v
+	})
 	return out
 }
 
@@ -662,26 +548,42 @@ func clonePtr[T any](p *T) *T {
 	return &v
 }
 
+func clonePtrWith[T any](p *T, fn func(T) T) *T {
+	if p == nil {
+		return nil
+	}
+	v := fn(*p)
+	return &v
+}
+
+func cloneSlice[T any](in []T, fn func(T) T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	for i, v := range in {
+		out[i] = fn(v)
+	}
+	return out
+}
+
+func cloneMap[K comparable, V any](m map[K]V, fn func(V) V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = fn(v)
+	}
+	return out
+}
+
 func cloneAny(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
-		if x == nil {
-			return nil
-		}
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = cloneAny(val)
-		}
-		return out
+		return cloneMap(x, cloneAny)
 	case []any:
-		if x == nil {
-			return nil
-		}
-		out := make([]any, len(x))
-		for i, val := range x {
-			out[i] = cloneAny(val)
-		}
-		return out
+		return cloneSlice(x, cloneAny)
 	case []string:
 		return slices.Clone(x)
 	default:
@@ -689,39 +591,24 @@ func cloneAny(v any) any {
 	}
 }
 
-func cloneAnyMap(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = cloneAny(v)
-	}
-	return out
-}
-
 func cloneModelSelection(ms domain.ModelSelection) domain.ModelSelection {
-	ms.Options = cloneAnyMap(ms.Options)
+	ms.Options = cloneMap(ms.Options, cloneAny)
 	return ms
 }
 
 func cloneProviderRef(ref *domain.ProviderRef) *domain.ProviderRef {
-	if ref == nil {
-		return nil
-	}
-	cp := *ref
-	cp.Ordinal = clonePtr(ref.Ordinal)
-	return &cp
+	return clonePtrWith(ref, func(r domain.ProviderRef) domain.ProviderRef {
+		r.Ordinal = clonePtr(r.Ordinal)
+		return r
+	})
 }
 
 func cloneTokenUsage(u *domain.TokenUsage) *domain.TokenUsage {
-	if u == nil {
-		return nil
-	}
-	cp := *u
-	cp.MaxTokens = clonePtr(u.MaxTokens)
-	cp.TotalCostUSD = clonePtr(u.TotalCostUSD)
-	return &cp
+	return clonePtrWith(u, func(v domain.TokenUsage) domain.TokenUsage {
+		v.MaxTokens = clonePtr(v.MaxTokens)
+		v.TotalCostUSD = clonePtr(v.TotalCostUSD)
+		return v
+	})
 }
 
 func cloneAppThread(t domain.AppThread) domain.AppThread {
@@ -755,11 +642,10 @@ func cloneRun(r domain.Run) domain.Run {
 	r.DelegatedTaskID = clonePtr(r.DelegatedTaskID)
 	r.ContinuesSessionID = clonePtr(r.ContinuesSessionID)
 	r.WorkspacePreparation = clonePtr(r.WorkspacePreparation)
-	if r.Output != nil {
-		out := *r.Output
+	r.Output = clonePtrWith(r.Output, func(out domain.RunOutput) domain.RunOutput {
 		out.Value = cloneAny(out.Value)
-		r.Output = &out
-	}
+		return out
+	})
 	r.StartedAt = clonePtr(r.StartedAt)
 	r.CompletedAt = clonePtr(r.CompletedAt)
 	return r
@@ -792,10 +678,7 @@ func cloneSubagent(s domain.Subagent) domain.Subagent {
 	s.ProviderThreadID = clonePtr(s.ProviderThreadID)
 	s.ChildThreadID = clonePtr(s.ChildThreadID)
 	s.NativeTaskRef = cloneProviderRef(s.NativeTaskRef)
-	if s.ModelSelection != nil {
-		ms := cloneModelSelection(*s.ModelSelection)
-		s.ModelSelection = &ms
-	}
+	s.ModelSelection = clonePtrWith(s.ModelSelection, cloneModelSelection)
 	s.StartedAt = clonePtr(s.StartedAt)
 	s.CompletedAt = clonePtr(s.CompletedAt)
 	return s
@@ -817,14 +700,13 @@ func cloneProviderThread(pt domain.ProviderThread) domain.ProviderThread {
 	pt.FirstRunOrdinal = clonePtr(pt.FirstRunOrdinal)
 	pt.LastRunOrdinal = clonePtr(pt.LastRunOrdinal)
 	pt.HandoffIDs = slices.Clone(pt.HandoffIDs)
-	if pt.ForkedFrom != nil {
-		ff := *pt.ForkedFrom
+	pt.ForkedFrom = clonePtrWith(pt.ForkedFrom, func(ff domain.ProviderThreadForkOrigin) domain.ProviderThreadForkOrigin {
 		ff.ProviderTurnID = clonePtr(ff.ProviderTurnID)
 		ff.CheckpointID = clonePtr(ff.CheckpointID)
-		pt.ForkedFrom = &ff
-	}
+		return ff
+	})
 	pt.ContextUsage = cloneTokenUsage(pt.ContextUsage)
-	pt.Metadata = cloneAnyMap(pt.Metadata)
+	pt.Metadata = cloneMap(pt.Metadata, cloneAny)
 	return pt
 }
 
@@ -839,26 +721,10 @@ func cloneProviderTurn(t domain.ProviderTurn) domain.ProviderTurn {
 }
 
 func cloneQuestions(qs []domain.UserInputQuestion) []domain.UserInputQuestion {
-	if qs == nil {
-		return nil
-	}
-	out := make([]domain.UserInputQuestion, len(qs))
-	for i, q := range qs {
+	return cloneSlice(qs, func(q domain.UserInputQuestion) domain.UserInputQuestion {
 		q.Options = slices.Clone(q.Options)
-		out[i] = q
-	}
-	return out
-}
-
-func cloneAnswers(a domain.UserInputAnswers) domain.UserInputAnswers {
-	if a == nil {
-		return nil
-	}
-	out := make(domain.UserInputAnswers, len(a))
-	for k, v := range a {
-		out[k] = cloneAny(v)
-	}
-	return out
+		return q
+	})
 }
 
 func cloneRuntimeRequest(r domain.RuntimeRequest) domain.RuntimeRequest {
@@ -871,7 +737,7 @@ func cloneRuntimeRequest(r domain.RuntimeRequest) domain.RuntimeRequest {
 	r.Questions = cloneQuestions(r.Questions)
 	r.ResponseCapability.ProviderSessionID = clonePtr(r.ResponseCapability.ProviderSessionID)
 	r.Decision = clonePtr(r.Decision)
-	r.Answers = cloneAnswers(r.Answers)
+	r.Answers = cloneMap(r.Answers, cloneAny)
 	r.ResolvedAt = clonePtr(r.ResolvedAt)
 	return r
 }
@@ -910,23 +776,21 @@ func cloneTurnItem(it domain.TurnItem) domain.TurnItem {
 	it.RequestID = clonePtr(it.RequestID)
 	it.Options = slices.Clone(it.Options)
 	it.Questions = cloneQuestions(it.Questions)
-	it.Answers = cloneAnswers(it.Answers)
+	it.Answers = cloneMap(it.Answers, cloneAny)
 	it.CheckpointID = clonePtr(it.CheckpointID)
 	it.ScopeID = clonePtr(it.ScopeID)
 	it.Files = slices.Clone(it.Files)
 	it.FilesTotal = clonePtr(it.FilesTotal)
-	if it.Failure != nil {
-		f := *it.Failure
+	it.Failure = clonePtrWith(it.Failure, func(f domain.ProviderFailure) domain.ProviderFailure {
 		f.Retryable = clonePtr(f.Retryable)
 		f.ResetAt = clonePtr(f.ResetAt)
-		it.Failure = &f
-	}
-	if it.Retry != nil {
-		rt := *it.Retry
+		return f
+	})
+	it.Retry = clonePtrWith(it.Retry, func(rt domain.ProviderRetry) domain.ProviderRetry {
 		rt.MaxAttempts = clonePtr(rt.MaxAttempts)
 		rt.RetryDelayMs = clonePtr(rt.RetryDelayMs)
-		it.Retry = &rt
-	}
+		return rt
+	})
 	it.ContextHandoffID = clonePtr(it.ContextHandoffID)
 	it.TargetThreadID = clonePtr(it.TargetThreadID)
 	it.ForkSource = clonePtr(it.ForkSource)
@@ -957,26 +821,21 @@ func cloneContextHandoff(h domain.ContextHandoff) domain.ContextHandoff {
 	h.TransferID = clonePtr(h.TransferID)
 	h.FromProviderThreadIDs = slices.Clone(h.FromProviderThreadIDs)
 	h.SummaryMessageID = clonePtr(h.SummaryMessageID)
-	if h.History != nil {
-		hist := *h.History
-		if hist.Messages != nil {
-			hist.Messages = make([]domain.HistoricalMessage, len(h.History.Messages))
-			for i, m := range h.History.Messages {
-				m.RunID = clonePtr(m.RunID)
-				m.ProviderThreadID = clonePtr(m.ProviderThreadID)
-				hist.Messages[i] = m
-			}
-		}
+	h.History = clonePtrWith(h.History, func(hist domain.ContextHandoffHistory) domain.ContextHandoffHistory {
+		hist.Messages = cloneSlice(hist.Messages, func(m domain.HistoricalMessage) domain.HistoricalMessage {
+			m.RunID = clonePtr(m.RunID)
+			m.ProviderThreadID = clonePtr(m.ProviderThreadID)
+			return m
+		})
 		hist.OmittedItemIDs = slices.Clone(hist.OmittedItemIDs)
-		h.History = &hist
-	}
+		return hist
+	})
 	h.Attachments = slices.Clone(h.Attachments)
-	if h.Delivery != nil {
-		d := *h.Delivery
+	h.Delivery = clonePtrWith(h.Delivery, func(d domain.ContextHandoffDelivery) domain.ContextHandoffDelivery {
 		d.ItemIDs = slices.Clone(d.ItemIDs)
 		d.OmittedItemIDs = slices.Clone(d.OmittedItemIDs)
-		h.Delivery = &d
-	}
+		return d
+	})
 	h.CreatedByProviderInstanceID = clonePtr(h.CreatedByProviderInstanceID)
 	return h
 }
@@ -992,81 +851,42 @@ func cloneContextSourcePoint(sp domain.ContextSourcePoint) domain.ContextSourceP
 
 func cloneContextTransfer(x domain.ContextTransfer) domain.ContextTransfer {
 	x.SourcePoint = cloneContextSourcePoint(x.SourcePoint)
-	if x.BasePoint != nil {
-		bp := cloneContextSourcePoint(*x.BasePoint)
-		x.BasePoint = &bp
-	}
+	x.BasePoint = clonePtrWith(x.BasePoint, cloneContextSourcePoint)
 	x.SourceProviderInstanceID = clonePtr(x.SourceProviderInstanceID)
 	x.TargetProviderInstanceID = clonePtr(x.TargetProviderInstanceID)
 	x.TargetRunID = clonePtr(x.TargetRunID)
-	if x.Resolution != nil {
-		res := *x.Resolution
+	x.Resolution = clonePtrWith(x.Resolution, func(res domain.ContextTransferResolution) domain.ContextTransferResolution {
 		res.ProviderThreadRef = cloneProviderRef(res.ProviderThreadRef)
 		res.ContextHandoffID = clonePtr(res.ContextHandoffID)
-		x.Resolution = &res
-	}
+		return res
+	})
 	x.ConsumedAt = clonePtr(x.ConsumedAt)
 	return x
 }
 
-func upsertRun(proj *domain.ThreadProjection, run domain.Run) {
-	if i := slices.IndexFunc(proj.Runs, func(existing domain.Run) bool { return existing.ID == run.ID }); i >= 0 {
-		proj.Runs[i] = run
-	} else {
-		proj.Runs = append(proj.Runs, run)
+func upsertByID[T any, ID comparable](items *[]T, item T, id func(T) ID) {
+	target := id(item)
+	if i := slices.IndexFunc(*items, func(existing T) bool { return id(existing) == target }); i >= 0 {
+		(*items)[i] = item
+		return
 	}
-	sort.SliceStable(proj.Runs, func(i, j int) bool {
-		return proj.Runs[i].Ordinal < proj.Runs[j].Ordinal
-	})
+	*items = append(*items, item)
 }
 
-func upsertAttempt(proj *domain.ThreadProjection, att domain.RunAttempt) {
-	for i := range proj.Attempts {
-		if proj.Attempts[i].ID == att.ID {
-			proj.Attempts[i] = att
-			return
-		}
+func findByID[T any, ID comparable](items []T, target ID, id func(T) ID) *T {
+	i := slices.IndexFunc(items, func(existing T) bool { return id(existing) == target })
+	if i < 0 {
+		return nil
 	}
-	proj.Attempts = append(proj.Attempts, att)
-}
-
-func upsertNode(proj *domain.ThreadProjection, node domain.ExecutionNode) {
-	for i := range proj.Nodes {
-		if proj.Nodes[i].ID == node.ID {
-			proj.Nodes[i] = node
-			return
-		}
-	}
-	proj.Nodes = append(proj.Nodes, node)
-}
-
-func upsertSubagent(proj *domain.ThreadProjection, sub domain.Subagent) {
-	for i := range proj.Subagents {
-		if proj.Subagents[i].ID == sub.ID {
-			proj.Subagents[i] = sub
-			return
-		}
-	}
-	proj.Subagents = append(proj.Subagents, sub)
-}
-
-func upsertProviderSession(proj *domain.ThreadProjection, ps domain.ProviderSession) {
-	for i := range proj.ProviderSessions {
-		if proj.ProviderSessions[i].ID == ps.ID {
-			proj.ProviderSessions[i] = ps
-			return
-		}
-	}
-	proj.ProviderSessions = append(proj.ProviderSessions, ps)
+	found := items[i]
+	return &found
 }
 
 func upsertProviderThread(proj *domain.ThreadProjection, pt domain.ProviderThread) {
-	for i := range proj.ProviderThreads {
-		if proj.ProviderThreads[i].ID == pt.ID {
-			pt.ContextUsage = carryTokenUsage(proj.ProviderThreads[i].ContextUsage, pt.ContextUsage)
-			proj.ProviderThreads[i] = pt
-			return
-		}
+	if i := slices.IndexFunc(proj.ProviderThreads, func(existing domain.ProviderThread) bool { return existing.ID == pt.ID }); i >= 0 {
+		pt.ContextUsage = carryTokenUsage(proj.ProviderThreads[i].ContextUsage, pt.ContextUsage)
+		proj.ProviderThreads[i] = pt
+		return
 	}
 	proj.ProviderThreads = append(proj.ProviderThreads, pt)
 }
@@ -1084,81 +904,57 @@ func carryTokenUsage(prev, next *domain.TokenUsage) *domain.TokenUsage {
 	return &merged
 }
 
-func upsertProviderTurn(proj *domain.ThreadProjection, turn domain.ProviderTurn) {
-	for i := range proj.ProviderTurns {
-		if proj.ProviderTurns[i].ID == turn.ID {
-			proj.ProviderTurns[i] = turn
-			return
-		}
-	}
-	proj.ProviderTurns = append(proj.ProviderTurns, turn)
-}
-
-func upsertRuntimeRequest(proj *domain.ThreadProjection, req domain.RuntimeRequest) {
-	for i := range proj.RuntimeRequests {
-		if proj.RuntimeRequests[i].ID == req.ID {
-			proj.RuntimeRequests[i] = req
-			return
-		}
-	}
-	proj.RuntimeRequests = append(proj.RuntimeRequests, req)
-}
-
 func upsertMessage(proj *domain.ThreadProjection, msg domain.ConversationMessage, appendDelta bool) {
-	for i := range proj.Messages {
-		if proj.Messages[i].ID == msg.ID {
-			if appendDelta {
-				proj.Messages[i].Text += msg.Text
-				proj.Messages[i].Streaming = msg.Streaming
-				proj.Messages[i].UpdatedAt = msg.UpdatedAt
-				if msg.RunID != nil {
-					proj.Messages[i].RunID = msg.RunID
-				}
-			} else {
-				proj.Messages[i] = msg
-			}
-			return
-		}
+	i := slices.IndexFunc(proj.Messages, func(existing domain.ConversationMessage) bool { return existing.ID == msg.ID })
+	if i < 0 {
+		proj.Messages = append(proj.Messages, msg)
+		return
 	}
-	proj.Messages = append(proj.Messages, msg)
+	if !appendDelta {
+		proj.Messages[i] = msg
+		return
+	}
+	proj.Messages[i].Text += msg.Text
+	proj.Messages[i].Streaming = msg.Streaming
+	proj.Messages[i].UpdatedAt = msg.UpdatedAt
+	if msg.RunID != nil {
+		proj.Messages[i].RunID = msg.RunID
+	}
 }
 
 func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendText, appendOutput bool, occurredAt time.Time) (domain.TurnItem, bool) {
-	for i := range proj.TurnItems {
-		if proj.TurnItems[i].ID == item.ID {
-			existing := &proj.TurnItems[i]
-			if appendText {
-				existing.Text += item.Text
-				existing.Streaming = item.Streaming
-				existing.Status = item.Status
-				existing.UpdatedAt = item.UpdatedAt
-				return *existing, true
-			}
-			if appendOutput {
-				existing.Output += item.Output
-				existing.UpdatedAt = item.UpdatedAt
-				if item.Status != "" {
-					existing.Status = item.Status
-				}
-				return *existing, true
-			}
-			replaced := item
-			replaced.Ordinal = cmp.Or(item.Ordinal, existing.Ordinal)
-			replaced.StartedAt = cmp.Or(item.StartedAt, existing.StartedAt)
-			if waitsInQueue(*existing) && !waitsInQueue(replaced) {
-				replaced.Ordinal = nextItemOrdinal(proj)
-				proj.TurnItems = append(slices.Delete(proj.TurnItems, i, i+1), replaced)
-				return replaced, false
-			}
-			proj.TurnItems[i] = replaced
-			return replaced, true
-		}
+	i := slices.IndexFunc(proj.TurnItems, func(existing domain.TurnItem) bool { return existing.ID == item.ID })
+	if i < 0 {
+		added := item
+		added.Ordinal = cmp.Or(item.Ordinal, nextItemOrdinal(proj))
+		added.StartedAt = cmp.Or(item.StartedAt, &occurredAt)
+		proj.TurnItems = append(proj.TurnItems, added)
+		return added, false
 	}
-	added := item
-	added.Ordinal = cmp.Or(item.Ordinal, nextItemOrdinal(proj))
-	added.StartedAt = cmp.Or(item.StartedAt, &occurredAt)
-	proj.TurnItems = append(proj.TurnItems, added)
-	return added, false
+	existing := &proj.TurnItems[i]
+	if appendText {
+		existing.Text += item.Text
+		existing.Streaming = item.Streaming
+		existing.Status = item.Status
+		existing.UpdatedAt = item.UpdatedAt
+		return *existing, true
+	}
+	if appendOutput {
+		existing.Output += item.Output
+		existing.UpdatedAt = item.UpdatedAt
+		existing.Status = cmp.Or(item.Status, existing.Status)
+		return *existing, true
+	}
+	replaced := item
+	replaced.Ordinal = cmp.Or(item.Ordinal, existing.Ordinal)
+	replaced.StartedAt = cmp.Or(item.StartedAt, existing.StartedAt)
+	if waitsInQueue(*existing) && !waitsInQueue(replaced) {
+		replaced.Ordinal = nextItemOrdinal(proj)
+		proj.TurnItems = append(slices.Delete(proj.TurnItems, i, i+1), replaced)
+		return replaced, false
+	}
+	proj.TurnItems[i] = replaced
+	return replaced, true
 }
 
 func waitsInQueue(item domain.TurnItem) bool {
@@ -1170,54 +966,4 @@ func nextItemOrdinal(proj *domain.ThreadProjection) int {
 		return 0
 	}
 	return proj.TurnItems[len(proj.TurnItems)-1].Ordinal + 1
-}
-
-func upsertPlan(proj *domain.ThreadProjection, plan domain.PlanArtifact) {
-	for i := range proj.Plans {
-		if proj.Plans[i].ID == plan.ID {
-			proj.Plans[i] = plan
-			return
-		}
-	}
-	proj.Plans = append(proj.Plans, plan)
-}
-
-func upsertCheckpointScope(proj *domain.ThreadProjection, scope domain.CheckpointScope) {
-	for i := range proj.CheckpointScopes {
-		if proj.CheckpointScopes[i].ID == scope.ID {
-			proj.CheckpointScopes[i] = scope
-			return
-		}
-	}
-	proj.CheckpointScopes = append(proj.CheckpointScopes, scope)
-}
-
-func upsertCheckpoint(proj *domain.ThreadProjection, cp domain.Checkpoint) {
-	for i := range proj.Checkpoints {
-		if proj.Checkpoints[i].ID == cp.ID {
-			proj.Checkpoints[i] = cp
-			return
-		}
-	}
-	proj.Checkpoints = append(proj.Checkpoints, cp)
-}
-
-func upsertContextHandoff(proj *domain.ThreadProjection, h domain.ContextHandoff) {
-	for i := range proj.ContextHandoffs {
-		if proj.ContextHandoffs[i].ID == h.ID {
-			proj.ContextHandoffs[i] = h
-			return
-		}
-	}
-	proj.ContextHandoffs = append(proj.ContextHandoffs, h)
-}
-
-func upsertContextTransfer(proj *domain.ThreadProjection, xfr domain.ContextTransfer) {
-	for i := range proj.ContextTransfers {
-		if proj.ContextTransfers[i].ID == xfr.ID {
-			proj.ContextTransfers[i] = xfr
-			return
-		}
-	}
-	proj.ContextTransfers = append(proj.ContextTransfers, xfr)
 }
