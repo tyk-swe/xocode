@@ -21,58 +21,51 @@ const (
 )
 
 type Renderer struct {
-	palette     ui.Palette
-	muted       lipgloss.Style
-	checked     lipgloss.Style
-	heading     lipgloss.Style
-	bold        lipgloss.Style
-	italic      lipgloss.Style
-	strike      lipgloss.Style
-	inlineCode  lipgloss.Style
-	linkText    lipgloss.Style
-	linkURL     lipgloss.Style
-	fileChip    lipgloss.Style
-	blockquote  lipgloss.Style
-	codeBlock   lipgloss.Style
-	codeLang    lipgloss.Style
-	tableHeader lipgloss.Style
-	border      lipgloss.Style
-	tableCell   lipgloss.Style
+	palette    ui.Palette
+	muted      lipgloss.Style
+	checked    lipgloss.Style
+	heading    lipgloss.Style
+	bold       lipgloss.Style
+	italic     lipgloss.Style
+	strike     lipgloss.Style
+	inlineCode lipgloss.Style
+	linkText   lipgloss.Style
+	linkURL    lipgloss.Style
+	blockquote lipgloss.Style
+	codeBlock  lipgloss.Style
+	codeLang   lipgloss.Style
+	border     lipgloss.Style
 }
 
 func New(palette ui.Palette) Renderer {
-	colored := func(c color.Color) lipgloss.Style { return lipgloss.NewStyle().Foreground(c) }
+	fg := func(c color.Color) lipgloss.Style { return lipgloss.NewStyle().Foreground(c) }
 	return Renderer{
-		palette:     palette,
-		muted:       colored(palette.Muted),
-		checked:     colored(palette.Success),
-		heading:     colored(palette.Markdown.Heading).Bold(true),
-		bold:        colored(palette.Markdown.Strong).Bold(true),
-		italic:      colored(palette.Markdown.Emphasis).Italic(true),
-		strike:      colored(palette.Muted).Strikethrough(true),
-		inlineCode:  colored(palette.Markdown.Code),
-		linkText:    colored(palette.Markdown.LinkText).Underline(true),
-		linkURL:     colored(palette.Markdown.Link),
-		fileChip:    colored(palette.Markdown.Code),
-		blockquote:  colored(palette.Markdown.Emphasis).Italic(true),
-		codeBlock:   colored(palette.Markdown.Text),
-		codeLang:    colored(palette.Muted).Bold(true),
-		tableHeader: colored(palette.Markdown.Heading).Bold(true),
-		border:      colored(palette.Border),
-		tableCell:   colored(palette.Markdown.Text),
+		palette:    palette,
+		muted:      fg(palette.Muted),
+		checked:    fg(palette.Success),
+		heading:    fg(palette.Markdown.Heading).Bold(true),
+		bold:       fg(palette.Markdown.Strong).Bold(true),
+		italic:     fg(palette.Markdown.Emphasis).Italic(true),
+		strike:     fg(palette.Muted).Strikethrough(true),
+		inlineCode: fg(palette.Markdown.Code),
+		linkText:   fg(palette.Markdown.LinkText).Underline(true),
+		linkURL:    fg(palette.Markdown.Link),
+		blockquote: fg(palette.Markdown.Emphasis).Italic(true),
+		codeBlock:  fg(palette.Markdown.Text),
+		codeLang:   fg(palette.Muted).Bold(true),
+		border:     fg(palette.Border),
 	}
 }
 
 func (r Renderer) Render(text string, width int) string {
-	return renderMarkdownBlocks(text, width, r, nil)
+	return r.renderBlocks(text, width, nil)
 }
 
-func renderMarkdownBlocks(text string, maxWidth int, md Renderer, proseStyle *lipgloss.Style) string {
+func (r Renderer) renderBlocks(text string, maxWidth int, proseStyle *lipgloss.Style) string {
 	if maxWidth <= 0 || strings.TrimSpace(text) == "" {
 		return ""
 	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	rawLines := strings.Split(strings.TrimRight(normalized, "\n"), "\n")
+	rawLines := strings.Split(strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), "\n"), "\n")
 	out := make([]string, 0, len(rawLines))
 
 	for i := 0; i < len(rawLines); {
@@ -89,66 +82,65 @@ func renderMarkdownBlocks(text string, maxWidth int, md Renderer, proseStyle *li
 
 		if fenceChar, fenceLen, lang, ok := parseFenceOpen(line); ok {
 			codeLines := make([]string, 0, 8)
-			i++
-			for i < len(rawLines) {
+			for i++; i < len(rawLines); i++ {
 				if isFenceClose(rawLines[i], fenceChar, fenceLen) {
 					i++
 					break
 				}
 				codeLines = append(codeLines, rawLines[i])
-				i++
 			}
-			out = append(out, renderFencedCodeBlock(lang, codeLines, maxWidth, md)...)
+			out = append(out, r.renderFencedCodeBlock(lang, codeLines, maxWidth)...)
 			continue
 		}
 
 		if isHorizontalRule(trimmed) {
-			out = append(out, md.muted.Render(strings.Repeat("─", maxWidth)))
+			out = append(out, r.muted.Render(strings.Repeat("─", maxWidth)))
 			i++
 			continue
 		}
 
 		if _, headingText, ok := parseHeading(line); ok {
-			out = append(out, renderHeading(headingText, maxWidth, md)...)
+			out = append(out, wrapStyledLines(r.renderInline(headingText, &r.heading), maxWidth)...)
 			i++
 			continue
 		}
 
-		if isBlockquoteLine(line) {
-			quoteLines := make([]string, 0, 4)
-			for i < len(rawLines) && isBlockquoteLine(rawLines[i]) {
-				quoteLines = append(quoteLines, stripBlockquotePrefix(rawLines[i]))
-				i++
+		if stripped, ok := stripBlockquotePrefix(line); ok {
+			quoteLines := []string{stripped}
+			for i++; i < len(rawLines); i++ {
+				next, ok := stripBlockquotePrefix(rawLines[i])
+				if !ok {
+					break
+				}
+				quoteLines = append(quoteLines, next)
 			}
-			out = append(out, renderBlockquote(quoteLines, maxWidth, md)...)
+			out = append(out, r.renderBlockquote(quoteLines, maxWidth)...)
 			continue
 		}
 
 		if i+1 < len(rawLines) && strings.Contains(line, "|") {
 			if aligns, ok := parseTableSeparator(rawLines[i+1]); ok {
 				headerCells := splitTableRow(line)
-				bodyRows := make([][]string, 0, 4)
-				i += 2
-				for i < len(rawLines) {
+				var bodyRows [][]string
+				for i += 2; i < len(rawLines); i++ {
 					rowTrim := strings.TrimSpace(rawLines[i])
 					if rowTrim == "" || !strings.Contains(rowTrim, "|") {
 						break
 					}
 					bodyRows = append(bodyRows, splitTableRow(rawLines[i]))
-					i++
 				}
-				out = append(out, renderTable(headerCells, aligns, bodyRows, maxWidth, md)...)
+				out = append(out, r.renderTable(headerCells, aligns, bodyRows, maxWidth)...)
 				continue
 			}
 		}
 
 		if item, ok := parseListItem(line); ok {
-			out = append(out, renderListItem(item, maxWidth, md, proseStyle)...)
+			out = append(out, r.renderListItem(item, maxWidth, proseStyle)...)
 			i++
 			continue
 		}
 
-		out = append(out, renderParagraphLine(line, maxWidth, md, proseStyle)...)
+		out = append(out, r.renderParagraphLine(line, maxWidth, proseStyle)...)
 		i++
 	}
 
@@ -159,19 +151,34 @@ func renderMarkdownBlocks(text string, maxWidth int, md Renderer, proseStyle *li
 }
 
 func Wrap(text string, width int) string {
-	if width <= 0 {
+	if width <= 0 || text == "" {
 		return ""
 	}
-	if text == "" {
-		return ""
-	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
 		out = append(out, wrapLinePreserveIndent(line, width)...)
 	}
 	return strings.Join(out, "\n")
+}
+
+func clampIndent(indent string, width int) (string, int) {
+	w := ansi.StringWidth(indent)
+	if w < width {
+		return indent, w
+	}
+	if width >= 8 {
+		return strings.Repeat(" ", width/4), width / 4
+	}
+	return "", 0
+}
+
+func prefixWrapped(indent string, wrapped []string, maxWidth int) []string {
+	out := make([]string, len(wrapped))
+	for i, wline := range wrapped {
+		out[i] = clipHardToWidth(indent+wline, maxWidth)
+	}
+	return out
 }
 
 func wrapLinePreserveIndent(line string, width int) []string {
@@ -182,43 +189,22 @@ func wrapLinePreserveIndent(line string, width int) []string {
 	if body == "" {
 		return []string{""}
 	}
-	indentW := ansi.StringWidth(indent)
-	if indentW >= width {
-		if width >= 8 {
-			indent = strings.Repeat(" ", width/4)
-			indentW = width / 4
-		} else {
-			indent = ""
-			indentW = 0
-		}
-	}
+	indent, indentW := clampIndent(indent, width)
 	avail := width - indentW
 	if ansi.StringWidth(body) <= avail {
 		return []string{indent + body}
 	}
-	wrapped := wrapStyledLines(body, avail)
-	res := make([]string, 0, len(wrapped))
-	for _, wline := range wrapped {
-		full := indent + wline
-		if ansi.StringWidth(full) > width {
-			full = clipHardToWidth(full, width)
-		}
-		res = append(res, full)
-	}
-	return res
+	return prefixWrapped(indent, wrapStyledLines(body, avail), width)
 }
 
 func splitLeadingIndent(line string, tabWidth int) (string, string) {
 	var b strings.Builder
-	idx := 0
-	for idx < len(line) {
+	for idx := 0; idx < len(line); idx++ {
 		switch line[idx] {
 		case ' ':
 			b.WriteByte(' ')
-			idx++
 		case '\t':
 			b.WriteString(strings.Repeat(" ", tabWidth))
-			idx++
 		default:
 			return b.String(), line[idx:]
 		}
@@ -226,11 +212,22 @@ func splitLeadingIndent(line string, tabWidth int) (string, string) {
 	return b.String(), ""
 }
 
-func wrapStyledLines(s string, width int) []string {
-	if width <= 0 {
-		return []string{""}
+func csiEnd(s string, start int) int {
+	if s[start] != '\x1b' || start+1 >= len(s) || s[start+1] != '[' {
+		return -1
 	}
-	if s == "" {
+	j := start + 2
+	for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
+		j++
+	}
+	if j >= len(s) {
+		return -1
+	}
+	return j
+}
+
+func wrapStyledLines(s string, width int) []string {
+	if width <= 0 || s == "" {
 		return []string{""}
 	}
 	if !strings.Contains(s, "\n") && ansi.StringWidth(s) <= width {
@@ -238,21 +235,19 @@ func wrapStyledLines(s string, width int) []string {
 	}
 
 	var lines []string
-	var line strings.Builder
-	lineW := 0
-	var space strings.Builder
-	spaceW := 0
-	var word strings.Builder
-	wordW := 0
+	var line, space, word strings.Builder
+	lineW, spaceW, wordW := 0, 0, 0
 
-	flushLine := func() {
-		lines = append(lines, trimTrailingPlainSpaces(line.String()))
-		line.Reset()
-		lineW = 0
+	clearSpace := func() {
 		space.Reset()
 		spaceW = 0
 	}
-
+	flushLine := func() {
+		lines = append(lines, strings.TrimRight(line.String(), " "))
+		line.Reset()
+		lineW = 0
+		clearSpace()
+	}
 	flushWord := func() {
 		if word.Len() == 0 {
 			return
@@ -261,14 +256,12 @@ func wrapStyledLines(s string, width int) []string {
 			flushLine()
 		}
 		if lineW == 0 && spaceW > 0 && spaceW+wordW > width {
-			space.Reset()
-			spaceW = 0
+			clearSpace()
 		}
 		if space.Len() > 0 {
 			line.WriteString(space.String())
 			lineW += spaceW
-			space.Reset()
-			spaceW = 0
+			clearSpace()
 		}
 		line.WriteString(word.String())
 		lineW += wordW
@@ -277,33 +270,24 @@ func wrapStyledLines(s string, width int) []string {
 	}
 
 	for i := 0; i < len(s); {
-		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				word.WriteString(s[i : j+1])
-				i = j + 1
-				continue
-			}
+		if end := csiEnd(s, i); end >= 0 {
+			word.WriteString(s[i : end+1])
+			i = end + 1
+			continue
 		}
-
 		if s[i] == '\n' {
 			flushWord()
 			flushLine()
 			i++
 			continue
 		}
-
 		cluster, cw := ansi.FirstGraphemeCluster(s[i:], ansi.GraphemeWidth)
 		if cluster == "" {
 			break
 		}
 		i += len(cluster)
 
-		r, _ := utf8.DecodeRuneInString(cluster)
-		if r == ' ' || r == '\t' {
+		if r, _ := utf8.DecodeRuneInString(cluster); r == ' ' || r == '\t' {
 			flushWord()
 			if r == '\t' {
 				space.WriteString("  ")
@@ -314,7 +298,6 @@ func wrapStyledLines(s string, width int) []string {
 			}
 			continue
 		}
-
 		if cw > width {
 			flushWord()
 			if lineW > 0 {
@@ -324,13 +307,11 @@ func wrapStyledLines(s string, width int) []string {
 			lineW = ansi.StringWidth(line.String())
 			continue
 		}
-
 		if wordW+cw > width {
 			if lineW > 0 {
 				flushLine()
 			} else {
-				space.Reset()
-				spaceW = 0
+				clearSpace()
 			}
 			if word.Len() > 0 {
 				line.WriteString(word.String())
@@ -340,10 +321,8 @@ func wrapStyledLines(s string, width int) []string {
 				flushLine()
 			}
 		}
-
 		word.WriteString(cluster)
 		wordW += cw
-
 		if (cluster == "/" || cluster == "-") && lineW+spaceW+wordW <= width {
 			flushWord()
 		}
@@ -351,18 +330,14 @@ func wrapStyledLines(s string, width int) []string {
 
 	flushWord()
 	if line.Len() > 0 || len(lines) == 0 {
-		lines = append(lines, trimTrailingPlainSpaces(line.String()))
+		lines = append(lines, strings.TrimRight(line.String(), " "))
 	}
 
 	balanced := rebalanceSGRLines(lines)
-	out := make([]string, 0, len(balanced))
-	for _, l := range balanced {
-		if ansi.StringWidth(l) > width {
-			l = clipHardToWidth(l, width)
-		}
-		out = append(out, l)
+	for i, l := range balanced {
+		balanced[i] = clipHardToWidth(l, width)
 	}
-	return out
+	return balanced
 }
 
 func clipHardToWidth(s string, width int) string {
@@ -375,22 +350,11 @@ func clipHardToWidth(s string, width int) string {
 	return ansi.Truncate(s, width, "")
 }
 
-func trimTrailingPlainSpaces(s string) string {
-	end := len(s)
-	for end > 0 && s[end-1] == ' ' {
-		end--
-	}
-	return s[:end]
-}
-
 func rebalanceSGRLines(lines []string) []string {
 	out := make([]string, len(lines))
 	active := ""
 	for i, line := range lines {
-		cur := line
-		if active != "" {
-			cur = active + cur
-		}
+		cur := active + line
 		active = updateActiveSGR(active, line)
 		if active != "" {
 			cur += "\x1b[0m"
@@ -403,15 +367,9 @@ func rebalanceSGRLines(lines []string) []string {
 func updateActiveSGR(active, line string) string {
 	state := active
 	for i := 0; i < len(line); i++ {
-		if line[i] != '\x1b' || i+1 >= len(line) || line[i+1] != '[' {
+		j := csiEnd(line, i)
+		if j < 0 {
 			continue
-		}
-		j := i + 2
-		for j < len(line) && !((line[j] >= 'A' && line[j] <= 'Z') || (line[j] >= 'a' && line[j] <= 'z')) {
-			j++
-		}
-		if j >= len(line) {
-			break
 		}
 		if line[j] == 'm' {
 			seq := line[i : j+1]
@@ -426,23 +384,29 @@ func updateActiveSGR(active, line string) string {
 	return state
 }
 
-func parseFenceOpen(line string) (byte, int, string, bool) {
-	leading := 0
-	for leading < len(line) && line[leading] == ' ' && leading < 3 {
-		leading++
+func trimMax3Spaces(line string) string {
+	n := 0
+	for n < len(line) && n < 3 && line[n] == ' ' {
+		n++
 	}
-	rest := line[leading:]
-	if len(rest) < 3 {
+	return line[n:]
+}
+
+func countRun(s string, ch byte) int {
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	return n
+}
+
+func parseFenceOpen(line string) (byte, int, string, bool) {
+	rest := trimMax3Spaces(line)
+	if len(rest) < 3 || (rest[0] != '`' && rest[0] != '~') {
 		return 0, 0, "", false
 	}
 	ch := rest[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, "", false
-	}
-	count := 0
-	for count < len(rest) && rest[count] == ch {
-		count++
-	}
+	count := countRun(rest, ch)
 	if count < 3 {
 		return 0, 0, "", false
 	}
@@ -458,66 +422,50 @@ func parseFenceOpen(line string) (byte, int, string, bool) {
 }
 
 func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
-	leading := 0
-	for leading < len(line) && line[leading] == ' ' && leading < 3 {
-		leading++
-	}
-	rest := line[leading:]
-	count := 0
-	for count < len(rest) && rest[count] == fenceChar {
-		count++
-	}
-	if count < fenceLen {
-		return false
-	}
-	return strings.TrimSpace(rest[count:]) == ""
+	rest := trimMax3Spaces(line)
+	count := countRun(rest, fenceChar)
+	return count >= fenceLen && strings.TrimSpace(rest[count:]) == ""
 }
 
-func renderFencedCodeBlock(lang string, codeLines []string, maxWidth int, md Renderer) []string {
+func (r Renderer) renderFencedCodeBlock(lang string, codeLines []string, maxWidth int) []string {
 	out := make([]string, 0, len(codeLines)+2)
 	if maxWidth < 4 {
 		for _, cl := range codeLines {
-			out = append(out, wrapStyledLines(md.codeBlock.Render(cl), maxWidth)...)
+			out = append(out, wrapStyledLines(r.codeBlock.Render(cl), maxWidth)...)
 		}
 		return out
 	}
 
 	barTarget := min(maxWidth, 40)
 	if lang != "" {
-		badge := md.codeLang.Render(" " + lang + " ")
-		prefix := md.border.Render("╭─ ") + badge + " "
-		prefixW := ansi.StringWidth(prefix)
-		if prefixW >= maxWidth {
-			out = append(out, truncate(prefix, maxWidth))
+		prefix := r.border.Render("╭─ ") + r.codeLang.Render(" "+lang+" ") + " "
+		if prefixW := ansi.StringWidth(prefix); prefixW >= maxWidth {
+			out = append(out, ansi.Truncate(prefix, maxWidth, "…"))
 		} else {
-			rem := max(barTarget-prefixW, 0)
-			if prefixW+rem > maxWidth {
-				rem = maxWidth - prefixW
-			}
-			out = append(out, prefix+md.border.Render(strings.Repeat("─", rem)))
+			rem := min(max(barTarget-prefixW, 0), maxWidth-prefixW)
+			out = append(out, prefix+r.border.Render(strings.Repeat("─", rem)))
 		}
 	} else {
-		out = append(out, md.border.Render("╭"+strings.Repeat("─", max(barTarget-1, 0))))
+		out = append(out, r.border.Render("╭"+strings.Repeat("─", max(barTarget-1, 0))))
 	}
 
-	gutter := md.border.Render("│ ")
+	gutter := r.border.Render("│ ")
 	codeWidth := max(maxWidth-2, 1)
 	tabSize := 4
 	if codeWidth < 36 {
 		tabSize = 2
 	}
 
-	source := strings.ReplaceAll(strings.Join(codeLines, "\n"), "\t", strings.Repeat(" ", tabSize))
 	if len(codeLines) > 0 {
-		for _, line := range md.palette.Highlight(source, lang) {
+		source := strings.ReplaceAll(strings.Join(codeLines, "\n"), "\t", strings.Repeat(" ", tabSize))
+		for _, line := range r.palette.Highlight(source, lang) {
 			for _, row := range ui.Wrap(line, codeWidth) {
-				out = append(out, gutter+ui.Render(row, md.codeBlock))
+				out = append(out, gutter+ui.Render(row, r.codeBlock))
 			}
 		}
 	}
 
-	out = append(out, md.border.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
-	return out
+	return append(out, r.border.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
 }
 
 func isHorizontalRule(trimmed string) bool {
@@ -530,37 +478,22 @@ func isHorizontalRule(trimmed string) bool {
 		if r == ' ' || r == '\t' {
 			continue
 		}
-		if r != '-' && r != '*' && r != '_' {
+		if (r != '-' && r != '*' && r != '_') || (marker != 0 && r != marker) {
 			return false
 		}
-		if marker == 0 {
-			marker = r
-		} else if r != marker {
-			return false
-		}
+		marker = r
 		count++
 	}
 	return count >= 3
 }
 
 func parseHeading(line string) (int, string, bool) {
-	leading := 0
-	for leading < len(line) && line[leading] == ' ' && leading < 3 {
-		leading++
-	}
-	rest := line[leading:]
-	level := 0
-	for level < len(rest) && rest[level] == '#' && level < 6 {
-		level++
-	}
-	if level == 0 {
-		return 0, "", false
-	}
-	if level < len(rest) && rest[level] != ' ' && rest[level] != '\t' {
+	rest := trimMax3Spaces(line)
+	level := min(countRun(rest, '#'), 6)
+	if level == 0 || (level < len(rest) && rest[level] != ' ' && rest[level] != '\t') {
 		return 0, "", false
 	}
 	content := strings.TrimSpace(rest[level:])
-	content = strings.TrimRight(content, " \t")
 	if strings.HasSuffix(content, "#") {
 		trimmedHashes := strings.TrimRight(content, "#")
 		if trimmedHashes == "" || strings.HasSuffix(trimmedHashes, " ") || strings.HasSuffix(trimmedHashes, "\t") {
@@ -570,51 +503,29 @@ func parseHeading(line string) (int, string, bool) {
 	return level, content, true
 }
 
-func renderHeading(content string, maxWidth int, md Renderer) []string {
-	rendered := renderInlineMarkdown(content, md, &md.heading)
-	return wrapStyledLines(rendered, maxWidth)
+func stripBlockquotePrefix(line string) (string, bool) {
+	rest := trimMax3Spaces(line)
+	if !strings.HasPrefix(rest, ">") {
+		return "", false
+	}
+	return strings.TrimPrefix(rest[1:], " "), true
 }
 
-func isBlockquoteLine(line string) bool {
-	leading := 0
-	for leading < len(line) && line[leading] == ' ' && leading < 3 {
-		leading++
-	}
-	return leading < len(line) && line[leading] == '>'
-}
-
-func stripBlockquotePrefix(line string) string {
-	leading := 0
-	for leading < len(line) && line[leading] == ' ' && leading < 3 {
-		leading++
-	}
-	if leading >= len(line) || line[leading] != '>' {
-		return line
-	}
-	rest := line[leading+1:]
-	if strings.HasPrefix(rest, " ") {
-		return rest[1:]
-	}
-	return rest
-}
-
-func renderBlockquote(quoteLines []string, maxWidth int, md Renderer) []string {
+func (r Renderer) renderBlockquote(quoteLines []string, maxWidth int) []string {
 	if maxWidth <= 2 {
-		return wrapStyledLines(md.blockquote.Render(strings.Join(quoteLines, " ")), maxWidth)
+		return wrapStyledLines(r.blockquote.Render(strings.Join(quoteLines, " ")), maxWidth)
 	}
-	innerWidth := maxWidth - 2
-	quoteStyle := md.blockquote
-	inner := renderMarkdownBlocks(strings.Join(quoteLines, "\n"), innerWidth, md, &quoteStyle)
-	bar := md.border.Render("│ ")
+	quoteStyle := r.blockquote
+	inner := r.renderBlocks(strings.Join(quoteLines, "\n"), maxWidth-2, &quoteStyle)
+	bar := r.border.Render("│ ")
 	if inner == "" {
 		return []string{bar}
 	}
 	parts := strings.Split(inner, "\n")
-	out := make([]string, len(parts))
 	for i, p := range parts {
-		out[i] = bar + p
+		parts[i] = bar + p
 	}
-	return out
+	return parts
 }
 
 type parsedListItem struct {
@@ -630,125 +541,71 @@ func parseListItem(line string) (parsedListItem, bool) {
 	if len(rest) < 2 {
 		return parsedListItem{}, false
 	}
-
 	if (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') && (rest[1] == ' ' || rest[1] == '\t') {
 		body := strings.TrimLeft(rest[2:], " \t")
 		task := 0
 		switch {
 		case strings.HasPrefix(body, "[ ] "):
-			task = 1
-			body = body[4:]
+			task, body = 1, body[4:]
 		case strings.HasPrefix(body, "[x] "), strings.HasPrefix(body, "[X] "):
-			task = 2
-			body = body[4:]
+			task, body = 2, body[4:]
 		}
-		return parsedListItem{
-			indent:  indent,
-			marker:  string(rest[0]),
-			ordered: false,
-			task:    task,
-			body:    body,
-		}, true
+		return parsedListItem{indent: indent, marker: string(rest[0]), task: task, body: body}, true
 	}
 
 	digits := 0
-	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' && digits < 9 {
+	for digits < len(rest) && digits < 9 && rest[digits] >= '0' && rest[digits] <= '9' {
 		digits++
 	}
 	if digits > 0 && digits+1 < len(rest) && (rest[digits] == '.' || rest[digits] == ')') && (rest[digits+1] == ' ' || rest[digits+1] == '\t') {
-		return parsedListItem{
-			indent:  indent,
-			marker:  rest[:digits+1],
-			ordered: true,
-			body:    strings.TrimLeft(rest[digits+2:], " \t"),
-		}, true
+		return parsedListItem{indent: indent, marker: rest[:digits+1], ordered: true, body: strings.TrimLeft(rest[digits+2:], " \t")}, true
 	}
-
 	return parsedListItem{}, false
 }
 
-func renderListItem(item parsedListItem, maxWidth int, md Renderer, proseStyle *lipgloss.Style) []string {
+func (r Renderer) renderListItem(item parsedListItem, maxWidth int, proseStyle *lipgloss.Style) []string {
 	indent := item.indent
 	indentW := ansi.StringWidth(indent)
 
-	var rawMarker string
-	var styledMarker string
+	markerText, markerStyle := "•", r.muted
 	switch {
 	case item.ordered:
-		rawMarker = item.marker + " "
-		styledMarker = md.muted.Render(item.marker) + " "
+		markerText = item.marker
 	case item.task == 1:
-		rawMarker = "☐ "
-		styledMarker = md.muted.Render("☐") + " "
+		markerText = "☐"
 	case item.task == 2:
-		rawMarker = "☑ "
-		styledMarker = md.checked.Render("☑") + " "
-	default:
-		depth := indentW / 2
-		bullet := "•"
-		switch {
-		case depth == 1:
-			bullet = "◦"
-		case depth >= 2:
-			bullet = "▪"
-		}
-		rawMarker = bullet + " "
-		styledMarker = md.muted.Render(bullet) + " "
+		markerText, markerStyle = "☑", r.checked
+	case indentW/2 == 1:
+		markerText = "◦"
+	case indentW/2 >= 2:
+		markerText = "▪"
 	}
+	styledMarker := markerStyle.Render(markerText) + " "
+	markerW := ansi.StringWidth(markerText) + 1
 
-	markerW := ansi.StringWidth(rawMarker)
 	if indentW+markerW+1 >= maxWidth {
-		maxIndent := max(maxWidth-markerW-2, 0)
-		indent = strings.Repeat(" ", maxIndent)
-		indentW = maxIndent
+		indentW = max(maxWidth-markerW-2, 0)
+		indent = strings.Repeat(" ", indentW)
 	}
 	prefixW := indentW + markerW
-	bodyWidth := max(maxWidth-prefixW, 1)
-
-	renderedBody := renderInlineMarkdown(item.body, md, proseStyle)
-	wrapped := wrapStyledLines(renderedBody, bodyWidth)
+	wrapped := wrapStyledLines(r.renderInline(item.body, proseStyle), max(maxWidth-prefixW, 1))
 	hanging := strings.Repeat(" ", prefixW)
 
 	out := make([]string, len(wrapped))
 	for i, wline := range wrapped {
-		var line string
+		prefix := hanging
 		if i == 0 {
-			line = indent + styledMarker + wline
-		} else {
-			line = hanging + wline
+			prefix = indent + styledMarker
 		}
-		if ansi.StringWidth(line) > maxWidth {
-			line = clipHardToWidth(line, maxWidth)
-		}
-		out[i] = line
+		out[i] = clipHardToWidth(prefix+wline, maxWidth)
 	}
 	return out
 }
 
-func renderParagraphLine(line string, maxWidth int, md Renderer, proseStyle *lipgloss.Style) []string {
+func (r Renderer) renderParagraphLine(line string, maxWidth int, proseStyle *lipgloss.Style) []string {
 	indent, body := splitLeadingIndent(line, 2)
-	indentW := ansi.StringWidth(indent)
-	if indentW >= maxWidth {
-		if maxWidth >= 8 {
-			indent = strings.Repeat(" ", maxWidth/4)
-			indentW = maxWidth / 4
-		} else {
-			indent = ""
-			indentW = 0
-		}
-	}
-	avail := max(maxWidth-indentW, 1)
-	rendered := renderInlineMarkdown(body, md, proseStyle)
-	wrapped := wrapStyledLines(rendered, avail)
-	out := make([]string, len(wrapped))
-	for i, wline := range wrapped {
-		full := indent + wline
-		if ansi.StringWidth(full) > maxWidth {
-			full = clipHardToWidth(full, maxWidth)
-		}
-		out[i] = full
-	}
-	return out
+	indent, indentW := clampIndent(indent, maxWidth)
+	return prefixWrapped(indent, wrapStyledLines(r.renderInline(body, proseStyle), max(maxWidth-indentW, 1)), maxWidth)
 }
 
 func parseTableSeparator(line string) ([]tableAlign, bool) {
@@ -763,19 +620,15 @@ func parseTableSeparator(line string) ([]tableAlign, bool) {
 	aligns := make([]tableAlign, 0, len(cells))
 	for _, c := range cells {
 		cell := strings.TrimSpace(c)
-		if cell == "" {
-			return nil, false
-		}
-		leftColon := strings.HasPrefix(cell, ":")
-		rightColon := strings.HasSuffix(cell, ":")
 		core := strings.Trim(cell, ":")
-		if len(core) == 0 || strings.Trim(core, "-") != "" {
+		if cell == "" || core == "" || strings.Trim(core, "-") != "" {
 			return nil, false
 		}
+		left, right := strings.HasPrefix(cell, ":"), strings.HasSuffix(cell, ":")
 		switch {
-		case leftColon && rightColon:
+		case left && right:
 			aligns = append(aligns, tableAlignCenter)
-		case rightColon:
+		case right:
 			aligns = append(aligns, tableAlignRight)
 		default:
 			aligns = append(aligns, tableAlignLeft)
@@ -785,8 +638,7 @@ func parseTableSeparator(line string) ([]tableAlign, bool) {
 }
 
 func splitTableRow(line string) []string {
-	trimmed := strings.TrimSpace(line)
-	trimmed = strings.TrimPrefix(trimmed, "|")
+	trimmed := strings.TrimPrefix(strings.TrimSpace(line), "|")
 	if strings.HasSuffix(trimmed, "|") && !strings.HasSuffix(trimmed, `\|`) {
 		trimmed = strings.TrimSuffix(trimmed, "|")
 	}
@@ -795,81 +647,60 @@ func splitTableRow(line string) []string {
 	var cur strings.Builder
 	inCode := false
 	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
-		if ch == '\\' && i+1 < len(trimmed) && trimmed[i+1] == '|' {
+		switch ch := trimmed[i]; {
+		case ch == '\\' && i+1 < len(trimmed) && trimmed[i+1] == '|':
 			cur.WriteByte('|')
 			i++
-			continue
-		}
-		if ch == '`' {
+		case ch == '`':
 			inCode = !inCode
 			cur.WriteByte(ch)
-			continue
-		}
-		if ch == '|' && !inCode {
+		case ch == '|' && !inCode:
 			cells = append(cells, strings.TrimSpace(cur.String()))
 			cur.Reset()
-			continue
+		default:
+			cur.WriteByte(ch)
 		}
-		cur.WriteByte(ch)
 	}
-	cells = append(cells, strings.TrimSpace(cur.String()))
-	return cells
+	return append(cells, strings.TrimSpace(cur.String()))
 }
 
-func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int, md Renderer) []string {
+func (r Renderer) renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth int) []string {
 	cols := max(len(header), len(aligns))
-	for _, r := range rows {
-		if len(r) > cols {
-			cols = len(r)
-		}
+	for _, row := range rows {
+		cols = max(cols, len(row))
 	}
 	if cols == 0 {
 		return nil
 	}
-
-	sepOverhead := (cols - 1) * 3
-	avail := maxWidth - sepOverhead
+	avail := maxWidth - (cols-1)*3
 	if avail < cols*3 {
-		return renderCompactStackedTable(header, rows, maxWidth, md)
+		return r.renderCompactStackedTable(header, rows, maxWidth)
 	}
 
-	padRow := func(r []string) []string {
-		padded := make([]string, cols)
-		copy(padded, r)
-		return padded
-	}
-
-	headerStyle := md.tableHeader
-	cellStyle := md.tableCell
-
-	styledHeader := make([]string, cols)
-	for c, val := range padRow(header) {
-		styledHeader[c] = renderInlineMarkdown(val, md, &headerStyle)
-	}
-
-	styledRows := make([][]string, len(rows))
-	for ri, r := range rows {
-		sr := make([]string, cols)
-		for c, val := range padRow(r) {
-			sr[c] = renderInlineMarkdown(val, md, &cellStyle)
+	styleRow := func(cells []string, style *lipgloss.Style) []string {
+		styled := make([]string, cols)
+		for c := range cols {
+			if c < len(cells) {
+				styled[c] = r.renderInline(cells[c], style)
+			}
 		}
-		styledRows[ri] = sr
+		return styled
+	}
+
+	styledHeader := styleRow(header, &r.heading)
+	styledRows := make([][]string, len(rows))
+	for ri, row := range rows {
+		styledRows[ri] = styleRow(row, &r.codeBlock)
 	}
 
 	colW := make([]int, cols)
+	totalW := 0
 	for c := range cols {
 		w := max(ansi.StringWidth(styledHeader[c]), 1)
 		for _, sr := range styledRows {
-			if cw := ansi.StringWidth(sr[c]); cw > w {
-				w = cw
-			}
+			w = max(w, ansi.StringWidth(sr[c]))
 		}
 		colW[c] = w
-	}
-
-	totalW := 0
-	for _, w := range colW {
 		totalW += w
 	}
 	for totalW > avail {
@@ -886,72 +717,58 @@ func renderTable(header []string, aligns []tableAlign, rows [][]string, maxWidth
 		totalW--
 	}
 
-	colAlign := func(c int) tableAlign {
-		if c < len(aligns) {
-			return aligns[c]
-		}
-		return tableAlignLeft
-	}
-
-	sep := md.border.Render(" │ ")
+	sep := r.border.Render(" │ ")
 	renderStyledRow := func(cells []string) []string {
 		wrappedCols := make([][]string, cols)
 		height := 1
 		for c := range cols {
 			wrappedCols[c] = wrapStyledLines(cells[c], colW[c])
-			if len(wrappedCols[c]) > height {
-				height = len(wrappedCols[c])
-			}
+			height = max(height, len(wrappedCols[c]))
 		}
 		lines := make([]string, height)
+		parts := make([]string, cols)
 		for lineIdx := range height {
-			parts := make([]string, cols)
 			for c := range cols {
 				seg := ""
 				if lineIdx < len(wrappedCols[c]) {
 					seg = wrappedCols[c][lineIdx]
 				}
-				parts[c] = alignTableCell(seg, colW[c], colAlign(c))
+				align := tableAlignLeft
+				if c < len(aligns) {
+					align = aligns[c]
+				}
+				parts[c] = alignTableCell(seg, colW[c], align)
 			}
-			rowLine := strings.Join(parts, sep)
-			if ansi.StringWidth(rowLine) > maxWidth {
-				rowLine = clipHardToWidth(rowLine, maxWidth)
-			}
-			lines[lineIdx] = rowLine
+			lines[lineIdx] = clipHardToWidth(strings.Join(parts, sep), maxWidth)
 		}
 		return lines
 	}
 
 	out := make([]string, 0, len(rows)+2)
 	out = append(out, renderStyledRow(styledHeader)...)
-
 	dividerParts := make([]string, cols)
 	for c := range cols {
 		dividerParts[c] = strings.Repeat("─", colW[c])
 	}
-	out = append(out, md.border.Render(strings.Join(dividerParts, "─┼─")))
-
+	out = append(out, r.border.Render(strings.Join(dividerParts, "─┼─")))
 	for _, sr := range styledRows {
 		out = append(out, renderStyledRow(sr)...)
 	}
 	return out
 }
 
-func renderCompactStackedTable(header []string, rows [][]string, maxWidth int, md Renderer) []string {
+func (r Renderer) renderCompactStackedTable(header []string, rows [][]string, maxWidth int) []string {
 	out := make([]string, 0, len(rows)*max(len(header), 1))
-	headerStyle := md.tableHeader
 	for ri, row := range rows {
 		if ri > 0 {
-			out = append(out, md.muted.Render(strings.Repeat("─", min(maxWidth, 16))))
+			out = append(out, r.muted.Render(strings.Repeat("─", min(maxWidth, 16))))
 		}
 		for ci, val := range row {
-			label := ""
+			line := r.renderInline(val, nil)
 			if ci < len(header) {
-				label = strings.TrimSpace(header[ci])
-			}
-			line := renderInlineMarkdown(val, md, nil)
-			if label != "" {
-				line = renderInlineMarkdown(label, md, &headerStyle) + md.muted.Render(": ") + line
+				if label := strings.TrimSpace(header[ci]); label != "" {
+					line = r.renderInline(label, &r.heading) + r.muted.Render(": ") + line
+				}
 			}
 			out = append(out, wrapStyledLines(line, maxWidth)...)
 		}
@@ -970,31 +787,27 @@ func alignTableCell(s string, width int, align tableAlign) string {
 		return strings.Repeat(" ", pad) + s
 	case tableAlignCenter:
 		left := pad / 2
-		right := pad - left
-		return strings.Repeat(" ", left) + s + strings.Repeat(" ", right)
+		return strings.Repeat(" ", left) + s + strings.Repeat(" ", pad-left)
 	default:
 		return s + strings.Repeat(" ", pad)
 	}
 }
 
-func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) string {
+func (r Renderer) renderInline(s string, baseStyle *lipgloss.Style) string {
 	if s == "" {
 		return ""
 	}
-	var out strings.Builder
-	var plain strings.Builder
+	var out, plain strings.Builder
 
 	flushPlain := func() {
 		if plain.Len() == 0 {
 			return
 		}
-		text := styleBareFilePaths(plain.String(), md, baseStyle)
-		out.WriteString(text)
+		out.WriteString(r.styleBareFilePaths(plain.String(), baseStyle))
 		plain.Reset()
 	}
 
-	i := 0
-	for i < len(s) {
+	for i := 0; i < len(s); {
 		ch := s[i]
 
 		if ch == '\\' && i+1 < len(s) && isEscapableMarkdownChar(s[i+1]) {
@@ -1004,10 +817,7 @@ func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) stri
 		}
 
 		if ch == '`' {
-			ticks := 0
-			for i+ticks < len(s) && s[i+ticks] == '`' {
-				ticks++
-			}
+			ticks := countRun(s[i:], '`')
 			delim := s[i : i+ticks]
 			if closeIdx := strings.Index(s[i+ticks:], delim); closeIdx >= 0 {
 				flushPlain()
@@ -1015,11 +825,7 @@ func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) stri
 				if len(inner) >= 2 && strings.HasPrefix(inner, " ") && strings.HasSuffix(inner, " ") && strings.TrimSpace(inner) != "" {
 					inner = inner[1 : len(inner)-1]
 				}
-				if looksLikeFilePath(inner) {
-					out.WriteString(md.fileChip.Render(inner))
-				} else {
-					out.WriteString(md.inlineCode.Render(inner))
-				}
+				out.WriteString(r.inlineCode.Render(inner))
 				i += ticks + closeIdx + ticks
 				continue
 			}
@@ -1030,77 +836,22 @@ func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) stri
 				flushPlain()
 				switch {
 				case target == "" || target == label:
-					out.WriteString(md.linkText.Render(label))
+					out.WriteString(r.linkText.Render(label))
 				case looksLikeFilePath(target):
-					out.WriteString(md.fileChip.Render(label))
+					out.WriteString(r.inlineCode.Render(label))
 				default:
-					out.WriteString(md.linkText.Render(label))
-					out.WriteString(" ")
-					out.WriteString(md.linkURL.Render("(" + target + ")"))
+					out.WriteString(r.linkText.Render(label) + " " + r.linkURL.Render("("+target+")"))
 				}
 				i = nextIdx
 				continue
 			}
 		}
 
-		if strings.HasPrefix(s[i:], "***") {
-			if closeIdx := findClosingDelimiter(s, i+3, "***", false); closeIdx >= 0 {
-				flushPlain()
-				style := md.bold.Italic(true)
-				out.WriteString(renderInlineMarkdown(s[i+3:closeIdx], md, &style))
-				i = closeIdx + 3
-				continue
-			}
-		}
-
-		if strings.HasPrefix(s[i:], "**") {
-			if closeIdx := findClosingDelimiter(s, i+2, "**", false); closeIdx >= 0 {
-				flushPlain()
-				style := md.bold
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
-				i = closeIdx + 2
-				continue
-			}
-		}
-
-		if strings.HasPrefix(s[i:], "__") && isWordBoundaryBefore(s, i) {
-			if closeIdx := findClosingDelimiter(s, i+2, "__", true); closeIdx >= 0 {
-				flushPlain()
-				style := md.bold
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
-				i = closeIdx + 2
-				continue
-			}
-		}
-
-		if strings.HasPrefix(s[i:], "~~") {
-			if closeIdx := findClosingDelimiter(s, i+2, "~~", false); closeIdx >= 0 {
-				flushPlain()
-				style := md.strike
-				out.WriteString(renderInlineMarkdown(s[i+2:closeIdx], md, &style))
-				i = closeIdx + 2
-				continue
-			}
-		}
-
-		if ch == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' {
-			if closeIdx := findClosingSingle(s, i+1, '*', false); closeIdx >= 0 {
-				flushPlain()
-				style := md.italic
-				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], md, &style))
-				i = closeIdx + 1
-				continue
-			}
-		}
-
-		if ch == '_' && isWordBoundaryBefore(s, i) && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '_' {
-			if closeIdx := findClosingSingle(s, i+1, '_', true); closeIdx >= 0 {
-				flushPlain()
-				style := md.italic
-				out.WriteString(renderInlineMarkdown(s[i+1:closeIdx], md, &style))
-				i = closeIdx + 1
-				continue
-			}
+		if inner, nextIdx, style, ok := r.matchInlineDelim(s, i); ok {
+			flushPlain()
+			out.WriteString(r.renderInline(inner, &style))
+			i = nextIdx
+			continue
 		}
 
 		_, size := utf8.DecodeRuneInString(s[i:])
@@ -1112,76 +863,86 @@ func renderInlineMarkdown(s string, md Renderer, baseStyle *lipgloss.Style) stri
 	return out.String()
 }
 
-func isEscapableMarkdownChar(b byte) bool {
-	switch b {
-	case '\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '~', '|':
-		return true
-	default:
-		return false
+func (r Renderer) matchInlineDelim(s string, i int) (string, int, lipgloss.Style, bool) {
+	type multiSpec struct {
+		delim        string
+		wordBoundary bool
+		style        lipgloss.Style
 	}
+	for _, spec := range []multiSpec{
+		{"***", false, r.bold.Italic(true)},
+		{"**", false, r.bold},
+		{"__", true, r.bold},
+		{"~~", false, r.strike},
+	} {
+		if strings.HasPrefix(s[i:], spec.delim) && (!spec.wordBoundary || isWordBoundaryBefore(s, i)) {
+			start := i + len(spec.delim)
+			if closeIdx := findClosingDelimiter(s, start, spec.delim, spec.wordBoundary); closeIdx >= 0 {
+				return s[start:closeIdx], closeIdx + len(spec.delim), spec.style, true
+			}
+		}
+	}
+	ch := s[i]
+	if (ch == '*' || ch == '_') && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != ch {
+		wordBoundary := ch == '_'
+		if !wordBoundary || isWordBoundaryBefore(s, i) {
+			if closeIdx := findClosingSingle(s, i+1, ch, wordBoundary); closeIdx >= 0 {
+				return s[i+1 : closeIdx], closeIdx + 1, r.italic, true
+			}
+		}
+	}
+	return "", 0, lipgloss.Style{}, false
 }
 
-func parseInlineLink(s string, start int) (string, string, int, bool) {
+func isEscapableMarkdownChar(b byte) bool {
+	return strings.IndexByte("\\`*_[](){}#+-!.~|", b) >= 0
+}
+
+func findBalanced(s string, start int, open, close byte) int {
 	depth := 0
-	closeBracket := -1
 	for i := start; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) {
 			i++
 			continue
 		}
-		if s[i] == '[' {
+		switch s[i] {
+		case open:
 			depth++
-		} else if s[i] == ']' {
+		case close:
 			depth--
 			if depth == 0 {
-				closeBracket = i
-				break
+				return i
 			}
 		}
 	}
+	return -1
+}
+
+func parseInlineLink(s string, start int) (string, string, int, bool) {
+	closeBracket := findBalanced(s, start, '[', ']')
 	if closeBracket < 0 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
 		return "", "", 0, false
 	}
-	parenDepth := 0
-	closeParen := -1
-	for i := closeBracket + 1; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			continue
-		}
-		if s[i] == '(' {
-			parenDepth++
-		} else if s[i] == ')' {
-			parenDepth--
-			if parenDepth == 0 {
-				closeParen = i
-				break
-			}
-		}
-	}
+	closeParen := findBalanced(s, closeBracket+1, '(', ')')
 	if closeParen < 0 {
 		return "", "", 0, false
 	}
-	label := s[start+1 : closeBracket]
-	target := strings.TrimSpace(s[closeBracket+2 : closeParen])
-	return label, target, closeParen + 1, true
+	return s[start+1 : closeBracket], strings.TrimSpace(s[closeBracket+2 : closeParen]), closeParen + 1, true
 }
 
 func findClosingDelimiter(s string, start int, delim string, requireWordBoundary bool) int {
 	if start >= len(s) || s[start] == ' ' || s[start] == '\t' {
 		return -1
 	}
-	searchFrom := start
-	for searchFrom < len(s) {
+	for searchFrom := start; searchFrom < len(s); {
 		rel := strings.Index(s[searchFrom:], delim)
 		if rel < 0 {
 			return -1
 		}
 		idx := searchFrom + rel
-		if idx > start && s[idx-1] != ' ' && s[idx-1] != '\t' && s[idx-1] != '\\' {
-			if !requireWordBoundary || isWordBoundaryAfter(s, idx+len(delim)) {
-				return idx
-			}
+		if idx > start && s[idx-1] != ' ' && s[idx-1] != '\t' && s[idx-1] != '\\' &&
+			(!requireWordBoundary || isWordBoundaryAfter(s, idx+len(delim))) {
+			return idx
 		}
 		searchFrom = idx + 1
 	}
@@ -1194,16 +955,17 @@ func findClosingSingle(s string, start int, delim byte, requireWordBoundary bool
 			i++
 			continue
 		}
-		if s[i] != delim {
-			continue
-		}
-		if i > start && s[i-1] != ' ' && s[i-1] != '\t' && (i+1 >= len(s) || s[i+1] != delim) {
-			if !requireWordBoundary || isWordBoundaryAfter(s, i+1) {
-				return i
-			}
+		if s[i] == delim && i > start && s[i-1] != ' ' && s[i-1] != '\t' &&
+			(i+1 >= len(s) || s[i+1] != delim) &&
+			(!requireWordBoundary || isWordBoundaryAfter(s, i+1)) {
+			return i
 		}
 	}
 	return -1
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 func isWordBoundaryBefore(s string, idx int) bool {
@@ -1211,7 +973,7 @@ func isWordBoundaryBefore(s string, idx int) bool {
 		return true
 	}
 	r, _ := utf8.DecodeLastRuneInString(s[:idx])
-	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	return !isWordRune(r)
 }
 
 func isWordBoundaryAfter(s string, idx int) bool {
@@ -1219,41 +981,34 @@ func isWordBoundaryAfter(s string, idx int) bool {
 		return true
 	}
 	r, _ := utf8.DecodeRuneInString(s[idx:])
-	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	return !isWordRune(r)
 }
 
-func styleBareFilePaths(text string, md Renderer, baseStyle *lipgloss.Style) string {
+func (r Renderer) styleBareFilePaths(text string, baseStyle *lipgloss.Style) string {
 	renderPlain := func(seg string) string {
-		if seg == "" {
-			return ""
+		if seg == "" || baseStyle == nil {
+			return seg
 		}
-		if baseStyle != nil {
-			return baseStyle.Render(seg)
-		}
-		return seg
+		return baseStyle.Render(seg)
 	}
 
 	var out strings.Builder
-	i := 0
-	for i < len(text) {
+	for i := 0; i < len(text); {
+		start := i
 		if text[i] == ' ' || text[i] == '\t' {
-			start := i
 			for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
 				i++
 			}
 			out.WriteString(renderPlain(text[start:i]))
 			continue
 		}
-		start := i
 		for i < len(text) && text[i] != ' ' && text[i] != '\t' {
 			i++
 		}
 		tok := text[start:i]
 		lead, core, trail := trimTokenPunctuation(tok)
 		if strings.Contains(core, "/") && looksLikeFilePath(core) {
-			out.WriteString(renderPlain(lead))
-			out.WriteString(md.fileChip.Render(core))
-			out.WriteString(renderPlain(trail))
+			out.WriteString(renderPlain(lead) + r.inlineCode.Render(core) + renderPlain(trail))
 			continue
 		}
 		out.WriteString(renderPlain(tok))
@@ -1274,22 +1029,13 @@ func trimTokenPunctuation(tok string) (string, string, string) {
 }
 
 func looksLikeFilePath(s string) bool {
-	if s == "" || strings.ContainsAny(s, " \t\n\r") {
+	if s == "" || strings.ContainsAny(s, " \t\n\r") || strings.Contains(s, "://") || strings.HasPrefix(strings.ToLower(s), "mailto:") {
 		return false
 	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto://") || strings.HasPrefix(lower, "mailto:") || strings.Contains(s, "://") {
-		return false
-	}
-
 	pathPart := s
-	if colon := strings.IndexByte(pathPart, ':'); colon > 0 {
-		suffix := pathPart[colon+1:]
-		if isLineRangeSuffix(suffix) {
-			pathPart = pathPart[:colon]
-		}
+	if before, after, ok := strings.Cut(pathPart, ":"); ok && before != "" && isLineRangeSuffix(after) {
+		pathPart = before
 	}
-
 	base := pathPart
 	if slash := strings.LastIndexByte(pathPart, '/'); slash >= 0 {
 		if slash == len(pathPart)-1 {
@@ -1297,24 +1043,14 @@ func looksLikeFilePath(s string) bool {
 		}
 		base = pathPart[slash+1:]
 	}
-
 	dot := strings.LastIndexByte(base, '.')
 	if dot <= 0 || dot >= len(base)-1 {
 		return false
 	}
-	ext := strings.ToLower(base[dot+1:])
-	if len(ext) < 1 || len(ext) > 6 {
-		return false
-	}
-	for _, r := range ext {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			return false
-		}
-	}
-	switch ext {
+	switch strings.ToLower(base[dot+1:]) {
 	case "go", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "rb", "java", "kt", "c", "h", "cc", "cpp", "hpp",
 		"md", "txt", "json", "yaml", "yml", "toml", "xml", "html", "css", "scss", "sql", "sh", "bash", "zsh",
-		"mod", "sum", "lock", "env", "ini", "cfg", "conf", "proto", "graphql", "vue", "svelte":
+		"mod", "sum", "lock", "env", "ini", "cfg", "conf", "proto", "vue", "svelte":
 		return true
 	default:
 		return false
@@ -1331,11 +1067,4 @@ func isLineRangeSuffix(s string) bool {
 		}
 	}
 	return true
-}
-
-func truncate(text string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	return ansi.Truncate(text, width, "…")
 }
