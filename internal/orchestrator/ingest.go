@@ -1,0 +1,520 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEvent) error {
+	if ev.ThreadID == "" {
+		return nil
+	}
+	defer e.lockThread(ev.ThreadID)()
+
+	proj, ok, err := e.store.Projections().Get(ctx, ev.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+
+	now := ev.Timestamp
+	if now.IsZero() {
+		now = e.now()
+	}
+	change := &threadChange{proj: &proj, now: now, driver: ev.Driver}
+
+	if err := e.applyProviderEvent(change, ev); err != nil {
+		return err
+	}
+	if len(change.events) == 0 && len(change.effects) == 0 {
+		return nil
+	}
+	_, err = e.sink.Commit(ctx, CommitInput{
+		Events:      change.events,
+		Projections: []domain.ThreadProjection{proj},
+		Effects:     change.effects,
+	})
+	return err
+}
+
+func (e *Engine) applyProviderEvent(change *threadChange, ev provider.ProviderEvent) error {
+	switch ev.Type {
+	case provider.EventSessionUpdated:
+		if ev.ProviderSession == nil {
+			return nil
+		}
+		return change.emit(domain.EventProviderSessionUpdated, *ev.ProviderSession, ev.RunID, nil)
+
+	case provider.EventThreadUpdated:
+		if ev.ProviderThread == nil {
+			return nil
+		}
+		return change.emit(domain.EventProviderThreadUpdated, *ev.ProviderThread, ev.RunID, nil)
+
+	case provider.EventTurnStarted:
+		return ingestTurnStarted(change, ev)
+
+	case provider.EventTurnUpdated:
+		if ev.ProviderTurn == nil {
+			return nil
+		}
+		return change.emit(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID)
+
+	case provider.EventTextDelta:
+		return ingestTextDelta(change, ev)
+
+	case provider.EventReasoningDelta:
+		itemID := domain.NewTurnItemID()
+		if ev.ItemID != nil && *ev.ItemID != "" {
+			itemID = *ev.ItemID
+		}
+		return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:               itemID,
+				Type:             domain.TurnItemReasoning,
+				ThreadID:         ev.ThreadID,
+				RunID:            ev.RunID,
+				ProviderThreadID: ev.ProviderThreadID,
+				ProviderTurnID:   ev.ProviderTurnID,
+				Status:           domain.TurnItemStatusRunning,
+				Text:             ev.Delta,
+				Streaming:        true,
+				UpdatedAt:        change.now,
+			},
+			AppendTextDelta: true,
+		}, ev.RunID, nil)
+
+	case provider.EventCommandOutputDelta:
+		if ev.ItemID == nil || *ev.ItemID == "" {
+			return nil
+		}
+		return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:               *ev.ItemID,
+				Type:             domain.TurnItemCommandExecution,
+				ThreadID:         ev.ThreadID,
+				RunID:            ev.RunID,
+				ProviderThreadID: ev.ProviderThreadID,
+				ProviderTurnID:   ev.ProviderTurnID,
+				Status:           domain.TurnItemStatusRunning,
+				Output:           ev.Delta,
+				UpdatedAt:        change.now,
+			},
+			AppendOutputDelta: true,
+		}, ev.RunID, nil)
+
+	case provider.EventMessageUpdated:
+		return ingestMessageUpdated(change, ev)
+
+	case provider.EventTurnItemUpdated:
+		if ev.TurnItem == nil {
+			return nil
+		}
+		item := *ev.TurnItem
+		item.ThreadID = cmp.Or(item.ThreadID, ev.ThreadID)
+		return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, item.NodeID)
+
+	case provider.EventRuntimeRequestUpdate:
+		return ingestRuntimeRequestUpdate(change, ev)
+
+	case provider.EventPlanUpdated:
+		return ingestPlanUpdated(change, ev)
+
+	case provider.EventContinuationRequested:
+		return e.requestContinuation(change, ev.ProviderSessionID)
+
+	case provider.EventSubagentUpdated:
+		if ev.Subagent == nil {
+			return nil
+		}
+		return recordNativeSubagent(change, *ev.Subagent)
+
+	case provider.EventNodeUpdated:
+		if ev.Node == nil {
+			return nil
+		}
+		node := *ev.Node
+		node.ThreadID = cmp.Or(node.ThreadID, ev.ThreadID)
+		return change.emit(domain.EventNodeUpdated, node, node.RunID, &node.ID)
+
+	case provider.EventSteerUpdated:
+		return ingestSteerUpdated(change, ev)
+
+	case provider.EventTokenUsageUpdated:
+		return ingestTokenUsageUpdated(change, ev)
+
+	case provider.EventTurnTerminal:
+		return e.ingestTurnTerminal(change, ev)
+
+	case provider.EventSessionExited:
+		return e.ingestSessionExited(change, ev)
+
+	default:
+		return nil
+	}
+}
+
+func ingestTurnStarted(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.ProviderTurn != nil {
+		if err := change.emit(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
+			return err
+		}
+	}
+	if ev.RunID != nil {
+		if run := findRun(change.proj, *ev.RunID); run != nil && !domain.IsRunTerminal(run.Status) {
+			run.Status = domain.RunStatusRunning
+			run.StartedAt = cmp.Or(run.StartedAt, &change.now)
+			if ev.ProviderThreadID != nil {
+				run.ProviderThreadID = ev.ProviderThreadID
+			}
+			if err := change.emit(domain.EventRunUpdated, *run, &run.ID, run.RootNodeID); err != nil {
+				return err
+			}
+			if run.ActiveAttemptID != nil {
+				if att := findByID(change.proj.Attempts, *run.ActiveAttemptID, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID }); att != nil {
+					att.Status = domain.RunAttemptStatusRunning
+					if ev.ProviderTurnID != nil {
+						att.ProviderTurnID = ev.ProviderTurnID
+					}
+					if err := change.emit(domain.EventRunAttemptUpdated, *att, &run.ID, &att.RootNodeID); err != nil {
+						return err
+					}
+				}
+			}
+			if run.RootNodeID != nil {
+				if node := findByID(change.proj.Nodes, *run.RootNodeID, func(n domain.ExecutionNode) domain.NodeID { return n.ID }); node != nil {
+					node.Status = domain.NodeStatusRunning
+					node.ProviderTurnID = ev.ProviderTurnID
+					if err := change.emit(domain.EventNodeUpdated, *node, &run.ID, &node.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if ev.ProviderThreadID != nil {
+		if pt := findProviderThread(change.proj, *ev.ProviderThreadID); pt != nil {
+			pt.Status = domain.ProviderThreadActive
+			pt.UpdatedAt = change.now
+			if err := change.emit(domain.EventProviderThreadUpdated, *pt, ev.RunID, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ingestTextDelta(change *threadChange, ev provider.ProviderEvent) error {
+	msgID := domain.NewMessageID()
+	if ev.MessageID != nil && *ev.MessageID != "" {
+		msgID = *ev.MessageID
+	}
+	msg := domain.ConversationMessage{
+		ID:             msgID,
+		ThreadID:       ev.ThreadID,
+		RunID:          ev.RunID,
+		Role:           domain.MessageRoleAssistant,
+		Text:           ev.Delta,
+		Streaming:      true,
+		CreatedBy:      domain.ActorAgent,
+		CreationSource: domain.CreationSourceProvider,
+		CreatedAt:      change.now,
+		UpdatedAt:      change.now,
+	}
+	if err := change.emitMessage(msg, true); err != nil {
+		return err
+	}
+	itemID := domain.AssistantMessageItemID(msgID)
+	if ev.ItemID != nil && *ev.ItemID != "" {
+		itemID = *ev.ItemID
+	}
+	item := assistantMessageItem(itemID, msg, ev, change.now)
+	return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item, AppendTextDelta: true}, ev.RunID, nil)
+}
+
+func ingestMessageUpdated(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.Message == nil {
+		return nil
+	}
+	msg := *ev.Message
+	msg.ThreadID = cmp.Or(msg.ThreadID, ev.ThreadID)
+	if err := change.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}, ev.RunID, msg.NodeID); err != nil {
+		return err
+	}
+	if msg.Role != domain.MessageRoleAssistant {
+		return nil
+	}
+	item := assistantMessageItem(domain.AssistantMessageItemID(msg.ID), msg, ev, change.now)
+	return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, msg.NodeID)
+}
+
+func assistantMessageItem(id domain.TurnItemID, msg domain.ConversationMessage, ev provider.ProviderEvent, now time.Time) domain.TurnItem {
+	mid := msg.ID
+	status := domain.TurnItemStatusCompleted
+	var completedAt *time.Time
+	if msg.Streaming {
+		status = domain.TurnItemStatusRunning
+	} else {
+		completedAt = &now
+	}
+	return domain.TurnItem{
+		ID:               id,
+		Type:             domain.TurnItemAssistantMessage,
+		ThreadID:         ev.ThreadID,
+		RunID:            ev.RunID,
+		ProviderThreadID: ev.ProviderThreadID,
+		ProviderTurnID:   ev.ProviderTurnID,
+		Status:           status,
+		MessageID:        &mid,
+		Text:             msg.Text,
+		Streaming:        msg.Streaming,
+		CreatedBy:        msg.CreatedBy,
+		CreationSource:   msg.CreationSource,
+		CompletedAt:      completedAt,
+		UpdatedAt:        now,
+	}
+}
+
+func ingestRuntimeRequestUpdate(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.RuntimeRequest == nil {
+		return nil
+	}
+	req := *ev.RuntimeRequest
+	req.ThreadID = cmp.Or(req.ThreadID, ev.ThreadID)
+	if err := change.emit(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
+		return err
+	}
+	itemType := domain.TurnItemApprovalRequest
+	if req.Kind == domain.RequestKindUserInput {
+		itemType = domain.TurnItemUserInputRequest
+	}
+	status := domain.TurnItemStatusWaiting
+	switch req.Status {
+	case domain.RuntimeRequestResolved:
+		status = domain.TurnItemStatusCompleted
+	case domain.RuntimeRequestCancelled, domain.RuntimeRequestExpired:
+		status = domain.TurnItemStatusCancelled
+	}
+	rid := req.ID
+	return change.emitItem(domain.TurnItem{
+		ID:               domain.TurnItemID("reqitem_" + string(req.ID)),
+		Type:             itemType,
+		ThreadID:         ev.ThreadID,
+		RunID:            req.RunID,
+		NodeID:           &req.NodeID,
+		ProviderThreadID: ev.ProviderThreadID,
+		ProviderTurnID:   req.ProviderTurnID,
+		Status:           status,
+		RequestID:        &rid,
+		RequestKind:      req.Kind,
+		Prompt:           req.Prompt,
+		Reason:           req.Reason,
+		Options:          req.Options,
+		Questions:        req.Questions,
+		Answers:          req.Answers,
+		CompletedAt:      req.ResolvedAt,
+		UpdatedAt:        change.now,
+	})
+}
+
+func ingestPlanUpdated(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.Plan == nil {
+		return nil
+	}
+	plan := *ev.Plan
+	plan.ThreadID = cmp.Or(plan.ThreadID, ev.ThreadID)
+	if err := change.emit(domain.EventPlanUpdated, plan, plan.RunID, &plan.NodeID); err != nil {
+		return err
+	}
+	itemType := domain.TurnItemProposedPlan
+	if plan.Kind == domain.PlanKindTodoList {
+		itemType = domain.TurnItemTodoList
+	}
+	pid := plan.ID
+	return change.emitItem(domain.TurnItem{
+		ID:               domain.TurnItemID("planitem_" + string(plan.ID)),
+		Type:             itemType,
+		ThreadID:         ev.ThreadID,
+		RunID:            plan.RunID,
+		NodeID:           &plan.NodeID,
+		ProviderThreadID: ev.ProviderThreadID,
+		ProviderTurnID:   ev.ProviderTurnID,
+		Status:           domain.TurnItemStatusCompleted,
+		PlanID:           &pid,
+		Markdown:         plan.Markdown,
+		Steps:            plan.Steps,
+		Explanation:      plan.Explanation,
+		UpdatedAt:        change.now,
+	})
+}
+
+func ingestSteerUpdated(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.MessageID == nil {
+		return nil
+	}
+	i := slices.IndexFunc(change.proj.TurnItems, func(it domain.TurnItem) bool {
+		return it.MessageID != nil && *it.MessageID == *ev.MessageID
+	})
+	if i < 0 {
+		return nil
+	}
+	upd := change.proj.TurnItems[i]
+	switch ev.SteerStatus {
+	case "completed":
+		upd.Status = domain.TurnItemStatusCompleted
+		upd.CompletedAt = &change.now
+	case "cancelled":
+		upd.Status = domain.TurnItemStatusCancelled
+		upd.CompletedAt = &change.now
+	default:
+		upd.Status = domain.TurnItemStatusPending
+	}
+	upd.UpdatedAt = change.now
+	return change.emitItem(upd)
+}
+
+func ingestTokenUsageUpdated(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.TokenUsage == nil {
+		return nil
+	}
+	u := *ev.TokenUsage
+	if ev.ProviderTurnID != nil {
+		if turn := findByID(change.proj.ProviderTurns, *ev.ProviderTurnID, func(t domain.ProviderTurn) domain.ProviderTurnID { return t.ID }); turn != nil {
+			turn.TokenUsage = &u
+			if err := change.emit(domain.EventProviderTurnUpdated, *turn, ev.RunID, &turn.NodeID); err != nil {
+				return err
+			}
+		}
+	}
+	if ev.ProviderThreadID != nil {
+		if pth := findProviderThread(change.proj, *ev.ProviderThreadID); pth != nil {
+			pth.ContextUsage = &u
+			pth.UpdatedAt = change.now
+			if err := change.emit(domain.EventProviderThreadUpdated, *pth, ev.RunID, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) ingestTurnTerminal(change *threadChange, ev provider.ProviderEvent) error {
+	targetRun := e.resolveTargetRun(change.proj, ev.RunID)
+	if ev.ProviderTurn != nil {
+		if err := change.emit(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
+			return err
+		}
+		if targetRun != nil && isSupersededTurn(*targetRun, *ev.ProviderTurn) {
+			return nil
+		}
+	}
+	if ev.ProviderThreadID != nil {
+		if pth := findProviderThread(change.proj, *ev.ProviderThreadID); pth != nil {
+			switch {
+			case lostConversation(ev.Failure):
+				pth.Status = domain.ProviderThreadClosed
+			case ev.ThreadDisposition == provider.ThreadDispositionBroken:
+				pth.Status = domain.ProviderThreadError
+			default:
+				pth.Status = domain.ProviderThreadIdle
+			}
+			pth.UpdatedAt = change.now
+			if err := change.emit(domain.EventProviderThreadUpdated, *pth, ev.RunID, nil); err != nil {
+				return err
+			}
+		}
+	}
+	if targetRun == nil || domain.IsRunTerminal(targetRun.Status) || targetRun.Status == domain.RunStatusWaiting {
+		return nil
+	}
+
+	termStatus := cmp.Or(ev.TerminalStatus, domain.RunStatusCompleted)
+	rid := targetRun.ID
+	if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
+		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
+			return err
+		}
+		updRun := *findRun(change.proj, rid)
+		updRun.Status = domain.RunStatusWaiting
+		if err := change.emit(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
+			return err
+		}
+		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)), domain.OutboxEffectRequest{
+			Type:  domain.EffectCheckpointCapture,
+			RunID: &rid,
+		})
+		return nil
+	}
+
+	if err := e.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
+		return err
+	}
+	if lostConversation(ev.Failure) {
+		if err := restoreMergeBacks(change, []domain.RunID{rid}); err != nil {
+			return err
+		}
+		return e.rebuildConversation(change, change.proj.Thread.ProviderInstanceID, historyWithout(*change.proj, rid))
+	}
+	return nil
+}
+
+func (e *Engine) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
+	det := domain.ProviderSessionDetached{
+		ProviderSessionID: ev.ProviderSessionID,
+		DetachedAt:        change.now,
+		Reason:            ev.Reason,
+	}
+	if err := change.emit(domain.EventProviderSessionDetached, det, ev.RunID, nil); err != nil {
+		return err
+	}
+	if err := idleProviderThreads(change, func(pt domain.ProviderThread) bool {
+		return pt.ProviderSessionID != nil && *pt.ProviderSessionID == ev.ProviderSessionID
+	}); err != nil {
+		return err
+	}
+	continuesSession := func(run domain.Run) bool {
+		return run.ContinuesSessionID != nil && *run.ContinuesSessionID == ev.ProviderSessionID
+	}
+	if err := cancelQueuedRuns(change, domain.NewCommandID(), continuesSession); err != nil {
+		return err
+	}
+	if active := e.policy.ActiveRun(change.proj); active != nil && active.Status != domain.RunStatusWaiting &&
+		(runsOnSession(change.proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
+		failure := sessionExitFailure(ev)
+		if err := e.concludeRun(change, active.ID, runOutcome{
+			status:       domain.RunStatusFailed,
+			reason:       failure.Message,
+			recoveryNote: failure.Message,
+			failure:      &failure,
+		}); err != nil {
+			return err
+		}
+	}
+	onSession := func(sub domain.Subagent) bool {
+		return sub.RunID != nil && slices.ContainsFunc(change.proj.Runs, func(run domain.Run) bool {
+			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
+		})
+	}
+	return endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted)
+}
+
+func isSupersededTurn(run domain.Run, turn domain.ProviderTurn) bool {
+	return turn.RunAttemptID != nil && run.ActiveAttemptID != nil && *turn.RunAttemptID != *run.ActiveAttemptID
+}
+
+func sessionExitFailure(ev provider.ProviderEvent) domain.ProviderFailure {
+	if ev.Failure != nil {
+		return *ev.Failure
+	}
+	retryable := false
+	return domain.ProviderFailure{
+		Class:     domain.FailureClassTransportError,
+		Message:   cmp.Or(ev.Reason, "Provider session ended before the run finished"),
+		Retryable: &retryable,
+	}
+}

@@ -258,8 +258,9 @@ func (e *Engine) commitDelegation(
 	source := cmp.Or(cmd.CreationSource, domain.CreationSourceSystem)
 	relationship := domain.ThreadRelationshipSubagent
 
-	var child domain.ThreadProjection
-	created, err := domain.NewDomainEvent(domain.EventThreadCreated, childID, domain.AppThread{
+	child := domain.ThreadProjection{Thread: domain.AppThread{ID: childID, ProviderInstanceID: d.settings.model.InstanceID}}
+	childChange := &threadChange{proj: &child, now: now}
+	if err := childChange.emit(domain.EventThreadCreated, domain.AppThread{
 		ID:                 childID,
 		ProjectID:          parent.Thread.ProjectID,
 		Title:              title,
@@ -278,17 +279,19 @@ func (e *Engine) commitDelegation(
 		CreationSource: source,
 		CreatedAt:      now,
 		UpdatedAt:      now,
-	}, now)
-	if err != nil {
+	}, nil, nil); err != nil {
 		return SpawnSubagentResult{}, err
 	}
-	if err := ApplyEvent(&child, created); err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	childEvents, childEffects, childRunID, err := e.buildStartRunEvents(
-		&child, cmd.CommandID, d.ids.message, cmd.Task, nil, d.settings.model,
-		createdBy, source, &parentID, false, now,
-	)
+	childRunID, err := e.startRun(childChange, cmd.CommandID, queuedMessage{
+		message: domain.ConversationMessage{
+			ID:             d.ids.message,
+			Text:           cmd.Task,
+			CreatedBy:      createdBy,
+			CreationSource: source,
+			SenderThreadID: &parentID,
+		},
+		model: d.settings.model,
+	})
 	if err != nil {
 		return SpawnSubagentResult{}, err
 	}
@@ -357,9 +360,9 @@ func (e *Engine) commitDelegation(
 			AcceptedAt:    now,
 			Status:        domain.ReceiptAccepted,
 		},
-		Events:      slices.Concat([]domain.DomainEvent{created}, childEvents, change.events),
+		Events:      slices.Concat(childChange.events, change.events),
 		Projections: []domain.ThreadProjection{*parent, child},
-		Effects:     childEffects,
+		Effects:     childChange.effects,
 	})
 	if err != nil {
 		return SpawnSubagentResult{}, err

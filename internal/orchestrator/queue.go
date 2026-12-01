@@ -151,17 +151,8 @@ func (e *Engine) buildFollowUp(change *threadChange, cmdID domain.CommandID, que
 	held := queued.hold || queueIsHeld(proj)
 	idle := e.policy.ActiveRun(proj) == nil && !e.policy.HasPendingCheckpoint(proj)
 	if idle && !held && !slices.ContainsFunc(proj.Runs, isQueued) {
-		msg := queued.message
-		events, effects, _, err := e.buildStartRunEvents(
-			proj, cmdID, msg.ID, msg.Text, msg.Attachments, queued.model,
-			msg.CreatedBy, msg.CreationSource, msg.SenderThreadID, queued.freshContext, change.now,
-		)
-		if err != nil {
-			return err
-		}
-		change.events = append(change.events, events...)
-		change.effects = append(change.effects, effects...)
-		return nil
+		_, err := e.startRun(change, cmdID, queued)
+		return err
 	}
 	if _, err := appendQueuedRun(change, queued, held); err != nil {
 		return err
