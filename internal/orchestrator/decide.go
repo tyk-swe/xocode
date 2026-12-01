@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,6 +38,61 @@ type CommandDecision struct {
 	Effects    []domain.PendingOutboxEffect
 }
 
+type decisionBuilder struct {
+	cmdID   domain.CommandID
+	now     time.Time
+	proj    *domain.ThreadProjection
+	events  []domain.DomainEvent
+	effects []domain.PendingOutboxEffect
+}
+
+func newDecisionBuilder(proj domain.ThreadProjection, cmdID domain.CommandID, now time.Time) *decisionBuilder {
+	cloned := CloneProjection(proj)
+	return &decisionBuilder{cmdID: cmdID, now: now, proj: &cloned}
+}
+
+func (b *decisionBuilder) emit(slot string, evType domain.EventType, payload any, runID *domain.RunID, nodeID *domain.NodeID) error {
+	ev, err := newDeterministicEvent(b.cmdID, slot, evType, b.proj.Thread.ID, payload, b.now)
+	if err != nil {
+		return err
+	}
+	ev.RunID = runID
+	ev.NodeID = nodeID
+	if err := ApplyEvent(b.proj, ev); err != nil {
+		return err
+	}
+	b.events = append(b.events, ev)
+	return nil
+}
+
+func (b *decisionBuilder) addEffect(slot string, req domain.OutboxEffectRequest) {
+	b.effects = append(b.effects, domain.PendingOutboxEffect{
+		ID:        domain.EffectID(deterministicPrefixedID("eff", b.cmdID, b.proj.Thread.ID, slot)),
+		CommandID: b.cmdID,
+		ThreadID:  b.proj.Thread.ID,
+		Request:   req,
+	})
+}
+
+func (b *decisionBuilder) result() CommandDecision {
+	return CommandDecision{
+		Events:     b.events,
+		Projection: *b.proj,
+		Effects:    b.effects,
+	}
+}
+
+func findRunUserTurnItem(proj *domain.ThreadProjection, runID domain.RunID) *domain.TurnItem {
+	i := slices.IndexFunc(proj.TurnItems, func(it domain.TurnItem) bool {
+		return it.RunID != nil && *it.RunID == runID && it.Type == domain.TurnItemUserMessage
+	})
+	if i < 0 {
+		return nil
+	}
+	found := proj.TurnItems[i]
+	return &found
+}
+
 func (CommandPolicy) DecideQueuedRunCancel(
 	proj domain.ThreadProjection,
 	cmd domain.QueuedRunCancelCommand,
@@ -45,62 +101,29 @@ func (CommandPolicy) DecideQueuedRunCancel(
 	if err := queueableThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-
-	next := CloneProjection(proj)
-	target := findRun(&next, cmd.RunID)
-	if target == nil {
-		return CommandDecision{}, fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
-	}
-	if target.Status != domain.RunStatusQueued {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    fmt.Sprintf("run %s has status %s and is not queued", cmd.RunID, target.Status),
-		}
-	}
-
-	cancelled := *target
-	cancelled.Status = domain.RunStatusCancelled
-	cancelled.QueuePosition = nil
-	cancelled.QueueHeld = false
-	cancelled.CompletedAt = &now
-
-	var events []domain.DomainEvent
-	runID := cancelled.ID
-	evRun, err := newDeterministicEvent(cmd.CommandID, "run.updated", domain.EventRunUpdated, proj.Thread.ID, cancelled, now)
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
-	evRun.RunID = &runID
-	if err := ApplyEvent(&next, evRun); err != nil {
+
+	target.Status = domain.RunStatusCancelled
+	target.QueuePosition = nil
+	target.QueueHeld = false
+	target.CompletedAt = &now
+
+	runID := target.ID
+	if err := b.emit("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	events = append(events, evRun)
-
-	for _, it := range next.TurnItems {
-		if it.RunID == nil || *it.RunID != cancelled.ID || it.Type != domain.TurnItemUserMessage {
-			continue
-		}
-		updatedItem := it
-		updatedItem.Status = domain.TurnItemStatusCancelled
-		updatedItem.UpdatedAt = now
-		evItem, err := newDeterministicEvent(cmd.CommandID, "item.updated", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
-		if err != nil {
+	if item := findRunUserTurnItem(b.proj, runID); item != nil {
+		item.Status = domain.TurnItemStatusCancelled
+		item.UpdatedAt = now
+		if err := b.emit("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
 			return CommandDecision{}, err
 		}
-		evItem.RunID = &runID
-		if err := ApplyEvent(&next, evItem); err != nil {
-			return CommandDecision{}, err
-		}
-		events = append(events, evItem)
-		break
 	}
-
-	return CommandDecision{
-		Events:     events,
-		Projection: next,
-	}, nil
+	return b.result(), nil
 }
 
 func (CommandPolicy) DecideQueuedRunEdit(
@@ -112,107 +135,51 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		return CommandDecision{}, err
 	}
 	if strings.TrimSpace(cmd.Text) == "" && len(cmd.Attachments) == 0 {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    "queued run edit requires non-empty text or attachments",
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "queued run edit requires non-empty text or attachments")
 	}
 	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    err.Error(),
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", err.Error())
 	}
 
-	next := CloneProjection(proj)
-	target := findRun(&next, cmd.RunID)
-	if target == nil {
-		return CommandDecision{}, fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
-	}
-	if target.Status != domain.RunStatusQueued {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    fmt.Sprintf("run %s has status %s and is not queued", cmd.RunID, target.Status),
-		}
-	}
-
-	msg := findMessage(&next, target.UserMessageID)
-	if msg == nil {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    fmt.Sprintf("queued run %s is missing user message %s", cmd.RunID, target.UserMessageID),
-		}
-	}
-
-	var events []domain.DomainEvent
-	runID := target.ID
-
-	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
-		updatedRun := *target
-		updatedRun.ModelSelection = *cmd.ModelSelection
-		updatedRun.ProviderInstanceID = cmd.ModelSelection.InstanceID
-		evRun, err := newDeterministicEvent(cmd.CommandID, "run.updated", domain.EventRunUpdated, proj.Thread.ID, updatedRun, now)
-		if err != nil {
-			return CommandDecision{}, err
-		}
-		evRun.RunID = &runID
-		if err := ApplyEvent(&next, evRun); err != nil {
-			return CommandDecision{}, err
-		}
-		events = append(events, evRun)
-	}
-
-	updatedMsg := *msg
-	updatedMsg.Text = cmd.Text
-	if cmd.Attachments != nil {
-		updatedMsg.Attachments = cmd.Attachments
-	}
-	updatedMsg.UpdatedAt = now
-
-	evMsg, err := newDeterministicEvent(cmd.CommandID, "message.updated", domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
-	evMsg.RunID = &runID
-	if err := ApplyEvent(&next, evMsg); err != nil {
+	msg := findMessage(b.proj, target.UserMessageID)
+	if msg == nil {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("queued run %s is missing user message %s", cmd.RunID, target.UserMessageID))
+	}
+
+	runID := target.ID
+	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
+		target.ModelSelection = *cmd.ModelSelection
+		target.ProviderInstanceID = cmd.ModelSelection.InstanceID
+		if err := b.emit("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
+			return CommandDecision{}, err
+		}
+	}
+
+	msg.Text = cmd.Text
+	if cmd.Attachments != nil {
+		msg.Attachments = cmd.Attachments
+	}
+	msg.UpdatedAt = now
+	if err := b.emit("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &runID, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	events = append(events, evMsg)
 
-	for _, it := range next.TurnItems {
-		if it.RunID == nil || *it.RunID != target.ID || it.Type != domain.TurnItemUserMessage {
-			continue
-		}
-		updatedItem := it
-		updatedItem.Text = cmd.Text
+	if item := findRunUserTurnItem(b.proj, runID); item != nil {
+		item.Text = cmd.Text
 		if cmd.Attachments != nil {
-			updatedItem.Attachments = cmd.Attachments
+			item.Attachments = cmd.Attachments
 		}
-		updatedItem.UpdatedAt = now
-		evItem, err := newDeterministicEvent(cmd.CommandID, "item.updated", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: updatedItem}, now)
-		if err != nil {
+		item.UpdatedAt = now
+		if err := b.emit("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
 			return CommandDecision{}, err
 		}
-		evItem.RunID = &runID
-		if err := ApplyEvent(&next, evItem); err != nil {
-			return CommandDecision{}, err
-		}
-		events = append(events, evItem)
-		break
 	}
-
-	return CommandDecision{
-		Events:     events,
-		Projection: next,
-	}, nil
+	return b.result(), nil
 }
 
 func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
@@ -225,138 +192,72 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		return CommandDecision{}, err
 	}
 
-	next := CloneProjection(proj)
-	queued := findRun(&next, cmd.QueuedRunID)
-	if queued == nil {
-		return CommandDecision{}, fmt.Errorf("%w: %s", ErrRunNotFound, cmd.QueuedRunID)
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	queued, err := queuedTarget(b.proj, cmd.CommandID, cmd.QueuedRunID)
+	if err != nil {
+		return CommandDecision{}, err
 	}
-	if queued.Status != domain.RunStatusQueued {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    fmt.Sprintf("run %s has status %s and is not queued", cmd.QueuedRunID, queued.Status),
-		}
-	}
-
-	msg := findMessage(&next, queued.UserMessageID)
+	msg := findMessage(b.proj, queued.UserMessageID)
 	if msg == nil {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    fmt.Sprintf("queued run %s is missing user message %s", cmd.QueuedRunID, queued.UserMessageID),
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("queued run %s is missing user message %s", cmd.QueuedRunID, queued.UserMessageID))
 	}
 
 	var target *domain.Run
 	if cmd.TargetRunID != "" {
-		target = findRun(&next, cmd.TargetRunID)
+		target = findRun(b.proj, cmd.TargetRunID)
 		if target == nil {
 			return CommandDecision{}, fmt.Errorf("%w: %s", ErrRunNotFound, cmd.TargetRunID)
 		}
 		if !domain.IsRunActive(target.Status) {
-			return CommandDecision{}, &PolicyError{
-				Err:       ErrCommandRejected,
-				CommandID: cmd.CommandID,
-				ThreadID:  proj.Thread.ID,
-				Detail:    fmt.Sprintf("target run %s is %s and cannot be steered", target.ID, target.Status),
-			}
+			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("target run %s is %s and cannot be steered", target.ID, target.Status))
 		}
 	} else {
-		target = p.ActiveRun(&next)
+		target = p.ActiveRun(b.proj)
 	}
 
 	if target == nil {
-		return p.decidePromoteQueuedRunToStart(next, *queued, cmd.CommandID, now)
+		return p.decidePromoteQueuedRunToStart(*b.proj, queued, cmd.CommandID, now)
 	}
 
+	inst := proj.Thread.ProviderInstanceID
 	if target.Status == domain.RunStatusWaiting {
-		return CommandDecision{}, &PolicyError{
-			Err:        ErrCommandRejected,
-			CommandID:  cmd.CommandID,
-			ThreadID:   proj.Thread.ID,
-			InstanceID: proj.Thread.ProviderInstanceID,
-			Detail:     fmt.Sprintf("target run %s is waiting on checkpoint capture and cannot be steered", target.ID),
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is waiting on checkpoint capture and cannot be steered", target.ID))
 	}
 	if isSlashMaintenanceText(msg.Text) && len(msg.Attachments) == 0 {
-		return CommandDecision{}, &PolicyError{
-			Err:        ErrCommandRejected,
-			CommandID:  cmd.CommandID,
-			ThreadID:   proj.Thread.ID,
-			InstanceID: proj.Thread.ProviderInstanceID,
-			Detail:     "slash maintenance command cannot steer an active turn",
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", "slash maintenance command cannot steer an active turn")
 	}
 	restart := !caps.Turns.SupportsActiveSteering
 	if restart && !caps.Turns.SteersByRestart() {
-		return CommandDecision{}, &PolicyError{
-			Err:        ErrCapabilityUnsupported,
-			CommandID:  cmd.CommandID,
-			ThreadID:   proj.Thread.ID,
-			InstanceID: proj.Thread.ProviderInstanceID,
-			Capability: "active_steering",
-			Detail:     fmt.Sprintf("provider %s cannot steer an active run", proj.Thread.ProviderInstanceID),
-		}
+		return CommandDecision{}, policyErr(ErrCapabilityUnsupported, cmd.CommandID, proj.Thread.ID, inst, "active_steering", fmt.Sprintf("provider %s cannot steer an active run", inst))
 	}
-	if restart && !p.HasRunningProviderTurn(&next, target) {
-		return CommandDecision{}, &PolicyError{
-			Err:        ErrCommandRejected,
-			CommandID:  cmd.CommandID,
-			ThreadID:   proj.Thread.ID,
-			InstanceID: proj.Thread.ProviderInstanceID,
-			Detail:     fmt.Sprintf("target run %s has no running turn to interrupt yet", target.ID),
-		}
+	if restart && !p.HasRunningProviderTurn(b.proj, target) {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s has no running turn to interrupt yet", target.ID))
 	}
 
-	var events []domain.DomainEvent
-	queuedID := queued.ID
-	targetID := target.ID
+	queuedID, targetID := queued.ID, target.ID
+	queued.Status = domain.RunStatusCancelled
+	queued.QueuePosition = nil
+	queued.QueueHeld = false
+	queued.CompletedAt = &now
+	if err := b.emit("run.retired", domain.EventRunUpdated, queued, &queuedID, nil); err != nil {
+		return CommandDecision{}, err
+	}
 
-	retired := *queued
-	retired.Status = domain.RunStatusCancelled
-	retired.QueuePosition = nil
-	retired.QueueHeld = false
-	retired.CompletedAt = &now
-	evRun, err := newDeterministicEvent(cmd.CommandID, "run.retired", domain.EventRunUpdated, proj.Thread.ID, retired, now)
-	if err != nil {
+	msg.RunID = &targetID
+	msg.UpdatedAt = now
+	if err := b.emit("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &targetID, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	evRun.RunID = &queuedID
-	if err := ApplyEvent(&next, evRun); err != nil {
-		return CommandDecision{}, err
-	}
-	events = append(events, evRun)
 
-	updatedMsg := *msg
-	updatedMsg.RunID = &targetID
-	updatedMsg.UpdatedAt = now
-	evMsg, err := newDeterministicEvent(cmd.CommandID, "message.updated", domain.EventMessageUpdated, proj.Thread.ID, MessageUpdatedPayload{Message: updatedMsg}, now)
-	if err != nil {
-		return CommandDecision{}, err
-	}
-	evMsg.RunID = &targetID
-	if err := ApplyEvent(&next, evMsg); err != nil {
-		return CommandDecision{}, err
-	}
-	events = append(events, evMsg)
-
+	mid := msg.ID
 	var steerItem domain.TurnItem
-	var foundItem bool
-	for _, it := range next.TurnItems {
-		if it.RunID != nil && *it.RunID == queuedID && it.Type == domain.TurnItemUserMessage {
-			steerItem = it
-			steerItem.RunID = &targetID
-			steerItem.Status = domain.TurnItemStatusPending
-			steerItem.InputIntent = domain.InputIntentSteer
-			steerItem.UpdatedAt = now
-			foundItem = true
-			break
-		}
-	}
-	if !foundItem {
-		mid := updatedMsg.ID
+	if existing := findRunUserTurnItem(b.proj, queuedID); existing != nil {
+		steerItem = *existing
+		steerItem.RunID = &targetID
+		steerItem.Status = domain.TurnItemStatusPending
+		steerItem.InputIntent = domain.InputIntentSteer
+		steerItem.UpdatedAt = now
+	} else {
 		steerItem = domain.TurnItem{
 			ID:             domain.TurnItemID(deterministicPrefixedID("itm", cmd.CommandID, proj.Thread.ID, "steer.item")),
 			Type:           domain.TurnItemUserMessage,
@@ -364,61 +265,40 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 			RunID:          &targetID,
 			Status:         domain.TurnItemStatusPending,
 			MessageID:      &mid,
-			Text:           updatedMsg.Text,
-			Attachments:    updatedMsg.Attachments,
+			Text:           msg.Text,
+			Attachments:    msg.Attachments,
 			InputIntent:    domain.InputIntentSteer,
-			CreatedBy:      updatedMsg.CreatedBy,
-			CreationSource: updatedMsg.CreationSource,
+			CreatedBy:      msg.CreatedBy,
+			CreationSource: msg.CreationSource,
 			UpdatedAt:      now,
 		}
 	}
-	evItem, err := newDeterministicEvent(cmd.CommandID, "item.steer", domain.EventTurnItemUpdated, proj.Thread.ID, TurnItemUpdatedPayload{Item: steerItem}, now)
-	if err != nil {
+	if err := b.emit("item.steer", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: steerItem}, &targetID, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	evItem.RunID = &targetID
-	if err := ApplyEvent(&next, evItem); err != nil {
-		return CommandDecision{}, err
-	}
-	events = append(events, evItem)
 
-	mid := updatedMsg.ID
 	var modelSel *domain.ModelSelection
 	if queued.ModelSelection.InstanceID != "" {
 		ms := queued.ModelSelection
 		modelSel = &ms
 	}
 	if restart {
-		restartEvents, effect, err := decideRestartAttempt(&next, cmd.CommandID, targetID, mid, modelSel, now)
+		restartEvents, effect, err := decideRestartAttempt(b.proj, cmd.CommandID, targetID, mid, modelSel, now)
 		if err != nil {
 			return CommandDecision{}, err
 		}
-		return CommandDecision{
-			Events:     append(events, restartEvents...),
-			Projection: next,
-			Effects:    []domain.PendingOutboxEffect{effect},
-		}, nil
+		b.events = append(b.events, restartEvents...)
+		b.effects = append(b.effects, effect)
+		return b.result(), nil
 	}
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.EffectID(deterministicPrefixedID("eff", cmd.CommandID, proj.Thread.ID, "steer")),
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Request: domain.OutboxEffectRequest{
-				Type:           domain.EffectProviderTurnSteer,
-				RunID:          &targetID,
-				SourceRunID:    &queuedID,
-				MessageID:      &mid,
-				ModelSelection: modelSel,
-			},
-		},
-	}
-
-	return CommandDecision{
-		Events:     events,
-		Projection: next,
-		Effects:    effects,
-	}, nil
+	b.addEffect("steer", domain.OutboxEffectRequest{
+		Type:           domain.EffectProviderTurnSteer,
+		RunID:          &targetID,
+		SourceRunID:    &queuedID,
+		MessageID:      &mid,
+		ModelSelection: modelSel,
+	})
+	return b.result(), nil
 }
 
 func (p CommandPolicy) decidePromoteQueuedRunToStart(
@@ -428,14 +308,10 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	now time.Time,
 ) (CommandDecision, error) {
 	if p.HasPendingCheckpoint(&next) {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: cmdID,
-			ThreadID:  next.Thread.ID,
-			Detail:    "cannot start queued run while checkpoint capture or rollback is pending",
-		}
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run while checkpoint capture or rollback is pending")
 	}
 
+	b := &decisionBuilder{cmdID: cmdID, now: now, proj: &next}
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, next.Thread.ID, "attempt"))
 	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
@@ -453,9 +329,13 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	if next.Thread.ActiveProviderThreadID != nil {
 		ptID = *next.Thread.ActiveProviderThreadID
 	}
-	attempt := domain.RunAttempt{
+	runID := started.ID
+	if err := b.emit("run.started", domain.EventRunUpdated, started, &runID, &rootNodeID); err != nil {
+		return CommandDecision{}, err
+	}
+	if err := b.emit("attempt.created", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
-		RunID:              started.ID,
+		RunID:              runID,
 		AttemptOrdinal:     1,
 		RootNodeID:         rootNodeID,
 		ProviderInstanceID: started.ProviderInstanceID,
@@ -467,76 +347,36 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 			InteractionMode: next.Thread.InteractionMode,
 		},
 		StartedAt: &now,
+	}, &runID, &rootNodeID); err != nil {
+		return CommandDecision{}, err
 	}
-	node := domain.ExecutionNode{
+	if err := b.emit("node.created", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           rootNodeID,
 		ThreadID:     next.Thread.ID,
-		RunID:        &started.ID,
+		RunID:        &runID,
 		RootNodeID:   rootNodeID,
 		Kind:         domain.NodeKindRootTurn,
 		Status:       domain.NodeStatusPending,
 		CountsForRun: true,
 		StartedAt:    &now,
-	}
-
-	var events []domain.DomainEvent
-	runID := started.ID
-	add := func(slot string, t domain.EventType, payload any) error {
-		ev, err := newDeterministicEvent(cmdID, slot, t, next.Thread.ID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		ev.NodeID = &rootNodeID
-		if err := ApplyEvent(&next, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
-
-	if err := add("run.started", domain.EventRunUpdated, started); err != nil {
+	}, &runID, &rootNodeID); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := add("attempt.created", domain.EventRunAttemptCreated, attempt); err != nil {
-		return CommandDecision{}, err
-	}
-	if err := add("node.created", domain.EventNodeUpdated, node); err != nil {
-		return CommandDecision{}, err
-	}
-
-	for _, it := range next.TurnItems {
-		if it.RunID == nil || *it.RunID != started.ID || it.Type != domain.TurnItemUserMessage {
-			continue
-		}
-		updatedItem := it
-		updatedItem.Status = domain.TurnItemStatusCompleted
-		updatedItem.UpdatedAt = now
-		if err := add("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updatedItem}); err != nil {
+	if item := findRunUserTurnItem(b.proj, runID); item != nil {
+		item.Status = domain.TurnItemStatusCompleted
+		item.UpdatedAt = now
+		if err := b.emit("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, &rootNodeID); err != nil {
 			return CommandDecision{}, err
 		}
-		break
 	}
 
 	mid := started.UserMessageID
-	effects := []domain.PendingOutboxEffect{
-		{
-			ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, next.Thread.ID, "start")),
-			CommandID: cmdID,
-			ThreadID:  next.Thread.ID,
-			Request: domain.OutboxEffectRequest{
-				Type:      domain.EffectProviderTurnStart,
-				RunID:     &runID,
-				MessageID: &mid,
-			},
-		},
-	}
-
-	return CommandDecision{
-		Events:     events,
-		Projection: next,
-		Effects:    effects,
-	}, nil
+	b.addEffect("start", domain.OutboxEffectRequest{
+		Type:      domain.EffectProviderTurnStart,
+		RunID:     &runID,
+		MessageID: &mid,
+	})
+	return b.result(), nil
 }
 
 func (CommandPolicy) DecideThreadPinSet(
@@ -544,30 +384,15 @@ func (CommandPolicy) DecideThreadPinSet(
 	cmd domain.ThreadPinSetCommand,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
-	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
-	}
-
-	next := CloneProjection(proj)
-	payload := ThreadPinnedUpdatedPayload{Pinned: cmd.Pinned}
-	if cmd.Pinned {
-		ts := now
-		payload.PinnedAt = &ts
-	}
-	ev, err := newDeterministicEvent(cmd.CommandID, "thread.pinned", domain.EventThreadPinnedUpdated, proj.Thread.ID, payload, now)
-	if err != nil {
+	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := ApplyEvent(&next, ev); err != nil {
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	payload := ThreadPinnedUpdatedPayload{Pinned: cmd.Pinned, PinnedAt: optionalEventTime(cmd.Pinned, nil, now)}
+	if err := b.emit("thread.pinned", domain.EventThreadPinnedUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	return CommandDecision{
-		Events:     []domain.DomainEvent{ev},
-		Projection: next,
-	}, nil
+	return b.result(), nil
 }
 
 func (CommandPolicy) DecideThreadSettleSet(
@@ -575,39 +400,18 @@ func (CommandPolicy) DecideThreadSettleSet(
 	cmd domain.ThreadSettleSetCommand,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
+	if err := liveThread(proj); err != nil {
+		return CommandDecision{}, err
 	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
-	}
-
 	if busy := busyReason(&proj); cmd.Settled && busy != "" {
-		return CommandDecision{}, &PolicyError{
-			Err:       ErrActiveRunInProgress,
-			CommandID: cmd.CommandID,
-			ThreadID:  proj.Thread.ID,
-			Detail:    "cannot settle the thread while " + busy,
-		}
+		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+busy)
 	}
-
-	next := CloneProjection(proj)
-	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled}
-	if cmd.Settled {
-		ts := now
-		payload.SettledAt = &ts
-	}
-	ev, err := newDeterministicEvent(cmd.CommandID, "thread.settled", domain.EventThreadSettledUpdated, proj.Thread.ID, payload, now)
-	if err != nil {
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, nil, now)}
+	if err := b.emit("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := ApplyEvent(&next, ev); err != nil {
-		return CommandDecision{}, err
-	}
-	return CommandDecision{
-		Events:     []domain.DomainEvent{ev},
-		Projection: next,
-	}, nil
+	return b.result(), nil
 }
 
 func (CommandPolicy) DecideThreadReadMark(
@@ -615,23 +419,12 @@ func (CommandPolicy) DecideThreadReadMark(
 	cmd domain.ThreadReadMarkCommand,
 	now time.Time,
 ) (CommandDecision, error) {
-	if proj.Thread.ID == "" {
-		return CommandDecision{}, ErrThreadNotFound
-	}
-	if proj.Thread.DeletedAt != nil {
-		return CommandDecision{}, ErrThreadDeleted
-	}
-
-	next := CloneProjection(proj)
-	ev, err := newDeterministicEvent(cmd.CommandID, "thread.read", domain.EventThreadReadMarked, proj.Thread.ID, ThreadReadMarkedPayload{ReadAt: now}, now)
-	if err != nil {
+	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := ApplyEvent(&next, ev); err != nil {
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	if err := b.emit("thread.read", domain.EventThreadReadMarked, ThreadReadMarkedPayload{ReadAt: now}, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	return CommandDecision{
-		Events:     []domain.DomainEvent{ev},
-		Projection: next,
-	}, nil
+	return b.result(), nil
 }

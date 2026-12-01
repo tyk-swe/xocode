@@ -29,31 +29,15 @@ func decideRestartAttempt(
 	if run == nil || run.ActiveAttemptID == nil {
 		return nil, none, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
 	}
-	restarted := *run
-	index := slices.IndexFunc(proj.Attempts, func(attempt domain.RunAttempt) bool {
-		return attempt.ID == *restarted.ActiveAttemptID
-	})
-	if index < 0 {
-		return nil, none, fmt.Errorf("%w: attempt %s", ErrRunNotFound, *restarted.ActiveAttemptID)
+	previous := findByID(proj.Attempts, *run.ActiveAttemptID, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID })
+	if previous == nil {
+		return nil, none, fmt.Errorf("%w: attempt %s", ErrRunNotFound, *run.ActiveAttemptID)
 	}
-	previous := proj.Attempts[index]
+
+	b := &decisionBuilder{cmdID: cmdID, now: now, proj: proj}
 	threadID := proj.Thread.ID
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, threadID, "restart.attempt"))
 	nodeID := domain.NodeID(deterministicPrefixedID("node", cmdID, threadID, "restart.node"))
-
-	var events []domain.DomainEvent
-	add := func(slot string, eventType domain.EventType, payload any) error {
-		ev, err := newDeterministicEvent(cmdID, slot, eventType, threadID, payload, now)
-		if err != nil {
-			return err
-		}
-		ev.RunID = &runID
-		if err := ApplyEvent(proj, ev); err != nil {
-			return err
-		}
-		events = append(events, ev)
-		return nil
-	}
 
 	for i, request := range slices.Clone(proj.RuntimeRequests) {
 		if request.Status != domain.RuntimeRequestPending || request.RunID == nil || *request.RunID != runID {
@@ -63,18 +47,18 @@ func decideRestartAttempt(
 		request.ResolvedAt = &now
 		request.Reason = restartReason
 		request.ResponseCapability = domain.RuntimeRequestResponseCapability{Type: "not_resumable", Reason: restartReason}
-		if err := add(fmt.Sprintf("restart.request.%d", i), domain.EventRuntimeRequestUpdated, request); err != nil {
+		if err := b.emit(fmt.Sprintf("restart.request.%d", i), domain.EventRuntimeRequestUpdated, request, &runID, nil); err != nil {
 			return nil, none, err
 		}
 	}
 
-	superseded := previous
+	superseded := *previous
 	superseded.Status = domain.RunAttemptStatusSuperseded
 	superseded.CompletedAt = &now
-	if err := add("restart.superseded", domain.EventRunAttemptUpdated, superseded); err != nil {
+	if err := b.emit("restart.superseded", domain.EventRunAttemptUpdated, superseded, &runID, nil); err != nil {
 		return nil, none, err
 	}
-	if err := add("restart.attempt", domain.EventRunAttemptCreated, domain.RunAttempt{
+	if err := b.emit("restart.attempt", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
 		RunID:              runID,
 		AttemptOrdinal:     previous.AttemptOrdinal + 1,
@@ -88,10 +72,10 @@ func decideRestartAttempt(
 			InteractionMode: proj.Thread.InteractionMode,
 		},
 		StartedAt: &now,
-	}); err != nil {
+	}, &runID, nil); err != nil {
 		return nil, none, err
 	}
-	if err := add("restart.node", domain.EventNodeUpdated, domain.ExecutionNode{
+	if err := b.emit("restart.node", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           nodeID,
 		ThreadID:     threadID,
 		RunID:        &runID,
@@ -100,30 +84,28 @@ func decideRestartAttempt(
 		Status:       domain.NodeStatusPending,
 		CountsForRun: true,
 		StartedAt:    &now,
-	}); err != nil {
+	}, &runID, nil); err != nil {
 		return nil, none, err
 	}
+
+	restarted := *run
 	restarted.ActiveAttemptID = &attemptID
 	restarted.RootNodeID = &nodeID
 	restarted.Status = domain.RunStatusStarting
 	if model != nil && model.InstanceID == restarted.ModelSelection.InstanceID {
 		restarted.ModelSelection = *model
 	}
-	if err := add("restart.run", domain.EventRunUpdated, restarted); err != nil {
+	if err := b.emit("restart.run", domain.EventRunUpdated, restarted, &runID, nil); err != nil {
 		return nil, none, err
 	}
 
-	return events, domain.PendingOutboxEffect{
-		ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, threadID, "restart")),
-		CommandID: cmdID,
-		ThreadID:  threadID,
-		Request: domain.OutboxEffectRequest{
-			Type:                 domain.EffectProviderTurnRestart,
-			RunID:                &runID,
-			MessageID:            &messageID,
-			InterruptedAttemptID: &previous.ID,
-		},
-	}, nil
+	b.addEffect("restart", domain.OutboxEffectRequest{
+		Type:                 domain.EffectProviderTurnRestart,
+		RunID:                &runID,
+		MessageID:            &messageID,
+		InterruptedAttemptID: &previous.ID,
+	})
+	return b.events, b.effects[0], nil
 }
 
 func (w *EffectWorker) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {
