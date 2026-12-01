@@ -76,16 +76,18 @@ func (c *TextDeltaCoalescer) Append(turnID, itemID, kind, delta string) {
 	}
 }
 
-func (c *TextDeltaCoalescer) flushDirty() {
+func (c *TextDeltaCoalescer) flush(clearScheduled, complete bool, match func(textBufferKey, *bufferedText) bool) {
 	c.mu.Lock()
-	c.scheduled = false
+	if clearScheduled {
+		c.scheduled = false
+	}
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	updates := make([]TextDeltaUpdate, 0, len(c.buffers))
-	for _, buf := range c.buffers {
-		if !buf.dirty {
+	var updates []TextDeltaUpdate
+	for key, buf := range c.buffers {
+		if !match(key, buf) {
 			continue
 		}
 		updates = append(updates, TextDeltaUpdate{
@@ -94,10 +96,14 @@ func (c *TextDeltaCoalescer) flushDirty() {
 			Kind:      buf.kind,
 			Text:      buf.text.String(),
 			Delta:     buf.unflushed.String(),
-			Completed: false,
+			Completed: complete,
 		})
-		buf.unflushed.Reset()
-		buf.dirty = false
+		if complete {
+			delete(c.buffers, key)
+		} else {
+			buf.unflushed.Reset()
+			buf.dirty = false
+		}
 	}
 	c.mu.Unlock()
 
@@ -106,33 +112,16 @@ func (c *TextDeltaCoalescer) flushDirty() {
 	}
 }
 
-func (c *TextDeltaCoalescer) FlushPending(turnID string) {
-	c.mu.Lock()
-	var updates []TextDeltaUpdate
-	for key, buf := range c.buffers {
-		if key.turnID != turnID || !buf.dirty {
-			continue
-		}
-		updates = append(updates, TextDeltaUpdate{
-			TurnID:    buf.turnID,
-			ItemID:    buf.itemID,
-			Kind:      buf.kind,
-			Text:      buf.text.String(),
-			Delta:     buf.unflushed.String(),
-			Completed: false,
-		})
-		buf.unflushed.Reset()
-		buf.dirty = false
-	}
-	closed := c.closed
-	c.mu.Unlock()
+func (c *TextDeltaCoalescer) flushDirty() {
+	c.flush(true, false, func(_ textBufferKey, buf *bufferedText) bool { return buf.dirty })
+}
 
-	if closed {
-		return
-	}
-	for _, u := range updates {
-		c.emit(u)
-	}
+func (c *TextDeltaCoalescer) FlushPending(turnID string) {
+	c.flush(false, false, func(key textBufferKey, buf *bufferedText) bool { return key.turnID == turnID && buf.dirty })
+}
+
+func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
+	c.flush(false, true, func(key textBufferKey, _ *bufferedText) bool { return key.turnID == turnID })
 }
 
 func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, emitEmpty bool) string {
@@ -165,34 +154,6 @@ func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, em
 		})
 	}
 	return text
-}
-
-func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
-	c.mu.Lock()
-	var updates []TextDeltaUpdate
-	for key, buf := range c.buffers {
-		if key.turnID != turnID {
-			continue
-		}
-		updates = append(updates, TextDeltaUpdate{
-			TurnID:    buf.turnID,
-			ItemID:    buf.itemID,
-			Kind:      buf.kind,
-			Text:      buf.text.String(),
-			Delta:     buf.unflushed.String(),
-			Completed: true,
-		})
-		delete(c.buffers, key)
-	}
-	closed := c.closed
-	c.mu.Unlock()
-
-	if closed {
-		return
-	}
-	for _, u := range updates {
-		c.emit(u)
-	}
 }
 
 func (c *TextDeltaCoalescer) Close() {
