@@ -377,17 +377,32 @@ func (t *Transport) readLoop() {
 			}
 		}
 		if err != nil {
-			// All reads from stdout have completed; safe to call cmd.Wait via waitProcess.
-			t.waitProcess()
 			if t.closed.Load() {
+				go t.waitProcess()
 				t.terminate(provider.ErrSessionStopped)
 				return
 			}
-			if errors.Is(err, io.EOF) {
-				t.terminate(t.classifyProcessExit(nil))
+			if !errors.Is(err, io.EOF) {
+				t.terminate(err)
+				if t.cmd != nil {
+					_ = t.out.Close()
+					go t.waitProcess()
+					if !provider.WaitClosed(t.waitDone, 200*time.Millisecond) {
+						provider.TerminateProcessGroup(t.cmd, t.waitDone)
+					}
+				}
 				return
 			}
-			t.terminate(t.classifyProcessExit(err))
+			if t.cmd != nil {
+				go t.waitProcess()
+				if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
+					_ = t.out.Close()
+					if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
+						provider.TerminateProcessGroup(t.cmd, t.waitDone)
+					}
+				}
+			}
+			t.terminate(t.classifyProcessExit(nil))
 			return
 		}
 	}
@@ -462,7 +477,7 @@ func (t *Transport) classifyProcessExit(readErr error) error {
 		return &ProcessExitedError{Cause: io.EOF}
 	}
 
-	provider.WaitClosed(t.waitDone, 2*time.Second)
+	provider.WaitClosed(t.waitDone, 250*time.Millisecond)
 
 	stderr := ""
 	if t.stderrTail != nil {

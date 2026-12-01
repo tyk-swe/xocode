@@ -477,6 +477,35 @@ func TestACPClientProcessCrashTermination(t *testing.T) {
 	}
 }
 
+func TestACPClientChildClosingStdoutWithoutExitingTerminatesTransport(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	_, err = client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "close_stdout_wait_stdin"}})
+	if err == nil {
+		t.Fatalf("expected Prompt to fail when child closes stdout")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Prompt hung until context deadline instead of terminating transport: %v", err)
+	}
+
+	select {
+	case <-client.transport.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected Transport.Done() to close promptly after stdout EOF")
+	}
+}
+
 func TestProbeBinaryPassive(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1084,6 +1113,9 @@ func runFakeACPAgent(scenario string) {
 					_, _ = os.Stdout.WriteString("not-valid-json-frame\n")
 					writeMu.Unlock()
 					time.Sleep(2 * time.Second)
+
+				case "close_stdout_wait_stdin":
+					_ = os.Stdout.Close()
 
 				case "fs_roundtrip":
 					writeReply := callClient(MethodFSWriteTextFile, map[string]any{

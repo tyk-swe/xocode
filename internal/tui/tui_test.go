@@ -1103,7 +1103,9 @@ func isSkippedTestCmd(cmd tea.Cmd) bool {
 		return false
 	}
 	name := fn.Name()
-	return strings.Contains(name, "bubbletea/v2.Tick") ||
+	return strings.Contains(name, "waitForEventCmd") ||
+		strings.Contains(name, "bubbletea/v2.Tick") ||
+		strings.Contains(name, ".Tick.") ||
 		strings.Contains(name, "/cursor.Blink") ||
 		(strings.Contains(name, "/cursor.") && strings.Contains(name, "Blink"))
 }
