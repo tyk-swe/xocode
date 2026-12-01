@@ -126,7 +126,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsApplyPatchApproval:        false,
 			ApprovalsHaveNativeRequestIDs:     true,
 			ApprovalCallbacksAreLiveOnly:      true,
-			ApprovalsCanOriginateFromSubagent: false,
+			ApprovalsCanOriginateFromSubagent: true,
 		},
 		Planning: domain.PlanningCapabilities{
 			EmitsPlanUpdated:            true,
@@ -136,9 +136,9 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			PlanDeltasHaveItemIDs:       false,
 		},
 		Subagents: domain.SubagentCapabilities{
-			SupportsSubagents:        false,
+			SupportsSubagents:        true,
 			ExposesSubagentThreadIDs: false,
-			EmitsSubagentLifecycle:   false,
+			EmitsSubagentLifecycle:   true,
 		},
 		Context: domain.ContextCapabilities{
 			AcceptsSystemContext:        true,
@@ -199,7 +199,7 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res.ExecutablePath = execPath
 	res.Installed = true
 
-	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
+	version, err := provider.ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
 	if err != nil {
 		res.Detail = "Claude CLI found but version probe failed"
 		res.Error = err.Error()
@@ -211,16 +211,14 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	return res
 }
 
-// OpenSession creates a live SessionHandle backed by the Claude CLI.
-// The subprocess is launched lazily on StartTurn or immediately when resuming/forking if needed.
 func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	sessionID := input.ProviderSessionID
 	if sessionID == "" {
 		sessionID = domain.NewProviderSessionID()
 	}
 	now := time.Now().UTC()
-	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
-	model := NormalizeModel(input.ModelSelection.Model)
+	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 
 	sess := &Session{
 		adapter:       a,
@@ -231,8 +229,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		runtimePolicy: input.RuntimePolicy,
 		nativeSessID:  strings.TrimSpace(input.InitialNativeThread),
 		attached:      make(map[string]struct{}),
-		events:        make(chan provider.ProviderEvent, 256),
-		stopEmitCh:    make(chan struct{}),
+		emitter:       provider.NewEventEmitter(domain.DriverClaude, sessionID, 256),
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
 		tasks:         make(map[string]*nativeTask),
@@ -249,7 +246,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 			UpdatedAt:          now,
 		},
 	}
-	sess.coalescer = NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
+	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 	return sess, nil
 }
 
@@ -370,7 +367,12 @@ func (t *activeTurnState) beginAPIMessage(id string) {
 }
 
 func (t *activeTurnState) newReply(kind string) replyItem {
-	reply := replyItem{kind: kind, id: domain.NewTurnItemID(), messageID: domain.NewMessageID(), ordinal: t.nextOrdinal()}
+	msgID := domain.NewMessageID()
+	itemID := domain.NewTurnItemID()
+	if kind == "text" {
+		itemID = domain.AssistantMessageItemID(msgID)
+	}
+	reply := replyItem{kind: kind, id: itemID, messageID: msgID, ordinal: t.nextOrdinal()}
 	t.replies = append(t.replies, reply)
 	return reply
 }
@@ -507,12 +509,8 @@ type Session struct {
 	toolConfig     string
 	closed         bool
 
-	coalescer    *TextDeltaCoalescer
-	events       chan provider.ProviderEvent
-	stopEmitCh   chan struct{}
-	stopEmitOnce sync.Once
-	eventsMu     sync.RWMutex
-	eventsClosed bool
+	coalescer    *provider.TextDeltaCoalescer
+	emitter      *provider.EventEmitter
 	settleMu     sync.Mutex
 	frameMu      sync.Mutex
 	closeOnce    sync.Once
@@ -524,7 +522,7 @@ var _ provider.SessionHandle = (*Session)(nil)
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.sessionID }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.adapter.cfg.InstanceID }
 func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
-func (s *Session) Events() <-chan provider.ProviderEvent { return s.events }
+func (s *Session) Events() <-chan provider.ProviderEvent { return s.emitter.Channel() }
 
 func (s *Session) ProviderSession() domain.ProviderSession {
 	s.mu.Lock()
@@ -533,36 +531,11 @@ func (s *Session) ProviderSession() domain.ProviderSession {
 }
 
 func (s *Session) emit(ev provider.ProviderEvent) {
-	if ev.Driver == "" {
-		ev.Driver = domain.DriverClaude
-	}
-	if ev.ProviderSessionID == "" {
-		ev.ProviderSessionID = s.sessionID
-	}
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
-	s.eventsMu.RLock()
-	defer s.eventsMu.RUnlock()
-	if s.eventsClosed {
-		return
-	}
-	select {
-	case s.events <- ev:
-	case <-s.stopEmitCh:
-	}
+	s.emitter.Emit(ev)
 }
 
 func (s *Session) closeEvents() {
-	s.stopEmitOnce.Do(func() {
-		close(s.stopEmitCh)
-	})
-	s.eventsMu.Lock()
-	defer s.eventsMu.Unlock()
-	if !s.eventsClosed {
-		s.eventsClosed = true
-		close(s.events)
-	}
+	s.emitter.Close()
 }
 
 func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
@@ -571,11 +544,11 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 	if s.closed {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
-	if cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd); cwd != "" {
+	if cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd); cwd != "" {
 		s.cwd = cwd
 		s.providerSess.Cwd = cwd
 	}
-	if model := NormalizeModel(input.ModelSelection.Model); model != "" {
+	if model := provider.NormalizeModelSlug(input.ModelSelection.Model); model != "" {
 		s.model = model
 		s.providerSess.Model = model
 	}
@@ -621,12 +594,12 @@ func (s *Session) ResumeThread(_ context.Context, input provider.ResumeThreadInp
 	}
 	if input.RuntimePolicy != nil {
 		s.runtimePolicy = *input.RuntimePolicy
-		if cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd); cwd != "" {
+		if cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd); cwd != "" {
 			s.cwd = cwd
 		}
 	}
 	if input.ModelSelection != nil {
-		if m := NormalizeModel(input.ModelSelection.Model); m != "" {
+		if m := provider.NormalizeModelSlug(input.ModelSelection.Model); m != "" {
 			s.model = m
 		}
 	}
@@ -644,11 +617,11 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		}
 	}
 
-	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
+	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	if cwd == "" {
 		cwd = s.cwd
 	}
-	model := NormalizeModel(input.ModelSelection.Model)
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	if model == "" {
 		model = s.model
 	}
@@ -753,7 +726,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	requestedModel := NormalizeModel(input.ModelSelection.Model)
+	requestedModel := provider.NormalizeModelSlug(input.ModelSelection.Model)
 
 	client, err := s.ensureClientLocked(input)
 	if err != nil {
@@ -1098,6 +1071,7 @@ func (s *Session) Close(_ context.Context) error {
 		s.providerSess.UpdatedAt = time.Now().UTC()
 		s.mu.Unlock()
 
+		s.emitter.Stop()
 		s.coalescer.Close()
 		s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
 
@@ -1123,7 +1097,7 @@ func (s *Session) Close(_ context.Context) error {
 
 // --- Frame & Control Request Handling ---
 
-func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
+func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	s.mu.Lock()
 	turn := s.turnsByID[domain.ProviderTurnID(upd.TurnID)]
 	s.mu.Unlock()
@@ -1206,26 +1180,26 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 	if upd.Completed {
 		msgStatus = domain.TurnItemStatusCompleted
 		completedAt = &now
+		s.emit(provider.ProviderEvent{
+			Type:             provider.EventMessageUpdated,
+			ThreadID:         turn.input.ThreadID,
+			RunID:            &runID,
+			ProviderThreadID: &ptID,
+			ProviderTurnID:   &turnID,
+			Message: &domain.ConversationMessage{
+				ID:             msgID,
+				ThreadID:       turn.input.ThreadID,
+				RunID:          &runID,
+				Role:           domain.MessageRoleAssistant,
+				Text:           upd.Text,
+				Streaming:      false,
+				CreatedBy:      domain.ActorAgent,
+				CreationSource: domain.CreationSourceProvider,
+				CreatedAt:      turn.startedAt,
+				UpdatedAt:      now,
+			},
+		})
 	}
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventMessageUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		Message: &domain.ConversationMessage{
-			ID:             msgID,
-			ThreadID:       turn.input.ThreadID,
-			RunID:          &runID,
-			Role:           domain.MessageRoleAssistant,
-			Text:           upd.Text,
-			Streaming:      !upd.Completed,
-			CreatedBy:      domain.ActorAgent,
-			CreationSource: domain.CreationSourceProvider,
-			CreatedAt:      turn.startedAt,
-			UpdatedAt:      now,
-		},
-	})
 	s.emit(provider.ProviderEvent{
 		Type:             provider.EventTurnItemUpdated,
 		ThreadID:         turn.input.ThreadID,
@@ -1348,7 +1322,7 @@ func (s *Session) handleSystemInit(init *SystemInitMessage) {
 		s.providerSess.Model = init.Model
 	}
 	if init.CWD != "" {
-		s.cwd = CanonicalizeCWD(init.CWD)
+		s.cwd = provider.CanonicalizeCWD(init.CWD)
 		s.providerSess.Cwd = s.cwd
 	}
 	s.providerSess.Status = domain.ProviderSessionRunning
@@ -1594,7 +1568,7 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 	turn.markStarted()
 	s.coalescer.FlushTurn(turn.providerTurnID.String())
 	if fallbackItemID != "" {
-		s.onCoalescedDelta(TextDeltaUpdate{
+		s.onCoalescedDelta(provider.TextDeltaUpdate{
 			TurnID:    turn.providerTurnID.String(),
 			ItemID:    fallbackItemID.String(),
 			Kind:      "text",
@@ -1685,11 +1659,17 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 }
 
 func (s *Session) handleControlRequest(req *ControlRequestMessage) {
-	if req == nil || s.client == nil {
+	if req == nil {
+		return
+	}
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
 		return
 	}
 	if req.Request.Subtype != "can_use_tool" {
-		_ = s.client.RespondControlError(req.RequestID, fmt.Sprintf("unsupported control_request subtype: %s", req.Request.Subtype))
+		_ = client.RespondControlError(req.RequestID, fmt.Sprintf("unsupported control_request subtype: %s", req.Request.Subtype))
 		return
 	}
 
@@ -1705,7 +1685,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		turn = asking.turn
 	}
 	if turn == nil || asking == nil && turn.settled.Load() {
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "No active turn for tool approval request.",
 			ToolUseID: req.Request.ToolUseID,
@@ -1720,12 +1700,11 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		toolUseID = req.RequestID
 	}
 
-	// ExitPlanMode captures the proposed plan and denies the tool so Claude stops and waits for user feedback.
 	if toolName == "ExitPlanMode" {
 		if md := ExtractProposedPlanMarkdown(req.Request.Input); md != "" {
 			s.emitProposedPlan(turn, md)
 		}
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
 			ToolUseID: req.Request.ToolUseID,
@@ -1733,19 +1712,17 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 
-	// Ensure the corresponding tool call exists in the timeline.
 	if toolName != "AskUserQuestion" && req.Request.AgentID == "" {
 		s.ensureToolStarted(turn, toolUseID, toolName, req.Request.Input)
 	}
 
-	// Structured user input via AskUserQuestion.
 	if toolName == "AskUserQuestion" {
-		s.handleAskUserQuestion(turn, req, asking)
+		s.handleAskUserQuestion(client, turn, req, asking)
 		return
 	}
 
 	if toolName == "Read" && s.readsAttachment(req.Request.Input) {
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: req.Request.Input,
 			ToolUseID:    req.Request.ToolUseID,
@@ -1753,11 +1730,10 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 
-	// Standard tool approval request — never auto-approve to fake a permission mode!
-	s.handleToolApproval(turn, req, toolUseID, asking)
+	s.handleToolApproval(client, turn, req, toolUseID, asking)
 }
 
-func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
+func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
 	var parsed AskUserQuestionInput
 	_ = json.Unmarshal(req.Request.Input, &parsed)
 
@@ -1788,7 +1764,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.NewTurnItemID()
+	itemID := domain.TurnItemID("reqitem_" + string(reqID))
 	nodeID := domain.NewNodeID()
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -1884,7 +1860,7 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 			turnItem.CompletedAt = &resolvedAt
 			turnItem.UpdatedAt = resolvedAt
 			s.emitResolvedRequest(turn, rtReq, turnItem)
-			_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 				Behavior:  "deny",
 				Message:   "User declined to answer the question.",
 				ToolUseID: req.Request.ToolUseID,
@@ -1911,14 +1887,14 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 		turnItem.UpdatedAt = resolvedAt
 		s.emitResolvedRequest(turn, rtReq, turnItem)
 
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: updatedRaw,
 			ToolUseID:    req.Request.ToolUseID,
 		})
 
 	case <-pending.cancelCh:
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "User cancelled tool execution.",
 			ToolUseID: req.Request.ToolUseID,
@@ -1926,10 +1902,10 @@ func (s *Session) handleAskUserQuestion(turn *activeTurnState, req *ControlReque
 	}
 }
 
-func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *taskAsker) {
+func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *taskAsker) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.NewTurnItemID()
+	itemID := domain.TurnItemID("reqitem_" + string(reqID))
 	nodeID := domain.NewNodeID()
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -2068,7 +2044,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			case domain.ApprovalAcceptForSession:
 				permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn))
 			}
-			_ = s.client.RespondControlSuccess(req.RequestID, permRes)
+			_ = client.RespondControlSuccess(req.RequestID, permRes)
 
 		default:
 			rtReq.Status = domain.RuntimeRequestResolved
@@ -2081,7 +2057,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 			if denyMsg == "" {
 				denyMsg = "User declined tool execution."
 			}
-			_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+			_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 				Behavior:  "deny",
 				Message:   denyMsg,
 				Interrupt: decision == domain.ApprovalCancel,
@@ -2090,7 +2066,7 @@ func (s *Session) handleToolApproval(turn *activeTurnState, req *ControlRequestM
 		}
 
 	case <-pending.cancelCh:
-		_ = s.client.RespondControlSuccess(req.RequestID, PermissionResult{
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "Request cancelled.",
 			ToolUseID: req.Request.ToolUseID,
@@ -2189,8 +2165,9 @@ func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolNam
 	var decodedInput any
 	var inputMap map[string]any
 	if len(rawInput) > 0 {
-		_ = json.Unmarshal(rawInput, &decodedInput)
-		_ = json.Unmarshal(rawInput, &inputMap)
+		if err := json.Unmarshal(rawInput, &decodedInput); err == nil {
+			inputMap, _ = decodedInput.(map[string]any)
+		}
 	}
 
 	s.mu.Lock()
@@ -2221,7 +2198,7 @@ func (s *Session) ensureToolStarted(turn *activeTurnState, nativeToolID, toolNam
 	if pat, ok := inputMap["pattern"].(string); ok && pat != "" {
 		state.pattern = pat
 	}
-	if edits := claudeEdits(toolName, rawInput); edits != nil {
+	if edits := claudeEdits(toolName, inputMap); edits != nil {
 		state.edits = edits
 	}
 	stCopy := *state
@@ -2519,31 +2496,32 @@ func turnItemTypeForClaudeTool(toolName string) domain.TurnItemType {
 	}
 }
 
-func claudeEdits(toolName string, rawInput json.RawMessage) []domain.TextEdit {
-	var in struct {
-		FilePath  string `json:"file_path"`
-		OldString string `json:"old_string"`
-		NewString string `json:"new_string"`
-		Content   string `json:"content"`
-		Edits     []struct {
-			OldString string `json:"old_string"`
-			NewString string `json:"new_string"`
-		} `json:"edits"`
-	}
-	if json.Unmarshal(rawInput, &in) != nil || in.FilePath == "" {
+func claudeEdits(toolName string, inputMap map[string]any) []domain.TextEdit {
+	filePath, _ := inputMap["file_path"].(string)
+	if filePath == "" {
 		return nil
 	}
 	switch toolName {
 	case "Edit":
-		return []domain.TextEdit{{Path: in.FilePath, Old: in.OldString, New: in.NewString}}
+		oldStr, _ := inputMap["old_string"].(string)
+		newStr, _ := inputMap["new_string"].(string)
+		return []domain.TextEdit{{Path: filePath, Old: oldStr, New: newStr}}
 	case "MultiEdit":
-		edits := make([]domain.TextEdit, 0, len(in.Edits))
-		for _, e := range in.Edits {
-			edits = append(edits, domain.TextEdit{Path: in.FilePath, Old: e.OldString, New: e.NewString})
+		rawEdits, _ := inputMap["edits"].([]any)
+		edits := make([]domain.TextEdit, 0, len(rawEdits))
+		for _, raw := range rawEdits {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr, _ := m["old_string"].(string)
+			newStr, _ := m["new_string"].(string)
+			edits = append(edits, domain.TextEdit{Path: filePath, Old: oldStr, New: newStr})
 		}
 		return edits
 	case "Write":
-		return []domain.TextEdit{{Path: in.FilePath, New: in.Content}}
+		content, _ := inputMap["content"].(string)
+		return []domain.TextEdit{{Path: filePath, New: content}}
 	default:
 		return nil
 	}

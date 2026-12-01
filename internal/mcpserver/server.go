@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 const (
 	endpointPath      = "/mcp"
 	readHeaderTimeout = 10 * time.Second
+	instanceDirPrefix = "mcp-pid-"
 )
 
 type Config struct {
@@ -41,10 +43,11 @@ type callerKey struct{}
 type Server struct {
 	cfg Config
 
-	mu      sync.Mutex
-	url     string
-	http    *http.Server
-	callers map[[sha256.Size]byte]caller
+	mu        sync.Mutex
+	url       string
+	configDir string
+	http      *http.Server
+	callers   map[[sha256.Size]byte]caller
 }
 
 func New(cfg Config) *Server {
@@ -52,11 +55,13 @@ func New(cfg Config) *Server {
 }
 
 func (s *Server) Serve(backend Backend) error {
-	if err := clearToolConfigs(s.cfg.RunDir); err != nil {
+	configDir, err := prepareToolConfigDir(s.cfg.RunDir)
+	if err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		_ = os.RemoveAll(configDir)
 		return fmt.Errorf("agent tool server: listen: %w", err)
 	}
 	schemas := mcp.NewSchemaCache()
@@ -75,26 +80,46 @@ func (s *Server) Serve(backend Backend) error {
 	s.mu.Lock()
 	s.http = server
 	s.url = "http://" + listener.Addr().String() + endpointPath
+	s.configDir = configDir
 	s.mu.Unlock()
 
 	go func() { _ = server.Serve(listener) }()
 	return nil
 }
 
-func clearToolConfigs(dir string) error {
+func prepareToolConfigDir(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("agent tool server: create %s: %w", dir, err)
+		return "", fmt.Errorf("agent tool server: create %s: %w", dir, err)
 	}
-	stale, err := filepath.Glob(filepath.Join(dir, provider.ToolConfigPattern))
+	staleLegacy, err := filepath.Glob(filepath.Join(dir, provider.ToolConfigPattern))
 	if err != nil {
-		return fmt.Errorf("agent tool server: list %s: %w", dir, err)
+		return "", fmt.Errorf("agent tool server: list %s: %w", dir, err)
 	}
-	for _, path := range stale {
+	for _, path := range staleLegacy {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("agent tool server: remove %s: %w", path, err)
+			return "", fmt.Errorf("agent tool server: remove %s: %w", path, err)
 		}
 	}
-	return nil
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("agent tool server: read %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), instanceDirPrefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(entry.Name(), instanceDirPrefix)
+		pidStr, _, _ := strings.Cut(rest, "-")
+		pid, parseErr := strconv.Atoi(pidStr)
+		if parseErr != nil || !processAlive(pid) {
+			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+		}
+	}
+	instanceDir, err := os.MkdirTemp(dir, fmt.Sprintf("%s%d-", instanceDirPrefix, os.Getpid()))
+	if err != nil {
+		return "", fmt.Errorf("agent tool server: create instance dir in %s: %w", dir, err)
+	}
+	return instanceDir, nil
 }
 
 func (s *Server) Grant(session domain.ProviderSessionID, thread domain.ThreadID) (provider.ToolServer, bool) {
@@ -105,7 +130,7 @@ func (s *Server) Grant(session domain.ProviderSessionID, thread domain.ThreadID)
 	}
 	token := rand.Text()
 	s.callers[sha256.Sum256([]byte(token))] = caller{session: session, thread: thread}
-	return provider.ToolServer{URL: s.url, Token: token, Bridge: s.cfg.Bridge, ConfigDir: s.cfg.RunDir}, true
+	return provider.ToolServer{URL: s.url, Token: token, Bridge: s.cfg.Bridge, ConfigDir: s.configDir}, true
 }
 
 func (s *Server) Revoke(session domain.ProviderSessionID) {
@@ -131,9 +156,13 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http
-	s.http, s.url = nil, ""
+	configDir := s.configDir
+	s.http, s.url, s.configDir = nil, "", ""
 	clear(s.callers)
 	s.mu.Unlock()
+	if configDir != "" {
+		_ = os.RemoveAll(configDir)
+	}
 	if server == nil {
 		return nil
 	}

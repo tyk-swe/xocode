@@ -33,6 +33,7 @@ func collectUntilTerminal(t *testing.T, ch <-chan provider.ProviderEvent) []prov
 }
 
 func TestMockAdapterStreamingToolsAndPlan(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	adapter := mock.New(mock.WithScripts(mock.TurnScript{
 		ReasoningDeltas: []string{"Thinking..."},
@@ -98,6 +99,7 @@ func TestMockAdapterStreamingToolsAndPlan(t *testing.T) {
 }
 
 func TestMockAdapterApprovalQuestionSteerInterrupt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	approvalID := domain.NewRuntimeRequestID()
 	questionID := domain.NewRuntimeRequestID()
@@ -217,6 +219,7 @@ loop2:
 }
 
 func TestMockAdapterForkRollbackAndUnsupportedCapabilities(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	full := mock.New()
 	tid := domain.NewThreadID()
@@ -256,6 +259,7 @@ func TestMockAdapterForkRollbackAndUnsupportedCapabilities(t *testing.T) {
 }
 
 func TestMockAdapterSimulatedProcessExit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	exitCode := 137
 	adapter := mock.New(mock.WithScripts(mock.TurnScript{
@@ -277,6 +281,7 @@ func TestMockAdapterSimulatedProcessExit(t *testing.T) {
 }
 
 func TestMockAdapterCatalogAndOptions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	adapter := mock.New()
 
@@ -309,6 +314,7 @@ func TestMockAdapterCatalogAndOptions(t *testing.T) {
 }
 
 func TestMockAdapterCloseReportsTheSessionExit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	threadID := domain.NewThreadID()
 	sess, err := mock.New().OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID})

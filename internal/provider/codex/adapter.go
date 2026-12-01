@@ -75,7 +75,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
-			CanReadThreadSnapshot:     false,
+			CanReadThreadSnapshot:     true,
 			CanRollbackThread:         true,
 			CanForkThread:             true,
 			CanForkFromTurn:           true,
@@ -119,7 +119,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsApplyPatchApproval:        true,
 			ApprovalsHaveNativeRequestIDs:     true,
 			ApprovalCallbacksAreLiveOnly:      true,
-			ApprovalsCanOriginateFromSubagent: false,
+			ApprovalsCanOriginateFromSubagent: true,
 		},
 		Planning: domain.PlanningCapabilities{
 			EmitsPlanUpdated:            true,
@@ -129,9 +129,9 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			PlanDeltasHaveItemIDs:       true,
 		},
 		Subagents: domain.SubagentCapabilities{
-			SupportsSubagents:        false,
-			ExposesSubagentThreadIDs: false,
-			EmitsSubagentLifecycle:   false,
+			SupportsSubagents:        true,
+			ExposesSubagentThreadIDs: true,
+			EmitsSubagentLifecycle:   true,
 		},
 		Context: domain.ContextCapabilities{
 			AcceptsSystemContext:        true,
@@ -192,7 +192,7 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res.ExecutablePath = execPath
 	res.Installed = true
 
-	version, err := ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
+	version, err := provider.ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
 	if err != nil {
 		res.Detail = "Codex CLI found but version probe failed"
 		res.Error = err.Error()
@@ -204,15 +204,13 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	return res
 }
 
-// OpenSession spawns `codex app-server`, runs the `initialize` / `initialized` handshake,
-// and returns a live SessionHandle.
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	sessionID := input.ProviderSessionID
 	if sessionID == "" {
 		sessionID = domain.NewProviderSessionID()
 	}
-	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
-	model := NormalizeModel(input.ModelSelection.Model)
+	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	now := time.Now().UTC()
 
 	sess := &Session{
@@ -222,8 +220,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		cwd:             cwd,
 		model:           model,
 		runtimePolicy:   input.RuntimePolicy,
-		events:          make(chan provider.ProviderEvent, 256),
-		stopEmitCh:      make(chan struct{}),
+		emitter:         provider.NewEventEmitter(domain.DriverCodex, sessionID, 256),
 		activeByNative:  make(map[string]*activeTurnState),
 		activeByAppID:   make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread: make(map[string]*activeTurnState),
@@ -243,7 +240,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 			UpdatedAt:          now,
 		},
 	}
-	sess.coalescer = NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
+	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
 	clientCtx, cancel := context.WithCancel(context.Background())
 	client, err := StartClient(clientCtx, LaunchOptions{
@@ -444,12 +441,8 @@ type Session struct {
 	rateLimitSnap   *RateLimitSnapshot
 	closed          bool
 
-	coalescer    *TextDeltaCoalescer
-	events       chan provider.ProviderEvent
-	stopEmitCh   chan struct{}
-	stopEmitOnce sync.Once
-	eventsMu     sync.RWMutex
-	eventsClosed bool
+	coalescer    *provider.TextDeltaCoalescer
+	emitter      *provider.EventEmitter
 	settleMu     sync.Mutex
 	closeOnce    sync.Once
 	exitNotified atomic.Bool
@@ -460,7 +453,7 @@ var _ provider.SessionHandle = (*Session)(nil)
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.sessionID }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.adapter.cfg.InstanceID }
 func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
-func (s *Session) Events() <-chan provider.ProviderEvent { return s.events }
+func (s *Session) Events() <-chan provider.ProviderEvent { return s.emitter.Channel() }
 
 func (s *Session) ProviderSession() domain.ProviderSession {
 	s.mu.Lock()
@@ -485,36 +478,11 @@ func (s *Session) markTurnStarted(turn *activeTurnState, nativeTurnID string) {
 }
 
 func (s *Session) emit(ev provider.ProviderEvent) {
-	if ev.Driver == "" {
-		ev.Driver = domain.DriverCodex
-	}
-	if ev.ProviderSessionID == "" {
-		ev.ProviderSessionID = s.sessionID
-	}
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
-	s.eventsMu.RLock()
-	defer s.eventsMu.RUnlock()
-	if s.eventsClosed {
-		return
-	}
-	select {
-	case s.events <- ev:
-	case <-s.stopEmitCh:
-	}
+	s.emitter.Emit(ev)
 }
 
 func (s *Session) closeEvents() {
-	s.stopEmitOnce.Do(func() {
-		close(s.stopEmitCh)
-	})
-	s.eventsMu.Lock()
-	defer s.eventsMu.Unlock()
-	if !s.eventsClosed {
-		s.eventsClosed = true
-		close(s.events)
-	}
+	s.emitter.Close()
 }
 
 func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
@@ -525,11 +493,11 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.mu.Unlock()
 
-	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
+	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	if cwd == "" {
 		cwd = s.cwd
 	}
-	model := NormalizeModel(input.ModelSelection.Model)
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
 	_, serviceTier, _ := codexOptionsFromSelection(input.ModelSelection.Options)
 
@@ -546,7 +514,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(res.Thread.ID, input.Tools)
-	if resModel := NormalizeModel(res.Thread.Model); resModel != "" {
+	if resModel := provider.NormalizeModelSlug(res.Thread.Model); resModel != "" {
 		s.mu.Lock()
 		if s.model == "" {
 			s.model = resModel
@@ -589,10 +557,10 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		Config:   toolConfig(input.Tools),
 	}
 	if input.ModelSelection != nil {
-		params.Model = NormalizeModel(input.ModelSelection.Model)
+		params.Model = provider.NormalizeModelSlug(input.ModelSelection.Model)
 	}
 	if input.RuntimePolicy != nil {
-		params.CWD = CanonicalizeCWD(input.RuntimePolicy.Cwd)
+		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
 		params.ApprovalPolicy = approval
 		params.Sandbox = sandbox
@@ -653,8 +621,8 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.providerSess.UpdatedAt = now
 	s.mu.Unlock()
 
-	cwd := CanonicalizeCWD(input.RuntimePolicy.Cwd)
-	model := NormalizeModel(input.ModelSelection.Model)
+	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
 	effort, serviceTier, summary := codexOptionsFromSelection(input.ModelSelection.Options)
 
@@ -680,13 +648,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		ServiceTier:       serviceTier,
 		Summary:           summary,
 	}
-	if effectiveModel != "" {
+	if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan || effectiveModel != "" {
 		collabMode := "default"
 		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
 			collabMode = "plan"
 		}
-		settings := map[string]any{
-			"model": effectiveModel,
+		settings := map[string]any{}
+		if effectiveModel != "" {
+			settings["model"] = effectiveModel
 		}
 		if effort != "" {
 			settings["reasoning_effort"] = effort
@@ -714,17 +683,21 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	nativeTurnID := res.Turn.ID
 	s.mu.Lock()
 	delete(s.pendingByThread, nativeThreadID)
+	settled := turn.settled.Load()
 	if nativeTurnID != "" {
 		turn.nativeTurnID = nativeTurnID
-		if !turn.settled.Load() {
+		if !settled {
 			s.activeByNative[nativeTurnID] = turn
 		}
 	}
-	// Codex acknowledges queued turns with startedAt == nil; only mark started immediately if startedAt != nil.
 	if res.Turn.StartedAt != nil {
 		turn.signalStarted()
 	}
 	s.mu.Unlock()
+
+	if settled {
+		return nil
+	}
 
 	runID := input.RunID
 	ptID := input.ProviderThread.ID
@@ -1040,10 +1013,10 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		}
 	}
 	if input.ModelSelection != nil {
-		params.Model = NormalizeModel(input.ModelSelection.Model)
+		params.Model = provider.NormalizeModelSlug(input.ModelSelection.Model)
 	}
 	if input.RuntimePolicy != nil {
-		params.CWD = CanonicalizeCWD(input.RuntimePolicy.Cwd)
+		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
 		params.ApprovalPolicy = approval
 		params.Sandbox = sandbox
@@ -1111,6 +1084,7 @@ func (s *Session) Close(_ context.Context) error {
 		s.providerSess.UpdatedAt = time.Now().UTC()
 		s.mu.Unlock()
 
+		s.emitter.Stop()
 		s.coalescer.Close()
 		s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
 
@@ -1141,8 +1115,8 @@ func (s *Session) registerHandlers(c *Client) {
 	c.HandleServerNotification("item/reasoning/textDelta", s.onReasoningDelta)
 	c.HandleServerNotification("item/reasoning/summaryTextDelta", s.onReasoningDelta)
 	c.HandleServerNotification("item/plan/delta", s.onPlanDelta)
-	c.HandleServerNotification("item/commandExecution/outputDelta", s.onCommandOutputDelta)
-	c.HandleServerNotification("item/fileChange/outputDelta", s.onCommandOutputDelta)
+	c.HandleServerNotification("item/commandExecution/outputDelta", s.onOutputDelta(domain.TurnItemCommandExecution))
+	c.HandleServerNotification("item/fileChange/outputDelta", s.onOutputDelta(domain.TurnItemFileChange))
 	c.HandleServerNotification("turn/plan/updated", s.onTurnPlanUpdated)
 	c.HandleServerNotification("thread/tokenUsage/updated", s.onTokenUsageUpdated)
 	c.HandleServerNotification("account/rateLimits/updated", s.onRateLimitsUpdated)
@@ -1322,16 +1296,20 @@ func (s *Session) getOrCreateItem(turn *activeTurnState, nativeID string, itemTy
 	if st, ok := turn.itemsByNative[nativeID]; ok {
 		return st
 	}
+	itemID := domain.NewTurnItemID()
+	var msgID domain.MessageID
+	if itemType == domain.TurnItemAssistantMessage {
+		msgID = domain.NewMessageID()
+		itemID = domain.AssistantMessageItemID(msgID)
+	}
 	st := &activeItemState{
-		itemID:    domain.NewTurnItemID(),
+		itemID:    itemID,
 		nodeID:    domain.NewNodeID(),
+		messageID: msgID,
 		nativeID:  nativeID,
 		itemType:  itemType,
 		ordinal:   turn.nextOrdinal(),
 		startedAt: time.Now().UTC(),
-	}
-	if itemType == domain.TurnItemAssistantMessage {
-		st.messageID = domain.NewMessageID()
 	}
 	turn.itemsByNative[nativeID] = st
 	return st
@@ -1678,29 +1656,31 @@ func (s *Session) onPlanDelta(params json.RawMessage) {
 	s.coalescer.Append(turn.providerTurnID.String(), n.ItemID, "plan", n.Delta)
 }
 
-func (s *Session) onCommandOutputDelta(params json.RawMessage) {
-	var n TextDeltaNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
+func (s *Session) onOutputDelta(itemType domain.TurnItemType) ServerNotificationHandler {
+	return func(params json.RawMessage) {
+		var n TextDeltaNotification
+		if err := json.Unmarshal(params, &n); err != nil {
+			return
+		}
+		turn := s.findActiveTurn(n.ThreadID, n.TurnID)
+		if turn == nil {
+			return
+		}
+		st := s.getOrCreateItem(turn, n.ItemID, itemType)
+		runID := turn.input.RunID
+		ptID := turn.input.ProviderThread.ID
+		turnID := turn.providerTurnID
+		itemID := st.itemID
+		s.emit(provider.ProviderEvent{
+			Type:             provider.EventCommandOutputDelta,
+			ThreadID:         turn.input.ThreadID,
+			RunID:            &runID,
+			ProviderThreadID: &ptID,
+			ProviderTurnID:   &turnID,
+			ItemID:           &itemID,
+			Delta:            n.Delta,
+		})
 	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	st := s.getOrCreateItem(turn, n.ItemID, domain.TurnItemCommandExecution)
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	itemID := st.itemID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventCommandOutputDelta,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		ItemID:           &itemID,
-		Delta:            n.Delta,
-	})
 }
 
 func (s *Session) onTurnPlanUpdated(params json.RawMessage) {
@@ -1846,7 +1826,7 @@ func (s *Session) onErrorNotification(params json.RawMessage) {
 	}
 }
 
-func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
+func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	s.mu.Lock()
 	turn := s.activeByAppID[domain.ProviderTurnID(upd.TurnID)]
 	var st *activeItemState
@@ -1956,26 +1936,28 @@ func (s *Session) onCoalescedDelta(upd TextDeltaUpdate) {
 				Delta:            upd.Delta,
 			})
 		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventMessageUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			Message: &domain.ConversationMessage{
-				ID:             msgID,
-				ThreadID:       turn.input.ThreadID,
-				RunID:          &runID,
-				NodeID:         &st.nodeID,
-				Role:           domain.MessageRoleAssistant,
-				Text:           upd.Text,
-				Streaming:      !upd.Completed,
-				CreatedBy:      domain.ActorAgent,
-				CreationSource: domain.CreationSourceProvider,
-				CreatedAt:      st.startedAt,
-				UpdatedAt:      now,
-			},
-		})
+		if upd.Completed {
+			s.emit(provider.ProviderEvent{
+				Type:             provider.EventMessageUpdated,
+				ThreadID:         turn.input.ThreadID,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				Message: &domain.ConversationMessage{
+					ID:             msgID,
+					ThreadID:       turn.input.ThreadID,
+					RunID:          &runID,
+					NodeID:         &st.nodeID,
+					Role:           domain.MessageRoleAssistant,
+					Text:           upd.Text,
+					Streaming:      false,
+					CreatedBy:      domain.ActorAgent,
+					CreationSource: domain.CreationSourceProvider,
+					CreatedAt:      st.startedAt,
+					UpdatedAt:      now,
+				},
+			})
+		}
 		s.emit(provider.ProviderEvent{
 			Type:             provider.EventTurnItemUpdated,
 			ThreadID:         turn.input.ThreadID,
@@ -2036,7 +2018,7 @@ func (s *Session) awaitApproval(
 ) (domain.ApprovalDecision, error) {
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.NewTurnItemID()
+	itemID := domain.TurnItemID("reqitem_" + string(reqID))
 	nodeID := domain.NewNodeID()
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -2329,7 +2311,7 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.NewTurnItemID()
+	itemID := domain.TurnItemID("reqitem_" + string(reqID))
 	nodeID := domain.NewNodeID()
 	runID := turn.input.RunID
 	ptID := turn.input.ProviderThread.ID
@@ -2414,6 +2396,32 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 	select {
 	case resp := <-pending.decisionCh:
 		resolvedAt := time.Now().UTC()
+		if resp.Decision != nil && (*resp.Decision == domain.ApprovalDecline || *resp.Decision == domain.ApprovalCancel) {
+			rtReq.Status = domain.RuntimeRequestCancelled
+			rtReq.Decision = resp.Decision
+			rtReq.ResolvedAt = &resolvedAt
+			turnItem.Status = domain.TurnItemStatusCancelled
+			turnItem.CompletedAt = &resolvedAt
+			turnItem.UpdatedAt = resolvedAt
+			s.emit(provider.ProviderEvent{
+				Type:             provider.EventRuntimeRequestUpdate,
+				ThreadID:         turn.input.ThreadID,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				RuntimeRequest:   &rtReq,
+			})
+			s.emit(provider.ProviderEvent{
+				Type:             provider.EventTurnItemUpdated,
+				ThreadID:         turn.input.ThreadID,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				TurnItem:         &turnItem,
+			})
+			return nil, &RPCError{Code: -32000, Message: "User declined to answer the question."}
+		}
+
 		rtReq.Answers = resp.Answers
 		rtReq.Status = domain.RuntimeRequestResolved
 		rtReq.ResolvedAt = &resolvedAt

@@ -3,7 +3,6 @@ package claude
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,13 +10,10 @@ import (
 
 	"github.com/aymanbagabas/go-udiff"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// DriverName is the canonical provider driver identifier for Claude Code.
-const DriverName = "claude"
-
-// LaunchOptions configures spawning the Claude CLI in bidirectional stream-json mode.
 type LaunchOptions struct {
 	Binary          string
 	ExtraArgs       []string
@@ -57,36 +53,6 @@ func ApplyUltrathinkPrefix(text string) string {
 	return "Ultrathink:\n" + text
 }
 
-// NormalizeModel strips the "Default" sentinel (case-insensitive) and whitespace
-// so it is never sent to the Claude CLI as a literal model ID.
-func NormalizeModel(model string) string {
-	trimmed := strings.TrimSpace(model)
-	if trimmed == "" || strings.EqualFold(trimmed, "default") {
-		return ""
-	}
-	return trimmed
-}
-
-// CanonicalizeCWD resolves symlinks in cwd (e.g. macOS /tmp -> /private/tmp)
-// so path comparisons with provider-reported paths remain consistent.
-func CanonicalizeCWD(cwd string) string {
-	trimmed := strings.TrimSpace(cwd)
-	if trimmed == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(trimmed)
-	if err != nil {
-		return trimmed
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return abs
-	}
-	return resolved
-}
-
-// BuildCLIArgs builds the command-line arguments for spawning the Claude CLI
-// in bidirectional NDJSON stream-json mode.
 func BuildCLIArgs(opts LaunchOptions) []string {
 	args := make([]string, 0, 16+len(opts.ExtraArgs))
 	args = append(args, opts.ExtraArgs...)
@@ -99,7 +65,7 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	if opts.IncludePartials {
 		args = append(args, "--include-partial-messages")
 	}
-	if model := NormalizeModel(opts.Model); model != "" {
+	if model := provider.NormalizeModelSlug(opts.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	if effort := strings.ToLower(strings.TrimSpace(opts.Effort)); IsValidCLIEffort(effort) {
@@ -128,17 +94,14 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	return args
 }
 
-// Frame is the parsed outer NDJSON envelope received from Claude CLI stdout.
 type Frame struct {
-	Type            string          `json:"type"`
-	Subtype         string          `json:"subtype,omitempty"`
-	UUID            string          `json:"uuid,omitempty"`
-	SessionID       string          `json:"session_id,omitempty"`
-	ParentToolUseID *string         `json:"parent_tool_use_id,omitempty"`
-	RequestID       string          `json:"request_id,omitempty"`
-	Raw             json.RawMessage `json:"-"`
+	Type            string  `json:"type"`
+	Subtype         string  `json:"subtype,omitempty"`
+	UUID            string  `json:"uuid,omitempty"`
+	SessionID       string  `json:"session_id,omitempty"`
+	ParentToolUseID *string `json:"parent_tool_use_id,omitempty"`
+	RequestID       string  `json:"request_id,omitempty"`
 
-	// Decoded typed payloads (only the one matching Type is populated).
 	SystemInit      *SystemInitMessage      `json:"-"`
 	SystemStatus    *SystemStatusMessage    `json:"-"`
 	StreamEvent     *StreamEventMessage     `json:"-"`
@@ -614,15 +577,11 @@ func NewControlErrorResponse(requestID, errMsg string) ControlResponseMessage {
 	}
 }
 
-// ParseFrame decodes one NDJSON line from Claude CLI stdout into a typed Frame.
 func ParseFrame(line []byte) (*Frame, error) {
 	var frame Frame
 	if err := json.Unmarshal(line, &frame); err != nil {
 		return nil, fmt.Errorf("decode claude frame: %w", err)
 	}
-	rawCopy := make([]byte, len(line))
-	copy(rawCopy, line)
-	frame.Raw = rawCopy
 
 	switch frame.Type {
 	case "system":
@@ -781,9 +740,17 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		}
 	}
 
+	is401 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 401
 	is429 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 429
 	is529 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 529
 	textLower := strings.ToLower(msg.Result + " " + strings.Join(msg.Errors, " "))
+	looksLikeAuthError := is401 ||
+		strings.Contains(textLower, "authentication_error") ||
+		strings.Contains(textLower, "invalid api key") ||
+		strings.Contains(textLower, "not logged in") ||
+		strings.Contains(textLower, "please run /login") ||
+		strings.Contains(textLower, "claude login") ||
+		strings.Contains(textLower, "unauthorized")
 	looksLikeUsageLimit := usageLimited || is429 ||
 		strings.Contains(textLower, "rate limit") ||
 		strings.Contains(textLower, "rate_limit") ||
@@ -795,9 +762,11 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		return nil
 	}
 
-	class := "provider_error"
-	if looksLikeUsageLimit {
-		class = "usage_limit"
+	class := string(domain.FailureClassProviderError)
+	if looksLikeAuthError {
+		class = string(domain.FailureClassPermissionError)
+	} else if looksLikeUsageLimit {
+		class = string(domain.FailureClassUsageLimit)
 	}
 
 	code := msg.Subtype
@@ -815,7 +784,13 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	if message == "" && len(msg.Errors) > 0 {
 		message = strings.TrimSpace(strings.Join(msg.Errors, "\n"))
 	}
-	if is529 {
+	if looksLikeAuthError {
+		if message == "" {
+			message = "Claude authentication failed. Run `claude login` or set ANTHROPIC_API_KEY."
+		} else if !strings.Contains(textLower, "claude login") && !strings.Contains(textLower, "anthropic_api_key") {
+			message = message + " (run `claude login` or check ANTHROPIC_API_KEY)"
+		}
+	} else if is529 {
 		message = "Claude API is overloaded (529). Try again shortly."
 	} else if is429 && message == "" {
 		message = "Claude API rate limit reached. Try again later."
@@ -833,7 +808,7 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		Class:     class,
 		Code:      code,
 		Message:   message,
-		Retryable: is429 || is529 || class == "usage_limit",
+		Retryable: !looksLikeAuthError && (is429 || is529 || class == string(domain.FailureClassUsageLimit)),
 		ResetAt:   resetAt,
 	}
 }

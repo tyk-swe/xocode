@@ -2,7 +2,6 @@ package handoff
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -253,7 +252,6 @@ func buildHandoff(
 	merged := mergedHandoffs(proj)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
-	// Prefer TurnItems because they preserve chronological ordering across messages, tools, plans, and checkpoints.
 	for _, item := range proj.TurnItems {
 		runOrdinal := 0
 		var runStatus domain.RunStatus
@@ -270,6 +268,12 @@ func buildHandoff(
 			delete(merged, r.ID)
 		}
 		addPT(item.ProviderThreadID)
+
+		if item.MessageID != nil && *item.MessageID != "" {
+			if _, dup := seenMessageIDs[*item.MessageID]; dup {
+				continue
+			}
+		}
 
 		entry, ok := buildHistoryEntryFromTurnItem(proj.Thread.ID, item, runOrdinal, runStatus)
 		if !ok {
@@ -346,9 +350,9 @@ func buildHandoff(
 	header := buildHandoffHeader(origin.title, proj.Thread, coveredFrom, coveredTo)
 	omittedMarker := "\n[... earlier conversation history omitted to fit context budget ...]\n"
 
-	// Select entries from newest to oldest within remaining character budget.
 	var kept []historyEntry
 	var omittedIDs []domain.TurnItemID
+	truncatedLatest := false
 
 	if len(entries) > 0 {
 		bodyBudget := maxChars - len(header) - 2
@@ -356,19 +360,17 @@ func buildHandoff(
 			bodyBudget = 0
 		}
 
-		// First try keeping all entries without omission marker.
 		totalLen := 0
 		for i, e := range entries {
 			totalLen += len(e.line)
 			if i > 0 {
-				totalLen++ // newline
+				totalLen++
 			}
 		}
 
 		if totalLen <= bodyBudget {
 			kept = entries
 		} else {
-			// Reserve space for omission marker and pack newest entries first.
 			avail := bodyBudget - len(omittedMarker)
 			if avail < 0 {
 				avail = 0
@@ -379,24 +381,27 @@ func buildHandoff(
 				e := entries[i]
 				cost := len(e.line)
 				if len(rev) > 0 {
-					cost++ // newline
+					cost++
 				}
 				if used+cost <= avail {
 					rev = append(rev, e)
 					used += cost
 					continue
 				}
-				// If nothing has been kept yet and we still have space, include a truncated latest entry.
 				if len(rev) == 0 && avail > 16 {
 					truncated := e
 					truncated.line = truncateUTF8(e.line, avail)
 					rev = append(rev, truncated)
 					used += len(truncated.line)
-					continue
+					truncatedLatest = true
+				} else {
+					omittedIDs = append(omittedIDs, e.msg.ItemID)
 				}
-				omittedIDs = append(omittedIDs, e.msg.ItemID)
+				for j := i - 1; j >= 0; j-- {
+					omittedIDs = append(omittedIDs, entries[j].msg.ItemID)
+				}
+				break
 			}
-			// Reverse kept and omittedIDs back into chronological order.
 			kept = make([]historyEntry, len(rev))
 			for i := range rev {
 				kept[i] = rev[len(rev)-1-i]
@@ -438,7 +443,7 @@ func buildHandoff(
 	coverage := "full"
 	if len(entries) == 0 {
 		coverage = "empty"
-	} else if len(omittedIDs) > 0 {
+	} else if len(omittedIDs) > 0 || truncatedLatest {
 		coverage = "truncated"
 	}
 
@@ -511,15 +516,47 @@ func buildHistoryEntryFromTurnItem(
 		if cmd == "" && item.Type == domain.TurnItemCommandExecution {
 			cmd = strings.TrimSpace(item.ToolName)
 		}
-		if cmd == "" {
-			return zero, false
-		}
 		role = domain.MessageRoleAssistant
 		out := compactSnippet(item.Output, 240)
-		if out != "" {
-			text = fmt.Sprintf("Command `%s` -> %s", cmd, out)
-		} else {
-			text = fmt.Sprintf("Command `%s` (%s)", cmd, item.Status)
+		switch {
+		case cmd != "":
+			if out != "" {
+				text = fmt.Sprintf("Command `%s` -> %s", cmd, out)
+			} else {
+				text = fmt.Sprintf("Command `%s` (%s)", cmd, item.Status)
+			}
+		case item.Type == domain.TurnItemFileRead:
+			target := strings.TrimSpace(item.FileName)
+			if target == "" {
+				return zero, false
+			}
+			if out != "" {
+				text = fmt.Sprintf("Read `%s` -> %s", target, out)
+			} else {
+				text = fmt.Sprintf("Read `%s` (%s)", target, item.Status)
+			}
+		case item.Type == domain.TurnItemFileSearch:
+			target := strings.TrimSpace(item.Pattern)
+			if fp := strings.TrimSpace(item.FileName); fp != "" {
+				if target != "" {
+					target = target + " in " + fp
+				} else {
+					target = fp
+				}
+			}
+			if target == "" {
+				target = strings.TrimSpace(item.Title)
+			}
+			if target == "" {
+				return zero, false
+			}
+			if out != "" {
+				text = fmt.Sprintf("Search `%s` -> %s", target, out)
+			} else {
+				text = fmt.Sprintf("Search `%s` (%s)", target, item.Status)
+			}
+		default:
+			return zero, false
 		}
 	case domain.TurnItemFileChange:
 		paths := make([]string, 0, len(item.FileChanges))
@@ -589,8 +626,24 @@ func carriedAttachments(
 	inherited []domain.ContextHandoff,
 ) []domain.ChatAttachment {
 	var attachments []domain.ChatAttachment
+	seen := make(map[string]struct{})
+	add := func(attachment domain.ChatAttachment) {
+		key := string(attachment.ID)
+		if key == "" {
+			key = attachment.Path
+		}
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+		}
+		attachments = append(attachments, attachment)
+	}
 	for _, handoff := range inherited {
-		attachments = append(attachments, handoff.Attachments...)
+		for _, attachment := range handoff.Attachments {
+			add(attachment)
+		}
 	}
 	for _, message := range proj.Messages {
 		if message.RunID != nil && *message.RunID != "" {
@@ -598,7 +651,9 @@ func carriedAttachments(
 				continue
 			}
 		}
-		attachments = append(attachments, message.Attachments...)
+		for _, attachment := range message.Attachments {
+			add(attachment)
+		}
 	}
 	return attachments
 }
@@ -642,9 +697,14 @@ func handoffsOf(proj *domain.ThreadProjection, transfer domain.ContextTransfer) 
 	if transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
 		return nil
 	}
-	return slices.DeleteFunc(slices.Clone(proj.ContextHandoffs), func(handoff domain.ContextHandoff) bool {
-		return handoff.ID != *transfer.Resolution.ContextHandoffID
-	})
+	targetID := *transfer.Resolution.ContextHandoffID
+	var matched []domain.ContextHandoff
+	for _, h := range proj.ContextHandoffs {
+		if h.ID == targetID {
+			matched = append(matched, h)
+		}
+	}
+	return matched
 }
 
 func historyLine(kind domain.TurnItemType, text string) string {

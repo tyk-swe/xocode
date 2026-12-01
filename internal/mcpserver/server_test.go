@@ -356,6 +356,7 @@ func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
 }
 
 func TestClosingTheToolServerDoesNotWaitForAgentsToHangUp(t *testing.T) {
+	t.Parallel()
 	h, server := serveHarness(t, t.TempDir())
 	_, tools := runningThread(t, h, "listening")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -382,4 +383,68 @@ func TestClosingTheToolServerDoesNotWaitForAgentsToHangUp(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("an agent holding a stream open must not stop xocode from closing")
 	}
+}
+
+func TestConcurrentServersIsolateConfigDirsAndSweepDeadPIDs(t *testing.T) {
+	t.Parallel()
+	runDir := filepath.Join(t.TempDir(), "run")
+	deadDir := filepath.Join(runDir, "mcp-pid-99999999-stale")
+	if err := os.MkdirAll(deadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deadDir, "mcp-old.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h1, s1 := serveHarness(t, runDir)
+	_, tools1 := runningThread(t, h1, "First")
+	activeFile := filepath.Join(tools1.ConfigDir, "mcp-active.json")
+	if err := os.WriteFile(activeFile, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h2, _ := serveHarness(t, runDir)
+	_, tools2 := runningThread(t, h2, "Second")
+	if tools1.ConfigDir == tools2.ConfigDir {
+		t.Fatalf("concurrent servers must use isolated config directories, both got %q", tools1.ConfigDir)
+	}
+	if _, err := os.Stat(activeFile); err != nil {
+		t.Fatalf("starting a second server deleted the first server's active config: %v", err)
+	}
+	if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
+		t.Fatalf("dead PID config dir should have been swept on startup: %v", err)
+	}
+
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+	if _, err := os.Stat(tools1.ConfigDir); !os.IsNotExist(err) {
+		t.Fatalf("Close should remove server's own config dir: %v", err)
+	}
+	if _, err := os.Stat(tools2.ConfigDir); err != nil {
+		t.Fatalf("closing server 1 removed server 2's config dir: %v", err)
+	}
+}
+
+func TestBridgeIgnoresHTTPProxyForLoopback(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	thread, tools := runningThread(t, h, "ProxiedEnv")
+	fromAgent, toBridge := io.Pipe()
+	fromBridge, toAgent := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
+
+	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
+	if text, failed := call(t, session, "orchestrator_capabilities", map[string]any{}); failed || !strings.Contains(text, string(thread)) {
+		t.Fatalf("bridge failed with HTTP_PROXY set: failed=%v %s", failed, text)
+	}
+	_ = session.Close()
+	<-done
 }

@@ -47,6 +47,7 @@ func spawnFakeACPClient(t *testing.T, scenario string, opts ClientOptions) *Clie
 }
 
 func TestACPClientHandshakeAndCapabilities(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -78,6 +79,7 @@ func TestACPClientHandshakeAndCapabilities(t *testing.T) {
 }
 
 func TestACPClientV2InitializeAndNoLoadSession(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -98,6 +100,7 @@ func TestACPClientV2InitializeAndNoLoadSession(t *testing.T) {
 }
 
 func TestACPClientLazyConfigModeAndModel(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -148,6 +151,7 @@ func TestACPClientLazyConfigModeAndModel(t *testing.T) {
 }
 
 func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -233,6 +237,7 @@ func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
 }
 
 func TestACPClientPermissionApproveAndDecline(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -302,6 +307,7 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 }
 
 func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -365,6 +371,7 @@ func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
 }
 
 func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -424,6 +431,7 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 }
 
 func TestACPClientProcessCrashTermination(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -470,6 +478,7 @@ func TestACPClientProcessCrashTermination(t *testing.T) {
 }
 
 func TestProbeBinaryPassive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Nonexistent binary.

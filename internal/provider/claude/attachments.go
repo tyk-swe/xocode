@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -19,7 +20,7 @@ func userMessage(attachments []domain.ChatAttachment, text string, context []str
 		}
 		sources = append(sources, ImageSource{Type: "base64", MediaType: image.MimeType, Data: base64.StdEncoding.EncodeToString(data)})
 	}
-	return OutgoingMessageBody{Role: "user", Context: append(context, notes...), Images: sources, Text: text}, nil
+	return OutgoingMessageBody{Role: "user", Context: slices.Concat(context, notes), Images: sources, Text: text}, nil
 }
 
 func (s *Session) allowReadingOf(attachments []domain.ChatAttachment) {

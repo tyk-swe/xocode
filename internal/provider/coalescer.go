@@ -1,15 +1,15 @@
-package codex
+package provider
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
 
-// TextDeltaUpdate is emitted by TextDeltaCoalescer when buffered text flushes or completes.
 type TextDeltaUpdate struct {
 	TurnID    string
 	ItemID    string
-	Kind      string // "text", "reasoning", "plan"
+	Kind      string
 	Text      string
 	Delta     string
 	Completed bool
@@ -25,12 +25,11 @@ type bufferedText struct {
 	turnID    string
 	itemID    string
 	kind      string
-	text      string
-	unflushed string
+	text      strings.Builder
+	unflushed strings.Builder
 	dirty     bool
 }
 
-// TextDeltaCoalescer batches high-frequency Codex streaming deltas on a fixed flush interval.
 type TextDeltaCoalescer struct {
 	interval time.Duration
 	emit     func(TextDeltaUpdate)
@@ -42,7 +41,6 @@ type TextDeltaCoalescer struct {
 	closed    bool
 }
 
-// NewTextDeltaCoalescer creates a coalescer that flushes dirty buffers every interval.
 func NewTextDeltaCoalescer(interval time.Duration, emit func(TextDeltaUpdate)) *TextDeltaCoalescer {
 	if interval <= 0 {
 		interval = 50 * time.Millisecond
@@ -54,7 +52,6 @@ func NewTextDeltaCoalescer(interval time.Duration, emit func(TextDeltaUpdate)) *
 	}
 }
 
-// Append adds a delta chunk for (turnID, itemID, kind).
 func (c *TextDeltaCoalescer) Append(turnID, itemID, kind, delta string) {
 	if delta == "" {
 		return
@@ -70,8 +67,8 @@ func (c *TextDeltaCoalescer) Append(turnID, itemID, kind, delta string) {
 		buf = &bufferedText{turnID: turnID, itemID: itemID, kind: kind}
 		c.buffers[key] = buf
 	}
-	buf.text += delta
-	buf.unflushed += delta
+	buf.text.WriteString(delta)
+	buf.unflushed.WriteString(delta)
 	buf.dirty = true
 	if !c.scheduled {
 		c.scheduled = true
@@ -95,11 +92,11 @@ func (c *TextDeltaCoalescer) flushDirty() {
 			TurnID:    buf.turnID,
 			ItemID:    buf.itemID,
 			Kind:      buf.kind,
-			Text:      buf.text,
-			Delta:     buf.unflushed,
+			Text:      buf.text.String(),
+			Delta:     buf.unflushed.String(),
 			Completed: false,
 		})
-		buf.unflushed = ""
+		buf.unflushed.Reset()
 		buf.dirty = false
 	}
 	c.mu.Unlock()
@@ -109,7 +106,6 @@ func (c *TextDeltaCoalescer) flushDirty() {
 	}
 }
 
-// Complete finalizes the buffer for (turnID, itemID, kind) and emits a completed update.
 func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, emitEmpty bool) string {
 	c.mu.Lock()
 	key := textBufferKey{turnID: turnID, itemID: itemID, kind: kind}
@@ -120,9 +116,9 @@ func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, em
 	var delta string
 	if buf != nil {
 		if text == "" {
-			text = buf.text
+			text = buf.text.String()
 		}
-		delta = buf.unflushed
+		delta = buf.unflushed.String()
 	} else if finalText != "" {
 		delta = finalText
 	}
@@ -142,10 +138,9 @@ func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, em
 	return text
 }
 
-// FlushTurn flushes and completes all buffered streams belonging to turnID.
 func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
 	c.mu.Lock()
-	updates := make([]TextDeltaUpdate, 0)
+	var updates []TextDeltaUpdate
 	for key, buf := range c.buffers {
 		if key.turnID != turnID {
 			continue
@@ -154,8 +149,8 @@ func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
 			TurnID:    buf.turnID,
 			ItemID:    buf.itemID,
 			Kind:      buf.kind,
-			Text:      buf.text,
-			Delta:     buf.unflushed,
+			Text:      buf.text.String(),
+			Delta:     buf.unflushed.String(),
 			Completed: true,
 		})
 		delete(c.buffers, key)
@@ -171,7 +166,6 @@ func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
 	}
 }
 
-// Close stops any pending flush timer and discards remaining buffers.
 func (c *TextDeltaCoalescer) Close() {
 	c.mu.Lock()
 	c.closed = true
