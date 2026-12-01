@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
 // fakeBackend is a rich, thread-safe in-memory Backend used by headless Bubble Tea tests.
@@ -56,6 +58,7 @@ type fakeBackend struct {
 	rollbackInputs      []RollbackCheckpointInput
 	answeredAsks        []AnswerWorkflowAskInput
 	resumedWorkflows    []domain.WorkflowRunID
+	listWorkflowsCalls  int
 	archivedThreads     []domain.ThreadID
 	deletedThreads      []domain.ThreadID
 	renamedThreads      map[domain.ThreadID]string
@@ -1029,6 +1032,7 @@ func (f *fakeBackend) ListBranches(_ context.Context, _ string) ([]string, error
 func (f *fakeBackend) ListWorkflows(_ context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listWorkflowsCalls++
 	return append([]WorkflowOverview(nil), f.workflows[projectID]...), nil
 }
 
@@ -1081,24 +1085,35 @@ func (f *fakeBackend) Subscribe(context.Context) (<-chan Event, func(), error) {
 	return ch, unsub, nil
 }
 
-// --- Headless Bubble Tea test driver helpers ---
+var (
+	tickCmdPC      = reflect.ValueOf(tea.Tick(0, nil)).Pointer()
+	waitEventCmdPC = reflect.ValueOf(waitForEventCmd(make(chan Event))).Pointer()
+)
+
+func isSkippedTestCmd(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return true
+	}
+	pc := reflect.ValueOf(cmd).Pointer()
+	if pc == tickCmdPC || pc == waitEventCmdPC {
+		return true
+	}
+	fn := runtime.FuncForPC(pc)
+	if fn == nil {
+		return false
+	}
+	name := fn.Name()
+	return strings.Contains(name, "bubbletea/v2.Tick") ||
+		strings.Contains(name, "/cursor.Blink") ||
+		(strings.Contains(name, "/cursor.") && strings.Contains(name, "Blink"))
+}
 
 func runCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
 	t.Helper()
-	if cmd == nil {
+	if isSkippedTestCmd(cmd) {
 		return m
 	}
-	// Run with a short timeout so cursor.Blink timers don't stall headless test steps.
-	done := make(chan tea.Msg, 1)
-	go func() {
-		done <- cmd()
-	}()
-	select {
-	case msg := <-done:
-		return drainMsg(t, m, msg)
-	case <-time.After(15 * time.Millisecond):
-		return m
-	}
+	return drainMsg(t, m, cmd())
 }
 
 func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
@@ -1112,9 +1127,6 @@ func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
 		}
 		return m
 	}
-	// When subscribedMsg is processed, Update returns waitForEventCmd(ch) which blocks
-	// until an event arrives. Do not spawn a stray goroutine on it during headless setup;
-	// tests drive waitForEventCmd explicitly when testing live events.
 	if _, isSub := msg.(subscribedMsg); isSub {
 		next, _ := m.Update(msg)
 		return next.(Model)
@@ -1196,6 +1208,7 @@ func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...O
 // --- Tests ---
 
 func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := NewModel(fb)
 	defer m.Close()
@@ -1254,6 +1267,7 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 }
 
 func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1302,6 +1316,7 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 }
 
 func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1439,6 +1454,7 @@ func fakeClock(m Model) (Model, func()) {
 }
 
 func TestPermissionPromptReplacesTheComposerUntilAnswered(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -1488,6 +1504,7 @@ func TestPermissionPromptReplacesTheComposerUntilAnswered(t *testing.T) {
 }
 
 func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -1527,6 +1544,7 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 }
 
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -1577,6 +1595,7 @@ func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 }
 
 func TestFailedSubmitPutsTheTextBack(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -1607,6 +1626,7 @@ func TestFailedSubmitPutsTheTextBack(t *testing.T) {
 }
 
 func TestLargePasteIsSummarizedAndSentInFull(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -1627,6 +1647,7 @@ func TestLargePasteIsSummarizedAndSentInFull(t *testing.T) {
 }
 
 func TestDiffViewerShowsEachSourceAndFollowsNewTurns(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.uncommittedDiff = checkpoint.DiffResult{Patch: onePatch("dirty.go", "@@ -1 +1 @@\n-clean\n+dirtyLine\n")}
 	fb.branchDiff = checkpoint.DiffResult{Patch: onePatch("branch.go", "@@ -1 +1 @@\n-base\n+branchLine\n")}
@@ -1682,6 +1703,7 @@ func TestDiffViewerShowsEachSourceAndFollowsNewTurns(t *testing.T) {
 }
 
 func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1734,6 +1756,7 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 }
 
 func TestUndoRevertsOnlyTheLastTurn(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	second := domain.RunID("run_2")
 	thread := fb.threads["thr_1"]
@@ -1794,6 +1817,7 @@ func assertScreen(t *testing.T, m Model, present, absent []string) {
 }
 
 func TestSidebarSummarizesTheThread(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/live"}
 	fb.threads["thr_1"].Plans = []domain.PlanArtifact{{
@@ -1833,6 +1857,7 @@ func TestSidebarSummarizesTheThread(t *testing.T) {
 }
 
 func TestSidebarReloadsModifiedFilesAfterANewCheckpoint(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1853,6 +1878,7 @@ func TestSidebarReloadsModifiedFilesAfterANewCheckpoint(t *testing.T) {
 }
 
 func TestSidebarDocksOnWideTerminalsAndOverlaysNarrowOnes(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 121, 45)
 	defer m.Close()
@@ -1882,6 +1908,7 @@ func TestSidebarDocksOnWideTerminalsAndOverlaysNarrowOnes(t *testing.T) {
 }
 
 func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	thread := fb.threads["thr_1"]
 	thread.Thread.ModelSelection.Model = "unlisted-model"
@@ -1908,6 +1935,7 @@ func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
 }
 
 func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	first, second := 0.25, 0.5
 	thread := fb.threads["thr_1"]
@@ -1926,6 +1954,7 @@ func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
 }
 
 func TestWorkflowsDialogAnswersQuestionsAndResumesRuns(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 100, 36)
 	defer m.Close()
@@ -1955,6 +1984,7 @@ func TestWorkflowsDialogAnswersQuestionsAndResumesRuns(t *testing.T) {
 }
 
 func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
@@ -1971,6 +2001,7 @@ func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
 }
 
 func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.gitStatus = checkpoint.WorkspaceGitStatus{RepoRoot: "/repo/xocode", Branch: "feat/live", Upstream: "origin/feat/live", Ahead: 2}
 	m := bootModel(t, fb, 100, 60)
@@ -1989,6 +2020,7 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 }
 
 func TestDelegatedThreadsAreListedForPendingRequestsAndOpenFromTheirParent(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	child := domain.ThreadID("thr_sub_hidden")
 	fb.threads["thr_1"].Subagents[0].ChildThreadID = &child
@@ -2016,6 +2048,7 @@ func TestDelegatedThreadsAreListedForPendingRequestsAndOpenFromTheirParent(t *te
 }
 
 func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	for i, item := range fb.threads["thr_1"].TurnItems {
 		if item.Type == domain.TurnItemCommandExecution {
@@ -2052,6 +2085,7 @@ func TestCommandPaletteAndToolOutputToggle(t *testing.T) {
 }
 
 func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
@@ -2094,6 +2128,7 @@ func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
 }
 
 func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
@@ -2118,6 +2153,7 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 }
 
 func TestPastedAttachmentsAreSubmittedWithPromptsAndNewThreads(t *testing.T) {
+	t.Parallel()
 	image := filepath.Join(t.TempDir(), "diagram.png")
 	if err := os.WriteFile(image, []byte("pixels"), 0o644); err != nil {
 		t.Fatal(err)
@@ -2166,6 +2202,7 @@ func assertStrictFrameBounds(t *testing.T, label, view string, width, height int
 }
 
 func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.threads = make(map[domain.ThreadID]*domain.ThreadProjection)
 
@@ -2217,6 +2254,7 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 }
 
 func TestDiscoveredModelsCanBeChosenFromTheCatalog(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.discoveredProviders = map[domain.ProviderInstanceID]provider.ProbeResult{
 		"codex": {
@@ -2242,6 +2280,7 @@ func TestDiscoveredModelsCanBeChosenFromTheCatalog(t *testing.T) {
 }
 
 func TestThreadsDialogManagesThreads(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	clock := time.Now()
 	fb.threads["thr_2"].Runs = []domain.Run{{ID: "run_w_1", ThreadID: "thr_2", Ordinal: 1, Status: domain.RunStatusRunning}}
@@ -2349,6 +2388,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 }
 
 func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
 		if err := os.WriteFile(filepath.Join(workspace, name), nil, 0o644); err != nil {
@@ -2381,6 +2421,7 @@ func TestShortPopupShowsTheChoiceThatTabCompletes(t *testing.T) {
 }
 
 func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
+	t.Parallel()
 	wsDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
@@ -2492,6 +2533,7 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 }
 
 func TestClickingTheTranscriptExpandsOpensDiffsAndForks(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	run1, run2 := domain.RunID("run_1"), domain.RunID("run_2")
 	thread := fb.threads["thr_1"]
@@ -2550,6 +2592,7 @@ func proposePlan(p *domain.ThreadProjection, number int) {
 }
 
 func TestPlanPromptImplementsRefinesAndStaysOutOfTheWay(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
@@ -2605,6 +2648,7 @@ func TestPlanPromptImplementsRefinesAndStaysOutOfTheWay(t *testing.T) {
 }
 
 func TestDiffViewerFitsShortTerminals(t *testing.T) {
+	t.Parallel()
 	m := bootModel(t, newFakeBackend(), 44, 12)
 	defer m.Close()
 	m = leader(t, m, 'd')
@@ -2621,6 +2665,7 @@ func TestDiffViewerFitsShortTerminals(t *testing.T) {
 }
 
 func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 
 	for _, sz := range [][2]int{{140, 36}, {100, 30}, {80, 24}} {
@@ -2686,6 +2731,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 }
 
 func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwitch(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.enforceSwitchMode = true
 
@@ -2749,6 +2795,7 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 }
 
 func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.threads["thr_1"].Thread.ModelSelection = domain.ModelSelection{
 		InstanceID: "codex",
@@ -2827,6 +2874,7 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 }
 
 func TestSlashNewAndWorktreeFillTheHomeDraft(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootWithOptions(t, fb, 140, 36, WithVersion("9.9.9"))
 	defer m.Close()
@@ -2880,6 +2928,7 @@ func TestSlashNewAndWorktreeFillTheHomeDraft(t *testing.T) {
 }
 
 func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	now := time.Now().UTC()
 	proj2 := domain.Project{
@@ -2917,6 +2966,7 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 }
 
 func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.enforceSwitchMode = true
 	fb.providers[0].Capabilities.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{
@@ -3101,6 +3151,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 }
 
 func TestModelsDialogAllowsAProviderSwitchOnceTheRunEnds(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
 		ID:       "run_live",
@@ -3146,6 +3197,7 @@ func TestModelsDialogAllowsAProviderSwitchOnceTheRunEnds(t *testing.T) {
 }
 
 func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
 		domain.Run{ID: "run_active_q", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
@@ -3190,6 +3242,7 @@ func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
 }
 
 func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	for i, queued := range []struct {
 		id       string
@@ -3244,6 +3297,7 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 }
 
 func TestComposerDetailsStayClickableOnNarrowWidth(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 44, 24)
 	defer m.Close()
@@ -3295,6 +3349,7 @@ func expire(m Model, msg tea.Msg) Model {
 }
 
 func TestEscKeepsDraftAndInterruptsOnlyOnSecondPress(t *testing.T) {
+	t.Parallel()
 	fb, m, expiry := bootWithActiveRun(t)
 	m = typeText(t, m, "half written")
 
@@ -3317,6 +3372,7 @@ func TestEscKeepsDraftAndInterruptsOnlyOnSecondPress(t *testing.T) {
 }
 
 func TestCtrlCClearsDraftThenInterruptsAndQuitsOnlyWhenIdle(t *testing.T) {
+	t.Parallel()
 	fb, m, _ := bootWithActiveRun(t)
 	m = typeText(t, m, "half written")
 	ctrlC := press('c', tea.ModCtrl)
@@ -3347,6 +3403,7 @@ func TestCtrlCClearsDraftThenInterruptsAndQuitsOnlyWhenIdle(t *testing.T) {
 }
 
 func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
+	t.Parallel()
 	_, m, expiry := bootWithActiveRun(t)
 
 	m = sendKey(t, m, press('x', tea.ModCtrl))
@@ -3371,6 +3428,7 @@ func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
 }
 
 func TestMessageStartingWithAPathIsSentNotRunAsCommand(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 140, 40)
 	defer m.Close()
@@ -3383,6 +3441,7 @@ func TestMessageStartingWithAPathIsSentNotRunAsCommand(t *testing.T) {
 }
 
 func TestEffortCycleWalksTheModelChoices(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.providers[0].Models = []provider.ModelInfo{{
 		ID: "claude-sonnet-4",
@@ -3412,6 +3471,7 @@ func TestEffortCycleWalksTheModelChoices(t *testing.T) {
 }
 
 func TestTranscriptScrollKeysWorkFromTheComposer(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	for i := range 80 {
 		fb.threads["thr_1"].TurnItems = append(fb.threads["thr_1"].TurnItems, domain.TurnItem{
@@ -3452,6 +3512,7 @@ func TestTranscriptScrollKeysWorkFromTheComposer(t *testing.T) {
 }
 
 func TestOpenDialogStartsADraftInTheChosenProject(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "sidecar", WorkspaceRoot: t.TempDir()})
 	m := bootModel(t, fb, 140, 36)
@@ -3472,6 +3533,7 @@ func TestOpenDialogStartsADraftInTheChosenProject(t *testing.T) {
 }
 
 func TestToastsFloatAtTheTopRightAndExpire(t *testing.T) {
+	t.Parallel()
 	m := bootModel(t, newFakeBackend(), 100, 30)
 	defer m.Close()
 	var scheduled []tea.Msg
@@ -3520,6 +3582,7 @@ func (oneFrameModel) View() tea.View {
 }
 
 func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		env  []string
@@ -3543,6 +3606,7 @@ func TestProgramHonorsAdvertisedTrueColor(t *testing.T) {
 }
 
 func TestMergeBackCommandReturnsToTheParentThread(t *testing.T) {
+	t.Parallel()
 	fb := newFakeBackend()
 	fork, err := fb.ForkThread(context.Background(), ForkThreadInput{SourceThreadID: "thr_1", Title: "Side quest"})
 	if err != nil {
@@ -3565,4 +3629,176 @@ func TestMergeBackCommandReturnsToTheParentThread(t *testing.T) {
 	m = typeText(t, m, "/merge-back")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Merge back failed: thread is not a fork"}, nil)
+}
+
+func TestScanTickAndStreamingAvoidRedundantWork(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID: "run_live", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning,
+	})
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	itemBuilds := 0
+	var openCmd tea.Cmd
+	m, openCmd = m.openList("Custom", dialog.Medium, listSource{
+		items: func(Model) []dialog.Item[intent] {
+			itemBuilds++
+			return []dialog.Item[intent]{{Key: "a", Title: "Alpha"}}
+		},
+	})
+	m = runCmd(t, m, openCmd)
+	buildsBeforeTicks := itemBuilds
+
+	for range 5 {
+		next, _ := m.Update(scanTickMsg{})
+		m = next.(Model)
+	}
+	if itemBuilds != buildsBeforeTicks {
+		t.Fatalf("scanTickMsg rebuilt dialog items %d times (before=%d, after=%d)", itemBuilds-buildsBeforeTicks, buildsBeforeTicks, itemBuilds)
+	}
+
+	next, _ := m.Update(tea.MouseMotionMsg{X: 10, Y: 10})
+	m = next.(Model)
+	if itemBuilds != buildsBeforeTicks {
+		t.Fatalf("MouseMotionMsg rebuilt dialog items (before=%d, after=%d)", buildsBeforeTicks, itemBuilds)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	fb.mu.Lock()
+	wfBefore := fb.listWorkflowsCalls
+	fb.mu.Unlock()
+
+	for range 3 {
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.TurnItems[len(p.TurnItems)-1].Text += " more"
+		})
+	}
+	fb.mu.Lock()
+	wfAfter := fb.listWorkflowsCalls
+	fb.mu.Unlock()
+	if wfAfter != wfBefore {
+		t.Fatalf("streaming updates for the same thread reloaded workflows %d times", wfAfter-wfBefore)
+	}
+}
+
+func TestWorkflowAskRequireReasonPromptsBeforeSubmitting(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.workflows["prj_1"][0].Asks[0].Choices = []domain.WorkflowAskOption{
+		{Value: "approve", Label: "Approve and tag"},
+		{Value: "cancel", Label: "Abort release", RequireReason: true},
+	}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Abort release", "requires reason"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.answeredAsks) != 0 {
+		t.Fatalf("choice requiring a reason must not submit immediately, got %+v", fb.answeredAsks)
+	}
+	assertScreen(t, m, []string{"Reason for Abort release"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.answeredAsks) != 0 {
+		t.Fatalf("empty reason must not submit, got %+v", fb.answeredAsks)
+	}
+	assertScreen(t, m, []string{"Reason is required"}, nil)
+
+	m = typeText(t, m, "staging check failed")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	want := AnswerWorkflowAskInput{RunID: "wfr_1", AskID: "wfa_1", Choice: "cancel", Reason: "staging check failed"}
+	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0] != want {
+		t.Fatalf("answered asks = %+v, want [%+v]", fb.answeredAsks, want)
+	}
+}
+
+func TestRollbackRestoresPromptAndStashesDraftForBothModes(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	m = typeText(t, m, "unsaved draft note")
+	m = leader(t, m, 'u')
+	assertScreen(t, m, []string{"Revert to this checkpoint?", "Revert files too"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles {
+		t.Fatalf("expected file-restoring rollback, got %+v", fb.rollbackInputs)
+	}
+	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
+		t.Fatalf("expected reverted prompt restored to composer, got %q", m.composer.Value())
+	}
+
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "unsaved draft note" {
+		t.Fatalf("expected previous draft stashed and restorable, got %q", m.composer.Value())
+	}
+}
+
+func TestSlashModeBuildAndEffortValidation(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
+	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModePlan {
+		t.Fatalf("expected plan mode, got %v", fb.interactionSets)
+	}
+
+	m = typeText(t, m, "/mode build")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.interactionSets) != 2 || fb.interactionSets[1] != domain.InteractionModeDefault {
+		t.Fatalf("expected /mode build to switch to default mode, got %v", fb.interactionSets)
+	}
+
+	m = typeText(t, m, "/effort bogus")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.modelSelections) != 0 {
+		t.Fatalf("invalid /effort must not update selection, got %+v", fb.modelSelections)
+	}
+	assertScreen(t, m, []string{"invalid effort"}, nil)
+
+	m = typeText(t, m, "/effort minimal")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Options["effort"] != "minimal" {
+		t.Fatalf("expected minimal effort applied, got %+v", fb.modelSelections)
+	}
+}
+
+func TestFreeTextQuestionShowsBackHintWhileEditing(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID:        "req_free",
+			ThreadID:  "thr_1",
+			Kind:      domain.RequestKindUserInput,
+			Status:    domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{{ID: "note", Question: "Add release note"}},
+		}}
+	})
+
+	assertScreen(t, m, []string{"Add release note", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.dismissedRequests) != 0 {
+		t.Fatalf("first esc while editing should exit edit mode, not dismiss")
+	}
+	assertScreen(t, m, []string{"esc dismiss"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_free"}) {
+		t.Fatalf("second esc should dismiss free-text question, got %+v", fb.dismissedRequests)
+	}
 }

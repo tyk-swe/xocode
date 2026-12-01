@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -22,22 +23,34 @@ const (
 	permissionRequired = "△ Permission required"
 )
 
+type permBodyCache struct {
+	mu    sync.Mutex
+	width int
+	rows  []string
+}
+
 type Permission struct {
-	palette  ui.Palette
-	request  domain.RuntimeRequest
-	item     *domain.TurnItem
-	root     string
-	selected int
-	scroll   int
-	full     bool
-	editing  bool
-	feedback textinput.Model
+	palette    ui.Palette
+	request    domain.RuntimeRequest
+	item       *domain.TurnItem
+	root       string
+	files      []diffview.File
+	subject    string
+	promptText string
+	reasonText string
+	bodyCache  *permBodyCache
+	selected   int
+	scroll     int
+	full       bool
+	editing    bool
+	feedback   textinput.Model
 }
 
 func NewPermission(palette ui.Palette, request domain.RuntimeRequest, item *domain.TurnItem, root string) Permission {
 	feedback := ui.NewInput(palette, "Tell the agent what to do instead")
 	feedback.CharLimit = feedbackCharLimit
-	return Permission{palette: palette, request: request, item: item, root: root, feedback: feedback}
+	p := Permission{palette: palette, request: request, item: item, root: root, feedback: feedback}
+	return p.prepare()
 }
 
 func (p Permission) Refresh(request domain.RuntimeRequest, item *domain.TurnItem) Permission {
@@ -45,6 +58,24 @@ func (p Permission) Refresh(request domain.RuntimeRequest, item *domain.TurnItem
 	p.request, p.item = request, item
 	options := p.options()
 	p.selected = max(slices.IndexFunc(options, func(o domain.ApprovalOption) bool { return o.Decision == chosen }), 0)
+	return p.prepare()
+}
+
+func (p Permission) prepare() Permission {
+	p.files = nil
+	if p.item != nil && p.item.Command == "" {
+		if files, err := diffview.ItemFiles(*p.item); err == nil && len(files) > 0 {
+			p.files = files
+		}
+	}
+	p.subject = computeSubject(p.item, p.files, p.root)
+	prompt := p.request.Prompt
+	if prompt == "" && p.subject == "" {
+		prompt = describe(p.request.Kind)
+	}
+	p.promptText = unshownText(p.root, p.subject, prompt)
+	p.reasonText = unshownText(p.root, p.subject, p.request.Reason)
+	p.bodyCache = &permBodyCache{}
 	return p
 }
 
@@ -154,9 +185,13 @@ func (p Permission) overflow(size Size) int {
 }
 
 func (p Permission) visibleRows(size Size) int {
-	frame := p.head(size.Width)
-	frame = p.tail(frame)
-	available := max(size.Height-len(frame.rows)-1, 0)
+	headRows := len(p.head(size.Width).rows)
+	tailRows := len(p.tail(newSheet(p.palette, p.palette.Warning, size.Width)).rows)
+	return p.visibleRowsFor(size, headRows, tailRows)
+}
+
+func (p Permission) visibleRowsFor(size Size, headRows, tailRows int) int {
+	available := max(size.Height-headRows-tailRows-1, 0)
 	if p.full {
 		return available
 	}
@@ -169,49 +204,42 @@ func (p Permission) head(width int) sheet {
 	title := lipgloss.NewStyle().Foreground(p.palette.Text).Bold(true)
 	sign, label, _ := strings.Cut(permissionRequired, " ")
 	s = s.add(marker.Render(sign) + " " + title.Render(label))
-	prompt := p.request.Prompt
-	if prompt == "" && p.subject() == "" {
-		prompt = describe(p.request.Kind)
-	}
-	return s.text(p.unshown(prompt), p.palette.Text).text(p.unshown(p.request.Reason), p.palette.Muted)
+	return s.text(p.promptText, p.palette.Text).text(p.reasonText, p.palette.Muted)
 }
 
-func (p Permission) unshown(text string) string {
-	shown := strings.Fields(p.subject())
+func unshownText(root, subject, text string) string {
+	shown := strings.Fields(subject)
 	missing := func(word string) bool {
 		return !slices.Contains(shown, strings.TrimSuffix(word, ":")) && !slices.Contains(shown, word)
 	}
 	repeated := func(line string) bool {
-		return line == "cwd "+strings.TrimSuffix(p.root, "/") || !slices.ContainsFunc(strings.Fields(line), missing)
+		return line == "cwd "+strings.TrimSuffix(root, "/") || !slices.ContainsFunc(strings.Fields(line), missing)
 	}
-	lines := strings.Split(ui.RelativeText(p.root, text), "\n")
+	lines := strings.Split(ui.RelativeText(root, text), "\n")
 	return strings.Join(slices.DeleteFunc(lines, repeated), "\n")
 }
 
-func (p Permission) subject() string {
-	if p.item == nil {
+func computeSubject(item *domain.TurnItem, files []diffview.File, root string) string {
+	if item == nil {
 		return ""
 	}
-	item := *p.item
 	if item.Command != "" {
 		return "$ " + item.Command
 	}
 	var lines []string
-	if files, err := diffview.ItemFiles(item); err == nil {
-		for _, file := range files {
-			lines = append(lines, "← "+changeVerb(item)+" "+ui.RelativePath(p.root, file.Path))
-		}
+	for _, file := range files {
+		lines = append(lines, "← "+changeVerb(*item)+" "+ui.RelativePath(root, file.Path))
 	}
 	if len(lines) == 0 {
 		for _, change := range item.FileChanges {
-			lines = append(lines, "← "+change.Operation+" "+ui.RelativePath(p.root, change.Path))
+			lines = append(lines, "← "+change.Operation+" "+ui.RelativePath(root, change.Path))
 		}
 	}
 	switch {
 	case len(lines) > 0:
 		return strings.Join(lines, "\n")
 	case item.Type == domain.TurnItemFileRead && item.FileName != "":
-		return "→ Read " + ui.RelativePath(p.root, item.FileName)
+		return "→ Read " + ui.RelativePath(root, item.FileName)
 	case item.ToolName != "":
 		return strings.TrimSpace("⚙ " + item.ToolName + " " + compactInput(item.Input))
 	default:
@@ -243,8 +271,9 @@ func (p Permission) tail(s sheet) sheet {
 
 func (p Permission) layout(size Size) sheet {
 	s := p.head(size.Width)
+	tailRows := len(p.tail(newSheet(p.palette, s.accent, size.Width)).rows)
 	body := p.body(s.inner())
-	visible := p.visibleRows(size)
+	visible := p.visibleRowsFor(size, len(s.rows), tailRows)
 	if len(body) > 0 && visible > 0 {
 		offset := min(p.scroll, max(len(body)-visible, 0))
 		shown := body[offset:min(offset+visible, len(body))]
@@ -254,7 +283,7 @@ func (p Permission) layout(size Size) sheet {
 		}
 	}
 	if p.full {
-		for len(s.rows) < size.Height-len(p.tail(newSheet(p.palette, s.accent, size.Width)).rows) {
+		for len(s.rows) < size.Height-tailRows {
 			s = s.add("")
 		}
 	}
@@ -262,27 +291,46 @@ func (p Permission) layout(size Size) sheet {
 }
 
 func (p Permission) body(width int) []string {
-	subject := p.subject()
-	if subject == "" {
+	if p.subject == "" {
 		return nil
 	}
+	if p.bodyCache != nil {
+		p.bodyCache.mu.Lock()
+		if p.bodyCache.width == width {
+			rows := p.bodyCache.rows
+			p.bodyCache.mu.Unlock()
+			return rows
+		}
+		p.bodyCache.mu.Unlock()
+	}
+	rows := p.renderBody(width)
+	if p.bodyCache != nil {
+		p.bodyCache.mu.Lock()
+		p.bodyCache.width = width
+		p.bodyCache.rows = rows
+		p.bodyCache.mu.Unlock()
+	}
+	return rows
+}
+
+func (p Permission) renderBody(width int) []string {
 	muted := lipgloss.NewStyle().Foreground(p.palette.Muted)
 	text := lipgloss.NewStyle().Foreground(p.palette.Text)
-	if p.item.Command == "" {
-		if files, err := diffview.ItemFiles(*p.item); err == nil && len(files) > 0 {
+	if p.item != nil && p.item.Command == "" {
+		if len(p.files) > 0 {
 			var rows []string
-			for i, header := range strings.Split(subject, "\n") {
+			for i, header := range strings.Split(p.subject, "\n") {
 				rows = append(rows, wrapped(header, width, muted)...)
-				lines, _ := diffview.Hunks(p.palette, files[i], width)
+				lines, _ := diffview.Hunks(p.palette, p.files[i], width)
 				rows = append(rows, lines...)
 			}
 			return rows
 		}
-		if strings.HasPrefix(subject, "← ") {
-			return wrapped(subject, width, muted)
+		if strings.HasPrefix(p.subject, "← ") {
+			return wrapped(p.subject, width, muted)
 		}
 	}
-	return wrapped(subject, width, text)
+	return wrapped(p.subject, width, text)
 }
 
 func changeVerb(item domain.TurnItem) string {

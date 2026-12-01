@@ -225,6 +225,14 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case scanTickMsg:
+		m.scanning = false
+		m.scanFrame++
+		return m.syncScanner()
+	case tea.MouseMotionMsg, tea.MouseReleaseMsg:
+		return m, nil
+	}
 	next, cmd := m.dispatch(msg)
 	updated, ok := next.(Model)
 	if !ok {
@@ -237,11 +245,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case scanTickMsg:
-		m.scanning = false
-		m.scanFrame++
-		return m, nil
-
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
 
@@ -470,6 +473,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
+	prevProjectID := m.activeProjectID()
 	pCopy := proj
 	var failedRevert tea.Cmd
 	if failure := proj.Thread.RollbackFailure; failure != nil && !threadChanged {
@@ -505,7 +509,7 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 			cmds = append(cmds, m.loadGitStatusCmd(wd))
 		}
 	}
-	if proj.Thread.ProjectID != "" {
+	if proj.Thread.ProjectID != "" && (threadChanged || proj.Thread.ProjectID != prevProjectID) {
 		cmds = append(cmds, m.loadWorkflowsCmd(proj.Thread.ProjectID))
 	}
 	return m, tea.Batch(cmds...)

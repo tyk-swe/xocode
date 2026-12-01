@@ -215,6 +215,7 @@ func applied(t *testing.T, fb *fakeBackend, want domain.ModelSelection) {
 }
 
 func TestModelsDialogAppliesTheChosenModel(t *testing.T) {
+	t.Parallel()
 	primary := domain.ModelSelection{
 		InstanceID: "synth-claude", Model: "sc-primary",
 		Options: map[string]any{"effort": "high", "fastMode": true},
@@ -268,6 +269,7 @@ func TestModelsDialogAppliesTheChosenModel(t *testing.T) {
 }
 
 func TestModelsDialogHidesLegacyModelsUntilAsked(t *testing.T) {
+	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"})
 	m = leader(t, m, 'm')
 	if strings.Contains(screen(m), "Synth Legacy") {
@@ -292,6 +294,7 @@ func TestModelsDialogHidesLegacyModelsUntilAsked(t *testing.T) {
 }
 
 func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
+	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"})
 	m = leader(t, m, 'm')
 	m = sendKey(t, m, press(tea.KeyDown))
@@ -315,6 +318,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 }
 
 func TestModelsDialogBlocksProviderSwitchDuringARun(t *testing.T) {
+	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}, func(fb *fakeBackend) {
 		fb.providers[2].Error = "acp-cli not found on PATH"
 		fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
@@ -343,6 +347,7 @@ func TestModelsDialogBlocksProviderSwitchDuringARun(t *testing.T) {
 }
 
 func TestModelOptionDialogsChangeOneSetting(t *testing.T) {
+	t.Parallel()
 	t.Run("effort dialog keeps the other options", func(t *testing.T) {
 		fb, m := bootWithSelection(t, domain.ModelSelection{
 			InstanceID: "synth-claude", Model: "sc-primary",
@@ -399,6 +404,7 @@ func TestModelOptionDialogsChangeOneSetting(t *testing.T) {
 }
 
 func TestPermissionsDialogOffersOnlySupportedModes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		instance domain.ProviderInstanceID
@@ -429,6 +435,7 @@ func TestPermissionsDialogOffersOnlySupportedModes(t *testing.T) {
 }
 
 func TestModelDialogsSurviveMissingProvidersAndSmallScreens(t *testing.T) {
+	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "gone", Model: "gone-model"}, func(fb *fakeBackend) {
 		fb.providers = nil
 	})

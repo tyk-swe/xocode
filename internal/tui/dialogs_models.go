@@ -54,7 +54,11 @@ func (m Model) modelItems() []dialog.Item[intent] {
 	if len(m.providers) == 0 {
 		return append(items, dialog.Item[intent]{Title: "No provider available", Disabled: true})
 	}
-	_, selection, _, _ := m.currentSelectionSnapshot()
+	currentInstance, selection, _, _ := m.currentSelectionSnapshot()
+	var resolvedCurrentID string
+	if resolved, ok := m.catalogModel(currentInstance, selection.Model); ok {
+		resolvedCurrentID = resolved.ID
+	}
 	for _, instance := range m.providers {
 		category := providerName(instance)
 		if !instance.Available {
@@ -64,7 +68,7 @@ func (m Model) modelItems() []dialog.Item[intent] {
 			items = append(items, dialog.Item[intent]{Category: category, Title: instance.Error, Disabled: true})
 		}
 		for _, model := range catalogModels(instance, selection) {
-			current := m.isCurrentModel(instance.InstanceID, model)
+			current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
 			item := m.modelItem(instance.InstanceID, model)
 			item.Category = category
 			item.Title = model.DisplayName

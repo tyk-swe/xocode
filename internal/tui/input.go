@@ -77,9 +77,13 @@ func (m Model) composerBox(width int) composer.Box {
 }
 
 func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
+	prevValue := m.composer.Value()
+	prevPopup := m.composer.PopupHeight(m.height)
 	next, cmd := m.composer.Update(msg)
 	m.composer = next
-	m.recalculateLayout()
+	if m.composer.Value() != prevValue || m.composer.PopupHeight(m.height) != prevPopup {
+		m.recalculateLayout()
+	}
 	return m, cmd
 }
 

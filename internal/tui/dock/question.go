@@ -367,7 +367,7 @@ func (q Question) layout(size Size) sheet {
 		keys = append(keys, "⇆", "field")
 	}
 	escape := "dismiss"
-	if q.editing && len(q.current().Options) > 0 {
+	if q.editing {
 		escape = "back"
 	}
 	s = s.text(q.warning, q.palette.Error).add("")

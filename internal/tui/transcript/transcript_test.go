@@ -63,6 +63,7 @@ func item(id string, kind domain.TurnItemType, change func(*domain.TurnItem)) do
 }
 
 func TestReadsAndSearchesCollapseUntilClicked(t *testing.T) {
+	t.Parallel()
 	read := func(id, path string) domain.TurnItem {
 		return item(id, domain.TurnItemFileRead, func(it *domain.TurnItem) { it.FileName = path })
 	}
@@ -92,6 +93,7 @@ func TestReadsAndSearchesCollapseUntilClicked(t *testing.T) {
 }
 
 func TestOnlyTheLatestTodoListAndOnePlanAreShown(t *testing.T) {
+	t.Parallel()
 	steps := func(first, second string) []domain.PlanStep {
 		return []domain.PlanStep{{Text: "Write the parser", Status: first}, {Text: "Add tests", Status: second}}
 	}
@@ -118,6 +120,7 @@ func TestOnlyTheLatestTodoListAndOnePlanAreShown(t *testing.T) {
 }
 
 func TestEditsNumberLinesOnlyWhenTheFilePositionIsKnown(t *testing.T) {
+	t.Parallel()
 	patch := "--- a/mux.go\n+++ b/mux.go\n@@ -41,2 +41,2 @@\n keep\n-old call\n+new call\n"
 	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
 		item("e1", domain.TurnItemFileChange, func(it *domain.TurnItem) { it.FileName, it.DiffStr = "/repo/mux.go", patch }),
@@ -137,6 +140,7 @@ func TestEditsNumberLinesOnlyWhenTheFilePositionIsKnown(t *testing.T) {
 }
 
 func TestEditShowsThePatchTextWhenItCannotBeParsed(t *testing.T) {
+	t.Parallel()
 	patch := "--- a/mux.go\n+++ b/mux.go\n@@ -1,9 +1,9 @@\n-old call\n+new call\n"
 	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
 		item("e1", domain.TurnItemFileChange, func(it *domain.TurnItem) { it.FileName, it.DiffStr = "/repo/mux.go", patch }),
@@ -146,6 +150,7 @@ func TestEditShowsThePatchTextWhenItCannotBeParsed(t *testing.T) {
 }
 
 func TestScrolledUpPositionHoldsWhileOutputArrives(t *testing.T) {
+	t.Parallel()
 	replies := func(count int) domain.ThreadProjection {
 		var items []domain.TurnItem
 		for i := range count {
@@ -176,6 +181,7 @@ func TestScrolledUpPositionHoldsWhileOutputArrives(t *testing.T) {
 }
 
 func TestTurnEndNamesTheModeModelAndDurationOfFinishedRuns(t *testing.T) {
+	t.Parallel()
 	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	end := start.Add(12400 * time.Millisecond)
 	attempt := domain.RunAttemptID("att_1")
@@ -210,6 +216,7 @@ func TestTurnEndNamesTheModeModelAndDurationOfFinishedRuns(t *testing.T) {
 }
 
 func TestAssistantBlocksAreKeptAndTheirCombinedCopyIsDropped(t *testing.T) {
+	t.Parallel()
 	first, second := domain.MessageID("first"), domain.MessageID("second")
 	block := func(id domain.TurnItemID, message *domain.MessageID, text string) domain.TurnItem {
 		return domain.TurnItem{ID: id, Type: domain.TurnItemAssistantMessage, MessageID: message, Text: text, Status: domain.TurnItemStatusCompleted}
@@ -227,6 +234,7 @@ func TestAssistantBlocksAreKeptAndTheirCombinedCopyIsDropped(t *testing.T) {
 }
 
 func TestResolvedRequestsLeaveOneLineAndPendingOnesStayInTheDock(t *testing.T) {
+	t.Parallel()
 	declined, accepted := domain.ApprovalDecline, domain.ApprovalAccept
 	request := func(id string) *domain.RuntimeRequestID {
 		value := domain.RuntimeRequestID(id)
@@ -254,6 +262,7 @@ func TestResolvedRequestsLeaveOneLineAndPendingOnesStayInTheDock(t *testing.T) {
 }
 
 func TestProviderTextCannotInjectEscapesOrSpinners(t *testing.T) {
+	t.Parallel()
 	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
 		item("c1", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
 			it.Command, it.Output = "cat log", "left"+ui.SpinnerSlot+"right\x1b[2Jcleared"
@@ -266,6 +275,7 @@ func TestProviderTextCannotInjectEscapesOrSpinners(t *testing.T) {
 }
 
 func TestCallsStillStreamingTheirArgumentsShowAPlaceholder(t *testing.T) {
+	t.Parallel()
 	pending := func(id string, kind domain.TurnItemType, tool string) domain.TurnItem {
 		return item(id, kind, func(it *domain.TurnItem) {
 			it.Status, it.ToolName = domain.TurnItemStatusRunning, tool
@@ -280,6 +290,7 @@ func TestCallsStillStreamingTheirArgumentsShowAPlaceholder(t *testing.T) {
 }
 
 func TestAnEmptyForkSaysItContinuesTheConversation(t *testing.T) {
+	t.Parallel()
 	fresh := plain(show(domain.ThreadProjection{}, 80, 6))
 	fork := plain(show(domain.ThreadProjection{
 		Thread: domain.AppThread{ForkedFrom: &domain.ThreadForkOrigin{Type: "run", ThreadID: "thr_source"}},

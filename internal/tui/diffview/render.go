@@ -46,6 +46,9 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 		}
 		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width)...)
 	}
+	if file.Truncated {
+		lines = append(lines, lipgloss.NewStyle().Foreground(palette.Muted).Render(ansi.Truncate("Diff truncated", width, "…")))
+	}
 	return lines, starts
 }
 

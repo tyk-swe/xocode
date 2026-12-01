@@ -10,9 +10,7 @@ type Palette struct {
 	Screen    color.Color
 	Panel     color.Color
 	Element   color.Color
-	Hover     color.Color
 	Border    color.Color
-	Scrollbar color.Color
 	Text      color.Color
 	Muted     color.Color
 	Build     color.Color
@@ -40,16 +38,14 @@ type SyntaxPalette struct {
 }
 
 type DiffPalette struct {
-	Added            color.Color
-	AddedBg          color.Color
-	AddedGutter      color.Color
-	AddedHighlight   color.Color
-	Removed          color.Color
-	RemovedBg        color.Color
-	RemovedGutter    color.Color
-	RemovedHighlight color.Color
-	LineNumber       color.Color
-	Hunk             color.Color
+	Added         color.Color
+	AddedBg       color.Color
+	AddedGutter   color.Color
+	Removed       color.Color
+	RemovedBg     color.Color
+	RemovedGutter color.Color
+	LineNumber    color.Color
+	Hunk          color.Color
 }
 
 type MarkdownPalette struct {
@@ -67,9 +63,7 @@ func Dark() Palette {
 		Screen:    lipgloss.Color("#080808"),
 		Panel:     lipgloss.Color("#141414"),
 		Element:   lipgloss.Color("#202020"),
-		Hover:     lipgloss.Color("#303030"),
 		Border:    lipgloss.Color("#484848"),
-		Scrollbar: lipgloss.Color("#606060"),
 		Text:      lipgloss.Color("#ffffff"),
 		Muted:     lipgloss.Color("#808080"),
 		Build:     lipgloss.Color("#7699fe"),
@@ -80,16 +74,14 @@ func Dark() Palette {
 		Warning:   lipgloss.Color("#f5a742"),
 		Success:   lipgloss.Color("#9ee77a"),
 		Diff: DiffPalette{
-			Added:            lipgloss.Color("#4fd6be"),
-			AddedBg:          lipgloss.Color("#20303b"),
-			AddedGutter:      lipgloss.Color("#1b2b34"),
-			AddedHighlight:   lipgloss.Color("#b8db87"),
-			Removed:          lipgloss.Color("#c53b53"),
-			RemovedBg:        lipgloss.Color("#37222c"),
-			RemovedGutter:    lipgloss.Color("#2d1f26"),
-			RemovedHighlight: lipgloss.Color("#e26a75"),
-			LineNumber:       lipgloss.Color("#8f8f8f"),
-			Hunk:             lipgloss.Color("#828bb8"),
+			Added:         lipgloss.Color("#4fd6be"),
+			AddedBg:       lipgloss.Color("#20303b"),
+			AddedGutter:   lipgloss.Color("#1b2b34"),
+			Removed:       lipgloss.Color("#c53b53"),
+			RemovedBg:     lipgloss.Color("#37222c"),
+			RemovedGutter: lipgloss.Color("#2d1f26"),
+			LineNumber:    lipgloss.Color("#8f8f8f"),
+			Hunk:          lipgloss.Color("#828bb8"),
 		},
 		Markdown: MarkdownPalette{
 			Text:     lipgloss.Color("#eeeeee"),

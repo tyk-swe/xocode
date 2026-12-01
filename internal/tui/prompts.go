@@ -101,13 +101,27 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 }
 
 func (m Model) syncPrompt() (Model, tea.Cmd) {
+	hadPrompt := m.prompt != nil
+	var prevKey string
+	var prevFull bool
+	if hadPrompt {
+		prevKey = m.prompt.Key()
+		prevFull = m.prompt.Fullscreen()
+	}
 	next, cmd := m.currentPrompt()
-	appeared := next != nil && (m.prompt == nil || m.prompt.Key() != next.Key())
+	appeared := next != nil && (!hadPrompt || prevKey != next.Key())
 	m.prompt = next
 	if appeared {
 		m.promptShownAt = m.now()
 	}
-	m.recalculateLayout()
+	needsLayout := appeared || hadPrompt != (next != nil) || (next != nil && next.Fullscreen() != prevFull)
+	if !needsLayout && next != nil {
+		nextHeight := min(len(next.View(m.promptSize(m.composerRect.w))), max(m.height-statusRows, 1))
+		needsLayout = nextHeight != m.composerRect.h
+	}
+	if needsLayout {
+		m.recalculateLayout()
+	}
 	return m, cmd
 }
 

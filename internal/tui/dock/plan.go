@@ -12,7 +12,6 @@ type PlanAction int
 const (
 	PlanImplement PlanAction = iota
 	PlanImplementInWorktree
-	PlanRefine
 )
 
 var planLabels = []string{"Implement", "Implement in worktree", "Refine"}

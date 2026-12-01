@@ -208,7 +208,7 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 	case thread.PendingRuntimeRequest != nil:
 		item.Marker, item.MarkerColor = "!", palette.Warning
 	case isWorkingThread(thread):
-		item.Marker, item.MarkerColor = ui.SpinnerFrame(m.scanFrame/2), palette.Build
+		item.Marker, item.MarkerColor = ui.SpinnerSlot, palette.Build
 	case m.unread[thread.ID] && thread.HasUnseenFailure:
 		item.Marker, item.MarkerColor = "●", palette.Error
 	case m.unread[thread.ID]:

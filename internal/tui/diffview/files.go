@@ -3,6 +3,7 @@ package diffview
 import (
 	"cmp"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/aymanbagabas/go-udiff"
@@ -44,12 +45,17 @@ type File struct {
 	Hunks        []Hunk
 }
 
-const nextFileMarker = "\ndiff --git "
+const (
+	nextFileMarker  = "\ndiff --git "
+	nextHunkMarker  = "\n@@ "
+	truncatedMarker = "... (diff truncated)"
+)
 
 func Files(result checkpoint.DiffResult) ([]File, error) {
 	patch := result.Patch
+	partialSingleFile := false
 	if result.Truncated {
-		patch = patch[:strings.LastIndex(patch, nextFileMarker)+1]
+		patch, partialSingleFile = trimTruncatedPatch(patch)
 	}
 	parsed, _, err := gitdiff.Parse(strings.NewReader(patch))
 	if err != nil {
@@ -58,7 +64,9 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 	if len(result.Files) == 0 {
 		files := make([]File, len(parsed))
 		for i, source := range parsed {
-			files[i] = fromPatch(source)
+			file := fromPatch(source)
+			file.Truncated = partialSingleFile
+			files[i] = file
 		}
 		return files, nil
 	}
@@ -77,11 +85,97 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 			Added:        stat.Insertions,
 			Removed:      stat.Deletions,
 			Binary:       stat.Binary,
-			Truncated:    !ok && result.Truncated,
+			Truncated:    result.Truncated && (!ok || partialSingleFile),
 			Hunks:        found.Hunks,
 		}
 	}
 	return files, nil
+}
+
+func trimTruncatedPatch(patch string) (string, bool) {
+	if idx := strings.LastIndex(patch, nextFileMarker); idx >= 0 {
+		return patch[:idx+1], false
+	}
+	if cut := strings.LastIndex(patch, truncatedMarker); cut >= 0 {
+		patch = patch[:cut]
+	}
+	if !strings.HasSuffix(patch, "\n") {
+		lastNL := strings.LastIndexByte(patch, '\n')
+		if lastNL < 0 {
+			return "", false
+		}
+		patch = patch[:lastNL+1]
+	}
+	lastHunk := strings.LastIndex(patch, nextHunkMarker)
+	if lastHunk < 0 {
+		return "", false
+	}
+	prefix := patch[:lastHunk+1]
+	rebuilt, ok := repairTruncatedHunk(patch[lastHunk+1:])
+	if !ok {
+		if strings.Contains(prefix, nextHunkMarker) {
+			return prefix, true
+		}
+		return "", false
+	}
+	return prefix + rebuilt, true
+}
+
+func repairTruncatedHunk(hunk string) (string, bool) {
+	header, body, ok := strings.Cut(hunk, "\n")
+	if !ok {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(header, "@@ -")
+	if !ok {
+		return "", false
+	}
+	ranges, suffix, ok := strings.Cut(rest, " @@")
+	if !ok {
+		return "", false
+	}
+	oldRange, newRange, ok := strings.Cut(ranges, " +")
+	if !ok {
+		return "", false
+	}
+	oldStartStr, _, _ := strings.Cut(oldRange, ",")
+	newStartStr, _, _ := strings.Cut(newRange, ",")
+	oldStart, err := strconv.Atoi(oldStartStr)
+	if err != nil || oldStart < 0 {
+		return "", false
+	}
+	newStart, err := strconv.Atoi(newStartStr)
+	if err != nil || newStart < 0 {
+		return "", false
+	}
+	body = strings.TrimSuffix(body, "\n")
+	if body == "" {
+		return "", false
+	}
+	var kept []string
+	var oldCount, newCount int
+	for line := range strings.SplitSeq(body, "\n") {
+		if line == "" {
+			break
+		}
+		switch line[0] {
+		case ' ':
+			oldCount++
+			newCount++
+		case '-':
+			oldCount++
+		case '+':
+			newCount++
+		case '\\':
+		default:
+			return "", false
+		}
+		kept = append(kept, line)
+	}
+	if oldCount == 0 && newCount == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("@@ -%d,%d +%d,%d @@%s\n%s\n", oldStart, oldCount, newStart, newCount, suffix, strings.Join(kept, "\n")), true
 }
 
 func ItemFiles(item domain.TurnItem) ([]File, error) {

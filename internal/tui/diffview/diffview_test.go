@@ -30,6 +30,7 @@ func rows(v View) []string {
 }
 
 func TestRowsAreNumberedFromTheSideTheyBelongTo(t *testing.T) {
+	t.Parallel()
 	v := view(t, checkpoint.DiffResult{Patch: patch("m.go", "@@ -7,3 +9,3 @@\n keep\n-beta\n+BETA\n tail\n")}, 80, 8)
 	var got []string
 	for _, row := range rows(v)[2:6] {
@@ -41,6 +42,7 @@ func TestRowsAreNumberedFromTheSideTheyBelongTo(t *testing.T) {
 }
 
 func TestTruncatedDiffKeepsCompleteFiles(t *testing.T) {
+	t.Parallel()
 	cut := patch("b.go", "@@ -1,40 +1,40 @@\n-partial\n... (diff truncated)\n")
 	v := view(t, checkpoint.DiffResult{
 		Truncated: true,
@@ -61,7 +63,62 @@ func TestTruncatedDiffKeepsCompleteFiles(t *testing.T) {
 	}
 }
 
+func TestSingleFileTruncatedDiffPreservesCompleteHunksAndLines(t *testing.T) {
+	t.Parallel()
+	t.Run("multi-hunk single file keeps earlier hunks and complete lines of cut hunk", func(t *testing.T) {
+		t.Parallel()
+		cut := patch("only.go", "@@ -1,2 +1,2 @@\n-old1\n+new1\n ctx\n@@ -20,30 +20,30 @@\n-old2\n+new2\n+half_li\n... (diff truncated)\n")
+		v := view(t, checkpoint.DiffResult{
+			Truncated: true,
+			Patch:     cut,
+			Files: []checkpoint.FileDiffStat{
+				{Path: "only.go", Status: checkpoint.FileModified, Insertions: 31, Deletions: 31},
+			},
+		}, 80, 20)
+		got := strings.Join(rows(v), "\n")
+		for _, want := range []string{"only.go", "new1", "new2", "Diff truncated"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("single hunk truncated mid-line keeps complete lines", func(t *testing.T) {
+		t.Parallel()
+		cut := patch("big.go", "@@ -0,0 +1,500 @@\n+first line\n+second line\n+cut_mid_line... (diff truncated)\n")
+		v := view(t, checkpoint.DiffResult{
+			Truncated: true,
+			Patch:     cut,
+		}, 80, 20)
+		got := strings.Join(rows(v), "\n")
+		for _, want := range []string{"big.go", "first line", "second line", "Diff truncated"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected %q in:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "cut_mid_line") {
+			t.Errorf("incomplete cut line must not appear:\n%s", got)
+		}
+	})
+
+	t.Run("cut before any hunk falls back to truncated notice", func(t *testing.T) {
+		t.Parallel()
+		v := view(t, checkpoint.DiffResult{
+			Truncated: true,
+			Patch:     "diff --git a/header.go b/header.go\n... (diff truncated)\n",
+			Files: []checkpoint.FileDiffStat{
+				{Path: "header.go", Status: checkpoint.FileModified, Insertions: 10, Deletions: 2},
+			},
+		}, 80, 20)
+		got := strings.Join(rows(v), "\n")
+		if !strings.Contains(got, "Not shown because the diff was truncated") {
+			t.Fatalf("expected truncated fallback note, got:\n%s", got)
+		}
+	})
+}
+
 func TestFileContentCannotDriveTheTerminal(t *testing.T) {
+	t.Parallel()
 	v := view(t, checkpoint.DiffResult{Patch: patch("e.txt", "@@ -0,0 +1 @@\n+\x1b]0;owned\x07\x1b[2Jtext\n")}, 80, 8)
 	got := v.Render()
 	if strings.Contains(got, "\x1b]") || strings.Contains(got, "\x1b[2J") || !strings.Contains(ansi.Strip(got), "+ text") {
@@ -70,6 +127,7 @@ func TestFileContentCannotDriveTheTerminal(t *testing.T) {
 }
 
 func TestNavigationMovesBetweenFilesAndHunks(t *testing.T) {
+	t.Parallel()
 	long := "@@ -1,6 +1,6 @@\n a\n b\n c\n d\n e\n-f\n+F\n@@ -40 +40 @@\n-late\n+LATE\n"
 	result := checkpoint.DiffResult{Patch: patch("first.go", long) + patch("second.go", long)}
 	top := func(v View) string { return rows(v)[0] }
