@@ -29,6 +29,7 @@ import (
 // Scenario 1: Send -> streaming deltas + tool calls -> turn completion ->
 // decoupled turn-end hidden-ref checkpoint capture -> diff inspection.
 func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 
 	h.Mock.EnqueueScript(mock.TurnScript{
@@ -142,6 +143,7 @@ doneDrain:
 // Scenario 2: Command receipt idempotency (duplicate CommandID returns cached receipt
 // without duplicating events, messages, or runs).
 func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Once only."}})
 
@@ -196,6 +198,7 @@ func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 // Scenario 3: Active run queuing + automatic drain after turn & checkpoint settle +
 // live steering + mid-turn interrupt.
 func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	thread := h.CreateThread("Turn control")
 	tid := thread.Thread.ID
@@ -301,6 +304,7 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 
 // Scenario 4: Interactive approval (approve + deny) & structured agent question runtime requests.
 func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	thread := h.CreateThread("Interactive requests")
 	tid := thread.Thread.ID
@@ -450,6 +454,7 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 // (b) rejected BEFORE touching files when workspace is shared with another thread;
 // (c) succeeds on rollback-capable provider, reverting both conversation and workspace files and pruning newer refs.
 func TestScenario5_CoordinatedRollback(t *testing.T) {
+	t.Parallel()
 	noRollbackCaps := mock.DefaultCapabilities()
 	noRollbackCaps.Threads.CanRollbackThread = false
 	noRollbackCaps.Checkpointing.ProviderCanRollbackConversation = false
@@ -624,6 +629,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 // Scenario 6: Thread fork (native fork + portable context handoff fallback) and
 // mid-thread provider switch.
 func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
+	t.Parallel()
 	codexCaps := mock.DefaultCapabilities()
 	codexAdapter := mock.New(
 		mock.WithInstanceID("codex"),
@@ -726,6 +732,7 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 }
 
 func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 	pid := h.CreateThread("Parent thread").Thread.ID
@@ -793,6 +800,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 }
 
 func TestScenario7_ADelegatedTaskWaitsForItsBackgroundSubagents(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	pid := h.CreateThread("Parent thread").Thread.ID
 	h.Mock.EnqueueScript(
@@ -822,6 +830,7 @@ func TestScenario7_ADelegatedTaskWaitsForItsBackgroundSubagents(t *testing.T) {
 }
 
 func TestScenario7_ATaskThatChangesOnlyOptionsKeepsTheParentModel(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	selection := domain.ModelSelection{
@@ -852,6 +861,7 @@ func TestScenario7_ATaskThatChangesOnlyOptionsKeepsTheParentModel(t *testing.T) 
 }
 
 func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testing.T) {
+	t.Parallel()
 	holding := mock.New(mock.WithInstanceID("holding"),
 		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithAdapters(holding))
@@ -923,6 +933,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 }
 
 func TestScenario7_TighteningAParentReachesItsDelegatedTasks(t *testing.T) {
+	t.Parallel()
 	hold := mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true})
 	live := mock.New(mock.WithInstanceID("live"), hold, mock.WithLivePermissions(nil))
 	caps := mock.DefaultCapabilities()
@@ -956,6 +967,7 @@ func TestScenario7_TighteningAParentReachesItsDelegatedTasks(t *testing.T) {
 }
 
 func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 	pid := h.CreateThread("Parent thread").Thread.ID
@@ -992,6 +1004,7 @@ func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
 }
 
 func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(stallQuickly))
 	pid := h.CreateThread("Parent thread").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{WaitForSteer: true})
@@ -1022,6 +1035,7 @@ func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
 }
 
 func TestScenario9_DeletingAParentRemovesItsDelegatedThreadsButNotItsForks(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 	pid := h.CreateThread("Parent thread").Thread.ID
@@ -1064,6 +1078,7 @@ const quickStall = 200 * time.Millisecond
 func stallQuickly(config *orchestrator.EngineConfig) { config.StallTimeout = quickStall }
 
 func TestScenario7_ATaskThatCannotReportBackIsReportedAsAStall(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(stallQuickly))
 	pid := h.CreateThread("Parent thread").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{TextDeltas: []string{"done"}})
@@ -1082,6 +1097,7 @@ func TestScenario7_ATaskThatCannotReportBackIsReportedAsAStall(t *testing.T) {
 }
 
 func TestScenario7_StoppingAnIdleThreadStopsItsDelegatedTasks(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	pid := h.CreateThread("Parent thread").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{WaitForInterrupt: true})
@@ -1104,6 +1120,7 @@ func TestScenario7_StoppingAnIdleThreadStopsItsDelegatedTasks(t *testing.T) {
 }
 
 func TestScenario7_ATurnBeingStoppedCannotDelegate(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	slow := mock.New(mock.WithInstanceID("slow"),
@@ -1133,6 +1150,7 @@ func TestScenario7_ATurnBeingStoppedCannotDelegate(t *testing.T) {
 }
 
 func TestScenario9_ADelegatedCheckoutStartsFromTheParentsCommit(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	parent := h.CreateThread("Parent thread", func(in *orchestrator.CreateThreadInput) { in.CreateWorktree = true }).Thread
 	commitFile(t, parent.WorktreePath, "parent.txt", "committed by the parent")
@@ -1243,6 +1261,7 @@ func waitForTask(
 // retires dead-process outbox effects, settles open runs/requests/tools/subagents cleanly
 // WITHOUT re-sending the prompt, and lets the user resume cleanly with a new message.
 func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 
 	thread := h.CreateThread("Crash recovery thread")
@@ -1436,6 +1455,7 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 // Scenario 9: Worktree creation & DeleteThread cleanup (removes worktree & purges checkpoint refs)
 // plus strict runtime policy validation.
 func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 
 	wtPath := filepath.Join(h.TempDir, "wt-feature")
@@ -1497,6 +1517,7 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 }
 
 func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 
@@ -1558,6 +1579,7 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 }
 
 func TestScenario9_DeletePurgesRefsAfterTheWorktreeWasRemovedByHand(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 
@@ -1580,6 +1602,7 @@ func TestScenario9_DeletePurgesRefsAfterTheWorktreeWasRemovedByHand(t *testing.T
 }
 
 func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 
@@ -1617,6 +1640,7 @@ func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
 }
 
 func TestScenario9_DeletedThreadsRejectLifecycleCommands(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 	id := h.CreateThread("Short lived").Thread.ID
@@ -1664,6 +1688,7 @@ func waitForSettledEffects(t *testing.T, h *ScenarioHarness, threadID domain.Thr
 }
 
 func TestScenario3_MessagesSentAfterAStopRequestRunNext(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	slow := mock.New(mock.WithInstanceID("slow-stop"), mock.WithInterruptHook(func(ctx context.Context) error {
 		select {
@@ -1698,6 +1723,7 @@ func TestScenario3_MessagesSentAfterAStopRequestRunNext(t *testing.T) {
 }
 
 func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) {
+	t.Parallel()
 	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptHook(func(context.Context) error {
 		return errors.New("interrupt rejected")
 	}))
@@ -1729,6 +1755,7 @@ func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) 
 }
 
 func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		respondErr  error
@@ -1772,6 +1799,7 @@ func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *test
 }
 
 func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	tid := h.CreateThread("Unwritable checkpoints").Thread.ID
 
@@ -1811,6 +1839,7 @@ func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T
 }
 
 func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Replaced session").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -1856,6 +1885,7 @@ func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T)
 }
 
 func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	source := h.CreateThread("Source").Thread.ID
 	first := h.Send(source, "Investigate")
@@ -1884,6 +1914,7 @@ func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
 }
 
 func TestScenario8_SessionThatClosesWithoutAnExitFailsItsRun(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Silent exit").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{DropSession: true})
@@ -1894,6 +1925,7 @@ func TestScenario8_SessionThatClosesWithoutAnExitFailsItsRun(t *testing.T) {
 }
 
 func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Unwritable events").Thread.ID
 	rejectEvents(t, h, "reject_reasoning", `NEW.payload_json LIKE '%unpersistable%'`)
@@ -1908,6 +1940,7 @@ func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
 }
 
 func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Delete while busy").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -1933,6 +1966,7 @@ func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *test
 }
 
 func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
+	t.Parallel()
 	interrupted := mock.TurnScript{WaitForInterrupt: true}
 	failing := mock.TurnScript{
 		Approval: &mock.ApprovalScript{Prompt: "Allow command?"},
@@ -2023,6 +2057,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 }
 
 func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 	tid := h.CreateThread("Queue controls").Thread.ID
@@ -2094,6 +2129,7 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 }
 
 func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 	tid := h.CreateThread("Archive rules").Thread.ID
@@ -2170,6 +2206,7 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 }
 
 func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		outcome  error
@@ -2232,6 +2269,7 @@ func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
 }
 
 func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 	tid := h.CreateThread("Stranded queue").Thread.ID
@@ -2270,6 +2308,7 @@ func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
 }
 
 func TestScenario3_SteeringWithoutLiveSteeringRestartsTheTurn(t *testing.T) {
+	t.Parallel()
 	adapter := restartOnly(mock.WithScripts(
 		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "run the migration?"}, WaitForInterrupt: true},
 		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "use staging?"}},
@@ -2339,6 +2378,7 @@ func TestScenario3_SteeringWithoutLiveSteeringRestartsTheTurn(t *testing.T) {
 }
 
 func TestScenario3_RestartReplacesASessionThatIgnoresTheInterrupt(t *testing.T) {
+	t.Parallel()
 	adapter := restartOnly(
 		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
 		mock.WithInterruptHook(func(ctx context.Context) error {
@@ -2368,6 +2408,7 @@ func TestScenario3_RestartReplacesASessionThatIgnoresTheInterrupt(t *testing.T) 
 }
 
 func TestScenario3_RestartThatCannotStartFailsTheRunAndHoldsTheQueue(t *testing.T) {
+	t.Parallel()
 	adapter := restartOnly(mock.WithScripts(
 		mock.TurnScript{WaitForInterrupt: true},
 		mock.TurnScript{StartTurnErr: errors.New("provider is down")},
@@ -2392,6 +2433,7 @@ func TestScenario3_RestartThatCannotStartFailsTheRunAndHoldsTheQueue(t *testing.
 }
 
 func TestScenario3_PromotingAQueuedMessageRestartsOnlyARunningTurn(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	adapter := restartOnly(
 		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
@@ -2440,6 +2482,7 @@ func TestScenario3_PromotingAQueuedMessageRestartsOnlyARunningTurn(t *testing.T)
 }
 
 func TestScenario3_RestartRecoversALostConversationWithoutRepeatingTheNewMessage(t *testing.T) {
+	t.Parallel()
 	var resumes atomic.Int32
 	adapter := restartOnly(
 		mock.WithScripts(mock.TurnScript{WaitForInterrupt: true}),
@@ -2565,6 +2608,7 @@ func rejectEvents(t *testing.T, h *ScenarioHarness, trigger, condition string) f
 }
 
 func TestScenario6_NativeForkRunsInItsOwnSessionWhenSessionsHoldOneThread(t *testing.T) {
+	t.Parallel()
 	caps := mock.DefaultCapabilities()
 	caps.Sessions.SupportsMultipleProviderThreadsPerSession = false
 	adapter := mock.New(mock.WithInstanceID("solo"), mock.WithCapabilities(caps))
@@ -2599,6 +2643,7 @@ func TestScenario6_NativeForkRunsInItsOwnSessionWhenSessionsHoldOneThread(t *tes
 }
 
 func TestScenario6_ForkIsNotForkedNativelyPastItsForkPoint(t *testing.T) {
+	t.Parallel()
 	caps := mock.DefaultCapabilities()
 	caps.Threads.CanForkFromTurn = false
 	adapter := mock.New(mock.WithInstanceID("head-only"), mock.WithCapabilities(caps))
@@ -2621,6 +2666,7 @@ func TestScenario6_ForkIsNotForkedNativelyPastItsForkPoint(t *testing.T) {
 }
 
 func TestScenario4_PermissionChangeAppliesFromTheNextTurn(t *testing.T) {
+	t.Parallel()
 	for name, switchesInSession := range map[string]bool{"new session": false, "same session": true} {
 		t.Run(name, func(t *testing.T) {
 			caps := mock.DefaultCapabilities()
@@ -2648,6 +2694,7 @@ func TestScenario4_PermissionChangeAppliesFromTheNextTurn(t *testing.T) {
 }
 
 func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing.T) {
+	t.Parallel()
 	plan := domain.InteractionModePlan
 	supervised := domain.RuntimeModeApprovalRequired
 	full := domain.RuntimeModeFullAccess
@@ -2724,6 +2771,7 @@ func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing
 }
 
 func TestScenario4_ModeChangesCannotBypassProviderLimits(t *testing.T) {
+	t.Parallel()
 	noPlan := mock.DefaultCapabilities()
 	noPlan.RuntimePolicy.SupportedInteractionModes = []domain.InteractionMode{domain.InteractionModeDefault}
 	planner := mock.New(mock.WithInstanceID("planner"))
@@ -2792,6 +2840,7 @@ func sessionOf(t *testing.T, proj domain.ThreadProjection, runID domain.RunID) d
 }
 
 func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(func(c *orchestrator.EngineConfig) {
 		c.StallTimeout = 100 * time.Millisecond
 	}))
@@ -2838,6 +2887,7 @@ func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffec
 }
 
 func TestScenario8_ProviderSetupThatHangsFailsTheRun(t *testing.T) {
+	t.Parallel()
 	hung := mock.New(mock.WithInstanceID("hung"), mock.WithOpenHook(func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -2853,6 +2903,7 @@ func TestScenario8_ProviderSetupThatHangsFailsTheRun(t *testing.T) {
 }
 
 func TestScenario6_HandoffsSurviveFailedStartsAndOnlyTheNewestIsDelivered(t *testing.T) {
+	t.Parallel()
 	failing := mock.New(mock.WithInstanceID("failing"), mock.WithDriver(domain.DriverACP),
 		mock.WithScripts(mock.TurnScript{StartTurnErr: errors.New("provider is down")}))
 	next := mock.New(mock.WithInstanceID("next"), mock.WithDriver(domain.DriverCodex))
@@ -2881,6 +2932,7 @@ func TestScenario6_HandoffsSurviveFailedStartsAndOnlyTheNewestIsDelivered(t *tes
 }
 
 func TestScenario6_SwitchingWithinAProviderKeepsItsConversation(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Model change").Thread.ID
 	h.WaitForRun(tid, *h.Send(tid, "original question").RunID)
@@ -2896,6 +2948,7 @@ func TestScenario6_SwitchingWithinAProviderKeepsItsConversation(t *testing.T) {
 }
 
 func TestScenario6_ForkHistoryFollowsLaterProviderSwitches(t *testing.T) {
+	t.Parallel()
 	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverACP))
 	h := NewScenarioHarness(t, WithAdapters(other), WithDisableCheckpoints(true))
 	source := h.CreateThread("Source").Thread.ID
@@ -2920,6 +2973,7 @@ func TestScenario6_ForkHistoryFollowsLaterProviderSwitches(t *testing.T) {
 }
 
 func TestScenario6_HandoffWaitsForAPromptAndCarriesOnlySentMessages(t *testing.T) {
+	t.Parallel()
 	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverACP))
 	h := NewScenarioHarness(t, WithAdapters(other), WithDisableCheckpoints(true))
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -2960,6 +3014,7 @@ func TestScenario6_HandoffWaitsForAPromptAndCarriesOnlySentMessages(t *testing.T
 }
 
 func TestScenario6_FreshContextStartsACleanProviderSession(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	tid := h.CreateThread("Fresh").Thread.ID
 	first := *h.Send(tid, "original question").RunID
@@ -2975,6 +3030,7 @@ func TestScenario6_FreshContextStartsACleanProviderSession(t *testing.T) {
 }
 
 func TestScenario6_OnlyALostConversationIsReplaced(t *testing.T) {
+	t.Parallel()
 	failures := make(chan error, 1)
 	adapter := mock.New(mock.WithInstanceID("resumable"), mock.WithDriver(domain.DriverACP), mock.WithResumeHook(func(context.Context) error {
 		select {
@@ -3027,6 +3083,7 @@ func TestScenario6_OnlyALostConversationIsReplaced(t *testing.T) {
 }
 
 func TestScenario5_RollbackCountsOnlyTurnsTheProviderStillHolds(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	tid := h.CreateThread("Two rollbacks").Thread.ID
 	var runs []domain.RunID
@@ -3054,6 +3111,7 @@ func TestScenario5_RollbackCountsOnlyTurnsTheProviderStillHolds(t *testing.T) {
 }
 
 func TestScenario5_RollbackBeyondTheProviderConversationRebuildsIt(t *testing.T) {
+	t.Parallel()
 	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverCodex))
 	h := NewScenarioHarness(t, WithAdapters(other))
 	run := func(tid domain.ThreadID, text string) domain.RunID {
@@ -3130,6 +3188,7 @@ func TestScenario5_RollbackBeyondTheProviderConversationRebuildsIt(t *testing.T)
 }
 
 func TestScenario5_RollbackWithoutTheTargetTurnLeavesTheWorkspaceAlone(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	tid := h.CreateThread("Missing turn").Thread.ID
 	first := *h.Send(tid, "one").RunID
@@ -3208,6 +3267,7 @@ func nativeID(start provider.StartTurnInput) string {
 }
 
 func TestScenario9_AttachmentsLastAsLongAsAThreadThatRefersToThem(t *testing.T) {
+	t.Parallel()
 	files, err := attachment.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -3296,6 +3356,7 @@ func completeRun(h *ScenarioHarness, threadID domain.ThreadID, text string) doma
 }
 
 func TestScenario6_MergingAForkBackSendsItsWorkWithTheParentsNextMessage(t *testing.T) {
+	t.Parallel()
 	forkAgent := mock.New(mock.WithInstanceID("fork-agent"))
 	later := mock.New(mock.WithInstanceID("later"))
 	h := NewScenarioHarness(t, WithAdapters(forkAgent, later))
@@ -3344,6 +3405,7 @@ func TestScenario6_MergingAForkBackSendsItsWorkWithTheParentsNextMessage(t *test
 }
 
 func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	parent := h.CreateThread("Parent").Thread.ID
 	completeRun(h, parent, "shared groundwork")
@@ -3395,6 +3457,7 @@ func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
 }
 
 func TestScenario5_UndoingTheTurnThatReceivedAForkSendsItAgain(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	parent := h.CreateThread("Parent").Thread.ID
 	base := completeRun(h, parent, "shared groundwork")
@@ -3534,6 +3597,7 @@ func subagentStates(proj domain.ThreadProjection, id domain.NodeID) (domain.Suba
 }
 
 func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithEngineConfig(stallQuickly))
 	n := runWithNativeSubagents(h, h.Mock)
 	sub := n.start("explore")
@@ -3597,6 +3661,7 @@ func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
 }
 
 func TestScenario7_InterruptingAFinishedTurnStopsItsNativeSubagents(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	n := runWithNativeSubagents(h, h.Mock)
 	sub := n.start("explore")
@@ -3628,6 +3693,7 @@ func TestScenario7_InterruptingAFinishedTurnStopsItsNativeSubagents(t *testing.T
 }
 
 func TestScenario7_StoppingAnIdleThreadStopsItsNativeSubagents(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	n := runWithNativeSubagents(h, h.Mock)
 	sub := n.start("explore")
@@ -3655,6 +3721,7 @@ func TestScenario7_StoppingAnIdleThreadStopsItsNativeSubagents(t *testing.T) {
 }
 
 func TestScenario7_AProviderThatCannotStopItsSubagentsLosesItsSession(t *testing.T) {
+	t.Parallel()
 	stubborn := mock.New(mock.WithInstanceID("stubborn"), mock.WithInterruptHook(func(context.Context) error {
 		return errors.New("interrupt refused")
 	}))
@@ -3678,6 +3745,7 @@ func TestScenario7_AProviderThatCannotStopItsSubagentsLosesItsSession(t *testing
 }
 
 func TestScenario7_ALostSubagentAnswerLeavesTheFinishedRunAlone(t *testing.T) {
+	t.Parallel()
 	gone := mock.New(mock.WithInstanceID("gone"), mock.WithRespondError(provider.ErrSessionStopped))
 	h := NewScenarioHarness(t, WithAdapters(gone))
 	n := runWithNativeSubagents(h, gone)
@@ -3704,6 +3772,7 @@ func TestScenario7_ALostSubagentAnswerLeavesTheFinishedRunAlone(t *testing.T) {
 }
 
 func TestScenario8_NativeSubagentsEndWithTheirProviderSession(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t)
 	n := runWithNativeSubagents(h, h.Mock)
 	sub := n.start("explore")
@@ -3762,6 +3831,7 @@ func completedRun(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, te
 }
 
 func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	threadID := h.CreateThread("Background").Thread.ID
 	h.Mock.EnqueueScript(
@@ -3812,6 +3882,7 @@ func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T)
 }
 
 func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
+	t.Parallel()
 	t.Run("a held queue stays held", func(t *testing.T) {
 		h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 		threadID := h.CreateThread("Held").Thread.ID
@@ -3865,6 +3936,7 @@ func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
 }
 
 func TestScenario7_AContinuationFollowsTheFinishingTurnAheadOfTheQueue(t *testing.T) {
+	t.Parallel()
 	for name, interrupted := range map[string]bool{"queued messages run after it": false, "an interrupt holds the messages but not the report": true} {
 		t.Run(name, func(t *testing.T) {
 			h := NewScenarioHarness(t)
@@ -3913,6 +3985,7 @@ func TestScenario7_AContinuationFollowsTheFinishingTurnAheadOfTheQueue(t *testin
 }
 
 func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) {
+	t.Parallel()
 	for name, whileRunning := range map[string]bool{"while it runs": true, "after it finishes": false} {
 		t.Run(name, func(t *testing.T) {
 			h := NewScenarioHarness(t, WithDisableCheckpoints(true))
@@ -3951,6 +4024,7 @@ func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) 
 }
 
 func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T) {
+	t.Parallel()
 	for name, end := range map[string]func(*testing.T, *ScenarioHarness, domain.ThreadID, domain.ProviderSessionID){
 		"stopping the thread": func(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, _ domain.ProviderSessionID) {
 			if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
@@ -3999,6 +4073,7 @@ func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T
 }
 
 func TestScenario4_TighteningPermissionsReachesBackgroundSubagents(t *testing.T) {
+	t.Parallel()
 	adapter := mock.New(mock.WithInstanceID("live"), mock.WithLivePermissions(nil))
 	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
 	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
@@ -4021,6 +4096,7 @@ func TestScenario4_TighteningPermissionsReachesBackgroundSubagents(t *testing.T)
 }
 
 func TestScenario3_ArchivingAThreadClosesItsProviderSession(t *testing.T) {
+	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	threadID := h.CreateThread("Done").Thread.ID
 	_, session := completedRun(t, h, threadID, "work")
@@ -4037,6 +4113,7 @@ func TestScenario3_ArchivingAThreadClosesItsProviderSession(t *testing.T) {
 }
 
 func TestScenario4_AContinuationRunsUnderTheCurrentPermissions(t *testing.T) {
+	t.Parallel()
 	continueAfterTightening := func(t *testing.T, adapter *mock.Adapter) domain.Run {
 		t.Helper()
 		h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
@@ -4071,4 +4148,144 @@ func TestScenario4_AContinuationRunsUnderTheCurrentPermissions(t *testing.T) {
 			t.Fatalf("the provider must not be resumed, got %d turn starts", len(starts))
 		}
 	})
+}
+
+func TestScenario4_MidTurnModelChangeDefersDetachUntilNextTurn(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Sessions.SupportsModelSwitchInSession = false
+	adapter := mock.New(mock.WithInstanceID("no-live-model"), mock.WithCapabilities(caps))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+
+	adapter.EnqueueScript(
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"turn 1 ok"}},
+		mock.TurnScript{TextDeltas: []string{"turn 2 ok"}},
+	)
+	threadID := h.CreateThread("Mid-turn model change", onInstance(adapter)).Thread.ID
+	run1 := startTurn(h, threadID, "first turn")
+
+	ctx := context.Background()
+	cmdID := domain.NewCommandID()
+	nextModel := domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-2"}
+	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
+		CommandID:      cmdID,
+		ThreadID:       threadID,
+		ModelSelection: &nextModel,
+	}); err != nil {
+		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		effects, err := h.Store.Outbox().ListByCommandID(ctx, cmdID)
+		if err != nil {
+			t.Fatalf("ListByCommandID: %v", err)
+		}
+		if len(effects) > 0 && effects[0].Status == domain.OutboxStatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for apply-model-selection effect to settle: %+v", effects)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.Send(threadID, "finish turn 1", steer)
+	if finished := h.WaitForRun(threadID, run1); finished.Status != domain.RunStatusCompleted {
+		t.Fatalf("mid-turn model change should not kill active turn, ended %s", finished.Status)
+	}
+
+	run2, session2 := completedRun(t, h, threadID, "second turn")
+	proj, _, err := h.Engine.GetThreadProjection(ctx, threadID)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	session1 := sessionOf(t, proj, run1)
+	if session2 == session1 {
+		t.Fatalf("expected next turn to open a new session for the new model, reused %s", session1)
+	}
+	if runByID(proj, run2).Status != domain.RunStatusCompleted {
+		t.Fatalf("run 2 did not complete: %+v", runByID(proj, run2))
+	}
+	starts := adapter.StartCalls()
+	if len(starts) != 2 || starts[1].ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("expected second turn to run with mock-model-2, got %+v", starts)
+	}
+}
+
+func TestScenario4_UpdateRuntimePolicyRecordsExactReceiptType(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	threadID := h.CreateThread("Receipt types").Thread.ID
+	ctx := context.Background()
+
+	plan := domain.InteractionModePlan
+	r1, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
+		ThreadID:        threadID,
+		InteractionMode: &plan,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRuntimePolicy(interaction): %v", err)
+	}
+	if r1.CommandType != domain.CmdThreadInteractionModeSet {
+		t.Fatalf("receipt CommandType = %s, want %s", r1.CommandType, domain.CmdThreadInteractionModeSet)
+	}
+
+	sel := domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-2"}
+	r2, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
+		ThreadID:       threadID,
+		ModelSelection: &sel,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRuntimePolicy(model): %v", err)
+	}
+	if r2.CommandType != domain.CmdThreadModelSelectionSet {
+		t.Fatalf("receipt CommandType = %s, want %s", r2.CommandType, domain.CmdThreadModelSelectionSet)
+	}
+}
+
+func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T) {
+	t.Parallel()
+	otherAdapter := mock.New(mock.WithInstanceID("other-provider"), mock.WithDriver(domain.DriverCodex))
+	h := NewScenarioHarness(t, WithAdapters(otherAdapter))
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"secret-turn-1-answer"}})
+	src := h.CreateThread("Baseline fork source")
+	r1 := h.Send(src.Thread.ID, "secret-turn-1-prompt")
+	h.WaitForRun(src.Thread.ID, *r1.RunID)
+
+	ctx := context.Background()
+	proj, ok, err := h.Engine.GetThreadProjection(ctx, src.Thread.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	var baselineCP domain.CheckpointID
+	for _, cp := range proj.Checkpoints {
+		if cp.OrdinalWithinScope == 0 {
+			baselineCP = cp.ID
+			break
+		}
+	}
+	if baselineCP == "" {
+		t.Fatalf("expected baseline checkpoint ordinal 0, got %+v", proj.Checkpoints)
+	}
+
+	otherSel := domain.ModelSelection{InstanceID: otherAdapter.InstanceID(), Model: "mock-model-1"}
+	forked, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: src.Thread.ID, Type: domain.CmdThreadFork},
+		SourceThreadID: src.Thread.ID,
+		SourcePoint:    domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: baselineCP},
+		ModelSelection: &otherSel,
+	})
+	if err != nil {
+		t.Fatalf("ForkThread from baseline checkpoint: %v", err)
+	}
+	for _, hnd := range forked.Projection.ContextHandoffs {
+		if strings.Contains(hnd.SummaryText, "secret-turn-1") {
+			t.Fatalf("baseline checkpoint fork leaked later turn history into summary: %q", hnd.SummaryText)
+		}
+		if hnd.History != nil && len(hnd.History.Messages) > 0 {
+			t.Fatalf("baseline checkpoint fork leaked history messages: %+v", hnd.History.Messages)
+		}
+	}
 }

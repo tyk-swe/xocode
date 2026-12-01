@@ -66,7 +66,9 @@ func startRelayServer(
 func (s *relayServer) close(ctx context.Context, st *store.Store) error {
 	s.stop()
 	s.work.Wait()
-	return st.Relay().Reset(ctx, ErrRelayOwnerGone.Error())
+	return st.WithTx(ctx, func(tx *store.Tx) error {
+		return tx.Relay().Reset(ctx, ErrRelayOwnerGone.Error())
+	})
 }
 
 func answerRelayed(
@@ -102,6 +104,12 @@ func decodeRelayed(request store.RelayRequest) (domain.Command, error) {
 		decode = decodeCommand[domain.RuntimeRequestRespondCommand]
 	case domain.CmdThreadModelSelectionSet:
 		decode = decodeCommand[domain.ThreadModelSelectionSetCommand]
+	case domain.CmdThreadRuntimeModeSet:
+		decode = decodeCommand[domain.ThreadRuntimeModeSetCommand]
+	case domain.CmdThreadInteractionModeSet:
+		decode = decodeCommand[domain.ThreadInteractionModeSetCommand]
+	case domain.CmdProviderSwitch:
+		decode = decodeCommand[domain.ProviderSwitchCommand]
 	case domain.CmdThreadStop:
 		decode = decodeCommand[domain.ThreadStopCommand]
 	case domain.CmdWorkflowCancel:
@@ -114,6 +122,10 @@ func decodeRelayed(request store.RelayRequest) (domain.Command, error) {
 		decode = decodeCommand[domain.QueuedRunReorderCommand]
 	case domain.CmdQueuedRunCancel:
 		decode = decodeCommand[domain.QueuedRunCancelCommand]
+	case domain.CmdQueuedRunEdit:
+		decode = decodeCommand[domain.QueuedRunEditCommand]
+	case domain.CmdQueuedRunPromoteToSteer:
+		decode = decodeCommand[domain.QueuedRunPromoteToSteerCommand]
 	default:
 		return nil, fmt.Errorf("%q commands cannot be relayed", request.CommandType)
 	}
@@ -185,7 +197,7 @@ func (a *App) SendMessage(
 	result.RunID = &run.ID
 	switch {
 	case run.UserMessageID != command.MessageID:
-		effects, err := a.Store().Outbox().ListByThread(ctx, command.ThreadID, true)
+		effects, err := a.Store().Outbox().ListByCommandID(ctx, command.CommandID)
 		if err != nil {
 			return orchestrator.SendMessageResult{}, err
 		}

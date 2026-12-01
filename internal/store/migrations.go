@@ -163,6 +163,13 @@ CREATE TABLE relay_requests (
 CREATE INDEX idx_relay_requests_status ON relay_requests (status, owner_epoch);
 `,
 	},
+	{
+		version: 3,
+		name:    "workflow_asks_status_index",
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_workflow_asks_status_asked_at ON workflow_asks (status, asked_at);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -214,5 +221,8 @@ func pendingMigrations(ctx context.Context, exec dbExecutor) ([]migration, error
 	if err := exec.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
 		return nil, fmt.Errorf("store: query schema_migrations: %w", err)
 	}
-	return migrations[min(current, len(migrations)):], nil
+	if current > len(migrations) {
+		return nil, fmt.Errorf("store: database schema version %d is newer than supported version %d", current, len(migrations))
+	}
+	return migrations[current:], nil
 }

@@ -361,36 +361,39 @@ func (r *Runner) Start(
 	return r.executeRun(runCtx, act, run, def, workDir, resolvedInputs)
 }
 
-// Resume loads persisted state for runID, skips already-completed/skipped steps
-// (rehydrating their outputs into the template context), and continues execution
-// from the paused, failed, or interrupted step.
 func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, error) {
+	r.startMu.Lock()
 	run, ok, err := r.workflows.GetRun(ctx, runID)
 	if err != nil {
+		r.startMu.Unlock()
 		return domain.WorkflowRun{}, err
 	}
 	if !ok {
+		r.startMu.Unlock()
 		return domain.WorkflowRun{}, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
 	}
 	if !domain.CanResumeWorkflowRun(run.Status) {
+		r.startMu.Unlock()
 		return run, fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
 	}
 
 	meta, err := decodePersistedMetadata(run)
 	if err != nil {
+		r.startMu.Unlock()
 		return run, err
 	}
 	def := meta.Definition
 	normalizeDefinition(&def)
 	if err := Validate(def); err != nil {
+		r.startMu.Unlock()
 		return run, err
 	}
 	resolvedInputs, err := ResolveInputs(def, run.Inputs)
 	if err != nil {
+		r.startMu.Unlock()
 		return run, err
 	}
 
-	r.startMu.Lock()
 	r.mu.Lock()
 	if _, already := r.active[runID]; already {
 		r.mu.Unlock()
@@ -411,7 +414,6 @@ func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain
 	}
 	r.active[runID] = act
 	r.mu.Unlock()
-	r.startMu.Unlock()
 
 	run.Status = domain.WorkflowRunRunning
 	run.Detail = ""
@@ -419,70 +421,74 @@ func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain
 	if err := r.workflows.UpsertRun(ctx, run); err != nil {
 		r.releaseActive(runID, act)
 		cancel()
+		r.startMu.Unlock()
 		return run, err
 	}
+	r.startMu.Unlock()
 
 	r.emit(EventRunResumed, run, nil, nil)
 	return r.executeRun(runCtx, act, run, def, meta.WorkDir, resolvedInputs)
 }
 
-// AnswerAsk records a human answer to a pending WorkflowAsk in SQLite and unblocks its step.
 func (r *Runner) AnswerAsk(
 	ctx context.Context,
 	runID domain.WorkflowRunID,
 	askID domain.WorkflowAskID,
 	answer AskAnswer,
 ) (domain.WorkflowAsk, error) {
-	ask, ok, err := r.workflows.GetAsk(ctx, askID)
-	if err != nil {
-		return domain.WorkflowAsk{}, err
-	}
-	if !ok {
-		return domain.WorkflowAsk{}, fmt.Errorf("%w: %s", ErrAskNotFound, askID)
-	}
-	if runID != "" && ask.WorkflowRunID != runID {
-		return domain.WorkflowAsk{}, fmt.Errorf("ask %s does not belong to run %s", askID, runID)
-	}
-	if ask.Status != domain.WorkflowAskPending {
-		return ask, fmt.Errorf("%w: status=%s", ErrAskNotPending, ask.Status)
-	}
-
-	run, ok, err := r.workflows.GetRun(ctx, ask.WorkflowRunID)
-	if err != nil {
-		return domain.WorkflowAsk{}, err
-	}
-	if !ok {
-		return domain.WorkflowAsk{}, fmt.Errorf("%w: %s", ErrRunNotFound, ask.WorkflowRunID)
-	}
-	if domain.IsWorkflowRunTerminal(run.Status) {
-		return ask, fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
-	}
-
-	meta, err := decodePersistedMetadata(run)
-	if err == nil {
-		if spec, found := findStepSpec(meta.Definition, ask.StepName); found && len(spec.Choices) > 0 {
-			var matched *AskChoiceSpec
-			for i := range spec.Choices {
-				if spec.Choices[i].Value == answer.Choice {
-					matched = &spec.Choices[i]
-					break
-				}
-			}
-			if matched == nil {
-				return domain.WorkflowAsk{}, fmt.Errorf("invalid choice %q for ask %q", answer.Choice, ask.StepName)
-			}
-			if matched.RequireReason && strings.TrimSpace(answer.Reason) == "" {
-				return domain.WorkflowAsk{}, fmt.Errorf("reason is required for choice %q on ask %q", answer.Choice, ask.StepName)
-			}
-		}
-	}
-
 	now := r.now()
+	var updatedRun domain.WorkflowRun
 	var updatedAsk domain.WorkflowAsk
 	var updatedStep *domain.WorkflowStep
 
-	err = r.store.WithTx(ctx, func(tx *store.Tx) error {
+	err := r.store.WithTx(ctx, func(tx *store.Tx) error {
 		ws := tx.Workflows()
+		ask, ok, err := ws.GetAsk(ctx, askID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrAskNotFound, askID)
+		}
+		if runID != "" && ask.WorkflowRunID != runID {
+			return fmt.Errorf("ask %s does not belong to run %s", askID, runID)
+		}
+		if ask.Status != domain.WorkflowAskPending {
+			updatedAsk = ask
+			return fmt.Errorf("%w: status=%s", ErrAskNotPending, ask.Status)
+		}
+
+		run, ok, err := ws.GetRun(ctx, ask.WorkflowRunID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrRunNotFound, ask.WorkflowRunID)
+		}
+		if domain.IsWorkflowRunTerminal(run.Status) {
+			updatedAsk = ask
+			return fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
+		}
+
+		meta, err := decodePersistedMetadata(run)
+		if err == nil {
+			if spec, found := findStepSpec(meta.Definition, ask.StepName); found && len(spec.Choices) > 0 {
+				var matched *AskChoiceSpec
+				for i := range spec.Choices {
+					if spec.Choices[i].Value == answer.Choice {
+						matched = &spec.Choices[i]
+						break
+					}
+				}
+				if matched == nil {
+					return fmt.Errorf("invalid choice %q for ask %q", answer.Choice, ask.StepName)
+				}
+				if matched.RequireReason && strings.TrimSpace(answer.Reason) == "" {
+					return fmt.Errorf("reason is required for choice %q on ask %q", answer.Choice, ask.StepName)
+				}
+			}
+		}
+
 		changed, err := ws.AnswerAsk(ctx, askID, answer.Choice, answer.Reason, now)
 		if err != nil {
 			return err
@@ -527,15 +533,19 @@ func (r *Runner) AnswerAsk(
 
 		run.Detail = fmt.Sprintf("ask %q answered: %s", ask.StepName, answer.Choice)
 		run.UpdatedAt = now
-		return ws.UpsertRun(ctx, run)
+		if err := ws.UpsertRun(ctx, run); err != nil {
+			return err
+		}
+		updatedRun = run
+		return nil
 	})
 	if err != nil {
-		return domain.WorkflowAsk{}, err
+		return updatedAsk, err
 	}
 
-	r.emit(EventAskAnswered, run, updatedStep, &updatedAsk)
+	r.emit(EventAskAnswered, updatedRun, updatedStep, &updatedAsk)
 	if updatedStep != nil {
-		r.emit(EventStepCompleted, run, updatedStep, &updatedAsk)
+		r.emit(EventStepCompleted, updatedRun, updatedStep, &updatedAsk)
 	}
 	return updatedAsk, nil
 }
@@ -644,50 +654,35 @@ func (r *Runner) ListRuns(ctx context.Context, filter store.WorkflowRunFilter) (
 	return r.workflows.ListRuns(ctx, filter)
 }
 
-// GetRun loads a WorkflowRun along with its persisted steps and asks.
 func (r *Runner) GetRun(ctx context.Context, runID domain.WorkflowRunID) (RunDetail, bool, error) {
-	run, ok, err := r.workflows.GetRun(ctx, runID)
-	if err != nil || !ok {
-		return RunDetail{}, ok, err
-	}
-	steps, err := r.workflows.ListSteps(ctx, runID)
-	if err != nil {
-		return RunDetail{}, false, err
-	}
-
-	asksByID := make(map[domain.WorkflowAskID]domain.WorkflowAsk)
-	pending, err := r.workflows.ListPendingAsks(ctx, runID)
-	if err != nil {
-		return RunDetail{}, false, err
-	}
-	for _, a := range pending {
-		asksByID[a.ID] = a
-	}
-	for _, st := range steps {
-		if askID := extractAskID(st.Result); askID != "" {
-			if _, exists := asksByID[askID]; !exists {
-				if a, found, err := r.workflows.GetAsk(ctx, askID); err == nil && found {
-					asksByID[a.ID] = a
-				}
-			}
+	var detail RunDetail
+	var found bool
+	err := r.store.ReadTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		run, ok, err := ws.GetRun(ctx, runID)
+		if err != nil || !ok {
+			return err
 		}
-	}
-	asks := make([]domain.WorkflowAsk, 0, len(asksByID))
-	for _, a := range asksByID {
-		asks = append(asks, a)
-	}
-	sort.Slice(asks, func(i, j int) bool {
-		if !asks[i].AskedAt.Equal(asks[j].AskedAt) {
-			return asks[i].AskedAt.Before(asks[j].AskedAt)
+		steps, err := ws.ListSteps(ctx, runID)
+		if err != nil {
+			return err
 		}
-		return asks[i].ID < asks[j].ID
+		asks, err := ws.ListAsks(ctx, runID)
+		if err != nil {
+			return err
+		}
+		found = true
+		detail = RunDetail{
+			Run:   run,
+			Steps: steps,
+			Asks:  asks,
+		}
+		return nil
 	})
-
-	return RunDetail{
-		Run:   run,
-		Steps: steps,
-		Asks:  asks,
-	}, true, nil
+	if err != nil || !found {
+		return RunDetail{}, found, err
+	}
+	return detail, true, nil
 }
 
 // ListOpenAsks returns pending human asks (all runs if runID is empty).
@@ -1389,12 +1384,11 @@ func (r *Runner) runShellStep(
 	}
 	configureShellCommand(cmd)
 
-	env := append([]string{}, os.Environ()...)
-	env = append(env,
-		"XOCODE_WORKFLOW_RUN_ID="+tmplCtx.RunID,
-		"XOCODE_WORKFLOW_NAME="+tmplCtx.WorkflowName,
-		"XOCODE_WORKFLOW_STEP_ID="+spec.ID,
-	)
+	overrides := map[string]string{
+		"XOCODE_WORKFLOW_RUN_ID":  tmplCtx.RunID,
+		"XOCODE_WORKFLOW_NAME":    tmplCtx.WorkflowName,
+		"XOCODE_WORKFLOW_STEP_ID": spec.ID,
+	}
 	if len(spec.Env) > 0 {
 		keys := make([]string, 0, len(spec.Env))
 		for k := range spec.Env {
@@ -1406,8 +1400,26 @@ func (r *Runner) runShellStep(
 			if err != nil {
 				return err
 			}
-			env = append(env, k+"="+val)
+			overrides[k] = val
 		}
+	}
+	baseEnv := os.Environ()
+	env := make([]string, 0, len(baseEnv)+len(overrides))
+	for _, kv := range baseEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if _, overridden := overrides[k]; overridden {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	overrideKeys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		overrideKeys = append(overrideKeys, k)
+	}
+	sort.Strings(overrideKeys)
+	for _, k := range overrideKeys {
+		env = append(env, k+"="+overrides[k])
 	}
 	cmd.Env = env
 

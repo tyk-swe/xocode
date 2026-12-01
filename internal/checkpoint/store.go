@@ -180,21 +180,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	capCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	workspaceDir, err := resolveWorkingDir(capCtx, opts.RepoDir, timeout)
-	if err != nil {
-		return nil, err
-	}
-
-	topRes, err := runGit(capCtx, gitExecOptions{
-		op:      "capture.repo-root",
-		dir:     workspaceDir,
-		args:    []string{"rev-parse", "--show-toplevel"},
-		timeout: timeout,
-	})
-	if err != nil {
-		return nil, err
-	}
-	repoRoot, err := CanonicalizePath(strings.TrimSpace(string(topRes.stdout)))
+	workspaceDir, repoRoot, _, err := resolveRepoDirs(capCtx, opts.RepoDir, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +417,6 @@ func (s *Store) ResolveRef(ctx context.Context, repoDir, ref string) (string, er
 	return oid, nil
 }
 
-// ListRefs lists all checkpoint refs for threadID sorted in ascending ordinal order.
 func (s *Store) ListRefs(ctx context.Context, repoDir, threadID string) ([]CheckpointRefInfo, error) {
 	prefix, err := RefPrefix(threadID)
 	if err != nil {
@@ -441,11 +426,14 @@ func (s *Store) ListRefs(ctx context.Context, repoDir, threadID string) ([]Check
 	if err != nil {
 		return nil, err
 	}
+	return s.listRefsInDir(ctx, workspaceDir, threadID, prefix)
+}
 
+func (s *Store) listRefsInDir(ctx context.Context, workspaceDir, threadID, prefix string) ([]CheckpointRefInfo, error) {
 	res, err := runGit(ctx, gitExecOptions{
 		op:      "list-refs",
 		dir:     workspaceDir,
-		args:    []string{"for-each-ref", "--format=%(refname)%00%(objectname)", prefix},
+		args:    []string{"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(objectname)", prefix},
 		timeout: s.commandTimeout(),
 	})
 	if err != nil {
@@ -530,27 +518,12 @@ func (s *Store) DeleteRef(ctx context.Context, repoDir, ref string) error {
 	return nil
 }
 
-// DeleteRefsAfter deletes all checkpoint refs for threadID with ordinal strictly greater
-// than keepOrdinal, returning the sorted list of deleted ref names.
 func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, keepOrdinal int) ([]string, error) {
-	refs, err := s.ListRefs(ctx, repoDir, threadID)
+	prefix, err := RefPrefix(threadID)
 	if err != nil {
 		return nil, err
 	}
-	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
-	if err != nil {
-		return nil, err
-	}
-	topRes, err := runGit(ctx, gitExecOptions{
-		op:      "delete-refs-after.repo-root",
-		dir:     workspaceDir,
-		args:    []string{"rev-parse", "--show-toplevel"},
-		timeout: s.commandTimeout(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	repoRoot, err := CanonicalizePath(strings.TrimSpace(string(topRes.stdout)))
+	workspaceDir, repoRoot, _, err := resolveRepoDirs(ctx, repoDir, s.commandTimeout())
 	if err != nil {
 		return nil, err
 	}
@@ -558,20 +531,33 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	unlock := s.lockRepo(repoRoot)
 	defer unlock()
 
+	refs, err := s.listRefsInDir(ctx, workspaceDir, threadID, prefix)
+	if err != nil {
+		return nil, err
+	}
+
 	var deleted []string
+	var stdin bytes.Buffer
 	for _, info := range refs {
 		if info.Ordinal <= keepOrdinal {
 			continue
 		}
-		if _, err := runGit(ctx, gitExecOptions{
-			op:      "delete-ref",
-			dir:     workspaceDir,
-			args:    []string{"update-ref", "-d", info.Ref},
-			timeout: s.commandTimeout(),
-		}); err != nil {
-			return deleted, err
-		}
 		deleted = append(deleted, info.Ref)
+		stdin.WriteString("delete ")
+		stdin.WriteString(info.Ref)
+		stdin.WriteByte('\n')
+	}
+	if len(deleted) == 0 {
+		return nil, nil
+	}
+	if _, err := runGit(ctx, gitExecOptions{
+		op:      "delete-refs",
+		dir:     workspaceDir,
+		args:    []string{"update-ref", "--stdin"},
+		stdin:   stdin.Bytes(),
+		timeout: s.commandTimeout(),
+	}); err != nil {
+		return nil, err
 	}
 	return deleted, nil
 }

@@ -133,6 +133,7 @@ func (env *orchestratorTestEnv) createThread(title string, createWorktree bool) 
 }
 
 func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -290,6 +291,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 }
 
 func TestQueuedRunEditKeepsTheAttachmentLimits(t *testing.T) {
+	t.Parallel()
 	threadID := domain.NewThreadID()
 	runID := domain.NewRunID()
 	messageID := domain.NewMessageID()
@@ -325,6 +327,7 @@ func TestQueuedRunEditKeepsTheAttachmentLimits(t *testing.T) {
 }
 
 func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -427,6 +430,7 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 }
 
 func TestDecideCommandPolicyDeterministicIDs(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 5, 0, 0, 0, time.UTC)
 	tid := domain.ThreadID("thr_det_1")
 	queuedRunID := domain.RunID("run_det_q1")
@@ -496,6 +500,7 @@ func TestDecideCommandPolicyDeterministicIDs(t *testing.T) {
 }
 
 func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -624,6 +629,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 }
 
 func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -726,6 +732,14 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		}
 	}
 
+	refs, err := env.engine.checkpoints.ListRefs(ctx, env.repoDir, string(tid))
+	if err != nil {
+		t.Fatalf("ListRefs after conversation-only rollback: %v", err)
+	}
+	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
+		t.Fatalf("expected rolled-back ref ordinal 2 pruned, got %+v", refs)
+	}
+
 	// Isolated worktree thread reports UsesIsolatedWorktree=true.
 	wtThread := env.createThread("Isolated Worktree", true)
 	if shell := domain.BuildThreadShell(wtThread); !shell.UsesIsolatedWorktree || !shell.IsIsolatedWorktree() {
@@ -734,6 +748,7 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 }
 
 func TestForkFromARunStopsTheProviderForkAtThatTurn(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	env := newOrchestratorTestEnv(t, false)

@@ -72,22 +72,28 @@ func (s *RelayStore) Submit(ctx context.Context, id domain.CommandID, commandTyp
 }
 
 func (s *RelayStore) Claim(ctx context.Context, epoch string) (RelayRequest, bool, error) {
-	var id domain.CommandID
+	var request RelayRequest
+	var payload string
 	err := s.exec.QueryRowContext(
-		ctx, "SELECT request_id FROM relay_requests WHERE status = ? AND owner_epoch = ? ORDER BY rowid LIMIT 1",
-		RelayPending, epoch,
-	).Scan(&id)
+		ctx,
+		`UPDATE relay_requests
+		SET status = ?, error = '', updated_at = ?
+		WHERE request_id = (
+			SELECT request_id FROM relay_requests
+			WHERE status = ? AND owner_epoch = ?
+			ORDER BY rowid LIMIT 1
+		) AND status = ?
+		RETURNING request_id, command_type, payload_json, status, error`,
+		RelayClaimed, formatTime(time.Now()), RelayPending, epoch, RelayPending,
+	).Scan(&request.ID, &request.CommandType, &payload, &request.Status, &request.Error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RelayRequest{}, false, nil
 	}
 	if err != nil {
-		return RelayRequest{}, false, fmt.Errorf("relay store find pending: %w", err)
+		return RelayRequest{}, false, fmt.Errorf("relay store claim: %w", err)
 	}
-	claimed, err := s.Transition(ctx, id, RelayClaimed, "", RelayPending)
-	if err != nil || !claimed {
-		return RelayRequest{}, false, err
-	}
-	return s.Get(ctx, id)
+	request.Payload = []byte(payload)
+	return request, true, nil
 }
 
 func (s *RelayStore) Transition(

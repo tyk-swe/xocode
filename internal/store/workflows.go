@@ -262,7 +262,22 @@ func (s *WorkflowStore) GetAsk(ctx context.Context, askID domain.WorkflowAskID) 
 	return ask, true, nil
 }
 
-// ListPendingAsks lists open human ask gates (all runs if runID is empty).
+func (s *WorkflowStore) ListAsks(
+	ctx context.Context,
+	runID domain.WorkflowRunID,
+) ([]domain.WorkflowAsk, error) {
+	rows, err := s.exec.QueryContext(
+		ctx,
+		"SELECT payload_json FROM workflow_asks WHERE workflow_run_id = ? ORDER BY asked_at ASC, ask_id ASC",
+		string(runID),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("workflow store list asks: %w", err)
+	}
+	defer rows.Close()
+	return scanWorkflowAsks(rows)
+}
+
 func (s *WorkflowStore) ListPendingAsks(
 	ctx context.Context,
 	runID domain.WorkflowRunID,
@@ -285,7 +300,10 @@ func (s *WorkflowStore) ListPendingAsks(
 		return nil, fmt.Errorf("workflow store list pending asks: %w", err)
 	}
 	defer rows.Close()
+	return scanWorkflowAsks(rows)
+}
 
+func scanWorkflowAsks(rows *sql.Rows) ([]domain.WorkflowAsk, error) {
 	var out []domain.WorkflowAsk
 	for rows.Next() {
 		var raw string

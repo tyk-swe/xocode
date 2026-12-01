@@ -28,16 +28,14 @@ func (m *SessionManager) TightenPermissions(
 	m.mu.RLock()
 	ms := m.byThread[threadID]
 	var current provider.RuntimePolicy
+	shared := false
 	if ms != nil {
 		current = ms.policy
+		shared = len(ms.refThreads) > 1
 	}
 	m.mu.RUnlock()
 	if ms == nil {
 		return permissionUnchanged
-	}
-	applier, ok := ms.handle.(provider.PermissionApplier)
-	if !ok {
-		return permissionDeferred
 	}
 	target := current
 	target.RuntimeMode = domain.StricterRuntimeMode(current.RuntimeMode, runtimeMode)
@@ -47,12 +45,22 @@ func (m *SessionManager) TightenPermissions(
 	if target.RuntimeMode == current.RuntimeMode && target.InteractionMode == current.InteractionMode {
 		return permissionUnchanged
 	}
+	if shared {
+		return permissionDeferred
+	}
+	applier, ok := ms.handle.(provider.PermissionApplier)
+	if !ok {
+		return permissionDeferred
+	}
 	if err := applier.ApplyRuntimePolicy(ctx, target); err != nil {
 		return permissionFailed
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ms.policy = target
+	ms.policy.RuntimeMode = domain.StricterRuntimeMode(ms.policy.RuntimeMode, target.RuntimeMode)
+	if target.InteractionMode == domain.InteractionModePlan {
+		ms.policy.InteractionMode = domain.InteractionModePlan
+	}
 	return permissionApplied
 }
 

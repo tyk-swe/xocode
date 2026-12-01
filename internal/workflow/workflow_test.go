@@ -69,6 +69,7 @@ func openTestStore(t *testing.T) (*store.Store, string) {
 }
 
 func TestLoaderParseValidateAndDiscover(t *testing.T) {
+	t.Parallel()
 	t.Run("valid multi-step pipeline", func(t *testing.T) {
 		raw := `
 name: release-pipeline
@@ -210,6 +211,22 @@ steps:
 		}
 	})
 
+	t.Run("unknown on_choice key rejected", func(t *testing.T) {
+		badChoice := `
+name: bad-on-choice
+steps:
+  - id: approve
+    type: ask
+    title: Proceed?
+    choices: [yes, no]
+    on_choice:
+      maybe: stop
+`
+		if _, err := workflow.Parse([]byte(badChoice), ""); err == nil || !strings.Contains(err.Error(), "undeclared choice") {
+			t.Fatalf("expected undeclared on_choice error, got: %v", err)
+		}
+	})
+
 	t.Run("discover global and project workflows with override", func(t *testing.T) {
 		homeDir := t.TempDir()
 		projDir := t.TempDir()
@@ -270,6 +287,7 @@ steps:
 }
 
 func TestEndToEndShellAgentAskResumeAndInterpolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	workDir := t.TempDir()
@@ -365,6 +383,9 @@ steps:
 	ask := openAsks[0]
 	if ask.StepName != "gate" || !strings.Contains(ask.Question, "Deploy prod?") || !strings.Contains(ask.Question, "reviewed[inspect artifact-prod-1.0.0]") {
 		t.Fatalf("unexpected ask content: %+v", ask)
+	}
+	if len(ask.Choices) != 2 || ask.Choices[0].RequireReason || !ask.Choices[1].RequireReason {
+		t.Fatalf("expected persisted RequireReason metadata on choices, got %+v", ask.Choices)
 	}
 
 	// Verify dedupeKey returns the same run without starting a new one.
@@ -478,6 +499,7 @@ steps:
 }
 
 func TestCrashRecoveryNewRunnerOverSameSQLite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "crash.db")
 	workDir := t.TempDir()
@@ -623,6 +645,7 @@ steps:
 }
 
 func TestResumePreservesLargeIntegerInputs(t *testing.T) {
+	t.Parallel()
 	if strconv.IntSize < 64 {
 		t.Skip("requires 64-bit workflow integers")
 	}
@@ -694,6 +717,7 @@ steps:
 }
 
 func TestStepFailurePauseManualResumeRetryAndAutoRetries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	workDir := t.TempDir()
@@ -783,6 +807,7 @@ steps:
 }
 
 func TestCancelMidRunAndWhilePausedAtAsk(t *testing.T) {
+	t.Parallel()
 	t.Run("cancel mid-run cancels active step and persists durably", func(t *testing.T) {
 		ctx := context.Background()
 		st, _ := openTestStore(t)
@@ -923,6 +948,7 @@ steps:
 }
 
 func TestWhenConditionOnChoiceBranchingAndConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1143,4 +1169,144 @@ steps:
 			t.Fatalf("expected exact payload %q, got %q", payload, detail.Steps[0].Output)
 		}
 	})
+}
+
+func TestAnswerAskAndResumeRejectRaceWithCancelAndDoubleResume(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	t.Run("answering ask on cancelled run does not resurrect it", func(t *testing.T) {
+		runner := workflow.NewRunner(st, &fakeAgentRunner{})
+		def, err := workflow.Parse([]byte(`
+name: cancel-race
+steps:
+  - id: gate
+    type: ask
+    title: Proceed?
+    choices: [yes, no]
+`), "cancel-race.yaml")
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		asks, err := runner.ListOpenAsks(ctx, run.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("ListOpenAsks: len=%d err=%v", len(asks), err)
+		}
+		if _, err := runner.Cancel(ctx, run.ID, "cancelled first"); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if _, err := runner.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "yes"}); !errors.Is(err, workflow.ErrAskNotPending) && !errors.Is(err, workflow.ErrRunTerminal) {
+			t.Fatalf("AnswerAsk on cancelled run = %v, want ErrAskNotPending or ErrRunTerminal", err)
+		}
+		stillPending := asks[0]
+		stillPending.Status = domain.WorkflowAskPending
+		if err := st.Workflows().UpsertAsk(ctx, stillPending); err != nil {
+			t.Fatalf("UpsertAsk pending: %v", err)
+		}
+		if _, err := runner.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "yes"}); !errors.Is(err, workflow.ErrRunTerminal) {
+			t.Fatalf("AnswerAsk on terminal run with pending ask = %v, want ErrRunTerminal", err)
+		}
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun: ok=%v err=%v", ok, err)
+		}
+		if detail.Run.Status != domain.WorkflowRunCancelled || detail.Asks[0].Status != domain.WorkflowAskPending {
+			t.Fatalf("cancelled run/ask mutated unexpectedly: run=%s ask=%s", detail.Run.Status, detail.Asks[0].Status)
+		}
+	})
+
+	t.Run("concurrent Resume calls execute next step at most once", func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		agent := &fakeAgentRunner{
+			handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return workflow.AgentStepResult{Output: "done"}, nil
+			},
+		}
+		runner := workflow.NewRunner(st, agent)
+		def, err := workflow.Parse([]byte(`
+name: concurrent-resume
+steps:
+  - id: gate
+    type: ask
+    title: Go?
+    choices: [go]
+  - id: work
+    type: agent
+    prompt: run once
+`), "concurrent-resume.yaml")
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		asks, err := runner.ListOpenAsks(ctx, run.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("ListOpenAsks: len=%d err=%v", len(asks), err)
+		}
+		if _, err := runner.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "go"}); err != nil {
+			t.Fatalf("AnswerAsk: %v", err)
+		}
+
+		errCh := make(chan error, 2)
+		go func() {
+			_, err := runner.Resume(ctx, run.ID)
+			errCh <- err
+		}()
+		<-started
+		_, secondErr := runner.Resume(ctx, run.ID)
+		if !errors.Is(secondErr, workflow.ErrRunAlreadyActive) {
+			t.Fatalf("second concurrent Resume = %v, want ErrRunAlreadyActive", secondErr)
+		}
+		close(release)
+		if err := <-errCh; err != nil {
+			t.Fatalf("first Resume failed: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected agent step to run once, ran %d times", got)
+		}
+	})
+}
+
+func TestShellStepDeduplicatesOverriddenEnv(t *testing.T) {
+	t.Setenv("XOCODE_WORKFLOW_ENV_TEST", "inherited")
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, &fakeAgentRunner{})
+
+	def, err := workflow.Parse([]byte(`
+name: env-dedupe
+steps:
+  - id: check_env
+    type: shell
+    env:
+      XOCODE_WORKFLOW_ENV_TEST: overridden
+    cmd: "printf '%s:%s' \"$XOCODE_WORKFLOW_ENV_TEST\" \"$(env | grep -c '^XOCODE_WORKFLOW_ENV_TEST=')\""
+`), "env-dedupe.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+	if err != nil || run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("Start: status=%s err=%v", run.Status, err)
+	}
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun: ok=%v err=%v", ok, err)
+	}
+	if detail.Steps[0].Output != "overridden:1" {
+		t.Fatalf("expected single overridden env entry, got %q", detail.Steps[0].Output)
+	}
 }

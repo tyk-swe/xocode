@@ -54,6 +54,7 @@ func storedFiles(t *testing.T, root string) []string {
 }
 
 func TestImportKeepsAPrivateCopyAndTrustsContentOverTheName(t *testing.T) {
+	t.Parallel()
 	store, root := newStore(t)
 	image := source(t, "screenshot.dat", append(bytes.Clone(pngHeader), "pixels"...))
 	disguised := source(t, "notes\nreally.png", []byte("just text"))
@@ -94,9 +95,14 @@ func TestImportKeepsAPrivateCopyAndTrustsContentOverTheName(t *testing.T) {
 }
 
 func TestImportRejectsTheWholeMessageWhenOneAttachmentIsUnusable(t *testing.T) {
+	t.Parallel()
 	usable := source(t, "usable.txt", []byte("keep me"))
 	oversized := source(t, "huge.png", pngHeader)
 	if err := os.Truncate(oversized, domain.MaxImageAttachmentBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	oversizedFile := source(t, "huge.bin", []byte("binary payload"))
+	if err := os.Truncate(oversizedFile, domain.MaxFileAttachmentBytes+1); err != nil {
 		t.Fatal(err)
 	}
 	large := source(t, "large.png", pngHeader)
@@ -117,6 +123,7 @@ func TestImportRejectsTheWholeMessageWhenOneAttachmentIsUnusable(t *testing.T) {
 		"empty":           {usable, source(t, "empty.txt", nil)},
 		"directory":       {usable, t.TempDir()},
 		"image too large": {usable, oversized},
+		"file too large":  {usable, oversizedFile},
 		"images in total": tooManyImages,
 		"too many":        tooManyFiles,
 	}

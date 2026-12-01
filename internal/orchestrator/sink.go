@@ -259,8 +259,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		return res, nil
 	}
 
-	// Post-commit: publish live events to subscribers (non-blocking).
-	if len(res.StoredEvents) > 0 {
+	if len(res.StoredEvents) > 0 && s.hasSubscribersFor(res.StoredEvents) {
 		projByThread := make(map[domain.ThreadID]domain.ThreadProjection, len(input.Projections))
 		for _, p := range input.Projections {
 			projByThread[p.Thread.ID] = CloneProjection(p)
@@ -279,6 +278,23 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 	}
 
 	return res, nil
+}
+
+func (s *EventSink) hasSubscribersFor(stored []domain.StoredEvent) bool {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	if s.closed {
+		return false
+	}
+	if len(s.global) > 0 {
+		return true
+	}
+	for _, se := range stored {
+		if len(s.byThread[se.Event.ThreadID]) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain.ThreadID]domain.ThreadProjection) {

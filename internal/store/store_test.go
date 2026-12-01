@@ -25,6 +25,7 @@ func openTestStore(t *testing.T) *Store {
 }
 
 func TestOpenWALAndIdempotentMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 
@@ -54,6 +55,7 @@ func TestOpenWALAndIdempotentMigration(t *testing.T) {
 }
 
 func TestWithTxAtomicityAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 
@@ -95,6 +97,7 @@ func TestWithTxAtomicityAndRollback(t *testing.T) {
 }
 
 func TestEventStoreBoundedReplay(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 
@@ -148,6 +151,7 @@ func TestEventStoreBoundedReplay(t *testing.T) {
 }
 
 func TestProjectionStoreAndFiltering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 
@@ -221,9 +225,26 @@ func TestProjectionStoreAndFiltering(t *testing.T) {
 	if err != nil || len(all) != 3 {
 		t.Fatalf("ListAllProjections = %d (err=%v), want 3", len(all), err)
 	}
+
+	deletedID := domain.NewThreadID()
+	delProj := makeProj(deletedID, "Deleted", domain.ThreadLineage{RootThreadID: deletedID}, false)
+	delProj.Thread.DeletedAt = &now
+	if err := s.Projections().Upsert(ctx, delProj, 4); err != nil {
+		t.Fatalf("upsert deleted: %v", err)
+	}
+	liveIDs, err := s.Projections().ListLiveThreadIDs(ctx)
+	if err != nil || len(liveIDs) != 3 {
+		t.Fatalf("ListLiveThreadIDs = %v (err=%v), want 3 live threads", liveIDs, err)
+	}
+	for _, id := range liveIDs {
+		if id == deletedID {
+			t.Fatalf("ListLiveThreadIDs included deleted thread %s", deletedID)
+		}
+	}
 }
 
 func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 
@@ -319,6 +340,7 @@ func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
 }
 
 func TestProjectAndWorkflowStores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	now := time.Now().UTC()
@@ -399,9 +421,15 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 	if err != nil || !ok || gotAsk.Choice != "yes" || gotAsk.Status != domain.WorkflowAskAnswered {
 		t.Fatalf("GetAsk = %+v ok=%v err=%v", gotAsk, ok, err)
 	}
+
+	allAsks, err := s.Workflows().ListAsks(ctx, run.ID)
+	if err != nil || len(allAsks) != 1 || allAsks[0].ID != ask.ID {
+		t.Fatalf("ListAsks = %+v err=%v", allAsks, err)
+	}
 }
 
 func TestConcurrentFirstOpensAllSucceed(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 	opened := make(chan error, 8)
 	for range cap(opened) {
@@ -421,6 +449,7 @@ func TestConcurrentFirstOpensAllSucceed(t *testing.T) {
 }
 
 func TestOpenWaitsForAWriterOnANewDatabase(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*busyTimeout)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
@@ -466,6 +495,7 @@ func TestOpenWaitsForAWriterOnANewDatabase(t *testing.T) {
 }
 
 func TestStoresSharingADatabaseCanBothReadThenWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 	finished := make(chan error, 2)
@@ -496,5 +526,93 @@ func TestStoresSharingADatabaseCanBothReadThenWrite(t *testing.T) {
 		if err := <-finished; err != nil {
 			t.Errorf("transactions from two processes should wait for each other: %v", err)
 		}
+	}
+}
+
+func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	futureVersion := len(migrations) + 1
+	if _, err := s.DB().ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'future_migration', ?)`,
+		futureVersion, formatTime(time.Now()),
+	); err != nil {
+		t.Fatalf("insert future migration: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err == nil {
+		_ = reopened.Close()
+		t.Fatalf("expected Open to reject schema version %d > %d", futureVersion, len(migrations))
+	}
+}
+
+func TestRelayClaimAtomicAndTxRelayReset(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	const epoch = "epoch-1"
+	if err := s.Relay().SetOwner(ctx, epoch); err != nil {
+		t.Fatalf("SetOwner: %v", err)
+	}
+	cmdID := domain.NewCommandID()
+	submitted, err := s.Relay().Submit(ctx, cmdID, domain.CmdThreadStop, []byte(`{"ok":true}`))
+	if err != nil || !submitted {
+		t.Fatalf("Submit: submitted=%v err=%v", submitted, err)
+	}
+
+	const contenders = 4
+	results := make(chan bool, contenders)
+	errs := make(chan error, contenders)
+	for range contenders {
+		go func() {
+			_, ok, err := s.Relay().Claim(ctx, epoch)
+			errs <- err
+			results <- ok
+		}()
+	}
+	claimedCount := 0
+	for range contenders {
+		if err := <-errs; err != nil {
+			t.Fatalf("Claim error: %v", err)
+		}
+		if <-results {
+			claimedCount++
+		}
+	}
+	if claimedCount != 1 {
+		t.Fatalf("expected exactly 1 atomic claim, got %d", claimedCount)
+	}
+
+	if err := s.WithTx(ctx, func(tx *Tx) error {
+		return tx.Relay().Reset(ctx, "owner stopped")
+	}); err != nil {
+		t.Fatalf("WithTx Relay.Reset: %v", err)
+	}
+	got, ok, err := s.Relay().Get(ctx, cmdID)
+	if err != nil || !ok || got.Status != RelayExpired {
+		t.Fatalf("expected expired relay command after Tx.Relay().Reset, got %+v ok=%v err=%v", got, ok, err)
+	}
+}
+
+func TestParseTimeNormalizesRFC3339OffsetToUTC(t *testing.T) {
+	t.Parallel()
+	got, err := parseTime("2026-01-02T05:04:05+02:00")
+	if err != nil {
+		t.Fatalf("parseTime: %v", err)
+	}
+	want := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if !got.Equal(want) || got.Location() != time.UTC {
+		t.Fatalf("parseTime = %v (%v), want %v (UTC)", got, got.Location(), want)
 	}
 }

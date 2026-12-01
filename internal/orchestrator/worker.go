@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultWorkerCount          = 4
-	defaultWorkerPollInterval   = 40 * time.Millisecond
+	defaultWorkerPollInterval   = time.Second
 	defaultProviderSetupTimeout = 2 * time.Minute
 	maxEffectRetryAttempts      = 3
 )
@@ -63,7 +63,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 		engine:       engine,
 		workerCount:  workerCount,
 		pollInterval: pollInterval,
-		wakeCh:       make(chan struct{}, 1),
+		wakeCh:       make(chan struct{}, workerCount),
 	}
 }
 
@@ -114,8 +114,6 @@ func (w *EffectWorker) Stop() {
 
 func (w *EffectWorker) loop(ctx context.Context, workerID string) {
 	defer w.wg.Done()
-	ticker := time.NewTicker(w.pollInterval)
-	defer ticker.Stop()
 
 	for {
 		claimed, err := w.claimAndExecuteOnce(ctx, workerID)
@@ -123,17 +121,39 @@ func (w *EffectWorker) loop(ctx context.Context, workerID string) {
 			return
 		}
 		if claimed {
-			// Immediately try claiming next available effect on this or another thread lane.
 			continue
 		}
 
+		waitDur := w.nextWaitDuration(ctx)
+		if waitDur <= 0 {
+			continue
+		}
+		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
 		case <-w.wakeCh:
-		case <-ticker.C:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
+}
+
+func (w *EffectWorker) nextWaitDuration(ctx context.Context) time.Duration {
+	waitDur := w.pollInterval
+	nextAt, err := w.engine.store.Outbox().NextClaimableAt(ctx)
+	if err != nil || nextAt == nil {
+		return waitDur
+	}
+	delay := nextAt.Sub(w.engine.now())
+	if delay <= 0 {
+		return 0
+	}
+	if delay < waitDur {
+		return delay
+	}
+	return waitDur
 }
 
 func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string) (bool, error) {
@@ -144,6 +164,7 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string)
 	if !ok {
 		return false, nil
 	}
+	w.Wake()
 
 	execErr := w.executeEffect(ctx, eff)
 	now := w.engine.now()
@@ -629,7 +650,9 @@ func (w *EffectWorker) handleProviderTurnSteer(ctx context.Context, eff domain.O
 		return provider.ErrSteerDeclined
 	}
 
-	return handle.SteerTurn(ctx, provider.SteerTurnInput{
+	steerCtx, cancelSteer := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelSteer()
+	return handle.SteerTurn(steerCtx, provider.SteerTurnInput{
 		ThreadID:       eff.ThreadID,
 		RunID:          run.ID,
 		ProviderThread: *pt,
@@ -687,7 +710,9 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 		turnID = *eff.Request.ProviderTurnID
 	}
 
-	err = handle.InterruptTurn(ctx, provider.InterruptTurnInput{
+	stopCtx, cancelStop := context.WithTimeout(ctx, w.engine.interruptTimeout)
+	defer cancelStop()
+	err = handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
 	})
@@ -730,11 +755,14 @@ func (w *EffectWorker) handleApplyModelSelection(ctx context.Context, eff domain
 	if err != nil || !ok {
 		return err
 	}
+	policy := CommandPolicy{}
+	if policy.ActiveRun(&proj) != nil || len(runningNativeSubagents(&proj)) > 0 {
+		return nil
+	}
 	adapter, err := w.engine.registry.MustGet(proj.Thread.ProviderInstanceID)
 	if err != nil {
 		return nil
 	}
-	// If provider does not support switching models inside a live session, detach so the next turn opens cleanly.
 	if !adapter.Capabilities().Sessions.SupportsModelSwitchInSession {
 		_ = w.engine.sessions.DetachThread(ctx, eff.ThreadID)
 	}
@@ -749,7 +777,9 @@ func (w *EffectWorker) handleRuntimeRequestRespond(ctx context.Context, eff doma
 	if !live {
 		return provider.ErrSessionStopped
 	}
-	return handle.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+	respCtx, cancelResp := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelResp()
+	return handle.RespondToRuntimeRequest(respCtx, provider.RespondToRequestInput{
 		RequestID: *eff.Request.RequestID,
 		Decision:  eff.Request.Decision,
 		Feedback:  eff.Request.Feedback,
@@ -1038,7 +1068,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 		if err != nil {
 			return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
 		}
-		if _, err := handle.RollbackThread(ctx, provider.RollbackThreadInput{
+		if _, err := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
 			ProviderThread: *pt,
 			Target: provider.RollbackTarget{
 				Type:          targetType,
@@ -1049,15 +1079,15 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 			ProviderThreadTurns: heldTurns(&proj, pt.ID),
 			Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
 		}); err != nil {
-			// Provider rollback failed -> DO NOT touch workspace files!
 			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))
 		}
 	}
 
-	// Step B: ONLY AFTER provider conversation rollback succeeded, restore workspace files & prune newer refs.
-	if eff.Request.RestoreFiles && w.engine.checkpoints != nil && targetCP.Ref != "" {
-		if err := w.engine.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
-			return failRollback(fmt.Sprintf("workspace restore failed after provider rollback: %v", err))
+	if w.engine.checkpoints != nil && targetCP.Ref != "" {
+		if eff.Request.RestoreFiles {
+			if err := w.engine.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
+				return failRollback(fmt.Sprintf("workspace restore failed after provider rollback: %v", err))
+			}
 		}
 		_, _ = w.engine.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
 	}
