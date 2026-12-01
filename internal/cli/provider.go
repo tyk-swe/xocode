@@ -189,23 +189,15 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 				}
 				entries = append(entries, buildProviderModelsEntry(res, source))
 			} else {
-				adapters := a.Registry().List()
-				entries = make([]providerModelsEntry, 0, len(adapters))
 				if liveFlag {
-					discovered := a.DiscoverProviderModels(ctx)
-					for _, ad := range adapters {
-						res, ok := discovered[ad.InstanceID()]
-						if !ok {
-							res = ad.Probe(ctx)
-						}
-						source := "fallback"
-						if res.Available {
-							source = "live"
-						}
-						entries = append(entries, buildProviderModelsEntry(res, source))
+					discovered := a.DiscoverAllProviderModels(ctx)
+					entries = make([]providerModelsEntry, 0, len(discovered))
+					for _, item := range discovered {
+						entries = append(entries, buildProviderModelsEntry(item.Probe, item.Source))
 					}
 				} else {
 					probes := a.ProbeProviders(ctx)
+					entries = make([]providerModelsEntry, 0, len(probes))
 					for _, res := range probes {
 						entries = append(entries, buildProviderModelsEntry(res, "fallback"))
 					}
@@ -386,13 +378,9 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("--command is required")
 			}
 
-			envMap := make(map[string]string)
-			for _, kv := range envFlag {
-				k, v, ok := strings.Cut(kv, "=")
-				if !ok || strings.TrimSpace(k) == "" {
-					return fmt.Errorf("invalid --env %q (expected KEY=VALUE)", kv)
-				}
-				envMap[strings.TrimSpace(k)] = v
+			envMap, err := parseKeyValuePairs(envFlag, "--env")
+			if err != nil {
+				return err
 			}
 
 			models := make([]string, 0, len(modelsFlag))

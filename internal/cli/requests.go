@@ -44,7 +44,7 @@ func (s *rootState) watchRequests(
 		defer ticker.Stop()
 		announced := map[domain.RuntimeRequestID]bool{}
 		for {
-			for _, request := range pendingRequests(watchCtx, a, relevant) {
+			for _, request := range pendingRequests(watchCtx, a, relevant, announced) {
 				if !announced[request.ID] {
 					announced[request.ID] = true
 					fmt.Fprint(out, describeRequest(invocation, request))
@@ -63,14 +63,19 @@ func (s *rootState) watchRequests(
 	}
 }
 
-func pendingRequests(ctx context.Context, a *app.App, relevant func(domain.ThreadShell) bool) []domain.RuntimeRequest {
+func pendingRequests(
+	ctx context.Context,
+	a *app.App,
+	relevant func(domain.ThreadShell) bool,
+	announced map[domain.RuntimeRequestID]bool,
+) []domain.RuntimeRequest {
 	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
 	if err != nil {
 		return nil
 	}
 	var pending []domain.RuntimeRequest
 	for _, shell := range shells {
-		if shell.PendingRuntimeRequest == nil || !relevant(shell) {
+		if shell.PendingRuntimeRequest == nil || announced[shell.PendingRuntimeRequest.ID] || !relevant(shell) {
 			continue
 		}
 		proj, ok, err := a.Engine().GetThreadProjection(ctx, shell.ID)

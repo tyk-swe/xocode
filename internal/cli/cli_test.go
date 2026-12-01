@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -27,7 +28,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
-	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -419,15 +419,20 @@ steps:
 		t.Fatalf("unexpected doctor --fix report: %s (err=%v)", out, err)
 	}
 
-	// 11. Root command `xocode <repo>` launches TUI runner with real TUIBackend
 	var tuiCalled bool
 	var stdout, stderr bytes.Buffer
 	root := cli.NewRootCommand(
 		cli.WithAppOptions(app.WithExtraAdapters(mock1)),
 		cli.WithStreams(&stdout, &stderr),
-		cli.WithTUIRunner(func(ctx context.Context, backend tui.Backend, opts ...tui.Option) error {
+		cli.WithTUIRunner(func(ctx context.Context, req cli.TUIRequest) error {
 			tuiCalled = true
-			snap, err := backend.LoadSnapshot(ctx)
+			if req.InitialProject == "" {
+				t.Errorf("expected initial project ID passed to TUI runner")
+			}
+			if req.Version == "" {
+				t.Errorf("expected non-empty version passed to TUI runner")
+			}
+			snap, err := req.App.TUIBackend().LoadSnapshot(ctx)
 			if err != nil {
 				return err
 			}
@@ -456,7 +461,6 @@ func TestCLIHumanOutputWorkflowCancelAndProjectRemove(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 
-	// Human-readable output smoke tests
 	if out, _, err := runCLI(t, homeDir, adapters, "project", "add", repoDir, "--title", "Demo Repo"); err != nil || !strings.Contains(out, "Demo Repo") {
 		t.Fatalf("project add human: out=%q err=%v", out, err)
 	}
@@ -466,7 +470,7 @@ func TestCLIHumanOutputWorkflowCancelAndProjectRemove(t *testing.T) {
 	if out, _, err := runCLI(t, homeDir, adapters, "provider", "list"); err != nil || !strings.Contains(out, "claude") {
 		t.Fatalf("provider list human: out=%q err=%v", out, err)
 	}
-	if out, _, err := runCLI(t, homeDir, adapters, "doctor"); err != nil || !strings.Contains(out, "Integrity Check:  ok") {
+	if out, _, err := runCLI(t, homeDir, adapters, "doctor"); err != nil || !strings.Contains(out, "Integrity Check:   ok") {
 		t.Fatalf("doctor human: out=%q err=%v", out, err)
 	}
 
@@ -737,6 +741,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 }
 
 func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "repo")
 	initCLITestRepo(t, repoDir)
@@ -973,6 +978,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 }
 
 func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "relayed")
 	initCLITestRepo(t, repoDir)
@@ -1201,6 +1207,7 @@ func providerTurnRunning(runIndex int) func(domain.ThreadProjection) bool {
 }
 
 func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "drained")
 	initCLITestRepo(t, repoDir)
@@ -1248,6 +1255,7 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 }
 
 func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "queued")
 	initCLITestRepo(t, repoDir)
@@ -1380,6 +1388,7 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 }
 
 func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "interrupted")
 	initCLITestRepo(t, repoDir)
@@ -1424,6 +1433,7 @@ func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 }
 
 func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "attach")
 	initCLITestRepo(t, repoDir)
@@ -1495,6 +1505,7 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 }
 
 func TestMergeBackHandsAForkToItsParent(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "merged")
 	initCLITestRepo(t, repoDir)
@@ -1558,8 +1569,11 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	var tools provider.ToolServer
 	for offered := false; !offered; time.Sleep(10 * time.Millisecond) {
 		if _, started, found := strings.Cut(stdout.String(), "thr_"); found {
-			threadID = "thr_" + strings.FieldsFunc(started, func(r rune) bool { return r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })[0]
-			tools, offered = mockAdapter.ToolServer(domain.ThreadID(threadID))
+			fields := strings.FieldsFunc(started, func(r rune) bool { return r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+			if len(fields) > 0 {
+				threadID = "thr_" + fields[0]
+				tools, offered = mockAdapter.ToolServer(domain.ThreadID(threadID))
+			}
 		}
 		if ctx.Err() != nil {
 			t.Fatalf("the running agent was never offered tools: %s%s", stdout.String(), stderr.String())
@@ -1630,6 +1644,7 @@ func TestTheBridgeRefusesToRunWithoutItsServer(t *testing.T) {
 }
 
 func TestAWaitingCommandCoversBackgroundWorkAndItsContinuation(t *testing.T) {
+	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "background")
 	initCLITestRepo(t, repoDir)
@@ -1676,4 +1691,231 @@ func TestAWaitingCommandCoversBackgroundWorkAndItsContinuation(t *testing.T) {
 	if err == nil || !strings.Contains(sent.Error, "the build broke") {
 		t.Fatalf("thread send should fail with the continuation, got %v and %q", err, sent.Error)
 	}
+}
+
+type cliFailingDiscoverAdapter struct {
+	*mock.Adapter
+}
+
+func (a *cliFailingDiscoverAdapter) DiscoverModels(context.Context) (provider.ModelCatalog, error) {
+	return provider.ModelCatalog{}, errors.New("discovery unavailable")
+}
+
+func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ResolveBuildInfo falls back to debug.BuildInfo and respects ldflags", func(t *testing.T) {
+		t.Parallel()
+		info := &debug.BuildInfo{
+			Main: debug.Module{Version: "v0.9.1"},
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "abcdef0123456789deadbeef"},
+				{Key: "vcs.time", Value: "2026-12-01T12:00:00Z"},
+				{Key: "vcs.modified", Value: "true"},
+			},
+		}
+		got := cli.ResolveBuildInfo("0.1.0", "dev", "unknown", info)
+		if got.Version != "0.9.1" || got.Commit != "abcdef012345-dirty" || got.BuildDate != "2026-12-01T12:00:00Z" {
+			t.Fatalf("unexpected fallback BuildInfo: %+v", got)
+		}
+		overridden := cli.ResolveBuildInfo("1.2.3", "cafebabe", "2026-12-02", info)
+		if overridden.Version != "1.2.3" || overridden.Commit != "cafebabe" || overridden.BuildDate != "2026-12-02" {
+			t.Fatalf("expected explicit ldflags to win, got %+v", overridden)
+		}
+	})
+
+	t.Run("thread start honors defaults.use_worktree and --branch/--base", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		repoDir := filepath.Join(t.TempDir(), "wt-repo")
+		initCLITestRepo(t, repoDir)
+
+		cfg := config.DefaultConfig(homeDir)
+		cfg.Defaults.UseWorktree = true
+		if err := config.Save(cfg); err != nil {
+			t.Fatalf("config.Save: %v", err)
+		}
+		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+		out, _, err := runCLI(t, homeDir, adapters,
+			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--effort", "minimal", "--json")
+		if err != nil {
+			t.Fatalf("thread start with default use_worktree: %v", err)
+		}
+		var started struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		if err := json.Unmarshal([]byte(out), &started); err != nil {
+			t.Fatalf("unmarshal started thread: %v\n%s", err, out)
+		}
+		if started.Thread.WorktreePath == "" {
+			t.Fatalf("expected worktree created from config defaults.use_worktree=true, got %+v", started.Thread)
+		}
+		if started.Thread.ModelSelection.Options["effort"] != "minimal" {
+			t.Fatalf("expected effort=minimal preserved, got %+v", started.Thread.ModelSelection.Options)
+		}
+
+		out, _, err = runCLI(t, homeDir, adapters,
+			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false", "--json")
+		if err != nil {
+			t.Fatalf("thread start with --worktree=false: %v", err)
+		}
+		var noWT struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		if err := json.Unmarshal([]byte(out), &noWT); err != nil {
+			t.Fatalf("unmarshal no-worktree thread: %v", err)
+		}
+		if noWT.Thread.WorktreePath != "" {
+			t.Fatalf("expected --worktree=false to override config default, got %q", noWT.Thread.WorktreePath)
+		}
+
+		if _, _, err := runCLI(t, homeDir, adapters,
+			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false", "--branch", "feat-err"); err == nil {
+			t.Fatalf("expected error when combining --worktree=false with --branch")
+		}
+
+		homeBranch := t.TempDir()
+		out, _, err = runCLI(t, homeBranch, adapters,
+			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--branch", "feat-implied-wt", "--json")
+		if err != nil {
+			t.Fatalf("thread start with --branch implying worktree: %v", err)
+		}
+		var implied struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		if err := json.Unmarshal([]byte(out), &implied); err != nil {
+			t.Fatalf("unmarshal implied worktree thread: %v", err)
+		}
+		if implied.Thread.WorktreePath == "" || implied.Thread.Branch != "feat-implied-wt" {
+			t.Fatalf("expected --branch to imply worktree, got path=%q branch=%q", implied.Thread.WorktreePath, implied.Thread.Branch)
+		}
+	})
+
+	t.Run("mutually exclusive flags and workflow status validation reject invalid input", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+		for _, args := range [][]string{
+			{"thread", "send", "thr_1", "hello", "--steer", "--queue"},
+			{"thread", "fork", "thr_1", "--run", "run_1", "--checkpoint", "cp_1"},
+			{"thread", "approve", "thr_1", "req_1", "--decision", "accept", "--option", "1"},
+			{"workflow", "list", "--status", "bogus"},
+		} {
+			if _, _, err := runCLI(t, homeDir, adapters, args...); err == nil {
+				t.Fatalf("expected validation error for %v", args)
+			}
+		}
+	})
+
+	t.Run("workflow run and resume print actionable pending ask commands", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		repoDir := filepath.Join(t.TempDir(), "wf-asks")
+		initCLITestRepo(t, repoDir)
+		wfPath := filepath.Join(repoDir, ".xocode", "workflows", "two-gates.yaml")
+		if err := os.MkdirAll(filepath.Dir(wfPath), 0o755); err != nil {
+			t.Fatalf("mkdir workflows: %v", err)
+		}
+		wfYAML := `name: two-gates
+version: 1
+steps:
+  - id: first_gate
+    type: ask
+    prompt: "Approve first gate?"
+    choices:
+      - value: go
+        label: Go
+      - value: abort
+        label: Abort
+        require_reason: true
+    on_choice:
+      go: continue
+      abort: cancel
+  - id: second_gate
+    type: ask
+    prompt: "Approve second gate?"
+    choices:
+      - value: ship
+        label: Ship
+    on_choice:
+      ship: continue
+`
+		if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+			t.Fatalf("write workflow: %v", err)
+		}
+		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+		out, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "two-gates", "--project", repoDir)
+		if err != nil {
+			t.Fatalf("workflow run: %v", err)
+		}
+		if !strings.Contains(out, "workflow answer ") || !strings.Contains(out, "--choice go --resume") || !strings.Contains(out, "--choice abort") {
+			t.Fatalf("expected workflow run to print actionable answer commands, got:\n%s", out)
+		}
+
+		asksOut, _, err := runCLI(t, homeDir, adapters, "workflow", "asks", "--json")
+		if err != nil {
+			t.Fatalf("workflow asks: %v", err)
+		}
+		var asks []domain.WorkflowAsk
+		if err := json.Unmarshal([]byte(asksOut), &asks); err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 open ask, got %s (err=%v)", asksOut, err)
+		}
+		if _, _, err := runCLI(t, homeDir, adapters, "workflow", "answer", string(asks[0].WorkflowRunID), string(asks[0].ID), "--choice", "go"); err != nil {
+			t.Fatalf("workflow answer first gate: %v", err)
+		}
+
+		resumeOut, _, err := runCLI(t, homeDir, adapters, "workflow", "resume", string(asks[0].WorkflowRunID))
+		if err != nil {
+			t.Fatalf("workflow resume: %v", err)
+		}
+		if !strings.Contains(resumeOut, "Pending ask ") || !strings.Contains(resumeOut, "--choice ship --resume") {
+			t.Fatalf("expected workflow resume to print the second pending ask and answer command, got:\n%s", resumeOut)
+		}
+	})
+
+	t.Run("provider models reports actual fallback source and doctor prints git and providers", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		adapters := []provider.ProviderAdapter{
+			&cliFailingDiscoverAdapter{Adapter: mock.New(mock.WithInstanceID("mock-fail-live"))},
+		}
+
+		out, _, err := runCLI(t, homeDir, adapters, "provider", "models", "--json")
+		if err != nil {
+			t.Fatalf("provider models --json: %v", err)
+		}
+		var entries []struct {
+			InstanceID string `json:"instanceId"`
+			Available  bool   `json:"available"`
+			Source     string `json:"source"`
+		}
+		if err := json.Unmarshal([]byte(out), &entries); err != nil {
+			t.Fatalf("unmarshal provider models: %v\n%s", err, out)
+		}
+		var found bool
+		for _, entry := range entries {
+			if entry.InstanceID == "mock-fail-live" {
+				found = true
+				if !entry.Available || entry.Source != "fallback" {
+					t.Fatalf("expected available adapter with failed live discovery to report source=fallback, got %+v", entry)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("mock-fail-live missing from provider models output: %+v", entries)
+		}
+
+		docOut, _, err := runCLI(t, homeDir, adapters, "doctor")
+		if err != nil {
+			t.Fatalf("doctor: %v", err)
+		}
+		for _, want := range []string{"Git:               available", "Events / Receipts: ", "Providers:", "mock-fail-live [mock]: available"} {
+			if !strings.Contains(docOut, want) {
+				t.Fatalf("doctor output missing %q:\n%s", want, docOut)
+			}
+		}
+	})
 }

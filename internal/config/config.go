@@ -17,7 +17,6 @@ const (
 	ConfigFileName    = "config.toml"
 	DefaultDBFileName = "state.db"
 	WorkflowsDirName  = "workflows"
-	WorktreesDirName  = "worktrees"
 
 	FollowUpBehaviorSteer = "steer"
 	FollowUpBehaviorQueue = "queue"
@@ -27,7 +26,6 @@ func ValidFollowUpBehavior(v string) bool {
 	return v == FollowUpBehaviorSteer || v == FollowUpBehaviorQueue
 }
 
-// ProviderInstanceConfig configures one registered provider instance (built-in or custom ACP).
 type ProviderInstanceConfig struct {
 	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
 	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
@@ -40,7 +38,6 @@ type ProviderInstanceConfig struct {
 	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
 }
 
-// IsEnabled reports whether this provider instance is enabled (defaults to true when unset).
 func (p ProviderInstanceConfig) IsEnabled() bool {
 	if p.Enabled == nil {
 		return true
@@ -48,7 +45,6 @@ func (p ProviderInstanceConfig) IsEnabled() bool {
 	return *p.Enabled
 }
 
-// DefaultsConfig holds default selections for new threads.
 type DefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider" json:"provider"`
 	Model            string                    `toml:"model" json:"model"`
@@ -61,7 +57,6 @@ type DefaultsConfig struct {
 	AutoCheckpoint   *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
 }
 
-// AutoCheckpointEnabled returns whether turn-end checkpoints are enabled (default true).
 func (d DefaultsConfig) AutoCheckpointEnabled() bool {
 	if d.AutoCheckpoint == nil {
 		return true
@@ -69,7 +64,6 @@ func (d DefaultsConfig) AutoCheckpointEnabled() bool {
 	return *d.AutoCheckpoint
 }
 
-// Config is the top-level `~/.xocode/config.toml` configuration.
 type Config struct {
 	HomeDir   string                                               `toml:"-" json:"homeDir"`
 	DBPath    string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
@@ -77,8 +71,6 @@ type Config struct {
 	Providers map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 }
 
-// ResolveHomeDir returns the xocode home directory, honoring XOCODE_HOME first,
-// then falling back to `~/.xocode`.
 func ResolveHomeDir() (string, error) {
 	if override := os.Getenv(EnvHomeDir); override != "" {
 		return filepath.Clean(override), nil
@@ -90,12 +82,10 @@ func ResolveHomeDir() (string, error) {
 	return filepath.Join(home, DefaultDirName), nil
 }
 
-// ConfigPath returns the config.toml path for the given xocode home directory.
 func ConfigPath(homeDir string) string {
 	return filepath.Join(homeDir, ConfigFileName)
 }
 
-// DefaultConfig returns a valid Config populated with built-in provider instances.
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
 // and codex-cli 0.172.0 app-server model/list.
 func DefaultConfig(homeDir string) Config {
@@ -132,8 +122,6 @@ func DefaultConfig(homeDir string) Config {
 	}
 }
 
-// Load reads `~/.xocode/config.toml` (or `$XOCODE_HOME/config.toml`), merging with defaults.
-// Missing config files are not an error and return DefaultConfig.
 func Load() (Config, error) {
 	homeDir, err := ResolveHomeDir()
 	if err != nil {
@@ -142,7 +130,6 @@ func Load() (Config, error) {
 	return LoadFromDir(homeDir)
 }
 
-// LoadFromDir loads config.toml from a specific xocode home directory.
 func LoadFromDir(homeDir string) (Config, error) {
 	cfg := DefaultConfig(homeDir)
 	path := ConfigPath(homeDir)
@@ -167,10 +154,15 @@ func LoadFromDir(homeDir string) (Config, error) {
 	if parsed.Defaults.Provider != "" {
 		cfg.Defaults.Provider = parsed.Defaults.Provider
 	}
-	if parsed.Defaults.Model != "" {
-		cfg.Defaults.Model = parsed.Defaults.Model
+	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
+	if explicitDefaultModel != "" {
+		cfg.Defaults.Model = explicitDefaultModel
 	}
-	if effort := strings.TrimSpace(parsed.Defaults.Effort); effort != "" {
+	effort, err := domain.NormalizeEffort(parsed.Defaults.Effort)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid defaults.effort: %w", err)
+	}
+	if effort != "" {
 		cfg.Defaults.Effort = effort
 	}
 	cfg.Defaults.FastMode = parsed.Defaults.FastMode
@@ -199,7 +191,6 @@ func LoadFromDir(homeDir string) (Config, error) {
 
 	for id, inst := range parsed.Providers {
 		if inst.Driver == "" {
-			// Default built-in driver when editing a built-in provider section.
 			if base, ok := cfg.Providers[id]; ok {
 				inst.Driver = base.Driver
 			} else {
@@ -252,10 +243,17 @@ func LoadFromDir(homeDir string) (Config, error) {
 		}
 	}
 
+	if explicitDefaultModel == "" {
+		if prov, ok := cfg.Providers[cfg.Defaults.Provider]; ok {
+			cfg.Defaults.Model = strings.TrimSpace(prov.DefaultModel)
+		} else if parsed.Defaults.Provider != "" {
+			cfg.Defaults.Model = ""
+		}
+	}
+
 	return cfg, nil
 }
 
-// Save writes cfg to `<cfg.HomeDir>/config.toml`, creating parent directories as needed.
 func Save(cfg Config) error {
 	if cfg.HomeDir == "" {
 		homeDir, err := ResolveHomeDir()
@@ -264,14 +262,19 @@ func Save(cfg Config) error {
 		}
 		cfg.HomeDir = homeDir
 	}
-	if err := os.MkdirAll(cfg.HomeDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.HomeDir, 0o700); err != nil {
 		return fmt.Errorf("create config dir %s: %w", cfg.HomeDir, err)
 	}
 	path := ConfigPath(cfg.HomeDir)
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(cfg.HomeDir, "config.toml.*.tmp")
 	if err != nil {
-		return fmt.Errorf("open temp config %s: %w", tmp, err)
+		return fmt.Errorf("open temp config in %s: %w", cfg.HomeDir, err)
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod temp config %s: %w", tmp, err)
 	}
 	enc := toml.NewEncoder(f)
 	if err := enc.Encode(cfg); err != nil {
@@ -290,7 +293,6 @@ func Save(cfg Config) error {
 	return nil
 }
 
-// EffectiveDBPath returns the SQLite database file path for cfg.
 func (c Config) EffectiveDBPath() string {
 	if c.DBPath != "" {
 		return c.DBPath
@@ -298,12 +300,6 @@ func (c Config) EffectiveDBPath() string {
 	return filepath.Join(c.HomeDir, DefaultDBFileName)
 }
 
-// WorktreesDir returns the default directory for xocode-managed Git worktrees.
-func (c Config) WorktreesDir() string {
-	return filepath.Join(c.HomeDir, WorktreesDirName)
-}
-
-// DefaultModelSelection returns the default ModelSelection configured by the user.
 func (c Config) DefaultModelSelection() domain.ModelSelection {
 	instID := c.Defaults.Provider
 	if instID == "" {

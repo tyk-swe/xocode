@@ -2,10 +2,12 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +16,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// OrphanCheckpointRef describes a hidden Git checkpoint ref whose thread is missing or deleted.
 type OrphanCheckpointRef struct {
 	ProjectID domain.ProjectID `json:"projectId"`
 	RepoRoot  string           `json:"repoRoot"`
@@ -22,7 +23,25 @@ type OrphanCheckpointRef struct {
 	Ref       string           `json:"ref"`
 }
 
-// DoctorFixSummary reports repairs performed when Doctor is invoked with fix=true.
+type DoctorGitStatus struct {
+	Available bool   `json:"available"`
+	Version   string `json:"version,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type DoctorProviderSummary struct {
+	InstanceID     domain.ProviderInstanceID `json:"instanceId"`
+	Driver         domain.ProviderDriverKind `json:"driver"`
+	DisplayName    string                    `json:"displayName"`
+	Enabled        bool                      `json:"enabled"`
+	Installed      bool                      `json:"installed"`
+	Available      bool                      `json:"available"`
+	Version        string                    `json:"version,omitempty"`
+	ExecutablePath string                    `json:"executablePath,omitempty"`
+	Error          string                    `json:"error,omitempty"`
+}
+
 type DoctorFixSummary struct {
 	Applied              bool  `json:"applied"`
 	Vacuumed             bool  `json:"vacuumed"`
@@ -31,32 +50,34 @@ type DoctorFixSummary struct {
 	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
 }
 
-// DoctorReport contains diagnostic health metrics for the xocode database and Git workspaces.
 type DoctorReport struct {
-	HomeDir              string                `json:"homeDir"`
-	ConfigPath           string                `json:"configPath"`
-	DBPath               string                `json:"dbPath"`
-	DBSizeBytes          int64                 `json:"dbSizeBytes"`
-	IntegrityCheck       string                `json:"integrityCheck"`
-	Healthy              bool                  `json:"healthy"`
-	ProjectCount         int                   `json:"projectCount"`
-	ThreadCount          int                   `json:"threadCount"`
-	ArchivedThreadCount  int                   `json:"archivedThreadCount"`
-	DeletedThreadCount   int                   `json:"deletedThreadCount"`
-	EventCount           int64                 `json:"eventCount"`
-	ReceiptCount         int64                 `json:"receiptCount"`
-	OutboxCounts         map[string]int64      `json:"outboxCounts"`
-	WorkflowRunCount     int64                 `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                 `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef `json:"orphanCheckpointRefs"`
-	Fix                  DoctorFixSummary      `json:"fix"`
+	HomeDir              string                  `json:"homeDir"`
+	ConfigPath           string                  `json:"configPath"`
+	DBPath               string                  `json:"dbPath"`
+	DBSizeBytes          int64                   `json:"dbSizeBytes"`
+	IntegrityCheck       string                  `json:"integrityCheck"`
+	Healthy              bool                    `json:"healthy"`
+	Git                  DoctorGitStatus         `json:"git"`
+	Providers            []DoctorProviderSummary `json:"providers"`
+	ProjectCount         int                     `json:"projectCount"`
+	ThreadCount          int                     `json:"threadCount"`
+	ArchivedThreadCount  int                     `json:"archivedThreadCount"`
+	DeletedThreadCount   int                     `json:"deletedThreadCount"`
+	EventCount           int64                   `json:"eventCount"`
+	ReceiptCount         int64                   `json:"receiptCount"`
+	OutboxCounts         map[string]int64        `json:"outboxCounts"`
+	WorkflowRunCount     int64                   `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
+	Fix                  DoctorFixSummary        `json:"fix"`
 }
 
-// Doctor inspects SQLite integrity, table counts, and orphan hidden Git checkpoint refs,
-// optionally repairing issues (VACUUM, pruning settled outbox rows, pruning orphan refs and stale worktrees).
 func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if fix && a.IsReader() {
+		return DoctorReport{}, fmt.Errorf("%w: doctor --fix requires exclusive access to the home directory", ErrHomeInUse)
 	}
 
 	dbPath := a.store.Path()
@@ -64,6 +85,8 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		HomeDir:              a.cfg.HomeDir,
 		ConfigPath:           config.ConfigPath(a.cfg.HomeDir),
 		DBPath:               dbPath,
+		Git:                  probeGitStatus(ctx),
+		Providers:            a.doctorProviderSummaries(ctx),
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
 	}
@@ -77,7 +100,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		return report, err
 	}
 	report.IntegrityCheck = integrity
-	report.Healthy = strings.EqualFold(strings.TrimSpace(integrity), "ok")
+	report.Healthy = strings.EqualFold(strings.TrimSpace(integrity), "ok") && report.Git.Available
 
 	db := a.store.DB()
 	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL").Scan(&report.ProjectCount)
@@ -101,7 +124,6 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		_ = rows.Close()
 	}
 
-	// Build set of active (non-deleted) thread IDs.
 	liveThreads := make(map[string]struct{})
 	tRows, err := db.QueryContext(ctx, "SELECT thread_id FROM thread_projections WHERE deleted_at IS NULL")
 	if err == nil {
@@ -114,7 +136,6 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		_ = tRows.Close()
 	}
 
-	// Scan registered Git projects for orphan refs under refs/xocode/checkpoints/.
 	projects, err := a.engine.ListProjects(ctx)
 	if err != nil {
 		return report, err
@@ -133,7 +154,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		}
 		seenRepos[root] = struct{}{}
 
-		refs, err := listAllHiddenCheckpointRefs(ctx, root)
+		refs, err := a.checkpoints.ListAllCheckpointRefs(ctx, root)
 		if err != nil {
 			continue
 		}
@@ -156,26 +177,22 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	if fix {
 		report.Fix.Applied = true
 
-		// 1. Prune orphan hidden checkpoint refs.
 		for _, orphan := range report.OrphanCheckpointRefs {
 			if err := a.checkpoints.DeleteRef(ctx, orphan.RepoRoot, orphan.Ref); err == nil {
 				report.Fix.PrunedCheckpointRefs++
 			}
 		}
 
-		// 2. Prune stale Git worktree admin metadata across registered Git repos.
 		for root := range seenRepos {
 			if err := checkpoint.PruneWorktrees(ctx, root); err == nil {
 				report.Fix.PrunedWorktreeRepos++
 			}
 		}
 
-		// 3. Prune completed/cancelled outbox rows.
 		if pruned, err := a.store.Outbox().PruneSettled(ctx, time.Now().UTC().Add(time.Second)); err == nil {
 			report.Fix.PrunedOutboxRows = pruned
 		}
 
-		// 4. Compact SQLite database via VACUUM.
 		if _, err := db.ExecContext(ctx, "VACUUM;"); err != nil {
 			return report, fmt.Errorf("doctor vacuum: %w", err)
 		}
@@ -188,23 +205,68 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	return report, nil
 }
 
-func listAllHiddenCheckpointRefs(ctx context.Context, repoRoot string) ([]string, error) {
-	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+func probeGitStatus(ctx context.Context) DoctorGitStatus {
+	path, err := exec.LookPath("git")
+	if err != nil {
+		return DoctorGitStatus{Available: false, Error: err.Error()}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", "for-each-ref", "--format=%(refname)", checkpoint.CheckpointRefsPrefix)
-	cmd.Dir = repoRoot
-	var out bytes.Buffer
-	cmd.Stdout = &out
+	cmd := exec.CommandContext(runCtx, path, "--version")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
-	var refs []string
-	for _, line := range strings.Split(out.String(), "\n") {
-		if ref := strings.TrimSpace(line); ref != "" {
-			refs = append(refs, ref)
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = err.Error()
 		}
+		return DoctorGitStatus{Available: false, Path: path, Error: detail}
 	}
-	return refs, nil
+	version := strings.TrimSpace(stdout.String())
+	return DoctorGitStatus{
+		Available: true,
+		Version:   strings.TrimPrefix(version, "git version "),
+		Path:      path,
+	}
+}
+
+func (a *App) doctorProviderSummaries(ctx context.Context) []DoctorProviderSummary {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	probes := a.registry.ProbeAll(probeCtx)
+
+	summaries := make([]DoctorProviderSummary, 0, len(probes)+len(a.cfg.Providers))
+	seen := make(map[domain.ProviderInstanceID]struct{}, len(probes)+len(a.cfg.Providers))
+	for _, p := range probes {
+		seen[p.InstanceID] = struct{}{}
+		summaries = append(summaries, DoctorProviderSummary{
+			InstanceID:     p.InstanceID,
+			Driver:         p.Driver,
+			DisplayName:    cmp.Or(strings.TrimSpace(p.DisplayName), string(p.InstanceID)),
+			Enabled:        true,
+			Installed:      p.Installed,
+			Available:      p.Available,
+			Version:        p.Version,
+			ExecutablePath: p.ExecutablePath,
+			Error:          p.Error,
+		})
+	}
+	for id, cfgProv := range a.cfg.Providers {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		summaries = append(summaries, DoctorProviderSummary{
+			InstanceID:  id,
+			Driver:      cfgProv.Driver,
+			DisplayName: cmp.Or(strings.TrimSpace(cfgProv.DisplayName), string(id)),
+			Enabled:     cfgProv.IsEnabled(),
+		})
+	}
+	slices.SortFunc(summaries, func(a, b DoctorProviderSummary) int {
+		return cmp.Compare(a.InstanceID, b.InstanceID)
+	})
+	return summaries
 }
 
 func extractThreadIDFromCheckpointRef(ref string) string {

@@ -62,9 +62,16 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		Use:   "start [prompt]",
 		Short: "Start a new coding-agent thread (optionally with an initial prompt)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			effort, err := normalizeEffortFlag(effortFlag)
+			effort, err := domain.NormalizeEffort(effortFlag)
 			if err != nil {
 				return err
+			}
+
+			branch := strings.TrimSpace(branchFlag)
+			baseBranch := strings.TrimSpace(baseBranchFlag)
+			worktreeChanged := cmd.Flags().Changed("worktree")
+			if worktreeChanged && !useWorktree && (branch != "" || baseBranch != "") {
+				return fmt.Errorf("--branch and --base cannot be used with --worktree=false")
 			}
 
 			ctx := cmd.Context()
@@ -77,6 +84,11 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			project, err := resolveProjectForFlag(ctx, a, projectFlag, true)
 			if err != nil {
 				return err
+			}
+
+			createWorktree := useWorktree
+			if !worktreeChanged {
+				createWorktree = a.Config().Defaults.UseWorktree || project.DefaultUseWorktree || branch != "" || baseBranch != ""
 			}
 
 			modelSel, err := a.ResolveModelSelection(&project, domain.ProviderInstanceID(providerFlag), modelFlag)
@@ -130,9 +142,9 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					ModelSelection:  modelSel,
 					RuntimeMode:     runtimeMode,
 					InteractionMode: interactionMode,
-					CreateWorktree:  useWorktree,
-					Branch:          branchFlag,
-					BaseBranch:      baseBranchFlag,
+					CreateWorktree:  createWorktree,
+					Branch:          branch,
+					BaseBranch:      baseBranch,
 					CreatedBy:       domain.ActorUser,
 					CreationSource:  domain.CreationSourceCLI,
 					InitialMessage:  initMsg,
@@ -147,7 +159,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			}
 
 			if initMsg == nil {
-				if err := st.drain(ctx, a, cmd.ErrOrStderr()); err != nil {
+				if err := st.drain(ctx, a); err != nil {
 					return err
 				}
 				if st.asJSON {
@@ -183,7 +195,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
-	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode (approval-required, auto-accept-edits, auto, full-access)")
 	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode (default, plan)")
@@ -231,7 +243,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 		Short: "Send a message to an existing thread",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			effort, err := normalizeEffortFlag(effortFlag)
+			effort, err := domain.NormalizeEffort(effortFlag)
 			if err != nil {
 				return err
 			}
@@ -357,26 +369,14 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Switch model ID before dispatching this turn")
-	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (low, medium, high, xhigh, max, ultra, ultrathink)")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
 	cmd.Flags().Bool("wait", false, "Has no effect, send always waits for the resulting run")
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
+	cmd.MarkFlagsMutuallyExclusive("steer", "queue")
 	return cmd
-}
-
-func normalizeEffortFlag(raw string) (string, error) {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" {
-		return "", nil
-	}
-	switch v {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink":
-		return v, nil
-	default:
-		return "", fmt.Errorf("invalid --effort %q (expected one of low, medium, high, xhigh, max, ultra, ultrathink)", raw)
-	}
 }
 
 func cloneModelSelection(sel domain.ModelSelection) domain.ModelSelection {
@@ -638,7 +638,7 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 				CreatedBy:      domain.ActorUser,
 				CreationSource: domain.CreationSourceCLI,
 			})
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -663,6 +663,7 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Target provider instance ID for forked thread")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Target model ID for forked thread")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional title for the forked thread")
+	cmd.MarkFlagsMutuallyExclusive("run", "checkpoint")
 	return cmd
 }
 
@@ -692,7 +693,7 @@ func newThreadMergeBackCmd(st *rootState) *cobra.Command {
 				command.SourceRunID = &runID
 			}
 			res, err := a.Engine().MergeBackThread(ctx, command)
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -748,7 +749,7 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 				},
 				ModelSelection: modelSel,
 			})
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -823,7 +824,7 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 				}
 			}
 			receipt, err := a.Submit(ctx, stop)
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -905,7 +906,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 				Decision:  &decision,
 				Feedback:  feedbackFlag,
 			})
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -926,6 +927,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&decisionFlag, "decision", "", "Approval decision (accept, acceptForSession, acceptAlways, decline, cancel)")
 	cmd.Flags().StringVar(&optionFlag, "option", "", "Approval option index (1-based) or label")
 	cmd.Flags().StringVar(&feedbackFlag, "feedback", "", "Optional feedback message")
+	cmd.MarkFlagsMutuallyExclusive("decision", "option")
 	return cmd
 }
 
@@ -946,12 +948,12 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 					return fmt.Errorf("parse --answers-json: %w", err)
 				}
 			}
-			for _, kv := range answerPairs {
-				k, v, ok := strings.Cut(kv, "=")
-				if !ok || strings.TrimSpace(k) == "" {
-					return fmt.Errorf("invalid --answer %q (expected key=value)", kv)
-				}
-				answers[strings.TrimSpace(k)] = v
+			parsedPairs, err := parseKeyValuePairs(answerPairs, "--answer")
+			if err != nil {
+				return err
+			}
+			for k, v := range parsedPairs {
+				answers[k] = v
 			}
 			if len(answers) == 0 {
 				return fmt.Errorf("provide at least one --answer k=v or --answers-json")
@@ -976,7 +978,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				RequestID: reqID,
 				Answers:   answers,
 			})
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 
@@ -1034,7 +1036,7 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 					Type:      domain.CmdThreadDelete,
 				},
 			})
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 

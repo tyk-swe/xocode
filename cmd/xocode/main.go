@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/tyk-swe/xocode/internal/cli"
+	"github.com/tyk-swe/xocode/internal/tui"
 )
 
 func main() {
@@ -15,7 +16,18 @@ func main() {
 	defer stop()
 	context.AfterFunc(ctx, stop)
 
-	if err := cli.Execute(ctx); err != nil {
+	runTUI := func(ctx context.Context, req cli.TUIRequest) error {
+		var opts []tui.Option
+		if req.InitialProject != "" {
+			opts = append(opts, tui.WithInitialProject(req.InitialProject))
+		}
+		if req.Version != "" {
+			opts = append(opts, tui.WithVersion(req.Version))
+		}
+		return tui.Run(ctx, req.App.TUIBackend(), opts...)
+	}
+
+	if err := cli.Execute(ctx, cli.WithTUIRunner(runTUI)); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

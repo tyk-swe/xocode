@@ -187,7 +187,7 @@ func (s *rootState) editQueue(
 	defer func() { _ = a.Close(context.Background()) }()
 
 	receipt, err := a.Submit(ctx, command)
-	if err = errors.Join(err, s.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+	if err = errors.Join(err, s.drain(ctx, a)); err != nil {
 		return err
 	}
 	if s.asJSON {
@@ -217,7 +217,7 @@ func (s *rootState) runQueued(
 	}
 	receipt, err := a.Submit(ctx, command)
 	if err != nil {
-		return errors.Join(err, s.drain(ctx, a, cmd.ErrOrStderr()))
+		return errors.Join(err, s.drain(ctx, a))
 	}
 	out := cmd.OutOrStdout()
 	if !s.asJSON {
@@ -230,7 +230,7 @@ func (s *rootState) runQueued(
 		return nil
 	}
 
-	drainErr := s.drain(ctx, a, cmd.ErrOrStderr())
+	drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(threadID))
 	after, err := loadProjection(context.WithoutCancel(ctx), a, threadID)
 	if err != nil {
 		return errors.Join(drainErr, err)

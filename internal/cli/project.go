@@ -42,7 +42,7 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 			defer func() { _ = a.Close(context.Background()) }()
 
 			proj, created, err := a.EnsureProject(ctx, args[0])
-			if err = errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
 				return err
 			}
 			if strings.TrimSpace(title) != "" && proj.Title != strings.TrimSpace(title) {
@@ -139,7 +139,7 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 			}
 
 			removeErr := a.Engine().RemoveProject(ctx, proj.ID)
-			if err := errors.Join(removeErr, st.drain(ctx, a, cmd.ErrOrStderr())); err != nil {
+			if err := errors.Join(removeErr, st.drain(ctx, a)); err != nil {
 				return err
 			}
 			if st.asJSON {

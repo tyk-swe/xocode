@@ -177,7 +177,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "rollback <thread-id> <checkpoint-id>",
+		Use:   "rollback <thread-id> <checkpoint-id|ordinal>",
 		Short: "Roll back provider conversation and workspace files to a checkpoint",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -214,10 +214,10 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 				RestoreFiles: !noFilesFlag,
 			}, orchestrator.WithForceRollback(forceFlag))
 			if err != nil {
-				return errors.Join(err, st.drain(ctx, a, cmd.ErrOrStderr()))
+				return errors.Join(err, st.drain(ctx, a))
 			}
 
-			drainErr := st.drain(ctx, a, cmd.ErrOrStderr())
+			drainErr := st.drain(ctx, a)
 			finalProj, found, err := a.Engine().GetThreadProjection(context.WithoutCancel(ctx), tid)
 			if err != nil || !found {
 				return errors.Join(drainErr, cmp.Or(err, orchestrator.ErrThreadNotFound))

@@ -10,8 +10,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-func (s *rootState) drain(ctx context.Context, a *app.App, out io.Writer) error {
-	stopWatching := s.watchRequests(ctx, a, out, everyThread)
+func (s *rootState) drain(ctx context.Context, a *app.App) error {
+	return a.Drain(ctx)
+}
+
+func (s *rootState) drainWatching(
+	ctx context.Context,
+	a *app.App,
+	out io.Writer,
+	relevant func(domain.ThreadShell) bool,
+) error {
+	stopWatching := s.watchRequests(ctx, a, out, relevant)
 	defer stopWatching()
 	return a.Drain(ctx)
 }
