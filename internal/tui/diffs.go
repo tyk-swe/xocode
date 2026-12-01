@@ -91,12 +91,11 @@ func (m Model) closeDiff() Model {
 }
 
 func (m Model) loadDiffCmd(source diffSource) tea.Cmd {
-	backend, ctx, threadID := m.backend, m.ctx, m.activeThreadID
-	workdir, base := m.activeWorkspaceDir(), m.baseBranch()
-	return func() tea.Msg {
-		result, err := fetchDiff(ctx, backend, threadID, source, workdir, base)
+	threadID, workdir, base := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch()
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		result, err := fetchDiff(ctx, b, threadID, source, workdir, base)
 		return diffLoadedMsg{threadID: threadID, source: source, diff: result, err: err}
-	}
+	})
 }
 
 func fetchDiff(ctx context.Context, backend Backend, threadID domain.ThreadID, source diffSource, workdir, base string) (*checkpoint.DiffResult, error) {
@@ -222,7 +221,11 @@ func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 func (m Model) openDiffSources() (Model, tea.Cmd) {
 	m, cmd := m.openList("Diff source", dialog.Medium, listSource{items: Model.diffSourceItems})
 	if workdir := m.activeWorkspaceDir(); workdir != "" {
-		cmd = tea.Batch(cmd, m.loadRecentCommitsCmd(m.activeThreadID, workdir))
+		threadID := m.activeThreadID
+		cmd = tea.Batch(cmd, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+			commits, err := b.RecentCommits(ctx, workdir, 50)
+			return commitsLoadedMsg{threadID: threadID, commits: commits, err: err}
+		}))
 	}
 	return m, cmd
 }

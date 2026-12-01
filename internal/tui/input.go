@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"slices"
@@ -274,19 +275,10 @@ func (m Model) resumeQueue() (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, m.setToast(toastError, "No active thread")
 	}
-	return m, m.resumeQueueCmd(m.activeThreadID)
-}
-
-func (m Model) startQueuedRun(id domain.RunID) (Model, tea.Cmd) {
-	return m, m.startQueuedRunCmd(m.activeThreadID, id)
-}
-
-func (m Model) moveQueuedRunUp(id domain.RunID) (Model, tea.Cmd) {
-	return m.moveQueuedRun(id, -1)
-}
-
-func (m Model) moveQueuedRunDown(id domain.RunID) (Model, tea.Cmd) {
-	return m.moveQueuedRun(id, 1)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("Resumed the queue", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.ResumeQueue(ctx, threadID)
+	})
 }
 
 func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
@@ -304,7 +296,10 @@ func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
 	if after < len(queued) {
 		before = &queued[after].id
 	}
-	return m, m.moveQueuedRunCmd(m.activeThreadID, id, before)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.MoveQueuedRun(ctx, threadID, id, before)
+	})
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
@@ -312,7 +307,10 @@ func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
 		target = *shell.ActiveRunID
 	}
-	return m, m.promoteQueuedRunCmd(m.activeThreadID, id, target)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("Promoted queued message to steer", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.PromoteQueuedRunToSteer(ctx, threadID, id, target)
+	})
 }
 
 func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
@@ -330,7 +328,10 @@ func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if m.editingQueuedRunID == id {
 		m.editingQueuedRunID = ""
 	}
-	return m, m.cancelQueuedRunCmd(m.activeThreadID, id)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("Cancelled queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.CancelQueuedRun(ctx, threadID, id)
+	})
 }
 
 func (m Model) promoteOldestQueuedRun() (Model, tea.Cmd) {
@@ -365,10 +366,15 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 	}
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
 		dialog.Action[intent]{Key: "ctrl+s", Label: "steer now", Intent: selected(Model.steerQueuedRun)},
-		dialog.Action[intent]{Key: "ctrl+g", Label: "start now", Intent: selected(Model.startQueuedRun)},
+		dialog.Action[intent]{Key: "ctrl+g", Label: "start now", Intent: selected(func(m Model, id domain.RunID) (Model, tea.Cmd) {
+			threadID := m.activeThreadID
+			return m, m.mutateCmd("Started queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+				return b.StartQueuedRun(ctx, threadID, id)
+			})
+		})},
 		dialog.Action[intent]{Key: "ctrl+r", Label: "resume", Intent: func(string) intent { return Model.resumeQueue }},
-		dialog.Action[intent]{Key: "shift+up", Label: "move up", Intent: selected(Model.moveQueuedRunUp)},
-		dialog.Action[intent]{Key: "shift+down", Label: "move down", Intent: selected(Model.moveQueuedRunDown)},
+		dialog.Action[intent]{Key: "shift+up", Label: "move up", Intent: selected(func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, -1) })},
+		dialog.Action[intent]{Key: "shift+down", Label: "move down", Intent: selected(func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, 1) })},
 		dialog.Action[intent]{Key: "ctrl+d", Label: "cancel", Confirm: true, Intent: selected(Model.cancelQueuedRun)},
 	)
 }

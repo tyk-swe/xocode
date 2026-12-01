@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -72,7 +73,9 @@ func (m Model) rollbackTo(input RollbackCheckpointInput, prompt string) (Model, 
 		m.composer = m.composer.StashDraft()
 		m = m.withComposer(m.composer.SetValue(prompt))
 	}
-	return m, m.rollbackCheckpointCmd(input)
+	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.RollbackCheckpoint(ctx, input)
+	})
 }
 
 func rollbackNote(target domain.Checkpoint, turns int, prompt string) string {

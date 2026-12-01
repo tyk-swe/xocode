@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -57,7 +58,9 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		{Key: "ctrl+f", Label: "pin", Intent: toggle(flagPinned)},
 		{Key: "ctrl+r", Label: "rename", Intent: onThread(Model.openRename)},
 		{Key: "ctrl+d", Label: "delete", Confirm: true, Intent: onThread(func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m, m.deleteThreadCmd(id)
+			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+				return threadDeletedMsg{threadID: id, err: b.DeleteThread(ctx, id)}
+			})
 		})},
 		{Key: "ctrl+s", Label: "settle", Intent: toggle(flagSettled)},
 		{Key: "ctrl+a", Label: "archive", Intent: toggle(flagArchived)},

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -265,7 +266,15 @@ func (m Model) refreshModifiedFiles() (Model, tea.Cmd) {
 		m.modified.files = nil
 		return m, nil
 	}
-	return m, m.loadModifiedFilesCmd(m.activeThreadID, m.modified.revision)
+	threadID, rev := m.activeThreadID, m.modified.revision
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		diff, err := b.DiffThread(ctx, threadID)
+		msg := modifiedFilesMsg{threadID: threadID, revision: rev, err: err}
+		if diff != nil {
+			msg.files = diff.Files
+		}
+		return msg
+	})
 }
 
 func oneLine(value string) string {

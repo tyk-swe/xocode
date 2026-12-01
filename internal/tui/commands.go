@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -277,7 +278,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to merge back")
 		}
-		return m, m.mergeBackCmd(m.activeThreadID)
+		forkID := m.activeThreadID
+		return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+			parent, err := b.MergeBackThread(ctx, forkID)
+			return threadMergedMsg{parent: parent, err: err}
+		})
 
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {
@@ -343,7 +348,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
 			return m, m.interruptActiveRunCmd(reason)
 		}
-		return m, m.stopThreadCmd(m.activeThreadID, reason)
+		threadID := m.activeThreadID
+		return m, m.actionCmd("Thread stopped", false, func(ctx context.Context, b Backend) error {
+			return b.StopThread(ctx, threadID, reason)
+		})
 
 	case keymap.RunSteer:
 		if m.activeThreadID == "" {
@@ -402,18 +410,21 @@ func (m Model) setEffort(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
 		return m.openEffort()
 	}
-	raw := strings.ToLower(strings.TrimSpace(args[0]))
-	if raw == "" || raw == "default" {
-		return m.updateModelOptions("Reasoning effort: default", func(options map[string]any) {
-			applyEffortSlashOption(options, "default")
-		})
-	}
-	effort, err := domain.NormalizeEffort(raw)
-	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+	effort := "default"
+	if raw := strings.ToLower(strings.TrimSpace(args[0])); raw != "" && raw != "default" {
+		normalized, err := domain.NormalizeEffort(raw)
+		if err != nil {
+			return m, m.setToast(toastError, err.Error())
+		}
+		effort = normalized
 	}
 	return m.updateModelOptions("Reasoning effort: "+effort, func(options map[string]any) {
-		applyEffortSlashOption(options, effort)
+		delete(options, "reasoningEffort")
+		if effort == "default" {
+			delete(options, "effort")
+			return
+		}
+		options["effort"] = effort
 	})
 }
 
@@ -470,7 +481,8 @@ func (m Model) setFastMode(args []string) (Model, tea.Cmd) {
 		return m, m.setToast(toastError, fmt.Sprintf("Unknown speed %q (use on or off)", arg))
 	}
 	return m.updateModelOptions("Fast mode: "+yesNo(fast), func(options map[string]any) {
-		applyFastSlashOption(options, fast)
+		delete(options, "serviceTier")
+		options["fastMode"] = fast
 	})
 }
 
@@ -488,7 +500,10 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	}
 	thread := m.activeProj.Thread
 	m.rememberSessionSelection(thread.ProviderInstanceID, selection.Model, options, thread.RuntimeMode)
-	return m, m.setModelSelectionCmd(m.activeThreadID, selection, notice)
+	threadID := m.activeThreadID
+	return m, m.actionCmd(notice, true, func(ctx context.Context, b Backend) error {
+		return b.SetModelSelection(ctx, threadID, selection)
+	})
 }
 
 func (m Model) setMode(args []string) (Model, tea.Cmd) {
@@ -518,7 +533,10 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 		m.recalculateLayout()
 		return m, nil
 	}
-	return m, m.setInteractionModeCmd(m.activeThreadID, mode)
+	threadID := m.activeThreadID
+	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.SetInteractionMode(ctx, threadID, mode)
+	})
 }
 
 func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
@@ -536,7 +554,10 @@ func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 	if mode == thread.RuntimeMode {
 		return m, nil
 	}
-	return m, m.setRuntimeModeCmd(m.activeThreadID, mode)
+	threadID := m.activeThreadID
+	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.SetRuntimeMode(ctx, threadID, mode)
+	})
 }
 
 func (m Model) setProvider(args []string) (Model, tea.Cmd) {

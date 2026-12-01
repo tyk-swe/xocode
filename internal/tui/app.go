@@ -220,7 +220,10 @@ func (m Model) Init() tea.Cmd {
 		m.loadSnapshotCmd(),
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
-		m.subscribeCmd(),
+		m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+			ch, unsub, err := b.Subscribe(ctx)
+			return subscribedMsg{ch: ch, unsub: unsub, err: err}
+		}),
 	)
 }
 
@@ -692,14 +695,17 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
-			runID := m.editingQueuedRunID
-			m.editingQueuedRunID = ""
-			return m, m.editQueuedRunCmd(EditQueuedRunInput{
+			input := EditQueuedRunInput{
 				ThreadID:        m.activeThreadID,
-				RunID:           runID,
+				RunID:           m.editingQueuedRunID,
 				Text:            text,
 				AttachmentPaths: draft.Files(),
-			}, restore{draft: draft})
+			}
+			m.editingQueuedRunID = ""
+			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+				proj, err := b.EditQueuedRun(ctx, input)
+				return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: restore{draft: draft}}
+			})
 		}
 
 		m.composer = m.composer.Record(draft)
@@ -743,7 +749,9 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.recalculateLayout()
 	m.markSeen(id)
 	m.loadingThread = true
-	return m, tea.Batch(m.loadThreadCmd(id), m.markThreadReadCmd(id))
+	return m, tea.Batch(m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.MarkThreadRead(ctx, id)
+	}))
 }
 
 func (m *Model) syncWorkspaceRoot() tea.Cmd {
@@ -828,7 +836,9 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(next) {
 		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", next))
 	}
-	return m, m.setInteractionModeCmd(m.activeThreadID, next)
+	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.SetInteractionMode(ctx, m.activeThreadID, next)
+	})
 }
 
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
@@ -863,12 +873,15 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 			mode = domain.DispatchStartImmediately
 		}
 	}
-	return m, m.sendMessageCmd(SendMessageInput{
+	input := SendMessageInput{
 		ThreadID:        m.activeThreadID,
 		Text:            strings.TrimSpace(draft.Text()),
 		AttachmentPaths: draft.Files(),
 		DispatchMode:    mode,
-	}, restore{draft: draft})
+	}
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft}}
+	})
 }
 
 func (m Model) activeShell() *domain.ThreadShell {
