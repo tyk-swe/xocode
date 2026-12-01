@@ -36,6 +36,7 @@ type LineProcess struct {
 	stdin      io.WriteCloser
 	stdout     io.ReadCloser
 	stderr     io.ReadCloser
+	waitFn     func() error
 	writeMu    sync.Mutex
 	stderrTail *StderrRing
 	readErrMu  sync.Mutex
@@ -46,7 +47,7 @@ type LineProcess struct {
 	closed     atomic.Bool
 }
 
-func StartLineProcess(ctx context.Context, cfg LineProcessConfig) (*LineProcess, error) {
+func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 	cmd := exec.Command(cfg.Binary, cfg.Args...)
 	if cwd := CanonicalizeCWD(cfg.CWD); cwd != "" {
 		cmd.Dir = cwd
@@ -77,16 +78,19 @@ func StartLineProcess(ctx context.Context, cfg LineProcessConfig) (*LineProcess,
 		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, cfg.Binary, err)
 	}
 
-	p := &LineProcess{
+	return &LineProcess{
 		cfg:        cfg,
 		cmd:        cmd,
 		stdin:      stdin,
 		stdout:     stdout,
 		stderr:     stderr,
+		waitFn:     wait,
 		stderrTail: NewStderrRing(cfg.StderrLimit),
 		doneCh:     make(chan struct{}),
-	}
+	}, nil
+}
 
+func (p *LineProcess) Start(ctx context.Context) {
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -107,10 +111,8 @@ func StartLineProcess(ctx context.Context, cfg LineProcessConfig) (*LineProcess,
 	}()
 	go func() {
 		wg.Wait()
-		p.finish(wait())
+		p.finish(p.waitFn())
 	}()
-
-	return p, nil
 }
 
 func (p *LineProcess) readLoop() {

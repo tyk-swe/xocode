@@ -1,11 +1,11 @@
 package codex
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,12 +15,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// Config configures a Codex ProviderAdapter instance.
 type Config struct {
 	InstanceID       domain.ProviderInstanceID
 	DisplayName      string
 	Binary           string
-	Args             []string // defaults to ["app-server"]
+	Args             []string
 	ExtraArgs        []string
 	Env              []string
 	DefaultModel     string
@@ -29,22 +28,14 @@ type Config struct {
 	InterruptTimeout time.Duration
 }
 
-// Adapter implements provider.ProviderAdapter for `codex app-server` over JSON-RPC 2.0 stdio.
 type Adapter struct {
 	cfg Config
 }
 
-// NewAdapter creates a Codex ProviderAdapter.
 func NewAdapter(cfg Config) *Adapter {
-	if cfg.InstanceID == "" {
-		cfg.InstanceID = domain.DefaultInstanceIDForDriver(domain.DriverCodex)
-	}
-	if cfg.DisplayName == "" {
-		cfg.DisplayName = "Codex"
-	}
-	if cfg.Binary == "" {
-		cfg.Binary = "codex"
-	}
+	cfg.InstanceID = cmp.Or(cfg.InstanceID, domain.DefaultInstanceIDForDriver(domain.DriverCodex))
+	cfg.DisplayName = cmp.Or(cfg.DisplayName, "Codex")
+	cfg.Binary = cmp.Or(cfg.Binary, "codex")
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 50 * time.Millisecond
 	}
@@ -63,7 +54,6 @@ func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.Instance
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
-// Capabilities declares honest capabilities backed by Codex app-server JSON-RPC 2.0.
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -71,7 +61,6 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsModelSwitchInSession:              true,
 			SupportsProviderSwitchingViaHandoff:       true,
 			SupportsRuntimeModeSwitchInSession:        true,
-			PendingRequestsSurviveRestart:             false,
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
@@ -80,7 +69,6 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			CanForkThread:             true,
 			CanForkFromTurn:           true,
 			CanForkWhileSourceRunning: true,
-			CanForkFromSubagentThread: false,
 			ExposesNativeThreadID:     true,
 		},
 		Turns: domain.TurnCapabilities{
@@ -91,7 +79,6 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			SupportsNativeResume:               true,
 			SupportsActiveSteering:             true,
 			ActiveSteeringAcceptsAttachments:   true,
-			ActiveSteeringInterruptsTools:      false,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
 			TerminalStatusQuality:              domain.TerminalStatusStrong,
@@ -104,13 +91,11 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			EmitsMessageCompleted: true,
 		},
 		Tools: domain.ToolCapabilities{
-			ExposesToolItemIDs:           true,
-			EmitsToolStarted:             true,
-			EmitsToolCompleted:           true,
-			EmitsToolOutput:              true,
-			SupportsMCPTools:             true,
-			SupportsDynamicToolCallbacks: false,
-			SupportsBackgroundWait:       false,
+			ExposesToolItemIDs: true,
+			EmitsToolStarted:   true,
+			EmitsToolCompleted: true,
+			EmitsToolOutput:    true,
+			SupportsMCPTools:   true,
 		},
 		Approvals: domain.ApprovalCapabilities{
 			SupportsCommandApproval:           true,
@@ -137,7 +122,6 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			AcceptsSystemContext:        true,
 			AcceptsDeveloperContext:     true,
 			AcceptsSyntheticUserContext: true,
-			CanGenerateSummaries:        false,
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
@@ -171,44 +155,24 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
-// Probe performs a passive `codex --version` check without launching app-server or opening a session.
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
-	models := provider.MergeModelCatalog(nil, CuratedModels(), a.cfg.Models)
-	res := provider.ProbeResult{
+	return provider.ProbeCLI(ctx, provider.ProbeCLISpec{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverCodex,
 		DisplayName:  a.cfg.DisplayName,
-		DefaultModel: provider.ResolveDefaultModel(models, a.cfg.DefaultModel),
-		Models:       models,
+		CLIName:      "Codex",
+		Binary:       a.cfg.Binary,
+		ExtraArgs:    a.cfg.ExtraArgs,
+		Env:          a.cfg.Env,
+		DefaultModel: a.cfg.DefaultModel,
+		Models:       a.cfg.Models,
+		Curated:      CuratedModels(),
 		Capabilities: a.Capabilities(),
-	}
-
-	execPath, err := exec.LookPath(a.cfg.Binary)
-	if err != nil {
-		res.Detail = fmt.Sprintf("Codex CLI (%s) not found on PATH", a.cfg.Binary)
-		res.Error = err.Error()
-		return res
-	}
-	res.ExecutablePath = execPath
-	res.Installed = true
-
-	version, err := provider.ProbeVersion(ctx, execPath, a.cfg.ExtraArgs, a.cfg.Env)
-	if err != nil {
-		res.Detail = "Codex CLI found but version probe failed"
-		res.Error = err.Error()
-		return res
-	}
-	res.Version = version
-	res.Available = true
-	res.Detail = fmt.Sprintf("Codex CLI %s ready", version)
-	return res
+	})
 }
 
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
-	sessionID := input.ProviderSessionID
-	if sessionID == "" {
-		sessionID = domain.NewProviderSessionID()
-	}
+	sessionID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	now := time.Now().UTC()
@@ -253,7 +217,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if err != nil {
 		cancel()
 		sess.coalescer.Close()
-		sess.closeEvents()
+		sess.emitter.Close()
 		return nil, &provider.AdapterError{
 			Driver:  domain.DriverCodex,
 			Class:   domain.FailureClassTransportError,
@@ -279,41 +243,23 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sess.providerSess.Status = domain.ProviderSessionReady
 	sess.providerSess.UpdatedAt = time.Now().UTC()
 	sess.mu.Unlock()
-
 	return sess, nil
 }
 
-// CodexPolicyParams maps RuntimePolicy onto valid codex-cli 0.172.0 approvalPolicy,
-// sandbox, and approvalsReviewer values (never emitting rejected "on-failure").
-func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sandbox string, approvalsReviewer string) {
+func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy, sandbox, approvalsReviewer string) {
+	approvalPolicy, sandbox, approvalsReviewer = "untrusted", "read-only", "user"
 	switch policy.RuntimeMode {
-	case domain.RuntimeModeApprovalRequired:
-		approvalPolicy = "untrusted"
-		sandbox = "read-only"
-		approvalsReviewer = "user"
 	case domain.RuntimeModeAutoAcceptEdits:
-		approvalPolicy = "on-request"
-		sandbox = "workspace-write"
-		approvalsReviewer = "user"
+		approvalPolicy, sandbox = "on-request", "workspace-write"
 	case domain.RuntimeModeAuto:
-		approvalPolicy = "on-request"
-		sandbox = "workspace-write"
-		approvalsReviewer = "auto_review"
+		approvalPolicy, sandbox, approvalsReviewer = "on-request", "workspace-write", "auto_review"
 	case domain.RuntimeModeFullAccess:
-		approvalPolicy = "never"
-		sandbox = "danger-full-access"
-		approvalsReviewer = "user"
-	default:
-		approvalPolicy = "untrusted"
-		sandbox = "read-only"
-		approvalsReviewer = "user"
+		approvalPolicy, sandbox = "never", "danger-full-access"
 	}
-	if policy.ApprovalPolicy != "" {
-		if policy.ApprovalPolicy == domain.ApprovalPolicyOnFailure {
-			approvalPolicy = "on-request"
-		} else {
-			approvalPolicy = string(policy.ApprovalPolicy)
-		}
+	if policy.ApprovalPolicy == domain.ApprovalPolicyOnFailure {
+		approvalPolicy = "on-request"
+	} else if policy.ApprovalPolicy != "" {
+		approvalPolicy = string(policy.ApprovalPolicy)
 	}
 	if policy.SandboxPolicy != "" {
 		sandbox = string(policy.SandboxPolicy)
@@ -321,15 +267,16 @@ func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy string, sa
 	return approvalPolicy, sandbox, approvalsReviewer
 }
 
-func codexOptionsFromSelection(opts map[string]any) (effort string, serviceTier string, summary string) {
+func codexOptionsFromSelection(opts map[string]any) (effort, serviceTier, summary string) {
 	summary = "auto"
 	if len(opts) == 0 {
 		return "", "", summary
 	}
-	if v, ok := opts["effort"].(string); ok && strings.TrimSpace(v) != "" {
-		effort = strings.TrimSpace(v)
-	} else if v, ok := opts["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
-		effort = strings.TrimSpace(v)
+	for _, key := range []string{"effort", "reasoningEffort"} {
+		if v, ok := opts[key].(string); ok && strings.TrimSpace(v) != "" {
+			effort = strings.TrimSpace(v)
+			break
+		}
 	}
 	if v, ok := opts["serviceTier"].(string); ok && strings.TrimSpace(v) != "" {
 		serviceTier = strings.TrimSpace(v)
@@ -370,9 +317,7 @@ type pendingRequest struct {
 }
 
 func (p *pendingRequest) cancel() {
-	p.cancelOnce.Do(func() {
-		close(p.cancelCh)
-	})
+	p.cancelOnce.Do(func() { close(p.cancelCh) })
 }
 
 type activeItemState struct {
@@ -393,6 +338,7 @@ type activeItemState struct {
 
 type activeTurnState struct {
 	input           provider.StartTurnInput
+	scope           provider.TurnScope
 	providerTurnID  domain.ProviderTurnID
 	nativeThreadID  string
 	nativeTurnID    string
@@ -408,16 +354,13 @@ type activeTurnState struct {
 }
 
 func (t *activeTurnState) signalStarted() {
-	t.turnStartedOnce.Do(func() {
-		close(t.turnStartedCh)
-	})
+	t.turnStartedOnce.Do(func() { close(t.turnStartedCh) })
 }
 
 func (t *activeTurnState) nextOrdinal() int {
 	return int(t.itemSeq.Add(1))
 }
 
-// Session implements provider.SessionHandle for one live `codex app-server` child process.
 type Session struct {
 	adapter       *Adapter
 	sessionID     domain.ProviderSessionID
@@ -454,11 +397,32 @@ func (s *Session) SessionID() domain.ProviderSessionID   { return s.sessionID }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.adapter.cfg.InstanceID }
 func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
 func (s *Session) Events() <-chan provider.ProviderEvent { return s.emitter.Channel() }
+func (s *Session) emit(ev provider.ProviderEvent)        { s.emitter.Emit(ev) }
 
 func (s *Session) ProviderSession() domain.ProviderSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.providerSess
+}
+
+func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
+	now := time.Now().UTC()
+	return domain.ProviderThread{
+		ID:                 domain.NewProviderThreadID(),
+		Driver:             domain.DriverCodex,
+		ProviderInstanceID: s.adapter.cfg.InstanceID,
+		ProviderSessionID:  &s.sessionID,
+		AppThreadID:        &appThreadID,
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   domain.DriverCodex,
+			NativeID: nativeID,
+			Strength: domain.NativeRefStrong,
+		},
+		Status:     domain.ProviderThreadIdle,
+		ForkedFrom: fork,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
 }
 
 func (s *Session) markTurnStarted(turn *activeTurnState, nativeTurnID string) {
@@ -477,26 +441,15 @@ func (s *Session) markTurnStarted(turn *activeTurnState, nativeTurnID string) {
 	turn.signalStarted()
 }
 
-func (s *Session) emit(ev provider.ProviderEvent) {
-	s.emitter.Emit(ev)
-}
-
-func (s *Session) closeEvents() {
-	s.emitter.Close()
-}
-
 func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
-	s.mu.Unlock()
 
-	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-	if cwd == "" {
-		cwd = s.cwd
-	}
+	cwd := cmp.Or(provider.CanonicalizeCWD(input.RuntimePolicy.Cwd), s.cwd)
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
 	_, serviceTier, _ := codexOptionsFromSelection(input.ModelSelection.Options)
@@ -522,48 +475,21 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		}
 		s.mu.Unlock()
 	}
-
-	now := time.Now().UTC()
-	appThreadID := input.ThreadID
-	pt := domain.ProviderThread{
-		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverCodex,
-		ProviderInstanceID: s.adapter.cfg.InstanceID,
-		ProviderSessionID:  &s.sessionID,
-		AppThreadID:        &appThreadID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: res.Thread.ID,
-			Strength: domain.NativeRefStrong,
-		},
-		Status:    domain.ProviderThreadIdle,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	return pt, nil
+	return s.newProviderThread(input.ThreadID, res.Thread.ID, nil), nil
 }
 
 func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadInput) (domain.ProviderThread, error) {
-	if input.ProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID) == "" {
-		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverCodex,
-			Class:   domain.FailureClassValidationError,
-			Message: "cannot resume Codex thread without nativeThreadRef",
-		}
+	nativeID, err := provider.ValidateNativeThreadID(domain.DriverCodex, input.ProviderThread, "cannot resume Codex thread without nativeThreadRef", false)
+	if err != nil {
+		return domain.ProviderThread{}, err
 	}
-	nativeID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
-	params := ThreadResumeParams{
-		ThreadID: nativeID,
-		Config:   toolConfig(input.Tools),
-	}
+	params := ThreadResumeParams{ThreadID: nativeID, Config: toolConfig(input.Tools)}
 	if input.ModelSelection != nil {
 		params.Model = provider.NormalizeModelSlug(input.ModelSelection.Model)
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
-		params.ApprovalPolicy = approval
-		params.Sandbox = sandbox
+		params.ApprovalPolicy, params.Sandbox, _ = CodexPolicyParams(*input.RuntimePolicy)
 	}
 
 	var res ThreadResumeResult
@@ -587,20 +513,16 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 }
 
 func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
-	if input.ProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID) == "" {
-		return &provider.AdapterError{
-			Driver:              domain.DriverCodex,
-			Class:               domain.FailureClassValidationError,
-			Message:             "Codex providerThread missing nativeThreadRef",
-			RefusedBeforePrompt: true,
-		}
+	nativeThreadID, err := provider.ValidateNativeThreadID(domain.DriverCodex, input.ProviderThread, "Codex providerThread missing nativeThreadRef", true)
+	if err != nil {
+		return err
 	}
-	nativeThreadID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
 	turn := &activeTurnState{
 		input:           input,
+		scope:           provider.NewTurnScope(domain.DriverCodex, input, turnID, now),
 		providerTurnID:  turnID,
 		nativeThreadID:  nativeThreadID,
 		startedAt:       now,
@@ -609,6 +531,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		fileChangeKinds: make(map[string]map[string]PatchChangeKind),
 	}
 
+	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -619,14 +542,6 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.activeByAppID[turnID] = turn
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.UpdatedAt = now
-	s.mu.Unlock()
-
-	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
-	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
-	effort, serviceTier, summary := codexOptionsFromSelection(input.ModelSelection.Options)
-
-	s.mu.Lock()
 	effectiveModel := model
 	if effectiveModel == "" {
 		effectiveModel = s.model
@@ -636,11 +551,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	s.mu.Unlock()
 
+	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
+	effort, serviceTier, summary := codexOptionsFromSelection(input.ModelSelection.Options)
+
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
 		Input:             userInput(input.Message, input.AppContext),
 		Model:             model,
-		CWD:               cwd,
+		CWD:               provider.CanonicalizeCWD(input.RuntimePolicy.Cwd),
 		ApprovalPolicy:    approval,
 		ApprovalsReviewer: reviewer,
 		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox)),
@@ -660,10 +578,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		if effort != "" {
 			settings["reasoning_effort"] = effort
 		}
-		params.CollaborationMode = &CollaborationMode{
-			Mode:     collabMode,
-			Settings: settings,
-		}
+		params.CollaborationMode = &CollaborationMode{Mode: collabMode, Settings: settings}
 	}
 
 	var res TurnStartResult
@@ -699,36 +614,23 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return nil
 	}
 
-	runID := input.RunID
-	ptID := input.ProviderThread.ID
-	attemptID := input.AttemptID
-	var nativeTurnRef *domain.ProviderRef
-	if nativeTurnID != "" {
-		nativeTurnRef = &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: nativeTurnID,
-			Strength: domain.NativeRefStrong,
+	ev := turn.scope.Event(provider.EventTurnStarted)
+	ev.ProviderTurn = turn.scope.ProviderTurn(domain.ProviderTurnRunning, model, nil, nativeTurnID)
+	s.emit(ev)
+	return nil
+}
+
+func (s *Session) activeTurnForThreadLocked(nativeThreadID string, includePending bool) *activeTurnState {
+	if includePending {
+		if t := s.pendingByThread[nativeThreadID]; t != nil {
+			return t
 		}
 	}
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnStarted,
-		ThreadID:         input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		ProviderTurn: &domain.ProviderTurn{
-			ID:               turnID,
-			ProviderThreadID: ptID,
-			NodeID:           input.RootNodeID,
-			RunAttemptID:     &attemptID,
-			NativeTurnRef:    nativeTurnRef,
-			NativeThreadRef:  input.ProviderThread.NativeThreadRef,
-			Ordinal:          input.ProviderTurnOrdinal,
-			Status:           domain.ProviderTurnRunning,
-			Model:            model,
-			StartedAt:        &now,
-		},
-	})
+	for _, cand := range s.activeByNative {
+		if cand.nativeThreadID == nativeThreadID && !cand.settled.Load() {
+			return cand
+		}
+	}
 	return nil
 }
 
@@ -736,20 +638,12 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	s.mu.Lock()
 	turn := s.activeByAppID[input.ProviderTurnID]
 	if turn == nil && input.ProviderThread.NativeThreadRef != nil {
-		nativeThreadID := input.ProviderThread.NativeThreadRef.NativeID
-		for _, cand := range s.activeByNative {
-			if cand.nativeThreadID == nativeThreadID && !cand.settled.Load() {
-				turn = cand
-				break
-			}
-		}
+		turn = s.activeTurnForThreadLocked(input.ProviderThread.NativeThreadRef.NativeID, false)
 	}
 	var nativeThreadID, nativeTurnID string
 	var settled bool
 	if turn != nil {
-		nativeThreadID = turn.nativeThreadID
-		nativeTurnID = turn.nativeTurnID
-		settled = turn.settled.Load()
+		nativeThreadID, nativeTurnID, settled = turn.nativeThreadID, turn.nativeTurnID, turn.settled.Load()
 	}
 	s.mu.Unlock()
 
@@ -766,19 +660,11 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 		return wrapRPCError(err)
 	}
 
-	runID := input.RunID
 	messageID := input.Message.MessageID
-	ptID := input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventSteerUpdated,
-		MessageID:        &messageID,
-		ThreadID:         input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		SteerStatus:      "completed",
-	})
+	ev := turn.scope.Event(provider.EventSteerUpdated)
+	ev.MessageID = &messageID
+	ev.SteerStatus = "completed"
+	s.emit(ev)
 	return nil
 }
 
@@ -791,27 +677,14 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 	}
 	if turn != nil {
 		parentThreadID = turn.nativeThreadID
-	}
-	if turn == nil && input.ProviderThread.NativeThreadRef != nil {
-		nativeThreadID := input.ProviderThread.NativeThreadRef.NativeID
-		turn = s.pendingByThread[nativeThreadID]
-		if turn == nil {
-			for _, cand := range s.activeByNative {
-				if cand.nativeThreadID == nativeThreadID && !cand.settled.Load() {
-					turn = cand
-					break
-				}
-			}
-		}
+	} else if parentThreadID != "" {
+		turn = s.activeTurnForThreadLocked(parentThreadID, true)
 	}
 	s.mu.Unlock()
 
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.adapter.cfg.InterruptTimeout)
-		defer cancel()
-	}
-	return errors.Join(s.interruptTurn(ctx, turn), s.interruptAgents(ctx, parentThreadID))
+	interruptCtx, cancel := provider.WithDefaultTimeout(ctx, s.adapter.cfg.InterruptTimeout)
+	defer cancel()
+	return errors.Join(s.interruptTurn(interruptCtx, turn), s.interruptAgents(interruptCtx, parentThreadID))
 }
 
 func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) error {
@@ -820,7 +693,7 @@ func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) erro
 	}
 	turn.interruptReq.Store(true)
 
-	// Critical V2 rule: gate early Stop on provider's turn/started signal.
+	// Gate early Stop on provider's turn/started signal.
 	select {
 	case <-turn.turnStartedCh:
 	case <-s.client.Done():
@@ -830,14 +703,11 @@ func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) erro
 	}
 
 	s.mu.Lock()
-	nativeThreadID := turn.nativeThreadID
-	nativeTurnID := turn.nativeTurnID
-	settled := turn.settled.Load()
+	nativeThreadID, nativeTurnID, settled := turn.nativeThreadID, turn.nativeTurnID, turn.settled.Load()
 	s.mu.Unlock()
 	if settled || nativeTurnID == "" {
 		return nil
 	}
-
 	return s.requestInterrupt(ctx, nativeThreadID, nativeTurnID)
 }
 
@@ -865,7 +735,6 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 			Message: fmt.Sprintf("no pending Codex runtime request %s", input.RequestID),
 		}
 	}
-
 	select {
 	case pending.decisionCh <- input:
 		return nil
@@ -875,14 +744,10 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 }
 
 func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
-	if input.ProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID) == "" {
-		return provider.ThreadSnapshot{}, &provider.AdapterError{
-			Driver:  domain.DriverCodex,
-			Class:   domain.FailureClassValidationError,
-			Message: "cannot roll back Codex thread without nativeThreadRef",
-		}
+	nativeThreadID, err := provider.ValidateNativeThreadID(domain.DriverCodex, input.ProviderThread, "cannot roll back Codex thread without nativeThreadRef", false)
+	if err != nil {
+		return provider.ThreadSnapshot{}, err
 	}
-	nativeThreadID := strings.TrimSpace(input.ProviderThread.NativeThreadRef.NativeID)
 
 	var turnsToRemove []domain.ProviderTurn
 	var headRef *domain.ProviderRef
@@ -920,59 +785,17 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{ProviderThread: pt}, nil
 	}
 
-	resume := ThreadResumeParams{ThreadID: nativeThreadID, Config: toolConfig(input.Tools)}
-	if err := s.client.Request(ctx, "thread/resume", resume, &ThreadResumeResult{}); err != nil {
+	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{
+		ThreadID: nativeThreadID,
+		Config:   toolConfig(input.Tools),
+	}, &ThreadResumeResult{}); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(nativeThreadID, input.Tools)
 
-	// Prefer thread/rollback with numTurns; if app-server only implements thread/revert
-	// (Codex 0.156+ paginated history), fall back automatically to thread/revert.
-	var res ThreadRevertResult
-	err := s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
-		ThreadID: nativeThreadID,
-		NumTurns: numTurns,
-	}, &res)
+	res, err := s.rollbackOrRevert(ctx, nativeThreadID, turnsToRemove)
 	if err != nil {
-		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.rejectsMethod("thread/rollback") {
-			beforeTurnID := ""
-			for _, t := range turnsToRemove {
-				if t.NativeTurnRef != nil && t.NativeTurnRef.NativeID != "" {
-					beforeTurnID = t.NativeTurnRef.NativeID
-					break
-				}
-			}
-			if beforeTurnID == "" {
-				var listRes ThreadTurnsListResult
-				if listErr := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
-					ThreadID:      nativeThreadID,
-					Limit:         numTurns,
-					SortDirection: "desc",
-					ItemsView:     "summary",
-				}, &listRes); listErr != nil {
-					return provider.ThreadSnapshot{}, wrapRPCError(listErr)
-				}
-				if len(listRes.Data) > 0 {
-					beforeTurnID = listRes.Data[len(listRes.Data)-1].ID
-				}
-			}
-			if beforeTurnID == "" {
-				return provider.ThreadSnapshot{}, &provider.AdapterError{
-					Driver:  domain.DriverCodex,
-					Class:   domain.FailureClassProviderError,
-					Message: "could not determine native turn ID for thread/revert",
-				}
-			}
-			if err = s.client.Request(ctx, "thread/revert", ThreadRevertParams{
-				ThreadID:     nativeThreadID,
-				BeforeTurnID: beforeTurnID,
-			}, &res); err != nil {
-				return provider.ThreadSnapshot{}, wrapRPCError(err)
-			}
-		} else {
-			return provider.ThreadSnapshot{}, wrapRPCError(err)
-		}
+		return provider.ThreadSnapshot{}, err
 	}
 
 	pt := input.ProviderThread
@@ -986,24 +809,66 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	pt.NativeConversationHeadRef = headRef
 	pt.Status = domain.ProviderThreadIdle
 	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{
-		ProviderThread: pt,
-		RawPayload:     res.Thread,
-	}, nil
+	return provider.ThreadSnapshot{ProviderThread: pt, RawPayload: res.Thread}, nil
+}
+
+func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, turnsToRemove []domain.ProviderTurn) (ThreadRevertResult, error) {
+	var res ThreadRevertResult
+	err := s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
+		ThreadID: nativeThreadID,
+		NumTurns: len(turnsToRemove),
+	}, &res)
+	if err == nil {
+		return res, nil
+	}
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || !rpcErr.rejectsMethod("thread/rollback") {
+		return res, wrapRPCError(err)
+	}
+
+	beforeTurnID := ""
+	for _, t := range turnsToRemove {
+		if t.NativeTurnRef != nil && t.NativeTurnRef.NativeID != "" {
+			beforeTurnID = t.NativeTurnRef.NativeID
+			break
+		}
+	}
+	if beforeTurnID == "" {
+		var listRes ThreadTurnsListResult
+		if listErr := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
+			ThreadID:      nativeThreadID,
+			Limit:         len(turnsToRemove),
+			SortDirection: "desc",
+			ItemsView:     "summary",
+		}, &listRes); listErr != nil {
+			return res, wrapRPCError(listErr)
+		}
+		if len(listRes.Data) > 0 {
+			beforeTurnID = listRes.Data[len(listRes.Data)-1].ID
+		}
+	}
+	if beforeTurnID == "" {
+		return res, &provider.AdapterError{
+			Driver:  domain.DriverCodex,
+			Class:   domain.FailureClassProviderError,
+			Message: "could not determine native turn ID for thread/revert",
+		}
+	}
+	if err := s.client.Request(ctx, "thread/revert", ThreadRevertParams{
+		ThreadID:     nativeThreadID,
+		BeforeTurnID: beforeTurnID,
+	}, &res); err != nil {
+		return res, wrapRPCError(err)
+	}
+	return res, nil
 }
 
 func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
-	if input.SourceProviderThread.NativeThreadRef == nil || strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID) == "" {
-		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverCodex,
-			Class:   domain.FailureClassValidationError,
-			Message: "cannot fork Codex thread without nativeThreadRef",
-		}
+	nativeID, err := provider.ValidateNativeThreadID(domain.DriverCodex, input.SourceProviderThread, "cannot fork Codex thread without nativeThreadRef", false)
+	if err != nil {
+		return domain.ProviderThread{}, err
 	}
-	params := ThreadForkParams{
-		ThreadID: strings.TrimSpace(input.SourceProviderThread.NativeThreadRef.NativeID),
-		Config:   toolConfig(input.Tools),
-	}
+	params := ThreadForkParams{ThreadID: nativeID, Config: toolConfig(input.Tools)}
 	if input.ProviderTurnID != nil {
 		for _, t := range input.SourceProviderTurns {
 			if t.ID == *input.ProviderTurnID && t.NativeTurnRef != nil && t.NativeTurnRef.NativeID != "" {
@@ -1017,9 +882,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		approval, sandbox, _ := CodexPolicyParams(*input.RuntimePolicy)
-		params.ApprovalPolicy = approval
-		params.Sandbox = sandbox
+		params.ApprovalPolicy, params.Sandbox, _ = CodexPolicyParams(*input.RuntimePolicy)
 	}
 
 	var res ThreadForkResult
@@ -1028,52 +891,27 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	s.rememberToolThread(res.Thread.ID, input.Tools)
 
-	now := time.Now().UTC()
-	targetThreadID := input.TargetThreadID
-	return domain.ProviderThread{
-		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverCodex,
-		ProviderInstanceID: s.adapter.cfg.InstanceID,
-		ProviderSessionID:  &s.sessionID,
-		AppThreadID:        &targetThreadID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: res.Thread.ID,
-			Strength: domain.NativeRefStrong,
-		},
-		Status: domain.ProviderThreadIdle,
-		ForkedFrom: &domain.ProviderThreadForkOrigin{
-			ProviderThreadID: input.SourceProviderThread.ID,
-			ProviderTurnID:   input.ProviderTurnID,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}, nil
+	return s.newProviderThread(input.TargetThreadID, res.Thread.ID, &domain.ProviderThreadForkOrigin{
+		ProviderThreadID: input.SourceProviderThread.ID,
+		ProviderTurnID:   input.ProviderTurnID,
+	}), nil
 }
 
 func (s *Session) ReadThreadSnapshot(ctx context.Context, providerThread domain.ProviderThread) (provider.ThreadSnapshot, error) {
-	if providerThread.NativeThreadRef == nil || strings.TrimSpace(providerThread.NativeThreadRef.NativeID) == "" {
-		return provider.ThreadSnapshot{}, &provider.AdapterError{
-			Driver:  domain.DriverCodex,
-			Class:   domain.FailureClassValidationError,
-			Message: "cannot read Codex thread snapshot without nativeThreadRef",
-		}
+	nativeID, err := provider.ValidateNativeThreadID(domain.DriverCodex, providerThread, "cannot read Codex thread snapshot without nativeThreadRef", false)
+	if err != nil {
+		return provider.ThreadSnapshot{}, err
 	}
-	var res struct {
-		Thread ThreadInfo `json:"thread"`
-	}
+	var res ThreadStartResult
 	if err := s.client.Request(ctx, "thread/read", map[string]any{
-		"threadId":     providerThread.NativeThreadRef.NativeID,
+		"threadId":     nativeID,
 		"includeTurns": false,
 	}, &res); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
 	pt := providerThread
 	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{
-		ProviderThread: pt,
-		RawPayload:     res.Thread,
-	}, nil
+	return provider.ThreadSnapshot{ProviderThread: pt, RawPayload: res.Thread}, nil
 }
 
 func (s *Session) Close(_ context.Context) error {
@@ -1086,7 +924,7 @@ func (s *Session) Close(_ context.Context) error {
 
 		s.emitter.Stop()
 		s.coalescer.Close()
-		s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
+		s.cancelPendingRequests(domain.RuntimeRequestCancelled, nil)
 
 		if s.clientCancel != nil {
 			s.clientCancel()
@@ -1099,22 +937,20 @@ func (s *Session) Close(_ context.Context) error {
 		s.settleAllOnExit(nil, true)
 		s.emitSessionExited(nil)
 		s.settleMu.Unlock()
-		s.closeEvents()
+		s.emitter.Close()
 	})
 	return nil
 }
 
-// --- JSON-RPC Notification & Server Request Handlers ---
-
 func (s *Session) registerHandlers(c *Client) {
 	c.HandleServerNotification("turn/started", s.onTurnStarted)
 	c.HandleServerNotification("turn/completed", s.onTurnCompleted)
-	c.HandleServerNotification("item/started", s.onItemStarted)
-	c.HandleServerNotification("item/completed", s.onItemCompleted)
-	c.HandleServerNotification("item/agentMessage/delta", s.onAgentMessageDelta)
-	c.HandleServerNotification("item/reasoning/textDelta", s.onReasoningDelta)
-	c.HandleServerNotification("item/reasoning/summaryTextDelta", s.onReasoningDelta)
-	c.HandleServerNotification("item/plan/delta", s.onPlanDelta)
+	c.HandleServerNotification("item/started", s.onItem(false))
+	c.HandleServerNotification("item/completed", s.onItem(true))
+	c.HandleServerNotification("item/agentMessage/delta", s.onTextDelta(domain.TurnItemAssistantMessage, "text"))
+	c.HandleServerNotification("item/reasoning/textDelta", s.onTextDelta(domain.TurnItemReasoning, "reasoning"))
+	c.HandleServerNotification("item/reasoning/summaryTextDelta", s.onTextDelta(domain.TurnItemReasoning, "reasoning"))
+	c.HandleServerNotification("item/plan/delta", s.onTextDelta(domain.TurnItemProposedPlan, "plan"))
 	c.HandleServerNotification("item/commandExecution/outputDelta", s.onOutputDelta(domain.TurnItemCommandExecution))
 	c.HandleServerNotification("item/fileChange/outputDelta", s.onOutputDelta(domain.TurnItemFileChange))
 	c.HandleServerNotification("turn/plan/updated", s.onTurnPlanUpdated)
@@ -1148,36 +984,24 @@ func (s *Session) findActiveTurn(threadID, nativeTurnID string) *activeTurnState
 			}
 			return t
 		}
-		for _, t := range s.activeByNative {
-			if t.nativeThreadID == threadID && !t.settled.Load() {
-				return t
-			}
-		}
+		return s.activeTurnForThreadLocked(threadID, false)
 	}
 	return nil
 }
 
 func (s *Session) onTurnStarted(params json.RawMessage) {
 	var n TurnStartedNotification
-	if err := json.Unmarshal(params, &n); err != nil {
+	if json.Unmarshal(params, &n) != nil || s.startAgentTurn(n.ThreadID, n.Turn.ID) {
 		return
 	}
-	if s.startAgentTurn(n.ThreadID, n.Turn.ID) {
-		return
+	if turn := s.findActiveTurn(n.ThreadID, n.Turn.ID); turn != nil {
+		s.markTurnStarted(turn, n.Turn.ID)
 	}
-	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.Turn.ID)
 }
 
 func (s *Session) onTurnCompleted(params json.RawMessage) {
 	var n TurnCompletedNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
-	}
-	if s.endAgentTurn(n.ThreadID, n.Turn) {
+	if json.Unmarshal(params, &n) != nil || s.endAgentTurn(n.ThreadID, n.Turn) {
 		return
 	}
 	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
@@ -1196,8 +1020,7 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 	nativeTurnID := turn.nativeTurnID
 	delete(s.activeByNative, nativeTurnID)
 	delete(s.pendingByThread, turn.nativeThreadID)
-	snap := s.rateLimitSnap
-	latestErr := turn.latestError
+	snap, latestErr := s.rateLimitSnap, turn.latestError
 	if len(s.activeByNative) == 0 && len(s.pendingByThread) == 0 {
 		s.providerSess.Status = domain.ProviderSessionReady
 		s.providerSess.UpdatedAt = time.Now().UTC()
@@ -1211,24 +1034,17 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 	s.mu.Unlock()
 
 	now := time.Now().UTC()
-	var termStatus domain.RunStatus
-	var turnStatus domain.ProviderTurnStatus
-	var toolStatus domain.TurnItemStatus
+	termStatus := domain.RunStatusCompleted
+	turnStatus := domain.ProviderTurnCompleted
+	toolStatus := domain.TurnItemStatusCompleted
 	var domFailure *domain.ProviderFailure
 
-	switch n.Turn.Status {
-	case "interrupted":
-		termStatus = domain.RunStatusInterrupted
-		turnStatus = domain.ProviderTurnInterrupted
-		toolStatus = domain.TurnItemStatusInterrupted
-	case "failed":
-		termStatus = domain.RunStatusFailed
-		turnStatus = domain.ProviderTurnFailed
-		toolStatus = domain.TurnItemStatusFailed
-		errPayload := n.Turn.Error
-		if errPayload == nil {
-			errPayload = latestErr
-		}
+	switch {
+	case n.Turn.Status == "interrupted" || (n.Turn.Status != "failed" && turn.interruptReq.Load()):
+		termStatus, turnStatus, toolStatus = domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted
+	case n.Turn.Status == "failed":
+		termStatus, turnStatus, toolStatus = domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed
+		errPayload := cmp.Or(n.Turn.Error, latestErr)
 		classified := ClassifyTurnError(errPayload, now, snap)
 		retryable := classified.Retryable
 		domFailure = &domain.ProviderFailure{
@@ -1238,56 +1054,20 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 			Retryable: &retryable,
 			ResetAt:   classified.ResetAt,
 		}
-	default:
-		if turn.interruptReq.Load() {
-			termStatus = domain.RunStatusInterrupted
-			turnStatus = domain.ProviderTurnInterrupted
-			toolStatus = domain.TurnItemStatusInterrupted
-		} else {
-			termStatus = domain.RunStatusCompleted
-			turnStatus = domain.ProviderTurnCompleted
-			toolStatus = domain.TurnItemStatusCompleted
-		}
 	}
 
 	s.settleOpenItems(turn, toolStatus)
-	s.cancelPendingRequestsForTurn(turn.providerTurnID, domain.RuntimeRequestCancelled)
-
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	attemptID := turn.input.AttemptID
-	var nativeTurnRef *domain.ProviderRef
-	if nativeTurnID != "" {
-		nativeTurnRef = &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: nativeTurnID,
-			Strength: domain.NativeRefStrong,
-		}
-	}
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventTurnTerminal,
-		ThreadID:          turn.input.ThreadID,
-		RunID:             &runID,
-		ProviderThreadID:  &ptID,
-		ProviderTurnID:    &turnID,
-		RunOrdinal:        turn.input.RunOrdinal,
-		TerminalStatus:    termStatus,
-		Failure:           domFailure,
-		ThreadDisposition: provider.ThreadDispositionReusable,
-		ProviderTurn: &domain.ProviderTurn{
-			ID:               turnID,
-			ProviderThreadID: ptID,
-			NodeID:           turn.input.RootNodeID,
-			RunAttemptID:     &attemptID,
-			NativeTurnRef:    nativeTurnRef,
-			NativeThreadRef:  turn.input.ProviderThread.NativeThreadRef,
-			Ordinal:          turn.input.ProviderTurnOrdinal,
-			Status:           turnStatus,
-			StartedAt:        &turn.startedAt,
-			CompletedAt:      &now,
-		},
+	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
+		return pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turn.providerTurnID && s.askerLocked(pr.agentID) == nil
 	})
+
+	ev := turn.scope.Event(provider.EventTurnTerminal)
+	ev.RunOrdinal = turn.input.RunOrdinal
+	ev.TerminalStatus = termStatus
+	ev.Failure = domFailure
+	ev.ThreadDisposition = provider.ThreadDispositionReusable
+	ev.ProviderTurn = turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
+	s.emit(ev)
 }
 
 func (s *Session) getOrCreateItem(turn *activeTurnState, nativeID string, itemType domain.TurnItemType) *activeItemState {
@@ -1315,36 +1095,19 @@ func (s *Session) getOrCreateItem(turn *activeTurnState, nativeID string, itemTy
 	return st
 }
 
-func (s *Session) onItemStarted(params json.RawMessage) {
-	var n ItemNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
+func (s *Session) onItem(completed bool) ServerNotificationHandler {
+	return func(params json.RawMessage) {
+		var n ItemNotification
+		if json.Unmarshal(params, &n) != nil || s.handleAgentItem(n, completed) {
+			return
+		}
+		turn := s.findActiveTurn(n.ThreadID, n.TurnID)
+		if turn == nil {
+			return
+		}
+		s.markTurnStarted(turn, n.TurnID)
+		s.projectItem(turn, n.Item, completed)
 	}
-	if s.handleAgentItem(n, false) {
-		return
-	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.TurnID)
-	s.projectItem(turn, n.Item, false)
-}
-
-func (s *Session) onItemCompleted(params json.RawMessage) {
-	var n ItemNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
-	}
-	if s.handleAgentItem(n, true) {
-		return
-	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.TurnID)
-	s.projectItem(turn, n.Item, true)
 }
 
 func classifyCommand(actions []CommandAction) (itemType domain.TurnItemType, fileName, pattern string) {
@@ -1371,11 +1134,27 @@ func classifyCommand(actions []CommandAction) (itemType domain.TurnItemType, fil
 	}
 }
 
+func (s *Session) emitTurnItem(turn *activeTurnState, st activeItemState, status domain.TurnItemStatus, now time.Time, completedAt *time.Time, fill func(*domain.TurnItem)) {
+	nodeID := st.nodeID
+	startedAt := st.startedAt
+	ti := turn.scope.TurnItem(st.itemID, st.itemType, &nodeID, st.ordinal, status, now)
+	ti.NativeItemRef = turn.scope.StrongRef(st.nativeID)
+	ti.StartedAt = &startedAt
+	ti.CompletedAt = completedAt
+	if fill != nil {
+		fill(&ti)
+	}
+	ev := turn.scope.Event(provider.EventTurnItemUpdated)
+	ev.TurnItem = &ti
+	s.emit(ev)
+}
+
 func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed bool) {
 	now := time.Now().UTC()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
+	var completedAt *time.Time
+	if completed {
+		completedAt = &now
+	}
 
 	switch item.Type {
 	case "agentMessage":
@@ -1409,23 +1188,18 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			st.settled = true
 			s.mu.Unlock()
 			s.coalescer.Complete(turn.providerTurnID.String(), item.ID, "plan", item.Text, false)
-			planID := domain.NewPlanID()
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventPlanUpdated,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				Plan: &domain.PlanArtifact{
-					ID:       planID,
-					ThreadID: turn.input.ThreadID,
-					RunID:    &runID,
-					NodeID:   st.nodeID,
-					Kind:     domain.PlanKindProposedPlan,
-					Status:   domain.PlanStatusActive,
-					Markdown: item.Text,
-				},
-			})
+			runID := turn.input.RunID
+			ev := turn.scope.Event(provider.EventPlanUpdated)
+			ev.Plan = &domain.PlanArtifact{
+				ID:       domain.NewPlanID(),
+				ThreadID: turn.input.ThreadID,
+				RunID:    &runID,
+				NodeID:   st.nodeID,
+				Kind:     domain.PlanKindProposedPlan,
+				Status:   domain.PlanStatusActive,
+				Markdown: item.Text,
+			}
+			s.emit(ev)
 		}
 
 	case "commandExecution":
@@ -1434,48 +1208,17 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		st.command = item.Command
 		st.toolName = "command"
 		st.itemType, st.fileName, st.pattern = classifyCommand(item.CommandActions)
-		if completed {
-			st.settled = true
-		}
+		st.settled = st.settled || completed
 		stCopy := *st
 		s.mu.Unlock()
 
-		status := mapCodexItemStatus(item.Status, completed)
-		var completedAt *time.Time
-		if completed {
-			completedAt = &now
-		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               stCopy.itemID,
-				Type:             stCopy.itemType,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &stCopy.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: item.ID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     stCopy.ordinal,
-				Status:      status,
-				ToolName:    "command",
-				Command:     item.Command,
-				FileName:    stCopy.fileName,
-				Pattern:     stCopy.pattern,
-				Output:      item.AggregatedOutput,
-				ExitCode:    item.ExitCode,
-				StartedAt:   &stCopy.startedAt,
-				CompletedAt: completedAt,
-				UpdatedAt:   now,
-			},
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = "command"
+			ti.Command = item.Command
+			ti.FileName = stCopy.fileName
+			ti.Pattern = stCopy.pattern
+			ti.Output = item.AggregatedOutput
+			ti.ExitCode = item.ExitCode
 		})
 
 	case "fileChange":
@@ -1488,63 +1231,27 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			}
 			turn.fileChangeKinds[item.ID] = kinds
 		}
-		if completed {
-			st.settled = true
-		}
+		st.settled = st.settled || completed
 		stCopy := *st
 		s.mu.Unlock()
 
 		changes := make([]domain.FileChangeDetail, 0, len(item.Changes))
 		for _, ch := range item.Changes {
-			detail := domain.FileChangeDetail{
-				Operation: ch.Kind.Type,
-				Path:      ch.Path,
-			}
+			detail := domain.FileChangeDetail{Operation: ch.Kind.Type, Path: ch.Path}
 			if ch.Kind.Type == "update" && ch.Kind.MovePath != "" {
-				detail.OldPath = ch.Path
-				detail.Path = ch.Kind.MovePath
+				detail.OldPath, detail.Path = ch.Path, ch.Kind.MovePath
 			}
 			changes = append(changes, detail)
 		}
-		diffStr := FormatMultiFilePatch(item.Changes)
 		fileName := ""
 		if len(changes) > 0 {
 			fileName = changes[0].Path
 		}
-		status := mapCodexItemStatus(item.Status, completed)
-		var completedAt *time.Time
-		if completed {
-			completedAt = &now
-		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               stCopy.itemID,
-				Type:             domain.TurnItemFileChange,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &stCopy.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: item.ID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     stCopy.ordinal,
-				Status:      status,
-				ToolName:    "fileChange",
-				FileName:    fileName,
-				DiffStr:     diffStr,
-				FileChanges: changes,
-				StartedAt:   &stCopy.startedAt,
-				CompletedAt: completedAt,
-				UpdatedAt:   now,
-			},
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = "fileChange"
+			ti.FileName = fileName
+			ti.DiffStr = FormatMultiFilePatch(item.Changes)
+			ti.FileChanges = changes
 		})
 
 	case "mcpToolCall", "dynamicToolCall":
@@ -1560,132 +1267,66 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			_ = json.Unmarshal(item.Arguments, &args)
 		}
 		output := ""
-		if item.Error != nil && item.Error.Message != "" {
+		switch {
+		case item.Error != nil && item.Error.Message != "":
 			output = item.Error.Message
-		} else if len(item.Result) > 0 {
+		case len(item.Result) > 0:
 			output = string(item.Result)
-		} else if len(item.ContentItems) > 0 {
+		case len(item.ContentItems) > 0:
 			output = string(item.ContentItems)
 		}
 
 		s.mu.Lock()
-		st.toolName = toolName
-		st.input = args
-		if completed {
-			st.settled = true
-		}
+		st.toolName, st.input = toolName, args
+		st.settled = st.settled || completed
 		stCopy := *st
 		s.mu.Unlock()
 
-		status := mapCodexItemStatus(item.Status, completed)
-		var completedAt *time.Time
-		if completed {
-			completedAt = &now
-		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               stCopy.itemID,
-				Type:             domain.TurnItemDynamicTool,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &stCopy.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: item.ID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     stCopy.ordinal,
-				Status:      status,
-				ToolName:    toolName,
-				Input:       args,
-				Output:      output,
-				StartedAt:   &stCopy.startedAt,
-				CompletedAt: completedAt,
-				UpdatedAt:   now,
-			},
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = toolName
+			ti.Input = args
+			ti.Output = output
 		})
 	}
 }
 
-func (s *Session) onAgentMessageDelta(params json.RawMessage) {
-	var n TextDeltaNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
-	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.TurnID)
-	s.getOrCreateItem(turn, n.ItemID, domain.TurnItemAssistantMessage)
-	s.coalescer.Append(turn.providerTurnID.String(), n.ItemID, "text", n.Delta)
-}
-
-func (s *Session) onReasoningDelta(params json.RawMessage) {
-	var n TextDeltaNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
-	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.TurnID)
-	s.getOrCreateItem(turn, n.ItemID, domain.TurnItemReasoning)
-	s.coalescer.Append(turn.providerTurnID.String(), n.ItemID, "reasoning", n.Delta)
-}
-
-func (s *Session) onPlanDelta(params json.RawMessage) {
-	var n TextDeltaNotification
-	if err := json.Unmarshal(params, &n); err != nil {
-		return
-	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	s.markTurnStarted(turn, n.TurnID)
-	s.getOrCreateItem(turn, n.ItemID, domain.TurnItemProposedPlan)
-	s.coalescer.Append(turn.providerTurnID.String(), n.ItemID, "plan", n.Delta)
-}
-
-func (s *Session) onOutputDelta(itemType domain.TurnItemType) ServerNotificationHandler {
+func (s *Session) onTextDelta(itemType domain.TurnItemType, kind string) ServerNotificationHandler {
 	return func(params json.RawMessage) {
 		var n TextDeltaNotification
-		if err := json.Unmarshal(params, &n); err != nil {
+		if json.Unmarshal(params, &n) != nil {
 			return
 		}
 		turn := s.findActiveTurn(n.ThreadID, n.TurnID)
 		if turn == nil {
 			return
 		}
-		st := s.getOrCreateItem(turn, n.ItemID, itemType)
-		runID := turn.input.RunID
-		ptID := turn.input.ProviderThread.ID
-		turnID := turn.providerTurnID
-		itemID := st.itemID
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventCommandOutputDelta,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			ItemID:           &itemID,
-			Delta:            n.Delta,
-		})
+		s.markTurnStarted(turn, n.TurnID)
+		s.getOrCreateItem(turn, n.ItemID, itemType)
+		s.coalescer.Append(turn.providerTurnID.String(), n.ItemID, kind, n.Delta)
+	}
+}
+
+func (s *Session) onOutputDelta(itemType domain.TurnItemType) ServerNotificationHandler {
+	return func(params json.RawMessage) {
+		var n TextDeltaNotification
+		if json.Unmarshal(params, &n) != nil {
+			return
+		}
+		turn := s.findActiveTurn(n.ThreadID, n.TurnID)
+		if turn == nil {
+			return
+		}
+		itemID := s.getOrCreateItem(turn, n.ItemID, itemType).itemID
+		ev := turn.scope.Event(provider.EventCommandOutputDelta)
+		ev.ItemID = &itemID
+		ev.Delta = n.Delta
+		s.emit(ev)
 	}
 }
 
 func (s *Session) onTurnPlanUpdated(params json.RawMessage) {
 	var n TurnPlanUpdatedNotification
-	if err := json.Unmarshal(params, &n); err != nil {
+	if json.Unmarshal(params, &n) != nil {
 		return
 	}
 	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
@@ -1701,107 +1342,71 @@ func (s *Session) onTurnPlanUpdated(params json.RawMessage) {
 		case "completed":
 			st = "completed"
 		}
-		text := strings.TrimSpace(step.Step)
-		if text == "" {
-			text = fmt.Sprintf("Step %d", i+1)
-		}
-		steps = append(steps, domain.PlanStep{
-			ID:     fmt.Sprintf("step-%d", i+1),
-			Text:   text,
-			Status: st,
-		})
+		text := cmp.Or(strings.TrimSpace(step.Step), fmt.Sprintf("Step %d", i+1))
+		steps = append(steps, domain.PlanStep{ID: fmt.Sprintf("step-%d", i+1), Text: text, Status: st})
 	}
 
 	now := time.Now().UTC()
 	st := s.getOrCreateItem(turn, "turn-plan:"+n.TurnID, domain.TurnItemTodoList)
 	planID := domain.NewPlanID()
 	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
 
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventPlanUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		Plan: &domain.PlanArtifact{
-			ID:          planID,
-			ThreadID:    turn.input.ThreadID,
-			RunID:       &runID,
-			NodeID:      st.nodeID,
-			Kind:        domain.PlanKindTodoList,
-			Status:      domain.PlanStatusActive,
-			Steps:       steps,
-			Explanation: n.Explanation,
-		},
-	})
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem: &domain.TurnItem{
-			ID:               st.itemID,
-			Type:             domain.TurnItemTodoList,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			NodeID:           &st.nodeID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			Ordinal:          st.ordinal,
-			Status:           domain.TurnItemStatusCompleted,
-			PlanID:           &planID,
-			Steps:            steps,
-			Explanation:      n.Explanation,
-			StartedAt:        &st.startedAt,
-			CompletedAt:      &now,
-			UpdatedAt:        now,
-		},
-	})
+	evPlan := turn.scope.Event(provider.EventPlanUpdated)
+	evPlan.Plan = &domain.PlanArtifact{
+		ID:          planID,
+		ThreadID:    turn.input.ThreadID,
+		RunID:       &runID,
+		NodeID:      st.nodeID,
+		Kind:        domain.PlanKindTodoList,
+		Status:      domain.PlanStatusActive,
+		Steps:       steps,
+		Explanation: n.Explanation,
+	}
+	s.emit(evPlan)
+
+	nodeID := st.nodeID
+	startedAt := st.startedAt
+	ti := turn.scope.TurnItem(st.itemID, domain.TurnItemTodoList, &nodeID, st.ordinal, domain.TurnItemStatusCompleted, now)
+	ti.PlanID = &planID
+	ti.Steps = steps
+	ti.Explanation = n.Explanation
+	ti.StartedAt = &startedAt
+	ti.CompletedAt = &now
+	evItem := turn.scope.Event(provider.EventTurnItemUpdated)
+	evItem.TurnItem = &ti
+	s.emit(evItem)
 }
 
 func (s *Session) onTokenUsageUpdated(params json.RawMessage) {
 	var n ThreadTokenUsageUpdatedNotification
-	if err := json.Unmarshal(params, &n); err != nil {
+	if json.Unmarshal(params, &n) != nil {
 		return
 	}
 	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
 	if turn == nil {
 		return
 	}
-	now := time.Now().UTC()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-
 	var maxTok *int
 	if n.TokenUsage.ModelContextWindow != nil {
 		v := int(*n.TokenUsage.ModelContextWindow)
 		maxTok = &v
 	}
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTokenUsageUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TokenUsage: &domain.TokenUsage{
-			UsedTokens:            max(0, int(n.TokenUsage.Last.TotalTokens)),
-			MaxTokens:             maxTok,
-			InputTokens:           max(0, int(n.TokenUsage.Last.InputTokens)),
-			CachedInputTokens:     max(0, int(n.TokenUsage.Last.CachedInputTokens)),
-			OutputTokens:          max(0, int(n.TokenUsage.Last.OutputTokens)),
-			ReasoningOutputTokens: max(0, int(n.TokenUsage.Last.ReasoningOutputTokens)),
-			UpdatedAt:             now,
-		},
-	})
+	ev := turn.scope.Event(provider.EventTokenUsageUpdated)
+	ev.TokenUsage = &domain.TokenUsage{
+		UsedTokens:            max(0, int(n.TokenUsage.Last.TotalTokens)),
+		MaxTokens:             maxTok,
+		InputTokens:           max(0, int(n.TokenUsage.Last.InputTokens)),
+		CachedInputTokens:     max(0, int(n.TokenUsage.Last.CachedInputTokens)),
+		OutputTokens:          max(0, int(n.TokenUsage.Last.OutputTokens)),
+		ReasoningOutputTokens: max(0, int(n.TokenUsage.Last.ReasoningOutputTokens)),
+		UpdatedAt:             time.Now().UTC(),
+	}
+	s.emit(ev)
 }
 
 func (s *Session) onRateLimitsUpdated(params json.RawMessage) {
 	var n AccountRateLimitsUpdatedNotification
-	if err := json.Unmarshal(params, &n); err != nil {
+	if json.Unmarshal(params, &n) != nil {
 		return
 	}
 	s.mu.Lock()
@@ -1811,14 +1416,10 @@ func (s *Session) onRateLimitsUpdated(params json.RawMessage) {
 
 func (s *Session) onErrorNotification(params json.RawMessage) {
 	var n ErrorNotification
-	if err := json.Unmarshal(params, &n); err != nil {
+	if json.Unmarshal(params, &n) != nil || n.WillRetry {
 		return
 	}
-	turn := s.findActiveTurn(n.ThreadID, n.TurnID)
-	if turn == nil {
-		return
-	}
-	if !n.WillRetry {
+	if turn := s.findActiveTurn(n.ThreadID, n.TurnID); turn != nil {
 		s.mu.Lock()
 		cp := n.Error
 		turn.latestError = &cp
@@ -1829,22 +1430,21 @@ func (s *Session) onErrorNotification(params json.RawMessage) {
 func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	s.mu.Lock()
 	turn := s.activeByAppID[domain.ProviderTurnID(upd.TurnID)]
-	var st *activeItemState
+	var st activeItemState
+	var hasSt bool
 	if turn != nil {
-		st = turn.itemsByNative[upd.ItemID]
+		if item, ok := turn.itemsByNative[upd.ItemID]; ok {
+			st, hasSt = *item, true
+		}
 	}
 	s.mu.Unlock()
-	if turn == nil || st == nil {
+	if turn == nil || !hasSt {
 		return
 	}
 
 	now := time.Now().UTC()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-	itemID := st.itemID
-	var completedAt *time.Time
 	status := domain.TurnItemStatusRunning
+	var completedAt *time.Time
 	if upd.Completed {
 		status = domain.TurnItemStatusCompleted
 		completedAt = &now
@@ -1853,146 +1453,49 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	switch upd.Kind {
 	case "reasoning":
 		if upd.Delta != "" {
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventReasoningDelta,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				ItemID:           &itemID,
-				Delta:            upd.Delta,
-			})
+			ev := turn.scope.Event(provider.EventReasoningDelta)
+			itemID := st.itemID
+			ev.ItemID = &itemID
+			ev.Delta = upd.Delta
+			s.emit(ev)
 		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               itemID,
-				Type:             domain.TurnItemReasoning,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: upd.ItemID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     st.ordinal,
-				Status:      status,
-				Text:        upd.Text,
-				Streaming:   !upd.Completed,
-				StartedAt:   &st.startedAt,
-				CompletedAt: completedAt,
-				UpdatedAt:   now,
-			},
+		st.itemType = domain.TurnItemReasoning
+		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
+			ti.Text = upd.Text
+			ti.Streaming = !upd.Completed
 		})
 
 	case "plan":
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               itemID,
-				Type:             domain.TurnItemProposedPlan,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: upd.ItemID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     st.ordinal,
-				Status:      status,
-				Markdown:    upd.Text,
-				Streaming:   !upd.Completed,
-				StartedAt:   &st.startedAt,
-				CompletedAt: completedAt,
-				UpdatedAt:   now,
-			},
+		st.itemType = domain.TurnItemProposedPlan
+		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
+			ti.Markdown = upd.Text
+			ti.Streaming = !upd.Completed
 		})
 
-	default: // assistant text
-		msgID := st.messageID
+	default:
+		msgID, itemID, nodeID := st.messageID, st.itemID, st.nodeID
 		if upd.Delta != "" {
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventTextDelta,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				MessageID:        &msgID,
-				ItemID:           &itemID,
-				Delta:            upd.Delta,
-			})
+			ev := turn.scope.Event(provider.EventTextDelta)
+			ev.MessageID = &msgID
+			ev.ItemID = &itemID
+			ev.Delta = upd.Delta
+			s.emit(ev)
 		}
 		if upd.Completed {
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventMessageUpdated,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				Message: &domain.ConversationMessage{
-					ID:             msgID,
-					ThreadID:       turn.input.ThreadID,
-					RunID:          &runID,
-					NodeID:         &st.nodeID,
-					Role:           domain.MessageRoleAssistant,
-					Text:           upd.Text,
-					Streaming:      false,
-					CreatedBy:      domain.ActorAgent,
-					CreationSource: domain.CreationSourceProvider,
-					CreatedAt:      st.startedAt,
-					UpdatedAt:      now,
-				},
-			})
+			ev := turn.scope.Event(provider.EventMessageUpdated)
+			ev.Message = turn.scope.AssistantMessage(msgID, &nodeID, upd.Text, st.startedAt, now)
+			s.emit(ev)
 		}
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               itemID,
-				Type:             domain.TurnItemAssistantMessage,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: upd.ItemID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:        st.ordinal,
-				Status:         status,
-				MessageID:      &msgID,
-				Text:           upd.Text,
-				Streaming:      !upd.Completed,
-				CreatedBy:      domain.ActorAgent,
-				CreationSource: domain.CreationSourceProvider,
-				StartedAt:      &st.startedAt,
-				CompletedAt:    completedAt,
-				UpdatedAt:      now,
-			},
+		st.itemType = domain.TurnItemAssistantMessage
+		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
+			ti.MessageID = &msgID
+			ti.Text = upd.Text
+			ti.Streaming = !upd.Completed
+			ti.CreatedBy = domain.ActorAgent
+			ti.CreationSource = domain.CreationSourceProvider
 		})
 	}
 }
-
-// --- Server-Initiated Request Handlers (Approvals & User Input) ---
 
 func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain.TurnItemID {
 	s.mu.Lock()
@@ -2005,67 +1508,13 @@ func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain
 	return &id
 }
 
-func (s *Session) awaitApproval(
+func (s *Session) awaitRequest(
 	ctx context.Context,
 	turn *activeTurnState,
 	asking *agentAsker,
-	nativeReqID string,
-	nativeItemID string,
-	kind domain.RequestKind,
-	prompt string,
-	reason string,
-	options []domain.ApprovalOption,
-) (domain.ApprovalDecision, error) {
-	now := time.Now().UTC()
-	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.TurnItemID("reqitem_" + string(reqID))
-	nodeID := domain.NewNodeID()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
-
-	rtReq := domain.RuntimeRequest{
-		ID:             reqID,
-		ThreadID:       turn.input.ThreadID,
-		RunID:          &runID,
-		NodeID:         nodeID,
-		ProviderTurnID: &turnID,
-		NativeRequestRef: &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: nativeReqID,
-			Strength: domain.NativeRefStrong,
-		},
-		ToolItemID: s.toolItemID(turn, nativeItemID),
-		Kind:       kind,
-		Status:     domain.RuntimeRequestPending,
-		Prompt:     prompt,
-		Reason:     reason,
-		Options:    options,
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:              "live",
-			ProviderSessionID: &s.sessionID,
-		},
-		CreatedAt: now,
-	}
-	turnItem := domain.TurnItem{
-		ID:               itemID,
-		Type:             domain.TurnItemApprovalRequest,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		NodeID:           &nodeID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		Ordinal:          turn.nextOrdinal(),
-		Status:           domain.TurnItemStatusWaiting,
-		RequestID:        &reqID,
-		RequestKind:      kind,
-		Prompt:           prompt,
-		Reason:           reason,
-		Options:          options,
-		StartedAt:        &now,
-		UpdatedAt:        now,
-	}
-
+	rtReq domain.RuntimeRequest,
+	turnItem domain.TurnItem,
+) (provider.RespondToRequestInput, domain.RuntimeRequest, domain.TurnItem, error) {
 	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
@@ -2078,82 +1527,107 @@ func (s *Session) awaitApproval(
 	s.mu.Lock()
 	if s.closed || turn.settled.Load() && s.askerLocked(pending.agentID) == nil {
 		s.mu.Unlock()
-		return domain.ApprovalCancel, provider.ErrSessionStopped
+		return provider.RespondToRequestInput{}, rtReq, turnItem, provider.ErrSessionStopped
 	}
-	s.pendingReqs[reqID] = pending
+	s.pendingReqs[rtReq.ID] = pending
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.pendingReqs, reqID)
+		delete(s.pendingReqs, rtReq.ID)
 		s.mu.Unlock()
 	}()
 
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventRuntimeRequestUpdate,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		RuntimeRequest:   &rtReq,
-	})
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem:         &turnItem,
-	})
+	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
 
 	select {
 	case resp := <-pending.decisionCh:
-		resolvedAt := time.Now().UTC()
-		decision := domain.ApprovalDecline
-		if resp.Decision != nil {
-			decision = *resp.Decision
-		}
-		rtReq.Decision = &decision
-		rtReq.Status = domain.RuntimeRequestResolved
-		rtReq.ResolvedAt = &resolvedAt
-		if decision == domain.ApprovalAccept || decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
-			turnItem.Status = domain.TurnItemStatusCompleted
-		} else {
-			turnItem.Status = domain.TurnItemStatusCancelled
-		}
-		turnItem.CompletedAt = &resolvedAt
-		turnItem.UpdatedAt = resolvedAt
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventRuntimeRequestUpdate,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			RuntimeRequest:   &rtReq,
-		})
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem:         &turnItem,
-		})
-		return decision, nil
-
+		return resp, rtReq, turnItem, nil
 	case <-pending.cancelCh:
-		return domain.ApprovalCancel, provider.ErrSessionStopped
+		return provider.RespondToRequestInput{}, rtReq, turnItem, provider.ErrSessionStopped
 	case <-ctx.Done():
 		s.mu.Lock()
-		pr, stillPending := s.pendingReqs[reqID]
+		pr, stillPending := s.pendingReqs[rtReq.ID]
 		if stillPending {
-			delete(s.pendingReqs, reqID)
+			delete(s.pendingReqs, rtReq.ID)
 		}
 		s.mu.Unlock()
 		if stillPending {
 			s.emitCancelledRequests([]*pendingRequest{pr}, domain.RuntimeRequestCancelled)
 		}
-		return domain.ApprovalCancel, ctx.Err()
+		return provider.RespondToRequestInput{}, rtReq, turnItem, ctx.Err()
 	}
+}
+
+func (s *Session) newRequestPair(
+	turn *activeTurnState,
+	nativeReqID string,
+	toolItemID *domain.TurnItemID,
+	kind domain.RequestKind,
+	itemType domain.TurnItemType,
+) (domain.RuntimeRequest, domain.TurnItem) {
+	now := time.Now().UTC()
+	reqID := domain.NewRuntimeRequestID()
+	nodeID := domain.NewNodeID()
+	runID := turn.input.RunID
+	turnID := turn.providerTurnID
+
+	rtReq := domain.RuntimeRequest{
+		ID:               reqID,
+		ThreadID:         turn.input.ThreadID,
+		RunID:            &runID,
+		NodeID:           nodeID,
+		ProviderTurnID:   &turnID,
+		NativeRequestRef: turn.scope.StrongRef(nativeReqID),
+		ToolItemID:       toolItemID,
+		Kind:             kind,
+		Status:           domain.RuntimeRequestPending,
+		ResponseCapability: domain.RuntimeRequestResponseCapability{
+			Type:              "live",
+			ProviderSessionID: &s.sessionID,
+		},
+		CreatedAt: now,
+	}
+	turnItem := turn.scope.TurnItem(domain.TurnItemID("reqitem_"+string(reqID)), itemType, &nodeID, turn.nextOrdinal(), domain.TurnItemStatusWaiting, now)
+	turnItem.RequestID = &reqID
+	turnItem.RequestKind = kind
+	turnItem.StartedAt = &now
+	return rtReq, turnItem
+}
+
+func (s *Session) awaitApproval(
+	ctx context.Context,
+	turn *activeTurnState,
+	asking *agentAsker,
+	nativeReqID, nativeItemID string,
+	kind domain.RequestKind,
+	prompt, reason string,
+	options []domain.ApprovalOption,
+) (domain.ApprovalDecision, error) {
+	rtReq, turnItem := s.newRequestPair(turn, nativeReqID, s.toolItemID(turn, nativeItemID), kind, domain.TurnItemApprovalRequest)
+	rtReq.Prompt, rtReq.Reason, rtReq.Options = prompt, reason, options
+	turnItem.Prompt, turnItem.Reason, turnItem.Options = prompt, reason, options
+
+	resp, rtReq, turnItem, err := s.awaitRequest(ctx, turn, asking, rtReq, turnItem)
+	if err != nil {
+		return domain.ApprovalCancel, err
+	}
+
+	resolvedAt := time.Now().UTC()
+	decision := domain.ApprovalDecline
+	if resp.Decision != nil {
+		decision = *resp.Decision
+	}
+	rtReq.Decision = &decision
+	rtReq.Status = domain.RuntimeRequestResolved
+	rtReq.ResolvedAt = &resolvedAt
+	turnItem.Status = domain.TurnItemStatusCancelled
+	if provider.IsAcceptedDecision(decision) {
+		turnItem.Status = domain.TurnItemStatusCompleted
+	}
+	turnItem.CompletedAt = &resolvedAt
+	turnItem.UpdatedAt = resolvedAt
+	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+	return decision, nil
 }
 
 var nativeApprovalOptions = []domain.ApprovalOption{
@@ -2162,21 +1636,36 @@ var nativeApprovalOptions = []domain.ApprovalOption{
 	{Decision: domain.ApprovalDecline, Label: "Decline"},
 }
 
-func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p CommandExecutionRequestApprovalParams
+func decodeRequestParams[T any](params json.RawMessage) (T, error) {
+	var p T
 	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+		return p, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
+	return p, nil
+}
+
+func (s *Session) requireRequestTurn(threadID, turnID string) (*activeTurnState, *agentAsker, error) {
+	turn, asking := s.findRequestTurn(threadID, turnID)
+	if turn != nil {
+		return turn, asking, nil
 	}
-	nativeID := p.ApprovalID
-	if nativeID == "" {
-		nativeID = p.ItemID
+	if turnID != "" {
+		return nil, nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", turnID)}
+	}
+	return nil, nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", threadID)}
+}
+
+func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
+	p, err := decodeRequestParams[CommandExecutionRequestApprovalParams](params)
+	if err != nil {
+		return nil, err
+	}
+	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
+	if err != nil {
+		return nil, err
 	}
 	prompt := FormatCommandApprovalPrompt(p.Command, p.CWD, p.NetworkApprovalContext)
-	decision, err := s.awaitApproval(ctx, turn, asking, nativeID, p.ItemID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, cmp.Or(p.ApprovalID, p.ItemID), p.ItemID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2184,19 +1673,18 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 }
 
 func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p FileChangeRequestApprovalParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	p, err := decodeRequestParams[FileChangeRequestApprovalParams](params)
+	if err != nil {
+		return nil, err
 	}
-	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
+	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
+	if err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	kinds := turn.fileChangeKinds[p.ItemID]
 	s.mu.Unlock()
-	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, kinds)
-	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, domain.RequestKindFileChange, FormatFileChangeApprovalPrompt(p.GrantRoot, kinds), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2204,13 +1692,13 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 }
 
 func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p PermissionsRequestApprovalParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	p, err := decodeRequestParams[PermissionsRequestApprovalParams](params)
+	if err != nil {
+		return nil, err
 	}
-	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
+	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
+	if err != nil {
+		return nil, err
 	}
 	kind := domain.RequestKindCommand
 	if p.Permissions.FileSystem != nil {
@@ -2220,42 +1708,31 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 			kind = domain.RequestKindFileRead
 		}
 	}
-	prompt := FormatPermissionsApprovalPrompt(p.Permissions)
-	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, prompt, p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, FormatPermissionsApprovalPrompt(p.Permissions), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
-	if decision != domain.ApprovalAccept && decision != domain.ApprovalAcceptForSession && decision != domain.ApprovalAcceptAlways {
-		return PermissionsRequestApprovalResponse{
-			Permissions: PermissionProfile{},
-			Scope:       "turn",
-		}, nil
+	if !provider.IsAcceptedDecision(decision) {
+		return PermissionsRequestApprovalResponse{Permissions: PermissionProfile{}, Scope: "turn"}, nil
 	}
 	scope := "turn"
 	if decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
 		scope = "session"
 	}
-	return PermissionsRequestApprovalResponse{
-		Permissions: p.Permissions,
-		Scope:       scope,
-	}, nil
+	return PermissionsRequestApprovalResponse{Permissions: p.Permissions, Scope: scope}, nil
 }
 
 func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p LegacyExecCommandApprovalParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	p, err := decodeRequestParams[LegacyExecCommandApprovalParams](params)
+	if err != nil {
+		return nil, err
 	}
-	turn, asking := s.findRequestTurn(p.ConversationID, "")
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
-	}
-	nativeID := p.ApprovalID
-	if nativeID == "" {
-		nativeID = p.CallID
+	turn, asking, err := s.requireRequestTurn(p.ConversationID, "")
+	if err != nil {
+		return nil, err
 	}
 	prompt := FormatCommandApprovalPrompt(strings.Join(p.Command, " "), p.CWD, nil)
-	decision, err := s.awaitApproval(ctx, turn, asking, nativeID, p.CallID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, cmp.Or(p.ApprovalID, p.CallID), p.CallID, domain.RequestKindCommand, prompt, p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2263,16 +1740,15 @@ func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, para
 }
 
 func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p LegacyApplyPatchApprovalParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	p, err := decodeRequestParams[LegacyApplyPatchApprovalParams](params)
+	if err != nil {
+		return nil, err
 	}
-	turn, asking := s.findRequestTurn(p.ConversationID, "")
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex thread %s", p.ConversationID)}
+	turn, asking, err := s.requireRequestTurn(p.ConversationID, "")
+	if err != nil {
+		return nil, err
 	}
-	prompt := FormatFileChangeApprovalPrompt(p.GrantRoot, nil)
-	decision, err := s.awaitApproval(ctx, turn, asking, p.CallID, p.CallID, domain.RequestKindFileChange, prompt, p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.CallID, p.CallID, domain.RequestKindFileChange, FormatFileChangeApprovalPrompt(p.GrantRoot, nil), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -2280,24 +1756,20 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 }
 
 func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
-	var p ToolRequestUserInputParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	p, err := decodeRequestParams[ToolRequestUserInputParams](params)
+	if err != nil {
+		return nil, err
 	}
-	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)
-	if turn == nil {
-		return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("no active Codex turn %s", p.TurnID)}
+	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
+	if err != nil {
+		return nil, err
 	}
 
 	questions := make([]domain.UserInputQuestion, 0, len(p.Questions))
 	for _, q := range p.Questions {
 		opts := make([]domain.UserInputQuestionOption, 0, len(q.Options))
 		for _, opt := range q.Options {
-			opts = append(opts, domain.UserInputQuestionOption{
-				Label:       opt.Label,
-				Description: opt.Description,
-				Value:       opt.Label,
-			})
+			opts = append(opts, domain.UserInputQuestionOption{Label: opt.Label, Description: opt.Description, Value: opt.Label})
 		}
 		questions = append(questions, domain.UserInputQuestion{
 			ID:                q.ID,
@@ -2309,166 +1781,36 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 		})
 	}
 
-	now := time.Now().UTC()
-	reqID := domain.NewRuntimeRequestID()
-	itemID := domain.TurnItemID("reqitem_" + string(reqID))
-	nodeID := domain.NewNodeID()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
+	rtReq, turnItem := s.newRequestPair(turn, p.ItemID, nil, domain.RequestKindUserInput, domain.TurnItemUserInputRequest)
+	rtReq.Questions, turnItem.Questions = questions, questions
 
-	rtReq := domain.RuntimeRequest{
-		ID:             reqID,
-		ThreadID:       turn.input.ThreadID,
-		RunID:          &runID,
-		NodeID:         nodeID,
-		ProviderTurnID: &turnID,
-		NativeRequestRef: &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: p.ItemID,
-			Strength: domain.NativeRefStrong,
-		},
-		Kind:      domain.RequestKindUserInput,
-		Status:    domain.RuntimeRequestPending,
-		Questions: questions,
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:              "live",
-			ProviderSessionID: &s.sessionID,
-		},
-		CreatedAt: now,
-	}
-	turnItem := domain.TurnItem{
-		ID:               itemID,
-		Type:             domain.TurnItemUserInputRequest,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		NodeID:           &nodeID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		Ordinal:          turn.nextOrdinal(),
-		Status:           domain.TurnItemStatusWaiting,
-		RequestID:        &reqID,
-		RequestKind:      domain.RequestKindUserInput,
-		Questions:        questions,
-		StartedAt:        &now,
-		UpdatedAt:        now,
+	resp, rtReq, turnItem, err := s.awaitRequest(ctx, turn, asking, rtReq, turnItem)
+	if err != nil {
+		return nil, err
 	}
 
-	asking.tag(&rtReq, &turnItem)
-	pending := &pendingRequest{
-		request:    rtReq,
-		turnItem:   turnItem,
-		agentID:    asking.thread(),
-		decisionCh: make(chan provider.RespondToRequestInput, 1),
-		cancelCh:   make(chan struct{}),
+	resolvedAt := time.Now().UTC()
+	rtReq.ResolvedAt = &resolvedAt
+	turnItem.CompletedAt = &resolvedAt
+	turnItem.UpdatedAt = resolvedAt
+	if resp.Decision != nil && (*resp.Decision == domain.ApprovalDecline || *resp.Decision == domain.ApprovalCancel) {
+		rtReq.Status = domain.RuntimeRequestCancelled
+		rtReq.Decision = resp.Decision
+		turnItem.Status = domain.TurnItemStatusCancelled
+		turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+		return nil, &RPCError{Code: -32000, Message: "User declined to answer the question."}
 	}
 
-	s.mu.Lock()
-	if s.closed || turn.settled.Load() && s.askerLocked(pending.agentID) == nil {
-		s.mu.Unlock()
-		return nil, provider.ErrSessionStopped
+	rtReq.Answers, rtReq.Status = resp.Answers, domain.RuntimeRequestResolved
+	turnItem.Answers, turnItem.Status = resp.Answers, domain.TurnItemStatusCompleted
+	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+
+	answers := make(map[string]ToolUserInputAnswer, len(resp.Answers))
+	for k, v := range resp.Answers {
+		answers[k] = ToolUserInputAnswer{Answers: provider.AnswerStrings(v)}
 	}
-	s.pendingReqs[reqID] = pending
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.pendingReqs, reqID)
-		s.mu.Unlock()
-	}()
-
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventRuntimeRequestUpdate,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		RuntimeRequest:   &rtReq,
-	})
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &ptID,
-		ProviderTurnID:   &turnID,
-		TurnItem:         &turnItem,
-	})
-
-	select {
-	case resp := <-pending.decisionCh:
-		resolvedAt := time.Now().UTC()
-		if resp.Decision != nil && (*resp.Decision == domain.ApprovalDecline || *resp.Decision == domain.ApprovalCancel) {
-			rtReq.Status = domain.RuntimeRequestCancelled
-			rtReq.Decision = resp.Decision
-			rtReq.ResolvedAt = &resolvedAt
-			turnItem.Status = domain.TurnItemStatusCancelled
-			turnItem.CompletedAt = &resolvedAt
-			turnItem.UpdatedAt = resolvedAt
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventRuntimeRequestUpdate,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				RuntimeRequest:   &rtReq,
-			})
-			s.emit(provider.ProviderEvent{
-				Type:             provider.EventTurnItemUpdated,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				TurnItem:         &turnItem,
-			})
-			return nil, &RPCError{Code: -32000, Message: "User declined to answer the question."}
-		}
-
-		rtReq.Answers = resp.Answers
-		rtReq.Status = domain.RuntimeRequestResolved
-		rtReq.ResolvedAt = &resolvedAt
-		turnItem.Answers = resp.Answers
-		turnItem.Status = domain.TurnItemStatusCompleted
-		turnItem.CompletedAt = &resolvedAt
-		turnItem.UpdatedAt = resolvedAt
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventRuntimeRequestUpdate,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			RuntimeRequest:   &rtReq,
-		})
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem:         &turnItem,
-		})
-
-		answers := make(map[string]ToolUserInputAnswer, len(resp.Answers))
-		for k, v := range resp.Answers {
-			answers[k] = ToolUserInputAnswer{Answers: answerValueToStrings(v)}
-		}
-		return ToolRequestUserInputResponse{Answers: answers}, nil
-
-	case <-pending.cancelCh:
-		return nil, provider.ErrSessionStopped
-	case <-ctx.Done():
-		s.mu.Lock()
-		pr, stillPending := s.pendingReqs[reqID]
-		if stillPending {
-			delete(s.pendingReqs, reqID)
-		}
-		s.mu.Unlock()
-		if stillPending {
-			s.emitCancelledRequests([]*pendingRequest{pr}, domain.RuntimeRequestCancelled)
-		}
-		return nil, ctx.Err()
-	}
+	return ToolRequestUserInputResponse{Answers: answers}, nil
 }
-
-// --- Terminal Settlement & Exit ---
 
 func (s *Session) settleOpenItems(turn *activeTurnState, status domain.TurnItemStatus) {
 	s.mu.Lock()
@@ -2482,63 +1824,25 @@ func (s *Session) settleOpenItems(turn *activeTurnState, status domain.TurnItemS
 	s.mu.Unlock()
 
 	now := time.Now().UTC()
-	runID := turn.input.RunID
-	ptID := turn.input.ProviderThread.ID
-	turnID := turn.providerTurnID
 	for _, st := range open {
-		s.emit(provider.ProviderEvent{
-			Type:             provider.EventTurnItemUpdated,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			TurnItem: &domain.TurnItem{
-				ID:               st.itemID,
-				Type:             st.itemType,
-				ThreadID:         turn.input.ThreadID,
-				RunID:            &runID,
-				NodeID:           &st.nodeID,
-				ProviderThreadID: &ptID,
-				ProviderTurnID:   &turnID,
-				NativeItemRef: &domain.ProviderRef{
-					Driver:   domain.DriverCodex,
-					NativeID: st.nativeID,
-					Strength: domain.NativeRefStrong,
-				},
-				Ordinal:     st.ordinal,
-				Status:      status,
-				ToolName:    st.toolName,
-				Command:     st.command,
-				FileName:    st.fileName,
-				Pattern:     st.pattern,
-				Input:       st.input,
-				StartedAt:   &st.startedAt,
-				CompletedAt: &now,
-				UpdatedAt:   now,
-			},
+		s.emitTurnItem(turn, st, status, now, &now, func(ti *domain.TurnItem) {
+			ti.ToolName = st.toolName
+			ti.Command = st.command
+			ti.FileName = st.fileName
+			ti.Pattern = st.pattern
+			ti.Input = st.input
 		})
 	}
 }
 
-func (s *Session) cancelPendingRequestsForTurn(turnID domain.ProviderTurnID, status domain.RuntimeRequestStatus) {
+func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, match func(*pendingRequest) bool) {
 	s.mu.Lock()
 	var toCancel []*pendingRequest
 	for id, pr := range s.pendingReqs {
-		if pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turnID && s.askerLocked(pr.agentID) == nil {
+		if match == nil || match(pr) {
 			toCancel = append(toCancel, pr)
 			delete(s.pendingReqs, id)
 		}
-	}
-	s.mu.Unlock()
-	s.emitCancelledRequests(toCancel, status)
-}
-
-func (s *Session) cancelAllPendingRequests(status domain.RuntimeRequestStatus) {
-	s.mu.Lock()
-	toCancel := make([]*pendingRequest, 0, len(s.pendingReqs))
-	for id, pr := range s.pendingReqs {
-		toCancel = append(toCancel, pr)
-		delete(s.pendingReqs, id)
 	}
 	s.mu.Unlock()
 	s.emitCancelledRequests(toCancel, status)
@@ -2548,27 +1852,7 @@ func (s *Session) emitCancelledRequests(reqs []*pendingRequest, status domain.Ru
 	now := time.Now().UTC()
 	for _, pr := range reqs {
 		pr.cancel()
-		rtReq := pr.request
-		rtReq.Status = status
-		rtReq.ResolvedAt = &now
-		item := pr.turnItem
-		item.Status = domain.TurnItemStatusCancelled
-		item.CompletedAt = &now
-		item.UpdatedAt = now
-		s.emit(provider.ProviderEvent{
-			Type:           provider.EventRuntimeRequestUpdate,
-			ThreadID:       rtReq.ThreadID,
-			RunID:          rtReq.RunID,
-			ProviderTurnID: rtReq.ProviderTurnID,
-			RuntimeRequest: &rtReq,
-		})
-		s.emit(provider.ProviderEvent{
-			Type:           provider.EventTurnItemUpdated,
-			ThreadID:       item.ThreadID,
-			RunID:          item.RunID,
-			ProviderTurnID: item.ProviderTurnID,
-			TurnItem:       &item,
-		})
+		provider.EmitCancelledRequest(s.emitter, pr.request, pr.turnItem, status, now)
 	}
 }
 
@@ -2581,7 +1865,7 @@ func (s *Session) handleProcessExit(exitErr error) {
 	closed := s.closed
 	s.mu.Unlock()
 	if !closed {
-		s.closeEvents()
+		s.emitter.Close()
 	}
 }
 
@@ -2589,19 +1873,17 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 	s.mu.Lock()
 	var unsettled []*activeTurnState
 	seen := make(map[domain.ProviderTurnID]struct{})
-	for _, t := range s.activeByAppID {
-		if t.settled.CompareAndSwap(false, true) {
+	collect := func(t *activeTurnState) {
+		if _, ok := seen[t.providerTurnID]; !ok && t.settled.CompareAndSwap(false, true) {
 			seen[t.providerTurnID] = struct{}{}
 			unsettled = append(unsettled, t)
 		}
 	}
+	for _, t := range s.activeByAppID {
+		collect(t)
+	}
 	for _, t := range s.activeByNative {
-		if _, ok := seen[t.providerTurnID]; !ok {
-			if t.settled.CompareAndSwap(false, true) {
-				seen[t.providerTurnID] = struct{}{}
-				unsettled = append(unsettled, t)
-			}
-		}
+		collect(t)
 	}
 	clear(s.activeByNative)
 	clear(s.pendingByThread)
@@ -2614,7 +1896,7 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 	s.providerSess.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
 
-	s.cancelAllPendingRequests(domain.RuntimeRequestExpired)
+	s.cancelPendingRequests(domain.RuntimeRequestExpired, nil)
 
 	now := time.Now().UTC()
 	for _, turn := range unsettled {
@@ -2624,15 +1906,10 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 		delete(s.activeByAppID, turn.providerTurnID)
 		s.mu.Unlock()
 
-		termStatus := domain.RunStatusFailed
-		turnStatus := domain.ProviderTurnFailed
-		toolStatus := domain.TurnItemStatusFailed
+		termStatus, turnStatus, toolStatus := domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed
 		var failure *domain.ProviderFailure
-
 		if intentionalClose || turn.interruptReq.Load() {
-			termStatus = domain.RunStatusInterrupted
-			turnStatus = domain.ProviderTurnInterrupted
-			toolStatus = domain.TurnItemStatusInterrupted
+			termStatus, turnStatus, toolStatus = domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted
 		} else {
 			msg := "Codex app-server exited unexpectedly before completing the turn."
 			if exitErr != nil {
@@ -2649,51 +1926,22 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 
 		s.settleOpenItems(turn, toolStatus)
 
-		runID := turn.input.RunID
-		ptID := turn.input.ProviderThread.ID
-		turnID := turn.providerTurnID
-		attemptID := turn.input.AttemptID
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnTerminal,
-			ThreadID:          turn.input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			RunOrdinal:        turn.input.RunOrdinal,
-			TerminalStatus:    termStatus,
-			Failure:           failure,
-			ThreadDisposition: provider.ThreadDispositionBroken,
-			ProviderTurn: &domain.ProviderTurn{
-				ID:               turnID,
-				ProviderThreadID: ptID,
-				NodeID:           turn.input.RootNodeID,
-				RunAttemptID:     &attemptID,
-				Ordinal:          turn.input.ProviderTurnOrdinal,
-				Status:           turnStatus,
-				StartedAt:        &turn.startedAt,
-				CompletedAt:      &now,
-			},
-		})
+		ev := turn.scope.Event(provider.EventTurnTerminal)
+		ev.RunOrdinal = turn.input.RunOrdinal
+		ev.TerminalStatus = termStatus
+		ev.Failure = failure
+		ev.ThreadDisposition = provider.ThreadDispositionBroken
+		pt := turn.scope.ProviderTurn(turnStatus, "", &now, "")
+		pt.NativeThreadRef = nil
+		ev.ProviderTurn = pt
+		s.emit(ev)
 	}
 }
 
 func (s *Session) emitSessionExited(exitErr error) {
-	if !s.exitNotified.CompareAndSwap(false, true) {
-		return
+	if s.exitNotified.CompareAndSwap(false, true) {
+		s.emit(provider.ProcessExitedEvent(s.threadID, exitErr))
 	}
-	ev := provider.ProviderEvent{
-		Type:     provider.EventSessionExited,
-		ThreadID: s.threadID,
-	}
-	if exitErr != nil {
-		ev.Reason = exitErr.Error()
-		ev.Failure = &domain.ProviderFailure{
-			Class:   domain.FailureClassTransportError,
-			Code:    "process_exited",
-			Message: exitErr.Error(),
-		}
-	}
-	s.emit(ev)
 }
 
 func wrapRPCError(err error) error {
@@ -2738,11 +1986,6 @@ func wrapRPCError(err error) error {
 
 func mapCodexItemStatus(status string, completed bool) domain.TurnItemStatus {
 	switch status {
-	case "inProgress":
-		if completed {
-			return domain.TurnItemStatusCompleted
-		}
-		return domain.TurnItemStatusRunning
 	case "completed":
 		return domain.TurnItemStatusCompleted
 	case "failed":
@@ -2779,29 +2022,6 @@ func legacyReviewDecision(d domain.ApprovalDecision) any {
 	case domain.ApprovalCancel:
 		return "abort"
 	default:
-		return map[string]any{
-			"denied": map[string]any{
-				"rejection": "User declined the request.",
-			},
-		}
-	}
-}
-
-func answerValueToStrings(v any) []string {
-	switch val := v.(type) {
-	case nil:
-		return nil
-	case string:
-		return []string{val}
-	case []string:
-		return val
-	case []any:
-		out := make([]string, 0, len(val))
-		for _, item := range val {
-			out = append(out, fmt.Sprint(item))
-		}
-		return out
-	default:
-		return []string{fmt.Sprint(val)}
+		return map[string]any{"denied": map[string]any{"rejection": "User declined the request."}}
 	}
 }

@@ -1,14 +1,11 @@
 package codex
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,12 +37,7 @@ type rpcCallResult struct {
 }
 
 type Client struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr io.ReadCloser
-
-	writeMu   sync.Mutex
+	proc      *provider.LineProcess
 	nextReqID atomic.Int64
 
 	pendingMu sync.Mutex
@@ -59,16 +51,6 @@ type Client struct {
 	reqCancelMu    sync.Mutex
 	activeReqCanc  map[string]context.CancelFunc
 	activeReqSlots chan struct{}
-
-	stderrTail *provider.StderrRing
-
-	readErrMu sync.Mutex
-	readErr   error
-
-	doneOnce sync.Once
-	doneCh   chan struct{}
-	exitErr  error
-	closed   atomic.Bool
 }
 
 func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*Client, error) {
@@ -84,74 +66,34 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	args = append(args, baseArgs...)
 	args = append(args, opts.ExtraArgs...)
 
-	cmd := exec.Command(binary, args...)
-	if cwd := provider.CanonicalizeCWD(opts.CWD); cwd != "" {
-		cmd.Dir = cwd
-	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
-	provider.IsolateProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("codex stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("codex stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, fmt.Errorf("codex stderr pipe: %w", err)
-	}
-
-	wait, err := provider.StartTerminatedWithParent(cmd)
-	if err != nil {
-		return nil, fmt.Errorf("spawn codex (%s): %w", binary, err)
-	}
-
 	c := &Client{
-		cmd:                 cmd,
-		stdin:               stdin,
-		stdout:              stdout,
-		stderr:              stderr,
 		pending:             make(map[string]pendingCall),
 		requestHandlers:     make(map[string]ServerRequestHandler),
 		notificationHandler: make(map[string][]ServerNotificationHandler),
 		activeReqCanc:       make(map[string]context.CancelFunc),
 		activeReqSlots:      make(chan struct{}, maxConcurrentServerReqs),
-		stderrTail:          provider.NewStderrRing(stderrTailLimit),
 		onExit:              onExit,
-		doneCh:              make(chan struct{}),
 	}
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = c.Close()
-		case <-c.doneCh:
-		}
-	}()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		c.stderrTail.Drain(c.stderr)
-	}()
-	go func() {
-		defer wg.Done()
-		c.readLoop()
-	}()
-	go func() {
-		wg.Wait()
-		c.finish(wait())
-	}()
-
+	proc, err := provider.SpawnLineProcess(provider.LineProcessConfig{
+		Name:           "codex",
+		ExitLabel:      "codex app-server",
+		WriteLabel:     "codex rpc",
+		Binary:         binary,
+		Args:           args,
+		CWD:            opts.CWD,
+		Env:            opts.Env,
+		MaxLineBytes:   MaxIncomingMessageBytes,
+		StderrLimit:    stderrTailLimit,
+		CloseGrace:     closeGrace,
+		OnLine:         c.handleLine,
+		OnFinishBefore: c.onFinish,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.proc = proc
+	proc.Start(ctx)
 	return c, nil
 }
 
@@ -168,12 +110,8 @@ func (c *Client) HandleServerNotification(method string, h ServerNotificationHan
 }
 
 func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
-	initCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		initCtx, cancel = context.WithTimeout(ctx, defaultInitializeTimeout)
-		defer cancel()
-	}
+	initCtx, cancel := provider.WithDefaultTimeout(ctx, defaultInitializeTimeout)
+	defer cancel()
 
 	params := InitializeParams{
 		ClientInfo: ClientInfo{
@@ -203,7 +141,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 
 	c.pendingMu.Lock()
 	select {
-	case <-c.doneCh:
+	case <-c.proc.Done():
 		c.pendingMu.Unlock()
 		return errors.New("codex app-server process already exited")
 	default:
@@ -217,7 +155,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 		c.pendingMu.Unlock()
 	}
 
-	if err := c.writeJSON(OutgoingRequest{
+	if err := c.proc.WriteJSON(OutgoingRequest{
 		JSONRPC: "2.0",
 		ID:      id,
 		Method:  method,
@@ -241,103 +179,48 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 	case <-ctx.Done():
 		cleanup()
 		return ctx.Err()
-	case <-c.doneCh:
+	case <-c.proc.Done():
 		cleanup()
-		if c.exitErr != nil {
-			return c.exitErr
+		if exitErr := c.proc.CurrentExitError(); exitErr != nil {
+			return exitErr
 		}
 		return fmt.Errorf("codex app-server exited while awaiting %s", method)
 	}
 }
 
 func (c *Client) Notify(method string, params any) error {
-	return c.writeJSON(OutgoingNotification{
-		JSONRPC: "2.0",
-		Method:  method,
-		Params:  params,
-	})
+	return c.proc.WriteJSON(OutgoingNotification{JSONRPC: "2.0", Method: method, Params: params})
 }
 
 func (c *Client) Respond(id RPCID, result any) error {
-	return c.writeJSON(OutgoingResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result:  result,
-	})
+	return c.proc.WriteJSON(OutgoingResponse{JSONRPC: "2.0", ID: id, Result: result})
 }
 
 func (c *Client) RespondError(id RPCID, code int, message string) error {
-	return c.writeJSON(OutgoingResponse{
+	return c.proc.WriteJSON(OutgoingResponse{
 		JSONRPC: "2.0",
 		ID:      id,
-		Error: &RPCError{
-			Code:    code,
-			Message: message,
-		},
+		Error:   &RPCError{Code: code, Message: message},
 	})
 }
 
-func (c *Client) writeJSON(v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("marshal codex rpc: %w", err)
-	}
-	data = append(data, '\n')
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed.Load() {
-		return errors.New("codex client is closed")
-	}
-	if _, err := c.stdin.Write(data); err != nil {
-		return fmt.Errorf("write codex stdin: %w", err)
-	}
-	return nil
-}
+func (c *Client) StderrTail() string    { return c.proc.StderrTail() }
+func (c *Client) Done() <-chan struct{} { return c.proc.Done() }
+func (c *Client) ExitError() error      { return c.proc.ExitError() }
+func (c *Client) Close() error          { return c.proc.Close() }
 
-func (c *Client) StderrTail() string {
-	return c.stderrTail.String()
-}
-
-func (c *Client) readLoop() {
-	reader := bufio.NewReaderSize(c.stdout, 64*1024)
-	for {
-		line, err := provider.ReadBoundedLine(reader, MaxIncomingMessageBytes)
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				var msg RPCMessage
-				if parseErr := json.Unmarshal(trimmed, &msg); parseErr == nil {
-					c.routeMessage(&msg)
-				}
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) && !c.closed.Load() {
-				c.readErrMu.Lock()
-				c.readErr = err
-				c.readErrMu.Unlock()
-				go c.abortAfterReadError()
-			}
-			return
-		}
+func (c *Client) handleLine(trimmed []byte) {
+	var msg RPCMessage
+	if json.Unmarshal(trimmed, &msg) != nil {
+		return
 	}
-}
-
-func (c *Client) abortAfterReadError() {
-	c.writeMu.Lock()
-	_ = c.stdin.Close()
-	c.writeMu.Unlock()
-	provider.TerminateProcessGroup(c.cmd, c.doneCh)
-}
-
-func (c *Client) routeMessage(msg *RPCMessage) {
 	switch {
 	case msg.IsResponse():
-		c.handleResponse(msg)
+		c.handleResponse(&msg)
 	case msg.IsRequest():
-		c.handleRequest(msg)
+		c.handleRequest(&msg)
 	case msg.IsNotification():
-		c.handleNotification(msg)
+		c.handleNotification(&msg)
 	}
 }
 
@@ -441,74 +324,31 @@ func (c *Client) cancelActiveServerRequest(key string) {
 	}
 }
 
-func (c *Client) finish(waitErr error) {
-	c.doneOnce.Do(func() {
-		c.readErrMu.Lock()
-		readErr := c.readErr
-		c.readErrMu.Unlock()
+func (c *Client) onFinish(exitErr error) {
+	c.pendingMu.Lock()
+	pending := c.pending
+	c.pending = make(map[string]pendingCall)
+	c.pendingMu.Unlock()
 
-		var exitErr error
-		if readErr != nil && !c.closed.Load() {
-			exitErr = fmt.Errorf("codex stream read failed: %w", readErr)
-		} else if waitErr != nil && !c.closed.Load() {
-			tail := c.StderrTail()
-			if tail != "" {
-				exitErr = fmt.Errorf("codex app-server exited: %w (stderr: %s)", waitErr, tail)
-			} else {
-				exitErr = fmt.Errorf("codex app-server exited: %w", waitErr)
-			}
-		}
-		c.exitErr = exitErr
-
-		c.pendingMu.Lock()
-		pending := c.pending
-		c.pending = make(map[string]pendingCall)
-		c.pendingMu.Unlock()
-		failErr := exitErr
-		if failErr == nil {
-			failErr = errors.New("codex app-server exited")
-		}
-		for _, call := range pending {
-			call.ch <- rpcCallResult{err: failErr}
-			close(call.ch)
-		}
-
-		// Notify onExit before cancelling server-request contexts so pending requests expire cleanly.
-		if c.onExit != nil {
-			c.onExit(exitErr)
-		}
-
-		c.reqCancelMu.Lock()
-		cancels := c.activeReqCanc
-		c.activeReqCanc = make(map[string]context.CancelFunc)
-		c.reqCancelMu.Unlock()
-		for _, cancel := range cancels {
-			cancel()
-		}
-
-		close(c.doneCh)
-	})
-}
-
-func (c *Client) Done() <-chan struct{} {
-	return c.doneCh
-}
-
-func (c *Client) ExitError() error {
-	<-c.doneCh
-	return c.exitErr
-}
-
-func (c *Client) Close() error {
-	c.closed.Store(true)
-	c.writeMu.Lock()
-	_ = c.stdin.Close()
-	c.writeMu.Unlock()
-
-	if provider.WaitClosed(c.doneCh, closeGrace) {
-		return nil
+	failErr := exitErr
+	if failErr == nil {
+		failErr = errors.New("codex app-server exited")
 	}
-	provider.TerminateProcessGroup(c.cmd, c.doneCh)
-	<-c.doneCh
-	return nil
+	for _, call := range pending {
+		call.ch <- rpcCallResult{err: failErr}
+		close(call.ch)
+	}
+
+	// Notify onExit before cancelling server-request contexts so pending requests expire cleanly.
+	if c.onExit != nil {
+		c.onExit(exitErr)
+	}
+
+	c.reqCancelMu.Lock()
+	cancels := c.activeReqCanc
+	c.activeReqCanc = make(map[string]context.CancelFunc)
+	c.reqCancelMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }

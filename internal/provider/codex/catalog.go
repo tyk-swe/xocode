@@ -30,10 +30,7 @@ func codexEffortLabel(id string) string {
 	if label, ok := codexEffortLabels[key]; ok {
 		return label
 	}
-	if key == "" {
-		return ""
-	}
-	return strings.ToUpper(key[:1]) + key[1:]
+	return provider.CapitalizeID(key)
 }
 
 func codexServiceTierLabel(id, name string) string {
@@ -48,11 +45,7 @@ func codexServiceTierLabel(id, name string) string {
 	case "ultrafast":
 		return "Ultrafast"
 	default:
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
-			return ""
-		}
-		return strings.ToUpper(trimmed[:1]) + trimmed[1:]
+		return provider.CapitalizeID(id)
 	}
 }
 
@@ -66,9 +59,7 @@ func buildCodexEffortOption(efforts []ModelReasoningEffortOption, defaultEffort 
 			continue
 		}
 		isDef := strings.EqualFold(id, defLower)
-		if isDef {
-			hasDefault = true
-		}
+		hasDefault = hasDefault || isDef
 		choices = append(choices, provider.ModelOptionChoice{
 			ID:          id,
 			Label:       codexEffortLabel(id),
@@ -89,9 +80,9 @@ func buildCodexEffortOption(efforts []ModelReasoningEffortOption, defaultEffort 
 }
 
 func buildCodexEffortOptionFromIDs(ids []string, defaultEffort string) provider.ModelOptionDescriptor {
-	opts := make([]ModelReasoningEffortOption, 0, len(ids))
-	for _, id := range ids {
-		opts = append(opts, ModelReasoningEffortOption{ReasoningEffort: id})
+	opts := make([]ModelReasoningEffortOption, len(ids))
+	for i, id := range ids {
+		opts[i] = ModelReasoningEffortOption{ReasoningEffort: id}
 	}
 	return buildCodexEffortOption(opts, defaultEffort)
 }
@@ -99,14 +90,13 @@ func buildCodexEffortOptionFromIDs(ids []string, defaultEffort string) provider.
 func buildCodexServiceTierOption(tiers []ModelServiceTierOption, additional []string, defaultTier string) *provider.ModelOptionDescriptor {
 	resolved := make([]ModelServiceTierOption, 0, len(tiers)+len(additional))
 	seen := make(map[string]struct{}, len(tiers)+len(additional)+1)
-
-	for _, t := range tiers {
+	addTier := func(t ModelServiceTierOption) {
 		id := strings.TrimSpace(t.ID)
 		if id == "" {
-			continue
+			return
 		}
 		if _, dup := seen[id]; dup {
-			continue
+			return
 		}
 		seen[id] = struct{}{}
 		resolved = append(resolved, ModelServiceTierOption{
@@ -115,17 +105,12 @@ func buildCodexServiceTierOption(tiers []ModelServiceTierOption, additional []st
 			Description: strings.TrimSpace(t.Description),
 		})
 	}
+	for _, t := range tiers {
+		addTier(t)
+	}
 	if len(resolved) == 0 {
 		for _, raw := range additional {
-			id := strings.TrimSpace(raw)
-			if id == "" {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			resolved = append(resolved, ModelServiceTierOption{ID: id})
+			addTier(ModelServiceTierOption{ID: raw})
 		}
 	}
 	if len(resolved) == 0 {
@@ -148,9 +133,7 @@ func buildCodexServiceTierOption(tiers []ModelServiceTierOption, additional []st
 	hasDefaultMarked := len(choices) > 0 && choices[0].IsDefault
 	for _, t := range resolved {
 		isDef := strings.EqualFold(t.ID, defTier)
-		if isDef {
-			hasDefaultMarked = true
-		}
+		hasDefaultMarked = hasDefaultMarked || isDef
 		choices = append(choices, provider.ModelOptionChoice{
 			ID:          t.ID,
 			Label:       codexServiceTierLabel(t.ID, t.Name),
@@ -189,111 +172,32 @@ func defaultCodexServiceTierOption() provider.ModelOptionDescriptor {
 func CuratedModels() []provider.ModelInfo {
 	ultraEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 	lunaEfforts := []string{"low", "medium", "high", "xhigh", "max"}
+	entry := func(id, name, desc string, efforts []string, defEffort string, isDef, isLegacy bool) provider.ModelInfo {
+		return provider.ModelInfo{
+			ID:                id,
+			DisplayName:       name,
+			Description:       desc,
+			IsDefault:         isDef,
+			IsLegacy:          isLegacy,
+			SupportsReasoning: true,
+			SupportsPlanMode:  true,
+			Options: []provider.ModelOptionDescriptor{
+				buildCodexEffortOptionFromIDs(efforts, defEffort),
+				defaultCodexServiceTierOption(),
+			},
+		}
+	}
 
 	return []provider.ModelInfo{
-		{
-			ID:                "gpt-6.2-sol",
-			DisplayName:       "GPT-6.2 Sol",
-			Description:       "Latest flagship coding model",
-			IsDefault:         true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "low"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6.2-astra",
-			DisplayName:       "GPT-6.2 Astra",
-			Description:       "Latest frontier reasoning model",
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "low"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6.1-terra",
-			DisplayName:       "GPT-6.1 Terra",
-			Description:       "High-capacity engineering model",
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "low"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6.1-sol",
-			DisplayName:       "GPT-6.1 Sol",
-			Description:       "Previous flagship coding model",
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "low"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6-astra",
-			DisplayName:       "GPT-6 Astra",
-			Description:       "General-purpose reasoning model",
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "medium"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6-luna",
-			DisplayName:       "GPT-6 Luna",
-			Description:       "Fast and efficient coding model",
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(lunaEfforts, "medium"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-6-sol",
-			DisplayName:       "GPT-6 Sol",
-			Description:       "Legacy GPT-6 coding model",
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "medium"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-5.6-sol",
-			DisplayName:       "GPT-5.6 Sol",
-			Description:       "Legacy GPT-5.6 coding model",
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(ultraEfforts, "low"),
-				defaultCodexServiceTierOption(),
-			},
-		},
-		{
-			ID:                "gpt-5.6-luna",
-			DisplayName:       "GPT-5.6 Luna",
-			Description:       "Legacy fast GPT-5.6 model",
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildCodexEffortOptionFromIDs(lunaEfforts, "medium"),
-				defaultCodexServiceTierOption(),
-			},
-		},
+		entry("gpt-6.2-sol", "GPT-6.2 Sol", "Latest flagship coding model", ultraEfforts, "low", true, false),
+		entry("gpt-6.2-astra", "GPT-6.2 Astra", "Latest frontier reasoning model", ultraEfforts, "low", false, false),
+		entry("gpt-6.1-terra", "GPT-6.1 Terra", "High-capacity engineering model", ultraEfforts, "low", false, false),
+		entry("gpt-6.1-sol", "GPT-6.1 Sol", "Previous flagship coding model", ultraEfforts, "low", false, false),
+		entry("gpt-6-astra", "GPT-6 Astra", "General-purpose reasoning model", ultraEfforts, "medium", false, false),
+		entry("gpt-6-luna", "GPT-6 Luna", "Fast and efficient coding model", lunaEfforts, "medium", false, false),
+		entry("gpt-6-sol", "GPT-6 Sol", "Legacy GPT-6 coding model", ultraEfforts, "medium", false, true),
+		entry("gpt-5.6-sol", "GPT-5.6 Sol", "Legacy GPT-5.6 coding model", ultraEfforts, "low", false, true),
+		entry("gpt-5.6-luna", "GPT-5.6 Luna", "Legacy fast GPT-5.6 model", lunaEfforts, "medium", false, true),
 	}
 }
 
@@ -302,8 +206,7 @@ func isLegacyCodexSlug(slug string) bool {
 	if !strings.HasPrefix(s, "gpt-") {
 		return false
 	}
-	rest := strings.TrimPrefix(s, "gpt-")
-	verSeg, variant, _ := strings.Cut(rest, "-")
+	verSeg, variant, _ := strings.Cut(strings.TrimPrefix(s, "gpt-"), "-")
 	if verSeg == "" {
 		return false
 	}
@@ -316,18 +219,12 @@ func isLegacyCodexSlug(slug string) bool {
 			break
 		}
 	}
-	if majorDigits == "" {
-		return false
-	}
 	major, err := strconv.Atoi(majorDigits)
 	if err != nil {
 		return false
 	}
-	if major < 6 {
-		return true
-	}
-	if major > 6 {
-		return false
+	if major != 6 {
+		return major < 6
 	}
 
 	minor := 0
@@ -407,21 +304,12 @@ func mapCodexModelListItems(items []ModelListItem) ([]provider.ModelInfo, string
 }
 
 func (a *Adapter) fallbackCatalog() provider.ModelCatalog {
-	models := provider.MergeModelCatalog(nil, CuratedModels(), a.cfg.Models)
-	return provider.ModelCatalog{
-		Models:       models,
-		DefaultModel: provider.ResolveDefaultModel(models, a.cfg.DefaultModel),
-		Source:       "fallback",
-	}
+	return provider.FallbackCatalog(CuratedModels(), a.cfg.Models, a.cfg.DefaultModel)
 }
 
 func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
-	discoverCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		discoverCtx, cancel = context.WithTimeout(ctx, discoverDefaultTimeout)
-		defer cancel()
-	}
+	discoverCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
 
 	args := a.cfg.Args
 	if len(args) == 0 {
@@ -466,14 +354,5 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		return a.fallbackCatalog(), nil
 	}
 
-	merged := provider.MergeModelCatalog(discovered, nil, a.cfg.Models)
-	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
-	if defModel == "" {
-		defModel = provider.ResolveDefaultModel(merged, defaultSlug)
-	}
-	return provider.ModelCatalog{
-		Models:       merged,
-		DefaultModel: defModel,
-		Source:       "live",
-	}, nil
+	return provider.LiveCatalog(discovered, a.cfg.Models, a.cfg.DefaultModel, defaultSlug), nil
 }

@@ -8,13 +8,7 @@ import (
 
 func userInput(message provider.TurnMessage, appContext []provider.AppContextNote) []UserInputItem {
 	images, attachmentNotes := provider.SplitAttachments(message.Attachments, provider.IsImageAttachment)
-	var textParts []string
-	for _, note := range appContext {
-		if text := strings.TrimSpace(note.Text); text != "" {
-			textParts = append(textParts, text)
-		}
-	}
-	textParts = append(textParts, attachmentNotes...)
+	textParts := append(provider.AppContextTexts(appContext), attachmentNotes...)
 	if message.Text != "" {
 		textParts = append(textParts, message.Text)
 	}
