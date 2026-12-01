@@ -111,7 +111,7 @@ func (s Select[I]) noteLines(screen Size) []string {
 		return nil
 	}
 	width := max(place(screen, s.width, 1).Dx()-2*inset, 1)
-	text := lipgloss.NewStyle().Foreground(s.palette.Text)
+	text := ui.Fg(s.palette.Text)
 	var lines []string
 	for line := range strings.SplitSeq(ansi.Wrap(s.note, width, ""), "\n") {
 		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
@@ -154,17 +154,24 @@ func (s Select[I]) rebuild() Select[I] {
 }
 
 func (s Select[I]) groupedRows() []row {
-	listed := func(match func(Item[I]) bool) []int {
-		return s.indexesWhere(func(item Item[I]) bool { return !item.SearchOnly && match(item) })
-	}
-	rows := s.appendGroup(nil, suggestedCategory, listed(func(item Item[I]) bool { return item.Suggested }))
-	var seen []string
-	for _, item := range s.items {
-		if slices.Contains(seen, item.Category) {
+	var suggested []int
+	var categories []string
+	byCategory := make(map[string][]int)
+	for i, item := range s.items {
+		if !slices.Contains(categories, item.Category) {
+			categories = append(categories, item.Category)
+		}
+		if item.SearchOnly {
 			continue
 		}
-		seen = append(seen, item.Category)
-		rows = s.appendGroup(rows, item.Category, listed(func(other Item[I]) bool { return other.Category == item.Category }))
+		if item.Suggested {
+			suggested = append(suggested, i)
+		}
+		byCategory[item.Category] = append(byCategory[item.Category], i)
+	}
+	rows := s.appendGroup(nil, suggestedCategory, suggested)
+	for _, cat := range categories {
+		rows = s.appendGroup(rows, cat, byCategory[cat])
 	}
 	return rows
 }
@@ -180,23 +187,9 @@ func (s Select[I]) appendGroup(rows []row, title string, indexes []int) []row {
 		rows = append(rows, row{header: title, item: -1})
 	}
 	for _, i := range indexes {
-		rows = append(rows, s.itemRow(i))
+		rows = append(rows, row{item: i, disabled: s.items[i].Disabled})
 	}
 	return rows
-}
-
-func (s Select[I]) itemRow(index int) row {
-	return row{item: index, disabled: s.items[index].Disabled}
-}
-
-func (s Select[I]) indexesWhere(match func(Item[I]) bool) []int {
-	var indexes []int
-	for i, item := range s.items {
-		if match(item) {
-			indexes = append(indexes, i)
-		}
-	}
-	return indexes
 }
 
 func (s Select[I]) matchRows(query string) []row {
@@ -220,7 +213,7 @@ func (s Select[I]) matchRows(query string) []row {
 	}
 	rows := make([]row, len(ranked))
 	for position, i := range ranked {
-		rows[position] = s.itemRow(i)
+		rows[position] = row{item: i, disabled: s.items[i].Disabled}
 	}
 	return rows
 }
@@ -295,8 +288,7 @@ func (s Select[I]) footerHeight(screen Size) int {
 }
 
 func (s Select[I]) footerLines(width int) []string {
-	label := lipgloss.NewStyle().Foreground(s.palette.Text).Bold(true)
-	key := lipgloss.NewStyle().Foreground(s.palette.Muted)
+	label, key := ui.Fg(s.palette.Text).Bold(true), ui.Fg(s.palette.Muted)
 	var lines []string
 	for _, slot := range s.footerSlots(width) {
 		action := s.actions[slot.action]
@@ -335,10 +327,7 @@ func (s Select[I]) visibleFrom(height int) int {
 	for top > 0 && !s.rows[top-1].selectable() {
 		top--
 	}
-	if top < offset {
-		offset = top
-	}
-	return max(offset, s.cursor-height+1)
+	return max(min(offset, top), s.cursor-height+1)
 }
 
 func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
@@ -393,7 +382,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 	before := s.input.Value()
 	input, cmd := s.input.Update(msg)
 	s.input = input
-	if query := input.Value(); query != before {
+	if input.Value() != before {
 		s = s.rebuild()
 		s.cursor, s.offset = s.nextSelectable(-1, 1), 0
 	}
@@ -422,8 +411,7 @@ func (s Select[I]) Panel(screen Size) Panel {
 
 	lines := append(append(header(s.palette, s.title, width), note...), strings.Repeat(" ", inset)+input.View(), "")
 	if len(s.rows) == 0 {
-		empty := lipgloss.NewStyle().Foreground(s.palette.Muted).Render("No results found")
-		lines = append(lines, strings.Repeat(" ", inset)+empty)
+		lines = append(lines, strings.Repeat(" ", inset)+ui.Fg(s.palette.Muted).Render("No results found"))
 	}
 	from := s.visibleFrom(height)
 	for i := from; i < min(from+height, len(s.rows)); i++ {
@@ -437,19 +425,17 @@ func (s Select[I]) Panel(screen Size) Panel {
 
 func (s Select[I]) renderRow(r row, selected bool, width int) string {
 	if r.item < 0 {
-		title := ansi.Truncate(r.header, max(width-2*inset, 0), "…")
-		return strings.Repeat(" ", inset) + lipgloss.NewStyle().Foreground(s.palette.Muted).Bold(true).Render(title)
+		return strings.Repeat(" ", inset) + ui.Fg(s.palette.Muted).Bold(true).Render(ui.Truncate(r.header, width-2*inset))
 	}
 	item := s.items[r.item]
-	text := lipgloss.NewStyle().Foreground(s.palette.Text)
-	muted := lipgloss.NewStyle().Foreground(s.palette.Muted)
+	text, muted := ui.Fg(s.palette.Text), ui.Fg(s.palette.Muted)
 	if item.Disabled {
 		text = muted
 	}
 	bar := " "
 	if selected {
 		text = text.Background(s.palette.Selected)
-		muted = lipgloss.NewStyle().Foreground(s.palette.Secondary).Background(s.palette.Selected)
+		muted = ui.Fg(s.palette.Secondary).Background(s.palette.Selected)
 		bar = text.Foreground(s.palette.Build).Render("┃")
 	}
 	marker, markerStyle := " ", text
@@ -465,14 +451,14 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 	}
 
 	room := max(width-2*inset, 0)
-	hint := ansi.Truncate(item.Hint, room/2, "…")
+	hint := ui.Truncate(item.Hint, room/2)
 	if hint != "" {
 		room = max(room-lipgloss.Width(hint)-2, 0)
 	}
-	title := ansi.Truncate(item.Title, room, "…")
+	title := ui.Truncate(item.Title, room)
 	description := ""
 	if left := room - lipgloss.Width(title) - 1; item.Description != "" && left > 1 {
-		description = " " + ansi.Truncate(item.Description, left, "…")
+		description = " " + ui.Truncate(item.Description, left)
 	}
 	gap := max(width-2*inset-lipgloss.Width(title)-lipgloss.Width(description)-lipgloss.Width(hint), 0)
 	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)+hint) +

@@ -1,6 +1,7 @@
 package dock
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -8,7 +9,6 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -46,9 +46,9 @@ func NewQuestion(palette ui.Palette, request domain.RuntimeRequest) (Question, t
 		})
 		if match >= 0 {
 			answers[i] = answer{cursor: match, picked: []int{match}}
-			continue
+		} else {
+			answers[i] = answer{custom: q.InitialAnswer}
 		}
-		answers[i] = answer{custom: q.InitialAnswer}
 	}
 	return Question{palette: palette, request: request, answers: answers, input: input}.enter(0)
 }
@@ -72,19 +72,14 @@ func (q Question) steps() int {
 	return count
 }
 
-func (q Question) reviewing() bool { return q.step >= len(q.request.Questions) }
-
+func (q Question) reviewing() bool                   { return q.step >= len(q.request.Questions) }
 func (q Question) current() domain.UserInputQuestion { return q.request.Questions[q.step] }
 
 func rowCount(question domain.UserInputQuestion) int {
-	if allowsCustom(question) {
+	if question.AllowCustomAnswer || len(question.Options) == 0 {
 		return len(question.Options) + 1
 	}
 	return len(question.Options)
-}
-
-func allowsCustom(question domain.UserInputQuestion) bool {
-	return question.AllowCustomAnswer || len(question.Options) == 0
 }
 
 func (q Question) with(change answer) Question {
@@ -106,14 +101,13 @@ func (q Question) edit() (Question, tea.Cmd) {
 	q.editing = true
 	q.input.SetValue(q.answers[q.step].custom)
 	q.input.CursorEnd()
-	cmd := q.input.Focus()
-	return q, cmd
+	return q, q.input.Focus()
 }
 
 func (q Question) commit() Question {
-	question, change := q.current(), q.answers[q.step]
+	change := q.answers[q.step]
 	change.custom = strings.TrimSpace(q.input.Value())
-	if change.custom != "" && !question.MultiSelect {
+	if change.custom != "" && !q.current().MultiSelect {
 		change.picked = nil
 	}
 	q = q.with(change)
@@ -130,8 +124,9 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 	if !isKey {
 		return q, Result{}
 	}
+	name := key.String()
 	if len(q.request.Questions) == 0 {
-		switch key.String() {
+		switch name {
 		case "enter":
 			if !armed {
 				return q, Result{Handled: true}
@@ -142,7 +137,7 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 		}
 		return q, Result{}
 	}
-	switch name := key.String(); name {
+	switch name {
 	case "esc":
 		return q.dismiss()
 	case "left", "h", "shift+tab":
@@ -151,48 +146,45 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 		return q.move(1)
 	case "enter":
 		if !armed {
-			break
+			return q, Result{Handled: true}
 		}
 		if q.reviewing() {
 			return q.submit()
 		}
 		return q.choose(q.answers[q.step].cursor)
-	default:
-		if q.reviewing() {
-			return q, Result{}
-		}
-		change := q.answers[q.step]
-		switch name {
-		case "up", "k":
-			change.cursor = cycle(change.cursor, -1, rowCount(q.current()))
-			return q.with(change), Result{Handled: true}
-		case "down", "j":
-			change.cursor = cycle(change.cursor, 1, rowCount(q.current()))
-			return q.with(change), Result{Handled: true}
-		case "space":
-			if !armed {
-				return q, Result{Handled: true}
-			}
-			return q.choose(change.cursor)
-		}
-		number, err := strconv.Atoi(name)
-		if err != nil || number < 1 || number > rowCount(q.current()) {
-			return q, Result{}
-		}
-		if !armed {
-			break
-		}
-		return q.choose(number - 1)
 	}
-	return q, Result{Handled: true}
+	if q.reviewing() {
+		return q, Result{}
+	}
+	change := q.answers[q.step]
+	switch name {
+	case "up", "k":
+		change.cursor = cycle(change.cursor, -1, rowCount(q.current()))
+		return q.with(change), Result{Handled: true}
+	case "down", "j":
+		change.cursor = cycle(change.cursor, 1, rowCount(q.current()))
+		return q.with(change), Result{Handled: true}
+	case "space":
+		if !armed {
+			return q, Result{Handled: true}
+		}
+		return q.choose(change.cursor)
+	}
+	number, err := strconv.Atoi(name)
+	if err != nil || number < 1 || number > rowCount(q.current()) {
+		return q, Result{}
+	}
+	if !armed {
+		return q, Result{Handled: true}
+	}
+	return q.choose(number - 1)
 }
 
 func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Result) {
 	switch key {
 	case "esc":
 		if len(q.current().Options) == 0 {
-			q = q.commit()
-			return q, Result{Handled: true}
+			return q.commit(), Result{Handled: true}
 		}
 		q.editing = false
 		q.input.Blur()
@@ -206,8 +198,7 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 		case q.current().MultiSelect:
 			return q, Result{Handled: true}
 		case q.answers[q.step].custom == "" && q.current().Required:
-			next, cmd := q.edit()
-			return next, Result{Handled: true, Cmd: cmd}
+			return handled(q.edit())
 		default:
 			return q.advance()
 		}
@@ -218,28 +209,25 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 	}
 	var cmd tea.Cmd
 	q.input, cmd = q.input.Update(msg)
-	return q, Result{Handled: true, Cmd: cmd}
+	return handled(q, cmd)
 }
 
 func (q Question) move(delta int) (Prompt, Result) {
-	next, cmd := q.enter(cycle(q.step, delta, q.steps()))
-	return next, Result{Handled: true, Cmd: cmd}
+	return handled(q.enter(cycle(q.step, delta, q.steps())))
 }
 
 func (q Question) advance() (Prompt, Result) {
 	if q.step+1 >= q.steps() {
 		return q.submit()
 	}
-	next, cmd := q.enter(q.step + 1)
-	return next, Result{Handled: true, Cmd: cmd}
+	return handled(q.enter(q.step + 1))
 }
 
 func (q Question) choose(row int) (Prompt, Result) {
 	question, change := q.current(), q.answers[q.step]
 	change.cursor = row
 	if row >= len(question.Options) {
-		next, cmd := q.with(change).edit()
-		return next, Result{Handled: true, Cmd: cmd}
+		return handled(q.with(change).edit())
 	}
 	if question.MultiSelect {
 		if at := slices.Index(change.picked, row); at >= 0 {
@@ -258,11 +246,7 @@ func (q Question) values(i int) []string {
 	var values []string
 	for _, row := range given.picked {
 		option := question.Options[row]
-		if option.Value != "" {
-			values = append(values, option.Value)
-			continue
-		}
-		values = append(values, option.Label)
+		values = append(values, cmp.Or(option.Value, option.Label))
 	}
 	if given.custom != "" {
 		values = append(values, given.custom)
@@ -278,7 +262,7 @@ func (q Question) submit() (Prompt, Result) {
 		case len(values) == 0 && question.Required:
 			next, cmd := q.enter(i)
 			next.warning = "An answer is required"
-			return next, Result{Handled: true, Cmd: cmd}
+			return handled(next, cmd)
 		case len(values) == 0:
 		case question.MultiSelect:
 			answers[question.ID] = values
@@ -302,8 +286,7 @@ func (q Question) Click(x, y int, size Size, armed bool) (Prompt, Result) {
 	case id == submitTarget:
 		return q.submit()
 	case q.reviewing():
-		next, cmd := q.enter(id)
-		return next, Result{Handled: true, Cmd: cmd}
+		return handled(q.enter(id))
 	case q.editing:
 		q = q.commit()
 	}
@@ -323,11 +306,10 @@ func (q Question) View(size Size) []string { return q.layout(size).rows }
 
 func (q Question) layout(size Size) sheet {
 	s := newSheet(q.palette, q.palette.Selected, size.Width).add("")
-	text := lipgloss.NewStyle().Foreground(q.palette.Text)
-	muted := lipgloss.NewStyle().Foreground(q.palette.Muted)
+	text, muted := ui.Fg(q.palette.Text), ui.Fg(q.palette.Muted)
 	if len(q.request.Questions) == 0 {
-		s = s.text(q.request.Prompt, q.palette.Text).add("")
-		return s.footer(hint(q.palette, "enter", "continue", "esc", "dismiss"))
+		return s.text(q.request.Prompt, q.palette.Text).add("").
+			footer(hint(q.palette, "enter", "continue", "esc", "dismiss"))
 	}
 	title := "Question"
 	if q.reviewing() {
@@ -342,14 +324,8 @@ func (q Question) layout(size Size) sheet {
 	keys := []string{"↑↓", "select", "enter", "choose"}
 	if q.reviewing() {
 		for i, question := range q.request.Questions {
-			label := question.Header
-			if label == "" {
-				label = question.Question
-			}
-			given := strings.Join(q.values(i), ", ")
-			if given == "" {
-				given = "(no answer)"
-			}
+			label := cmp.Or(question.Header, question.Question)
+			given := cmp.Or(strings.Join(q.values(i), ", "), "(no answer)")
 			s = s.clickable(i, muted.Render(ui.Sanitize(label)+": ")+text.Render(ui.Sanitize(given)))
 		}
 		keys = []string{"enter", "submit"}
@@ -379,8 +355,7 @@ func (q Question) layout(size Size) sheet {
 
 func (q Question) options(s sheet, room int) sheet {
 	question, given := q.current(), q.answers[q.step]
-	text := lipgloss.NewStyle().Foreground(q.palette.Text)
-	muted := lipgloss.NewStyle().Foreground(q.palette.Muted)
+	text, muted := ui.Fg(q.palette.Text), ui.Fg(q.palette.Muted)
 	blocks := make([][]string, rowCount(question))
 	for i := range blocks {
 		label, description, chosen := customLabel, "", given.custom != ""
@@ -392,18 +367,18 @@ func (q Question) options(s sheet, room int) sheet {
 		}
 		style := text
 		if i == given.cursor {
-			style = lipgloss.NewStyle().Foreground(q.palette.Secondary).Background(q.palette.Element)
+			style = ui.Fg(q.palette.Secondary).Background(q.palette.Element)
 		}
 		mark := ""
-		switch {
-		case question.MultiSelect && chosen:
-			mark = "[✓] "
-		case question.MultiSelect:
+		if question.MultiSelect {
 			mark = "[ ] "
+			if chosen {
+				mark = "[✓] "
+			}
 		}
 		line := style.Render(fmt.Sprintf("%d. %s%s", i+1, mark, label))
 		if chosen && !question.MultiSelect {
-			line += lipgloss.NewStyle().Foreground(q.palette.Success).Render(" ✓")
+			line += ui.Fg(q.palette.Success).Render(" ✓")
 		}
 		if i >= len(question.Options) && q.editing {
 			field := q.input
@@ -431,8 +406,7 @@ func (q Question) options(s sheet, room int) sheet {
 func windowStart(blocks [][]string, cursor, room int) int {
 	first, used := cursor, 0
 	for i := cursor; i >= 0; i-- {
-		used += len(blocks[i])
-		if used > room {
+		if used += len(blocks[i]); used > room {
 			break
 		}
 		first = i

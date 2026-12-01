@@ -24,30 +24,27 @@ type rowColors struct {
 
 func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []int) {
 	if len(file.Hunks) == 0 {
-		return []string{lipgloss.NewStyle().Foreground(palette.Muted).Render(ansi.Truncate(emptyNote(file), width, "…"))}, nil
+		return []string{ui.Fg(palette.Muted).Render(ui.Truncate(emptyNote(file), width))}, nil
 	}
-	numberWidth := minNumberWidth
-	if file.Snippet {
-		numberWidth = 0
-	}
-	for _, hunk := range file.Hunks {
-		if file.Snippet {
-			break
-		}
-		for _, line := range hunk.Lines {
-			numberWidth = max(numberWidth, len(strconv.Itoa(line.Number)))
+	numberWidth := 0
+	if !file.Snippet {
+		numberWidth = minNumberWidth
+		for _, hunk := range file.Hunks {
+			for _, line := range hunk.Lines {
+				numberWidth = max(numberWidth, len(strconv.Itoa(line.Number)))
+			}
 		}
 	}
-	band := lipgloss.NewStyle().Foreground(palette.Diff.Hunk).Background(palette.Panel).Width(width)
+	band := ui.Fg(palette.Diff.Hunk).Background(palette.Panel).Width(width)
 	for _, hunk := range file.Hunks {
 		starts = append(starts, len(lines))
 		if !file.Snippet {
-			lines = append(lines, band.Render(ansi.Truncate(" "+strings.TrimSpace(hunk.Header), width, "…")))
+			lines = append(lines, band.Render(ui.Truncate(" "+strings.TrimSpace(hunk.Header), width)))
 		}
 		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width)...)
 	}
 	if file.Truncated {
-		lines = append(lines, lipgloss.NewStyle().Foreground(palette.Muted).Render(ansi.Truncate("Diff truncated", width, "…")))
+		lines = append(lines, ui.Fg(palette.Muted).Render(ui.Truncate("Diff truncated", width)))
 	}
 	return lines, starts
 }

@@ -10,7 +10,6 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
@@ -22,6 +21,26 @@ const (
 	feedbackCharLimit  = 500
 	permissionRequired = "△ Permission required"
 )
+
+var permissionScrollSteps = map[string]int{
+	"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -bodyRows, "pgdown": bodyRows,
+}
+
+var defaultApprovalOptions = []domain.ApprovalOption{
+	{Decision: domain.ApprovalAccept, Label: "Allow once"},
+	{Decision: domain.ApprovalAcceptForSession, Label: "Allow session"},
+	{Decision: domain.ApprovalDecline, Label: "Deny"},
+	{Decision: domain.ApprovalCancel, Label: "Cancel"},
+}
+
+var requestKindDescriptions = map[domain.RequestKind]string{
+	domain.RequestKindCommand:         "Run a command",
+	domain.RequestKindFileRead:        "Read files",
+	domain.RequestKindFileChange:      "Change files",
+	domain.RequestKindMCPElicitation:  "Respond to an MCP server",
+	domain.RequestKindDynamicToolCall: "Use a tool",
+	domain.RequestKindAuthRefresh:     "Refresh sign-in",
+}
 
 type permBodyCache struct {
 	mu    sync.Mutex
@@ -49,15 +68,13 @@ type Permission struct {
 func NewPermission(palette ui.Palette, request domain.RuntimeRequest, item *domain.TurnItem, root string) Permission {
 	feedback := ui.NewInput(palette, "Tell the agent what to do instead")
 	feedback.CharLimit = feedbackCharLimit
-	p := Permission{palette: palette, request: request, item: item, root: root, feedback: feedback}
-	return p.prepare()
+	return Permission{palette: palette, request: request, item: item, root: root, feedback: feedback}.prepare()
 }
 
 func (p Permission) Refresh(request domain.RuntimeRequest, item *domain.TurnItem) Permission {
 	chosen := p.options()[p.selected].Decision
 	p.request, p.item = request, item
-	options := p.options()
-	p.selected = max(slices.IndexFunc(options, func(o domain.ApprovalOption) bool { return o.Decision == chosen }), 0)
+	p.selected = max(slices.IndexFunc(p.options(), func(o domain.ApprovalOption) bool { return o.Decision == chosen }), 0)
 	return p.prepare()
 }
 
@@ -87,12 +104,7 @@ func (p Permission) options() []domain.ApprovalOption {
 	if len(p.request.Options) > 0 {
 		return p.request.Options
 	}
-	return []domain.ApprovalOption{
-		{Decision: domain.ApprovalAccept, Label: "Allow once"},
-		{Decision: domain.ApprovalAcceptForSession, Label: "Allow session"},
-		{Decision: domain.ApprovalDecline, Label: "Deny"},
-		{Decision: domain.ApprovalCancel, Label: "Cancel"},
-	}
+	return defaultApprovalOptions
 }
 
 func (p Permission) Update(msg tea.Msg, size Size, armed bool) (Prompt, Result) {
@@ -103,24 +115,22 @@ func (p Permission) Update(msg tea.Msg, size Size, armed bool) (Prompt, Result) 
 	if !isKey {
 		return p, Result{}
 	}
-	switch key.String() {
+	switch name := key.String(); name {
 	case "left", "h", "shift+tab":
 		p.selected = cycle(p.selected, -1, len(p.options()))
 	case "right", "l", "tab":
 		p.selected = cycle(p.selected, 1, len(p.options()))
 	case "up", "k", "down", "j", "pgup", "pgdown":
-		step := map[string]int{"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -bodyRows, "pgdown": bodyRows}[key.String()]
 		if p.overflow(size) == 0 {
 			return p, Result{}
 		}
-		return p.Scroll(step, size), Result{Handled: true}
+		return p.Scroll(permissionScrollSteps[name], size), Result{Handled: true}
 	case "ctrl+f":
 		p.full, p.scroll = !p.full, 0
 	case "enter":
-		if !armed {
-			break
+		if armed {
+			return p.confirm()
 		}
-		return p.confirm()
 	case "esc":
 		return p, Result{Handled: true, Outcome: Dismissed{ThreadID: p.request.ThreadID, RequestID: p.request.ID}}
 	default:
@@ -143,15 +153,14 @@ func (p Permission) updateFeedback(msg tea.Msg, key string, armed bool) (Prompt,
 	}
 	var cmd tea.Cmd
 	p.feedback, cmd = p.feedback.Update(msg)
-	return p, Result{Handled: true, Cmd: cmd}
+	return handled(p, cmd)
 }
 
 func (p Permission) confirm() (Prompt, Result) {
 	decision := p.options()[p.selected].Decision
 	if decision == domain.ApprovalDecline && p.request.ResponseCapability.SupportsFeedback {
 		p.editing = true
-		cmd := p.feedback.Focus()
-		return p, Result{Handled: true, Cmd: cmd}
+		return handled(p, p.feedback.Focus())
 	}
 	return p, Result{Handled: true, Outcome: p.decided(decision, "")}
 }
@@ -179,15 +188,14 @@ func (p Permission) Scroll(delta int, size Size) Prompt {
 
 func (p Permission) View(size Size) []string { return p.layout(size).rows }
 
-func (p Permission) overflow(size Size) int {
-	body := p.body(newSheet(p.palette, p.palette.Warning, size.Width).inner())
-	return max(len(body)-p.visibleRows(size), 0)
+func (p Permission) newSheet(width int) sheet {
+	return newSheet(p.palette, p.palette.Warning, width)
 }
 
-func (p Permission) visibleRows(size Size) int {
+func (p Permission) overflow(size Size) int {
 	headRows := len(p.head(size.Width).rows)
-	tailRows := len(p.tail(newSheet(p.palette, p.palette.Warning, size.Width)).rows)
-	return p.visibleRowsFor(size, headRows, tailRows)
+	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
+	return max(len(p.body(p.newSheet(size.Width).inner()))-p.visibleRowsFor(size, headRows, tailRows), 0)
 }
 
 func (p Permission) visibleRowsFor(size Size, headRows, tailRows int) int {
@@ -199,11 +207,9 @@ func (p Permission) visibleRowsFor(size Size, headRows, tailRows int) int {
 }
 
 func (p Permission) head(width int) sheet {
-	s := newSheet(p.palette, p.palette.Warning, width).add("")
-	marker := lipgloss.NewStyle().Foreground(p.palette.Warning)
-	title := lipgloss.NewStyle().Foreground(p.palette.Text).Bold(true)
+	s := p.newSheet(width).add("")
 	sign, label, _ := strings.Cut(permissionRequired, " ")
-	s = s.add(marker.Render(sign) + " " + title.Render(label))
+	s = s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
 	return s.text(p.promptText, p.palette.Text).text(p.reasonText, p.palette.Muted)
 }
 
@@ -226,9 +232,13 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 	if item.Command != "" {
 		return "$ " + item.Command
 	}
+	verb := "Edit"
+	if path.Base(item.ToolName) == "Write" {
+		verb = "Write"
+	}
 	var lines []string
 	for _, file := range files {
-		lines = append(lines, "← "+changeVerb(*item)+" "+ui.RelativePath(root, file.Path))
+		lines = append(lines, "← "+verb+" "+ui.RelativePath(root, file.Path))
 	}
 	if len(lines) == 0 {
 		for _, change := range item.FileChanges {
@@ -271,7 +281,7 @@ func (p Permission) tail(s sheet) sheet {
 
 func (p Permission) layout(size Size) sheet {
 	s := p.head(size.Width)
-	tailRows := len(p.tail(newSheet(p.palette, s.accent, size.Width)).rows)
+	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
 	body := p.body(s.inner())
 	visible := p.visibleRowsFor(size, len(s.rows), tailRows)
 	if len(body) > 0 && visible > 0 {
@@ -296,26 +306,23 @@ func (p Permission) body(width int) []string {
 	}
 	if p.bodyCache != nil {
 		p.bodyCache.mu.Lock()
-		if p.bodyCache.width == width {
-			rows := p.bodyCache.rows
-			p.bodyCache.mu.Unlock()
-			return rows
-		}
+		cachedWidth, cachedRows := p.bodyCache.width, p.bodyCache.rows
 		p.bodyCache.mu.Unlock()
+		if cachedWidth == width {
+			return cachedRows
+		}
 	}
 	rows := p.renderBody(width)
 	if p.bodyCache != nil {
 		p.bodyCache.mu.Lock()
-		p.bodyCache.width = width
-		p.bodyCache.rows = rows
+		p.bodyCache.width, p.bodyCache.rows = width, rows
 		p.bodyCache.mu.Unlock()
 	}
 	return rows
 }
 
 func (p Permission) renderBody(width int) []string {
-	muted := lipgloss.NewStyle().Foreground(p.palette.Muted)
-	text := lipgloss.NewStyle().Foreground(p.palette.Text)
+	muted, text := ui.Fg(p.palette.Muted), ui.Fg(p.palette.Text)
 	if p.item != nil && p.item.Command == "" {
 		if len(p.files) > 0 {
 			var rows []string
@@ -333,13 +340,6 @@ func (p Permission) renderBody(width int) []string {
 	return wrapped(p.subject, width, text)
 }
 
-func changeVerb(item domain.TurnItem) string {
-	if path.Base(item.ToolName) == "Write" {
-		return "Write"
-	}
-	return "Edit"
-}
-
 func compactInput(input any) string {
 	if input == nil {
 		return ""
@@ -352,20 +352,8 @@ func compactInput(input any) string {
 }
 
 func describe(kind domain.RequestKind) string {
-	switch kind {
-	case domain.RequestKindCommand:
-		return "Run a command"
-	case domain.RequestKindFileRead:
-		return "Read files"
-	case domain.RequestKindFileChange:
-		return "Change files"
-	case domain.RequestKindMCPElicitation:
-		return "Respond to an MCP server"
-	case domain.RequestKindDynamicToolCall:
-		return "Use a tool"
-	case domain.RequestKindAuthRefresh:
-		return "Refresh sign-in"
-	default:
-		return "Continue"
+	if text, ok := requestKindDescriptions[kind]; ok {
+		return text
 	}
+	return "Continue"
 }

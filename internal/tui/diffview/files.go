@@ -138,14 +138,9 @@ func repairTruncatedHunk(hunk string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	oldStartStr, _, _ := strings.Cut(oldRange, ",")
-	newStartStr, _, _ := strings.Cut(newRange, ",")
-	oldStart, err := strconv.Atoi(oldStartStr)
-	if err != nil || oldStart < 0 {
-		return "", false
-	}
-	newStart, err := strconv.Atoi(newStartStr)
-	if err != nil || newStart < 0 {
+	oldStart, err1 := strconv.Atoi(strings.SplitN(oldRange, ",", 2)[0])
+	newStart, err2 := strconv.Atoi(strings.SplitN(newRange, ",", 2)[0])
+	if err1 != nil || oldStart < 0 || err2 != nil || newStart < 0 {
 		return "", false
 	}
 	body = strings.TrimSuffix(body, "\n")
