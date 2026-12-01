@@ -259,3 +259,67 @@ func TestThreadShellStatusPillPriorityAndUnseenState(t *testing.T) {
 		t.Fatalf("expected worktree thread to report UsesIsolatedWorktree=true")
 	}
 }
+
+func TestNormalizeEffort(t *testing.T) {
+	valid := map[string]string{
+		"":             "",
+		"   ":          "",
+		"none":         "none",
+		"MINIMAL":      "minimal",
+		" low ":        "low",
+		"Medium":       "medium",
+		"HIGH":         "high",
+		"xhigh":        "xhigh",
+		"max":          "max",
+		"ultra":        "ultra",
+		" UltraThink ": "ultrathink",
+	}
+	for input, want := range valid {
+		got, err := NormalizeEffort(input)
+		if err != nil {
+			t.Fatalf("NormalizeEffort(%q) returned unexpected error: %v", input, err)
+		}
+		if got != want {
+			t.Fatalf("NormalizeEffort(%q) = %q, want %q", input, got, want)
+		}
+	}
+
+	for _, bad := range []string{"extreme", "default", "fast"} {
+		if got, err := NormalizeEffort(bad); err == nil {
+			t.Fatalf("NormalizeEffort(%q) = %q, want error", bad, got)
+		}
+	}
+}
+
+func TestBuildThreadShellCountsSubagents(t *testing.T) {
+	tid := NewThreadID()
+	now := time.Now().UTC()
+	proj := ThreadProjection{
+		Thread: AppThread{
+			ID:      tid,
+			Lineage: ThreadLineage{RootThreadID: tid},
+		},
+		Subagents: []Subagent{
+			{ID: NewNodeID(), Origin: SubagentOriginAppOwned, Status: SubagentStatusRunning},
+			{ID: NewNodeID(), Origin: SubagentOriginAppOwned, Status: SubagentStatusPending},
+			{ID: NewNodeID(), Origin: SubagentOriginAppOwned, Status: SubagentStatusCompleted},
+			{ID: NewNodeID(), Origin: SubagentOriginProviderNative, Status: SubagentStatusWaiting},
+			{ID: NewNodeID(), Origin: SubagentOriginProviderNative, Status: SubagentStatusFailed},
+		},
+		UpdatedAt: now,
+	}
+
+	shell := BuildThreadShell(proj)
+	if shell.SubagentCount != 5 {
+		t.Fatalf("SubagentCount = %d, want 5", shell.SubagentCount)
+	}
+	if shell.RunningTaskCount != 2 {
+		t.Fatalf("RunningTaskCount = %d, want 2", shell.RunningTaskCount)
+	}
+	if shell.RunningNativeCount != 1 {
+		t.Fatalf("RunningNativeCount = %d, want 1", shell.RunningNativeCount)
+	}
+	if !proj.AwaitsDelegatedWork() {
+		t.Fatal("expected AwaitsDelegatedWork to report true when subagents are running")
+	}
+}

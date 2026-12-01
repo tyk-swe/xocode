@@ -39,8 +39,6 @@ const (
 	WorkflowStepAgent WorkflowStepKind = "agent"
 	WorkflowStepShell WorkflowStepKind = "shell"
 	WorkflowStepAsk   WorkflowStepKind = "ask"
-	WorkflowStepWait  WorkflowStepKind = "wait"
-	WorkflowStepSleep WorkflowStepKind = "sleep"
 )
 
 type WorkflowStepStatus string
@@ -63,34 +61,11 @@ const (
 	WorkflowAskCancelled WorkflowAskStatus = "cancelled"
 )
 
-// WorkflowDefinition describes a YAML-authored durable pipeline in `.xocode/workflows/*.yaml`.
-type WorkflowDefinition struct {
-	Name        string             `yaml:"name" json:"name"`
-	Version     int                `yaml:"version" json:"version"`
-	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
-	Steps       []WorkflowStepSpec `yaml:"steps" json:"steps"`
-}
-
-// WorkflowStepSpec defines one declarative step inside a WorkflowDefinition.
-type WorkflowStepSpec struct {
-	Name     string              `yaml:"name" json:"name"`
-	Kind     WorkflowStepKind    `yaml:"kind" json:"kind"` // "agent" | "shell" | "ask"
-	Prompt   string              `yaml:"prompt,omitempty" json:"prompt,omitempty"`
-	Command  string              `yaml:"command,omitempty" json:"command,omitempty"`
-	Provider ProviderInstanceID  `yaml:"provider,omitempty" json:"provider,omitempty"`
-	Model    string              `yaml:"model,omitempty" json:"model,omitempty"`
-	Mode     RuntimeMode         `yaml:"mode,omitempty" json:"mode,omitempty"`
-	Question string              `yaml:"question,omitempty" json:"question,omitempty"`
-	Choices  []WorkflowAskOption `yaml:"choices,omitempty" json:"choices,omitempty"`
-	OnChoice map[string]string   `yaml:"on_choice,omitempty" json:"onChoice,omitempty"` // choice -> "continue" | "cancel" | step name
-	Timeout  string              `yaml:"timeout,omitempty" json:"timeout,omitempty"`
-	Cwd      string              `yaml:"cwd,omitempty" json:"cwd,omitempty"`
-}
-
 type WorkflowAskOption struct {
-	Value       string `yaml:"value" json:"value"`
-	Label       string `yaml:"label" json:"label"`
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Value         string `yaml:"value" json:"value"`
+	Label         string `yaml:"label" json:"label"`
+	Description   string `yaml:"description,omitempty" json:"description,omitempty"`
+	RequireReason bool   `yaml:"require_reason,omitempty" json:"requireReason,omitempty"`
 }
 
 // WorkflowRun is the durable persisted state of a workflow execution.

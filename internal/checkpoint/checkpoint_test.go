@@ -1251,3 +1251,41 @@ func TestWorkspaceGitInspectAndFourModeDiffs(t *testing.T) {
 		t.Fatalf("expected linked detached worktree status, got %+v", wtStatus)
 	}
 }
+
+func TestListAllCheckpointRefsIgnoresInheritedGitEnv(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	if _, err := store.CaptureBaseline(ctx, repo, "thr_alpha"); err != nil {
+		t.Fatalf("CaptureBaseline alpha: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "alpha.txt"), "one\n")
+	if _, err := store.CaptureTurn(ctx, repo, "thr_alpha", 1); err != nil {
+		t.Fatalf("CaptureTurn alpha: %v", err)
+	}
+	if _, err := store.CaptureBaseline(ctx, repo, "thr_beta"); err != nil {
+		t.Fatalf("CaptureBaseline beta: %v", err)
+	}
+
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "bogus.git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "bogus.index"))
+
+	refs, err := store.ListAllCheckpointRefs(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListAllCheckpointRefs: %v", err)
+	}
+	want := []string{
+		"refs/xocode/checkpoints/thr_alpha/0",
+		"refs/xocode/checkpoints/thr_alpha/1",
+		"refs/xocode/checkpoints/thr_beta/0",
+	}
+	if len(refs) != len(want) {
+		t.Fatalf("ListAllCheckpointRefs returned %v, want %v", refs, want)
+	}
+	for i := range want {
+		if refs[i] != want[i] {
+			t.Fatalf("refs[%d] = %q, want %q (all=%v)", i, refs[i], want[i], refs)
+		}
+	}
+}

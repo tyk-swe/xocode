@@ -480,6 +480,29 @@ func (s *Store) ListRefs(ctx context.Context, repoDir, threadID string) ([]Check
 	return refs, nil
 }
 
+func (s *Store) ListAllCheckpointRefs(ctx context.Context, repoDir string) ([]string, error) {
+	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
+	if err != nil {
+		return nil, err
+	}
+	res, err := runGit(ctx, gitExecOptions{
+		op:      "list-all-refs",
+		dir:     workspaceDir,
+		args:    []string{"for-each-ref", "--format=%(refname)", CheckpointRefsPrefix},
+		timeout: s.commandTimeout(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var refs []string
+	for line := range strings.Lines(string(res.stdout)) {
+		if ref := strings.TrimSpace(line); ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs, nil
+}
+
 // DeleteRef removes a single hidden checkpoint ref. Deleting a non-existent ref is a no-op.
 func (s *Store) DeleteRef(ctx context.Context, repoDir, ref string) error {
 	if err := validateRefArg(ref); err != nil {
@@ -582,6 +605,10 @@ func ResolveRef(ctx context.Context, repoDir, ref string) (string, error) {
 
 func ListRefs(ctx context.Context, repoDir, threadID string) ([]CheckpointRefInfo, error) {
 	return DefaultStore.ListRefs(ctx, repoDir, threadID)
+}
+
+func ListAllCheckpointRefs(ctx context.Context, repoDir string) ([]string, error) {
+	return DefaultStore.ListAllCheckpointRefs(ctx, repoDir)
 }
 
 func DeleteRef(ctx context.Context, repoDir, ref string) error {
