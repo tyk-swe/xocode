@@ -2,18 +2,17 @@ package checkpoint
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Checkpoint describes a captured hidden-ref Git checkpoint snapshot.
 type Checkpoint struct {
 	ThreadID     string
 	Ordinal      int
@@ -27,7 +26,6 @@ type Checkpoint struct {
 	CapturedAt   time.Time
 }
 
-// CheckpointRefInfo describes an existing checkpoint ref stored in a Git repository.
 type CheckpointRefInfo struct {
 	ThreadID  string
 	Ordinal   int
@@ -35,20 +33,17 @@ type CheckpointRefInfo struct {
 	CommitOID string
 }
 
-// CaptureOptions configures a checkpoint capture operation.
 type CaptureOptions struct {
 	RepoDir      string
 	ThreadID     string
 	Ordinal      int
-	ParentRef    string   // Optional ref or commit OID to parent this checkpoint to.
-	ExcludePaths []string // Relative paths excluded from snapshot capture.
-	Message      string   // Optional commit message override.
+	ParentRef    string
+	ExcludePaths []string
+	Message      string
 	Timeout      time.Duration
-	// SkipIfExists returns the existing checkpoint without recapturing when the ref already exists.
 	SkipIfExists bool
 }
 
-// Store manages hidden-ref Git checkpoints, diffs, and restores with per-repository locking.
 type Store struct {
 	CaptureTimeout  time.Duration
 	BaselineTimeout time.Duration
@@ -60,10 +55,8 @@ type Store struct {
 	locks   map[string]*sync.Mutex
 }
 
-// DefaultStore is the shared Store used by package-level convenience functions.
 var DefaultStore = NewStore()
 
-// NewStore creates a new Store with sensible defaults.
 func NewStore() *Store {
 	return &Store{
 		CaptureTimeout:  defaultCaptureTimeout,
@@ -91,43 +84,25 @@ func (s *Store) lockRepo(key string) func() {
 	return mu.Unlock
 }
 
+func positiveDuration(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
+}
+
 func (s *Store) commandTimeout() time.Duration {
-	if s.CommandTimeout > 0 {
-		return s.CommandTimeout
-	}
-	return defaultCommandTimeout
+	return positiveDuration(s.CommandTimeout, defaultCommandTimeout)
 }
-
 func (s *Store) captureTimeout() time.Duration {
-	if s.CaptureTimeout > 0 {
-		return s.CaptureTimeout
-	}
-	return defaultCaptureTimeout
+	return positiveDuration(s.CaptureTimeout, defaultCaptureTimeout)
 }
-
 func (s *Store) baselineTimeout() time.Duration {
-	if s.BaselineTimeout > 0 {
-		return s.BaselineTimeout
-	}
-	return defaultBaselineTimeout
+	return positiveDuration(s.BaselineTimeout, defaultBaselineTimeout)
 }
+func (s *Store) authorName() string  { return cmp.Or(s.AuthorName, defaultAuthorName) }
+func (s *Store) authorEmail() string { return cmp.Or(s.AuthorEmail, defaultAuthorEmail) }
 
-func (s *Store) authorName() string {
-	if s.AuthorName != "" {
-		return s.AuthorName
-	}
-	return defaultAuthorName
-}
-
-func (s *Store) authorEmail() string {
-	if s.AuthorEmail != "" {
-		return s.AuthorEmail
-	}
-	return defaultAuthorEmail
-}
-
-// CaptureBaseline captures the pre-first-turn baseline checkpoint (ordinal 0) for threadID.
-// If ordinal 0 already exists, it returns the existing checkpoint without overwriting it.
 func (s *Store) CaptureBaseline(ctx context.Context, repoDir, threadID string, excludePaths ...string) (*Checkpoint, error) {
 	return s.Capture(ctx, CaptureOptions{
 		RepoDir:      repoDir,
@@ -139,8 +114,6 @@ func (s *Store) CaptureBaseline(ctx context.Context, repoDir, threadID string, e
 	})
 }
 
-// CaptureTurn captures a turn-end checkpoint at ordinal (must be >= 1), parented to
-// the previous checkpoint (ordinal - 1) if present.
 func (s *Store) CaptureTurn(ctx context.Context, repoDir, threadID string, ordinal int, excludePaths ...string) (*Checkpoint, error) {
 	if ordinal < 1 {
 		return nil, fmt.Errorf("%w: turn ordinal must be >= 1, got %d", ErrInvalidOrdinal, ordinal)
@@ -159,21 +132,12 @@ func (s *Store) CaptureTurn(ctx context.Context, repoDir, threadID string, ordin
 	})
 }
 
-// Capture snapshots the working tree (tracked + untracked non-ignored files) into a hidden Git ref
-// using an isolated temporary GIT_INDEX_FILE. The user's real Git index, stash, and active branch
-// are never modified.
 func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, error) {
 	ref, err := RefName(opts.ThreadID, opts.Ordinal)
 	if err != nil {
 		return nil, err
 	}
-
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = s.captureTimeout()
-	}
-
-	// Bound the entire capture operation with a single deadline.
+	timeout := positiveDuration(opts.Timeout, s.captureTimeout())
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -188,7 +152,6 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	unlock := s.lockRepo(repoRoot)
 	defer unlock()
 
-	// If SkipIfExists is requested (e.g. baseline capture), return existing checkpoint metadata.
 	if opts.SkipIfExists {
 		if existingOID, ok, err := resolveCommitRef(capCtx, workspaceDir, ref, timeout); err != nil {
 			return nil, err
@@ -202,7 +165,6 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		return nil, err
 	}
 
-	// Resolve optional parent checkpoint commit before mutating anything.
 	var parentOID string
 	if opts.ParentRef != "" {
 		if resolved, ok, err := resolveCommitRef(capCtx, workspaceDir, opts.ParentRef, timeout); err != nil {
@@ -215,63 +177,25 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		parentOID = headOID
 	}
 
-	// Create an isolated temporary directory for GIT_INDEX_FILE.
-	// Note: the index file path must NOT exist yet when git first writes to it.
-	tmpDir, err := os.MkdirTemp("", "xocode-checkpoint-index-*")
-	if err != nil {
-		return nil, fmt.Errorf("checkpoint: create temp index dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	tempIndexPath := filepath.Join(tmpDir, "index")
-	indexEnv := map[string]string{
-		"GIT_INDEX_FILE":      tempIndexPath,
+	authorEnv := map[string]string{
 		"GIT_AUTHOR_NAME":     s.authorName(),
 		"GIT_AUTHOR_EMAIL":    s.authorEmail(),
 		"GIT_COMMITTER_NAME":  s.authorName(),
 		"GIT_COMMITTER_EMAIL": s.authorEmail(),
 	}
-
-	// Seed the scratch index with HEAD so files outside a subdirectory workspace are preserved.
-	if headExists {
-		args := append([]string{}, scratchIndexConfigFlags...)
-		args = append(args, "read-tree", headOID)
-		if _, err := runGit(capCtx, gitExecOptions{
-			op:      "capture.read-tree",
-			dir:     workspaceDir,
-			args:    args,
-			env:     indexEnv,
-			timeout: timeout,
-		}); err != nil {
-			return nil, err
-		}
-	}
-
-	// Filter ignored exclude paths (git add rejects pathspecs pointing to ignored directories).
-	activeExcludes := filterIgnoredExcludePaths(capCtx, workspaceDir, opts.ExcludePaths, timeout)
-	excludeSpecs := normalizeExcludePathspecs(activeExcludes)
-
-	// Stage all tracked modifications, deletions, and untracked non-ignored files into the scratch index.
-	addArgs := append([]string{}, scratchIndexConfigFlags...)
-	addArgs = append(addArgs, "add", "-A", "--", ".")
-	addArgs = append(addArgs, excludeSpecs...)
-	if _, err := runGit(capCtx, gitExecOptions{
-		op:      "capture.add",
-		dir:     workspaceDir,
-		args:    addArgs,
-		env:     indexEnv,
-		timeout: timeout,
-	}); err != nil {
+	indexEnv, cleanup, err := stageWorkspaceToTempIndex(
+		capCtx, workspaceDir, "capture", "xocode-checkpoint-index-*",
+		headOID, headExists, opts.ExcludePaths, nil, authorEnv, timeout,
+	)
+	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 
-	// Write the tree object from the scratch index.
-	writeTreeArgs := append([]string{}, scratchIndexConfigFlags...)
-	writeTreeArgs = append(writeTreeArgs, "write-tree")
 	treeRes, err := runGit(capCtx, gitExecOptions{
 		op:      "capture.write-tree",
 		dir:     workspaceDir,
-		args:    writeTreeArgs,
+		args:    slices.Concat(scratchIndexConfigFlags, []string{"write-tree"}),
 		env:     indexEnv,
 		timeout: timeout,
 	})
@@ -283,12 +207,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		return nil, errors.New("checkpoint: git write-tree returned empty tree oid")
 	}
 
-	// Build commit message.
-	msg := opts.Message
-	if msg == "" {
-		msg = fmt.Sprintf("xocode checkpoint ref=%s thread=%s ordinal=%d", ref, opts.ThreadID, opts.Ordinal)
-	}
-
+	msg := cmp.Or(opts.Message, fmt.Sprintf("xocode checkpoint ref=%s thread=%s ordinal=%d", ref, opts.ThreadID, opts.Ordinal))
 	commitArgs := []string{"commit-tree", treeOID}
 	if parentOID != "" {
 		commitArgs = append(commitArgs, "-p", parentOID)
@@ -310,13 +229,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		return nil, errors.New("checkpoint: git commit-tree returned empty commit oid")
 	}
 
-	// Publish the hidden ref atomically without touching HEAD, branches, stash, or user index.
-	if _, err := runGit(capCtx, gitExecOptions{
-		op:      "capture.update-ref",
-		dir:     workspaceDir,
-		args:    []string{"update-ref", ref, commitOID},
-		timeout: timeout,
-	}); err != nil {
+	if _, err := runGitArgs(capCtx, workspaceDir, "capture.update-ref", timeout, "update-ref", ref, commitOID); err != nil {
 		return nil, err
 	}
 
@@ -341,12 +254,9 @@ func (s *Store) inspectCheckpointCommit(
 	ref, commitOID string,
 	timeout time.Duration,
 ) (*Checkpoint, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "capture.inspect",
-		dir:     workspaceDir,
-		args:    []string{"-c", "log.showSignature=false", "log", "--no-walk", "--format=%T%x00%P%x00%ct", commitOID},
-		timeout: timeout,
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "capture.inspect", timeout,
+		"-c", "log.showSignature=false", "log", "--no-walk", "--format=%T%x00%P%x00%ct", commitOID,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -357,14 +267,13 @@ func (s *Store) inspectCheckpointCommit(
 		treeOID = parts[0]
 	}
 	if len(parts) >= 2 && parts[1] != "" {
-		fields := strings.Fields(parts[1])
-		if len(fields) > 0 {
+		if fields := strings.Fields(parts[1]); len(fields) > 0 {
 			parentOID = fields[0]
 		}
 	}
 	if len(parts) >= 3 {
-		if sec, err := parseUnixSeconds(parts[2]); err == nil {
-			capturedAt = sec
+		if sec, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64); err == nil {
+			capturedAt = time.Unix(sec, 0).UTC()
 		}
 	}
 	headOID, _, _ := resolveHeadCommit(ctx, workspaceDir, timeout)
@@ -382,16 +291,6 @@ func (s *Store) inspectCheckpointCommit(
 	}, nil
 }
 
-func parseUnixSeconds(s string) (time.Time, error) {
-	var sec int64
-	_, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &sec)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(sec, 0).UTC(), nil
-}
-
-// HasRef reports whether the given checkpoint ref exists in repoDir.
 func (s *Store) HasRef(ctx context.Context, repoDir, ref string) (bool, error) {
 	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
 	if err != nil {
@@ -401,7 +300,6 @@ func (s *Store) HasRef(ctx context.Context, repoDir, ref string) (bool, error) {
 	return ok, err
 }
 
-// ResolveRef resolves a checkpoint ref to its commit OID, returning ErrCheckpointNotFound if absent.
 func (s *Store) ResolveRef(ctx context.Context, repoDir, ref string) (string, error) {
 	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
 	if err != nil {
@@ -430,27 +328,20 @@ func (s *Store) ListRefs(ctx context.Context, repoDir, threadID string) ([]Check
 }
 
 func (s *Store) listRefsInDir(ctx context.Context, workspaceDir, threadID, prefix string) ([]CheckpointRefInfo, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "list-refs",
-		dir:     workspaceDir,
-		args:    []string{"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(objectname)", prefix},
-		timeout: s.commandTimeout(),
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "list-refs", s.commandTimeout(),
+		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(objectname)", prefix,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	var refs []CheckpointRefInfo
 	for _, line := range bytes.Split(res.stdout, []byte{'\n'}) {
-		if len(line) == 0 {
+		refBytes, oidBytes, ok := bytes.Cut(line, []byte{0})
+		if !ok {
 			continue
 		}
-		parts := bytes.SplitN(line, []byte{0}, 2)
-		if len(parts) != 2 {
-			continue
-		}
-		refName := string(parts[0])
-		oid := string(parts[1])
+		refName := string(refBytes)
 		ordinal, ok := ParseRefOrdinal(threadID, refName)
 		if !ok {
 			continue
@@ -459,12 +350,10 @@ func (s *Store) listRefsInDir(ctx context.Context, workspaceDir, threadID, prefi
 			ThreadID:  threadID,
 			Ordinal:   ordinal,
 			Ref:       refName,
-			CommitOID: oid,
+			CommitOID: string(oidBytes),
 		})
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].Ordinal < refs[j].Ordinal
-	})
+	slices.SortFunc(refs, func(a, b CheckpointRefInfo) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 	return refs, nil
 }
 
@@ -473,12 +362,9 @@ func (s *Store) ListAllCheckpointRefs(ctx context.Context, repoDir string) ([]st
 	if err != nil {
 		return nil, err
 	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "list-all-refs",
-		dir:     workspaceDir,
-		args:    []string{"for-each-ref", "--format=%(refname)", CheckpointRefsPrefix},
-		timeout: s.commandTimeout(),
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "list-all-refs", s.commandTimeout(),
+		"for-each-ref", "--format=%(refname)", CheckpointRefsPrefix,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -491,7 +377,6 @@ func (s *Store) ListAllCheckpointRefs(ctx context.Context, repoDir string) ([]st
 	return refs, nil
 }
 
-// DeleteRef removes a single hidden checkpoint ref. Deleting a non-existent ref is a no-op.
 func (s *Store) DeleteRef(ctx context.Context, repoDir, ref string) error {
 	if err := validateRefArg(ref); err != nil {
 		return err
@@ -500,14 +385,8 @@ func (s *Store) DeleteRef(ctx context.Context, repoDir, ref string) error {
 	if err != nil {
 		return err
 	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "delete-ref",
-		dir:     workspaceDir,
-		args:    []string{"update-ref", "-d", ref},
-		timeout: s.commandTimeout(),
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "delete-ref", s.commandTimeout(), "update-ref", "-d", ref)
 	if err != nil {
-		// Deleting an already-absent ref is idempotent.
 		if res.exitCode == 1 || strings.Contains(strings.ToLower(string(res.stderr)), "cannot lock ref") {
 			if _, exists, checkErr := resolveCommitRef(ctx, workspaceDir, ref, s.commandTimeout()); checkErr == nil && !exists {
 				return nil
@@ -562,12 +441,9 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	return deleted, nil
 }
 
-// DeleteThreadRefs deletes all checkpoint refs for threadID.
 func (s *Store) DeleteThreadRefs(ctx context.Context, repoDir, threadID string) ([]string, error) {
 	return s.DeleteRefsAfter(ctx, repoDir, threadID, -1)
 }
-
-// Package-level convenience wrappers using DefaultStore.
 
 func CaptureBaseline(ctx context.Context, repoDir, threadID string, excludePaths ...string) (*Checkpoint, error) {
 	return DefaultStore.CaptureBaseline(ctx, repoDir, threadID, excludePaths...)

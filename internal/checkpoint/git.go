@@ -5,16 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	// CheckpointRefsPrefix is the hidden Git ref namespace used by xocode checkpoints.
 	CheckpointRefsPrefix = "refs/xocode/checkpoints"
 
 	defaultCommandTimeout  = 30 * time.Second
@@ -25,8 +26,7 @@ const (
 	defaultAuthorEmail = "xocode@local"
 )
 
-// inheritedGitEnvVars are stripped from child git processes so outer Git hooks
-// or environment variables cannot redirect checkpoint operations to the wrong repo.
+// Strip inherited Git env vars so outer hooks or shells cannot redirect operations to another repo.
 var inheritedGitEnvVars = map[string]struct{}{
 	"GIT_DIR":                          {},
 	"GIT_WORK_TREE":                    {},
@@ -40,8 +40,7 @@ var inheritedGitEnvVars = map[string]struct{}{
 	"GIT_NAMESPACE":                    {},
 }
 
-// scratchIndexConfigFlags keep temporary index operations from interfering with
-// the repository's real split-index, fsmonitor daemon, ignorestat cache, or CRLF checks.
+// Keep temporary index operations isolated from the repo's split-index, fsmonitor, ignorestat, and CRLF config.
 var scratchIndexConfigFlags = []string{
 	"-c", "core.fsmonitor=false",
 	"-c", "sparse.expectFilesOutsideOfPatterns=false",
@@ -51,7 +50,6 @@ var scratchIndexConfigFlags = []string{
 	"-c", "core.safecrlf=false",
 }
 
-// RefPrefix returns the hidden ref prefix for a thread: refs/xocode/checkpoints/<thread-id>.
 func RefPrefix(threadID string) (string, error) {
 	if err := validateThreadID(threadID); err != nil {
 		return "", err
@@ -59,8 +57,6 @@ func RefPrefix(threadID string) (string, error) {
 	return CheckpointRefsPrefix + "/" + threadID, nil
 }
 
-// RefName returns the hidden ref name for a thread checkpoint ordinal:
-// refs/xocode/checkpoints/<thread-id>/<ordinal>.
 func RefName(threadID string, ordinal int) (string, error) {
 	if err := validateThreadID(threadID); err != nil {
 		return "", err
@@ -71,19 +67,13 @@ func RefName(threadID string, ordinal int) (string, error) {
 	return fmt.Sprintf("%s/%s/%d", CheckpointRefsPrefix, threadID, ordinal), nil
 }
 
-// ParseRefOrdinal extracts the integer ordinal from a checkpoint ref under
-// refs/xocode/checkpoints/<thread-id>/<ordinal>.
 func ParseRefOrdinal(threadID, ref string) (int, bool) {
 	prefix, err := RefPrefix(threadID)
 	if err != nil {
 		return 0, false
 	}
-	prefix += "/"
-	if !strings.HasPrefix(ref, prefix) {
-		return 0, false
-	}
-	rest := strings.TrimPrefix(ref, prefix)
-	if rest == "" || strings.Contains(rest, "/") {
+	rest, ok := strings.CutPrefix(ref, prefix+"/")
+	if !ok || rest == "" || strings.Contains(rest, "/") {
 		return 0, false
 	}
 	ordinal, err := strconv.Atoi(rest)
@@ -97,15 +87,14 @@ func validateThreadID(threadID string) error {
 	if threadID == "" {
 		return fmt.Errorf("%w: empty thread id", ErrInvalidThreadID)
 	}
-	if strings.HasPrefix(threadID, "-") || strings.HasPrefix(threadID, ".") || strings.HasSuffix(threadID, ".") || strings.HasSuffix(threadID, ".lock") {
-		return fmt.Errorf("%w: %q", ErrInvalidThreadID, threadID)
-	}
-	if strings.Contains(threadID, "..") || strings.Contains(threadID, "@{") {
+	if strings.HasPrefix(threadID, "-") || strings.HasPrefix(threadID, ".") ||
+		strings.HasSuffix(threadID, ".") || strings.HasSuffix(threadID, ".lock") ||
+		strings.Contains(threadID, "..") || strings.Contains(threadID, "@{") {
 		return fmt.Errorf("%w: %q", ErrInvalidThreadID, threadID)
 	}
 	for i := 0; i < len(threadID); i++ {
 		c := threadID[i]
-		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' {
+		if c <= 0x20 || c == 0x7f || strings.IndexByte("/\\~^:?*[", c) >= 0 {
 			return fmt.Errorf("%w: %q contains disallowed character %q", ErrInvalidThreadID, threadID, c)
 		}
 	}
@@ -113,18 +102,12 @@ func validateThreadID(threadID string) error {
 }
 
 func validateRefArg(ref string) error {
-	if ref == "" || strings.HasPrefix(ref, "-") {
-		return fmt.Errorf("%w: %q", ErrInvalidRef, ref)
-	}
-	if strings.ContainsAny(ref, "\x00\n\r") {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\n\r") {
 		return fmt.Errorf("%w: %q", ErrInvalidRef, ref)
 	}
 	return nil
 }
 
-// CanonicalizePath resolves path to an absolute, cleaned path with symlinks evaluated.
-// If the leaf path does not yet exist on disk, the nearest existing ancestor directory
-// is canonicalized and the remaining path segments are re-attached.
 func CanonicalizePath(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errors.New("checkpoint: empty path")
@@ -143,8 +126,6 @@ func CanonicalizePath(p string) (string, error) {
 		return abs, nil
 	}
 
-	// Walk up until we find an existing ancestor so symlinked parents (e.g. /var -> /private/var)
-	// are still canonicalized for not-yet-created worktree paths.
 	cur := abs
 	var tail []string
 	for {
@@ -155,12 +136,8 @@ func CanonicalizePath(p string) (string, error) {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 		if resolvedAncestor, aerr := filepath.EvalSymlinks(cur); aerr == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolvedAncestor)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
+			slices.Reverse(tail)
+			return filepath.Clean(filepath.Join(append([]string{resolvedAncestor}, tail...)...)), nil
 		}
 	}
 }
@@ -231,6 +208,10 @@ func buildGitEnv(extra map[string]string) []string {
 	return out
 }
 
+func runGitArgs(ctx context.Context, dir, op string, timeout time.Duration, args ...string) (*gitExecResult, error) {
+	return runGit(ctx, gitExecOptions{op: op, dir: dir, args: args, timeout: timeout})
+}
+
 func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -251,7 +232,7 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 		cmd.Stdin = bytes.NewReader(opts.stdin)
 	}
 
-	var stdoutBuf bytes.Buffer
+	var stdoutBuf, stderrBuf bytes.Buffer
 	var lw *limitedWriter
 	if opts.maxStdoutBytes > 0 && opts.truncateStdout {
 		lw = &limitedWriter{limit: opts.maxStdoutBytes}
@@ -259,62 +240,20 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 	} else {
 		cmd.Stdout = &stdoutBuf
 	}
-
-	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
 
 	err := cmd.Run()
-
-	res := &gitExecResult{
-		stderr: stderrBuf.Bytes(),
-	}
+	res := &gitExecResult{stderr: stderrBuf.Bytes()}
 	if lw != nil {
-		res.stdout = lw.buf.Bytes()
-		res.stdoutTruncated = lw.truncated
+		res.stdout, res.stdoutTruncated = lw.buf.Bytes(), lw.truncated
 	} else {
 		res.stdout = stdoutBuf.Bytes()
 	}
-
 	if err == nil {
 		return res, nil
 	}
 
-	// Distinguish timeout from normal non-zero exit.
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return res, &GitError{
-			Op:       opts.op,
-			Dir:      opts.dir,
-			Args:     opts.args,
-			ExitCode: -1,
-			Stderr:   string(res.stderr),
-			Err:      fmt.Errorf("%w: %w", ErrTimeout, context.DeadlineExceeded),
-		}
-	}
-	if errors.Is(runCtx.Err(), context.Canceled) {
-		return res, &GitError{
-			Op:       opts.op,
-			Dir:      opts.dir,
-			Args:     opts.args,
-			ExitCode: -1,
-			Stderr:   string(res.stderr),
-			Err:      context.Canceled,
-		}
-	}
-
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		res.exitCode = exitErr.ExitCode()
-		return res, &GitError{
-			Op:       opts.op,
-			Dir:      opts.dir,
-			Args:     opts.args,
-			ExitCode: res.exitCode,
-			Stderr:   string(res.stderr),
-			Err:      exitErr,
-		}
-	}
-
-	return res, &GitError{
+	gitErr := &GitError{
 		Op:       opts.op,
 		Dir:      opts.dir,
 		Args:     opts.args,
@@ -322,6 +261,22 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 		Stderr:   string(res.stderr),
 		Err:      err,
 	}
+	var exitErr *exec.ExitError
+	switch {
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		gitErr.Err = fmt.Errorf("%w: %w", ErrTimeout, context.DeadlineExceeded)
+	case errors.Is(runCtx.Err(), context.Canceled):
+		gitErr.Err = context.Canceled
+	case errors.As(err, &exitErr):
+		res.exitCode = exitErr.ExitCode()
+		gitErr.ExitCode = res.exitCode
+		gitErr.Err = exitErr
+	}
+	return res, gitErr
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled)
 }
 
 func isNotGitRepoStderr(stderr string) bool {
@@ -343,14 +298,11 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (wo
 		return "", "", false, fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
 	}
 
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "detect-repo",
-		dir:     canonical,
-		args:    []string{"--no-optional-locks", "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir"},
-		timeout: timeout,
-	})
+	res, err := runGitArgs(ctx, canonical, "detect-repo", timeout,
+		"--no-optional-locks", "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir",
+	)
 	if err != nil {
-		if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
+		if isContextError(err) {
 			return "", "", false, err
 		}
 		if isNotGitRepoStderr(string(res.stderr)) || res.exitCode == 128 {
@@ -359,14 +311,10 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (wo
 		return "", "", false, err
 	}
 	lines := strings.Split(strings.TrimRight(string(res.stdout), "\r\n"), "\n")
-	if len(lines) < 4 || strings.TrimSpace(lines[0]) != "true" {
+	if len(lines) < 4 || strings.TrimSpace(lines[0]) != "true" || strings.TrimSpace(lines[1]) == "" {
 		return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 	}
-	top := strings.TrimSpace(lines[1])
-	if top == "" {
-		return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
-	}
-	root, err := CanonicalizePath(top)
+	root, err := CanonicalizePath(strings.TrimSpace(lines[1]))
 	if err != nil {
 		return "", "", false, err
 	}
@@ -394,8 +342,7 @@ func resolveWorkingDir(ctx context.Context, dir string, timeout time.Duration) (
 }
 
 func IsGitRepo(ctx context.Context, dir string) (bool, error) {
-	_, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
-	if err != nil {
+	if _, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout); err != nil {
 		if errors.Is(err, ErrNotGitRepo) || errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
@@ -409,28 +356,16 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 	return root, err
 }
 
-// CurrentBranch returns the short name of the currently checked out branch in dir.
-// It returns an empty string (with nil error) when HEAD is detached.
-// It works on unborn repositories (before the initial commit) and returns ErrNotGitRepo
-// if dir is not inside a Git working tree.
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
 	if err != nil {
 		return "", err
 	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:   "current-branch",
-		dir:  canonical,
-		args: []string{"symbolic-ref", "--quiet", "--short", "HEAD"},
-	})
+	res, err := runGitArgs(ctx, canonical, "current-branch", 0, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err == nil {
 		return strings.TrimSpace(string(res.stdout)), nil
 	}
-	if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
-		return "", err
-	}
-	// symbolic-ref exits 1 when HEAD is detached; confirm HEAD itself is valid.
-	if res.exitCode == 1 {
+	if !isContextError(err) && res.exitCode == 1 {
 		return "", nil
 	}
 	return "", err
@@ -448,47 +383,78 @@ func HeadCommit(ctx context.Context, dir string) (string, error) {
 }
 
 func resolveHeadCommit(ctx context.Context, dir string, timeout time.Duration) (string, bool, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "resolve-head",
-		dir:     dir,
-		args:    []string{"rev-parse", "--verify", "--quiet", "HEAD^{commit}"},
-		timeout: timeout,
-	})
-	if err == nil {
-		oid := strings.TrimSpace(string(res.stdout))
-		return oid, oid != "", nil
-	}
-	if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
-		return "", false, err
-	}
-	// Exit code 1 means unborn HEAD (no commits yet).
-	if res.exitCode == 1 {
-		return "", false, nil
-	}
-	return "", false, err
+	return revParseCommit(ctx, dir, "resolve-head", "HEAD", timeout, 1)
 }
 
 func resolveCommitRef(ctx context.Context, dir, ref string, timeout time.Duration) (string, bool, error) {
 	if err := validateRefArg(ref); err != nil {
 		return "", false, err
 	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "resolve-ref",
-		dir:     dir,
-		args:    []string{"rev-parse", "--verify", "--quiet", ref + "^{commit}"},
-		timeout: timeout,
-	})
+	return revParseCommit(ctx, dir, "resolve-ref", ref, timeout, 1, 128)
+}
+
+func revParseCommit(ctx context.Context, dir, op, ref string, timeout time.Duration, missingCodes ...int) (string, bool, error) {
+	res, err := runGitArgs(ctx, dir, op, timeout, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err == nil {
 		oid := strings.TrimSpace(string(res.stdout))
 		return oid, oid != "", nil
 	}
-	if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
-		return "", false, err
-	}
-	if res.exitCode == 1 || res.exitCode == 128 {
+	if !isContextError(err) && slices.Contains(missingCodes, res.exitCode) {
 		return "", false, nil
 	}
 	return "", false, err
+}
+
+func stageWorkspaceToTempIndex(
+	ctx context.Context,
+	dir, opPrefix, tempPattern, headOID string,
+	headExists bool,
+	excludePaths []string,
+	prefixFlags []string,
+	extraEnv map[string]string,
+	timeout time.Duration,
+) (map[string]string, func(), error) {
+	tmpDir, err := os.MkdirTemp("", tempPattern)
+	if err != nil {
+		return nil, nil, fmt.Errorf("checkpoint: create temp index dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	indexEnv := make(map[string]string, len(extraEnv)+1)
+	maps.Copy(indexEnv, extraEnv)
+	indexEnv["GIT_INDEX_FILE"] = filepath.Join(tmpDir, "index")
+
+	baseFlags := slices.Concat(prefixFlags, scratchIndexConfigFlags)
+	if headExists {
+		if _, err := runGit(ctx, gitExecOptions{
+			op:      opPrefix + ".read-tree",
+			dir:     dir,
+			args:    slices.Concat(baseFlags, []string{"read-tree", headOID}),
+			env:     indexEnv,
+			timeout: timeout,
+		}); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+	}
+
+	excludeSpecs := normalizeExcludePathspecs(filterIgnoredExcludePaths(ctx, dir, excludePaths, timeout))
+	if _, err := runGit(ctx, gitExecOptions{
+		op:      opPrefix + ".add",
+		dir:     dir,
+		args:    slices.Concat(baseFlags, []string{"add", "-A", "--", "."}, excludeSpecs),
+		env:     indexEnv,
+		timeout: timeout,
+	}); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	return indexEnv, cleanup, nil
+}
+
+func cleanRelativePath(p string) string {
+	return strings.TrimRight(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./"), "/")
 }
 
 func normalizeExcludePathspecs(excludePaths []string) []string {
@@ -498,10 +464,7 @@ func normalizeExcludePathspecs(excludePaths []string) []string {
 	seen := make(map[string]struct{}, len(excludePaths))
 	out := make([]string, 0, len(excludePaths))
 	for _, p := range excludePaths {
-		clean := strings.TrimSpace(p)
-		clean = filepath.ToSlash(clean)
-		clean = strings.TrimPrefix(clean, "./")
-		clean = strings.TrimRight(clean, "/")
+		clean := cleanRelativePath(p)
 		if clean == "" || clean == "." {
 			continue
 		}
@@ -514,8 +477,7 @@ func normalizeExcludePathspecs(excludePaths []string) []string {
 	return out
 }
 
-// filterIgnoredExcludePaths filters out paths that git already ignores, because
-// `git add` rejects pathspecs targeting ignored directories.
+// Filter out already-ignored exclude paths because `git add` rejects pathspecs targeting ignored directories.
 func filterIgnoredExcludePaths(ctx context.Context, dir string, excludePaths []string, timeout time.Duration) []string {
 	if len(excludePaths) == 0 {
 		return nil
@@ -523,7 +485,7 @@ func filterIgnoredExcludePaths(ctx context.Context, dir string, excludePaths []s
 	cleaned := make([]string, 0, len(excludePaths))
 	var stdinBuf bytes.Buffer
 	for _, p := range excludePaths {
-		c := strings.TrimRight(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./"), "/")
+		c := cleanRelativePath(p)
 		if c == "" || c == "." {
 			continue
 		}

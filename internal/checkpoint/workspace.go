@@ -5,8 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,7 +73,6 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 		status.Additions = diffRes.TotalInsertions
 		status.Deletions = diffRes.TotalDeletions
 	}
-
 	return status, nil
 }
 
@@ -89,12 +87,9 @@ type porcelainStatus struct {
 }
 
 func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Duration) (porcelainStatus, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "status-porcelain-v2",
-		dir:     repoRoot,
-		args:    []string{"--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-uall"},
-		timeout: timeout,
-	})
+	res, err := runGitArgs(ctx, repoRoot, "status-porcelain-v2", timeout,
+		"--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-uall",
+	)
 	if err != nil {
 		return porcelainStatus{}, err
 	}
@@ -105,28 +100,24 @@ func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Durat
 		if line == "" {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(line, "# branch.oid "):
-			oid := strings.TrimPrefix(line, "# branch.oid ")
+		if oid, ok := strings.CutPrefix(line, "# branch.oid "); ok {
 			if oid != "(initial)" {
 				st.headOID = oid
 			}
-		case strings.HasPrefix(line, "# branch.head "):
-			head := strings.TrimPrefix(line, "# branch.head ")
+		} else if head, ok := strings.CutPrefix(line, "# branch.head "); ok {
 			if head == "(detached)" {
 				st.detached = true
 			} else {
 				st.branch = head
 			}
-		case strings.HasPrefix(line, "# branch.upstream "):
-			st.upstream = strings.TrimPrefix(line, "# branch.upstream ")
-		case strings.HasPrefix(line, "# branch.ab "):
-			fields := strings.Fields(strings.TrimPrefix(line, "# branch.ab "))
-			if len(fields) == 2 {
+		} else if up, ok := strings.CutPrefix(line, "# branch.upstream "); ok {
+			st.upstream = up
+		} else if ab, ok := strings.CutPrefix(line, "# branch.ab "); ok {
+			if fields := strings.Fields(ab); len(fields) == 2 {
 				st.ahead, _ = strconv.Atoi(strings.TrimPrefix(fields[0], "+"))
 				st.behind, _ = strconv.Atoi(strings.TrimPrefix(fields[1], "-"))
 			}
-		case !strings.HasPrefix(line, "# "):
+		} else if !strings.HasPrefix(line, "# ") {
 			st.dirty = true
 		}
 	}
@@ -137,132 +128,38 @@ func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Durat
 }
 
 func UncommittedDiff(ctx context.Context, workdir string, opts ...DiffOption) (DiffResult, error) {
-	cfg := resolveDiffConfig(opts)
 	repoRoot, err := RepoRoot(ctx, workdir)
 	if err != nil {
 		return DiffResult{}, err
 	}
-
 	headOID, headExists, err := resolveHeadCommit(ctx, repoRoot, defaultCommandTimeout)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	return uncommittedDiffForRoot(ctx, repoRoot, headOID, headExists, cfg)
+	return uncommittedDiffForRoot(ctx, repoRoot, headOID, headExists, resolveDiffConfig(opts))
 }
 
 func uncommittedDiffForRoot(ctx context.Context, repoRoot, headOID string, headExists bool, cfg diffConfig) (DiffResult, error) {
-
-	tmpDir, err := os.MkdirTemp("", "xocode-diff-index-*")
+	indexEnv, cleanup, err := stageWorkspaceToTempIndex(
+		ctx, repoRoot, "uncommitted-diff", "xocode-diff-index-*",
+		headOID, headExists, cfg.excludePaths, []string{"--no-optional-locks"}, nil, defaultCommandTimeout,
+	)
 	if err != nil {
-		return DiffResult{}, fmt.Errorf("checkpoint: create temp index dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	tempIndexPath := filepath.Join(tmpDir, "index")
-	indexEnv := map[string]string{
-		"GIT_INDEX_FILE": tempIndexPath,
-	}
-
-	if headExists {
-		readArgs := append([]string{"--no-optional-locks"}, scratchIndexConfigFlags...)
-		readArgs = append(readArgs, "read-tree", headOID)
-		if _, err := runGit(ctx, gitExecOptions{
-			op:      "uncommitted-diff.read-tree",
-			dir:     repoRoot,
-			args:    readArgs,
-			env:     indexEnv,
-			timeout: defaultCommandTimeout,
-		}); err != nil {
-			return DiffResult{}, err
-		}
-	}
-
-	activeExcludes := filterIgnoredExcludePaths(ctx, repoRoot, cfg.excludePaths, defaultCommandTimeout)
-	excludeSpecs := normalizeExcludePathspecs(activeExcludes)
-
-	addArgs := append([]string{"--no-optional-locks"}, scratchIndexConfigFlags...)
-	addArgs = append(addArgs, "add", "-A", "--", ".")
-	addArgs = append(addArgs, excludeSpecs...)
-	if _, err := runGit(ctx, gitExecOptions{
-		op:      "uncommitted-diff.add",
-		dir:     repoRoot,
-		args:    addArgs,
-		env:     indexEnv,
-		timeout: defaultCommandTimeout,
-	}); err != nil {
 		return DiffResult{}, err
 	}
+	defer cleanup()
 
 	fromRef := ""
-	var diffTargetArgs []string
+	targetArgs := []string{"--cached"}
 	if headExists {
 		fromRef = "HEAD"
-		diffTargetArgs = []string{"--cached", headOID}
-	} else {
-		diffTargetArgs = []string{"--cached"}
+		targetArgs = []string{"--cached", headOID}
 	}
-
-	pathspecs := buildDiffPathspecs(cfg.filePaths, cfg.excludePaths)
-
-	baseArgs := append([]string{"--no-optional-locks"}, scratchIndexConfigFlags...)
-	baseArgs = append(baseArgs, buildBaseDiffArgs(cfg.ignoreWhitespace)...)
-
-	numstatArgs := append(append([]string{}, baseArgs...), "--numstat", "-z", "-M")
-	numstatArgs = append(numstatArgs, diffTargetArgs...)
-	numstatArgs = append(numstatArgs, pathspecs...)
-
-	numstatRes, err := runGit(ctx, gitExecOptions{
-		op:      "uncommitted-diff.numstat",
-		dir:     repoRoot,
-		args:    numstatArgs,
-		env:     indexEnv,
-		timeout: defaultCommandTimeout,
-	})
-	if err != nil {
-		return DiffResult{}, err
-	}
-
-	statusArgs := append(append([]string{}, baseArgs...), "--name-status", "-z", "-M")
-	statusArgs = append(statusArgs, diffTargetArgs...)
-	statusArgs = append(statusArgs, pathspecs...)
-
-	statusRes, err := runGit(ctx, gitExecOptions{
-		op:      "uncommitted-diff.name-status",
-		dir:     repoRoot,
-		args:    statusArgs,
-		env:     indexEnv,
-		timeout: defaultCommandTimeout,
-	})
-	if err != nil {
-		return DiffResult{}, err
-	}
-
-	files := mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
-	result := DiffResult{
-		FromRef:    fromRef,
-		ToRef:      "WORKING",
-		FromCommit: headOID,
-		Files:      files,
-	}
-	for _, f := range files {
-		result.TotalInsertions += f.Insertions
-		result.TotalDeletions += f.Deletions
-	}
-
-	if !cfg.skipPatch && len(files) > 0 {
-		patchArgs := append(append([]string{}, baseArgs...), "--patch", "-M")
-		patchArgs = append(patchArgs, diffTargetArgs...)
-		patchArgs = append(patchArgs, pathspecs...)
-
-		patchText, truncated, err := runPatchDiff(ctx, repoRoot, patchArgs, indexEnv, cfg.maxPatchBytes, defaultCommandTimeout)
-		if err != nil {
-			return DiffResult{}, err
-		}
-		result.Patch = patchText
-		result.Truncated = truncated
-	}
-
-	return result, nil
+	baseArgs := slices.Concat([]string{"--no-optional-locks"}, scratchIndexConfigFlags, buildBaseDiffArgs(cfg.ignoreWhitespace))
+	return executeGitDiff(
+		ctx, repoRoot, "uncommitted-diff", baseArgs, targetArgs, indexEnv, cfg, defaultCommandTimeout,
+		DiffResult{FromRef: fromRef, ToRef: "WORKING", FromCommit: headOID},
+	)
 }
 
 func BranchDiff(ctx context.Context, workdir, baseRef string, opts ...DiffOption) (DiffResult, error) {
@@ -300,18 +197,13 @@ func BranchDiff(ctx context.Context, workdir, baseRef string, opts ...DiffOption
 		return DiffResult{}, err
 	}
 	if !headExists {
-		return DiffResult{
-			FromRef: resolvedBaseRef,
-			ToRef:   "HEAD",
-			Files:   []FileDiffStat{},
-		}, nil
+		return DiffResult{FromRef: resolvedBaseRef, ToRef: "HEAD", Files: []FileDiffStat{}}, nil
 	}
 
 	fromOID, err := resolveMergeBase(ctx, repoRoot, baseOID, headOID, defaultCommandTimeout)
 	if err != nil {
 		return DiffResult{}, err
 	}
-
 	return diffTreeRefs(ctx, repoRoot, fromOID, headOID, resolvedBaseRef, "HEAD", fromOID, headOID, cfg, defaultCommandTimeout)
 }
 
@@ -323,7 +215,6 @@ func RecentCommits(ctx context.Context, workdir string, limit int) ([]GitCommitS
 	if limit <= 0 {
 		limit = defaultRecentCommitsLimit
 	}
-
 	_, headExists, err := resolveHeadCommit(ctx, workspaceDir, defaultCommandTimeout)
 	if err != nil {
 		return nil, err
@@ -332,18 +223,10 @@ func RecentCommits(ctx context.Context, workdir string, limit int) ([]GitCommitS
 		return []GitCommitSummary{}, nil
 	}
 
-	res, err := runGit(ctx, gitExecOptions{
-		op:  "recent-commits",
-		dir: workspaceDir,
-		args: []string{
-			"--no-optional-locks",
-			"log",
-			"-n", strconv.Itoa(limit),
-			"--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI%x1e",
-			"HEAD",
-		},
-		timeout: defaultCommandTimeout,
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "recent-commits", defaultCommandTimeout,
+		"--no-optional-locks", "log", "-n", strconv.Itoa(limit),
+		"--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI%x1e", "HEAD",
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -410,167 +293,32 @@ func ListBranches(ctx context.Context, workdir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := runGit(ctx, gitExecOptions{
-		op:  "list-branches",
-		dir: workspaceDir,
-		args: []string{
-			"--no-optional-locks",
-			"for-each-ref",
-			"--format=%(refname:short)",
-			"--sort=-committerdate",
-			"refs/heads",
-		},
-		timeout: defaultCommandTimeout,
-	})
+	res, err := runGitArgs(ctx, workspaceDir, "list-branches", defaultCommandTimeout,
+		"--no-optional-locks", "for-each-ref", "--format=%(refname:short)", "--sort=-committerdate", "refs/heads",
+	)
 	if err != nil {
 		return nil, err
 	}
-
-	raw := strings.TrimSpace(string(res.stdout))
-	if raw == "" {
-		return []string{}, nil
-	}
-	lines := strings.Split(raw, "\n")
-	branches := make([]string, 0, len(lines))
-	for _, line := range lines {
-		name := strings.TrimSpace(line)
-		if name != "" {
+	branches := []string{}
+	for line := range strings.Lines(string(res.stdout)) {
+		if name := strings.TrimSpace(line); name != "" {
 			branches = append(branches, name)
 		}
 	}
 	return branches, nil
 }
 
-func resolveDiffConfig(opts []DiffOption) diffConfig {
-	cfg := diffConfig{
-		maxPatchBytes: DefaultMaxPatchBytes,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	return cfg
-}
-
-func diffTreeRefs(
-	ctx context.Context,
-	repoRoot, fromTree, toTree, fromRef, toRef, fromCommit, toCommit string,
-	cfg diffConfig,
-	timeout time.Duration,
-) (DiffResult, error) {
-	if timeout <= 0 {
-		timeout = defaultCommandTimeout
-	}
-	result := DiffResult{
-		FromRef:    fromRef,
-		ToRef:      toRef,
-		FromCommit: fromCommit,
-		ToCommit:   toCommit,
-		Files:      []FileDiffStat{},
-	}
-	if fromTree == toTree {
-		return result, nil
-	}
-
-	pathspecs := buildDiffPathspecs(cfg.filePaths, cfg.excludePaths)
-	baseArgs := append([]string{"--no-optional-locks"}, buildBaseDiffArgs(cfg.ignoreWhitespace)...)
-
-	numstatArgs := append(append([]string{}, baseArgs...), "--numstat", "-z", "-M", fromTree, toTree)
-	numstatArgs = append(numstatArgs, pathspecs...)
-	numstatRes, err := runGit(ctx, gitExecOptions{
-		op:      "diff.numstat",
-		dir:     repoRoot,
-		args:    numstatArgs,
-		timeout: timeout,
-	})
-	if err != nil {
-		return DiffResult{}, err
-	}
-
-	statusArgs := append(append([]string{}, baseArgs...), "--name-status", "-z", "-M", fromTree, toTree)
-	statusArgs = append(statusArgs, pathspecs...)
-	statusRes, err := runGit(ctx, gitExecOptions{
-		op:      "diff.name-status",
-		dir:     repoRoot,
-		args:    statusArgs,
-		timeout: timeout,
-	})
-	if err != nil {
-		return DiffResult{}, err
-	}
-
-	files := mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
-	result.Files = files
-	for _, f := range files {
-		result.TotalInsertions += f.Insertions
-		result.TotalDeletions += f.Deletions
-	}
-
-	if !cfg.skipPatch && len(files) > 0 {
-		patchArgs := append(append([]string{}, baseArgs...), "--patch", "-M", fromTree, toTree)
-		patchArgs = append(patchArgs, pathspecs...)
-		patchText, truncated, err := runPatchDiff(ctx, repoRoot, patchArgs, nil, cfg.maxPatchBytes, timeout)
-		if err != nil {
-			return DiffResult{}, err
-		}
-		result.Patch = patchText
-		result.Truncated = truncated
-	}
-
-	return result, nil
-}
-
-func runPatchDiff(
-	ctx context.Context,
-	repoRoot string,
-	args []string,
-	env map[string]string,
-	maxBytes int,
-	timeout time.Duration,
-) (string, bool, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxPatchBytes
-	}
-	if timeout <= 0 {
-		timeout = defaultCommandTimeout
-	}
-	patchRes, err := runGit(ctx, gitExecOptions{
-		op:             "diff.patch",
-		dir:            repoRoot,
-		args:           args,
-		env:            env,
-		timeout:        timeout,
-		maxStdoutBytes: maxBytes + 1,
-		truncateStdout: true,
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if patchRes.stdoutTruncated || len(patchRes.stdout) > maxBytes {
-		return truncateUTF8WithMarker(patchRes.stdout, maxBytes, diffTruncatedMarker), true, nil
-	}
-	return string(patchRes.stdout), false, nil
-}
-
 func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duration) (string, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:  "detect-base-branch",
-		dir: repoRoot,
-		args: []string{
-			"--no-optional-locks",
-			"for-each-ref",
-			"--format=%(refname)%00%(symref:short)%00%(objecttype)",
-			"refs/remotes/origin/HEAD",
-			"refs/heads/main",
-			"refs/remotes/origin/main",
-			"refs/heads/master",
-			"refs/remotes/origin/master",
-		},
-		timeout: timeout,
-	})
+	res, err := runGitArgs(ctx, repoRoot, "detect-base-branch", timeout,
+		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",
+		"refs/remotes/origin/HEAD",
+		"refs/heads/main",
+		"refs/remotes/origin/main",
+		"refs/heads/master",
+		"refs/remotes/origin/master",
+	)
 	if err != nil {
-		if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
+		if isContextError(err) {
 			return "", err
 		}
 		return "", nil
@@ -579,11 +327,7 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 	present := make(map[string]bool)
 	var originHeadTarget string
 	for line := range strings.Lines(string(res.stdout)) {
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, "\x00", 3)
+		parts := strings.SplitN(strings.TrimRight(line, "\r\n"), "\x00", 3)
 		if len(parts) < 3 {
 			continue
 		}
@@ -601,7 +345,7 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 			return originHeadTarget, nil
 		}
 		if _, ok, rerr := resolveCommitRef(ctx, repoRoot, originHeadTarget, timeout); rerr != nil {
-			if errors.Is(rerr, ErrTimeout) || errors.Is(rerr, context.Canceled) {
+			if isContextError(rerr) {
 				return "", rerr
 			}
 		} else if ok {
@@ -609,16 +353,12 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 		}
 	}
 
-	candidates := []struct {
-		ref  string
-		name string
-	}{
+	for _, c := range []struct{ ref, name string }{
 		{"refs/heads/main", "main"},
 		{"refs/remotes/origin/main", "origin/main"},
 		{"refs/heads/master", "master"},
 		{"refs/remotes/origin/master", "origin/master"},
-	}
-	for _, c := range candidates {
+	} {
 		if present[c.ref] {
 			return c.name, nil
 		}
@@ -627,19 +367,12 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 }
 
 func resolveMergeBase(ctx context.Context, repoRoot, baseOID, headOID string, timeout time.Duration) (string, error) {
-	res, err := runGit(ctx, gitExecOptions{
-		op:      "merge-base",
-		dir:     repoRoot,
-		args:    []string{"--no-optional-locks", "merge-base", baseOID, headOID},
-		timeout: timeout,
-	})
+	res, err := runGitArgs(ctx, repoRoot, "merge-base", timeout, "--no-optional-locks", "merge-base", baseOID, headOID)
 	if err == nil {
 		if oid := strings.TrimSpace(string(res.stdout)); oid != "" {
 			return oid, nil
 		}
-	} else if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
-		return "", err
-	} else if res.exitCode != 1 {
+	} else if isContextError(err) || res.exitCode != 1 {
 		return "", err
 	}
 	return baseOID, nil
