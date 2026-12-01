@@ -1029,6 +1029,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			outputDelta = tracked.state.Output[len(prevOutput):]
 		}
 		ts.mu.Unlock()
+		s.coalescer.FlushPending(turnID.String())
 
 		if outputDelta != "" && item.Type == domain.TurnItemCommandExecution {
 			s.emit(provider.ProviderEvent{
@@ -1071,6 +1072,7 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 		planItemID := *ts.planItemID
 		ord := ts.planOrdinal
 		ts.mu.Unlock()
+		s.coalescer.FlushPending(turnID.String())
 
 		planArtifact, turnItem := buildPlanEvents(upd, planID, planItemID, ord, ts, now)
 		if planArtifact != nil {
@@ -1174,6 +1176,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 		ptID = &p
 		turnID = &t
 		nodeID = ts.rootNodeID
+		s.coalescer.FlushPending(t.String())
 	}
 
 	options, decToOpt, optByID := buildApprovalOptions(req.Options)

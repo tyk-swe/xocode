@@ -1918,4 +1918,86 @@ steps:
 			}
 		}
 	})
+
+	t.Run("watchRequests announces a second concurrent pending approval on the same thread", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		repoDir := filepath.Join(t.TempDir(), "concurrent-approvals")
+		initCLITestRepo(t, repoDir)
+
+		req1 := domain.NewRuntimeRequestID()
+		req2 := domain.NewRuntimeRequestID()
+		mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: req1,
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "Run first command?",
+				},
+				TextDeltas: []string{"first done"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+		adapters := []provider.ProviderAdapter{mockAdapter}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		if err != nil {
+			t.Fatalf("open owner app: %v", err)
+		}
+		defer func() { _ = owner.Close(context.Background()) }()
+
+		project, _, err := owner.EnsureProject(ctx, repoDir)
+		if err != nil {
+			t.Fatalf("EnsureProject: %v", err)
+		}
+		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Concurrent approvals",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		threadID := created.Thread.ID
+		waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		})
+		if err != nil {
+			t.Fatalf("wait for first approval: %v", err)
+		}
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		var queuedOut, queuedErr lockedBuffer
+		queuedDone := make(chan error, 1)
+		go func() {
+			queuedDone <- executeCLI(watchCtx, homeDir, adapters, &queuedOut, &queuedErr,
+				"thread", "send", string(threadID), "queued follow-up", "--queue", "--wait")
+		}()
+
+		printedCommand(t, ctx, &queuedErr, queuedDone, string(req1)+" --decision accept")
+
+		updated := orchestrator.CloneProjection(waiting)
+		updated.RuntimeRequests = append(updated.RuntimeRequests, domain.RuntimeRequest{
+			ID:        req2,
+			ThreadID:  threadID,
+			RunID:     waiting.RuntimeRequests[0].RunID,
+			Kind:      domain.RequestKindCommand,
+			Status:    domain.RuntimeRequestPending,
+			Prompt:    "Run second command?",
+			CreatedAt: time.Now().UTC(),
+		})
+		if err := owner.Store().Projections().Upsert(ctx, updated, 999); err != nil {
+			t.Fatalf("Projections.Upsert with second pending request: %v", err)
+		}
+
+		printedCommand(t, ctx, &queuedErr, queuedDone, string(req2)+" --decision accept")
+		watchCancel()
+		<-queuedDone
+	})
 }

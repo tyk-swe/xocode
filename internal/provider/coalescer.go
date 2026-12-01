@@ -106,6 +106,35 @@ func (c *TextDeltaCoalescer) flushDirty() {
 	}
 }
 
+func (c *TextDeltaCoalescer) FlushPending(turnID string) {
+	c.mu.Lock()
+	var updates []TextDeltaUpdate
+	for key, buf := range c.buffers {
+		if key.turnID != turnID || !buf.dirty {
+			continue
+		}
+		updates = append(updates, TextDeltaUpdate{
+			TurnID:    buf.turnID,
+			ItemID:    buf.itemID,
+			Kind:      buf.kind,
+			Text:      buf.text.String(),
+			Delta:     buf.unflushed.String(),
+			Completed: false,
+		})
+		buf.unflushed.Reset()
+		buf.dirty = false
+	}
+	closed := c.closed
+	c.mu.Unlock()
+
+	if closed {
+		return
+	}
+	for _, u := range updates {
+		c.emit(u)
+	}
+}
+
 func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, emitEmpty bool) string {
 	c.mu.Lock()
 	key := textBufferKey{turnID: turnID, itemID: itemID, kind: kind}

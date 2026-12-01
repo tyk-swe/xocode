@@ -811,3 +811,79 @@ func TestForkFromARunStopsTheProviderForkAtThatTurn(t *testing.T) {
 		t.Fatalf("fork boundary = %v, want the first run's turn %s", got, boundary)
 	}
 }
+
+func TestWaitForRunRecoversWhenLiveEventsDrop(t *testing.T) {
+	t.Parallel()
+	env := newOrchestratorTestEnv(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	created, err := env.engine.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      env.project.ID,
+		Title:          "Drop recovery",
+		ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-1"},
+		RuntimeMode:    domain.RuntimeModeApprovalRequired,
+		InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "hold"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	tid := created.Thread.ID
+	runningProj, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusRunning
+	})
+	if err != nil {
+		t.Fatalf("WaitForCondition running: %v", err)
+	}
+	runID := runningProj.Runs[0].ID
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer waitCancel()
+	type waitResult struct {
+		run domain.Run
+		err error
+	}
+	resCh := make(chan waitResult, 1)
+	go func() {
+		r, err := env.engine.WaitForRun(waitCtx, tid, runID)
+		resCh <- waitResult{run: r, err: err}
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		env.engine.sink.subMu.RLock()
+		count := len(env.engine.sink.byThread[tid])
+		env.engine.sink.subMu.RUnlock()
+		if count > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("WaitForRun never subscribed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stale := CloneProjection(runningProj)
+	completed := CloneProjection(runningProj)
+	now := time.Now().UTC()
+	completed.Runs[0].Status = domain.RunStatusCompleted
+	completed.Runs[0].CompletedAt = &now
+	completed.UpdatedAt = now
+	if err := env.engine.store.Projections().Upsert(ctx, completed, 999); err != nil {
+		t.Fatalf("Projections.Upsert completed: %v", err)
+	}
+
+	env.engine.sink.publish(
+		[]domain.StoredEvent{{Sequence: 999, Event: domain.DomainEvent{ThreadID: tid}}},
+		map[domain.ThreadID]domain.ThreadProjection{tid: stale},
+	)
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("WaitForRun failed after dropped terminal event: %v", res.err)
+	}
+	if res.run.Status != domain.RunStatusCompleted {
+		t.Fatalf("WaitForRun status = %s, want completed", res.run.Status)
+	}
+}

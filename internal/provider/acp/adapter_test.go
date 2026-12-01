@@ -1153,3 +1153,68 @@ func TestAdapterCloseSettlesActiveTurnAsInterrupted(t *testing.T) {
 		t.Fatalf("intentional Close must settle active turn as interrupted without failure, got status=%s failure=%+v", terminal.TerminalStatus, terminal.Failure)
 	}
 }
+
+func TestAdapterTextBeforeToolPreservesTimelineOrder(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Config{
+		InstanceID:    "acp-order",
+		DisplayName:   "ACP Order",
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=TestHelperProcess", "--"},
+		Env:           map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_MODE": "standard"},
+		FlushInterval: 500 * time.Millisecond,
+	})
+
+	threadID := domain.NewThreadID()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "text_before_tool")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+
+	firstTextIdx := -1
+	firstToolIdx := -1
+	finalText := ""
+	for i, ev := range events {
+		if ev.Type == provider.EventTextDelta && firstTextIdx == -1 && strings.Contains(ev.Delta, "Checking tests first.") {
+			firstTextIdx = i
+		}
+		if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution && firstToolIdx == -1 {
+			firstToolIdx = i
+		}
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
+			finalText = ev.Message.Text
+		}
+	}
+	if firstTextIdx == -1 || firstToolIdx == -1 {
+		t.Fatalf("expected both text delta and tool item events, got firstTextIdx=%d firstToolIdx=%d", firstTextIdx, firstToolIdx)
+	}
+	if firstTextIdx >= firstToolIdx {
+		t.Fatalf("expected text delta before tool call, got firstTextIdx=%d >= firstToolIdx=%d", firstTextIdx, firstToolIdx)
+	}
+	if finalText != "Checking tests first. All green." {
+		t.Fatalf("final completed message = %q, want %q", finalText, "Checking tests first. All green.")
+	}
+}

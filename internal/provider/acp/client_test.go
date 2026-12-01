@@ -1117,6 +1117,26 @@ func runFakeACPAgent(scenario string) {
 				case "close_stdout_wait_stdin":
 					_ = os.Stdout.Close()
 
+				case "text_before_tool":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Checking tests first."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-order",
+						"title":         "Run go test",
+						"kind":          "execute",
+						"status":        "completed",
+						"rawInput":      map[string]any{"command": "go test ./..."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": " All green."},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
 				case "fs_roundtrip":
 					writeReply := callClient(MethodFSWriteTextFile, map[string]any{
 						"sessionId": req.SessionID,

@@ -296,6 +296,9 @@ func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID
 		}
 	}
 
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -312,6 +315,12 @@ func (e *Engine) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID
 				}
 				continue
 			}
+			if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found {
+				if r := findRun(&proj, runID); r != nil && domain.IsRunTerminal(r.Status) {
+					return *r, nil
+				}
+			}
+		case <-ticker.C:
 			if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found {
 				if r := findRun(&proj, runID); r != nil && domain.IsRunTerminal(r.Status) {
 					return *r, nil
