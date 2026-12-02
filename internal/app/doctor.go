@@ -1,9 +1,9 @@
 package app
 
 import (
-	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -174,32 +174,30 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		}
 	}
 
-	if fix {
-		report.Fix.Applied = true
+	if !fix {
+		return report, nil
+	}
 
-		for _, orphan := range report.OrphanCheckpointRefs {
-			if err := a.checkpoints.DeleteRef(ctx, orphan.RepoRoot, orphan.Ref); err == nil {
-				report.Fix.PrunedCheckpointRefs++
-			}
+	report.Fix.Applied = true
+	for _, orphan := range report.OrphanCheckpointRefs {
+		if err := a.checkpoints.DeleteRef(ctx, orphan.RepoRoot, orphan.Ref); err == nil {
+			report.Fix.PrunedCheckpointRefs++
 		}
-
-		for root := range seenRepos {
-			if err := checkpoint.PruneWorktrees(ctx, root); err == nil {
-				report.Fix.PrunedWorktreeRepos++
-			}
+	}
+	for root := range seenRepos {
+		if err := checkpoint.PruneWorktrees(ctx, root); err == nil {
+			report.Fix.PrunedWorktreeRepos++
 		}
-
-		if pruned, err := a.store.Outbox().PruneSettled(ctx, time.Now().UTC().Add(time.Second)); err == nil {
-			report.Fix.PrunedOutboxRows = pruned
-		}
-
-		if _, err := db.ExecContext(ctx, "VACUUM;"); err != nil {
-			return report, fmt.Errorf("doctor vacuum: %w", err)
-		}
-		report.Fix.Vacuumed = true
-		if fi, err := os.Stat(dbPath); err == nil {
-			report.DBSizeBytes = fi.Size()
-		}
+	}
+	if pruned, err := a.store.Outbox().PruneSettled(ctx, time.Now().UTC().Add(time.Second)); err == nil {
+		report.Fix.PrunedOutboxRows = pruned
+	}
+	if _, err := db.ExecContext(ctx, "VACUUM;"); err != nil {
+		return report, fmt.Errorf("doctor vacuum: %w", err)
+	}
+	report.Fix.Vacuumed = true
+	if fi, err := os.Stat(dbPath); err == nil {
+		report.DBSizeBytes = fi.Size()
 	}
 
 	return report, nil
@@ -212,21 +210,18 @@ func probeGitStatus(ctx context.Context) DoctorGitStatus {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, path, "--version")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
+	out, err := exec.CommandContext(runCtx, path, "--version").Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		detail := err.Error()
+		if errors.As(err, &exitErr) {
+			detail = cmp.Or(strings.TrimSpace(string(exitErr.Stderr)), detail)
 		}
 		return DoctorGitStatus{Available: false, Path: path, Error: detail}
 	}
-	version := strings.TrimSpace(stdout.String())
 	return DoctorGitStatus{
 		Available: true,
-		Version:   strings.TrimPrefix(version, "git version "),
+		Version:   strings.TrimPrefix(strings.TrimSpace(string(out)), "git version "),
 		Path:      path,
 	}
 }
@@ -270,14 +265,13 @@ func (a *App) doctorProviderSummaries(ctx context.Context) []DoctorProviderSumma
 }
 
 func extractThreadIDFromCheckpointRef(ref string) string {
-	prefix := checkpoint.CheckpointRefsPrefix + "/"
-	if !strings.HasPrefix(ref, prefix) {
+	rest, ok := strings.CutPrefix(ref, checkpoint.CheckpointRefsPrefix+"/")
+	if !ok {
 		return ""
 	}
-	rest := strings.TrimPrefix(ref, prefix)
-	slash := strings.IndexByte(rest, '/')
-	if slash <= 0 {
+	tid, _, found := strings.Cut(rest, "/")
+	if !found {
 		return ""
 	}
-	return rest[:slash]
+	return tid
 }

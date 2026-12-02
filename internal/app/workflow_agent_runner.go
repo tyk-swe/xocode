@@ -15,8 +15,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
-// OrchestratorAgentRunner implements workflow.AgentRunner by executing each workflow agent step
-// as a hidden workflow-step thread (Lineage.WorkflowStep = true) through orchestrator.Engine.
 type OrchestratorAgentRunner struct {
 	engine *orchestrator.Engine
 	cfg    config.Config
@@ -24,85 +22,62 @@ type OrchestratorAgentRunner struct {
 
 var _ workflow.AgentRunner = (*OrchestratorAgentRunner)(nil)
 
-// NewOrchestratorAgentRunner creates an AgentRunner backed by orchestrator.Engine.
 func NewOrchestratorAgentRunner(engine *orchestrator.Engine, cfg config.Config) *OrchestratorAgentRunner {
-	return &OrchestratorAgentRunner{
-		engine: engine,
-		cfg:    cfg,
-	}
+	return &OrchestratorAgentRunner{engine: engine, cfg: cfg}
 }
 
-// RunAgentStep creates a hidden workflow-step thread, dispatches the step prompt, waits for run
-// completion (including decoupled post-turn checkpoint capture), and extracts the assistant output.
+func (r *OrchestratorAgentRunner) ensureStepProject(ctx context.Context, req workflow.AgentStepRequest) (domain.ProjectID, *domain.Project, error) {
+	if req.ProjectID != "" {
+		if p, ok, err := r.engine.GetProject(ctx, req.ProjectID); err == nil && ok {
+			return req.ProjectID, &p, nil
+		}
+	}
+	if strings.TrimSpace(req.WorkDir) == "" {
+		if req.ProjectID == "" {
+			return "", nil, fmt.Errorf("workflow agent step %q: missing projectId and workDir", req.StepID)
+		}
+		return req.ProjectID, nil, nil
+	}
+	canon, err := canonicalizeWorkspacePath(ctx, req.WorkDir)
+	if err != nil {
+		canon = req.WorkDir
+	}
+	if existing, ok, err := r.engine.Store().Projects().FindActiveByWorkspaceRoot(ctx, canon); err == nil && ok {
+		return existing.ID, &existing, nil
+	}
+	p, err := r.engine.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         filepath.Base(canon),
+		WorkspaceRoot: canon,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("workflow agent step %q: ensure project: %w", req.StepID, err)
+	}
+	return p.ID, &p, nil
+}
+
 func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
 	if r == nil || r.engine == nil {
 		return workflow.AgentStepResult{}, workflow.ErrNoAgentRunner
 	}
 
-	projectID := req.ProjectID
-	var project *domain.Project
-	if projectID != "" {
-		if p, ok, err := r.engine.GetProject(ctx, projectID); err == nil && ok {
-			project = &p
-		}
-	}
-	if project == nil && strings.TrimSpace(req.WorkDir) != "" {
-		canon, err := canonicalizeWorkspacePath(ctx, req.WorkDir)
-		if err != nil {
-			canon = req.WorkDir
-		}
-		if existing, ok, err := r.engine.Store().Projects().FindActiveByWorkspaceRoot(ctx, canon); err == nil && ok {
-			project = &existing
-			projectID = existing.ID
-		} else {
-			p, err := r.engine.AddProject(ctx, orchestrator.AddProjectInput{
-				Title:         filepath.Base(canon),
-				WorkspaceRoot: canon,
-			})
-			if err != nil {
-				return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: ensure project: %w", req.StepID, err)
-			}
-			project = &p
-			projectID = p.ID
-		}
-	}
-	if projectID == "" {
-		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: missing projectId and workDir", req.StepID)
+	projectID, project, err := r.ensureStepProject(ctx, req)
+	if err != nil {
+		return workflow.AgentStepResult{}, err
 	}
 
-	modelSel, err := r.resolveModelSelection(project, req.Provider, req.Model)
+	modelSel, err := resolveModelSelection(r.cfg, r.engine.Registry(), project, req.Provider, req.Model)
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
-
-	runtimeMode := req.RuntimeMode
-	if runtimeMode == "" {
-		runtimeMode = cmp.Or(r.cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode)
-	}
-
-	interactionMode := req.InteractionMode
-	if interactionMode == "" {
-		if r.cfg.Defaults.InteractionMode != "" {
-			interactionMode = r.cfg.Defaults.InteractionMode
-		} else {
-			interactionMode = domain.DefaultInteractionMode
-		}
-	}
-
-	stepLabel := strings.TrimSpace(req.StepName)
-	if stepLabel == "" {
-		stepLabel = req.StepID
-	}
-	title := fmt.Sprintf("[%s] %s", req.WorkflowName, stepLabel)
 
 	proj, err := r.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
 		CommandID:       domain.NewCommandID(),
 		ThreadID:        req.ThreadID,
 		ProjectID:       projectID,
-		Title:           title,
+		Title:           fmt.Sprintf("[%s] %s", req.WorkflowName, cmp.Or(strings.TrimSpace(req.StepName), req.StepID)),
 		ModelSelection:  modelSel,
-		RuntimeMode:     runtimeMode,
-		InteractionMode: interactionMode,
+		RuntimeMode:     cmp.Or(req.RuntimeMode, r.cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode),
+		InteractionMode: cmp.Or(req.InteractionMode, r.cfg.Defaults.InteractionMode, domain.DefaultInteractionMode),
 		CreateWorktree:  req.UseWorktree,
 		Lineage: &domain.ThreadLineage{
 			RootThreadID: req.ThreadID,
@@ -160,11 +135,7 @@ func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID doma
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_, _ = r.engine.StopThread(stopCtx, domain.ThreadStopCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  threadID,
-			Type:      domain.CmdThreadStop,
-		},
+		BaseCommand:        newBaseCommand("", threadID, domain.CmdThreadStop),
 		Reason:             waitErr.Error(),
 		StopDelegatedTasks: true,
 	})
@@ -213,14 +184,6 @@ func agentStepResult(proj *domain.ThreadProjection, run domain.Run) workflow.Age
 			"status":   string(run.Status),
 		},
 	}
-}
-
-func (r *OrchestratorAgentRunner) resolveModelSelection(
-	project *domain.Project,
-	providerOverride domain.ProviderInstanceID,
-	modelOverride string,
-) (domain.ModelSelection, error) {
-	return resolveModelSelection(r.cfg, r.engine.Registry(), project, providerOverride, modelOverride)
 }
 
 func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID, run domain.Run) string {
