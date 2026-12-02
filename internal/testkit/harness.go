@@ -57,7 +57,6 @@ type ScenarioHarness struct {
 	disableCheckpoints bool
 }
 
-// NewScenarioHarness creates and starts a complete deterministic V2 test environment.
 func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 	t.Helper()
 
@@ -69,80 +68,76 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 	}
 
 	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "state.db")
-	repoDir := filepath.Join(tmpDir, "repo")
-	initTempGitRepo(t, repoDir)
+	h := &ScenarioHarness{
+		T:                  t,
+		TempDir:            tmpDir,
+		DBPath:             filepath.Join(tmpDir, "state.db"),
+		RepoDir:            filepath.Join(tmpDir, "repo"),
+		Checkpoints:        checkpoint.NewStore(),
+		disableCheckpoints: cfg.disableCheckpoints,
+	}
+	h.initTempGitRepo()
+	h.start(cfg.adapters, cfg.configureEngine)
+	t.Cleanup(h.Close)
 
-	ctx := context.Background()
-	st, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite store: %v", err)
-	}
-
-	reg := provider.NewRegistry()
-	primaryMock := mock.New()
-	if err := reg.Register(primaryMock); err != nil {
-		t.Fatalf("register primary mock adapter: %v", err)
-	}
-	for _, a := range cfg.adapters {
-		if err := reg.Register(a); err != nil {
-			t.Fatalf("register custom adapter %s: %v", a.InstanceID(), err)
-		}
-	}
-
-	cpStore := checkpoint.NewStore()
-	engineConfig := orchestrator.EngineConfig{
-		Store:              st,
-		Registry:           reg,
-		Checkpoints:        cpStore,
-		WorkerCount:        2,
-		WorkerPollInterval: 10 * time.Millisecond,
-		DisableCheckpoints: cfg.disableCheckpoints,
-	}
-	if cfg.configureEngine != nil {
-		cfg.configureEngine(&engineConfig)
-	}
-	eng, err := orchestrator.NewEngine(engineConfig)
-	if err != nil {
-		t.Fatalf("new engine: %v", err)
-	}
-	if _, err := eng.Start(ctx); err != nil {
-		t.Fatalf("start engine: %v", err)
-	}
-
-	project, err := eng.AddProject(ctx, orchestrator.AddProjectInput{
+	project, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{
 		Title:         "test-repo",
-		WorkspaceRoot: repoDir,
+		WorkspaceRoot: h.RepoDir,
 		DefaultModelSelection: &domain.ModelSelection{
-			InstanceID: primaryMock.InstanceID(),
+			InstanceID: h.Mock.InstanceID(),
 			Model:      "mock-model-1",
 		},
 	})
 	if err != nil {
 		t.Fatalf("add project: %v", err)
 	}
-
-	h := &ScenarioHarness{
-		T:                  t,
-		TempDir:            tmpDir,
-		DBPath:             dbPath,
-		RepoDir:            repoDir,
-		Store:              st,
-		Registry:           reg,
-		Checkpoints:        cpStore,
-		Mock:               primaryMock,
-		Engine:             eng,
-		Project:            project,
-		disableCheckpoints: cfg.disableCheckpoints,
-	}
-
-	t.Cleanup(func() {
-		h.Close()
-	})
+	h.Project = project
 	return h
 }
 
-// Close shuts down the active Engine and Store cleanly (idempotent).
+func (h *ScenarioHarness) start(extraAdapters []provider.ProviderAdapter, configure func(*orchestrator.EngineConfig)) orchestrator.RecoverySummary {
+	h.T.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, h.DBPath)
+	if err != nil {
+		h.T.Fatalf("open sqlite store: %v", err)
+	}
+
+	reg := provider.NewRegistry()
+	primaryMock := mock.New()
+	for _, a := range append([]provider.ProviderAdapter{primaryMock}, extraAdapters...) {
+		if err := reg.Register(a); err != nil {
+			h.T.Fatalf("register adapter %s: %v", a.InstanceID(), err)
+		}
+	}
+
+	engineConfig := orchestrator.EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		Checkpoints:        h.Checkpoints,
+		WorkerCount:        2,
+		WorkerPollInterval: 10 * time.Millisecond,
+		DisableCheckpoints: h.disableCheckpoints,
+	}
+	if configure != nil {
+		configure(&engineConfig)
+	}
+	eng, err := orchestrator.NewEngine(engineConfig)
+	if err != nil {
+		h.T.Fatalf("new engine: %v", err)
+	}
+	summary, err := eng.Start(ctx)
+	if err != nil {
+		h.T.Fatalf("start engine: %v", err)
+	}
+
+	h.Store = st
+	h.Registry = reg
+	h.Mock = primaryMock
+	h.Engine = eng
+	return summary
+}
+
 func (h *ScenarioHarness) Close() {
 	if h.Engine != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -156,51 +151,12 @@ func (h *ScenarioHarness) Close() {
 	}
 }
 
-// Restart closes the current engine & store, opens a fresh Engine over the same SQLite DB
-// with fresh mock adapter(s), and runs Start(ctx) (which executes RecoverOnStartup).
 func (h *ScenarioHarness) Restart(extraAdapters ...provider.ProviderAdapter) orchestrator.RecoverySummary {
 	h.T.Helper()
 	h.Close()
-
-	ctx := context.Background()
-	st, err := store.Open(ctx, h.DBPath)
-	if err != nil {
-		h.T.Fatalf("reopen sqlite store: %v", err)
-	}
-	reg := provider.NewRegistry()
-	freshMock := mock.New()
-	if err := reg.Register(freshMock); err != nil {
-		h.T.Fatalf("register fresh mock: %v", err)
-	}
-	for _, a := range extraAdapters {
-		if err := reg.Register(a); err != nil {
-			h.T.Fatalf("register extra adapter %s: %v", a.InstanceID(), err)
-		}
-	}
-
-	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{
-		Store:              st,
-		Registry:           reg,
-		Checkpoints:        h.Checkpoints,
-		WorkerCount:        2,
-		WorkerPollInterval: 10 * time.Millisecond,
-		DisableCheckpoints: h.disableCheckpoints,
-	})
-	if err != nil {
-		h.T.Fatalf("new restarted engine: %v", err)
-	}
-	summary, err := eng.Start(ctx)
-	if err != nil {
-		h.T.Fatalf("start restarted engine: %v", err)
-	}
-	h.Store = st
-	h.Registry = reg
-	h.Mock = freshMock
-	h.Engine = eng
-	return summary
+	return h.start(extraAdapters, nil)
 }
 
-// CreateThread creates a thread on the harness project using the primary mock adapter unless overridden.
 func (h *ScenarioHarness) CreateThread(title string, opts ...func(*orchestrator.CreateThreadInput)) domain.ThreadProjection {
 	h.T.Helper()
 	in := orchestrator.CreateThreadInput{
@@ -225,7 +181,6 @@ func (h *ScenarioHarness) CreateThread(title string, opts ...func(*orchestrator.
 	return proj
 }
 
-// Send dispatches a user message on threadID and returns the SendMessageResult.
 func (h *ScenarioHarness) Send(threadID domain.ThreadID, text string, opts ...func(*domain.MessageDispatchCommand)) orchestrator.SendMessageResult {
 	h.T.Helper()
 	cmd := domain.MessageDispatchCommand{
@@ -252,7 +207,6 @@ func (h *ScenarioHarness) Send(threadID domain.ThreadID, text string, opts ...fu
 	return res
 }
 
-// WaitForRun waits up to 10s for runID on threadID to reach a terminal status.
 func (h *ScenarioHarness) WaitForRun(threadID domain.ThreadID, runID domain.RunID) domain.Run {
 	h.T.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -264,7 +218,6 @@ func (h *ScenarioHarness) WaitForRun(threadID domain.ThreadID, runID domain.RunI
 	return run
 }
 
-// WaitFor waits up to 10s for pred(proj) to become true on threadID.
 func (h *ScenarioHarness) WaitFor(threadID domain.ThreadID, desc string, pred func(domain.ThreadProjection) bool) domain.ThreadProjection {
 	h.T.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -276,7 +229,6 @@ func (h *ScenarioHarness) WaitFor(threadID domain.ThreadID, desc string, pred fu
 	return proj
 }
 
-// WriteFile writes content to relPath inside h.RepoDir (creating parent directories).
 func (h *ScenarioHarness) WriteFile(relPath, content string) {
 	h.T.Helper()
 	full := filepath.Join(h.RepoDir, relPath)
@@ -288,7 +240,6 @@ func (h *ScenarioHarness) WriteFile(relPath, content string) {
 	}
 }
 
-// ReadFile reads relPath inside h.RepoDir.
 func (h *ScenarioHarness) ReadFile(relPath string) string {
 	h.T.Helper()
 	data, err := os.ReadFile(filepath.Join(h.RepoDir, relPath))
@@ -298,20 +249,19 @@ func (h *ScenarioHarness) ReadFile(relPath string) string {
 	return string(data)
 }
 
-// FileExists reports whether relPath exists inside h.RepoDir.
 func (h *ScenarioHarness) FileExists(relPath string) bool {
 	_, err := os.Stat(filepath.Join(h.RepoDir, relPath))
 	return err == nil
 }
 
-func initTempGitRepo(t *testing.T, dir string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir repo: %v", err)
+func (h *ScenarioHarness) initTempGitRepo() {
+	h.T.Helper()
+	if err := os.MkdirAll(h.RepoDir, 0o755); err != nil {
+		h.T.Fatalf("mkdir repo: %v", err)
 	}
 	runGit := func(args ...string) {
 		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
+		cmd.Dir = h.RepoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=xocode-test",
 			"GIT_AUTHOR_EMAIL=test@xocode.local",
@@ -319,16 +269,12 @@ func initTempGitRepo(t *testing.T, dir string) {
 			"GIT_COMMITTER_EMAIL=test@xocode.local",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			h.T.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 	}
 	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# xocode test repo\n"), 0o644); err != nil {
-		t.Fatalf("write README.md: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("version 0\n"), 0o644); err != nil {
-		t.Fatalf("write app.txt: %v", err)
-	}
+	h.WriteFile("README.md", "# xocode test repo\n")
+	h.WriteFile("app.txt", "version 0\n")
 	runGit("add", ".")
 	runGit("commit", "-m", "initial commit")
 }
