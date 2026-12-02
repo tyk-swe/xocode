@@ -38,10 +38,7 @@ func (r *Runner) pauseInterruptedRun(ctx context.Context, run domain.WorkflowRun
 			if step.Status != domain.WorkflowStepRunning {
 				continue
 			}
-			step.Status = domain.WorkflowStepFailed
-			step.Detail = interruptedDetail
-			step.EndedAt = &now
-			step.UpdatedAt = now
+			finishStep(&step, domain.WorkflowStepFailed, interruptedDetail, now)
 			if err := ws.UpsertStep(ctx, step); err != nil {
 				return err
 			}
