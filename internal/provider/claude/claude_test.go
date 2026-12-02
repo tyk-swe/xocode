@@ -735,7 +735,7 @@ func TestHelperProcess(t *testing.T) {
 		case <-time.After(30 * time.Second):
 		}
 
-	case "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming":
+	case "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming", "interrupt_turn2_early", "close_mid_turn":
 		prompt := readFrame()
 		if prompt == nil {
 			return
@@ -790,6 +790,33 @@ func TestHelperProcess(t *testing.T) {
 			system("init", nil)
 			acknowledge(readFrame())
 			result(aborted)
+		case "interrupt_turn2_early":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			say("msg_turn1", "first done")
+			result(nil)
+			lifecycle(prompt["uuid"], "completed")
+			prompt2 := readFrame()
+			if prompt2 == nil {
+				break
+			}
+			for {
+				ctrl := readFrame()
+				if ctrl == nil {
+					break
+				}
+				req := acknowledge(ctrl)
+				if req["subtype"] == "interrupt" {
+					break
+				}
+			}
+			result(aborted)
+		case "close_mid_turn":
+			lifecycle(prompt["uuid"], "started")
+			system("init", nil)
+			say("msg_partial", "working")
+			for readFrame() != nil {
+			}
 		case "late_steer":
 			lifecycle(prompt["uuid"], "started")
 			system("init", nil)
@@ -3116,5 +3143,187 @@ func TestClassifyAuthErrorAndCapabilitiesAlignment(t *testing.T) {
 	caps := NewAdapter(Config{}).Capabilities()
 	if !caps.Subagents.SupportsSubagents || !caps.Subagents.EmitsSubagentLifecycle || !caps.Approvals.ApprovalsCanOriginateFromSubagent {
 		t.Fatalf("Claude capabilities must reflect implemented subagent support: %+v", caps)
+	}
+}
+
+func TestBuildCLIArgsIncludesPrintFlag(t *testing.T) {
+	t.Parallel()
+	args := BuildCLIArgs(LaunchOptions{})
+	if !slices.Contains(args, "--print") {
+		t.Fatalf("BuildCLIArgs must include --print for stream-json CLI contract, got %v", args)
+	}
+}
+
+func TestParseInitializeModelsBracketedSuffixPreservesCuratedMetadata(t *testing.T) {
+	t.Parallel()
+	payload, err := json.Marshal(map[string]any{
+		"models": []map[string]any{
+			{
+				"value":         "claude-fable-5-2[1m]",
+				"resolvedModel": "claude-fable-5-2",
+				"displayName":   "Fable 5.2 (1M)",
+			},
+			{
+				"value":       "claude-opus-5-5[1m]",
+				"displayName": "Opus 5.5 (1M)",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	models, _, err := parseInitializeModels(payload)
+	if err != nil {
+		t.Fatalf("parseInitializeModels: %v", err)
+	}
+	byID := make(map[string]provider.ModelInfo, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	fable, ok := byID["claude-fable-5-2[1m]"]
+	if !ok {
+		t.Fatalf("missing claude-fable-5-2[1m] in %+v", models)
+	}
+	if fable.IsLegacy {
+		t.Fatalf("frontier bracketed model must not be flagged legacy: %+v", fable)
+	}
+	if fable.ContextWindow != 1_000_000 {
+		t.Fatalf("expected curated 1M context window preserved, got %d", fable.ContextWindow)
+	}
+	hasUltracode := false
+	for _, opt := range fable.Options {
+		if opt.ID == "ultracode" {
+			hasUltracode = true
+		}
+	}
+	if !hasUltracode {
+		t.Fatalf("expected curated ultracode option preserved for bracketed fable model, got %+v", fable.Options)
+	}
+	opus, ok := byID["claude-opus-5-5[1m]"]
+	if !ok || opus.IsLegacy {
+		t.Fatalf("claude-opus-5-5[1m] should not be legacy: %+v", opus)
+	}
+}
+
+func TestStreamedBlocksAndAssistantSnapshotDoNotDuplicateDeltasAndParseModelUsage(t *testing.T) {
+	t.Parallel()
+	rawFrames := []string{
+		`{"type":"system","subtype":"init","session_id":"sess_dedup","model":"claude-fable-5-2","permissionMode":"default"}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"message_start","message":{"id":"msg_d1","model":"claude-fable-5-2"}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan "}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"done"}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_stop","index":0}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello "}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"world!"}}}`,
+		`{"type":"stream_event","session_id":"sess_dedup","event":{"type":"content_block_stop","index":1}}`,
+		`{"type":"assistant","session_id":"sess_dedup","message":{"id":"msg_d1","role":"assistant","content":[{"type":"thinking","thinking":"plan done"},{"type":"text","text":"Hello world!"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"session_id":"sess_dedup","result":"Hello world!","usage":{"input_tokens":120,"output_tokens":30},"modelUsage":{"claude-fable-5-2":{"inputTokens":120,"outputTokens":30,"contextWindow":1000000}}}`,
+	}
+
+	adapter := NewAdapter(Config{FlushInterval: 5 * time.Millisecond})
+	sessHandle, err := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+		ThreadID: domain.NewThreadID(),
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	sess := sessHandle.(*Session)
+	defer sess.Close(context.Background())
+
+	turnID := domain.NewProviderTurnID()
+	turn := &activeTurnState{
+		input:          makeTurnInput(sess.threadID, domain.ProviderThread{ID: domain.NewProviderThreadID()}, "hi", provider.RuntimePolicy{}, "claude-fable-5-2"),
+		providerTurnID: turnID,
+		startedAt:      time.Now(),
+		turnStartedCh:  make(chan struct{}),
+		streamBlocks:   make(map[int]*activeStreamBlock),
+		openTools:      make(map[string]*activeToolState),
+	}
+	sess.mu.Lock()
+	sess.activeTurn = turn
+	sess.turnsByID[turnID] = turn
+	sess.mu.Unlock()
+
+	for _, line := range rawFrames {
+		frame, err := ParseFrame([]byte(line))
+		if err != nil {
+			t.Fatalf("ParseFrame(%s): %v", line, err)
+		}
+		sess.handleFrame(frame)
+	}
+
+	var textDeltas, reasoningDeltas strings.Builder
+	var lastUsage *domain.TokenUsage
+	for len(sess.Events()) > 0 {
+		ev := <-sess.Events()
+		switch ev.Type {
+		case provider.EventTextDelta:
+			textDeltas.WriteString(ev.Delta)
+		case provider.EventReasoningDelta:
+			reasoningDeltas.WriteString(ev.Delta)
+		case provider.EventTokenUsageUpdated:
+			lastUsage = ev.TokenUsage
+		}
+	}
+	if textDeltas.String() != "Hello world!" {
+		t.Fatalf("text deltas duplicated or lost: got %q, want %q", textDeltas.String(), "Hello world!")
+	}
+	if reasoningDeltas.String() != "plan done" {
+		t.Fatalf("reasoning deltas duplicated or lost: got %q, want %q", reasoningDeltas.String(), "plan done")
+	}
+	if lastUsage == nil || lastUsage.MaxTokens == nil || *lastUsage.MaxTokens != 1_000_000 {
+		t.Fatalf("expected MaxTokens=1000000 from ResultMessage.modelUsage, got %+v", lastUsage)
+	}
+}
+
+func TestCloseDuringActiveTurnSettlesAsInterrupted(t *testing.T) {
+	t.Parallel()
+	sess, _ := startBackgroundAgentTurn(t, "close_mid_turn")
+	for {
+		ev := nextEvent(t, sess)
+		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && ev.Message.Text == "working" {
+			break
+		}
+	}
+	if err := sess.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var terminal *provider.ProviderEvent
+	for ev := range sess.Events() {
+		if ev.Type == provider.EventTurnTerminal {
+			copyEv := ev
+			terminal = &copyEv
+		}
+	}
+	if terminal == nil {
+		t.Fatal("expected EventTurnTerminal on Close")
+	}
+	if terminal.TerminalStatus != domain.RunStatusInterrupted || terminal.Failure != nil {
+		t.Fatalf("intentional Close must settle active turn as interrupted without failure, got status=%s failure=%+v", terminal.TerminalStatus, terminal.Failure)
+	}
+}
+
+func TestEarlyInterruptOnTurn2DoesNotTimeout(t *testing.T) {
+	t.Parallel()
+	sess, input := startBackgroundAgentTurn(t, "interrupt_turn2_early")
+	turn1 := followTurn(t, sess, input.RunID, false)
+	if turn1.status != domain.RunStatusCompleted || turn1.text != "[first done]" {
+		t.Fatalf("unexpected turn 1: %+v", turn1)
+	}
+
+	turn2 := nextRun(input, "second turn", false)
+	if err := sess.StartTurn(context.Background(), turn2); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: turn2.ProviderThread}); err != nil {
+		t.Fatalf("early InterruptTurn on Turn 2 failed: %v", err)
+	}
+	res2 := followTurn(t, sess, turn2.RunID, false)
+	if res2.status != domain.RunStatusInterrupted {
+		t.Fatalf("expected Turn 2 settled as interrupted, got %+v", res2)
 	}
 }

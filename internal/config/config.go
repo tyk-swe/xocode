@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -67,9 +68,36 @@ type Config struct {
 	Providers map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 }
 
+func ValidDriver(d domain.ProviderDriverKind) bool {
+	switch d {
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverMock:
+		return true
+	default:
+		return false
+	}
+}
+
+func expandHome(path string) (string, error) {
+	if path == "~" {
+		return os.UserHomeDir()
+	}
+	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~\\") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve user home dir: %w", err)
+		}
+		return filepath.Join(home, path[2:]), nil
+	}
+	return path, nil
+}
+
 func ResolveHomeDir() (string, error) {
-	if override := os.Getenv(EnvHomeDir); override != "" {
-		return filepath.Clean(override), nil
+	if override := strings.TrimSpace(os.Getenv(EnvHomeDir)); override != "" {
+		expanded, err := expandHome(override)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Clean(expanded), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -137,8 +165,16 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 
 	var parsed Config
-	if _, err := toml.Decode(string(data), &parsed); err != nil {
+	md, err := toml.Decode(string(data), &parsed)
+	if err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return Config{}, fmt.Errorf("parse config %s: unknown config keys: %s", path, strings.Join(keys, ", "))
 	}
 
 	cfg.DBPath = cmp.Or(parsed.DBPath, cfg.DBPath)
@@ -175,28 +211,72 @@ func LoadFromDir(homeDir string) (Config, error) {
 
 	for id, inst := range parsed.Providers {
 		if existing, ok := cfg.Providers[id]; ok {
-			cfg.Providers[id] = mergeProviderConfig(existing, inst)
+			merged := mergeProviderConfig(existing, inst)
+			if !ValidDriver(merged.Driver) {
+				return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, merged.Driver)
+			}
+			if merged.Driver == domain.DriverACP && strings.TrimSpace(merged.Command) == "" {
+				return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
+			}
+			cfg.Providers[id] = merged
 			continue
 		}
 		if inst.Driver == "" {
 			return Config{}, fmt.Errorf("provider %q missing required driver field", id)
 		}
-		if inst.Driver == domain.DriverACP && inst.Command == "" {
+		if !ValidDriver(inst.Driver) {
+			return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
+		}
+		if inst.Driver == domain.DriverACP && strings.TrimSpace(inst.Command) == "" {
 			return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
 		}
 		inst.DisplayName = cmp.Or(inst.DisplayName, string(id))
 		cfg.Providers[id] = inst
 	}
 
+	if parsed.Defaults.Provider != "" {
+		prov, ok := cfg.Providers[cfg.Defaults.Provider]
+		if !ok {
+			return Config{}, fmt.Errorf("invalid defaults.provider %q: not configured under [providers]", cfg.Defaults.Provider)
+		}
+		if !prov.IsEnabled() {
+			return Config{}, fmt.Errorf("invalid defaults.provider %q: provider is disabled", cfg.Defaults.Provider)
+		}
+	} else if prov, ok := cfg.Providers[cfg.Defaults.Provider]; !ok || !prov.IsEnabled() {
+		cfg.Defaults.Provider = fallbackEnabledProvider(cfg.Providers)
+	}
+
 	if explicitDefaultModel == "" {
 		if prov, ok := cfg.Providers[cfg.Defaults.Provider]; ok {
 			cfg.Defaults.Model = strings.TrimSpace(prov.DefaultModel)
-		} else if parsed.Defaults.Provider != "" {
+		} else {
 			cfg.Defaults.Model = ""
 		}
 	}
 
 	return cfg, nil
+}
+
+func fallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderInstanceConfig) domain.ProviderInstanceID {
+	for _, preferred := range []domain.ProviderInstanceID{
+		domain.DefaultInstanceIDForDriver(domain.DriverClaude),
+		domain.DefaultInstanceIDForDriver(domain.DriverCodex),
+	} {
+		if prov, ok := providers[preferred]; ok && prov.IsEnabled() {
+			return preferred
+		}
+	}
+	ids := make([]domain.ProviderInstanceID, 0, len(providers))
+	for id, prov := range providers {
+		if prov.IsEnabled() {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
 }
 
 func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstanceConfig {
@@ -227,7 +307,46 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 	return merged
 }
 
+func Validate(cfg Config) error {
+	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
+		return fmt.Errorf("invalid defaults.effort: %w", err)
+	}
+	if behavior := strings.TrimSpace(cfg.Defaults.FollowUpBehavior); behavior != "" && !ValidFollowUpBehavior(behavior) {
+		return fmt.Errorf("invalid defaults.follow_up_behavior %q", behavior)
+	}
+	if cfg.Defaults.RuntimeMode != "" && !domain.ValidRuntimeMode(cfg.Defaults.RuntimeMode) {
+		return fmt.Errorf("invalid defaults.runtime_mode %q", cfg.Defaults.RuntimeMode)
+	}
+	if cfg.Defaults.InteractionMode != "" && !domain.ValidInteractionMode(cfg.Defaults.InteractionMode) {
+		return fmt.Errorf("invalid defaults.interaction_mode %q", cfg.Defaults.InteractionMode)
+	}
+	for id, inst := range cfg.Providers {
+		if inst.Driver == "" {
+			return fmt.Errorf("provider %q missing required driver field", id)
+		}
+		if !ValidDriver(inst.Driver) {
+			return fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
+		}
+		if inst.Driver == domain.DriverACP && strings.TrimSpace(inst.Command) == "" {
+			return fmt.Errorf("acp provider %q requires a non-empty command", id)
+		}
+	}
+	if cfg.Defaults.Provider != "" && len(cfg.Providers) > 0 {
+		prov, ok := cfg.Providers[cfg.Defaults.Provider]
+		if !ok {
+			return fmt.Errorf("invalid defaults.provider %q: not configured under [providers]", cfg.Defaults.Provider)
+		}
+		if !prov.IsEnabled() {
+			return fmt.Errorf("invalid defaults.provider %q: provider is disabled", cfg.Defaults.Provider)
+		}
+	}
+	return nil
+}
+
 func Save(cfg Config) (retErr error) {
+	if err := Validate(cfg); err != nil {
+		return err
+	}
 	if cfg.HomeDir == "" {
 		homeDir, err := ResolveHomeDir()
 		if err != nil {
@@ -255,6 +374,9 @@ func Save(cfg Config) (retErr error) {
 	}
 	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
 		return fmt.Errorf("encode config %s: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync temp config %s: %w", tmp, err)
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp config %s: %w", tmp, err)

@@ -178,21 +178,23 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	now := time.Now().UTC()
 
 	sess := &Session{
-		adapter:         a,
-		sessionID:       sessionID,
-		threadID:        input.ThreadID,
-		cwd:             cwd,
-		model:           model,
-		runtimePolicy:   input.RuntimePolicy,
-		emitter:         provider.NewEventEmitter(domain.DriverCodex, sessionID, 256),
-		activeByNative:  make(map[string]*activeTurnState),
-		activeByAppID:   make(map[domain.ProviderTurnID]*activeTurnState),
-		pendingByThread: make(map[string]*activeTurnState),
-		ownThreads:      make(map[string]struct{}),
-		toolThreads:     make(map[string]struct{}),
-		agents:          make(map[string]*nativeAgent),
-		pendingReqs:     make(map[domain.RuntimeRequestID]*pendingRequest),
-		providerSess:    provider.NewProviderSession(sessionID, domain.DriverCodex, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, model, a.Capabilities(), now),
+		adapter:           a,
+		sessionID:         sessionID,
+		threadID:          input.ThreadID,
+		cwd:               cwd,
+		model:             model,
+		runtimePolicy:     input.RuntimePolicy,
+		emitter:           provider.NewEventEmitter(domain.DriverCodex, sessionID, 256),
+		activeByNative:    make(map[string]*activeTurnState),
+		activeByAppID:     make(map[domain.ProviderTurnID]*activeTurnState),
+		pendingByThread:   make(map[string]*activeTurnState),
+		ownThreads:        make(map[string]struct{}),
+		toolThreads:       make(map[string]struct{}),
+		threadServiceTier: make(map[string]string),
+		threadEffort:      make(map[string]string),
+		agents:            make(map[string]*nativeAgent),
+		pendingReqs:       make(map[domain.RuntimeRequestID]*pendingRequest),
+		providerSess:      provider.NewProviderSession(sessionID, domain.DriverCodex, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, model, a.Capabilities(), now),
 	}
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
@@ -202,7 +204,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		Args:      a.cfg.Args,
 		ExtraArgs: a.cfg.ExtraArgs,
 		CWD:       cwd,
-		Env:       a.cfg.Env,
+		Env:       provider.WithLocalNoProxy(a.cfg.Env),
 	}, sess.handleProcessExit)
 	if err != nil {
 		cancel()
@@ -257,10 +259,10 @@ func CodexPolicyParams(policy provider.RuntimePolicy) (approvalPolicy, sandbox, 
 	return approvalPolicy, sandbox, approvalsReviewer
 }
 
-func codexOptionsFromSelection(opts map[string]any) (effort, serviceTier, summary string) {
+func codexOptionsFromSelection(opts map[string]any) (effort, serviceTier, summary string, explicitFastOff bool) {
 	summary = "auto"
 	if len(opts) == 0 {
-		return "", "", summary
+		return "", "", summary, false
 	}
 	for _, key := range []string{"effort", "reasoningEffort"} {
 		if v, ok := opts[key].(string); ok && strings.TrimSpace(v) != "" {
@@ -270,13 +272,17 @@ func codexOptionsFromSelection(opts map[string]any) (effort, serviceTier, summar
 	}
 	if v, ok := opts["serviceTier"].(string); ok && strings.TrimSpace(v) != "" {
 		serviceTier = strings.TrimSpace(v)
-	} else if fast, ok := opts["fastMode"].(bool); ok && fast {
-		serviceTier = "priority"
+	} else if fast, ok := opts["fastMode"].(bool); ok {
+		if fast {
+			serviceTier = "priority"
+		} else {
+			explicitFastOff = true
+		}
 	}
 	if v, ok := opts["summary"].(string); ok && strings.TrimSpace(v) != "" {
 		summary = strings.TrimSpace(v)
 	}
-	return effort, serviceTier, summary
+	return effort, serviceTier, summary, explicitFastOff
 }
 
 func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string) string {
@@ -362,17 +368,19 @@ type Session struct {
 	client       *Client
 	clientCancel context.CancelFunc
 
-	mu              sync.Mutex
-	providerSess    domain.ProviderSession
-	activeByNative  map[string]*activeTurnState
-	activeByAppID   map[domain.ProviderTurnID]*activeTurnState
-	pendingByThread map[string]*activeTurnState
-	ownThreads      map[string]struct{}
-	toolThreads     map[string]struct{}
-	agents          map[string]*nativeAgent
-	pendingReqs     map[domain.RuntimeRequestID]*pendingRequest
-	rateLimitSnap   *RateLimitSnapshot
-	closed          bool
+	mu                sync.Mutex
+	providerSess      domain.ProviderSession
+	activeByNative    map[string]*activeTurnState
+	activeByAppID     map[domain.ProviderTurnID]*activeTurnState
+	pendingByThread   map[string]*activeTurnState
+	ownThreads        map[string]struct{}
+	toolThreads       map[string]struct{}
+	threadServiceTier map[string]string
+	threadEffort      map[string]string
+	agents            map[string]*nativeAgent
+	pendingReqs       map[domain.RuntimeRequestID]*pendingRequest
+	rateLimitSnap     *RateLimitSnapshot
+	closed            bool
 
 	coalescer    *provider.TextDeltaCoalescer
 	emitter      *provider.EventEmitter
@@ -415,6 +423,28 @@ func (s *Session) markTurnStarted(turn *activeTurnState, nativeTurnID string) {
 	turn.signalStarted()
 }
 
+func (s *Session) rememberThreadState(nativeThreadID string, res ThreadStartResult, fallbackServiceTier string) {
+	tid := cmp.Or(res.Thread.ID, nativeThreadID)
+	resModel := cmp.Or(provider.NormalizeModelSlug(res.Thread.Model), provider.NormalizeModelSlug(res.Model))
+	serviceTier := cmp.Or(strings.TrimSpace(res.ServiceTier), strings.TrimSpace(fallbackServiceTier))
+	effort := strings.TrimSpace(res.ReasoningEffort)
+
+	s.mu.Lock()
+	if resModel != "" && s.model == "" {
+		s.model = resModel
+		s.providerSess.Model = resModel
+	}
+	if tid != "" {
+		if serviceTier != "" {
+			s.threadServiceTier[tid] = serviceTier
+		}
+		if effort != "" {
+			s.threadEffort[tid] = effort
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
 	s.mu.Lock()
 	closed := s.closed
@@ -426,7 +456,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	cwd := cmp.Or(provider.CanonicalizeCWD(input.RuntimePolicy.Cwd), s.cwd)
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
-	_, serviceTier, _ := codexOptionsFromSelection(input.ModelSelection.Options)
+	_, serviceTier, _, _ := codexOptionsFromSelection(input.ModelSelection.Options)
 
 	var res ThreadStartResult
 	if err := s.client.Request(ctx, "thread/start", ThreadStartParams{
@@ -441,14 +471,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(res.Thread.ID, input.Tools)
-	if resModel := provider.NormalizeModelSlug(res.Thread.Model); resModel != "" {
-		s.mu.Lock()
-		if s.model == "" {
-			s.model = resModel
-			s.providerSess.Model = resModel
-		}
-		s.mu.Unlock()
-	}
+	s.rememberThreadState(res.Thread.ID, res, serviceTier)
 	return s.newProviderThread(input.ThreadID, res.Thread.ID, nil), nil
 }
 
@@ -460,10 +483,11 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	params := ThreadResumeParams{ThreadID: nativeID, Config: toolConfig(input.Tools)}
 	if input.ModelSelection != nil {
 		params.Model = provider.NormalizeModelSlug(input.ModelSelection.Model)
+		_, params.ServiceTier, _, _ = codexOptionsFromSelection(input.ModelSelection.Options)
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		params.ApprovalPolicy, params.Sandbox, _ = CodexPolicyParams(*input.RuntimePolicy)
+		params.ApprovalPolicy, params.Sandbox, params.ApprovalsReviewer = CodexPolicyParams(*input.RuntimePolicy)
 	}
 
 	var res ThreadResumeResult
@@ -471,6 +495,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(nativeID, input.Tools)
+	s.rememberThreadState(nativeID, res, params.ServiceTier)
 
 	pt := input.ProviderThread
 	pt.ProviderSessionID = &s.sessionID
@@ -526,7 +551,15 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.mu.Unlock()
 
 	approval, sandbox, reviewer := CodexPolicyParams(input.RuntimePolicy)
-	effort, serviceTier, summary := codexOptionsFromSelection(input.ModelSelection.Options)
+	effort, serviceTier, summary, explicitFastOff := codexOptionsFromSelection(input.ModelSelection.Options)
+
+	s.mu.Lock()
+	prevServiceTier := s.threadServiceTier[nativeThreadID]
+	prevEffort := s.threadEffort[nativeThreadID]
+	if serviceTier == "" && (explicitFastOff || (prevServiceTier != "" && !strings.EqualFold(prevServiceTier, "default"))) {
+		serviceTier = "default"
+	}
+	s.mu.Unlock()
 
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
@@ -540,17 +573,20 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		ServiceTier:       serviceTier,
 		Summary:           summary,
 	}
-	if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan || effectiveModel != "" {
+	collabModel := effectiveModel
+	if collabModel == "" && input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
+		collabModel = provider.ResolveDefaultModel(CuratedModels(), s.adapter.cfg.DefaultModel)
+	}
+	if collabModel != "" {
 		collabMode := "default"
 		if input.RuntimePolicy.InteractionMode == domain.InteractionModePlan {
 			collabMode = "plan"
 		}
-		settings := map[string]any{}
-		if effectiveModel != "" {
-			settings["model"] = effectiveModel
-		}
+		settings := map[string]any{"model": collabModel}
 		if effort != "" {
 			settings["reasoning_effort"] = effort
+		} else if prevEffort != "" {
+			settings["reasoning_effort"] = nil
 		}
 		params.CollaborationMode = &CollaborationMode{Mode: collabMode, Settings: settings}
 	}
@@ -571,6 +607,10 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	nativeTurnID := res.Turn.ID
 	s.mu.Lock()
+	if serviceTier != "" {
+		s.threadServiceTier[nativeThreadID] = serviceTier
+	}
+	s.threadEffort[nativeThreadID] = effort
 	delete(s.pendingByThread, nativeThreadID)
 	settled := turn.settled.Load()
 	if nativeTurnID != "" {
@@ -629,7 +669,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	if err := s.client.Request(ctx, "turn/steer", TurnSteerParams{
 		ThreadID:       nativeThreadID,
 		ExpectedTurnID: nativeTurnID,
-		Input:          userInput(input.Message, nil),
+		Input:          userInput(input.Message, input.AppContext),
 	}, &res); err != nil {
 		return wrapRPCError(err)
 	}
@@ -783,7 +823,11 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	pt.NativeConversationHeadRef = headRef
 	pt.Status = domain.ProviderThreadIdle
 	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{ProviderThread: pt, RawPayload: res.Thread}, nil
+	return provider.ThreadSnapshot{
+		ProviderThread: pt,
+		Messages:       extractSnapshotMessages(pt, res.Thread),
+		RawPayload:     res.Thread,
+	}, nil
 }
 
 func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, turnsToRemove []domain.ProviderTurn) (ThreadRevertResult, error) {
@@ -853,10 +897,11 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if input.ModelSelection != nil {
 		params.Model = provider.NormalizeModelSlug(input.ModelSelection.Model)
+		_, params.ServiceTier, _, _ = codexOptionsFromSelection(input.ModelSelection.Options)
 	}
 	if input.RuntimePolicy != nil {
 		params.CWD = provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
-		params.ApprovalPolicy, params.Sandbox, _ = CodexPolicyParams(*input.RuntimePolicy)
+		params.ApprovalPolicy, params.Sandbox, params.ApprovalsReviewer = CodexPolicyParams(*input.RuntimePolicy)
 	}
 
 	var res ThreadForkResult
@@ -864,6 +909,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		return domain.ProviderThread{}, wrapRPCError(err)
 	}
 	s.rememberToolThread(res.Thread.ID, input.Tools)
+	s.rememberThreadState(res.Thread.ID, res, params.ServiceTier)
 
 	return s.newProviderThread(input.TargetThreadID, res.Thread.ID, &domain.ProviderThreadForkOrigin{
 		ProviderThreadID: input.SourceProviderThread.ID,
@@ -879,13 +925,71 @@ func (s *Session) ReadThreadSnapshot(ctx context.Context, providerThread domain.
 	var res ThreadStartResult
 	if err := s.client.Request(ctx, "thread/read", map[string]any{
 		"threadId":     nativeID,
-		"includeTurns": false,
+		"includeTurns": true,
 	}, &res); err != nil {
 		return provider.ThreadSnapshot{}, wrapRPCError(err)
 	}
 	pt := providerThread
 	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{ProviderThread: pt, RawPayload: res.Thread}, nil
+	return provider.ThreadSnapshot{
+		ProviderThread: pt,
+		Messages:       extractSnapshotMessages(pt, res.Thread),
+		RawPayload:     res.Thread,
+	}, nil
+}
+
+func extractSnapshotMessages(pt domain.ProviderThread, info ThreadInfo) []domain.ConversationMessage {
+	if len(info.Turns) == 0 {
+		return nil
+	}
+	var threadID domain.ThreadID
+	if pt.AppThreadID != nil {
+		threadID = *pt.AppThreadID
+	}
+	now := time.Now().UTC()
+	var msgs []domain.ConversationMessage
+	for _, turn := range info.Turns {
+		for _, item := range turn.Items {
+			switch item.Type {
+			case "userMessage":
+				var parts []UserInputItem
+				if len(item.Content) > 0 && json.Unmarshal(item.Content, &parts) == nil {
+					var texts []string
+					for _, part := range parts {
+						if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+							texts = append(texts, part.Text)
+						}
+					}
+					if len(texts) > 0 {
+						msgs = append(msgs, domain.ConversationMessage{
+							ID:             domain.NewMessageID(),
+							ThreadID:       threadID,
+							Role:           domain.MessageRoleUser,
+							Text:           strings.Join(texts, "\n\n"),
+							CreatedBy:      domain.ActorUser,
+							CreationSource: domain.CreationSourceProvider,
+							CreatedAt:      now,
+							UpdatedAt:      now,
+						})
+					}
+				}
+			case "agentMessage":
+				if strings.TrimSpace(item.Text) != "" {
+					msgs = append(msgs, domain.ConversationMessage{
+						ID:             domain.NewMessageID(),
+						ThreadID:       threadID,
+						Role:           domain.MessageRoleAssistant,
+						Text:           item.Text,
+						CreatedBy:      domain.ActorAgent,
+						CreationSource: domain.CreationSourceProvider,
+						CreatedAt:      now,
+						UpdatedAt:      now,
+					})
+				}
+			}
+		}
+	}
+	return msgs
 }
 
 func (s *Session) Close(_ context.Context) error {
@@ -1261,6 +1365,60 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			ti.Input = args
 			ti.Output = output
 		})
+
+	case "webSearch":
+		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemWebSearch)
+		output := ""
+		if len(item.Results) > 0 && string(item.Results) != "null" {
+			output = string(item.Results)
+		}
+		s.mu.Lock()
+		st.toolName, st.pattern = "webSearch", item.Query
+		st.settled = st.settled || completed
+		stCopy := *st
+		s.mu.Unlock()
+
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = "webSearch"
+			ti.Pattern = item.Query
+			ti.Output = output
+		})
+
+	case "imageView":
+		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemFileRead)
+		s.mu.Lock()
+		st.toolName, st.fileName = "imageView", item.Path
+		st.settled = st.settled || completed
+		stCopy := *st
+		s.mu.Unlock()
+
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = "imageView"
+			ti.FileName = item.Path
+		})
+
+	case "imageGeneration":
+		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemDynamicTool)
+		output := cmp.Or(item.RevisedPrompt, item.SavedPath)
+		if len(item.Failure) > 0 && string(item.Failure) != "null" {
+			output = string(item.Failure)
+		}
+		s.mu.Lock()
+		st.toolName, st.fileName = "imageGeneration", item.SavedPath
+		st.settled = st.settled || completed
+		stCopy := *st
+		s.mu.Unlock()
+
+		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
+			ti.ToolName = "imageGeneration"
+			ti.FileName = item.SavedPath
+			ti.Output = output
+		})
+
+	case "contextCompaction":
+		if completed {
+			s.emit(turn.scope.SystemNoticeEvent(turn.nextOrdinal(), "Context compacted", "info", now))
+		}
 	}
 }
 
@@ -1612,19 +1770,32 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if err != nil {
 		return nil, err
 	}
+	if len(p.Permissions) > 0 {
+		_ = json.Unmarshal(p.Permissions, &p.ParsedPerms)
+	}
 	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
 	if err != nil {
 		return nil, err
 	}
 	kind := domain.RequestKindCommand
-	if p.Permissions.FileSystem != nil {
-		if len(p.Permissions.FileSystem.Write) > 0 {
+	if fs := p.ParsedPerms.FileSystem; fs != nil {
+		hasWrite := len(fs.Write) > 0
+		hasRead := len(fs.Read) > 0
+		for _, entry := range fs.Entries {
+			switch strings.ToLower(strings.TrimSpace(entry.Access)) {
+			case "write":
+				hasWrite = true
+			case "read":
+				hasRead = true
+			}
+		}
+		if hasWrite {
 			kind = domain.RequestKindFileChange
-		} else if len(p.Permissions.FileSystem.Read) > 0 {
+		} else if hasRead {
 			kind = domain.RequestKindFileRead
 		}
 	}
-	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, FormatPermissionsApprovalPrompt(p.Permissions), p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, FormatPermissionsApprovalPrompt(p.ParsedPerms), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -1635,7 +1806,11 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
 		scope = "session"
 	}
-	return PermissionsRequestApprovalResponse{Permissions: p.Permissions, Scope: scope}, nil
+	granted := any(p.ParsedPerms)
+	if len(p.Permissions) > 0 && string(p.Permissions) != "null" {
+		granted = p.Permissions
+	}
+	return PermissionsRequestApprovalResponse{Permissions: granted, Scope: scope}, nil
 }
 
 func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {
@@ -1773,13 +1948,13 @@ func (s *Session) emitCancelledRequests(reqs []*pendingRequest, status domain.Ru
 }
 
 func (s *Session) handleProcessExit(exitErr error) {
-	s.settleMu.Lock()
-	s.settleAllOnExit(exitErr, false)
-	s.emitSessionExited(exitErr)
-	s.settleMu.Unlock()
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
+	s.settleMu.Lock()
+	s.settleAllOnExit(exitErr, closed)
+	s.emitSessionExited(exitErr)
+	s.settleMu.Unlock()
 	if !closed {
 		s.emitter.Close()
 	}

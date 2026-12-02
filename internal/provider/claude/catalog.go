@@ -131,8 +131,16 @@ func isFirstPartyClaudeSlug(slug string) bool {
 	return strings.HasPrefix(s, "claude-") && !strings.Contains(s, "@")
 }
 
+func stripModelContextSuffix(slug string) string {
+	trimmed := strings.TrimSpace(slug)
+	if idx := strings.IndexByte(trimmed, '['); idx > 0 && strings.HasSuffix(trimmed, "]") {
+		return strings.TrimSpace(trimmed[:idx])
+	}
+	return trimmed
+}
+
 func isLegacyClaudeSlug(slug string) bool {
-	s := strings.ToLower(strings.TrimSpace(slug))
+	s := strings.ToLower(stripModelContextSuffix(slug))
 	if !strings.HasPrefix(s, "claude-") {
 		return false
 	}
@@ -211,6 +219,14 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 		}
 
 		curatedMeta, hasCurated := curatedByID[id]
+		if !hasCurated {
+			if stripped := stripModelContextSuffix(id); stripped != id {
+				curatedMeta, hasCurated = curatedByID[stripped]
+			}
+		}
+		if !hasCurated && resolved != "" {
+			curatedMeta, hasCurated = curatedByID[resolved]
+		}
 		displayName := strings.TrimSpace(entry.DisplayName)
 		if displayName == "" {
 			if hasCurated {
@@ -289,7 +305,7 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 }
 
 func isolatedDiscoveryEnv(baseEnv []string) []string {
-	return provider.MergeEnv(baseEnv, map[string]string{
+	return provider.MergeEnv(provider.EnsureBaseEnv(baseEnv), map[string]string{
 		"ENABLE_CLAUDEAI_MCP_SERVERS":       "false",
 		"CLAUDE_CODE_AUTO_CONNECT_IDE":      "0",
 		"CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL": "1",
@@ -348,21 +364,30 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 	}
 
 	readDone := make(chan struct{})
+	readerStarted := false
 	defer func() {
 		_ = stdin.Close()
-		provider.TerminateProcessGroup(cmd, readDone)
-		<-readDone
-		_ = cmd.Wait()
+		_ = stdout.Close()
+		if readerStarted {
+			<-readDone
+		}
+		waitDone := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(waitDone)
+		}()
+		if !provider.WaitClosed(waitDone, 250*time.Millisecond) {
+			provider.TerminateProcessGroup(cmd, waitDone)
+			provider.WaitClosed(waitDone, 2*time.Second)
+		}
 	}()
 
 	const reqID = "probe_init_1"
 	frameBytes, err := json.Marshal(NewControlRequestFrame(reqID, ControlRequestBody{Subtype: "initialize"}))
 	if err != nil {
-		close(readDone)
 		return nil, "", fmt.Errorf("marshal claude initialize request: %w", err)
 	}
 	if _, err := stdin.Write(append(frameBytes, '\n')); err != nil {
-		close(readDone)
 		return nil, "", fmt.Errorf("write claude initialize request: %w", err)
 	}
 
@@ -371,6 +396,7 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		err     error
 	}
 	resCh := make(chan readResult, 1)
+	readerStarted = true
 	go func() {
 		defer close(readDone)
 		reader := bufio.NewReaderSize(stdout, 64*1024)

@@ -1514,3 +1514,162 @@ steps:
 		t.Fatalf("unexpected ListWorkflows result: %+v", overviews)
 	}
 }
+
+func TestProviderEnvOverridesPreserveHostEnvironment(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	binDir := t.TempDir()
+	fakeClaude := filepath.Join(binDir, "fake-claude.sh")
+	script := "#!/bin/sh\nif [ -z \"$PATH\" ] || [ \"$XOCODE_ENV_TEST\" != \"present\" ]; then echo missing env >&2; exit 1; fi\necho \"2.1.350 (Claude Code)\"\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	cfg := config.DefaultConfig(homeDir)
+	claudeCfg := cfg.Providers["claude"]
+	claudeCfg.Command = fakeClaude
+	claudeCfg.Env = map[string]string{"XOCODE_ENV_TEST": "present"}
+	cfg.Providers["claude"] = claudeCfg
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithWorkerPollInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	adapter, ok := a.Registry().Get("claude")
+	if !ok {
+		t.Fatal("missing claude adapter")
+	}
+	probe := adapter.Probe(ctx)
+	if !probe.Available {
+		t.Fatalf("expected provider probe to preserve host PATH alongside config env, got %+v", probe)
+	}
+}
+
+func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mock.New()),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	orphanID := domain.NewAttachmentID()
+	orphanDir := filepath.Join(homeDir, "attachments", orphanID)
+	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
+		t.Fatalf("mkdir orphan attachment: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanDir, "note.txt"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write orphan attachment: %v", err)
+	}
+
+	report, err := a.Doctor(ctx, false)
+	if err != nil {
+		t.Fatalf("Doctor(fix=false): %v", err)
+	}
+	if !slices.Contains(report.OrphanAttachments, orphanID) {
+		t.Fatalf("expected orphan attachment reported, got %+v", report.OrphanAttachments)
+	}
+
+	fixed, err := a.Doctor(ctx, true)
+	if err != nil {
+		t.Fatalf("Doctor(fix=true): %v", err)
+	}
+	if fixed.Fix.PrunedAttachments != 1 {
+		t.Fatalf("expected 1 pruned attachment, got %+v", fixed.Fix)
+	}
+	if _, err := os.Stat(orphanDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected orphan attachment directory removed, stat err = %v", err)
+	}
+
+	srcFile := filepath.Join(t.TempDir(), "cancelled.txt")
+	if err := os.WriteFile(srcFile, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write srcFile: %v", err)
+	}
+	cancelledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	_, err = app.Attaching(cancelledCtx, a, domain.NewCommandID(), []string{srcFile}, func([]domain.ChatAttachment) (struct{}, error) {
+		return struct{}{}, context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled Attaching dispatch, got %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(homeDir, "attachments"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir attachments: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("cancelled dispatch must clean up imported attachments, found %d leftover", len(entries))
+	}
+}
+
+type countingDiscoverMockAdapter struct {
+	*mock.Adapter
+	available bool
+	calls     atomic.Int32
+}
+
+func (c *countingDiscoverMockAdapter) Probe(ctx context.Context) provider.ProbeResult {
+	res := c.Adapter.Probe(ctx)
+	res.Available = c.available
+	return res
+}
+
+func (c *countingDiscoverMockAdapter) DiscoverModels(context.Context) (provider.ModelCatalog, error) {
+	c.calls.Add(1)
+	return provider.ModelCatalog{
+		DefaultModel: "counted-model",
+		Source:       "live",
+		Models:       []provider.ModelInfo{{ID: "counted-model", DisplayName: "Counted", IsDefault: true}},
+	}, nil
+}
+
+func TestCachedProviderModelsCachesAndSkipsUnavailableAdapters(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	avail := &countingDiscoverMockAdapter{
+		Adapter:   mock.New(mock.WithInstanceID("mock-avail")),
+		available: true,
+	}
+	unavail := &countingDiscoverMockAdapter{
+		Adapter:   mock.New(mock.WithInstanceID("mock-unavail")),
+		available: false,
+	}
+
+	a, err := app.Open(ctx,
+		app.WithHomeDir(t.TempDir()),
+		app.WithExtraAdapters(avail, unavail),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	_ = a.CachedProviderModels(ctx)
+	_ = a.CachedProviderModels(ctx)
+
+	if got := avail.calls.Load(); got != 1 {
+		t.Fatalf("expected CachedProviderModels to invoke DiscoverModels once for available adapter, got %d", got)
+	}
+	if got := unavail.calls.Load(); got != 0 {
+		t.Fatalf("expected DiscoverModels to be skipped for unavailable adapter, got %d calls", got)
+	}
+}

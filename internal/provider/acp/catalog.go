@@ -204,6 +204,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	if _, err := client.Initialize(discoverCtx); err != nil {
 		return fallback(), nil
 	}
+	a.cacheDiscoveredCapabilities(client.AgentCapabilities())
 	resp, err := client.NewSession(discoverCtx, cwd, nil)
 	if err != nil {
 		return fallback(), nil

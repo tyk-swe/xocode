@@ -330,6 +330,9 @@ func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
 	go func() { done <- mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
 
 	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
+	if initRes := session.InitializeResult(); initRes == nil || !strings.Contains(initRes.Instructions, "delegate_task") {
+		t.Fatalf("bridge must forward MCP server instructions, got %+v", initRes)
+	}
 	listed, err := session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
@@ -447,4 +450,54 @@ func TestBridgeIgnoresHTTPProxyForLoopback(t *testing.T) {
 	}
 	_ = session.Close()
 	<-done
+}
+
+func TestShutdownDrainsInFlightToolHandler(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
+	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
+	if err := server.Serve(mcpserver.Backend{
+		Orchestrator: h.Engine,
+		Instances:    []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Providers: func(ctx context.Context) []provider.ProbeResult {
+			close(entered)
+			<-release
+			return []provider.ProbeResult{h.Mock.Probe(ctx)}
+		},
+	}); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	_, tools := runningThread(t, h, "Draining")
+	session := agent(t, overHTTP(tools))
+
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "orchestrator_capabilities", Arguments: map[string]any{}})
+		callDone <- err
+	}()
+	<-entered
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone <- server.Shutdown(ctx)
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before in-flight handler finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-callDone; err != nil {
+		t.Fatalf("in-flight CallTool failed during Shutdown: %v", err)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
 }

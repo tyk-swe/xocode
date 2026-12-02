@@ -57,6 +57,7 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	args := make([]string, 0, 16+len(opts.ExtraArgs))
 	args = append(args, opts.ExtraArgs...)
 	args = append(args,
+		"--print",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
@@ -332,21 +333,26 @@ func (u *UserMessage) ContentBlocks() []ContentBlock {
 	return blocks
 }
 
+type ModelUsageEntry struct {
+	ContextWindow int64 `json:"contextWindow,omitempty"`
+}
+
 type ResultMessage struct {
-	Type           string        `json:"type"`
-	Subtype        string        `json:"subtype"`
-	UUID           string        `json:"uuid,omitempty"`
-	SessionID      string        `json:"session_id,omitempty"`
-	IsError        bool          `json:"is_error"`
-	Result         string        `json:"result,omitempty"`
-	Errors         []string      `json:"errors,omitempty"`
-	DurationMS     int64         `json:"duration_ms,omitempty"`
-	NumTurns       int           `json:"num_turns,omitempty"`
-	TotalCostUSD   float64       `json:"total_cost_usd,omitempty"`
-	Usage          *Usage        `json:"usage,omitempty"`
-	TerminalReason string        `json:"terminal_reason,omitempty"`
-	APIErrorStatus *int          `json:"api_error_status,omitempty"`
-	Origin         *ResultOrigin `json:"origin,omitempty"`
+	Type           string                     `json:"type"`
+	Subtype        string                     `json:"subtype"`
+	UUID           string                     `json:"uuid,omitempty"`
+	SessionID      string                     `json:"session_id,omitempty"`
+	IsError        bool                       `json:"is_error"`
+	Result         string                     `json:"result,omitempty"`
+	Errors         []string                   `json:"errors,omitempty"`
+	DurationMS     int64                      `json:"duration_ms,omitempty"`
+	NumTurns       int                        `json:"num_turns,omitempty"`
+	TotalCostUSD   float64                    `json:"total_cost_usd,omitempty"`
+	Usage          *Usage                     `json:"usage,omitempty"`
+	ModelUsage     map[string]ModelUsageEntry `json:"modelUsage,omitempty"`
+	TerminalReason string                     `json:"terminal_reason,omitempty"`
+	APIErrorStatus *int                       `json:"api_error_status,omitempty"`
+	Origin         *ResultOrigin              `json:"origin,omitempty"`
 }
 
 type RateLimitInfo struct {

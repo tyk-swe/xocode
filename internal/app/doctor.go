@@ -48,6 +48,7 @@ type DoctorFixSummary struct {
 	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
 	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
 	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
 }
 
 type DoctorReport struct {
@@ -69,6 +70,7 @@ type DoctorReport struct {
 	WorkflowRunCount     int64                   `json:"workflowRunCount"`
 	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
 	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
 	Fix                  DoctorFixSummary        `json:"fix"`
 }
 
@@ -174,6 +176,16 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		}
 	}
 
+	if ids, err := a.attachments.ListIDs(); err == nil {
+		for _, id := range ids {
+			referenced, refErr := a.store.Projections().ReferencedByLiveThread(ctx, id)
+			if refErr == nil && !referenced {
+				report.OrphanAttachments = append(report.OrphanAttachments, id)
+			}
+		}
+		slices.Sort(report.OrphanAttachments)
+	}
+
 	if !fix {
 		return report, nil
 	}
@@ -182,6 +194,11 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	for _, orphan := range report.OrphanCheckpointRefs {
 		if err := a.checkpoints.DeleteRef(ctx, orphan.RepoRoot, orphan.Ref); err == nil {
 			report.Fix.PrunedCheckpointRefs++
+		}
+	}
+	for _, id := range report.OrphanAttachments {
+		if err := a.attachments.Remove(id); err == nil {
+			report.Fix.PrunedAttachments++
 		}
 	}
 	for root := range seenRepos {

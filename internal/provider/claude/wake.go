@@ -181,7 +181,7 @@ func (s *Session) handleCommand(command CommandLifecycle) {
 		}
 	}
 	s.mu.Unlock()
-	if tracked && command.State == "queued" {
+	if tracked && (command.State == "queued" || command.State == "started") {
 		turn.markStarted()
 	}
 	if settle != nil {

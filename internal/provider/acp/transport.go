@@ -75,8 +75,9 @@ type Transport struct {
 	in  io.ReadCloser
 	out io.WriteCloser
 
-	writeMu sync.Mutex
-	nextID  atomic.Int64
+	writeMu   sync.Mutex
+	outClosed bool
+	nextID    atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResult
@@ -89,7 +90,9 @@ type Transport struct {
 	cmd        *exec.Cmd
 	waitFn     func() error
 	waitOnce   sync.Once
+	stderr     io.ReadCloser
 	stderrTail *provider.StderrRing
+	stderrDone chan struct{}
 	waitDone   chan struct{}
 	waitErr    error
 	readDone   chan struct{}
@@ -144,21 +147,33 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("acp stdout pipe: %w", err)
 	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("acp stderr pipe: %w", err)
+	}
 	stderrRing := provider.NewStderrRing(maxStderrTailBytes)
-	cmd.Stderr = stderrRing
 
 	waitFn, err := provider.StartTerminatedWithParent(cmd)
 	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		_ = stderrPipe.Close()
 		return nil, fmt.Errorf("spawn acp process %q: %w", spec.Command, err)
 	}
 
 	t := NewTransport(stdout, stdin)
 	t.cmd = cmd
 	t.waitFn = waitFn
+	t.stderr = stderrPipe
 	t.stderrTail = stderrRing
+	t.stderrDone = make(chan struct{})
 	t.waitDone = make(chan struct{})
+	go func() {
+		defer close(t.stderrDone)
+		stderrRing.Drain(stderrPipe)
+	}()
 
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
@@ -197,9 +212,24 @@ func (t *Transport) waitProcess() {
 		return
 	}
 	t.waitOnce.Do(func() {
+		if t.stderrDone != nil {
+			provider.WaitClosed(t.stderrDone, 250*time.Millisecond)
+		}
 		t.waitErr = t.waitFn()
 		close(t.waitDone)
 	})
+}
+
+func (t *Transport) closeOut() {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if t.outClosed {
+		return
+	}
+	t.outClosed = true
+	if t.out != nil {
+		_ = t.out.Close()
+	}
 }
 
 func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) {
@@ -291,6 +321,9 @@ func (t *Transport) writeMessage(msg RPCMessage) error {
 
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
+	if t.outClosed {
+		return provider.ErrSessionStopped
+	}
 	if err := t.TerminationError(); err != nil {
 		return err
 	}
@@ -346,7 +379,7 @@ func (t *Transport) readLoop() {
 			if !errors.Is(err, io.EOF) {
 				t.terminate(err)
 				if t.cmd != nil {
-					_ = t.out.Close()
+					t.closeOut()
 					go t.waitProcess()
 					if !provider.WaitClosed(t.waitDone, 200*time.Millisecond) {
 						provider.TerminateProcessGroup(t.cmd, t.waitDone)
@@ -357,7 +390,7 @@ func (t *Transport) readLoop() {
 			if t.cmd != nil {
 				go t.waitProcess()
 				if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
-					_ = t.out.Close()
+					t.closeOut()
 					if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
 						provider.TerminateProcessGroup(t.cmd, t.waitDone)
 					}
@@ -498,7 +531,7 @@ func (t *Transport) terminate(err error) {
 func (t *Transport) Close() error {
 	t.closed.Store(true)
 	t.cancel()
-	_ = t.out.Close()
+	t.closeOut()
 
 	if t.cmd != nil && t.cmd.Process != nil {
 		if !t.started.Load() {
@@ -512,11 +545,16 @@ func (t *Transport) Close() error {
 		}
 		if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
 			provider.TerminateProcessGroup(t.cmd, t.waitDone)
-			select {
-			case <-t.readDone:
+			if !provider.WaitClosed(t.waitDone, 0) {
+				if t.in != nil {
+					_ = t.in.Close()
+				}
+				if t.stderr != nil {
+					_ = t.stderr.Close()
+				}
+				provider.WaitClosed(t.readDone, 500*time.Millisecond)
 				go t.waitProcess()
-				provider.WaitClosed(t.waitDone, 500*time.Millisecond)
-			default:
+				provider.WaitClosed(t.waitDone, 2*time.Second)
 			}
 		}
 	} else {
@@ -524,8 +562,19 @@ func (t *Transport) Close() error {
 	}
 
 	t.terminate(provider.ErrSessionStopped)
+	if t.cmd != nil {
+		if t.in != nil {
+			_ = t.in.Close()
+		}
+		if t.stderr != nil {
+			_ = t.stderr.Close()
+		}
+	}
 	t.wg.Wait()
-	t.waitProcess()
+	if t.waitFn != nil {
+		go t.waitProcess()
+		provider.WaitClosed(t.waitDone, 2*time.Second)
+	}
 	return nil
 }
 

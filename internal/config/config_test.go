@@ -191,6 +191,33 @@ follow_up_behavior = "interrupt-everything"
 effort = "turbo-max"
 `,
 		},
+		{
+			name: "unknown config key",
+			toml: `[defaults]
+runtimeMode = "auto"
+`,
+		},
+		{
+			name: "unsupported driver",
+			toml: `[providers.weird]
+driver = "bogus"
+`,
+		},
+		{
+			name: "unknown default provider",
+			toml: `[defaults]
+provider = "nonexistent"
+`,
+		},
+		{
+			name: "disabled default provider",
+			toml: `[defaults]
+provider = "codex"
+
+[providers.codex]
+enabled = false
+`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -309,4 +336,67 @@ command = "my-acp"
 			}
 		}
 	})
+}
+
+func TestResolveHomeDirTrimsAndExpandsTilde(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no user home dir")
+	}
+	t.Setenv(EnvHomeDir, "  ~/.xocode-custom  ")
+	got, err := ResolveHomeDir()
+	if err != nil {
+		t.Fatalf("ResolveHomeDir: %v", err)
+	}
+	want := filepath.Join(home, ".xocode-custom")
+	if got != want {
+		t.Fatalf("ResolveHomeDir = %q, want %q", got, want)
+	}
+}
+
+func TestSaveRejectsInvalidConfig(t *testing.T) {
+	t.Parallel()
+	cfg := DefaultConfig(t.TempDir())
+	cfg.Defaults.RuntimeMode = domain.RuntimeMode("bogus")
+	if err := Save(cfg); err == nil {
+		t.Fatal("expected Save to reject invalid config")
+	}
+}
+
+func TestLoadDisabledImplicitDefaultProviderFallsBackAndSaves(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	raw := "[providers.claude]\nenabled = false\n"
+	if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if cfg.Defaults.Provider != "codex" {
+		t.Fatalf("Defaults.Provider = %q, want codex fallback", cfg.Defaults.Provider)
+	}
+	if cfg.Defaults.Model != cfg.Providers["codex"].DefaultModel {
+		t.Fatalf("Defaults.Model = %q, want %q", cfg.Defaults.Model, cfg.Providers["codex"].DefaultModel)
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save after loading disabled-claude config: %v", err)
+	}
+
+	allDisabledDir := t.TempDir()
+	allDisabled := "[providers.claude]\nenabled = false\n\n[providers.codex]\nenabled = false\n"
+	if err := os.WriteFile(ConfigPath(allDisabledDir), []byte(allDisabled), 0o600); err != nil {
+		t.Fatalf("write all-disabled config: %v", err)
+	}
+	cfgAll, err := LoadFromDir(allDisabledDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir all disabled: %v", err)
+	}
+	if cfgAll.Defaults.Provider != "" || cfgAll.Defaults.Model != "" {
+		t.Fatalf("expected empty defaults when all providers disabled, got %+v", cfgAll.Defaults)
+	}
+	if err := Save(cfgAll); err != nil {
+		t.Fatalf("Save all-disabled config: %v", err)
+	}
 }

@@ -53,7 +53,7 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 		cmd.Dir = cwd
 	}
 	if len(cfg.Env) > 0 {
-		cmd.Env = cfg.Env
+		cmd.Env = EnsureBaseEnv(cfg.Env)
 	}
 	IsolateProcessGroup(cmd)
 
@@ -141,6 +141,10 @@ func (p *LineProcess) abortAfterReadError() {
 	_ = p.stdin.Close()
 	p.writeMu.Unlock()
 	TerminateProcessGroup(p.cmd, p.doneCh)
+	if !WaitClosed(p.doneCh, 0) {
+		_ = p.stdout.Close()
+		_ = p.stderr.Close()
+	}
 }
 
 func (p *LineProcess) finish(waitErr error) {
@@ -207,6 +211,10 @@ func (p *LineProcess) Close() error {
 		return nil
 	}
 	TerminateProcessGroup(p.cmd, p.doneCh)
-	<-p.doneCh
+	if !WaitClosed(p.doneCh, 0) {
+		_ = p.stdout.Close()
+		_ = p.stderr.Close()
+		WaitClosed(p.doneCh, 2*time.Second)
+	}
 	return nil
 }

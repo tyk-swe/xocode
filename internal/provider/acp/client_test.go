@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -533,6 +534,68 @@ func TestProbeBinaryPassive(t *testing.T) {
 	}
 }
 
+func TestACPClientUsesSessionResumeWhenLoadSessionFalse(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "resume_only", ClientOptions{})
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := client.LoadSession(ctx, "sess-resumable", t.TempDir(), nil); err != nil {
+		t.Fatalf("LoadSession should fall back to session/resume when loadSession=false and resume capability is advertised: %v", err)
+	}
+}
+
+func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell required")
+	}
+	tr, err := SpawnTransport(context.Background(), ProcessSpec{
+		Command: "/bin/sh",
+		Args: []string{
+			"-c",
+			`(setsid sleep 30 </dev/null &) ; printf '{"jsonrpc":"2.0","method":"ready"}\n' ; exec sleep 30`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SpawnTransport: %v", err)
+	}
+	ready := make(chan struct{}, 1)
+	tr.SetHandlers(nil, func(method string, _ json.RawMessage) {
+		if method == "ready" {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	}, nil)
+	tr.Start()
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		_ = tr.Close()
+		t.Fatal("timed out waiting for ready notification from ACP transport")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_ = tr.Notify(context.Background(), "ping", nil)
+		}
+	}()
+	start := time.Now()
+	_ = tr.Close()
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("Transport.Close hung for %v when detached grandchild held stdio", elapsed)
+	}
+}
+
 // --- Fake ACP JSON-RPC 2.0 Agent Subprocess Implementation ---
 
 func runFakeACPAgent(scenario string) {
@@ -642,6 +705,17 @@ func runFakeACPAgent(scenario string) {
 					"protocolVersion": 2,
 					"info":            map[string]any{"name": "fake-v2", "version": "2.0.0"},
 					"capabilities":    map[string]any{},
+				}
+			} else if scenario == "resume_only" {
+				result = map[string]any{
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "fake-resume-only", "version": "1.0.0"},
+					"agentCapabilities": map[string]any{
+						"loadSession": false,
+						"sessionCapabilities": map[string]any{
+							"resume": map[string]any{},
+						},
+					},
 				}
 			} else {
 				result = map[string]any{
@@ -821,6 +895,10 @@ func runFakeACPAgent(scenario string) {
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
 		case MethodSessionLoad:
+			if scenario == "resume_only" {
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: NewRPCError(ErrCodeMethodNotFound, "session/load not supported")})
+				continue
+			}
 			if scenario == "load_errors" {
 				var req LoadSessionRequest
 				_ = json.Unmarshal(msg.Params, &req)
@@ -831,6 +909,10 @@ func runFakeACPAgent(scenario string) {
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: rejection})
 				continue
 			}
+			resRaw, _ := json.Marshal(map[string]any{})
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
+		case MethodSessionResume:
 			resRaw, _ := json.Marshal(map[string]any{})
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
@@ -1116,6 +1198,20 @@ func runFakeACPAgent(scenario string) {
 
 				case "close_stdout_wait_stdin":
 					_ = os.Stdout.Close()
+
+				case "split_message_ids":
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "m1",
+						"content":       map[string]any{"type": "text", "text": "First part."},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "m2",
+						"content":       map[string]any{"type": "text", "text": "Second part."},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "text_before_tool":
 					sendUpdate(req.SessionID, map[string]any{

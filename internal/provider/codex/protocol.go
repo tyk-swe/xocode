@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -194,16 +195,25 @@ type ThreadStartParams struct {
 	Config                map[string]any `json:"config,omitempty"`
 }
 
+type ThreadTurnSnapshot struct {
+	ID    string       `json:"id"`
+	Items []ThreadItem `json:"items,omitempty"`
+}
+
 type ThreadInfo struct {
-	ID        string `json:"id"`
-	CWD       string `json:"cwd,omitempty"`
-	Model     string `json:"model,omitempty"`
-	CreatedAt int64  `json:"createdAt,omitempty"`
-	UpdatedAt int64  `json:"updatedAt,omitempty"`
+	ID        string               `json:"id"`
+	CWD       string               `json:"cwd,omitempty"`
+	Model     string               `json:"model,omitempty"`
+	CreatedAt int64                `json:"createdAt,omitempty"`
+	UpdatedAt int64                `json:"updatedAt,omitempty"`
+	Turns     []ThreadTurnSnapshot `json:"turns,omitempty"`
 }
 
 type ThreadStartResult struct {
-	Thread ThreadInfo `json:"thread"`
+	Thread          ThreadInfo `json:"thread"`
+	Model           string     `json:"model,omitempty"`
+	ServiceTier     string     `json:"serviceTier,omitempty"`
+	ReasoningEffort string     `json:"reasoningEffort,omitempty"`
 }
 
 type ThreadResumeResult = ThreadStartResult
@@ -211,24 +221,28 @@ type ThreadForkResult = ThreadStartResult
 type ThreadRevertResult = ThreadStartResult
 
 type ThreadResumeParams struct {
-	ThreadID       string         `json:"threadId"`
-	Model          string         `json:"model,omitempty"`
-	CWD            string         `json:"cwd,omitempty"`
-	ApprovalPolicy any            `json:"approvalPolicy,omitempty"`
-	Sandbox        string         `json:"sandbox,omitempty"`
-	ExcludeTurns   *bool          `json:"excludeTurns,omitempty"`
-	Config         map[string]any `json:"config,omitempty"`
+	ThreadID          string         `json:"threadId"`
+	Model             string         `json:"model,omitempty"`
+	CWD               string         `json:"cwd,omitempty"`
+	ApprovalPolicy    any            `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer string         `json:"approvalsReviewer,omitempty"`
+	Sandbox           string         `json:"sandbox,omitempty"`
+	ServiceTier       string         `json:"serviceTier,omitempty"`
+	ExcludeTurns      *bool          `json:"excludeTurns,omitempty"`
+	Config            map[string]any `json:"config,omitempty"`
 }
 
 type ThreadForkParams struct {
-	ThreadID       string         `json:"threadId"`
-	LastTurnID     string         `json:"lastTurnId,omitempty"`
-	ExcludeTurns   *bool          `json:"excludeTurns,omitempty"`
-	Model          string         `json:"model,omitempty"`
-	CWD            string         `json:"cwd,omitempty"`
-	ApprovalPolicy any            `json:"approvalPolicy,omitempty"`
-	Sandbox        string         `json:"sandbox,omitempty"`
-	Config         map[string]any `json:"config,omitempty"`
+	ThreadID          string         `json:"threadId"`
+	LastTurnID        string         `json:"lastTurnId,omitempty"`
+	ExcludeTurns      *bool          `json:"excludeTurns,omitempty"`
+	Model             string         `json:"model,omitempty"`
+	CWD               string         `json:"cwd,omitempty"`
+	ApprovalPolicy    any            `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer string         `json:"approvalsReviewer,omitempty"`
+	Sandbox           string         `json:"sandbox,omitempty"`
+	ServiceTier       string         `json:"serviceTier,omitempty"`
+	Config            map[string]any `json:"config,omitempty"`
 }
 
 type ThreadRollbackParams struct {
@@ -369,6 +383,13 @@ type ThreadItem struct {
 	Prompt            string                      `json:"prompt,omitempty"`
 	ReceiverThreadIDs []string                    `json:"receiverThreadIds,omitempty"`
 	AgentsStates      map[string]CollabAgentState `json:"agentsStates,omitempty"`
+	Query             string                      `json:"query,omitempty"`
+	Action            json.RawMessage             `json:"action,omitempty"`
+	Results           json.RawMessage             `json:"results,omitempty"`
+	Path              string                      `json:"path,omitempty"`
+	SavedPath         string                      `json:"savedPath,omitempty"`
+	RevisedPrompt     string                      `json:"revisedPrompt,omitempty"`
+	Failure           json.RawMessage             `json:"failure,omitempty"`
 }
 
 type CollabAgentState struct {
@@ -486,9 +507,54 @@ type FileChangeRequestApprovalParams struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+type FileSystemSpecialPath struct {
+	Kind    string `json:"kind"`
+	Path    string `json:"path,omitempty"`
+	Subpath string `json:"subpath,omitempty"`
+}
+
+func (s FileSystemSpecialPath) Display() string {
+	if p := strings.TrimSpace(s.Path); p != "" {
+		return p
+	}
+	kind := strings.TrimSpace(s.Kind)
+	sub := strings.TrimLeft(strings.TrimSpace(s.Subpath), "/")
+	if kind != "" && sub != "" {
+		return kind + "/" + sub
+	}
+	return cmp.Or(kind, sub)
+}
+
+type FileSystemPath struct {
+	Type    string                 `json:"type"`
+	Path    string                 `json:"path,omitempty"`
+	Pattern string                 `json:"pattern,omitempty"`
+	Value   *FileSystemSpecialPath `json:"value,omitempty"`
+}
+
+func (p FileSystemPath) Display() string {
+	switch {
+	case strings.TrimSpace(p.Path) != "":
+		return strings.TrimSpace(p.Path)
+	case strings.TrimSpace(p.Pattern) != "":
+		return strings.TrimSpace(p.Pattern)
+	case p.Value != nil && p.Value.Display() != "":
+		return p.Value.Display()
+	default:
+		return strings.TrimSpace(p.Type)
+	}
+}
+
+type FileSystemSandboxEntry struct {
+	Access string         `json:"access"`
+	Path   FileSystemPath `json:"path"`
+}
+
 type FileSystemPermissions struct {
-	Read  []string `json:"read,omitempty"`
-	Write []string `json:"write,omitempty"`
+	Entries          []FileSystemSandboxEntry `json:"entries,omitempty"`
+	GlobScanMaxDepth *int                     `json:"globScanMaxDepth,omitempty"`
+	Read             []string                 `json:"read,omitempty"`
+	Write            []string                 `json:"write,omitempty"`
 }
 
 type NetworkPermissions struct {
@@ -505,12 +571,13 @@ type PermissionsRequestApprovalParams struct {
 	TurnID      string            `json:"turnId"`
 	ItemID      string            `json:"itemId"`
 	Reason      string            `json:"reason,omitempty"`
-	Permissions PermissionProfile `json:"permissions"`
+	Permissions json.RawMessage   `json:"permissions"`
+	ParsedPerms PermissionProfile `json:"-"`
 }
 
 type PermissionsRequestApprovalResponse struct {
-	Permissions PermissionProfile `json:"permissions"`
-	Scope       string            `json:"scope"`
+	Permissions any    `json:"permissions"`
+	Scope       string `json:"scope"`
 }
 
 type UserInputQuestionOption struct {
@@ -597,6 +664,18 @@ func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchCh
 func FormatPermissionsApprovalPrompt(perms PermissionProfile) string {
 	var lines []string
 	if perms.FileSystem != nil {
+		for _, e := range perms.FileSystem.Entries {
+			target := e.Path.Display()
+			access := strings.TrimSpace(e.Access)
+			switch {
+			case access != "" && target != "":
+				lines = append(lines, access+" "+target)
+			case target != "":
+				lines = append(lines, target)
+			case access != "":
+				lines = append(lines, access)
+			}
+		}
 		for _, p := range perms.FileSystem.Read {
 			lines = append(lines, "read "+p)
 		}
