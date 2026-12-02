@@ -6,12 +6,12 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dustin/go-humanize"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 const statusLabelWidth = 20
@@ -32,16 +32,11 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 }
 
 func statusBody(m Model, width int) []string {
-	palette := m.palette
-	heading := lipgloss.NewStyle().Foreground(palette.Muted).Bold(true)
-	label := lipgloss.NewStyle().Foreground(palette.Muted)
-	value := lipgloss.NewStyle().Foreground(palette.Text)
+	heading := ui.Fg(m.palette.Muted).Bold(true)
+	label, value := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text)
 	var lines []string
 	for _, section := range []statusSection{
-		m.threadStatus(),
-		m.usageStatus(),
-		m.gitStatusSection(),
-		m.capabilityStatus(),
+		m.threadStatus(), m.usageStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	} {
 		var rows []string
 		for _, row := range section.rows {
@@ -49,8 +44,7 @@ func statusBody(m Model, width int) []string {
 				continue
 			}
 			name := fmt.Sprintf("%-*s", statusLabelWidth, row.label)
-			wrapped := ansi.Wrap(oneLine(row.value), max(width-statusLabelWidth, 1), "")
-			for _, part := range strings.Split(wrapped, "\n") {
+			for part := range strings.SplitSeq(ansi.Wrap(oneLine(row.value), max(width-statusLabelWidth, 1), ""), "\n") {
 				rows = append(rows, label.Render(name)+value.Render(part))
 				name = strings.Repeat(" ", statusLabelWidth)
 			}
@@ -68,21 +62,17 @@ func statusBody(m Model, width int) []string {
 
 func (m Model) threadStatus() statusSection {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
-	providerLabel := string(instance)
-	if probe := m.findProvider(instance); probe != nil {
-		providerLabel = providerName(*probe)
-	}
 	speed := ""
 	if isFastModeEnabled(selection.Options) {
 		speed = "Fast"
 	}
 	rows := []statusRow{
-		{label: "Provider", value: providerLabel},
-		{label: "Model", value: selection.Model},
-		{label: "Effort", value: extractEffortFromOptions(selection.Options)},
-		{label: "Speed", value: speed},
-		{label: "Permissions", value: permissionSpecForMode(runtime).label},
-		{label: "Mode", value: interactionLabel(interaction)},
+		{"Provider", m.providerDisplayName(instance)},
+		{"Model", selection.Model},
+		{"Effort", extractEffortFromOptions(selection.Options)},
+		{"Speed", speed},
+		{"Permissions", permissionSpecForMode(runtime).label},
+		{"Mode", interactionLabel(interaction)},
 	}
 	if m.activeProj == nil {
 		return statusSection{title: "New thread", rows: rows}
@@ -96,10 +86,10 @@ func (m Model) threadStatus() statusSection {
 		}
 	}
 	return statusSection{title: "Thread", rows: append(rows,
-		statusRow{label: "Thread ID", value: string(thread.ID)},
-		statusRow{label: "Branch", value: thread.Branch},
-		statusRow{label: "Worktree", value: thread.WorktreePath},
-		statusRow{label: "Forked from", value: forked},
+		statusRow{"Thread ID", string(thread.ID)},
+		statusRow{"Branch", thread.Branch},
+		statusRow{"Worktree", thread.WorktreePath},
+		statusRow{"Forked from", forked},
 	)}
 }
 
@@ -122,18 +112,18 @@ func (m Model) usageStatus() statusSection {
 	if summary.cost != nil {
 		cost = fmt.Sprintf("$%.4f", *summary.cost)
 	}
-	rows := []statusRow{{label: "Context", value: context}}
+	rows := []statusRow{{"Context", context}}
 	if m.activeProj != nil {
 		if usage := contextUsage(m.activeProj); usage != nil {
 			rows = append(rows,
-				statusRow{label: "Input", value: tokenCount(usage.InputTokens)},
-				statusRow{label: "Cached input", value: tokenCount(usage.CachedInputTokens)},
-				statusRow{label: "Output", value: tokenCount(usage.OutputTokens)},
-				statusRow{label: "Reasoning", value: tokenCount(usage.ReasoningOutputTokens)},
+				statusRow{"Input", tokenCount(usage.InputTokens)},
+				statusRow{"Cached input", tokenCount(usage.CachedInputTokens)},
+				statusRow{"Output", tokenCount(usage.OutputTokens)},
+				statusRow{"Reasoning", tokenCount(usage.ReasoningOutputTokens)},
 			)
 		}
 	}
-	return statusSection{title: "Usage", rows: append(rows, statusRow{label: "Cost", value: cost})}
+	return statusSection{title: "Usage", rows: append(rows, statusRow{"Cost", cost})}
 }
 
 func tokenCount(tokens int) string {
@@ -144,9 +134,8 @@ func tokenCount(tokens int) string {
 }
 
 func (m Model) gitStatusSection() statusSection {
-	section := func(rows ...statusRow) statusSection { return statusSection{title: "Git", rows: rows} }
 	if m.git.err != "" {
-		return section(statusRow{label: "Unavailable", value: m.git.err})
+		return statusSection{title: "Git", rows: []statusRow{{"Unavailable", m.git.err}}}
 	}
 	status := m.git.status
 	if status == nil {
@@ -168,13 +157,13 @@ func (m Model) gitStatusSection() statusSection {
 	if status.IsWorktree {
 		checkout = "Isolated worktree"
 	}
-	return section(
-		statusRow{label: "Branch", value: cmp.Or(branch, "(none)")},
-		statusRow{label: "Base", value: status.BaseBranch},
-		statusRow{label: "Upstream", value: upstream},
-		statusRow{label: "Changes", value: changes},
-		statusRow{label: "Checkout", value: checkout},
-	)
+	return statusSection{title: "Git", rows: []statusRow{
+		{"Branch", cmp.Or(branch, "(none)")},
+		{"Base", status.BaseBranch},
+		{"Upstream", upstream},
+		{"Changes", changes},
+		{"Checkout", checkout},
+	}}
 }
 
 func (m Model) capabilityStatus() statusSection {
@@ -189,13 +178,13 @@ func (m Model) capabilityStatus() statusSection {
 		}
 	}
 	return statusSection{title: "Provider capabilities", rows: []statusRow{
-		{label: "Steer a run", value: steeringSupport(*caps)},
-		{label: "Interrupt", value: yesNo(caps.Turns.SupportsInterrupt)},
-		{label: "Native fork", value: yesNo(caps.Threads.CanForkThread)},
-		{label: "Rollback", value: yesNo(caps.CanRollbackWithConversation())},
-		{label: "Plan mode", value: yesNo(caps.SupportsInteractionMode(domain.InteractionModePlan))},
-		{label: "Subagents", value: yesNo(caps.Subagents.SupportsSubagents)},
-		{label: "Permission modes", value: strings.Join(modes, ", ")},
+		{"Steer a run", steeringSupport(*caps)},
+		{"Interrupt", yesNo(caps.Turns.SupportsInterrupt)},
+		{"Native fork", yesNo(caps.Threads.CanForkThread)},
+		{"Rollback", yesNo(caps.CanRollbackWithConversation())},
+		{"Plan mode", yesNo(caps.SupportsInteractionMode(domain.InteractionModePlan))},
+		{"Subagents", yesNo(caps.Subagents.SupportsSubagents)},
+		{"Permission modes", strings.Join(modes, ", ")},
 	}}
 }
 

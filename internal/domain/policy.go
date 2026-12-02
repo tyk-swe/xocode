@@ -2,10 +2,10 @@ package domain
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// Actor identifies who initiated a thread, message, or command.
 type Actor string
 
 const (
@@ -14,7 +14,6 @@ const (
 	ActorSystem Actor = "system"
 )
 
-// CreationSource identifies the surface that originated a record.
 type CreationSource string
 
 const (
@@ -25,8 +24,6 @@ const (
 	CreationSourceSystem   CreationSource = "system"
 )
 
-// RuntimeMode controls the native permission / sandbox policy enforced by the provider.
-// Never emulate missing modes by auto-approving requests.
 type RuntimeMode string
 
 const (
@@ -45,23 +42,15 @@ var runtimeModeRank = map[RuntimeMode]int{
 	RuntimeModeFullAccess:       3,
 }
 
-// ValidRuntimeMode reports whether m is a recognized RuntimeMode.
 func ValidRuntimeMode(m RuntimeMode) bool {
 	_, ok := runtimeModeRank[m]
 	return ok
 }
 
-// IsRuntimeModeAbove reports whether mode grants more access than ceiling.
 func IsRuntimeModeAbove(mode, ceiling RuntimeMode) bool {
-	if ceiling == "" {
-		return false
-	}
 	mr, mok := runtimeModeRank[mode]
 	cr, cok := runtimeModeRank[ceiling]
-	if !mok || !cok {
-		return false
-	}
-	return mr > cr
+	return mok && cok && mr > cr
 }
 
 func StricterRuntimeMode(a, b RuntimeMode) RuntimeMode {
@@ -76,7 +65,6 @@ func TightensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, to
 		(fromInteraction != InteractionModePlan && toInteraction == InteractionModePlan)
 }
 
-// InteractionMode controls whether the agent runs normally or in planning mode.
 type InteractionMode string
 
 const (
@@ -86,12 +74,10 @@ const (
 	DefaultInteractionMode InteractionMode = InteractionModeDefault
 )
 
-// ValidInteractionMode reports whether m is a recognized InteractionMode.
 func ValidInteractionMode(m InteractionMode) bool {
 	return m == InteractionModeDefault || m == InteractionModePlan
 }
 
-// ApprovalPolicy is an optional provider-specific approval hint (e.g. Codex).
 type ApprovalPolicy string
 
 const (
@@ -101,7 +87,6 @@ const (
 	ApprovalPolicyNever     ApprovalPolicy = "never"
 )
 
-// SandboxMode is an optional provider-specific sandbox hint (e.g. Codex).
 type SandboxMode string
 
 const (
@@ -110,7 +95,6 @@ const (
 	SandboxModeDangerFullAccess SandboxMode = "danger-full-access"
 )
 
-// RequestKind categorizes a provider runtime request (approval or user input).
 type RequestKind string
 
 const (
@@ -124,7 +108,6 @@ const (
 	RequestKindAuthRefresh     RequestKind = "auth_refresh"
 )
 
-// ApprovalDecision is the user's decision on a provider approval request.
 type ApprovalDecision string
 
 const (
@@ -135,14 +118,12 @@ const (
 	ApprovalCancel           ApprovalDecision = "cancel"
 )
 
-// ApprovalOption describes a selectable option rendered for an approval card.
 type ApprovalOption struct {
 	Decision ApprovalDecision `json:"decision"`
 	Label    string           `json:"label"`
 	Warning  string           `json:"warning,omitempty"`
 }
 
-// UserInputQuestionOption is a selectable choice for a structured agent question.
 type UserInputQuestionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description"`
@@ -150,7 +131,6 @@ type UserInputQuestionOption struct {
 	Preview     string `json:"preview,omitempty"`
 }
 
-// UserInputQuestion is a structured question posed by an agent (e.g., AskUserQuestion).
 type UserInputQuestion struct {
 	ID                string                    `json:"id"`
 	Header            string                    `json:"header"`
@@ -162,25 +142,20 @@ type UserInputQuestion struct {
 	Required          bool                      `json:"required,omitempty"`
 }
 
-// UserInputAnswers maps question IDs to user-provided answer values.
 type UserInputAnswers map[string]any
 
-// ModelSelection identifies a provider instance, model ID, and optional provider-specific options.
 type ModelSelection struct {
 	InstanceID ProviderInstanceID `json:"instanceId"`
 	Model      string             `json:"model"`
 	Options    map[string]any     `json:"options,omitempty"`
 }
 
+var validEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink"}
+
 func NormalizeEffort(raw string) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" {
-		return "", nil
-	}
-	switch v {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink":
+	if v == "" || slices.Contains(validEfforts, v) {
 		return v, nil
-	default:
-		return "", fmt.Errorf("invalid effort %q (expected one of none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)", raw)
 	}
+	return "", fmt.Errorf("invalid effort %q (expected one of %s)", raw, strings.Join(validEfforts, ", "))
 }

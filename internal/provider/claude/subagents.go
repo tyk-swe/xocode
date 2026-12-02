@@ -116,20 +116,16 @@ func (s *Session) startTask(msg *TaskMessage) {
 		Driver:             domain.DriverClaude,
 		ProviderInstanceID: s.adapter.cfg.InstanceID,
 		ProviderThreadID:   &providerThreadID,
-		NativeTaskRef: &domain.ProviderRef{
-			Driver:   domain.DriverClaude,
-			NativeID: msg.TaskID,
-			Strength: domain.NativeRefStrong,
-		},
-		Title:     cmp.Or(msg.Description, msg.SubagentType),
-		Prompt:    msg.Prompt,
-		Status:    domain.SubagentStatusRunning,
-		StartedAt: &now,
-		UpdatedAt: now,
+		NativeTaskRef:      turn.scope.StrongRef(msg.TaskID),
+		Title:              cmp.Or(msg.Description, msg.SubagentType),
+		Prompt:             msg.Prompt,
+		Status:             domain.SubagentStatusRunning,
+		StartedAt:          &now,
+		UpdatedAt:          now,
 	}
 	s.tasks[msg.TaskID] = &nativeTask{turn: turn, subagent: sub}
 	s.mu.Unlock()
-	s.emitSubagent(sub)
+	s.emit(provider.SubagentEvent(sub))
 }
 
 func (s *Session) endTask(taskID, nativeStatus, result string) {
@@ -168,7 +164,7 @@ func (s *Session) endTask(taskID, nativeStatus, result string) {
 }
 
 func (s *Session) reportEndedTask(taskID string, sub domain.Subagent) {
-	s.emitSubagent(sub)
+	s.emit(provider.SubagentEvent(sub))
 	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pending *pendingRequest) bool {
 		return pending.taskID == taskID
 	})
@@ -223,16 +219,6 @@ func (s *Session) updateTask(taskID string, apply func(*domain.Subagent)) {
 	sub, unreported := task.subagent, task.unreported
 	s.mu.Unlock()
 	if !unreported {
-		s.emitSubagent(sub)
+		s.emit(provider.SubagentEvent(sub))
 	}
-}
-
-func (s *Session) emitSubagent(sub domain.Subagent) {
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventSubagentUpdated,
-		ThreadID:         sub.ThreadID,
-		RunID:            sub.RunID,
-		ProviderThreadID: sub.ProviderThreadID,
-		Subagent:         &sub,
-	})
 }

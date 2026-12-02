@@ -2,10 +2,7 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -55,27 +52,17 @@ func (s *RelayStore) Reset(ctx context.Context, reason string) error {
 
 func (s *RelayStore) Submit(ctx context.Context, id domain.CommandID, commandType domain.CommandType, payload []byte) (bool, error) {
 	now := formatTime(time.Now())
-	res, err := s.exec.ExecContext(
-		ctx,
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("relay store submit (%s)", id),
 		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
 		SELECT ?, epoch, ?, ?, ?, ?, ? FROM home_owner WHERE id = 1`,
 		string(id), string(commandType), string(payload), RelayPending, now, now,
 	)
-	if err != nil {
-		return false, fmt.Errorf("relay store submit (%s): %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("relay store rows affected: %w", err)
-	}
-	return n == 1, nil
 }
 
 func (s *RelayStore) Claim(ctx context.Context, epoch string) (RelayRequest, bool, error) {
-	var request RelayRequest
-	var payload string
-	err := s.exec.QueryRowContext(
-		ctx,
+	return queryOne(
+		ctx, s.exec, "relay store claim", scanRelayRow,
 		`UPDATE relay_requests
 		SET status = ?, error = '', updated_at = ?
 		WHERE request_id = (
@@ -85,15 +72,7 @@ func (s *RelayStore) Claim(ctx context.Context, epoch string) (RelayRequest, boo
 		) AND status = ?
 		RETURNING request_id, command_type, payload_json, status, error`,
 		RelayClaimed, formatTime(time.Now()), RelayPending, epoch, RelayPending,
-	).Scan(&request.ID, &request.CommandType, &payload, &request.Status, &request.Error)
-	if errors.Is(err, sql.ErrNoRows) {
-		return RelayRequest{}, false, nil
-	}
-	if err != nil {
-		return RelayRequest{}, false, fmt.Errorf("relay store claim: %w", err)
-	}
-	request.Payload = []byte(payload)
-	return request, true, nil
+	)
 }
 
 func (s *RelayStore) Transition(
@@ -103,38 +82,32 @@ func (s *RelayStore) Transition(
 	detail string,
 	from ...RelayStatus,
 ) (bool, error) {
-	args := []any{to, detail, formatTime(time.Now()), string(id)}
+	args := make([]any, 0, 4+len(from))
+	args = append(args, to, detail, formatTime(time.Now()), string(id))
 	for _, status := range from {
 		args = append(args, status)
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(from)), ", ")
-	res, err := s.exec.ExecContext(
-		ctx,
-		"UPDATE relay_requests SET status = ?, error = ?, updated_at = ? WHERE request_id = ? AND status IN ("+placeholders+")",
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("relay store move %s to %s", id, to),
+		"UPDATE relay_requests SET status = ?, error = ?, updated_at = ? WHERE request_id = ? AND status IN ("+placeholders(len(from))+")",
 		args...,
 	)
-	if err != nil {
-		return false, fmt.Errorf("relay store move %s to %s: %w", id, to, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("relay store rows affected: %w", err)
-	}
-	return n == 1, nil
 }
 
 func (s *RelayStore) Get(ctx context.Context, id domain.CommandID) (RelayRequest, bool, error) {
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("relay store get (%s)", id), scanRelayRow,
+		"SELECT request_id, command_type, payload_json, status, error FROM relay_requests WHERE request_id = ?",
+		string(id),
+	)
+}
+
+func scanRelayRow(r rowScanner) (RelayRequest, error) {
 	var request RelayRequest
 	var payload string
-	err := s.exec.QueryRowContext(
-		ctx, "SELECT request_id, command_type, payload_json, status, error FROM relay_requests WHERE request_id = ?", string(id),
-	).Scan(&request.ID, &request.CommandType, &payload, &request.Status, &request.Error)
-	if errors.Is(err, sql.ErrNoRows) {
-		return RelayRequest{}, false, nil
-	}
-	if err != nil {
-		return RelayRequest{}, false, fmt.Errorf("relay store get (%s): %w", id, err)
+	if err := r.Scan(&request.ID, &request.CommandType, &payload, &request.Status, &request.Error); err != nil {
+		return RelayRequest{}, err
 	}
 	request.Payload = []byte(payload)
-	return request, true, nil
+	return request, nil
 }

@@ -28,21 +28,15 @@ type selectionChange struct {
 
 func (m Model) openModels() (Model, tea.Cmd) {
 	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems},
-		dialog.Action[intent]{Key: "ctrl+t", Label: "effort", Intent: func(selected string) intent {
-			return func(m Model) (Model, tea.Cmd) { return m.openEffortForKey(selected) }
-		}},
-		dialog.Action[intent]{Key: "ctrl+l", Label: "legacy", Intent: func(string) intent {
-			return func(m Model) (Model, tea.Cmd) {
-				m.showLegacyModels = !m.showLegacyModels
-				return m, nil
-			}
-		}},
-		dialog.Action[intent]{Key: "ctrl+r", Label: "refresh", Intent: func(string) intent {
-			return func(m Model) (Model, tea.Cmd) {
-				m.discoveringModels = true
-				return m, m.discoverModelsCmd()
-			}
-		}},
+		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
+		modelAction("ctrl+l", "legacy", func(m Model) (Model, tea.Cmd) {
+			m.showLegacyModels = !m.showLegacyModels
+			return m, nil
+		}),
+		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
+			m.discoveringModels = true
+			return m, m.discoverModelsCmd()
+		}),
 	)
 }
 
@@ -55,7 +49,7 @@ func (m Model) modelItems() []dialog.Item[intent] {
 		return append(items, dialog.Item[intent]{Title: "No provider available", Disabled: true})
 	}
 	currentInstance, selection, _, _ := m.currentSelectionSnapshot()
-	var resolvedCurrentID string
+	resolvedCurrentID := ""
 	if resolved, ok := m.catalogModel(currentInstance, selection.Model); ok {
 		resolvedCurrentID = resolved.ID
 	}
@@ -70,10 +64,8 @@ func (m Model) modelItems() []dialog.Item[intent] {
 		for _, model := range catalogModels(instance, selection) {
 			current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
 			item := m.modelItem(instance.InstanceID, model)
-			item.Category = category
-			item.Title = model.DisplayName
+			item.Category, item.Title, item.Current = category, model.DisplayName, current
 			item.Keywords = strings.Join(append([]string{model.ID, model.Description}, model.Aliases...), " ")
-			item.Current = current
 			item.SearchOnly = model.IsLegacy && !m.showLegacyModels && !current
 			if model.ContextWindow > 0 {
 				item.Description = formatContextWindow(model.ContextWindow)
@@ -95,13 +87,13 @@ func (m Model) customModelItems(query string) []dialog.Item[intent] {
 	current, selection, _, _ := m.currentSelectionSnapshot()
 	instances := slices.Clone(m.providers)
 	slices.SortStableFunc(instances, func(a, b provider.ProbeResult) int {
-		rank := func(instance provider.ProbeResult) int {
-			if instance.InstanceID == current {
-				return 0
-			}
+		if a.InstanceID == current && b.InstanceID != current {
+			return -1
+		}
+		if b.InstanceID == current && a.InstanceID != current {
 			return 1
 		}
-		return cmp.Compare(rank(a), rank(b))
+		return 0
 	})
 	known := slices.ContainsFunc(instances, func(instance provider.ProbeResult) bool {
 		return slices.ContainsFunc(catalogModels(instance, selection), func(model provider.ModelInfo) bool {
@@ -111,13 +103,11 @@ func (m Model) customModelItems(query string) []dialog.Item[intent] {
 	if known {
 		return nil
 	}
-	items := make([]dialog.Item[intent], 0, len(instances))
-	for _, instance := range instances {
+	items := make([]dialog.Item[intent], len(instances))
+	for i, instance := range instances {
 		item := m.modelItem(instance.InstanceID, provider.ModelInfo{ID: query, DisplayName: query, IsCustom: true})
-		item.Category = customModelCategory
-		item.Title = "Use " + query
-		item.Description = providerName(instance)
-		items = append(items, item)
+		item.Category, item.Title, item.Description = customModelCategory, "Use "+query, providerName(instance)
+		items[i] = item
 	}
 	return items
 }
@@ -144,15 +134,6 @@ func (m Model) catalogModel(instance domain.ProviderInstanceID, modelID string) 
 	return resolveCatalogModelMatch(catalogModels(*found, selection), modelID)
 }
 
-func (m Model) isCurrentModel(instance domain.ProviderInstanceID, model provider.ModelInfo) bool {
-	current, selection, _, _ := m.currentSelectionSnapshot()
-	if instance != current {
-		return false
-	}
-	resolved, ok := m.catalogModel(instance, selection.Model)
-	return ok && strings.EqualFold(resolved.ID, model.ID)
-}
-
 func (m Model) optionsFor(instance domain.ProviderInstanceID, model provider.ModelInfo) map[string]any {
 	current, selection, _, _ := m.currentSelectionSnapshot()
 	switch {
@@ -160,9 +141,10 @@ func (m Model) optionsFor(instance domain.ProviderInstanceID, model provider.Mod
 		return modelOptions(model, nil)
 	case len(model.Options) > 0:
 		return modelOptions(model, selection.Options)
-	case m.isCurrentModel(instance, model):
-		return cloneOptionMap(selection.Options)
 	default:
+		if resolved, ok := m.catalogModel(instance, selection.Model); ok && strings.EqualFold(resolved.ID, model.ID) {
+			return cloneOptionMap(selection.Options)
+		}
 		return nil
 	}
 }
@@ -182,10 +164,8 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	m.rememberSessionSelection(change.instance, change.model, change.options, mode)
 
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
-		m.draft.ProviderID = change.instance
-		m.draft.Model = change.model
-		m.draft.Options = cloneOptionMap(change.options)
-		m.draft.RuntimeMode = mode
+		m.draft.ProviderID, m.draft.Model = change.instance, change.model
+		m.draft.Options, m.draft.RuntimeMode = cloneOptionMap(change.options), mode
 		m.recalculateLayout()
 		if change.notice == "" {
 			return m, nil
@@ -198,8 +178,7 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	if mode == thread.RuntimeMode {
 		changed = ""
 	}
-	apply := m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, changed)
-	return m, withNotice(apply, change.notice)
+	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, changed, change.notice)
 }
 
 func (m Model) openEffort() (Model, tea.Cmd) {
@@ -230,9 +209,7 @@ func (m Model) openOptions(
 	modelID string,
 	descriptors func(provider.ModelInfo) []provider.ModelOptionDescriptor,
 ) (Model, tea.Cmd) {
-	items := func(m Model) []dialog.Item[intent] {
-		return m.optionItems(instance, modelID, descriptors)
-	}
+	items := func(m Model) []dialog.Item[intent] { return m.optionItems(instance, modelID, descriptors) }
 	if len(items(m)) == 0 {
 		return m, m.setToast(toastInfo, cmp.Or(modelID, "This model")+" has no "+setting+" setting")
 	}
@@ -284,8 +261,8 @@ func (m Model) openPermissions() (Model, tea.Cmd) {
 func (m Model) permissionItems() []dialog.Item[intent] {
 	_, _, current, _ := m.currentSelectionSnapshot()
 	capabilities := m.activeCapabilities()
-	items := make([]dialog.Item[intent], 0, len(permissionModeSpecs))
-	for _, spec := range permissionModeSpecs {
+	items := make([]dialog.Item[intent], len(permissionModeSpecs))
+	for i, spec := range permissionModeSpecs {
 		item := dialog.Item[intent]{
 			Key:         string(spec.mode),
 			Title:       spec.label,
@@ -300,7 +277,7 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 		if !supported {
 			item.Disabled, item.Hint = true, "unsupported"
 		}
-		items = append(items, item)
+		items[i] = item
 	}
 	return items
 }
@@ -319,8 +296,8 @@ func (m Model) modeItems() []dialog.Item[intent] {
 		{domain.InteractionModeDefault, "Build", "Make changes and run commands"},
 		{domain.InteractionModePlan, "Plan", "Propose a plan before changing anything"},
 	}
-	items := make([]dialog.Item[intent], 0, len(modes))
-	for _, entry := range modes {
+	items := make([]dialog.Item[intent], len(modes))
+	for i, entry := range modes {
 		item := dialog.Item[intent]{
 			Key:         string(entry.mode),
 			Title:       entry.title,
@@ -331,7 +308,7 @@ func (m Model) modeItems() []dialog.Item[intent] {
 		if capabilities != nil && !capabilities.SupportsInteractionMode(entry.mode) {
 			item.Disabled, item.Hint = true, "unsupported"
 		}
-		items = append(items, item)
+		items[i] = item
 	}
 	return items
 }

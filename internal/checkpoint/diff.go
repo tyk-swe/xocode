@@ -2,22 +2,21 @@ package checkpoint
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 const (
-	// DefaultMaxPatchBytes mirrors T3 Code's 10 MB unified diff patch cap.
 	DefaultMaxPatchBytes = 10 * 1024 * 1024
-
-	diffTruncatedMarker = "\n... (diff truncated)\n"
+	diffTruncatedMarker  = "\n... (diff truncated)\n"
 )
 
-// FileChangeStatus represents the kind of change made to a file between two checkpoints.
 type FileChangeStatus string
 
 const (
@@ -29,7 +28,6 @@ const (
 	FileTypeChanged FileChangeStatus = "type_changed"
 )
 
-// FileDiffStat summarizes line-level and status changes for one file.
 type FileDiffStat struct {
 	Path         string           `json:"path"`
 	PreviousPath string           `json:"previous_path,omitempty"`
@@ -39,7 +37,6 @@ type FileDiffStat struct {
 	Binary       bool             `json:"binary,omitempty"`
 }
 
-// DiffResult contains both per-file diff statistics and unified patch output.
 type DiffResult struct {
 	FromRef         string         `json:"from_ref"`
 	ToRef           string         `json:"to_ref"`
@@ -52,7 +49,6 @@ type DiffResult struct {
 	Truncated       bool           `json:"truncated,omitempty"`
 }
 
-// DiffOption configures DiffRefs, DiffTurn, and DiffThread.
 type DiffOption func(*diffConfig)
 
 type diffConfig struct {
@@ -63,43 +59,36 @@ type diffConfig struct {
 	skipPatch        bool
 }
 
-// WithIgnoreWhitespace ignores all whitespace differences when computing diffs.
 func WithIgnoreWhitespace(ignore bool) DiffOption {
-	return func(c *diffConfig) {
-		c.ignoreWhitespace = ignore
-	}
+	return func(c *diffConfig) { c.ignoreWhitespace = ignore }
 }
 
-// WithDiffExcludePaths excludes the specified relative paths from the diff.
 func WithDiffExcludePaths(paths ...string) DiffOption {
-	return func(c *diffConfig) {
-		c.excludePaths = append(c.excludePaths, paths...)
-	}
+	return func(c *diffConfig) { c.excludePaths = append(c.excludePaths, paths...) }
 }
 
-// WithDiffFilePaths restricts the diff to the specified repository-relative paths.
 func WithDiffFilePaths(paths ...string) DiffOption {
-	return func(c *diffConfig) {
-		c.filePaths = append(c.filePaths, paths...)
-	}
+	return func(c *diffConfig) { c.filePaths = append(c.filePaths, paths...) }
 }
 
-// WithMaxPatchBytes caps the unified patch output size in bytes.
 func WithMaxPatchBytes(maxBytes int) DiffOption {
-	return func(c *diffConfig) {
-		c.maxPatchBytes = maxBytes
-	}
+	return func(c *diffConfig) { c.maxPatchBytes = maxBytes }
 }
 
-// WithStatOnly omits unified patch generation and returns file stats only.
 func WithStatOnly(statOnly bool) DiffOption {
-	return func(c *diffConfig) {
-		c.skipPatch = statOnly
-	}
+	return func(c *diffConfig) { c.skipPatch = statOnly }
 }
 
-// DiffRefs computes file statistics (--numstat + --name-status) and unified patch text
-// between fromRef and toRef in repoDir.
+func resolveDiffConfig(opts []DiffOption) diffConfig {
+	cfg := diffConfig{maxPatchBytes: DefaultMaxPatchBytes}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
 func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, opts ...DiffOption) (*DiffResult, error) {
 	if err := validateRefArg(fromRef); err != nil {
 		return nil, err
@@ -108,14 +97,13 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, err
 	}
 
-	cfg := resolveDiffConfig(opts)
-
-	workspaceDir, err := resolveWorkingDir(ctx, repoDir, s.commandTimeout())
+	timeout := s.commandTimeout()
+	workspaceDir, err := resolveWorkingDir(ctx, repoDir, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	fromOID, ok, err := resolveCommitRef(ctx, workspaceDir, fromRef, s.commandTimeout())
+	fromOID, ok, err := resolveCommitRef(ctx, workspaceDir, fromRef, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +111,7 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, fromRef)
 	}
 
-	toOID, ok, err := resolveCommitRef(ctx, workspaceDir, toRef, s.commandTimeout())
+	toOID, ok, err := resolveCommitRef(ctx, workspaceDir, toRef, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -131,14 +119,13 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, toRef)
 	}
 
-	result, err := diffTreeRefs(ctx, workspaceDir, fromOID+"^{commit}", toOID+"^{commit}", fromRef, toRef, fromOID, toOID, cfg, s.commandTimeout())
+	result, err := diffTreeRefs(ctx, workspaceDir, fromOID+"^{commit}", toOID+"^{commit}", fromRef, toRef, fromOID, toOID, resolveDiffConfig(opts), timeout)
 	if err != nil {
 		return nil, err
 	}
 	return &result, nil
 }
 
-// DiffTurn computes the per-turn diff between checkpoint (ordinal - 1) and ordinal.
 func (s *Store) DiffTurn(ctx context.Context, repoDir, threadID string, ordinal int, opts ...DiffOption) (*DiffResult, error) {
 	if ordinal < 1 {
 		return nil, fmt.Errorf("%w: turn diff ordinal must be >= 1, got %d", ErrInvalidOrdinal, ordinal)
@@ -154,8 +141,6 @@ func (s *Store) DiffTurn(ctx context.Context, repoDir, threadID string, ordinal 
 	return s.DiffRefs(ctx, repoDir, fromRef, toRef, opts...)
 }
 
-// DiffThread computes the full-thread diff from the earliest checkpoint (normally baseline ordinal 0)
-// to the latest captured checkpoint for threadID.
 func (s *Store) DiffThread(ctx context.Context, repoDir, threadID string, opts ...DiffOption) (*DiffResult, error) {
 	refs, err := s.ListRefs(ctx, repoDir, threadID)
 	if err != nil {
@@ -165,9 +150,92 @@ func (s *Store) DiffThread(ctx context.Context, repoDir, threadID string, opts .
 		ref, _ := RefName(threadID, 0)
 		return nil, fmt.Errorf("%w: no checkpoints found for thread %s (%s)", ErrCheckpointNotFound, threadID, ref)
 	}
-	first := refs[0]
-	last := refs[len(refs)-1]
-	return s.DiffRefs(ctx, repoDir, first.Ref, last.Ref, opts...)
+	return s.DiffRefs(ctx, repoDir, refs[0].Ref, refs[len(refs)-1].Ref, opts...)
+}
+
+func diffTreeRefs(
+	ctx context.Context,
+	repoRoot, fromTree, toTree, fromRef, toRef, fromCommit, toCommit string,
+	cfg diffConfig,
+	timeout time.Duration,
+) (DiffResult, error) {
+	result := DiffResult{
+		FromRef:    fromRef,
+		ToRef:      toRef,
+		FromCommit: fromCommit,
+		ToCommit:   toCommit,
+		Files:      []FileDiffStat{},
+	}
+	if fromTree == toTree {
+		return result, nil
+	}
+	return executeGitDiff(
+		ctx, repoRoot, "diff",
+		slices.Concat([]string{"--no-optional-locks"}, buildBaseDiffArgs(cfg.ignoreWhitespace)),
+		[]string{fromTree, toTree},
+		nil, cfg, timeout, result,
+	)
+}
+
+func executeGitDiff(
+	ctx context.Context,
+	repoRoot, opPrefix string,
+	baseArgs, targetArgs []string,
+	env map[string]string,
+	cfg diffConfig,
+	timeout time.Duration,
+	result DiffResult,
+) (DiffResult, error) {
+	timeout = positiveDuration(timeout, defaultCommandTimeout)
+	pathspecs := buildDiffPathspecs(cfg.filePaths, cfg.excludePaths)
+	diffArgs := func(mode ...string) []string {
+		return slices.Concat(baseArgs, mode, targetArgs, pathspecs)
+	}
+
+	numstatRes, err := runGit(ctx, gitExecOptions{
+		op: opPrefix + ".numstat", dir: repoRoot, args: diffArgs("--numstat", "-z", "-M"), env: env, timeout: timeout,
+	})
+	if err != nil {
+		return DiffResult{}, err
+	}
+	statusRes, err := runGit(ctx, gitExecOptions{
+		op: opPrefix + ".name-status", dir: repoRoot, args: diffArgs("--name-status", "-z", "-M"), env: env, timeout: timeout,
+	})
+	if err != nil {
+		return DiffResult{}, err
+	}
+
+	result.Files = mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
+	for _, f := range result.Files {
+		result.TotalInsertions += f.Insertions
+		result.TotalDeletions += f.Deletions
+	}
+
+	if !cfg.skipPatch && len(result.Files) > 0 {
+		maxBytes := cfg.maxPatchBytes
+		if maxBytes <= 0 {
+			maxBytes = DefaultMaxPatchBytes
+		}
+		patchRes, err := runGit(ctx, gitExecOptions{
+			op:             "diff.patch",
+			dir:            repoRoot,
+			args:           diffArgs("--patch", "-M"),
+			env:            env,
+			timeout:        timeout,
+			maxStdoutBytes: maxBytes + 1,
+			truncateStdout: true,
+		})
+		if err != nil {
+			return DiffResult{}, err
+		}
+		if patchRes.stdoutTruncated || len(patchRes.stdout) > maxBytes {
+			result.Patch = truncateUTF8WithMarker(patchRes.stdout, maxBytes, diffTruncatedMarker)
+			result.Truncated = true
+		} else {
+			result.Patch = string(patchRes.stdout)
+		}
+	}
+	return result, nil
 }
 
 func buildBaseDiffArgs(ignoreWhitespace bool) []string {
@@ -197,17 +265,14 @@ func buildDiffPathspecs(filePaths, excludePaths []string) []string {
 	specs := []string{"--"}
 	if len(filePaths) > 0 {
 		for _, p := range filePaths {
-			clean := strings.TrimPrefix(strings.TrimSpace(p), "./")
-			if clean == "" {
-				continue
+			if clean := strings.TrimPrefix(strings.TrimSpace(p), "./"); clean != "" {
+				specs = append(specs, ":(top,literal)"+clean)
 			}
-			specs = append(specs, ":(top,literal)"+clean)
 		}
 	} else {
 		specs = append(specs, ":(top)")
 	}
-	specs = append(specs, excludes...)
-	return specs
+	return append(specs, excludes...)
 }
 
 type numstatEntry struct {
@@ -218,61 +283,41 @@ type numstatEntry struct {
 	binary       bool
 }
 
-// parseNumstatZ parses `git diff --numstat -z` output.
-// Standard records: "<add>\t<del>\t<path>\0"
-// Rename/copy records: "<add>\t<del>\t\0<oldpath>\0<newpath>\0"
 func parseNumstatZ(data []byte) []numstatEntry {
 	if len(data) == 0 {
 		return nil
 	}
 	records := bytes.Split(data, []byte{0})
 	entries := make([]numstatEntry, 0, len(records))
-
 	for i := 0; i < len(records); i++ {
-		rec := records[i]
-		if len(rec) == 0 {
+		addB, rest, ok := bytes.Cut(records[i], []byte{'\t'})
+		if !ok {
 			continue
 		}
-		firstTab := bytes.IndexByte(rec, '\t')
-		if firstTab < 0 {
+		delB, pathB, ok := bytes.Cut(rest, []byte{'\t'})
+		if !ok {
 			continue
 		}
-		secondTabRel := bytes.IndexByte(rec[firstTab+1:], '\t')
-		if secondTabRel < 0 {
-			continue
-		}
-		secondTab := firstTab + 1 + secondTabRel
-
-		addStr := string(rec[:firstTab])
-		delStr := string(rec[firstTab+1 : secondTab])
-		pathPart := string(rec[secondTab+1:])
-
+		addStr, delStr, pathPart := string(addB), string(delB), string(pathB)
 		var prevPath string
 		if pathPart == "" {
 			if i+2 >= len(records) {
 				break
 			}
-			prevPath = string(records[i+1])
-			pathPart = string(records[i+2])
+			prevPath, pathPart = string(records[i+1]), string(records[i+2])
 			i += 2
 		}
 		if pathPart == "" {
 			continue
 		}
-
 		binary := addStr == "-" && delStr == "-"
 		var ins, del int
 		if !binary {
 			ins, _ = strconv.Atoi(addStr)
 			del, _ = strconv.Atoi(delStr)
 		}
-
 		entries = append(entries, numstatEntry{
-			path:         pathPart,
-			previousPath: prevPath,
-			insertions:   ins,
-			deletions:    del,
-			binary:       binary,
+			path: pathPart, previousPath: prevPath, insertions: ins, deletions: del, binary: binary,
 		})
 	}
 	return entries
@@ -284,24 +329,25 @@ type nameStatusEntry struct {
 	status       FileChangeStatus
 }
 
-// parseNameStatusZ parses `git diff --name-status -z` output.
-// Standard records: "<status>\0<path>\0"
-// Rename/copy records: "R100\0<oldpath>\0<newpath>\0" or "C100\0<oldpath>\0<newpath>\0"
+var singleCharFileStatus = map[byte]FileChangeStatus{
+	'A': FileAdded,
+	'D': FileDeleted,
+	'T': FileTypeChanged,
+}
+
 func parseNameStatusZ(data []byte) []nameStatusEntry {
 	if len(data) == 0 {
 		return nil
 	}
 	fields := bytes.Split(data, []byte{0})
 	entries := make([]nameStatusEntry, 0, len(fields)/2)
-
 	for i := 0; i < len(fields); {
 		code := string(fields[i])
 		if code == "" {
 			i++
 			continue
 		}
-		switch code[0] {
-		case 'R', 'C':
+		if code[0] == 'R' || code[0] == 'C' {
 			if i+2 >= len(fields) {
 				return entries
 			}
@@ -315,27 +361,17 @@ func parseNameStatusZ(data []byte) []nameStatusEntry {
 				status:       status,
 			})
 			i += 3
-		default:
-			if i+1 >= len(fields) {
-				return entries
-			}
-			var status FileChangeStatus
-			switch code[0] {
-			case 'A':
-				status = FileAdded
-			case 'D':
-				status = FileDeleted
-			case 'T':
-				status = FileTypeChanged
-			default:
-				status = FileModified
-			}
-			entries = append(entries, nameStatusEntry{
-				path:   string(fields[i+1]),
-				status: status,
-			})
-			i += 2
+			continue
 		}
+		if i+1 >= len(fields) {
+			return entries
+		}
+		status, ok := singleCharFileStatus[code[0]]
+		if !ok {
+			status = FileModified
+		}
+		entries = append(entries, nameStatusEntry{path: string(fields[i+1]), status: status})
+		i += 2
 	}
 	return entries
 }
@@ -348,7 +384,6 @@ func mergeNumstatAndStatus(numstats []numstatEntry, statuses []nameStatusEntry) 
 
 	out := make([]FileDiffStat, 0, max(len(numstats), len(statuses)))
 	seen := make(map[string]struct{}, len(numstats))
-
 	for _, ns := range numstats {
 		seen[ns.path] = struct{}{}
 		stat := FileDiffStat{
@@ -369,21 +404,13 @@ func mergeNumstatAndStatus(numstats []numstatEntry, statuses []nameStatusEntry) 
 		}
 		out = append(out, stat)
 	}
-
 	for _, st := range statuses {
 		if _, ok := seen[st.path]; ok {
 			continue
 		}
-		out = append(out, FileDiffStat{
-			Path:         st.path,
-			PreviousPath: st.previousPath,
-			Status:       st.status,
-		})
+		out = append(out, FileDiffStat{Path: st.path, PreviousPath: st.previousPath, Status: st.status})
 	}
-
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Path < out[j].Path
-	})
+	slices.SortFunc(out, func(a, b FileDiffStat) int { return cmp.Compare(a.Path, b.Path) })
 	return out
 }
 
@@ -394,14 +421,8 @@ func truncateUTF8WithMarker(raw []byte, maxBytes int, marker string) string {
 	if len(marker) >= maxBytes {
 		return marker[:maxBytes]
 	}
-	limit := maxBytes - len(marker)
-	if limit > len(raw) {
-		limit = len(raw)
-	}
-	prefix := raw[:limit]
-	// Trim any trailing incomplete multi-byte UTF-8 sequence.
+	prefix := raw[:min(len(raw), maxBytes-len(marker))]
 	for len(prefix) > 0 && !utf8.Valid(prefix) {
-		// Only trim up to 3 bytes if the tail is an incomplete UTF-8 rune.
 		r, size := utf8.DecodeLastRune(prefix)
 		if r == utf8.RuneError && size == 1 {
 			prefix = prefix[:len(prefix)-1]
@@ -411,8 +432,6 @@ func truncateUTF8WithMarker(raw []byte, maxBytes int, marker string) string {
 	}
 	return string(prefix) + marker
 }
-
-// Package-level convenience wrappers using DefaultStore.
 
 func DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, opts ...DiffOption) (*DiffResult, error) {
 	return DefaultStore.DiffRefs(ctx, repoDir, fromRef, toRef, opts...)

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -23,6 +24,15 @@ const (
 	categoryProjects = "Projects"
 )
 
+var statusPillLabels = map[domain.ThreadStatusPill]string{
+	domain.StatusPillApproval:  "Approval",
+	domain.StatusPillInput:     "Input",
+	domain.StatusPillWorking:   "Working",
+	domain.StatusPillFailed:    "Failed",
+	domain.StatusPillPlanReady: "Plan ready",
+	domain.StatusPillDone:      "Done",
+}
+
 func (m Model) openThreads() (Model, tea.Cmd) {
 	return m.openList("Threads", dialog.Large, listSource{items: Model.threadItems}, m.threadActions()...)
 }
@@ -32,38 +42,32 @@ func (m Model) openOpen() (Model, tea.Cmd) {
 }
 
 func (m Model) threadActions() []dialog.Action[intent] {
-	onThread := func(act func(Model, domain.ThreadID) (Model, tea.Cmd)) func(string) intent {
-		return func(selected string) intent {
-			return func(m Model) (Model, tea.Cmd) {
-				if selected == "" {
-					return m, nil
-				}
-				return act(m, domain.ThreadID(selected))
-			}
-		}
-	}
-	toggle := func(flag threadFlag) func(string) intent {
-		return onThread(func(m Model, id domain.ThreadID) (Model, tea.Cmd) { return m.toggleThreadFlag(flag, id) })
-	}
-	view := func(change func(*Model)) func(string) intent {
-		return func(string) intent {
-			return func(m Model) (Model, tea.Cmd) {
-				change(&m)
+	onThread := func(key, label string, confirm bool, act func(Model, domain.ThreadID) (Model, tea.Cmd)) dialog.Action[intent] {
+		return keyAction(key, label, confirm, func(m Model, selected string) (Model, tea.Cmd) {
+			if selected == "" {
 				return m, nil
 			}
-		}
+			return act(m, domain.ThreadID(selected))
+		})
+	}
+	toggle := func(key, label string, flag threadFlag) dialog.Action[intent] {
+		return onThread(key, label, false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
+			return m.toggleThreadFlag(flag, id)
+		})
 	}
 	return []dialog.Action[intent]{
-		{Key: "ctrl+f", Label: "pin", Intent: toggle(flagPinned)},
-		{Key: "ctrl+r", Label: "rename", Intent: onThread(Model.openRename)},
-		{Key: "ctrl+d", Label: "delete", Confirm: true, Intent: onThread(func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m, m.deleteThreadCmd(id)
-		})},
-		{Key: "ctrl+s", Label: "settle", Intent: toggle(flagSettled)},
-		{Key: "ctrl+a", Label: "archive", Intent: toggle(flagArchived)},
-		{Key: "ctrl+l", Label: "archived", Intent: view(func(m *Model) { m.showArchived = !m.showArchived })},
-		{Key: "ctrl+g", Label: "group", Intent: view(func(m *Model) { m.groupThreads = !m.groupThreads })},
-		{Key: "ctrl+z", Label: "undo", Intent: func(string) intent { return Model.undoThreadChange }},
+		toggle("ctrl+f", "pin", flagPinned),
+		onThread("ctrl+r", "rename", false, Model.openRename),
+		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
+			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+				return threadDeletedMsg{threadID: id, err: b.DeleteThread(ctx, id)}
+			})
+		}),
+		toggle("ctrl+s", "settle", flagSettled),
+		toggle("ctrl+a", "archive", flagArchived),
+		modelAction("ctrl+l", "archived", func(m Model) (Model, tea.Cmd) { m.showArchived = !m.showArchived; return m, nil }),
+		modelAction("ctrl+g", "group", func(m Model) (Model, tea.Cmd) { m.groupThreads = !m.groupThreads; return m, nil }),
+		modelAction("ctrl+z", "undo", Model.undoThreadChange),
 	}
 }
 
@@ -98,22 +102,23 @@ func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
 	return all
 }
 
+func threadStateRank(t domain.ThreadShell) (int, string) {
+	switch {
+	case t.ArchivedAt != nil:
+		return 3, categoryArchived
+	case t.Settled:
+		return 2, categorySettled
+	case t.Pinned:
+		return 0, categoryPinned
+	default:
+		return 1, ""
+	}
+}
+
 func (m Model) threadItems() []dialog.Item[intent] {
 	threads := m.listedThreads(m.showArchived)
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
-	}
-	rank := func(t domain.ThreadShell) int {
-		switch {
-		case t.ArchivedAt != nil:
-			return 3
-		case t.Settled:
-			return 2
-		case t.Pinned:
-			return 0
-		default:
-			return 1
-		}
 	}
 	pinnedAt := func(t domain.ThreadShell) time.Time {
 		if !t.Pinned || t.PinnedAt == nil {
@@ -122,19 +127,14 @@ func (m Model) threadItems() []dialog.Item[intent] {
 		return *t.PinnedAt
 	}
 	slices.SortStableFunc(threads, func(a, b domain.ThreadShell) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), pinnedAt(b).Compare(pinnedAt(a)))
+		ra, _ := threadStateRank(a)
+		rb, _ := threadStateRank(b)
+		return cmp.Or(cmp.Compare(ra, rb), pinnedAt(b).Compare(pinnedAt(a)))
 	})
 	items := make([]dialog.Item[intent], len(threads))
 	for i, thread := range threads {
-		var category string
-		switch rank(thread) {
-		case 0:
-			category = categoryPinned
-		case 2:
-			category = categorySettled
-		case 3:
-			category = categoryArchived
-		default:
+		_, category := threadStateRank(thread)
+		if category == "" {
 			category = m.dayLabel(thread.UpdatedAt)
 		}
 		items[i] = m.threadItem(thread, category, m.projectTitle(thread.ProjectID))
@@ -149,13 +149,13 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 		}
 		return len(m.projects)
 	}
-	unpinned := func(t domain.ThreadShell) int {
-		if t.Pinned {
-			return 0
-		}
-		return 1
-	}
 	slices.SortStableFunc(threads, func(a, b domain.ThreadShell) int {
+		unpinned := func(t domain.ThreadShell) int {
+			if t.Pinned {
+				return 0
+			}
+			return 1
+		}
 		return cmp.Or(
 			cmp.Compare(position(a.ProjectID), position(b.ProjectID)),
 			cmp.Compare(a.ProjectID, b.ProjectID),
@@ -164,16 +164,8 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 	})
 	items := make([]dialog.Item[intent], len(threads))
 	for i, thread := range threads {
-		var state string
-		switch {
-		case thread.ArchivedAt != nil:
-			state = strings.ToLower(categoryArchived)
-		case thread.Settled:
-			state = strings.ToLower(categorySettled)
-		case thread.Pinned:
-			state = strings.ToLower(categoryPinned)
-		}
-		items[i] = m.threadItem(thread, m.projectTitle(thread.ProjectID), state)
+		_, state := threadStateRank(thread)
+		items[i] = m.threadItem(thread, m.projectTitle(thread.ProjectID), strings.ToLower(state))
 	}
 	return items
 }
@@ -197,43 +189,28 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 		}, " "),
 		Hint:    m.threadHint(thread),
 		Current: thread.ID == m.activeThreadID,
-		Intent: func(m Model) (Model, tea.Cmd) {
-			return m.selectThread(thread.ID)
-		},
+		Intent:  func(m Model) (Model, tea.Cmd) { return m.selectThread(thread.ID) },
 	}
-	palette := m.palette
 	switch {
 	case thread.PendingRuntimeRequest != nil && thread.PendingRuntimeRequest.Kind == domain.RequestKindUserInput:
-		item.Marker, item.MarkerColor = "?", palette.Warning
+		item.Marker, item.MarkerColor = "?", m.palette.Warning
 	case thread.PendingRuntimeRequest != nil:
-		item.Marker, item.MarkerColor = "!", palette.Warning
+		item.Marker, item.MarkerColor = "!", m.palette.Warning
 	case isWorkingThread(thread):
-		item.Marker, item.MarkerColor = ui.SpinnerSlot, palette.Build
+		item.Marker, item.MarkerColor = ui.SpinnerSlot, m.palette.Build
 	case m.unread[thread.ID] && thread.HasUnseenFailure:
-		item.Marker, item.MarkerColor = "●", palette.Error
+		item.Marker, item.MarkerColor = "●", m.palette.Error
 	case m.unread[thread.ID]:
-		item.Marker, item.MarkerColor = "●", palette.Success
+		item.Marker, item.MarkerColor = "●", m.palette.Success
 	}
 	return item
 }
 
 func (m Model) threadHint(thread domain.ThreadShell) string {
-	switch thread.StatusPill() {
-	case domain.StatusPillApproval:
-		return "Approval"
-	case domain.StatusPillInput:
-		return "Input"
-	case domain.StatusPillWorking:
-		return "Working"
-	case domain.StatusPillFailed:
-		return "Failed"
-	case domain.StatusPillPlanReady:
-		return "Plan ready"
-	case domain.StatusPillDone:
-		return "Done"
-	default:
-		return relativeTime(m.now(), thread.UpdatedAt)
+	if label, ok := statusPillLabels[thread.StatusPill()]; ok {
+		return label
 	}
+	return relativeTime(m.now(), thread.UpdatedAt)
 }
 
 func (m Model) dayLabel(at time.Time) string {
@@ -283,9 +260,7 @@ func (m Model) openItems() []dialog.Item[intent] {
 			Description: project.WorkspaceRoot,
 			Hint:        "new thread",
 			Current:     m.draftMode && project.ID == m.activeProjectID(),
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.startDraft(project.ID)
-			},
+			Intent:      func(m Model) (Model, tea.Cmd) { return m.startDraft(project.ID) },
 		})
 	}
 	return items

@@ -235,30 +235,5 @@ func (s *Session) noticeShells(turn *activeTurnState) {
 	if running > 1 {
 		text = fmt.Sprintf("%d background commands are still running in Claude Code and stop when xocode exits", running)
 	}
-	now := time.Now().UTC()
-	runID := turn.input.RunID
-	providerThreadID := turn.input.ProviderThread.ID
-	providerTurnID := turn.providerTurnID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &providerThreadID,
-		ProviderTurnID:   &providerTurnID,
-		TurnItem: &domain.TurnItem{
-			ID:               domain.NewTurnItemID(),
-			Type:             domain.TurnItemSystemNotice,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &providerThreadID,
-			ProviderTurnID:   &providerTurnID,
-			Ordinal:          turn.nextOrdinal(),
-			Status:           domain.TurnItemStatusCompleted,
-			Text:             text,
-			NoticeLevel:      "info",
-			CreatedBy:        domain.ActorSystem,
-			CompletedAt:      &now,
-			UpdatedAt:        now,
-		},
-	})
+	s.emit(turn.scope.SystemNoticeEvent(turn.nextOrdinal(), text, "info", time.Now().UTC()))
 }

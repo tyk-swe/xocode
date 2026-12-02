@@ -6,14 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 const probeDefaultTimeout = 5 * time.Second
+
+func WithDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
 
 func CanonicalizeCWD(cwd string) string {
 	trimmed := strings.TrimSpace(cwd)
@@ -29,6 +39,29 @@ func CanonicalizeCWD(cwd string) string {
 		return abs
 	}
 	return resolved
+}
+
+func MergeEnv(base []string, overrides map[string]string) []string {
+	src := base
+	if len(src) == 0 {
+		src = os.Environ()
+	}
+	if len(overrides) == 0 {
+		return src
+	}
+	out := make([]string, 0, len(src)+len(overrides))
+	for _, entry := range src {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, replaced := overrides[key]; replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 func ReadBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
@@ -50,12 +83,8 @@ func ReadBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 
 func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
 	bin := strings.TrimSpace(binary)
-	probeCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		probeCtx, cancel = context.WithTimeout(ctx, probeDefaultTimeout)
-		defer cancel()
-	}
+	probeCtx, cancel := WithDefaultTimeout(ctx, probeDefaultTimeout)
+	defer cancel()
 
 	args := make([]string, 0, len(extraArgs)+1)
 	args = append(args, extraArgs...)
@@ -74,6 +103,110 @@ func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []
 		version = strings.TrimSpace(version[:idx])
 	}
 	return version, nil
+}
+
+type ProbeCLISpec struct {
+	InstanceID   domain.ProviderInstanceID
+	Driver       domain.ProviderDriverKind
+	DisplayName  string
+	CLIName      string
+	Binary       string
+	ExtraArgs    []string
+	Env          []string
+	DefaultModel string
+	Models       []string
+	Curated      []ModelInfo
+	Capabilities domain.ProviderCapabilities
+}
+
+func ProbeCLI(ctx context.Context, spec ProbeCLISpec) ProbeResult {
+	models := MergeModelCatalog(nil, spec.Curated, spec.Models)
+	res := ProbeResult{
+		InstanceID:   spec.InstanceID,
+		Driver:       spec.Driver,
+		DisplayName:  spec.DisplayName,
+		DefaultModel: ResolveDefaultModel(models, spec.DefaultModel),
+		Models:       models,
+		Capabilities: spec.Capabilities,
+	}
+
+	execPath, err := exec.LookPath(spec.Binary)
+	if err != nil {
+		res.Detail = fmt.Sprintf("%s CLI (%s) not found on PATH", spec.CLIName, spec.Binary)
+		res.Error = err.Error()
+		return res
+	}
+	res.ExecutablePath = execPath
+	res.Installed = true
+
+	version, err := ProbeVersion(ctx, execPath, spec.ExtraArgs, spec.Env)
+	if err != nil {
+		res.Detail = fmt.Sprintf("%s CLI found but version probe failed", spec.CLIName)
+		res.Error = err.Error()
+		return res
+	}
+	res.Version = version
+	res.Available = true
+	res.Detail = fmt.Sprintf("%s CLI %s ready", spec.CLIName, version)
+	return res
+}
+
+func AppContextTexts(notes []AppContextNote) []string {
+	var blocks []string
+	for _, note := range notes {
+		if text := strings.TrimSpace(note.Text); text != "" {
+			blocks = append(blocks, text)
+		}
+	}
+	return blocks
+}
+
+func IsAcceptedDecision(d domain.ApprovalDecision) bool {
+	return d == domain.ApprovalAccept || d == domain.ApprovalAcceptForSession || d == domain.ApprovalAcceptAlways
+}
+
+func AnswerStrings(v any) []string {
+	switch val := v.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{val}
+	case []string:
+		return val
+	case []any:
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			out = append(out, fmt.Sprint(item))
+		}
+		return out
+	default:
+		return []string{fmt.Sprint(val)}
+	}
+}
+
+func ValidateNativeThreadID(
+	driver domain.ProviderDriverKind,
+	pt domain.ProviderThread,
+	msg string,
+	refusedBeforePrompt bool,
+) (string, error) {
+	if pt.NativeThreadRef == nil || strings.TrimSpace(pt.NativeThreadRef.NativeID) == "" {
+		return "", &AdapterError{
+			Driver:              driver,
+			Class:               domain.FailureClassValidationError,
+			Message:             msg,
+			RefusedBeforePrompt: refusedBeforePrompt,
+		}
+	}
+	return strings.TrimSpace(pt.NativeThreadRef.NativeID), nil
+}
+
+func CapitalizeID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.ToUpper(trimmed[:1]) + trimmed[1:]
 }
 
 func WaitClosed(done <-chan struct{}, d time.Duration) bool {

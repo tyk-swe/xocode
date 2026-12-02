@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -10,27 +11,21 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// DefaultMaxHandoffChars is the default character budget for portable context handoff summaries.
 const DefaultMaxHandoffChars = 16000
 
-// ResolutionStrategy describes how a fork or provider switch transfers conversation context.
 type ResolutionStrategy string
 
 const (
-	// StrategyNativeFork uses the provider's native fork RPC on the same driver/instance.
-	StrategyNativeFork ResolutionStrategy = "native_fork"
-	// StrategyPortableContext builds a bounded portable text handoff injected on the next turn.
+	StrategyNativeFork      ResolutionStrategy = "native_fork"
 	StrategyPortableContext ResolutionStrategy = "portable_context"
 )
 
-// StrategyResolution is the outcome of resolving a fork or provider switch strategy.
 type StrategyResolution struct {
 	Strategy ResolutionStrategy
 	Reason   string
 	Handoff  *domain.ContextHandoff
 }
 
-// ForkStrategyInput provides the pure inputs needed to choose native fork vs portable handoff.
 type ForkStrategyInput struct {
 	SourceProjection      *domain.ThreadProjection
 	SourceDriver          domain.ProviderDriverKind
@@ -46,8 +41,6 @@ type ForkStrategyInput struct {
 	MaxChars              int
 }
 
-// ProviderSwitchStrategyInput provides the pure inputs needed to choose how a mid-thread
-// provider switch transfers context.
 type ProviderSwitchStrategyInput struct {
 	SourceProjection   *domain.ThreadProjection
 	SourceInstanceID   domain.ProviderInstanceID
@@ -56,29 +49,39 @@ type ProviderSwitchStrategyInput struct {
 	MaxChars           int
 }
 
-// ResolveForkStrategy decides whether a thread fork can use native provider forking or must
-// degrade cleanly to a bounded portable context handoff.
+var roleTurnItemKind = map[domain.MessageRole]domain.TurnItemType{
+	domain.MessageRoleAssistant: domain.TurnItemAssistantMessage,
+	domain.MessageRoleSystem:    domain.TurnItemSystemNotice,
+}
+
+var turnItemLabel = map[domain.TurnItemType]string{
+	domain.TurnItemUserMessage:      "User",
+	domain.TurnItemAssistantMessage: "Assistant",
+	domain.TurnItemCommandExecution: "Tool",
+	domain.TurnItemFileRead:         "Tool",
+	domain.TurnItemFileSearch:       "Tool",
+	domain.TurnItemFileChange:       "FileChange",
+	domain.TurnItemProposedPlan:     "Plan",
+	domain.TurnItemSubagent:         "Subagent",
+}
+
 func ResolveForkStrategy(input ForkStrategyInput) StrategyResolution {
+	blocker := nativeForkBlocker(input)
+	if blocker == "" {
+		return StrategyResolution{
+			Strategy: StrategyNativeFork,
+			Reason:   "same driver and provider advertises native fork with strong thread ref",
+		}
+	}
 	var throughRunID *domain.RunID
 	if input.SourceRun != nil {
 		id := input.SourceRun.ID
 		throughRunID = &id
 	}
-
-	budget := EffectiveBudget(input.MaxChars, input.TargetCapabilities)
-
-	if reason, ok := canUseNativeFork(input); ok {
-		return StrategyResolution{
-			Strategy: StrategyNativeFork,
-			Reason:   reason,
-		}
-	} else {
-		handoff := BuildHandoffThroughRun(input.SourceProjection, throughRunID, budget)
-		return StrategyResolution{
-			Strategy: StrategyPortableContext,
-			Reason:   reason,
-			Handoff:  handoff,
-		}
+	return StrategyResolution{
+		Strategy: StrategyPortableContext,
+		Reason:   blocker + "; using portable context handoff",
+		Handoff:  BuildHandoffThroughRun(input.SourceProjection, throughRunID, EffectiveBudget(input.MaxChars, input.TargetCapabilities)),
 	}
 }
 
@@ -96,41 +99,29 @@ func ResolveProviderSwitchStrategy(input ProviderSwitchStrategyInput) StrategyRe
 	}
 }
 
-func canUseNativeFork(input ForkStrategyInput) (string, bool) {
-	if input.SourceDriver == "" || input.TargetDriver == "" || input.SourceDriver != input.TargetDriver {
-		return "source and target drivers differ; using portable context handoff", false
+func nativeForkBlocker(input ForkStrategyInput) string {
+	switch {
+	case input.SourceDriver == "" || input.TargetDriver == "" || input.SourceDriver != input.TargetDriver:
+		return "source and target drivers differ"
+	case input.SourceInstanceID == "" || input.TargetInstanceID == "" || input.SourceInstanceID != input.TargetInstanceID:
+		return "source and target provider instances differ"
+	case !input.TargetCapabilities.Threads.CanForkThread:
+		return "target provider does not advertise native thread fork"
+	case input.FromSpecificTurn && !input.TargetCapabilities.Threads.CanForkFromTurn:
+		return "target provider cannot natively fork from a specific turn"
+	case input.FromSpecificTurn && !input.HasNativeTurnBoundary:
+		return "the source run has no turn on the current provider thread"
+	case input.TargetCapabilities.Identity.NativeThreadIDs != domain.NativeRefStrong:
+		return "target provider does not expose strong native thread IDs"
+	case !hasStrongNativeThreadRef(input.SourceProviderThread):
+		return "source provider thread lacks a strong native thread ref"
+	case input.SourceRun != nil && input.SourceRun.Status != domain.RunStatusCompleted && input.SourceRun.Status != domain.RunStatusWaiting:
+		return fmt.Sprintf("source run status %q is not natively forkable", input.SourceRun.Status)
+	case input.SourceBusy && !(input.TargetCapabilities.Threads.CanForkWhileSourceRunning && (input.HasNativeTurnBoundary || !input.TargetCapabilities.Turns.ExposesNativeTurnID)):
+		return "source thread is busy without a forkable native turn boundary"
+	default:
+		return ""
 	}
-	if input.SourceInstanceID == "" || input.TargetInstanceID == "" || input.SourceInstanceID != input.TargetInstanceID {
-		return "source and target provider instances differ; using portable context handoff", false
-	}
-	if !input.TargetCapabilities.Threads.CanForkThread {
-		return "target provider does not advertise native thread fork; using portable context handoff", false
-	}
-	if input.FromSpecificTurn && !input.TargetCapabilities.Threads.CanForkFromTurn {
-		return "target provider cannot natively fork from a specific turn; using portable context handoff", false
-	}
-	if input.FromSpecificTurn && !input.HasNativeTurnBoundary {
-		return "the source run has no turn on the current provider thread; using portable context handoff", false
-	}
-	if input.TargetCapabilities.Identity.NativeThreadIDs != domain.NativeRefStrong {
-		return "target provider does not expose strong native thread IDs; using portable context handoff", false
-	}
-	if !hasStrongNativeThreadRef(input.SourceProviderThread) {
-		return "source provider thread lacks a strong native thread ref; using portable context handoff", false
-	}
-	if input.SourceRun != nil {
-		if input.SourceRun.Status != domain.RunStatusCompleted && input.SourceRun.Status != domain.RunStatusWaiting {
-			return fmt.Sprintf("source run status %q is not natively forkable; using portable context handoff", input.SourceRun.Status), false
-		}
-	}
-	if input.SourceBusy {
-		canForkBusy := input.TargetCapabilities.Threads.CanForkWhileSourceRunning &&
-			(input.HasNativeTurnBoundary || !input.TargetCapabilities.Turns.ExposesNativeTurnID)
-		if !canForkBusy {
-			return "source thread is busy without a forkable native turn boundary; using portable context handoff", false
-		}
-	}
-	return "same driver and provider advertises native fork with strong thread ref", true
 }
 
 func hasStrongNativeThreadRef(pt *domain.ProviderThread) bool {
@@ -145,52 +136,37 @@ func EffectiveBudget(requested int, caps domain.ProviderCapabilities) int {
 	if budget <= 0 {
 		budget = DefaultMaxHandoffChars
 	}
-	if caps.Context.MaxRecommendedHandoffChars != nil && *caps.Context.MaxRecommendedHandoffChars > 0 {
-		if *caps.Context.MaxRecommendedHandoffChars < budget {
-			budget = *caps.Context.MaxRecommendedHandoffChars
-		}
+	if rec := caps.Context.MaxRecommendedHandoffChars; rec != nil && *rec > 0 {
+		budget = min(budget, *rec)
 	}
 	return budget
 }
 
-// BuildHandoff constructs a bounded portable ContextHandoff from the visible conversation
-// history of proj, excluding rolled-back runs and cancelled queued messages.
 func BuildHandoff(proj *domain.ThreadProjection, maxChars int) *domain.ContextHandoff {
 	return BuildHandoffThroughRun(proj, nil, maxChars)
 }
 
-// BuildHandoffThroughRun constructs a bounded portable ContextHandoff from proj up to and
-// including throughRunID (or the entire visible thread when throughRunID is nil).
-func BuildHandoffThroughRun(
-	proj *domain.ThreadProjection,
-	throughRunID *domain.RunID,
-	maxChars int,
-) *domain.ContextHandoff {
-	return buildHandoff(proj, throughRunID, maxChars, handoffOrigin{
-		strategy:  domain.HandoffFullThreadSummary,
-		title:     "Portable conversation context handoff.\nThread",
-		inherited: inheritedHandoffs(proj),
-	})
+func BuildHandoffThroughRun(proj *domain.ThreadProjection, throughRunID *domain.RunID, maxChars int) *domain.ContextHandoff {
+	return buildHandoff(proj, throughRunID, maxChars, domain.HandoffFullThreadSummary, "Portable conversation context handoff.\nThread", true)
 }
 
 func BuildMergeBack(fork *domain.ThreadProjection, throughRunID domain.RunID, maxChars int) *domain.ContextHandoff {
-	return buildHandoff(fork, &throughRunID, maxChars, handoffOrigin{
-		strategy: domain.HandoffForkDeltaSummary,
-		title:    "Work from a fork of this conversation, merged back into it.\nFork",
-	})
+	return buildHandoff(fork, &throughRunID, maxChars, domain.HandoffForkDeltaSummary, "Work from a fork of this conversation, merged back into it.\nFork", false)
 }
 
-type handoffOrigin struct {
-	strategy  domain.ContextHandoffStrategy
-	title     string
-	inherited []domain.ContextHandoff
+type historyEntry struct {
+	msg        domain.HistoricalMessage
+	line       string
+	runOrdinal int
 }
 
 func buildHandoff(
 	proj *domain.ThreadProjection,
 	throughRunID *domain.RunID,
 	maxChars int,
-	origin handoffOrigin,
+	strategy domain.ContextHandoffStrategy,
+	title string,
+	includeInherited bool,
 ) *domain.ContextHandoff {
 	now := time.Now().UTC()
 	if maxChars <= 0 {
@@ -207,33 +183,75 @@ func buildHandoff(
 		}
 	}
 
-	// Determine cutoff ordinal if throughRunID is specified.
+	visibleRuns := visibleRunsThrough(proj.Runs, throughRunID)
+	entries, fromPTIDs, carried := collectHistory(proj, visibleRuns, includeInherited)
+	coveredFrom, coveredTo := ordinalBounds(entries)
+
+	header := buildHandoffHeader(title, proj.Thread, coveredFrom, coveredTo)
+	const omittedMarker = "\n[... earlier conversation history omitted to fit context budget ...]\n"
+	kept, omittedIDs, truncatedLatest := fitEntriesToBudget(entries, max(0, maxChars-len(header)-2), omittedMarker)
+
+	histMessages := make([]domain.HistoricalMessage, len(kept))
+	for i, e := range kept {
+		histMessages[i] = e.msg
+	}
+
+	coverage := "full"
+	switch {
+	case len(entries) == 0:
+		coverage = "empty"
+	case len(omittedIDs) > 0 || truncatedLatest:
+		coverage = "truncated"
+	}
+
+	return &domain.ContextHandoff{
+		ID:                    domain.NewContextHandoffID(),
+		ThreadID:              proj.Thread.ID,
+		FromProviderThreadIDs: fromPTIDs,
+		CoveredFromOrdinal:    coveredFrom,
+		CoveredToOrdinal:      coveredTo,
+		Strategy:              strategy,
+		Status:                domain.ContextHandoffReady,
+		SummaryText:           renderHandoffSummary(header, omittedMarker, kept, len(omittedIDs) > 0, maxChars),
+		Attachments:           carriedAttachments(proj, visibleRuns, carried),
+		History: &domain.ContextHandoffHistory{
+			Messages:       histMessages,
+			Coverage:       coverage,
+			OmittedItems:   len(omittedIDs),
+			OmittedItemIDs: omittedIDs,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+}
+
+func visibleRunsThrough(runs []domain.Run, throughRunID *domain.RunID) map[domain.RunID]domain.Run {
 	maxOrdinal := -1
 	if throughRunID != nil && *throughRunID != "" {
-		for _, r := range proj.Runs {
+		for _, r := range runs {
 			if r.ID == *throughRunID {
 				maxOrdinal = r.Ordinal
 				break
 			}
 		}
 	}
-
-	// Map visible (non-rolled-back, non-cancelled-queued) runs.
-	visibleRuns := make(map[domain.RunID]domain.Run, len(proj.Runs))
-	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusRolledBack || r.Status == domain.RunStatusQueued {
+	visible := make(map[domain.RunID]domain.Run, len(runs))
+	for _, r := range runs {
+		if r.Status == domain.RunStatusRolledBack || r.Status == domain.RunStatusQueued ||
+			(r.Status == domain.RunStatusCancelled && r.StartedAt == nil) ||
+			(maxOrdinal >= 0 && r.Ordinal > maxOrdinal) {
 			continue
 		}
-		if r.Status == domain.RunStatusCancelled && r.StartedAt == nil {
-			continue
-		}
-		if maxOrdinal >= 0 && r.Ordinal > maxOrdinal {
-			continue
-		}
-		visibleRuns[r.ID] = r
+		visible[r.ID] = r
 	}
+	return visible
+}
 
-	// Collect provider thread IDs that contributed to visible runs.
+func collectHistory(
+	proj *domain.ThreadProjection,
+	visibleRuns map[domain.RunID]domain.Run,
+	includeInherited bool,
+) ([]historyEntry, []domain.ProviderThreadID, []domain.ContextHandoff) {
 	fromPTSeen := make(map[domain.ProviderThreadID]struct{})
 	var fromPTIDs []domain.ProviderThreadID
 	addPT := func(ptID *domain.ProviderThreadID) {
@@ -247,22 +265,28 @@ func buildHandoff(
 		fromPTIDs = append(fromPTIDs, *ptID)
 	}
 
-	carried := origin.inherited
+	resolveRun := func(runID *domain.RunID) (domain.Run, bool, bool) {
+		if runID == nil || *runID == "" {
+			return domain.Run{}, false, true
+		}
+		r, ok := visibleRuns[*runID]
+		if !ok {
+			return domain.Run{}, false, false
+		}
+		addPT(r.ProviderThreadID)
+		return r, true, true
+	}
+
+	carried, merged := indexTransferHandoffs(proj, includeInherited)
 	entries := historyEntries(carried)
-	merged := mergedHandoffs(proj)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
 	for _, item := range proj.TurnItems {
-		runOrdinal := 0
-		var runStatus domain.RunStatus
-		if item.RunID != nil && *item.RunID != "" {
-			r, ok := visibleRuns[*item.RunID]
-			if !ok {
-				continue
-			}
-			runOrdinal = r.Ordinal
-			runStatus = r.Status
-			addPT(r.ProviderThreadID)
+		r, hasRun, ok := resolveRun(item.RunID)
+		if !ok {
+			continue
+		}
+		if hasRun {
 			entries = append(entries, historyEntries(merged[r.ID])...)
 			carried = append(carried, merged[r.ID]...)
 			delete(merged, r.ID)
@@ -275,17 +299,30 @@ func buildHandoff(
 			}
 		}
 
-		entry, ok := buildHistoryEntryFromTurnItem(proj.Thread.ID, item, runOrdinal, runStatus)
+		role, text, ok := summarizeTurnItem(item)
 		if !ok {
 			continue
 		}
 		if item.MessageID != nil && *item.MessageID != "" {
 			seenMessageIDs[*item.MessageID] = struct{}{}
 		}
-		entries = append(entries, entry)
+		entries = append(entries, historyEntry{
+			msg: domain.HistoricalMessage{
+				Role:             role,
+				Text:             text,
+				RunStatus:        r.Status,
+				ThreadID:         proj.Thread.ID,
+				RunID:            item.RunID,
+				ItemID:           item.ID,
+				ProviderThreadID: item.ProviderThreadID,
+				Status:           item.Status,
+				Kind:             item.Type,
+			},
+			line:       historyLine(item.Type, text),
+			runOrdinal: r.Ordinal,
+		})
 	}
 
-	// Fall back to proj.Messages for any messages not already represented as TurnItems.
 	for _, m := range proj.Messages {
 		if _, dup := seenMessageIDs[m.ID]; dup {
 			continue
@@ -294,133 +331,107 @@ func buildHandoff(
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		runOrdinal := 0
-		var runStatus domain.RunStatus
-		if m.RunID != nil && *m.RunID != "" {
-			r, ok := visibleRuns[*m.RunID]
-			if !ok {
-				continue
-			}
-			runOrdinal = r.Ordinal
-			runStatus = r.Status
-			addPT(r.ProviderThreadID)
+		r, _, ok := resolveRun(m.RunID)
+		if !ok {
+			continue
 		}
-		kind := domain.TurnItemUserMessage
-		if m.Role == domain.MessageRoleAssistant {
-			kind = domain.TurnItemAssistantMessage
-		} else if m.Role == domain.MessageRoleSystem {
-			kind = domain.TurnItemSystemNotice
+		kind, ok := roleTurnItemKind[m.Role]
+		if !ok {
+			kind = domain.TurnItemUserMessage
 		}
-		itemID := domain.TurnItemID("msgitem_" + string(m.ID))
 		entries = append(entries, historyEntry{
 			msg: domain.HistoricalMessage{
 				Role:      m.Role,
 				Text:      text,
-				RunStatus: runStatus,
+				RunStatus: r.Status,
 				ThreadID:  proj.Thread.ID,
 				RunID:     m.RunID,
-				ItemID:    itemID,
+				ItemID:    domain.TurnItemID("msgitem_" + string(m.ID)),
 				Status:    domain.TurnItemStatusCompleted,
 				Kind:      kind,
 			},
 			line:       historyLine(kind, text),
-			runOrdinal: runOrdinal,
+			runOrdinal: r.Ordinal,
 		})
 	}
 
 	if len(fromPTIDs) == 0 && proj.Thread.ActiveProviderThreadID != nil {
 		addPT(proj.Thread.ActiveProviderThreadID)
 	}
+	return entries, fromPTIDs, carried
+}
 
-	// Compute run ordinal coverage across all candidate entries.
-	coveredFrom, coveredTo := 0, 0
+func ordinalBounds(entries []historyEntry) (int, int) {
+	from, to := 0, 0
 	for _, e := range entries {
 		if e.runOrdinal <= 0 {
 			continue
 		}
-		if coveredFrom == 0 || e.runOrdinal < coveredFrom {
-			coveredFrom = e.runOrdinal
+		if from == 0 || e.runOrdinal < from {
+			from = e.runOrdinal
 		}
-		if e.runOrdinal > coveredTo {
-			coveredTo = e.runOrdinal
-		}
+		to = max(to, e.runOrdinal)
+	}
+	return from, to
+}
+
+func fitEntriesToBudget(entries []historyEntry, bodyBudget int, omittedMarker string) ([]historyEntry, []domain.TurnItemID, bool) {
+	if len(entries) == 0 {
+		return nil, nil, false
+	}
+	totalLen := len(entries) - 1
+	for _, e := range entries {
+		totalLen += len(e.line)
+	}
+	if totalLen <= bodyBudget {
+		return entries, nil, false
 	}
 
-	// Build header and reserve budget so final SummaryText NEVER exceeds maxChars.
-	header := buildHandoffHeader(origin.title, proj.Thread, coveredFrom, coveredTo)
-	omittedMarker := "\n[... earlier conversation history omitted to fit context budget ...]\n"
-
+	avail := max(0, bodyBudget-len(omittedMarker))
 	var kept []historyEntry
 	var omittedIDs []domain.TurnItemID
 	truncatedLatest := false
+	used := 0
 
-	if len(entries) > 0 {
-		bodyBudget := maxChars - len(header) - 2
-		if bodyBudget < 0 {
-			bodyBudget = 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		cost := len(e.line)
+		if len(kept) > 0 {
+			cost++
 		}
-
-		totalLen := 0
-		for i, e := range entries {
-			totalLen += len(e.line)
-			if i > 0 {
-				totalLen++
-			}
+		if used+cost <= avail {
+			kept = append(kept, e)
+			used += cost
+			continue
 		}
-
-		if totalLen <= bodyBudget {
-			kept = entries
+		if len(kept) == 0 && avail > 16 {
+			truncated := e
+			truncated.line = truncateUTF8(e.line, avail)
+			kept = append(kept, truncated)
+			truncatedLatest = true
 		} else {
-			avail := bodyBudget - len(omittedMarker)
-			if avail < 0 {
-				avail = 0
-			}
-			var rev []historyEntry
-			used := 0
-			for i := len(entries) - 1; i >= 0; i-- {
-				e := entries[i]
-				cost := len(e.line)
-				if len(rev) > 0 {
-					cost++
-				}
-				if used+cost <= avail {
-					rev = append(rev, e)
-					used += cost
-					continue
-				}
-				if len(rev) == 0 && avail > 16 {
-					truncated := e
-					truncated.line = truncateUTF8(e.line, avail)
-					rev = append(rev, truncated)
-					used += len(truncated.line)
-					truncatedLatest = true
-				} else {
-					omittedIDs = append(omittedIDs, e.msg.ItemID)
-				}
-				for j := i - 1; j >= 0; j-- {
-					omittedIDs = append(omittedIDs, entries[j].msg.ItemID)
-				}
-				break
-			}
-			kept = make([]historyEntry, len(rev))
-			for i := range rev {
-				kept[i] = rev[len(rev)-1-i]
-			}
-			for i, j := 0, len(omittedIDs)-1; i < j; i, j = i+1, j-1 {
-				omittedIDs[i], omittedIDs[j] = omittedIDs[j], omittedIDs[i]
-			}
+			omittedIDs = append(omittedIDs, e.msg.ItemID)
 		}
+		for j := i - 1; j >= 0; j-- {
+			omittedIDs = append(omittedIDs, entries[j].msg.ItemID)
+		}
+		break
 	}
+	slices.Reverse(kept)
+	slices.Reverse(omittedIDs)
+	return kept, omittedIDs, truncatedLatest
+}
 
+func renderHandoffSummary(header, omittedMarker string, kept []historyEntry, hasOmitted bool, maxChars int) string {
 	var b strings.Builder
 	b.WriteString(header)
 	if len(kept) == 0 {
 		b.WriteString("\nNo prior conversation turns.")
 	} else {
-		if len(omittedIDs) > 0 {
+		if hasOmitted {
 			b.WriteString(omittedMarker)
 		} else {
-			b.WriteString("\n")
+			b.WriteByte('\n')
 		}
 		for i, e := range kept {
 			if i > 0 {
@@ -429,47 +440,9 @@ func buildHandoff(
 			b.WriteString(e.line)
 		}
 	}
-
-	summary := b.String()
-	if len(summary) > maxChars {
-		summary = truncateUTF8(summary, maxChars)
-	}
-
-	histMessages := make([]domain.HistoricalMessage, 0, len(kept))
-	for _, e := range kept {
-		histMessages = append(histMessages, e.msg)
-	}
-
-	coverage := "full"
-	if len(entries) == 0 {
-		coverage = "empty"
-	} else if len(omittedIDs) > 0 || truncatedLatest {
-		coverage = "truncated"
-	}
-
-	return &domain.ContextHandoff{
-		ID:                    domain.NewContextHandoffID(),
-		ThreadID:              proj.Thread.ID,
-		FromProviderThreadIDs: fromPTIDs,
-		CoveredFromOrdinal:    coveredFrom,
-		CoveredToOrdinal:      coveredTo,
-		Strategy:              origin.strategy,
-		Status:                domain.ContextHandoffReady,
-		SummaryText:           summary,
-		Attachments:           carriedAttachments(proj, visibleRuns, carried),
-		History: &domain.ContextHandoffHistory{
-			Messages:       histMessages,
-			Coverage:       coverage,
-			OmittedItems:   len(omittedIDs),
-			OmittedItemIDs: omittedIDs,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
+	return truncateUTF8(b.String(), maxChars)
 }
 
-// FormatAppContextNote wraps a ContextHandoff as a provider.AppContextNote for injection
-// into a target provider's StartTurnInput.
 func FormatAppContextNote(h *domain.ContextHandoff) provider.AppContextNote {
 	if h == nil {
 		return provider.AppContextNote{Key: "context_handoff"}
@@ -482,82 +455,17 @@ func FormatAppContextNote(h *domain.ContextHandoff) provider.AppContextNote {
 	}
 }
 
-type historyEntry struct {
-	msg        domain.HistoricalMessage
-	line       string
-	runOrdinal int
-}
-
-func buildHistoryEntryFromTurnItem(
-	threadID domain.ThreadID,
-	item domain.TurnItem,
-	runOrdinal int,
-	runStatus domain.RunStatus,
-) (historyEntry, bool) {
-	var zero historyEntry
-	var role domain.MessageRole
-	var text string
-
+func summarizeTurnItem(item domain.TurnItem) (domain.MessageRole, string, bool) {
 	switch item.Type {
 	case domain.TurnItemUserMessage:
-		text = strings.TrimSpace(withAttachmentNotes(item.Text, item.Attachments))
-		if text == "" {
-			return zero, false
-		}
-		role = domain.MessageRoleUser
+		text := strings.TrimSpace(withAttachmentNotes(item.Text, item.Attachments))
+		return domain.MessageRoleUser, text, text != ""
 	case domain.TurnItemAssistantMessage:
-		text = strings.TrimSpace(item.Text)
-		if text == "" {
-			return zero, false
-		}
-		role = domain.MessageRoleAssistant
+		text := strings.TrimSpace(item.Text)
+		return domain.MessageRoleAssistant, text, text != ""
 	case domain.TurnItemCommandExecution, domain.TurnItemFileRead, domain.TurnItemFileSearch:
-		cmd := strings.TrimSpace(item.Command)
-		if cmd == "" && item.Type == domain.TurnItemCommandExecution {
-			cmd = strings.TrimSpace(item.ToolName)
-		}
-		role = domain.MessageRoleAssistant
-		out := compactSnippet(item.Output, 240)
-		switch {
-		case cmd != "":
-			if out != "" {
-				text = fmt.Sprintf("Command `%s` -> %s", cmd, out)
-			} else {
-				text = fmt.Sprintf("Command `%s` (%s)", cmd, item.Status)
-			}
-		case item.Type == domain.TurnItemFileRead:
-			target := strings.TrimSpace(item.FileName)
-			if target == "" {
-				return zero, false
-			}
-			if out != "" {
-				text = fmt.Sprintf("Read `%s` -> %s", target, out)
-			} else {
-				text = fmt.Sprintf("Read `%s` (%s)", target, item.Status)
-			}
-		case item.Type == domain.TurnItemFileSearch:
-			target := strings.TrimSpace(item.Pattern)
-			if fp := strings.TrimSpace(item.FileName); fp != "" {
-				if target != "" {
-					target = target + " in " + fp
-				} else {
-					target = fp
-				}
-			}
-			if target == "" {
-				target = strings.TrimSpace(item.Title)
-			}
-			if target == "" {
-				return zero, false
-			}
-			if out != "" {
-				text = fmt.Sprintf("Search `%s` -> %s", target, out)
-			} else {
-				text = fmt.Sprintf("Search `%s` (%s)", target, item.Status)
-			}
-		default:
-			return zero, false
-		}
+		text, ok := summarizeToolItem(item)
+		return domain.MessageRoleAssistant, text, ok
 	case domain.TurnItemFileChange:
 		paths := make([]string, 0, len(item.FileChanges))
 		for _, fc := range item.FileChanges {
@@ -569,51 +477,63 @@ func buildHistoryEntryFromTurnItem(
 			paths = append(paths, item.FileName)
 		}
 		if len(paths) == 0 {
-			return zero, false
+			return "", "", false
 		}
-		role = domain.MessageRoleAssistant
-		text = fmt.Sprintf("Modified files: %s", strings.Join(paths, ", "))
+		return domain.MessageRoleAssistant, "Modified files: " + strings.Join(paths, ", "), true
 	case domain.TurnItemProposedPlan:
 		md := strings.TrimSpace(item.Markdown)
-		if md == "" {
-			return zero, false
-		}
-		role = domain.MessageRoleAssistant
-		text = compactSnippet(md, 600)
+		return domain.MessageRoleAssistant, compactSnippet(md, 600), md != ""
 	case domain.TurnItemSubagent:
 		res := compactSnippet(item.Result, 300)
 		if res == "" && item.Title == "" {
-			return zero, false
+			return "", "", false
 		}
-		role = domain.MessageRoleAssistant
 		if res != "" {
-			text = fmt.Sprintf("Subagent %q (%s): %s", item.Title, item.Status, res)
-		} else {
-			text = fmt.Sprintf("Subagent %q (%s)", item.Title, item.Status)
+			return domain.MessageRoleAssistant, fmt.Sprintf("Subagent %q (%s): %s", item.Title, item.Status, res), true
 		}
+		return domain.MessageRoleAssistant, fmt.Sprintf("Subagent %q (%s)", item.Title, item.Status), true
 	default:
-		return zero, false
+		return "", "", false
 	}
+}
 
-	return historyEntry{
-		msg: domain.HistoricalMessage{
-			Role:             role,
-			Text:             text,
-			RunStatus:        runStatus,
-			ThreadID:         threadID,
-			RunID:            item.RunID,
-			ItemID:           item.ID,
-			ProviderThreadID: item.ProviderThreadID,
-			Status:           item.Status,
-			Kind:             item.Type,
-		},
-		line:       historyLine(item.Type, text),
-		runOrdinal: runOrdinal,
-	}, true
+func summarizeToolItem(item domain.TurnItem) (string, bool) {
+	cmd := strings.TrimSpace(item.Command)
+	if cmd == "" && item.Type == domain.TurnItemCommandExecution {
+		cmd = strings.TrimSpace(item.ToolName)
+	}
+	verb, target := "", ""
+	switch {
+	case cmd != "":
+		verb, target = "Command", cmd
+	case item.Type == domain.TurnItemFileRead:
+		verb, target = "Read", strings.TrimSpace(item.FileName)
+	case item.Type == domain.TurnItemFileSearch:
+		verb = "Search"
+		target = strings.TrimSpace(item.Pattern)
+		if fp := strings.TrimSpace(item.FileName); fp != "" {
+			if target != "" {
+				target += " in " + fp
+			} else {
+				target = fp
+			}
+		}
+		if target == "" {
+			target = strings.TrimSpace(item.Title)
+		}
+	}
+	if target == "" {
+		return "", false
+	}
+	if out := compactSnippet(item.Output, 240); out != "" {
+		return fmt.Sprintf("%s `%s` -> %s", verb, target, out), true
+	}
+	return fmt.Sprintf("%s `%s` (%s)", verb, target, item.Status), true
 }
 
 func withAttachmentNotes(text string, attachments []domain.ChatAttachment) string {
-	lines := []string{strings.TrimSpace(text)}
+	lines := make([]string, 1, 1+len(attachments))
+	lines[0] = strings.TrimSpace(text)
 	for _, attachment := range attachments {
 		lines = append(lines, provider.AttachmentNote(attachment))
 	}
@@ -671,57 +591,34 @@ func historyEntries(handoffs []domain.ContextHandoff) []historyEntry {
 	return entries
 }
 
-func inheritedHandoffs(proj *domain.ThreadProjection) []domain.ContextHandoff {
-	var handoffs []domain.ContextHandoff
+func indexTransferHandoffs(proj *domain.ThreadProjection, includeInherited bool) ([]domain.ContextHandoff, map[domain.RunID][]domain.ContextHandoff) {
+	var inherited []domain.ContextHandoff
+	merged := make(map[domain.RunID][]domain.ContextHandoff)
 	for _, transfer := range proj.ContextTransfers {
-		if transfer.Type != domain.ContextTransferFork || transfer.TargetThreadID != proj.Thread.ID {
+		if transfer.TargetThreadID != proj.Thread.ID || transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
 			continue
 		}
-		handoffs = append(handoffs, handoffsOf(proj, transfer)...)
-	}
-	return handoffs
-}
-
-func mergedHandoffs(proj *domain.ThreadProjection) map[domain.RunID][]domain.ContextHandoff {
-	handoffs := make(map[domain.RunID][]domain.ContextHandoff)
-	for _, transfer := range proj.ContextTransfers {
-		if transfer.Type != domain.ContextTransferMergeBack || transfer.TargetThreadID != proj.Thread.ID || transfer.TargetRunID == nil {
-			continue
+		targetID := *transfer.Resolution.ContextHandoffID
+		var matched []domain.ContextHandoff
+		for _, h := range proj.ContextHandoffs {
+			if h.ID == targetID {
+				matched = append(matched, h)
+			}
 		}
-		handoffs[*transfer.TargetRunID] = append(handoffs[*transfer.TargetRunID], handoffsOf(proj, transfer)...)
-	}
-	return handoffs
-}
-
-func handoffsOf(proj *domain.ThreadProjection, transfer domain.ContextTransfer) []domain.ContextHandoff {
-	if transfer.Resolution == nil || transfer.Resolution.ContextHandoffID == nil {
-		return nil
-	}
-	targetID := *transfer.Resolution.ContextHandoffID
-	var matched []domain.ContextHandoff
-	for _, h := range proj.ContextHandoffs {
-		if h.ID == targetID {
-			matched = append(matched, h)
+		switch {
+		case includeInherited && transfer.Type == domain.ContextTransferFork:
+			inherited = append(inherited, matched...)
+		case transfer.Type == domain.ContextTransferMergeBack && transfer.TargetRunID != nil:
+			merged[*transfer.TargetRunID] = append(merged[*transfer.TargetRunID], matched...)
 		}
 	}
-	return matched
+	return inherited, merged
 }
 
 func historyLine(kind domain.TurnItemType, text string) string {
-	label := "System"
-	switch kind {
-	case domain.TurnItemUserMessage:
-		label = "User"
-	case domain.TurnItemAssistantMessage:
-		label = "Assistant"
-	case domain.TurnItemCommandExecution, domain.TurnItemFileRead, domain.TurnItemFileSearch:
-		label = "Tool"
-	case domain.TurnItemFileChange:
-		label = "FileChange"
-	case domain.TurnItemProposedPlan:
-		label = "Plan"
-	case domain.TurnItemSubagent:
-		label = "Subagent"
+	label, ok := turnItemLabel[kind]
+	if !ok {
+		label = "System"
 	}
 	return fmt.Sprintf("[%s]: %s", label, strings.TrimSpace(text))
 }
@@ -741,12 +638,7 @@ func buildHandoffHeader(title string, thread domain.AppThread, fromOrd, toOrd in
 }
 
 func compactSnippet(s string, maxLen int) string {
-	fields := strings.Fields(s)
-	compacted := strings.Join(fields, " ")
-	if len(compacted) <= maxLen {
-		return compacted
-	}
-	return truncateUTF8(compacted, maxLen)
+	return truncateUTF8(strings.Join(strings.Fields(s), " "), maxLen)
 }
 
 func truncateUTF8(s string, maxBytes int) string {

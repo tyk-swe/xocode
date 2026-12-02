@@ -11,23 +11,18 @@ import (
 	"time"
 )
 
-// RestoreOption configures RestoreRef.
 type RestoreOption func(*restoreConfig)
 
 type restoreConfig struct {
 	excludePaths []string
 }
 
-// WithRestoreExcludePaths leaves the given relative paths untouched during restore.
 func WithRestoreExcludePaths(paths ...string) RestoreOption {
 	return func(c *restoreConfig) {
 		c.excludePaths = append(c.excludePaths, paths...)
 	}
 }
 
-// RestoreRef cleanly restores tracked and untracked (non-ignored) files in repoDir
-// to match the snapshot commit referenced by targetRef, without modifying .git,
-// hidden checkpoint refs, HEAD, or ignored files.
 func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts ...RestoreOption) error {
 	if err := validateRefArg(targetRef); err != nil {
 		return err
@@ -49,7 +44,6 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	unlock := s.lockRepo(repoRoot)
 	defer unlock()
 
-	// Validate target commit BEFORE mutating any workspace files.
 	commitOID, ok, err := resolveCommitRef(ctx, workspaceDir, targetRef, timeout)
 	if err != nil {
 		return err
@@ -71,8 +65,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 
 	scope := append([]string{"."}, normalizeExcludePathspecs(cfg.excludePaths)...)
 	env := map[string]string{"GIT_INDEX_FILE": indexPath, "LC_ALL": "C"}
-
-	run := func(op string, args []string) (*gitExecResult, error) {
+	run := func(op string, args ...string) (*gitExecResult, error) {
 		return runGit(ctx, gitExecOptions{
 			op:      op,
 			dir:     workspaceDir,
@@ -82,12 +75,12 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 		})
 	}
 
-	files, err := run("restore.ls-files", []string{"ls-files", "--cached", "--with-tree=" + commitOID, "-z", "--"})
+	files, err := run("restore.ls-files", "ls-files", "--cached", "--with-tree="+commitOID, "-z", "--")
 	if err != nil {
 		return err
 	}
 	if len(files.stdout) > 0 {
-		if _, err := run("restore.checkout", []string{"restore", "--source", commitOID, "--worktree", "--staged", "--ignore-skip-worktree-bits", "--"}); err != nil {
+		if _, err := run("restore.checkout", "restore", "--source", commitOID, "--worktree", "--staged", "--ignore-skip-worktree-bits", "--"); err != nil {
 			return err
 		}
 	}
@@ -96,7 +89,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
 			return fmt.Errorf("checkpoint restore: recreate workspace dir: %w", err)
 		}
-		result, err := run("restore.clean", []string{"clean", "-fd", "--"})
+		result, err := run("restore.clean", "clean", "-fd", "--")
 		if err != nil {
 			return err
 		}
@@ -111,17 +104,11 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 }
 
 func copyRestoreIndex(ctx context.Context, workspaceDir, dest string, timeout time.Duration) error {
-	result, err := runGit(ctx, gitExecOptions{
-		op:      "restore.index-path",
-		dir:     workspaceDir,
-		args:    []string{"rev-parse", "--absolute-git-dir"},
-		timeout: timeout,
-	})
+	result, err := runGitArgs(ctx, workspaceDir, "restore.index-path", timeout, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return err
 	}
 	source := filepath.Join(strings.TrimSuffix(string(result.stdout), "\n"), "index")
-
 	data, err := os.ReadFile(source)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -136,7 +123,7 @@ func copyRestoreIndex(ctx context.Context, workspaceDir, dest string, timeout ti
 }
 
 func hasRemovingLine(stdout string) bool {
-	for _, line := range strings.Split(stdout, "\n") {
+	for line := range strings.Lines(stdout) {
 		if strings.HasPrefix(line, "Removing ") {
 			return true
 		}
@@ -144,7 +131,6 @@ func hasRemovingLine(stdout string) bool {
 	return false
 }
 
-// RestoreRef restores repoDir to targetRef using DefaultStore.
 func RestoreRef(ctx context.Context, repoDir, targetRef string, opts ...RestoreOption) error {
 	return DefaultStore.RestoreRef(ctx, repoDir, targetRef, opts...)
 }

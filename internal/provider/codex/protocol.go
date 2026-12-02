@@ -28,7 +28,6 @@ func IntRPCID(n int64) RPCID {
 	return RPCID{Raw: json.RawMessage(strconv.FormatInt(n, 10))}
 }
 
-// IsValid reports whether id is a valid JSON string or number (not null/empty).
 func (id RPCID) IsValid() bool {
 	trimmed := strings.TrimSpace(string(id.Raw))
 	if trimmed == "" || trimmed == "null" {
@@ -42,7 +41,6 @@ func (id RPCID) IsValid() bool {
 	return json.Unmarshal(id.Raw, &n) == nil
 }
 
-// Key returns a normalized string representation suitable as a map key.
 func (id RPCID) Key() string {
 	trimmed := strings.TrimSpace(string(id.Raw))
 	if strings.HasPrefix(trimmed, "\"") {
@@ -54,7 +52,6 @@ func (id RPCID) Key() string {
 	return trimmed
 }
 
-// MarshalJSON encodes the raw JSON-RPC ID verbatim.
 func (id RPCID) MarshalJSON() ([]byte, error) {
 	if len(id.Raw) == 0 {
 		return []byte("null"), nil
@@ -62,15 +59,11 @@ func (id RPCID) MarshalJSON() ([]byte, error) {
 	return id.Raw, nil
 }
 
-// UnmarshalJSON captures the raw JSON-RPC ID verbatim.
 func (id *RPCID) UnmarshalJSON(data []byte) error {
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	id.Raw = cp
+	id.Raw = append([]byte(nil), data...)
 	return nil
 }
 
-// RPCError is the JSON-RPC 2.0 error object.
 type RPCError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
@@ -88,7 +81,6 @@ func (e *RPCError) Error() string {
 	return fmt.Sprintf("codex json-rpc error (%d): %s", e.Code, e.Message)
 }
 
-// RPCMessage is a generic incoming JSON-RPC 2.0 envelope (request, response, or notification).
 type RPCMessage struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
 	ID      *RPCID          `json:"id,omitempty"`
@@ -98,22 +90,18 @@ type RPCMessage struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-// IsRequest reports whether msg is a server-to-client JSON-RPC request (has method and valid id).
 func (m *RPCMessage) IsRequest() bool {
 	return m != nil && m.Method != "" && m.ID != nil && m.ID.IsValid()
 }
 
-// IsNotification reports whether msg is a server notification (has method and no id).
 func (m *RPCMessage) IsNotification() bool {
 	return m != nil && m.Method != "" && (m.ID == nil || !m.ID.IsValid())
 }
 
-// IsResponse reports whether msg is a JSON-RPC response (has valid id and no method).
 func (m *RPCMessage) IsResponse() bool {
 	return m != nil && m.Method == "" && m.ID != nil && m.ID.IsValid()
 }
 
-// OutgoingRequest is a client-to-server JSON-RPC 2.0 request.
 type OutgoingRequest struct {
 	JSONRPC string `json:"jsonrpc"`
 	ID      RPCID  `json:"id"`
@@ -121,22 +109,18 @@ type OutgoingRequest struct {
 	Params  any    `json:"params,omitempty"`
 }
 
-// OutgoingNotification is a client-to-server JSON-RPC 2.0 notification.
 type OutgoingNotification struct {
 	JSONRPC string `json:"jsonrpc"`
 	Method  string `json:"method"`
 	Params  any    `json:"params,omitempty"`
 }
 
-// OutgoingResponse is a client-to-server JSON-RPC 2.0 response for a server request.
 type OutgoingResponse struct {
 	JSONRPC string    `json:"jsonrpc"`
 	ID      RPCID     `json:"id"`
 	Result  any       `json:"result,omitempty"`
 	Error   *RPCError `json:"error,omitempty"`
 }
-
-// --- Handshake ---
 
 type ClientInfo struct {
 	Name    string `json:"name"`
@@ -197,8 +181,6 @@ type ModelListResult struct {
 	NextCursor *string         `json:"nextCursor,omitempty"`
 }
 
-// --- Thread lifecycle ---
-
 type ThreadStartParams struct {
 	Model                 string         `json:"model,omitempty"`
 	CWD                   string         `json:"cwd,omitempty"`
@@ -224,6 +206,10 @@ type ThreadStartResult struct {
 	Thread ThreadInfo `json:"thread"`
 }
 
+type ThreadResumeResult = ThreadStartResult
+type ThreadForkResult = ThreadStartResult
+type ThreadRevertResult = ThreadStartResult
+
 type ThreadResumeParams struct {
 	ThreadID       string         `json:"threadId"`
 	Model          string         `json:"model,omitempty"`
@@ -232,10 +218,6 @@ type ThreadResumeParams struct {
 	Sandbox        string         `json:"sandbox,omitempty"`
 	ExcludeTurns   *bool          `json:"excludeTurns,omitempty"`
 	Config         map[string]any `json:"config,omitempty"`
-}
-
-type ThreadResumeResult struct {
-	Thread ThreadInfo `json:"thread"`
 }
 
 type ThreadForkParams struct {
@@ -249,10 +231,6 @@ type ThreadForkParams struct {
 	Config         map[string]any `json:"config,omitempty"`
 }
 
-type ThreadForkResult struct {
-	Thread ThreadInfo `json:"thread"`
-}
-
 type ThreadRollbackParams struct {
 	ThreadID string `json:"threadId"`
 	NumTurns int    `json:"numTurns"`
@@ -261,10 +239,6 @@ type ThreadRollbackParams struct {
 type ThreadRevertParams struct {
 	ThreadID     string `json:"threadId"`
 	BeforeTurnID string `json:"beforeTurnId"`
-}
-
-type ThreadRevertResult struct {
-	Thread ThreadInfo `json:"thread"`
 }
 
 type ThreadTurnsListParams struct {
@@ -285,10 +259,8 @@ type ThreadTurnsListResult struct {
 	NextCursor *string             `json:"nextCursor,omitempty"`
 }
 
-// --- Turn lifecycle ---
-
 type UserInputItem struct {
-	Type string `json:"type"` // "text", "localImage", "image", etc.
+	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 	Path string `json:"path,omitempty"`
 	URL  string `json:"url,omitempty"`
@@ -321,7 +293,7 @@ type TurnErrorPayload struct {
 
 type TurnObject struct {
 	ID        string            `json:"id"`
-	Status    string            `json:"status,omitempty"` // "inProgress", "completed", "interrupted", "failed"
+	Status    string            `json:"status,omitempty"`
 	StartedAt *int64            `json:"startedAt,omitempty"`
 	Error     *TurnErrorPayload `json:"error,omitempty"`
 }
@@ -345,20 +317,15 @@ type TurnInterruptParams struct {
 	TurnID   string `json:"turnId"`
 }
 
-// --- Server Notifications ---
-
 type TurnStartedNotification struct {
 	ThreadID string     `json:"threadId"`
 	Turn     TurnObject `json:"turn"`
 }
 
-type TurnCompletedNotification struct {
-	ThreadID string     `json:"threadId"`
-	Turn     TurnObject `json:"turn"`
-}
+type TurnCompletedNotification = TurnStartedNotification
 
 type PatchChangeKind struct {
-	Type     string `json:"type"` // "add", "delete", "update"
+	Type     string `json:"type"`
 	MovePath string `json:"move_path,omitempty"`
 }
 
@@ -373,28 +340,27 @@ type McpToolCallError struct {
 }
 
 type ThreadItem struct {
-	ID               string             `json:"id"`
-	Type             string             `json:"type"` // agentMessage, reasoning, plan, commandExecution, fileChange, mcpToolCall, dynamicToolCall, userMessage
-	Status           string             `json:"status,omitempty"`
-	Text             string             `json:"text,omitempty"`
-	Summary          []string           `json:"summary,omitempty"`
-	Content          json.RawMessage    `json:"content,omitempty"`
-	Command          string             `json:"command,omitempty"`
-	CWD              string             `json:"cwd,omitempty"`
-	AggregatedOutput string             `json:"aggregatedOutput,omitempty"`
-	ExitCode         *int               `json:"exitCode,omitempty"`
-	DurationMS       *int64             `json:"durationMs,omitempty"`
-	Changes          []FileUpdateChange `json:"changes,omitempty"`
-	Server           string             `json:"server,omitempty"`
-	Tool             string             `json:"tool,omitempty"`
-	Namespace        string             `json:"namespace,omitempty"`
-	Arguments        json.RawMessage    `json:"arguments,omitempty"`
-	Result           json.RawMessage    `json:"result,omitempty"`
-	Error            *McpToolCallError  `json:"error,omitempty"`
-	ContentItems     json.RawMessage    `json:"contentItems,omitempty"`
-	Success          *bool              `json:"success,omitempty"`
-	CommandActions   []CommandAction    `json:"commandActions,omitempty"`
-
+	ID                string                      `json:"id"`
+	Type              string                      `json:"type"`
+	Status            string                      `json:"status,omitempty"`
+	Text              string                      `json:"text,omitempty"`
+	Summary           []string                    `json:"summary,omitempty"`
+	Content           json.RawMessage             `json:"content,omitempty"`
+	Command           string                      `json:"command,omitempty"`
+	CWD               string                      `json:"cwd,omitempty"`
+	AggregatedOutput  string                      `json:"aggregatedOutput,omitempty"`
+	ExitCode          *int                        `json:"exitCode,omitempty"`
+	DurationMS        *int64                      `json:"durationMs,omitempty"`
+	Changes           []FileUpdateChange          `json:"changes,omitempty"`
+	Server            string                      `json:"server,omitempty"`
+	Tool              string                      `json:"tool,omitempty"`
+	Namespace         string                      `json:"namespace,omitempty"`
+	Arguments         json.RawMessage             `json:"arguments,omitempty"`
+	Result            json.RawMessage             `json:"result,omitempty"`
+	Error             *McpToolCallError           `json:"error,omitempty"`
+	ContentItems      json.RawMessage             `json:"contentItems,omitempty"`
+	Success           *bool                       `json:"success,omitempty"`
+	CommandActions    []CommandAction             `json:"commandActions,omitempty"`
 	Phase             string                      `json:"phase,omitempty"`
 	Kind              string                      `json:"kind,omitempty"`
 	AgentThreadID     string                      `json:"agentThreadId,omitempty"`
@@ -433,7 +399,7 @@ type TextDeltaNotification struct {
 
 type TurnPlanStep struct {
 	Step   string `json:"step"`
-	Status string `json:"status"` // "pending", "inProgress", "completed"
+	Status string `json:"status"`
 }
 
 type TurnPlanUpdatedNotification struct {
@@ -492,8 +458,6 @@ type ServerRequestResolvedNotification struct {
 	RequestID RPCID `json:"requestId"`
 }
 
-// --- Server-Initiated Requests ---
-
 type NetworkApprovalContext struct {
 	Protocol string `json:"protocol"`
 	Host     string `json:"host"`
@@ -546,7 +510,7 @@ type PermissionsRequestApprovalParams struct {
 
 type PermissionsRequestApprovalResponse struct {
 	Permissions PermissionProfile `json:"permissions"`
-	Scope       string            `json:"scope"` // "turn" or "session"
+	Scope       string            `json:"scope"`
 }
 
 type UserInputQuestionOption struct {
@@ -595,9 +559,6 @@ type LegacyApplyPatchApprovalParams struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-// --- Formatting & Error Classification Helpers ---
-
-// FormatCommandApprovalPrompt builds a concise prompt for command execution approval.
 func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext) string {
 	var lines []string
 	if c := strings.TrimSpace(command); c != "" {
@@ -612,7 +573,6 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 	return strings.Join(lines, "\n")
 }
 
-// FormatFileChangeApprovalPrompt builds a concise prompt for file change approval.
 func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchChangeKind) string {
 	paths := make([]string, 0, len(changes))
 	for p := range changes {
@@ -634,7 +594,6 @@ func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchCh
 	return strings.Join(lines, "\n")
 }
 
-// FormatPermissionsApprovalPrompt formats requested filesystem/network permissions.
 func FormatPermissionsApprovalPrompt(perms PermissionProfile) string {
 	var lines []string
 	if perms.FileSystem != nil {
@@ -651,51 +610,26 @@ func FormatPermissionsApprovalPrompt(perms PermissionProfile) string {
 	return strings.Join(lines, "\n")
 }
 
-// FormatMultiFilePatch produces a unified git diff patch for Codex fileChange items.
 func FormatMultiFilePatch(changes []FileUpdateChange) string {
 	var b strings.Builder
 	for _, ch := range changes {
-		oldPath := ch.Path
-		newPath := ch.Path
+		oldPath, newPath := ch.Path, ch.Path
 		if ch.Kind.Type == "update" && ch.Kind.MovePath != "" {
 			newPath = ch.Kind.MovePath
 		}
 		gitHeader := fmt.Sprintf("diff --git %q %q\n", "a/"+oldPath, "b/"+newPath)
 		var section string
-		if ch.Kind.Type == "update" && strings.HasPrefix(ch.Diff, "diff --git ") {
+		switch {
+		case ch.Kind.Type == "update" && strings.HasPrefix(ch.Diff, "diff --git "):
 			section = ch.Diff
-		} else if ch.Kind.Type == "update" && strings.HasPrefix(ch.Diff, "--- ") {
+		case ch.Kind.Type == "update" && strings.HasPrefix(ch.Diff, "--- "):
 			section = gitHeader + ch.Diff
-		} else {
+		default:
 			hunks := ch.Diff
 			if ch.Kind.Type != "update" {
-				lines := strings.Split(ch.Diff, "\n")
-				hasFinalNL := strings.HasSuffix(ch.Diff, "\n")
-				if hasFinalNL && len(lines) > 0 {
-					lines = lines[:len(lines)-1]
-				}
-				added := ch.Kind.Type == "add"
-				rng := fmt.Sprintf("1,%d", len(lines))
-				prefix := "-"
-				hdr := fmt.Sprintf("@@ -%s +0,0 @@\n", rng)
-				if added {
-					prefix = "+"
-					hdr = fmt.Sprintf("@@ -0,0 +%s @@\n", rng)
-				}
-				var hb strings.Builder
-				hb.WriteString(hdr)
-				for _, l := range lines {
-					hb.WriteString(prefix)
-					hb.WriteString(l)
-					hb.WriteByte('\n')
-				}
-				if !hasFinalNL {
-					hb.WriteString("\\ No newline at end of file\n")
-				}
-				hunks = hb.String()
+				hunks = formatSingleSidedHunk(ch.Diff, ch.Kind.Type == "add")
 			}
-			before := fmt.Sprintf("%q", "a/"+oldPath)
-			after := fmt.Sprintf("%q", "b/"+newPath)
+			before, after := fmt.Sprintf("%q", "a/"+oldPath), fmt.Sprintf("%q", "b/"+newPath)
 			if ch.Kind.Type == "add" {
 				before = "/dev/null"
 			}
@@ -712,26 +646,48 @@ func FormatMultiFilePatch(changes []FileUpdateChange) string {
 	return b.String()
 }
 
-// FailureClassification represents a normalized provider failure derived from Codex errors.
+func formatSingleSidedHunk(diff string, added bool) string {
+	lines := strings.Split(diff, "\n")
+	hasFinalNL := strings.HasSuffix(diff, "\n")
+	if hasFinalNL && len(lines) > 0 {
+		lines = lines[:len(lines)-1]
+	}
+	rng := fmt.Sprintf("1,%d", len(lines))
+	prefix, hdr := "-", fmt.Sprintf("@@ -%s +0,0 @@\n", rng)
+	if added {
+		prefix, hdr = "+", fmt.Sprintf("@@ -0,0 +%s @@\n", rng)
+	}
+	var hb strings.Builder
+	hb.WriteString(hdr)
+	for _, l := range lines {
+		hb.WriteString(prefix)
+		hb.WriteString(l)
+		hb.WriteByte('\n')
+	}
+	if !hasFinalNL {
+		hb.WriteString("\\ No newline at end of file\n")
+	}
+	return hb.String()
+}
+
 type FailureClassification struct {
-	Class     string // "usage_limit", "transport_error", "provider_error"
+	Class     string
 	Code      string
 	Message   string
 	Retryable bool
 	ResetAt   *time.Time
 }
 
-// ParseCodexErrorInfo extracts the discriminator code and optional HTTP status code from codexErrorInfo.
 func ParseCodexErrorInfo(raw json.RawMessage) (code string, httpStatus int) {
 	if len(raw) == 0 {
 		return "", 0
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
+	if json.Unmarshal(raw, &s) == nil {
 		return s, 0
 	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if json.Unmarshal(raw, &obj) != nil {
 		return "", 0
 	}
 	for k, v := range obj {
@@ -739,7 +695,7 @@ func ParseCodexErrorInfo(raw json.RawMessage) (code string, httpStatus int) {
 		var detail struct {
 			HTTPStatusCode *int `json:"httpStatusCode"`
 		}
-		if err := json.Unmarshal(v, &detail); err == nil && detail.HTTPStatusCode != nil {
+		if json.Unmarshal(v, &detail) == nil && detail.HTTPStatusCode != nil {
 			httpStatus = *detail.HTTPStatusCode
 		}
 		break
@@ -747,7 +703,6 @@ func ParseCodexErrorInfo(raw json.RawMessage) (code string, httpStatus int) {
 	return code, httpStatus
 }
 
-// MergeRateLimits merges a partial rate-limit notification into the previous snapshot.
 func MergeRateLimits(prev *RateLimitSnapshot, upd RateLimitSnapshot) *RateLimitSnapshot {
 	if upd.LimitID != "" && upd.LimitID != "codex" {
 		return prev
@@ -775,7 +730,6 @@ func MergeRateLimits(prev *RateLimitSnapshot, upd RateLimitSnapshot) *RateLimitS
 	return &merged
 }
 
-// UsageLimitResetAt computes the latest reset time among exhausted (>=100%) rate-limit windows.
 func UsageLimitResetAt(snap *RateLimitSnapshot) *time.Time {
 	if snap == nil {
 		return nil
@@ -802,8 +756,6 @@ var shortMonths = map[string]time.Month{
 	"Oct": time.October, "Nov": time.November, "Dec": time.December,
 }
 
-// ParseCodexResetText parses Codex's prose reset timestamps such as
-// "Try again at 3:37 PM." or "try again at Nov 11th, 2026 3:37 PM.".
 func ParseCodexResetText(message string, failedAt time.Time, loc *time.Location) *time.Time {
 	m := codexResetTextRe.FindStringSubmatch(message)
 	if len(m) == 0 {
@@ -843,13 +795,18 @@ func ParseCodexResetText(message string, failedAt time.Time, loc *time.Location)
 	return &reset
 }
 
-// ClassifyTurnError maps a Codex TurnErrorPayload into a normalized FailureClassification.
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
 func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *RateLimitSnapshot) FailureClassification {
 	if errPayload == nil {
-		return FailureClassification{
-			Class:   "provider_error",
-			Message: "Codex turn failed.",
-		}
+		return FailureClassification{Class: "provider_error", Message: "Codex turn failed."}
 	}
 	code, httpStatus := ParseCodexErrorInfo(errPayload.CodexErrorInfo)
 	msg := strings.TrimSpace(errPayload.AdditionalDetails)
@@ -861,32 +818,26 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 	}
 
 	lower := strings.ToLower(msg + " " + errPayload.Message)
-	isAuthError := httpStatus == 401 ||
-		code == "unauthorized" ||
-		strings.Contains(lower, "unauthorized") ||
-		strings.Contains(lower, "invalid_api_key") ||
-		strings.Contains(lower, "invalid api key") ||
-		strings.Contains(lower, "not logged in") ||
-		strings.Contains(lower, "please sign in") ||
-		strings.Contains(lower, "codex login")
-	isUsageLimit := code == "usageLimitExceeded" ||
-		code == "rateLimitExceeded" ||
-		httpStatus == 429 ||
-		strings.Contains(lower, "usage limit") ||
-		strings.Contains(lower, "rate limit") ||
-		strings.Contains(lower, "subscription sharing usage limit") ||
-		strings.Contains(lower, "subscription_sharing_usage_limit_exceeded") ||
-		strings.Contains(lower, "subscription_sharing_workplace_individual_usage_limit_exceeded")
+	isAuthError := httpStatus == 401 || code == "unauthorized" ||
+		containsAny(lower, "unauthorized", "invalid_api_key", "invalid api key", "not logged in", "please sign in", "codex login")
+	isUsageLimit := httpStatus == 429 || code == "usageLimitExceeded" || code == "rateLimitExceeded" ||
+		containsAny(lower,
+			"usage limit", "rate limit",
+			"subscription sharing usage limit",
+			"subscription_sharing_usage_limit_exceeded",
+			"subscription_sharing_workplace_individual_usage_limit_exceeded",
+		)
 
 	class := string(domain.FailureClassProviderError)
-	if isAuthError {
+	switch {
+	case isAuthError:
 		class = string(domain.FailureClassPermissionError)
-		if !strings.Contains(lower, "codex login") && !strings.Contains(lower, "openai_api_key") {
-			msg = msg + " (run `codex login` or check OPENAI_API_KEY)"
+		if !containsAny(lower, "codex login", "openai_api_key") {
+			msg += " (run `codex login` or check OPENAI_API_KEY)"
 		}
-	} else if isUsageLimit {
+	case isUsageLimit:
 		class = string(domain.FailureClassUsageLimit)
-	} else if (code == "responseStreamDisconnected" || code == "responseStreamConnectionFailed" || code == "httpConnectionFailed") && httpStatus == 0 {
+	case httpStatus == 0 && (code == "responseStreamDisconnected" || code == "responseStreamConnectionFailed" || code == "httpConnectionFailed"):
 		class = string(domain.FailureClassTransportError)
 	}
 

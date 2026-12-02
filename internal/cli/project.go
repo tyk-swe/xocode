@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -34,37 +35,25 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 		Short: "Register a local repository or folder as a xocode project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			proj, created, err := a.EnsureProject(ctx, args[0])
-			if err = errors.Join(err, st.drain(ctx, a)); err != nil {
-				return err
-			}
-			if strings.TrimSpace(title) != "" && proj.Title != strings.TrimSpace(title) {
-				proj.Title = strings.TrimSpace(title)
-				if err := a.Store().Projects().Upsert(ctx, proj); err != nil {
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				proj, created, err := a.EnsureProject(ctx, args[0])
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
 				}
-			}
+				if trimmed := strings.TrimSpace(title); trimmed != "" && proj.Title != trimmed {
+					proj.Title = trimmed
+					if err := a.Store().Projects().Upsert(ctx, proj); err != nil {
+						return err
+					}
+				}
 
-			if st.asJSON {
-				return st.writeJSON(cmd, map[string]any{
-					"project": proj,
-					"created": created,
-				})
-			}
-
-			action := "Added"
-			if !created {
-				action = "Existing"
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s project %s (%s) at %s\n", action, proj.Title, proj.ID, proj.WorkspaceRoot)
-			return nil
+				action := "Added"
+				if !created {
+					action = "Existing"
+				}
+				return st.writeResult(cmd, map[string]any{"project": proj, "created": created},
+					"%s project %s (%s) at %s\n", action, proj.Title, proj.ID, proj.WorkspaceRoot)
+			})
 		},
 	}
 
@@ -78,34 +67,18 @@ func newProjectListCmd(st *rootState) *cobra.Command {
 		Short: "List registered xocode projects",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			projects, err := a.Engine().ListProjects(ctx)
-			if err != nil {
-				return err
-			}
-			if projects == nil {
-				projects = []domain.Project{}
-			}
-			if st.asJSON {
-				return st.writeJSON(cmd, projects)
-			}
-			if len(projects) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No projects registered. Run `xocode project add <path>` to add one.")
-				return nil
-			}
-
-			tw := newTabWriter(cmd.OutOrStdout())
-			fmt.Fprintln(tw, "ID\tTITLE\tWORKSPACE")
-			for _, p := range projects {
-				fmt.Fprintf(tw, "%s\t%s\t%s\n", p.ID, p.Title, p.WorkspaceRoot)
-			}
-			return tw.Flush()
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				projects, err := a.Engine().ListProjects(ctx)
+				if err != nil {
+					return err
+				}
+				return writeList(st, cmd, projects,
+					"No projects registered. Run `xocode project add <path>` to add one.",
+					"ID\tTITLE\tWORKSPACE",
+					func(w io.Writer, p domain.Project) {
+						fmt.Fprintf(w, "%s\t%s\t%s\n", p.ID, p.Title, p.WorkspaceRoot)
+					})
+			})
 		},
 	}
 }
@@ -117,39 +90,17 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 		Short:   "Unregister a project by ID, path, or title",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			proj, err := a.ResolveProject(ctx, args[0])
-			if err != nil {
-				// Also try raw cleaned abs path in case the directory was already deleted on disk.
-				if abs, aerr := filepath.Abs(args[0]); aerr == nil {
-					if found, ok, ferr := a.Store().Projects().FindActiveByWorkspaceRoot(ctx, filepath.Clean(abs)); ferr == nil && ok {
-						proj = found
-						err = nil
-					}
-				}
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				proj, err := a.ResolveProject(ctx, args[0])
 				if err != nil {
 					return err
 				}
-			}
-
-			removeErr := a.Engine().RemoveProject(ctx, proj.ID)
-			if err := errors.Join(removeErr, st.drain(ctx, a)); err != nil {
-				return err
-			}
-			if st.asJSON {
-				return st.writeJSON(cmd, map[string]any{
-					"removed": true,
-					"project": proj,
-				})
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Removed project %s (%s)\n", proj.Title, proj.ID)
-			return nil
+				if err := errors.Join(a.Engine().RemoveProject(ctx, proj.ID), a.Drain(ctx)); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{"removed": true, "project": proj},
+					"Removed project %s (%s)\n", proj.Title, proj.ID)
+			})
 		},
 	}
 }

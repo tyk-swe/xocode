@@ -2,21 +2,17 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// ProjectStore persists local workspace projects.
 type ProjectStore struct {
 	exec dbExecutor
 }
 
-// Upsert inserts or updates a Project row.
 func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
 	if p.ID == "" {
 		return fmt.Errorf("project store upsert: empty project id")
@@ -55,7 +51,6 @@ func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
 	return nil
 }
 
-// Get loads a project by ID.
 func (s *ProjectStore) Get(
 	ctx context.Context,
 	id domain.ProjectID,
@@ -65,84 +60,33 @@ func (s *ProjectStore) Get(
 	if !includeDeleted {
 		query += " AND deleted_at IS NULL"
 	}
-	var raw string
-	err := s.exec.QueryRowContext(ctx, query, string(id)).Scan(&raw)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Project{}, false, nil
-		}
-		return domain.Project{}, false, fmt.Errorf("project store get (%s): %w", id, err)
-	}
-	var p domain.Project
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return domain.Project{}, false, fmt.Errorf("project store unmarshal (%s): %w", id, err)
-	}
-	return p, true, nil
+	return queryOne(ctx, s.exec, fmt.Sprintf("project store get (%s)", id), scanJSON[domain.Project](nil), query, string(id))
 }
 
-// FindActiveByWorkspaceRoot finds a non-deleted project matching workspaceRoot exactly.
 func (s *ProjectStore) FindActiveByWorkspaceRoot(
 	ctx context.Context,
 	workspaceRoot string,
 ) (domain.Project, bool, error) {
-	var raw string
-	err := s.exec.QueryRowContext(
-		ctx,
+	return queryOne(
+		ctx, s.exec, "project store find by root", scanJSON[domain.Project](nil),
 		"SELECT payload_json FROM projects WHERE workspace_root = ? AND deleted_at IS NULL LIMIT 1",
 		workspaceRoot,
-	).Scan(&raw)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Project{}, false, nil
-		}
-		return domain.Project{}, false, fmt.Errorf("project store find by root: %w", err)
-	}
-	var p domain.Project
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return domain.Project{}, false, fmt.Errorf("project store unmarshal: %w", err)
-	}
-	return p, true, nil
+	)
 }
 
-// List returns projects ordered by created_at ASC.
 func (s *ProjectStore) List(ctx context.Context, includeDeleted bool) ([]domain.Project, error) {
-	query := "SELECT payload_json FROM projects"
+	var where []string
 	if !includeDeleted {
-		query += " WHERE deleted_at IS NULL"
+		where = append(where, "deleted_at IS NULL")
 	}
-	query += " ORDER BY created_at ASC, project_id ASC"
-	rows, err := s.exec.QueryContext(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("project store list: %w", err)
-	}
-	defer rows.Close()
-
-	var out []domain.Project
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("project store scan: %w", err)
-		}
-		var p domain.Project
-		if err := json.Unmarshal([]byte(raw), &p); err != nil {
-			return nil, fmt.Errorf("project store unmarshal: %w", err)
-		}
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("project store iterate: %w", err)
-	}
-	return out, nil
+	query, args := buildSelect("SELECT payload_json FROM projects", where, "created_at ASC, project_id ASC", 0, nil)
+	return queryRows(ctx, s.exec, "project store list", scanJSON[domain.Project](nil), query, args...)
 }
 
-// SoftDelete marks a project as deleted.
 func (s *ProjectStore) SoftDelete(ctx context.Context, id domain.ProjectID, deletedAt time.Time) error {
 	p, ok, err := s.Get(ctx, id, true)
-	if err != nil {
+	if err != nil || !ok {
 		return err
-	}
-	if !ok {
-		return nil
 	}
 	ts := deletedAt.UTC()
 	p.DeletedAt = &ts

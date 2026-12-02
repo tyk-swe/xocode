@@ -10,22 +10,27 @@ func NormalizeModelSlug(model string) string {
 	return trimmed
 }
 
+func CloneOptionDescriptors(in []ModelOptionDescriptor) []ModelOptionDescriptor {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ModelOptionDescriptor, len(in))
+	for i, opt := range in {
+		optCopy := opt
+		if len(opt.Choices) > 0 {
+			optCopy.Choices = append([]ModelOptionChoice(nil), opt.Choices...)
+		}
+		out[i] = optCopy
+	}
+	return out
+}
+
 func CloneModelInfo(m ModelInfo) ModelInfo {
 	out := m
 	if len(m.Aliases) > 0 {
 		out.Aliases = append([]string(nil), m.Aliases...)
 	}
-	if len(m.Options) > 0 {
-		opts := make([]ModelOptionDescriptor, len(m.Options))
-		for i, opt := range m.Options {
-			optCopy := opt
-			if len(opt.Choices) > 0 {
-				optCopy.Choices = append([]ModelOptionChoice(nil), opt.Choices...)
-			}
-			opts[i] = optCopy
-		}
-		out.Options = opts
-	}
+	out.Options = CloneOptionDescriptors(m.Options)
 	return out
 }
 
@@ -124,4 +129,26 @@ func ResolveDefaultModel(models []ModelInfo, configuredDefault string) string {
 		return models[0].ID
 	}
 	return ""
+}
+
+func FallbackCatalog(curated []ModelInfo, configured []string, configuredDefault string) ModelCatalog {
+	models := MergeModelCatalog(nil, curated, configured)
+	return ModelCatalog{
+		Models:       models,
+		DefaultModel: ResolveDefaultModel(models, configuredDefault),
+		Source:       "fallback",
+	}
+}
+
+func LiveCatalog(discovered []ModelInfo, configured []string, configuredDefault, liveDefault string) ModelCatalog {
+	merged := MergeModelCatalog(discovered, nil, configured)
+	defModel := NormalizeModelSlug(configuredDefault)
+	if defModel == "" {
+		defModel = ResolveDefaultModel(merged, liveDefault)
+	}
+	return ModelCatalog{
+		Models:       merged,
+		DefaultModel: defModel,
+		Source:       "live",
+	}
 }

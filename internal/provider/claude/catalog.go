@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,17 +36,11 @@ func buildClaudeEffortOption(levels []string, defaultLevel string) provider.Mode
 		}
 		label := claudeEffortLabels[id]
 		if label == "" {
-			label = strings.ToUpper(id[:1]) + id[1:]
+			label = provider.CapitalizeID(id)
 		}
 		isDef := id == defaultLevel
-		if isDef {
-			hasDefault = true
-		}
-		choices = append(choices, provider.ModelOptionChoice{
-			ID:        id,
-			Label:     label,
-			IsDefault: isDef,
-		})
+		hasDefault = hasDefault || isDef
+		choices = append(choices, provider.ModelOptionChoice{ID: id, Label: label, IsDefault: isDef})
 	}
 	if !hasDefault && len(choices) > 0 {
 		choices[0].IsDefault = true
@@ -61,32 +55,15 @@ func buildClaudeEffortOption(levels []string, defaultLevel string) provider.Mode
 }
 
 func claudeFastModeOption() provider.ModelOptionDescriptor {
-	return provider.ModelOptionDescriptor{
-		ID:          "fastMode",
-		Label:       "Fast Mode",
-		Kind:        provider.ModelOptionBoolean,
-		Role:        "speed",
-		DefaultBool: false,
-	}
+	return provider.ModelOptionDescriptor{ID: "fastMode", Label: "Fast Mode", Kind: provider.ModelOptionBoolean, Role: "speed"}
 }
 
 func claudeUltracodeOption() provider.ModelOptionDescriptor {
-	return provider.ModelOptionDescriptor{
-		ID:          "ultracode",
-		Label:       "Ultracode",
-		Kind:        provider.ModelOptionBoolean,
-		DefaultBool: false,
-	}
+	return provider.ModelOptionDescriptor{ID: "ultracode", Label: "Ultracode", Kind: provider.ModelOptionBoolean}
 }
 
 func claudeThinkingOption() provider.ModelOptionDescriptor {
-	return provider.ModelOptionDescriptor{
-		ID:          "thinking",
-		Label:       "Extended Thinking",
-		Kind:        provider.ModelOptionBoolean,
-		Role:        "reasoning",
-		DefaultBool: true,
-	}
+	return provider.ModelOptionDescriptor{ID: "thinking", Label: "Extended Thinking", Kind: provider.ModelOptionBoolean, Role: "reasoning", DefaultBool: true}
 }
 
 // CuratedModels returns the static Claude fallback catalog.
@@ -94,103 +71,32 @@ func claudeThinkingOption() provider.ModelOptionDescriptor {
 func CuratedModels() []provider.ModelInfo {
 	fullEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultrathink"}
 	legacySonnetEfforts := []string{"low", "medium", "high", "max", "ultrathink"}
+	fullOpts := func(def string) []provider.ModelOptionDescriptor {
+		return []provider.ModelOptionDescriptor{buildClaudeEffortOption(fullEfforts, def), claudeFastModeOption(), claudeUltracodeOption()}
+	}
+	entry := func(id, name, desc string, aliases []string, ctxWin int, isDef, isLegacy bool, opts []provider.ModelOptionDescriptor) provider.ModelInfo {
+		return provider.ModelInfo{
+			ID:                id,
+			DisplayName:       name,
+			Description:       desc,
+			Aliases:           aliases,
+			ContextWindow:     ctxWin,
+			IsDefault:         isDef,
+			IsLegacy:          isLegacy,
+			SupportsReasoning: true,
+			SupportsPlanMode:  true,
+			Options:           opts,
+		}
+	}
 
 	return []provider.ModelInfo{
-		{
-			ID:                "claude-opus-5-5",
-			DisplayName:       "Claude Opus 5.5",
-			Description:       "Most capable model for complex coding and reasoning",
-			Aliases:           []string{"opus", "opus-5.5", "claude-opus-5.5"},
-			ContextWindow:     1000000,
-			IsDefault:         true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(fullEfforts, "medium"),
-				claudeFastModeOption(),
-				claudeUltracodeOption(),
-			},
-		},
-		{
-			ID:                "claude-sonnet-5-5",
-			DisplayName:       "Claude Sonnet 5.5",
-			Description:       "Balanced speed and intelligence for everyday coding",
-			Aliases:           []string{"sonnet", "sonnet-5.5", "claude-sonnet-5.5"},
-			ContextWindow:     1000000,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(fullEfforts, "high"),
-				claudeFastModeOption(),
-				claudeUltracodeOption(),
-			},
-		},
-		{
-			ID:                "claude-fable-5-2",
-			DisplayName:       "Claude Fable 5.2",
-			Description:       "Frontier model for architecture and deep synthesis",
-			Aliases:           []string{"fable", "fable-5.2", "claude-fable-5.2"},
-			ContextWindow:     1000000,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(fullEfforts, "high"),
-				claudeFastModeOption(),
-				claudeUltracodeOption(),
-			},
-		},
-		{
-			ID:                "claude-haiku-5-5",
-			DisplayName:       "Claude Haiku 5.5",
-			Description:       "Fastest lightweight model for quick tasks",
-			Aliases:           []string{"haiku", "haiku-5.5", "claude-haiku-5.5"},
-			ContextWindow:     1000000,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(fullEfforts, "medium"),
-				claudeFastModeOption(),
-				claudeUltracodeOption(),
-			},
-		},
-		{
-			ID:                "claude-opus-4-8",
-			DisplayName:       "Claude Opus 4.8",
-			Description:       "Legacy Opus model",
-			ContextWindow:     1000000,
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(fullEfforts, "medium"),
-				claudeFastModeOption(),
-				claudeUltracodeOption(),
-			},
-		},
-		{
-			ID:                "claude-sonnet-4-6",
-			DisplayName:       "Claude Sonnet 4.6",
-			Description:       "Legacy Sonnet model",
-			ContextWindow:     200000,
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				buildClaudeEffortOption(legacySonnetEfforts, "high"),
-			},
-		},
-		{
-			ID:                "claude-haiku-4-5",
-			DisplayName:       "Claude Haiku 4.5",
-			Description:       "Legacy Haiku model",
-			ContextWindow:     200000,
-			IsLegacy:          true,
-			SupportsReasoning: true,
-			SupportsPlanMode:  true,
-			Options: []provider.ModelOptionDescriptor{
-				claudeThinkingOption(),
-			},
-		},
+		entry("claude-opus-5-5", "Claude Opus 5.5", "Most capable model for complex coding and reasoning", []string{"opus", "opus-5.5", "claude-opus-5.5"}, 1000000, true, false, fullOpts("medium")),
+		entry("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced speed and intelligence for everyday coding", []string{"sonnet", "sonnet-5.5", "claude-sonnet-5.5"}, 1000000, false, false, fullOpts("high")),
+		entry("claude-fable-5-2", "Claude Fable 5.2", "Frontier model for architecture and deep synthesis", []string{"fable", "fable-5.2", "claude-fable-5.2"}, 1000000, false, false, fullOpts("high")),
+		entry("claude-haiku-5-5", "Claude Haiku 5.5", "Fastest lightweight model for quick tasks", []string{"haiku", "haiku-5.5", "claude-haiku-5.5"}, 1000000, false, false, fullOpts("medium")),
+		entry("claude-opus-4-8", "Claude Opus 4.8", "Legacy Opus model", nil, 1000000, false, true, fullOpts("medium")),
+		entry("claude-sonnet-4-6", "Claude Sonnet 4.6", "Legacy Sonnet model", nil, 200000, false, true, []provider.ModelOptionDescriptor{buildClaudeEffortOption(legacySonnetEfforts, "high")}),
+		entry("claude-haiku-4-5", "Claude Haiku 4.5", "Legacy Haiku model", nil, 200000, false, true, []provider.ModelOptionDescriptor{claudeThinkingOption()}),
 	}
 }
 
@@ -235,9 +141,7 @@ func isLegacyClaudeSlug(slug string) bool {
 		return true
 	}
 
-	parts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '-' || r == '.'
-	})
+	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '-' || r == '.' })
 	if len(parts) < 2 {
 		return false
 	}
@@ -256,11 +160,8 @@ func isLegacyClaudeSlug(slug string) bool {
 	if err != nil {
 		return false
 	}
-	if major < 5 {
-		return true
-	}
-	if major > 5 {
-		return false
+	if major != 5 {
+		return major < 5
 	}
 
 	minor := 0
@@ -322,14 +223,7 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 		var options []provider.ModelOptionDescriptor
 		if len(entry.SupportedEffortLevels) > 0 {
 			levels := append([]string(nil), entry.SupportedEffortLevels...)
-			hasUltrathink := false
-			for _, lvl := range levels {
-				if strings.EqualFold(strings.TrimSpace(lvl), "ultrathink") {
-					hasUltrathink = true
-					break
-				}
-			}
-			if !hasUltrathink {
+			if !slices.ContainsFunc(levels, func(lvl string) bool { return strings.EqualFold(strings.TrimSpace(lvl), "ultrathink") }) {
 				levels = append(levels, "ultrathink")
 			}
 			defEffort := "medium"
@@ -350,29 +244,19 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 		if entry.SupportsFastMode {
 			options = append(options, claudeFastModeOption())
 		}
-		if hasCurated {
-			for _, opt := range curatedMeta.Options {
-				if opt.ID == "ultracode" {
-					options = append(options, claudeUltracodeOption())
-					break
-				}
-			}
+		if hasCurated && slices.ContainsFunc(curatedMeta.Options, func(opt provider.ModelOptionDescriptor) bool { return opt.ID == "ultracode" }) {
+			options = append(options, claudeUltracodeOption())
 		}
 		if entry.SupportsThinkingOff && len(entry.SupportedEffortLevels) == 0 {
 			options = append(options, claudeThinkingOption())
 		}
-
-		supportsReasoning := len(entry.SupportedEffortLevels) > 0 ||
-			entry.SupportsAdaptiveThinking ||
-			(entry.SupportsEffort != nil && *entry.SupportsEffort) ||
-			entry.SupportsThinkingOff
 
 		info := provider.ModelInfo{
 			ID:                id,
 			DisplayName:       displayName,
 			Description:       strings.TrimSpace(entry.Description),
 			Aliases:           aliases,
-			SupportsReasoning: supportsReasoning,
+			SupportsReasoning: len(entry.SupportedEffortLevels) > 0 || entry.SupportsAdaptiveThinking || (entry.SupportsEffort != nil && *entry.SupportsEffort) || entry.SupportsThinkingOff,
 			SupportsPlanMode:  true,
 			Options:           options,
 		}
@@ -405,63 +289,26 @@ func parseInitializeModels(raw json.RawMessage) ([]provider.ModelInfo, string, e
 }
 
 func isolatedDiscoveryEnv(baseEnv []string) []string {
-	src := baseEnv
-	if len(src) == 0 {
-		src = os.Environ()
-	}
-	overrides := map[string]string{
+	return provider.MergeEnv(baseEnv, map[string]string{
 		"ENABLE_CLAUDEAI_MCP_SERVERS":       "false",
 		"CLAUDE_CODE_AUTO_CONNECT_IDE":      "0",
 		"CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL": "1",
-	}
-	out := make([]string, 0, len(src)+len(overrides))
-	for _, entry := range src {
-		key, _, hasEq := strings.Cut(entry, "=")
-		if hasEq {
-			if _, overridden := overrides[key]; overridden {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
+	})
 }
 
 func (a *Adapter) fallbackCatalog() provider.ModelCatalog {
-	models := provider.MergeModelCatalog(nil, CuratedModels(), a.cfg.Models)
-	return provider.ModelCatalog{
-		Models:       models,
-		DefaultModel: provider.ResolveDefaultModel(models, a.cfg.DefaultModel),
-		Source:       "fallback",
-	}
+	return provider.FallbackCatalog(CuratedModels(), a.cfg.Models, a.cfg.DefaultModel)
 }
 
 func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
-	discoverCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		discoverCtx, cancel = context.WithTimeout(ctx, discoverDefaultTimeout)
-		defer cancel()
-	}
+	discoverCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
 
 	models, defaultSlug, err := discoverClaudeModelsLive(discoverCtx, a.cfg)
 	if err != nil || len(models) == 0 {
 		return a.fallbackCatalog(), nil
 	}
-
-	merged := provider.MergeModelCatalog(models, nil, a.cfg.Models)
-	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
-	if defModel == "" {
-		defModel = provider.ResolveDefaultModel(merged, defaultSlug)
-	}
-	return provider.ModelCatalog{
-		Models:       merged,
-		DefaultModel: defModel,
-		Source:       "live",
-	}, nil
+	return provider.LiveCatalog(models, a.cfg.Models, a.cfg.DefaultModel, defaultSlug), nil
 }
 
 func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.ModelInfo, string, error) {
@@ -514,8 +361,7 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		close(readDone)
 		return nil, "", fmt.Errorf("marshal claude initialize request: %w", err)
 	}
-	frameBytes = append(frameBytes, '\n')
-	if _, err := stdin.Write(frameBytes); err != nil {
+	if _, err := stdin.Write(append(frameBytes, '\n')); err != nil {
 		close(readDone)
 		return nil, "", fmt.Errorf("write claude initialize request: %w", err)
 	}
@@ -530,19 +376,15 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		reader := bufio.NewReaderSize(stdout, 64*1024)
 		for {
 			line, readErr := provider.ReadBoundedLine(reader, MaxIncomingLineBytes)
-			if len(line) > 0 {
-				trimmed := bytes.TrimSpace(line)
-				if len(trimmed) > 0 {
-					frame, parseErr := ParseFrame(trimmed)
-					if parseErr == nil && frame.ControlResponse != nil && frame.ControlResponse.Response.RequestID == reqID {
-						resp := frame.ControlResponse.Response
-						if resp.Subtype == "error" {
-							resCh <- readResult{err: fmt.Errorf("claude initialize error: %s", resp.Error)}
-							return
-						}
-						resCh <- readResult{payload: resp.Response}
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				if frame, parseErr := ParseFrame(trimmed); parseErr == nil && frame.ControlResponse != nil && frame.ControlResponse.Response.RequestID == reqID {
+					resp := frame.ControlResponse.Response
+					if resp.Subtype == "error" {
+						resCh <- readResult{err: fmt.Errorf("claude initialize error: %s", resp.Error)}
 						return
 					}
+					resCh <- readResult{payload: resp.Response}
+					return
 				}
 			}
 			if readErr != nil {

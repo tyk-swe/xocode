@@ -17,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 type Option func(*cliConfig)
@@ -100,14 +101,120 @@ func (s *rootState) openSender(ctx context.Context, relayable bool) (*app.App, e
 	return a, err
 }
 
+func (s *rootState) withApp(cmd *cobra.Command, open func(context.Context) (*app.App, error), fn func(context.Context, *app.App) error) error {
+	ctx := cmd.Context()
+	a, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	return fn(ctx, a)
+}
+
+func (s *rootState) withReader(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
+	return s.withApp(cmd, s.openReader, fn)
+}
+
+func (s *rootState) withWriter(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
+	return s.withApp(cmd, func(ctx context.Context) (*app.App, error) { return s.openApp(ctx) }, fn)
+}
+
+func (s *rootState) withController(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
+	return s.withApp(cmd, s.openController, fn)
+}
+
 func (s *rootState) writeJSON(cmd *cobra.Command, v any) error {
 	enc := json.NewEncoder(cmd.OutOrStdout())
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
 
+func (s *rootState) writeResult(cmd *cobra.Command, payload any, format string, args ...any) error {
+	if s.asJSON {
+		return s.writeJSON(cmd, payload)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), format, args...)
+	return nil
+}
+
+func providerProbeStatus(enabled, installed, available bool) string {
+	switch {
+	case !enabled:
+		return "disabled"
+	case available:
+		return "available"
+	case installed:
+		return "installed (unavailable)"
+	default:
+		return "missing"
+	}
+}
+
 func newTabWriter(w io.Writer) *tabwriter.Writer {
 	return tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+}
+
+func writeList[T any](
+	st *rootState,
+	cmd *cobra.Command,
+	items []T,
+	emptyMsg string,
+	header string,
+	row func(io.Writer, T),
+) error {
+	if items == nil {
+		items = []T{}
+	}
+	if st.asJSON {
+		return st.writeJSON(cmd, items)
+	}
+	if len(items) == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), emptyMsg)
+		return nil
+	}
+	tw := newTabWriter(cmd.OutOrStdout())
+	fmt.Fprintln(tw, header)
+	for _, item := range items {
+		row(tw, item)
+	}
+	return tw.Flush()
+}
+
+func newBaseCommand(threadID domain.ThreadID, commandType domain.CommandType) domain.BaseCommand {
+	return domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: commandType}
+}
+
+func loadProjection(ctx context.Context, a *app.App, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	proj, found, err := a.Engine().GetThreadProjection(ctx, threadID)
+	if err == nil && !found {
+		err = fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, threadID)
+	}
+	return proj, err
+}
+
+func resolveOptionalProjectID(ctx context.Context, a *app.App, projectFlag string) (domain.ProjectID, error) {
+	if strings.TrimSpace(projectFlag) == "" {
+		return "", nil
+	}
+	p, err := a.ResolveProject(ctx, projectFlag)
+	if err != nil {
+		return "", err
+	}
+	return p.ID, nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
+}
+
+func valueOrDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
 }
 
 func NewRootCommand(opts ...Option) *cobra.Command {
@@ -136,38 +243,27 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 			if st.cfg.tuiRunner == nil {
 				return fmt.Errorf("interactive TUI runner is not configured")
 			}
-
-			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			req := TUIRequest{
-				App:     a,
-				Version: currentBuildInfo().Version,
-			}
-			targetPath := ""
-			if len(args) == 1 {
-				targetPath = args[0]
-			} else if cwd, err := os.Getwd(); err == nil {
-				if isRepo, _ := checkpoint.IsGitRepo(ctx, cwd); isRepo {
-					targetPath = cwd
-				} else if existing, ok, _ := a.Store().Projects().FindActiveByWorkspaceRoot(ctx, filepath.Clean(cwd)); ok {
-					req.InitialProject = existing.ID
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				req := TUIRequest{App: a, Version: currentBuildInfo().Version}
+				targetPath := ""
+				if len(args) == 1 {
+					targetPath = args[0]
+				} else if cwd, err := os.Getwd(); err == nil {
+					if isRepo, _ := checkpoint.IsGitRepo(ctx, cwd); isRepo {
+						targetPath = cwd
+					} else if existing, ok, _ := a.Store().Projects().FindActiveByWorkspaceRoot(ctx, filepath.Clean(cwd)); ok {
+						req.InitialProject = existing.ID
+					}
 				}
-			}
-
-			if targetPath != "" {
-				proj, _, err := a.EnsureProject(ctx, targetPath)
-				if err != nil {
-					return err
+				if targetPath != "" {
+					proj, _, err := a.EnsureProject(ctx, targetPath)
+					if err != nil {
+						return err
+					}
+					req.InitialProject = proj.ID
 				}
-				req.InitialProject = proj.ID
-			}
-
-			return st.cfg.tuiRunner(ctx, req)
+				return st.cfg.tuiRunner(ctx, req)
+			})
 		},
 	}
 

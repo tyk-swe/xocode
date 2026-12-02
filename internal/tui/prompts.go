@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"time"
@@ -215,7 +216,9 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 		}))
 	case dock.Dismissed:
 		m.promptShownAt = m.now()
-		return m, tea.Batch(result.Cmd, m.dismissRuntimeRequestCmd(outcome.ThreadID, outcome.RequestID))
+		return m, tea.Batch(result.Cmd, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+			return b.DismissRuntimeRequest(ctx, outcome.ThreadID, outcome.RequestID)
+		}))
 	case dock.PlanChosen:
 		key, markdown, ok := m.readyPlan()
 		if !ok || key != outcome.Plan {

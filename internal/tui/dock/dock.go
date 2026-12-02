@@ -49,8 +49,7 @@ type PlanChosen struct {
 }
 
 type PlanClosed struct {
-	Plan  string
-	Typed bool
+	Plan string
 }
 
 func (Decided) outcome()    {}
@@ -76,10 +75,7 @@ type Prompt interface {
 }
 
 type target struct {
-	row  int
-	from int
-	to   int
-	id   int
+	row, from, to, id int
 }
 
 type sheet struct {
@@ -94,16 +90,13 @@ func newSheet(palette ui.Palette, accent color.Color, width int) sheet {
 	return sheet{palette: palette, accent: accent, width: width}
 }
 
-func (s sheet) inner() int { return max(s.width-margin-1, 1) }
-
-func (s sheet) bar() string {
-	return lipgloss.NewStyle().Foreground(s.accent).Render("┃") + "  "
-}
+func (s sheet) inner() int  { return max(s.width-margin-1, 1) }
+func (s sheet) bar() string { return ui.Fg(s.accent).Render("┃") + "  " }
 
 func (s sheet) add(rows ...string) sheet {
 	added := make([]string, len(rows))
 	for i, row := range rows {
-		added[i] = s.bar() + ansi.Truncate(row, s.inner(), "…")
+		added[i] = s.bar() + ui.Truncate(row, s.inner())
 	}
 	s.rows = append(slices.Clip(s.rows), added...)
 	return s
@@ -113,7 +106,7 @@ func (s sheet) text(content string, foreground color.Color) sheet {
 	if content == "" {
 		return s
 	}
-	return s.add(wrapped(content, s.inner(), lipgloss.NewStyle().Foreground(foreground))...)
+	return s.add(wrapped(content, s.inner(), ui.Fg(foreground))...)
 }
 
 func (s sheet) clickable(id int, rows ...string) sheet {
@@ -125,20 +118,20 @@ func (s sheet) clickable(id int, rows ...string) sheet {
 
 func (s sheet) footer(rows ...string) sheet {
 	style := lipgloss.NewStyle().Background(s.palette.Element)
+	bar := ui.Fg(s.accent).Background(s.palette.Element).Render("┃")
 	added := make([]string, len(rows))
 	for i, row := range rows {
-		line := "  " + ansi.Truncate(row, s.inner(), "…")
+		line := "  " + ui.Truncate(row, s.inner())
 		padding := strings.Repeat(" ", max(s.width-1-ansi.StringWidth(line), 0))
-		added[i] = lipgloss.NewStyle().Foreground(s.accent).Background(s.palette.Element).Render("┃") +
-			keepBackground(line+padding, style)
+		added[i] = bar + keepBackground(line+padding, style)
 	}
 	s.rows = append(slices.Clip(s.rows), added...)
 	return s
 }
 
 func (s sheet) buttons(labels []string, selected int, hint string) sheet {
-	active := lipgloss.NewStyle().Foreground(s.palette.Screen).Background(s.accent).Bold(true)
-	idle := lipgloss.NewStyle().Foreground(s.palette.Muted).Background(s.palette.Element)
+	active := ui.Fg(s.palette.Screen).Background(s.accent).Bold(true)
+	idle := ui.Fg(s.palette.Muted).Background(s.palette.Element)
 	var rows []string
 	row, column := "", 0
 	for i, label := range labels {
@@ -146,7 +139,7 @@ func (s sheet) buttons(labels []string, selected int, hint string) sheet {
 		if i == selected {
 			style = active
 		}
-		button := style.Render(" " + ansi.Truncate(ui.Sanitize(label), max(s.inner()-2, 1), "…") + " ")
+		button := style.Render(" " + ui.Truncate(ui.Sanitize(label), max(s.inner()-2, 1)) + " ")
 		width := ansi.StringWidth(button)
 		if column > 0 && column+buttonGap+width > s.inner() {
 			rows = append(rows, row)
@@ -166,11 +159,10 @@ func (s sheet) buttons(labels []string, selected int, hint string) sheet {
 }
 
 func (s sheet) targetAt(x, y int) (int, bool) {
-	i := slices.IndexFunc(s.targets, func(t target) bool { return t.row == y && x >= t.from && x < t.to })
-	if i < 0 {
-		return 0, false
+	if i := slices.IndexFunc(s.targets, func(t target) bool { return t.row == y && x >= t.from && x < t.to }); i >= 0 {
+		return s.targets[i].id, true
 	}
-	return s.targets[i].id, true
+	return 0, false
 }
 
 func keepBackground(line string, style lipgloss.Style) string {
@@ -189,8 +181,8 @@ func wrapped(content string, width int, style lipgloss.Style) []string {
 }
 
 func hint(palette ui.Palette, pairs ...string) string {
-	text := lipgloss.NewStyle().Foreground(palette.Text).Background(palette.Element)
-	muted := lipgloss.NewStyle().Foreground(palette.Muted).Background(palette.Element)
+	text := ui.Fg(palette.Text).Background(palette.Element)
+	muted := ui.Fg(palette.Muted).Background(palette.Element)
 	parts := make([]string, 0, len(pairs)/2)
 	for i := 0; i+1 < len(pairs); i += 2 {
 		parts = append(parts, text.Render(pairs[i])+muted.Render(" "+pairs[i+1]))
@@ -203,4 +195,8 @@ func cycle(index, delta, count int) int {
 		return 0
 	}
 	return ((index+delta)%count + count) % count
+}
+
+func handled(p Prompt, cmd tea.Cmd) (Prompt, Result) {
+	return p, Result{Handled: true, Cmd: cmd}
 }

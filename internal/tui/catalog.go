@@ -19,34 +19,15 @@ type permissionModeSpec struct {
 }
 
 var permissionModeSpecs = []permissionModeSpec{
-	{
-		mode:        domain.RuntimeModeApprovalRequired,
-		label:       "Supervised",
-		description: "Ask before commands and file changes",
-	},
-	{
-		mode:        domain.RuntimeModeAutoAcceptEdits,
-		label:       "Auto-accept edits",
-		description: "Approve edits, ask for the rest",
-	},
-	{
-		mode:        domain.RuntimeModeAuto,
-		label:       "Auto",
-		description: "Approve routine actions",
-	},
-	{
-		mode:        domain.RuntimeModeFullAccess,
-		label:       "Full access",
-		description: "Never ask",
-		dangerous:   true,
-	},
+	{mode: domain.RuntimeModeApprovalRequired, label: "Supervised", description: "Ask before commands and file changes"},
+	{mode: domain.RuntimeModeAutoAcceptEdits, label: "Auto-accept edits", description: "Approve edits, ask for the rest"},
+	{mode: domain.RuntimeModeAuto, label: "Auto", description: "Approve routine actions"},
+	{mode: domain.RuntimeModeFullAccess, label: "Full access", description: "Never ask", dangerous: true},
 }
 
 func permissionSpecForMode(mode domain.RuntimeMode) permissionModeSpec {
-	for _, spec := range permissionModeSpecs {
-		if spec.mode == mode {
-			return spec
-		}
+	if i := slices.IndexFunc(permissionModeSpecs, func(s permissionModeSpec) bool { return s.mode == mode }); i >= 0 {
+		return permissionModeSpecs[i]
 	}
 	return permissionModeSpecs[0]
 }
@@ -101,20 +82,19 @@ func resolveCatalogModelMatch(models []provider.ModelInfo, slug string) (provide
 }
 
 func modelMatchesExactly(model provider.ModelInfo, query string) bool {
-	if strings.EqualFold(model.ID, query) || strings.EqualFold(model.DisplayName, query) {
-		return true
-	}
-	return slices.ContainsFunc(model.Aliases, func(alias string) bool { return strings.EqualFold(strings.TrimSpace(alias), query) })
+	return strings.EqualFold(model.ID, query) || strings.EqualFold(model.DisplayName, query) ||
+		slices.ContainsFunc(model.Aliases, func(alias string) bool { return strings.EqualFold(strings.TrimSpace(alias), query) })
 }
 
 func formatContextWindow(tokens int) string {
-	if tokens >= 1_000_000 && tokens%1_000_000 == 0 {
+	switch {
+	case tokens >= 1_000_000 && tokens%1_000_000 == 0:
 		return fmt.Sprintf("%dM", tokens/1_000_000)
-	}
-	if tokens >= 1_000 && tokens%1_000 == 0 {
+	case tokens >= 1_000 && tokens%1_000 == 0:
 		return fmt.Sprintf("%dk", tokens/1_000)
+	default:
+		return formatCompactNumber(tokens)
 	}
-	return formatCompactNumber(tokens)
 }
 
 func isSpeedOption(option provider.ModelOptionDescriptor) bool {
@@ -146,13 +126,12 @@ func traitOptions(model provider.ModelInfo) []provider.ModelOptionDescriptor {
 }
 
 func speedOptions(model provider.ModelInfo) []provider.ModelOptionDescriptor {
-	at := slices.IndexFunc(model.Options, func(option provider.ModelOptionDescriptor) bool {
-		return isSpeedOption(option) && usableOption(option)
-	})
-	if at < 0 {
-		return nil
+	if at := slices.IndexFunc(model.Options, func(o provider.ModelOptionDescriptor) bool {
+		return isSpeedOption(o) && usableOption(o)
+	}); at >= 0 {
+		return []provider.ModelOptionDescriptor{model.Options[at]}
 	}
-	return []provider.ModelOptionDescriptor{model.Options[at]}
+	return nil
 }
 
 type optionChoice struct {
@@ -173,19 +152,16 @@ func optionChoices(option provider.ModelOptionDescriptor) []optionChoice {
 			{value: true, label: on, isDefault: option.DefaultBool},
 		}
 	}
-	choices := make([]optionChoice, 0, len(option.Choices))
-	for _, choice := range option.Choices {
-		label := cmp.Or(strings.TrimSpace(choice.Label), choice.ID)
-		if isSpeedOption(option) {
-			label = formatSpeedChoiceLabel(choice)
+	choices := make([]optionChoice, len(option.Choices))
+	for i, choice := range option.Choices {
+		choices[i] = optionChoice{
+			value:       choice.ID,
+			label:       cmp.Or(strings.TrimSpace(choice.Label), choice.ID),
+			description: choice.Description,
+			isDefault:   choice.IsDefault,
 		}
-		choices = append(choices, optionChoice{value: choice.ID, label: label, description: choice.Description, isDefault: choice.IsDefault})
 	}
 	return choices
-}
-
-func formatSpeedChoiceLabel(choice provider.ModelOptionChoice) string {
-	return cmp.Or(strings.TrimSpace(choice.Label), choice.ID)
 }
 
 func modelOptions(model provider.ModelInfo, preferred map[string]any) map[string]any {
@@ -194,8 +170,10 @@ func modelOptions(model provider.ModelInfo, preferred map[string]any) map[string
 		switch {
 		case option.Kind == provider.ModelOptionSelect && len(option.Choices) > 0:
 			options[option.ID] = defaultChoiceID(option.Choices)
-			if wanted, ok := lookupOptionString(preferred, option); ok && hasChoice(option.Choices, wanted) {
-				options[option.ID] = canonicalChoiceID(option.Choices, wanted)
+			if wanted, ok := lookupOptionString(preferred, option); ok {
+				if canonical, found := findChoice(option.Choices, wanted); found {
+					options[option.ID] = canonical
+				}
 			}
 		case option.Kind == provider.ModelOptionBoolean:
 			options[option.ID] = option.DefaultBool
@@ -226,10 +204,8 @@ func withOption(options map[string]any, option provider.ModelOptionDescriptor, v
 }
 
 func defaultChoiceID(choices []provider.ModelOptionChoice) string {
-	for _, choice := range choices {
-		if choice.IsDefault {
-			return choice.ID
-		}
+	if i := slices.IndexFunc(choices, func(c provider.ModelOptionChoice) bool { return c.IsDefault }); i >= 0 {
+		return choices[i].ID
 	}
 	if len(choices) > 0 {
 		return choices[0].ID
@@ -237,17 +213,11 @@ func defaultChoiceID(choices []provider.ModelOptionChoice) string {
 	return ""
 }
 
-func hasChoice(choices []provider.ModelOptionChoice, id string) bool {
-	return slices.ContainsFunc(choices, func(choice provider.ModelOptionChoice) bool { return strings.EqualFold(choice.ID, id) })
-}
-
-func canonicalChoiceID(choices []provider.ModelOptionChoice, id string) string {
-	for _, choice := range choices {
-		if strings.EqualFold(choice.ID, id) {
-			return choice.ID
-		}
+func findChoice(choices []provider.ModelOptionChoice, id string) (string, bool) {
+	if i := slices.IndexFunc(choices, func(c provider.ModelOptionChoice) bool { return strings.EqualFold(c.ID, id) }); i >= 0 {
+		return choices[i].ID, true
 	}
-	return id
+	return "", false
 }
 
 func lookupOptionString(options map[string]any, option provider.ModelOptionDescriptor) (string, bool) {
@@ -270,14 +240,15 @@ func lookupOptionString(options map[string]any, option provider.ModelOptionDescr
 		return "", false
 	}
 	fast, ok := options["fastMode"].(bool)
-	switch {
-	case !ok:
+	if !ok {
 		return "", false
-	case !fast:
-		return "default", hasChoice(option.Choices, "default")
+	}
+	if !fast {
+		_, found := findChoice(option.Choices, "default")
+		return "default", found
 	}
 	for _, candidate := range []string{"priority", "fast"} {
-		if hasChoice(option.Choices, candidate) {
+		if _, found := findChoice(option.Choices, candidate); found {
 			return candidate, true
 		}
 	}
@@ -292,27 +263,25 @@ func cloneOptionMap(options map[string]any) map[string]any {
 }
 
 func extractEffortFromOptions(opts map[string]any) string {
-	if len(opts) == 0 {
-		return ""
-	}
 	for _, k := range []string{"effort", "reasoningEffort"} {
-		if v, ok := opts[k].(string); ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+		if v, ok := opts[k].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
 		}
 	}
 	return ""
 }
 
 func isFastModeEnabled(opts map[string]any) bool {
-	if len(opts) == 0 {
-		return false
-	}
 	if b, ok := opts["fastMode"].(bool); ok && b {
 		return true
 	}
 	if s, ok := opts["serviceTier"].(string); ok {
-		low := strings.ToLower(strings.TrimSpace(s))
-		return low == "fast" || low == "priority" || low == "ultrafast"
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "fast", "priority", "ultrafast":
+			return true
+		}
 	}
 	return false
 }

@@ -2,14 +2,16 @@ package workflow
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -20,7 +22,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// StepType identifies the execution kind of a declarative workflow step.
 type StepType string
 
 const (
@@ -29,7 +30,6 @@ const (
 	StepTypeAsk   StepType = StepType(domain.WorkflowStepAsk)
 )
 
-// InputType declares the expected scalar type of a workflow input parameter.
 type InputType string
 
 const (
@@ -39,7 +39,6 @@ const (
 	InputTypeBool   InputType = "bool"
 )
 
-// Definition represents a declarative YAML workflow pipeline.
 type Definition struct {
 	Name        string               `yaml:"name" json:"name"`
 	Version     int                  `yaml:"version,omitempty" json:"version,omitempty"`
@@ -49,12 +48,10 @@ type Definition struct {
 	Inputs      map[string]InputSpec `yaml:"inputs,omitempty" json:"inputs,omitempty"`
 	Steps       []StepSpec           `yaml:"steps" json:"steps"`
 
-	// Metadata populated by the loader (excluded from YAML).
 	SourcePath string `yaml:"-" json:"sourcePath,omitempty"`
 	RawYAML    string `yaml:"-" json:"-"`
 }
 
-// InputSpec describes one typed workflow input with optional default and required flag.
 type InputSpec struct {
 	Type        InputType `yaml:"type,omitempty" json:"type,omitempty"`
 	Description string    `yaml:"description,omitempty" json:"description,omitempty"`
@@ -62,7 +59,6 @@ type InputSpec struct {
 	Default     any       `yaml:"default,omitempty" json:"default,omitempty"`
 }
 
-// StepSpec describes one ordered step in a workflow Definition.
 type StepSpec struct {
 	ID          string   `yaml:"id" json:"id"`
 	Name        string   `yaml:"name,omitempty" json:"name,omitempty"`
@@ -71,14 +67,12 @@ type StepSpec struct {
 	When        string   `yaml:"when,omitempty" json:"when,omitempty"`
 	Retries     int      `yaml:"retries,omitempty" json:"retries,omitempty"`
 
-	// Shell step configuration.
 	Cmd     string            `yaml:"cmd,omitempty" json:"cmd,omitempty"`
 	Command string            `yaml:"command,omitempty" json:"command,omitempty"`
 	Cwd     string            `yaml:"cwd,omitempty" json:"cwd,omitempty"`
 	Env     map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	Timeout string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 
-	// Agent step configuration.
 	Prompt          string                    `yaml:"prompt,omitempty" json:"prompt,omitempty"`
 	Provider        domain.ProviderInstanceID `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Model           string                    `yaml:"model,omitempty" json:"model,omitempty"`
@@ -86,30 +80,14 @@ type StepSpec struct {
 	InteractionMode domain.InteractionMode    `yaml:"interaction_mode,omitempty" json:"interactionMode,omitempty"`
 	Worktree        bool                      `yaml:"worktree,omitempty" json:"worktree,omitempty"`
 
-	// Ask step configuration.
 	Title    string            `yaml:"title,omitempty" json:"title,omitempty"`
 	Choices  []AskChoiceSpec   `yaml:"choices,omitempty" json:"choices,omitempty"`
 	OnChoice map[string]string `yaml:"on_choice,omitempty" json:"onChoice,omitempty"`
 }
 
-// EffectiveCmd returns the shell command configured on the step.
-func (s StepSpec) EffectiveCmd() string {
-	if s.Cmd != "" {
-		return s.Cmd
-	}
-	return s.Command
-}
+func (s StepSpec) EffectiveCmd() string { return cmp.Or(s.Cmd, s.Command) }
+func (s StepSpec) DisplayName() string  { return cmp.Or(s.Name, s.ID) }
 
-// DisplayName returns the step's human-friendly name, falling back to ID.
-func (s StepSpec) DisplayName() string {
-	if s.Name != "" {
-		return s.Name
-	}
-	return s.ID
-}
-
-// AskChoiceSpec describes one selectable choice in an `ask` workflow step.
-// It supports both YAML scalars ("approve") and structured objects ({value, label, description, require_reason}).
 type AskChoiceSpec struct {
 	Value         string `yaml:"value" json:"value"`
 	Label         string `yaml:"label,omitempty" json:"label,omitempty"`
@@ -117,15 +95,13 @@ type AskChoiceSpec struct {
 	RequireReason bool   `yaml:"require_reason,omitempty" json:"requireReason,omitempty"`
 }
 
-// UnmarshalYAML accepts either a plain string or a structured mapping.
 func (c *AskChoiceSpec) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind == yaml.ScalarNode {
 		var s string
 		if err := node.Decode(&s); err != nil {
 			return err
 		}
-		c.Value = s
-		c.Label = s
+		c.Value, c.Label = s, s
 		return nil
 	}
 	type rawChoice AskChoiceSpec
@@ -134,20 +110,14 @@ func (c *AskChoiceSpec) UnmarshalYAML(node *yaml.Node) error {
 		return err
 	}
 	*c = AskChoiceSpec(raw)
-	if c.Label == "" {
-		c.Label = c.Value
-	}
+	c.Label = cmp.Or(c.Label, c.Value)
 	return nil
 }
 
 func (c AskChoiceSpec) ToDomainOption() domain.WorkflowAskOption {
-	label := c.Label
-	if label == "" {
-		label = c.Value
-	}
 	return domain.WorkflowAskOption{
 		Value:         c.Value,
-		Label:         label,
+		Label:         cmp.Or(c.Label, c.Value),
 		Description:   c.Description,
 		RequireReason: c.RequireReason,
 	}
@@ -155,30 +125,29 @@ func (c AskChoiceSpec) ToDomainOption() domain.WorkflowAskOption {
 
 var validStepIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
-// Parse decodes and validates a YAML workflow definition.
 func Parse(data []byte, sourcePath string) (Definition, error) {
 	var def Definition
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&def); err != nil {
-		if sourcePath != "" {
-			return Definition{}, fmt.Errorf("parse workflow %s: %w", sourcePath, err)
-		}
-		return Definition{}, fmt.Errorf("parse workflow: %w", err)
+		return Definition{}, wrapSourceErr("parse workflow", sourcePath, err)
 	}
 	def.SourcePath = sourcePath
 	def.RawYAML = string(data)
 	normalizeDefinition(&def)
 	if err := Validate(def); err != nil {
-		if sourcePath != "" {
-			return Definition{}, fmt.Errorf("validate workflow %s: %w", sourcePath, err)
-		}
-		return Definition{}, fmt.Errorf("validate workflow: %w", err)
+		return Definition{}, wrapSourceErr("validate workflow", sourcePath, err)
 	}
 	return def, nil
 }
 
-// LoadFile reads, parses, and validates a single workflow YAML file from disk.
+func wrapSourceErr(op, sourcePath string, err error) error {
+	if sourcePath != "" {
+		return fmt.Errorf("%s %s: %w", op, sourcePath, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
 func LoadFile(path string) (Definition, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -202,145 +171,135 @@ func normalizeDefinition(def *Definition) {
 			def.Steps[i].ID = def.Steps[i].Name
 		}
 		for j := range def.Steps[i].Choices {
-			if def.Steps[i].Choices[j].Label == "" {
-				def.Steps[i].Choices[j].Label = def.Steps[i].Choices[j].Value
-			}
+			def.Steps[i].Choices[j].Label = cmp.Or(def.Steps[i].Choices[j].Label, def.Steps[i].Choices[j].Value)
 		}
 	}
 }
 
-// Validate checks that a workflow Definition is structurally valid and safe to run.
 func Validate(def Definition) error {
 	if strings.TrimSpace(def.Name) == "" {
 		return errors.New("workflow name is required")
 	}
+	if err := validateDefinitionBody(def); err != nil {
+		return fmt.Errorf("workflow %q: %w", def.Name, err)
+	}
+	return nil
+}
+
+func validateDefinitionBody(def Definition) error {
 	if def.Version < 1 {
-		return fmt.Errorf("workflow %q: version must be >= 1, got %d", def.Name, def.Version)
+		return fmt.Errorf("version must be >= 1, got %d", def.Version)
 	}
 	if def.Concurrency < 0 {
-		return fmt.Errorf("workflow %q: concurrency must be >= 0, got %d", def.Name, def.Concurrency)
+		return fmt.Errorf("concurrency must be >= 0, got %d", def.Concurrency)
 	}
-	if def.Title != "" {
-		if err := validateTemplateSyntax("title", def.Title); err != nil {
-			return fmt.Errorf("workflow %q: %w", def.Name, err)
-		}
+	if err := validateTemplateSyntax("title", def.Title); err != nil {
+		return err
 	}
 
 	for inputName, spec := range def.Inputs {
 		if strings.TrimSpace(inputName) == "" {
-			return fmt.Errorf("workflow %q: input name must not be empty", def.Name)
+			return errors.New("input name must not be empty")
 		}
-		t := spec.Type
-		if t == "" {
-			t = InputTypeString
-		}
+		t := cmp.Or(spec.Type, InputTypeString)
 		if !validInputType(t) {
-			return fmt.Errorf("workflow %q: input %q has unsupported type %q", def.Name, inputName, spec.Type)
+			return fmt.Errorf("input %q has unsupported type %q", inputName, spec.Type)
 		}
 		if spec.Default != nil {
 			if _, err := coerceInputValue(inputName, t, spec.Default); err != nil {
-				return fmt.Errorf("workflow %q: input %q default: %w", def.Name, inputName, err)
+				return fmt.Errorf("input %q default: %w", inputName, err)
 			}
 		}
 	}
 
 	if len(def.Steps) == 0 {
-		return fmt.Errorf("workflow %q: must define at least one step", def.Name)
+		return errors.New("must define at least one step")
 	}
 
 	seenIDs := make(map[string]int, len(def.Steps))
 	for i, step := range def.Steps {
-		if strings.TrimSpace(step.ID) == "" {
-			return fmt.Errorf("workflow %q: step[%d] missing required id", def.Name, i)
-		}
-		if !validStepIDPattern.MatchString(step.ID) {
-			return fmt.Errorf("workflow %q: step %q has invalid id (allowed: letters, digits, '_', '-')", def.Name, step.ID)
-		}
-		if prevIdx, dup := seenIDs[step.ID]; dup {
-			return fmt.Errorf("workflow %q: duplicate step id %q (at step[%d] and step[%d])", def.Name, step.ID, prevIdx, i)
+		if err := validateStep(i, step, seenIDs); err != nil {
+			return err
 		}
 		seenIDs[step.ID] = i
+	}
+	return validateAskRoutingTargets(def.Steps, seenIDs)
+}
 
-		if step.Retries < 0 {
-			return fmt.Errorf("workflow %q: step %q retries must be >= 0, got %d", def.Name, step.ID, step.Retries)
-		}
-		if step.Timeout != "" {
-			dur, err := time.ParseDuration(step.Timeout)
-			if err != nil || dur <= 0 {
-				return fmt.Errorf("workflow %q: step %q invalid timeout %q", def.Name, step.ID, step.Timeout)
-			}
-		}
-		if step.When != "" {
-			if err := validateTemplateSyntax(step.ID+".when", step.When); err != nil {
-				return fmt.Errorf("workflow %q: %w", def.Name, err)
-			}
-		}
-
-		switch step.Type {
-		case StepTypeShell:
-			cmd := step.EffectiveCmd()
-			if strings.TrimSpace(cmd) == "" {
-				return fmt.Errorf("workflow %q: shell step %q requires non-empty cmd", def.Name, step.ID)
-			}
-			if err := validateTemplateSyntax(step.ID+".cmd", cmd); err != nil {
-				return fmt.Errorf("workflow %q: %w", def.Name, err)
-			}
-			if step.Cwd != "" {
-				if err := validateTemplateSyntax(step.ID+".cwd", step.Cwd); err != nil {
-					return fmt.Errorf("workflow %q: %w", def.Name, err)
-				}
-			}
-			for k, v := range step.Env {
-				if err := validateTemplateSyntax(step.ID+".env."+k, v); err != nil {
-					return fmt.Errorf("workflow %q: %w", def.Name, err)
-				}
-			}
-
-		case StepTypeAgent:
-			if strings.TrimSpace(step.Prompt) == "" {
-				return fmt.Errorf("workflow %q: agent step %q requires non-empty prompt", def.Name, step.ID)
-			}
-			if err := validateTemplateSyntax(step.ID+".prompt", step.Prompt); err != nil {
-				return fmt.Errorf("workflow %q: %w", def.Name, err)
-			}
-			if step.RuntimeMode != "" && !domain.ValidRuntimeMode(step.RuntimeMode) {
-				return fmt.Errorf("workflow %q: agent step %q has invalid runtime_mode %q", def.Name, step.ID, step.RuntimeMode)
-			}
-			if step.InteractionMode != "" && !domain.ValidInteractionMode(step.InteractionMode) {
-				return fmt.Errorf("workflow %q: agent step %q has invalid interaction_mode %q", def.Name, step.ID, step.InteractionMode)
-			}
-
-		case StepTypeAsk:
-			if strings.TrimSpace(step.Title) == "" && strings.TrimSpace(step.Prompt) == "" {
-				return fmt.Errorf("workflow %q: ask step %q requires title or prompt", def.Name, step.ID)
-			}
-			if step.Title != "" {
-				if err := validateTemplateSyntax(step.ID+".title", step.Title); err != nil {
-					return fmt.Errorf("workflow %q: %w", def.Name, err)
-				}
-			}
-			if step.Prompt != "" {
-				if err := validateTemplateSyntax(step.ID+".prompt", step.Prompt); err != nil {
-					return fmt.Errorf("workflow %q: %w", def.Name, err)
-				}
-			}
-			seenChoices := make(map[string]bool, len(step.Choices))
-			for j, ch := range step.Choices {
-				if strings.TrimSpace(ch.Value) == "" {
-					return fmt.Errorf("workflow %q: ask step %q choice[%d] missing value", def.Name, step.ID, j)
-				}
-				if seenChoices[ch.Value] {
-					return fmt.Errorf("workflow %q: ask step %q has duplicate choice value %q", def.Name, step.ID, ch.Value)
-				}
-				seenChoices[ch.Value] = true
-			}
-
-		default:
-			return fmt.Errorf("workflow %q: step %q has invalid type %q (expected shell, agent, or ask)", def.Name, step.ID, step.Type)
+func validateStep(idx int, step StepSpec, seenIDs map[string]int) error {
+	if strings.TrimSpace(step.ID) == "" {
+		return fmt.Errorf("step[%d] missing required id", idx)
+	}
+	if !validStepIDPattern.MatchString(step.ID) {
+		return fmt.Errorf("step %q has invalid id (allowed: letters, digits, '_', '-')", step.ID)
+	}
+	if prevIdx, dup := seenIDs[step.ID]; dup {
+		return fmt.Errorf("duplicate step id %q (at step[%d] and step[%d])", step.ID, prevIdx, idx)
+	}
+	if step.Retries < 0 {
+		return fmt.Errorf("step %q retries must be >= 0, got %d", step.ID, step.Retries)
+	}
+	if step.Timeout != "" {
+		if dur, err := time.ParseDuration(step.Timeout); err != nil || dur <= 0 {
+			return fmt.Errorf("step %q invalid timeout %q", step.ID, step.Timeout)
 		}
 	}
+	if err := validateTemplateSyntax(step.ID+".when", step.When); err != nil {
+		return err
+	}
 
-	for i, step := range def.Steps {
+	switch step.Type {
+	case StepTypeShell:
+		cmd := step.EffectiveCmd()
+		if strings.TrimSpace(cmd) == "" {
+			return fmt.Errorf("shell step %q requires non-empty cmd", step.ID)
+		}
+		if err := validateTemplates(step.ID+".cmd", cmd, step.ID+".cwd", step.Cwd); err != nil {
+			return err
+		}
+		for k, v := range step.Env {
+			if err := validateTemplateSyntax(step.ID+".env."+k, v); err != nil {
+				return err
+			}
+		}
+	case StepTypeAgent:
+		if strings.TrimSpace(step.Prompt) == "" {
+			return fmt.Errorf("agent step %q requires non-empty prompt", step.ID)
+		}
+		if err := validateTemplateSyntax(step.ID+".prompt", step.Prompt); err != nil {
+			return err
+		}
+		if step.RuntimeMode != "" && !domain.ValidRuntimeMode(step.RuntimeMode) {
+			return fmt.Errorf("agent step %q has invalid runtime_mode %q", step.ID, step.RuntimeMode)
+		}
+		if step.InteractionMode != "" && !domain.ValidInteractionMode(step.InteractionMode) {
+			return fmt.Errorf("agent step %q has invalid interaction_mode %q", step.ID, step.InteractionMode)
+		}
+	case StepTypeAsk:
+		if strings.TrimSpace(step.Title) == "" && strings.TrimSpace(step.Prompt) == "" {
+			return fmt.Errorf("ask step %q requires title or prompt", step.ID)
+		}
+		if err := validateTemplates(step.ID+".title", step.Title, step.ID+".prompt", step.Prompt); err != nil {
+			return err
+		}
+		seenChoices := make(map[string]bool, len(step.Choices))
+		for j, ch := range step.Choices {
+			if strings.TrimSpace(ch.Value) == "" {
+				return fmt.Errorf("ask step %q choice[%d] missing value", step.ID, j)
+			}
+			if seenChoices[ch.Value] {
+				return fmt.Errorf("ask step %q has duplicate choice value %q", step.ID, ch.Value)
+			}
+			seenChoices[ch.Value] = true
+		}
+	default:
+		return fmt.Errorf("step %q has invalid type %q (expected shell, agent, or ask)", step.ID, step.Type)
+	}
+	return nil
+}
+
+func validateAskRoutingTargets(steps []StepSpec, seenIDs map[string]int) error {
+	for i, step := range steps {
 		if step.Type != StepTypeAsk || len(step.OnChoice) == 0 {
 			continue
 		}
@@ -348,14 +307,9 @@ func Validate(def Definition) error {
 		for _, ch := range step.Choices {
 			validChoices[ch.Value] = true
 		}
-		choices := make([]string, 0, len(step.OnChoice))
-		for choice := range step.OnChoice {
-			choices = append(choices, choice)
-		}
-		sort.Strings(choices)
-		for _, choice := range choices {
+		for _, choice := range slices.Sorted(maps.Keys(step.OnChoice)) {
 			if len(validChoices) > 0 && !validChoices[choice] {
-				return fmt.Errorf("workflow %q: ask step %q on_choice references undeclared choice %q", def.Name, step.ID, choice)
+				return fmt.Errorf("ask step %q on_choice references undeclared choice %q", step.ID, choice)
 			}
 			target := step.OnChoice[choice]
 			switch target {
@@ -364,40 +318,25 @@ func Validate(def Definition) error {
 			default:
 				targetIdx, ok := seenIDs[target]
 				if !ok {
-					return fmt.Errorf("workflow %q: ask step %q on_choice[%q] references unknown step %q", def.Name, step.ID, choice, target)
+					return fmt.Errorf("ask step %q on_choice[%q] references unknown step %q", step.ID, choice, target)
 				}
 				if targetIdx <= i {
-					return fmt.Errorf("workflow %q: ask step %q on_choice[%q] target %q must refer to a later step", def.Name, step.ID, choice, target)
+					return fmt.Errorf("ask step %q on_choice[%q] target %q must refer to a later step", step.ID, choice, target)
 				}
 			}
 		}
 	}
-
 	return nil
 }
 
-// ResolveInputs validates user-supplied inputs against def.Inputs and applies defaults.
 func ResolveInputs(def Definition, provided map[string]any) (map[string]any, error) {
 	resolved := make(map[string]any, len(def.Inputs)+len(provided))
-	for k, v := range provided {
-		resolved[k] = v
-	}
+	maps.Copy(resolved, provided)
 
-	// Sort keys for deterministic error reporting.
-	names := make([]string, 0, len(def.Inputs))
-	for name := range def.Inputs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(def.Inputs)) {
 		spec := def.Inputs[name]
-		t := spec.Type
-		if t == "" {
-			t = InputTypeString
-		}
-		val, hasProvided := provided[name]
-		if hasProvided && val != nil {
+		t := cmp.Or(spec.Type, InputTypeString)
+		if val, ok := provided[name]; ok && val != nil {
 			coerced, err := coerceInputValue(name, t, val)
 			if err != nil {
 				return nil, fmt.Errorf("workflow %q: %w", def.Name, err)
@@ -418,17 +357,11 @@ func ResolveInputs(def Definition, provided map[string]any) (map[string]any, err
 		}
 		resolved[name] = zeroValueForInputType(t)
 	}
-
 	return resolved, nil
 }
 
 func validInputType(t InputType) bool {
-	switch t {
-	case InputTypeString, InputTypeInt, InputTypeNumber, InputTypeBool:
-		return true
-	default:
-		return false
-	}
+	return t == InputTypeString || t == InputTypeInt || t == InputTypeNumber || t == InputTypeBool
 }
 
 func zeroValueForInputType(t InputType) any {
@@ -447,12 +380,10 @@ func zeroValueForInputType(t InputType) any {
 func coerceInputValue(name string, t InputType, val any) (any, error) {
 	switch t {
 	case InputTypeString:
-		switch v := val.(type) {
-		case string:
+		if v, ok := val.(string); ok {
 			return v, nil
-		default:
-			return nil, fmt.Errorf("input %q expects string, got %T", name, val)
 		}
+		return nil, fmt.Errorf("input %q expects string, got %T", name, val)
 	case InputTypeInt:
 		switch v := val.(type) {
 		case int:
@@ -527,8 +458,6 @@ func coerceInputValue(name string, t InputType, val any) (any, error) {
 	}
 }
 
-// DiscoverDir loads and validates all *.yaml / *.yml workflow files directly inside dir.
-// Dot-files and subdirectories are ignored. A missing directory returns (nil, nil).
 func DiscoverDir(dir string) ([]Definition, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
@@ -543,20 +472,14 @@ func DiscoverDir(dir string) ([]Definition, error) {
 
 	var files []string
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
 		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".yaml" && ext != ".yml" {
+		if entry.IsDir() || strings.HasPrefix(name, ".") || (ext != ".yaml" && ext != ".yml") {
 			continue
 		}
 		files = append(files, filepath.Join(dir, name))
 	}
-	sort.Strings(files)
+	slices.Sort(files)
 
 	defs := make([]Definition, 0, len(files))
 	for _, f := range files {
@@ -569,56 +492,39 @@ func DiscoverDir(dir string) ([]Definition, error) {
 	return defs, nil
 }
 
-// Discover loads workflows from the user config home (`<homeDir>/workflows`) and the
-// project directory (`<projectDir>/.xocode/workflows`). Project workflows override global
-// workflows with the same name.
-// If homeDir is empty, config.ResolveHomeDir() is used.
 func Discover(homeDir, projectDir string) ([]Definition, error) {
 	if homeDir == "" {
-		resolved, err := config.ResolveHomeDir()
-		if err == nil {
+		if resolved, err := config.ResolveHomeDir(); err == nil {
 			homeDir = resolved
 		}
 	}
 
-	byName := make(map[string]Definition)
+	var dirs []string
 	if homeDir != "" {
-		globalDir := filepath.Join(homeDir, config.WorkflowsDirName)
-		globalDefs, err := DiscoverDir(globalDir)
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range globalDefs {
-			byName[d.Name] = d
-		}
+		dirs = append(dirs, filepath.Join(homeDir, config.WorkflowsDirName))
 	}
-
 	if projectDir != "" {
-		projDir := filepath.Join(projectDir, config.DefaultDirName, config.WorkflowsDirName)
-		projDefs, err := DiscoverDir(projDir)
+		dirs = append(dirs, filepath.Join(projectDir, config.DefaultDirName, config.WorkflowsDirName))
+	}
+
+	byName := make(map[string]Definition)
+	for _, dir := range dirs {
+		defs, err := DiscoverDir(dir)
 		if err != nil {
 			return nil, err
 		}
-		for _, d := range projDefs {
+		for _, d := range defs {
 			byName[d.Name] = d
 		}
 	}
 
-	out := make([]Definition, 0, len(byName))
-	for _, d := range byName {
-		out = append(out, d)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
-		}
-		return out[i].Version < out[j].Version
+	out := slices.Collect(maps.Values(byName))
+	slices.SortFunc(out, func(a, b Definition) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version))
 	})
 	return out, nil
 }
 
-// FindByName locates a workflow by name from global/project workflow directories,
-// or loads it directly if nameOrPath refers to an existing YAML file on disk.
 func FindByName(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
 	if strings.TrimSpace(nameOrPath) == "" {
 		return Definition{}, false, nil
@@ -642,8 +548,6 @@ func FindByName(homeDir, projectDir, nameOrPath string) (Definition, bool, error
 	return Definition{}, false, nil
 }
 
-// StepTemplateData exposes a completed/skipped step's outputs to subsequent templates
-// via `{{.Steps.<id>.Output}}`, `{{.Steps.<id>.Choice}}`, etc.
 type StepTemplateData struct {
 	ID       string
 	Status   string
@@ -657,7 +561,6 @@ type StepTemplateData struct {
 	Error    string
 }
 
-// TemplateContext is the root data object passed to safe text/template interpolation.
 type TemplateContext struct {
 	RunID        string
 	WorkflowName string
@@ -684,34 +587,41 @@ var safeTemplateFuncs = template.FuncMap{
 	},
 	"json": func(v any) (string, error) {
 		raw, err := json.Marshal(v)
-		if err != nil {
-			return "", err
-		}
-		return string(raw), nil
+		return string(raw), err
 	},
 	"shellQuote": func(v any) string {
-		s := fmt.Sprint(v)
-		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		return "'" + strings.ReplaceAll(fmt.Sprint(v), "'", `'\''`) + "'"
 	},
+}
+
+func parseWorkflowTemplate(field, text string) (*template.Template, error) {
+	return template.New(field).Funcs(safeTemplateFuncs).Option("missingkey=error").Parse(text)
+}
+
+func validateTemplates(pairs ...string) error {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if err := validateTemplateSyntax(pairs[i], pairs[i+1]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateTemplateSyntax(field, text string) error {
 	if !strings.Contains(text, "{{") {
 		return nil
 	}
-	_, err := template.New(field).Funcs(safeTemplateFuncs).Option("missingkey=error").Parse(text)
-	if err != nil {
+	if _, err := parseWorkflowTemplate(field, text); err != nil {
 		return fmt.Errorf("invalid template in %s: %w", field, err)
 	}
 	return nil
 }
 
-// RenderTemplate safely interpolates a Go text/template string with missingkey=error.
 func RenderTemplate(field, tmplText string, ctx TemplateContext) (string, error) {
 	if !strings.Contains(tmplText, "{{") {
 		return tmplText, nil
 	}
-	t, err := template.New(field).Funcs(safeTemplateFuncs).Option("missingkey=error").Parse(tmplText)
+	t, err := parseWorkflowTemplate(field, tmplText)
 	if err != nil {
 		return "", fmt.Errorf("parse template %s: %w", field, err)
 	}
@@ -722,10 +632,6 @@ func RenderTemplate(field, tmplText string, ctx TemplateContext) (string, error)
 	return buf.String(), nil
 }
 
-// EvalWhen evaluates a step's optional `when` condition against TemplateContext.
-// Supports Go template boolean expressions (e.g. `{{eq .Steps.gate.Choice "ship"}}`),
-// simple truthy values (e.g. `{{.Inputs.deploy}}`), and `==` / `!=` comparisons
-// (e.g. `{{.Steps.gate.Choice}} == ship`).
 func EvalWhen(expr string, ctx TemplateContext) (bool, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
@@ -736,29 +642,19 @@ func EvalWhen(expr string, ctx TemplateContext) (bool, error) {
 		return false, err
 	}
 	rendered = strings.TrimSpace(rendered)
-	if lhs, rhs, ok := splitComparison(rendered, "=="); ok {
+	if lhs, rhs, ok := strings.Cut(rendered, "=="); ok {
 		return unquoteToken(lhs) == unquoteToken(rhs), nil
 	}
-	if lhs, rhs, ok := splitComparison(rendered, "!="); ok {
+	if lhs, rhs, ok := strings.Cut(rendered, "!="); ok {
 		return unquoteToken(lhs) != unquoteToken(rhs), nil
 	}
 	return isTruthy(rendered), nil
 }
 
-func splitComparison(s, op string) (string, string, bool) {
-	idx := strings.Index(s, op)
-	if idx < 0 {
-		return "", "", false
-	}
-	return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+len(op):]), true
-}
-
 func unquoteToken(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
+	if len(s) >= 2 && s[0] == s[len(s)-1] && (s[0] == '"' || s[0] == '\'') {
+		return s[1 : len(s)-1]
 	}
 	return s
 }

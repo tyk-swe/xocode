@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -16,6 +17,7 @@ func (e *Engine) amendThread(
 	cmdType domain.CommandType,
 	amend threadAmendment,
 ) (domain.CommandReceipt, error) {
+	cmdID = cmp.Or(cmdID, domain.NewCommandID())
 	unlock := e.lockThread(threadID)
 	defer unlock()
 
@@ -34,18 +36,16 @@ func (e *Engine) amendThread(
 	if err := amend(change); err != nil {
 		return domain.CommandReceipt{}, err
 	}
+	receipt := newThreadReceipt(cmdID, threadID, cmdType, change.now)
+	var projections []domain.ThreadProjection
+	if len(change.events) > 0 {
+		projections = []domain.ThreadProjection{proj}
+	}
 	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID: &cmdID,
-		Receipt: &domain.CommandReceipt{
-			CommandID:     cmdID,
-			AggregateKind: domain.AggregateThread,
-			AggregateID:   string(threadID),
-			CommandType:   cmdType,
-			AcceptedAt:    change.now,
-			Status:        domain.ReceiptAccepted,
-		},
+		CommandID:   &cmdID,
+		Receipt:     &receipt,
 		Events:      change.events,
-		Projections: []domain.ThreadProjection{proj},
+		Projections: projections,
 		Effects:     change.effects,
 	})
 	if err != nil {
@@ -54,7 +54,6 @@ func (e *Engine) amendThread(
 	return *res.Receipt, nil
 }
 
-// RecordEffectOutcome handles terminal effect execution failures reported by EffectWorker.
 func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) error {
 	if outcome.Succeeded {
 		return nil
@@ -160,9 +159,6 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 }
 
 func (e *Engine) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.ProviderTurnFailedCommand) (domain.CommandReceipt, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) error {
 		return e.concludeRun(change, cmd.RunID, runOutcome{
 			status:  domain.RunStatusFailed,
@@ -186,24 +182,22 @@ func (e *Engine) recordUnconfirmedAnswer(
 	sessionGone bool,
 	failure domain.ProviderFailure,
 ) error {
-	for _, req := range change.proj.RuntimeRequests {
-		if req.ID != requestID || req.RunID == nil {
-			continue
-		}
-		run := findRun(change.proj, *req.RunID)
-		if run == nil {
-			return nil
-		}
-		failure.Message = "Answer delivery not confirmed. " + failure.Message
-		if err := change.emitItem(errorItem(change, *run, failure)); err != nil {
-			return err
-		}
-		if !sessionGone || run.Status == domain.RunStatusWaiting {
-			return nil
-		}
-		return e.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusFailed, reason: failure.Message})
+	req := findByID(change.proj.RuntimeRequests, requestID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+	if req == nil || req.RunID == nil {
+		return nil
 	}
-	return nil
+	run := findRun(change.proj, *req.RunID)
+	if run == nil {
+		return nil
+	}
+	failure.Message = "Answer delivery not confirmed. " + failure.Message
+	if err := change.emitItem(errorItem(change, *run, failure)); err != nil {
+		return err
+	}
+	if !sessionGone || run.Status == domain.RunStatusWaiting {
+		return nil
+	}
+	return e.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusFailed, reason: failure.Message})
 }
 
 func failUndeliveredSteer(change *threadChange, messageID domain.MessageID, failure domain.ProviderFailure) error {

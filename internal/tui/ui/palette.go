@@ -4,7 +4,19 @@ import (
 	"image/color"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
+
+func Fg(c color.Color) lipgloss.Style {
+	return lipgloss.NewStyle().Foreground(c)
+}
+
+func Truncate(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(s, width, "…")
+}
 
 type Palette struct {
 	Screen    color.Color

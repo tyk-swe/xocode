@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -53,59 +57,37 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 		Short: "List configured provider instances, drivers, and capabilities",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			cfg := a.Config()
-			probes := a.ProbeProviders(ctx)
-			probeByID := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(probes))
-			for _, pr := range probes {
-				probeByID[pr.InstanceID] = pr
-			}
-
-			adapters := a.Registry().List()
-			entries := make([]providerListEntry, 0, len(adapters))
-			for _, ad := range adapters {
-				pcfg := cfg.Providers[ad.InstanceID()]
-				probe := probeByID[ad.InstanceID()]
-				defaultModel := pcfg.DefaultModel
-				if defaultModel == "" {
-					defaultModel = probe.DefaultModel
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				cfg := a.Config()
+				probes := a.ProbeProviders(ctx)
+				probeByID := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(probes))
+				for _, pr := range probes {
+					probeByID[pr.InstanceID] = pr
 				}
-				entries = append(entries, providerListEntry{
-					InstanceID:   ad.InstanceID(),
-					Driver:       ad.Driver(),
-					DisplayName:  ad.DisplayName(),
-					DefaultModel: defaultModel,
-					ModelCount:   len(probe.Models),
-					Command:      pcfg.Command,
-					Capabilities: ad.Capabilities(),
-				})
-			}
 
-			if st.asJSON {
-				return st.writeJSON(cmd, entries)
-			}
-			if len(entries) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No providers configured.")
-				return nil
-			}
-
-			tw := newTabWriter(cmd.OutOrStdout())
-			fmt.Fprintln(tw, "ID\tDRIVER\tNAME\tDEFAULT MODEL\tMODELS\tCAPABILITIES")
-			for _, e := range entries {
-				def := e.DefaultModel
-				if def == "" {
-					def = "-"
+				adapters := a.Registry().List()
+				entries := make([]providerListEntry, 0, len(adapters))
+				for _, ad := range adapters {
+					pcfg := cfg.Providers[ad.InstanceID()]
+					probe := probeByID[ad.InstanceID()]
+					entries = append(entries, providerListEntry{
+						InstanceID:   ad.InstanceID(),
+						Driver:       ad.Driver(),
+						DisplayName:  ad.DisplayName(),
+						DefaultModel: cmp.Or(pcfg.DefaultModel, probe.DefaultModel),
+						ModelCount:   len(probe.Models),
+						Command:      pcfg.Command,
+						Capabilities: ad.Capabilities(),
+					})
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
-					e.InstanceID, e.Driver, e.DisplayName, def, e.ModelCount, formatCapabilitiesSummary(e.Capabilities))
-			}
-			return tw.Flush()
+
+				return writeList(st, cmd, entries, "No providers configured.",
+					"ID\tDRIVER\tNAME\tDEFAULT MODEL\tMODELS\tCAPABILITIES",
+					func(w io.Writer, e providerListEntry) {
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n",
+							e.InstanceID, e.Driver, e.DisplayName, valueOrDash(e.DefaultModel), e.ModelCount, formatCapabilitiesSummary(e.Capabilities))
+					})
+			})
 		},
 	}
 }
@@ -116,44 +98,54 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 		Short: "Run passive health probes to check installed provider CLIs without starting sessions",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			results := a.Registry().ProbeAll(ctx)
-			if results == nil {
-				results = []provider.ProbeResult{}
-			}
-			if st.asJSON {
-				return st.writeJSON(cmd, results)
-			}
-			if len(results) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No providers registered.")
-				return nil
-			}
-
-			tw := newTabWriter(cmd.OutOrStdout())
-			fmt.Fprintln(tw, "ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL")
-			for _, r := range results {
-				status := "missing"
-				if r.Available {
-					status = "available"
-				} else if r.Installed {
-					status = "installed (unavailable)"
-				}
-				detail := r.Detail
-				if r.Error != "" {
-					detail = r.Error
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					r.InstanceID, r.Driver, status, r.Version, r.ExecutablePath, truncateText(detail, 60))
-			}
-			return tw.Flush()
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				return writeList(st, cmd, a.Registry().ProbeAll(ctx), "No providers registered.",
+					"ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL",
+					func(w io.Writer, r provider.ProbeResult) {
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+							r.InstanceID, r.Driver, providerProbeStatus(true, r.Installed, r.Available),
+							r.Version, r.ExecutablePath, truncateText(cmp.Or(r.Error, r.Detail), 60))
+					})
+			})
 		},
 	}
+}
+
+func collectProviderModels(ctx context.Context, a *app.App, args []string, live bool) ([]providerModelsEntry, error) {
+	if len(args) == 1 {
+		id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
+		if id == "" {
+			return nil, fmt.Errorf("provider id must not be empty")
+		}
+		var (
+			res    provider.ProbeResult
+			source = "fallback"
+			err    error
+		)
+		if live {
+			res, source, err = a.DiscoverProviderModelsFor(ctx, id)
+		} else {
+			res, err = a.Registry().Probe(ctx, id)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []providerModelsEntry{buildProviderModelsEntry(res, source)}, nil
+	}
+	if live {
+		discovered := a.DiscoverAllProviderModels(ctx)
+		entries := make([]providerModelsEntry, 0, len(discovered))
+		for _, item := range discovered {
+			entries = append(entries, buildProviderModelsEntry(item.Probe, item.Source))
+		}
+		return entries, nil
+	}
+	probes := a.ProbeProviders(ctx)
+	entries := make([]providerModelsEntry, 0, len(probes))
+	for _, res := range probes {
+		entries = append(entries, buildProviderModelsEntry(res, "fallback"))
+	}
+	return entries, nil
 }
 
 func newProviderModelsCmd(st *rootState) *cobra.Command {
@@ -164,91 +156,52 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 		Short: "List discovered or fallback models, context windows, efforts, and speed tiers",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			var entries []providerModelsEntry
-			if len(args) == 1 {
-				id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
-				if id == "" {
-					return fmt.Errorf("provider id must not be empty")
-				}
-				var res provider.ProbeResult
-				source := "fallback"
-				if liveFlag {
-					res, source, err = a.DiscoverProviderModelsFor(ctx, id)
-				} else {
-					res, err = a.Registry().Probe(ctx, id)
-				}
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				entries, err := collectProviderModels(ctx, a, args, liveFlag)
 				if err != nil {
 					return err
 				}
-				entries = append(entries, buildProviderModelsEntry(res, source))
-			} else {
-				if liveFlag {
-					discovered := a.DiscoverAllProviderModels(ctx)
-					entries = make([]providerModelsEntry, 0, len(discovered))
-					for _, item := range discovered {
-						entries = append(entries, buildProviderModelsEntry(item.Probe, item.Source))
+				if st.asJSON {
+					return st.writeJSON(cmd, entries)
+				}
+				out := cmd.OutOrStdout()
+				if len(entries) == 0 {
+					fmt.Fprintln(out, "No providers registered.")
+					return nil
+				}
+				for idx, entry := range entries {
+					if idx > 0 {
+						fmt.Fprintln(out)
 					}
-				} else {
-					probes := a.ProbeProviders(ctx)
-					entries = make([]providerModelsEntry, 0, len(probes))
-					for _, res := range probes {
-						entries = append(entries, buildProviderModelsEntry(res, "fallback"))
+					fmt.Fprintf(out, "Provider: %s (%s, driver=%s, source=%s)\n",
+						entry.InstanceID, entry.DisplayName, entry.Driver, entry.Source)
+					if len(entry.Models) == 0 {
+						fmt.Fprintln(out, "  No models reported.")
+						continue
+					}
+					tw := newTabWriter(out)
+					fmt.Fprintln(tw, "MODEL\tNAME\tCONTEXT\tEFFORTS\tSPEED\tFLAGS")
+					for _, m := range entry.Models {
+						isDef := m.IsDefault || (entry.DefaultModel != "" && m.ID == entry.DefaultModel)
+						modelLabel := m.ID
+						if isDef {
+							modelLabel = "* " + modelLabel
+						}
+						fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+							modelLabel,
+							cmp.Or(m.DisplayName, m.ID),
+							formatContextWindow(m.ContextWindow),
+							formatModelEfforts(m.Options),
+							formatModelSpeed(m.Options),
+							formatModelFlags(m, isDef),
+						)
+					}
+					if err := tw.Flush(); err != nil {
+						return err
 					}
 				}
-			}
-
-			if st.asJSON {
-				return st.writeJSON(cmd, entries)
-			}
-			if len(entries) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No providers registered.")
 				return nil
-			}
-
-			out := cmd.OutOrStdout()
-			for idx, entry := range entries {
-				if idx > 0 {
-					fmt.Fprintln(out)
-				}
-				fmt.Fprintf(out, "Provider: %s (%s, driver=%s, source=%s)\n",
-					entry.InstanceID, entry.DisplayName, entry.Driver, entry.Source)
-				if len(entry.Models) == 0 {
-					fmt.Fprintln(out, "  No models reported.")
-					continue
-				}
-				tw := newTabWriter(out)
-				fmt.Fprintln(tw, "MODEL\tNAME\tCONTEXT\tEFFORTS\tSPEED\tFLAGS")
-				for _, m := range entry.Models {
-					isDef := m.IsDefault || (entry.DefaultModel != "" && m.ID == entry.DefaultModel)
-					modelLabel := m.ID
-					if isDef {
-						modelLabel = "* " + modelLabel
-					}
-					displayName := m.DisplayName
-					if displayName == "" {
-						displayName = m.ID
-					}
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-						modelLabel,
-						displayName,
-						formatContextWindow(m.ContextWindow),
-						formatModelEfforts(m.Options),
-						formatModelSpeed(m.Options),
-						formatModelFlags(m, isDef),
-					)
-				}
-				if err := tw.Flush(); err != nil {
-					return err
-				}
-			}
-			return nil
+			})
 		},
 	}
 
@@ -310,28 +263,27 @@ func formatModelEfforts(options []provider.ModelOptionDescriptor) string {
 
 func formatModelSpeed(options []provider.ModelOptionDescriptor) string {
 	for _, opt := range options {
-		if opt.ID == "fastMode" && opt.Kind == provider.ModelOptionBoolean {
+		if opt.ID != "fastMode" && opt.ID != "serviceTier" && opt.Role != "speed" {
+			continue
+		}
+		if opt.Kind == provider.ModelOptionBoolean {
 			return "fast"
 		}
-		if opt.ID == "serviceTier" || opt.Role == "speed" {
-			if opt.Kind == provider.ModelOptionBoolean {
-				return "fast"
+		if opt.ID == "fastMode" {
+			continue
+		}
+		var badges []string
+		for _, ch := range opt.Choices {
+			switch id := strings.ToLower(strings.TrimSpace(ch.ID)); id {
+			case "", "default", "standard":
+			case "priority", "fast":
+				badges = append(badges, "fast")
+			default:
+				badges = append(badges, id)
 			}
-			var badges []string
-			for _, ch := range opt.Choices {
-				id := strings.ToLower(strings.TrimSpace(ch.ID))
-				switch id {
-				case "", "default", "standard":
-					continue
-				case "priority", "fast":
-					badges = append(badges, "fast")
-				default:
-					badges = append(badges, id)
-				}
-			}
-			if len(badges) > 0 {
-				return strings.Join(badges, ",")
-			}
+		}
+		if len(badges) > 0 {
+			return strings.Join(badges, ",")
 		}
 	}
 	return "-"
@@ -348,10 +300,7 @@ func formatModelFlags(m provider.ModelInfo, isDefault bool) string {
 	if m.IsCustom {
 		flags = append(flags, "custom")
 	}
-	if len(flags) == 0 {
-		return "-"
-	}
-	return strings.Join(flags, ",")
+	return cmp.Or(strings.Join(flags, ","), "-")
 }
 
 func newProviderAddACPCmd(st *rootState) *cobra.Command {
@@ -383,18 +332,11 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			models := make([]string, 0, len(modelsFlag))
-			seenModels := make(map[string]struct{}, len(modelsFlag))
+			var models []string
 			for _, raw := range modelsFlag {
-				slug := strings.TrimSpace(raw)
-				if slug == "" {
-					continue
+				if slug := strings.TrimSpace(raw); slug != "" && !slices.Contains(models, slug) {
+					models = append(models, slug)
 				}
-				if _, exists := seenModels[slug]; exists {
-					continue
-				}
-				seenModels[slug] = struct{}{}
-				models = append(models, slug)
 			}
 
 			homeDir, err := st.effectiveHomeDir()
@@ -406,27 +348,17 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			displayName := strings.TrimSpace(displayNameFlag)
-			if displayName == "" {
-				displayName = string(id)
-			}
 			enabled := true
 			entry := config.ProviderInstanceConfig{
 				Driver:       domain.DriverACP,
-				DisplayName:  displayName,
+				DisplayName:  cmp.Or(strings.TrimSpace(displayNameFlag), string(id)),
 				Enabled:      &enabled,
 				Command:      strings.TrimSpace(commandFlag),
-				Args:         append([]string(nil), argsFlag...),
+				Args:         slices.Clone(argsFlag),
 				Env:          envMap,
 				DefaultModel: strings.TrimSpace(defaultModelFlag),
 				Models:       models,
 				Workdir:      strings.TrimSpace(workdirFlag),
-			}
-			if len(entry.Env) == 0 {
-				entry.Env = nil
-			}
-			if len(entry.Models) == 0 {
-				entry.Models = nil
 			}
 			if cfg.Providers == nil {
 				cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
@@ -437,15 +369,11 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
-			if st.asJSON {
-				return st.writeJSON(cmd, map[string]any{
-					"id":         id,
-					"configPath": config.ConfigPath(cfg.HomeDir),
-					"provider":   entry,
-				})
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved ACP provider %q (%s) to %s\n", id, entry.Command, config.ConfigPath(cfg.HomeDir))
-			return nil
+			return st.writeResult(cmd, map[string]any{
+				"id":         id,
+				"configPath": config.ConfigPath(cfg.HomeDir),
+				"provider":   entry,
+			}, "Saved ACP provider %q (%s) to %s\n", id, entry.Command, config.ConfigPath(cfg.HomeDir))
 		},
 	}
 
@@ -480,8 +408,5 @@ func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {
 	if c.Subagents.SupportsSubagents {
 		flags = append(flags, "subagents")
 	}
-	if len(flags) == 0 {
-		return "basic"
-	}
-	return strings.Join(flags, ",")
+	return cmp.Or(strings.Join(flags, ","), "basic")
 }

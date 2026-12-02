@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -90,7 +91,7 @@ func (m Model) closeSidebarOverlay() Model {
 func (m Model) scrollSidebar(delta int) Model {
 	body := len(m.sidebarBody(m.sidebarRect.w - 2*sidebarInset))
 	limit := max(body-max(m.sidebarRect.h-sidebarChromeLines, 1), 0)
-	m.sidebarScroll = clampInt(m.sidebarScroll+delta, 0, limit)
+	m.sidebarScroll = min(max(m.sidebarScroll+delta, 0), limit)
 	return m
 }
 
@@ -98,7 +99,7 @@ func (m Model) sidebarView() string {
 	width := m.sidebarRect.w - 2*sidebarInset
 	body := m.sidebarBody(width)
 	height := max(m.sidebarRect.h-sidebarChromeLines, 1)
-	from := clampInt(m.sidebarScroll, 0, max(len(body)-height, 0))
+	from := min(max(m.sidebarScroll, 0), max(len(body)-height, 0))
 	visible := make([]string, height)
 	copy(visible, body[from:])
 	lines := slices.Concat([]string{""}, visible, []string{""}, m.sidebarFooter(width), []string{""})
@@ -107,7 +108,7 @@ func (m Model) sidebarView() string {
 }
 
 func (m Model) sidebarBody(width int) []string {
-	heading := lipgloss.NewStyle().Foreground(m.palette.Text).Bold(true)
+	heading := ui.Fg(m.palette.Text).Bold(true)
 	title := "Loading thread…"
 	if m.activeProj != nil {
 		title = m.activeProj.Thread.Title
@@ -144,8 +145,7 @@ func (m Model) contextSection() sidebarSection {
 	if summary.cost != nil {
 		lines = append(lines, fmt.Sprintf("$%.2f spent", *summary.cost))
 	}
-	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
-	return sidebarSection{title: "Context", lines: styledLines(muted, lines)}
+	return sidebarSection{title: "Context", lines: styledLines(ui.Fg(m.palette.Muted), lines)}
 }
 
 func (m Model) todoSection(width int) sidebarSection {
@@ -162,11 +162,12 @@ func (m Model) todoSection(width int) sidebarSection {
 		case "running":
 			marker, color = "[•] ", m.palette.Warning
 		}
+		style := ui.Fg(color)
 		for i, line := range wrapPlain(step.Text, width-len("[ ] ")) {
 			if i > 0 {
 				marker = "    "
 			}
-			lines = append(lines, lipgloss.NewStyle().Foreground(color).Render(marker+line))
+			lines = append(lines, style.Render(marker+line))
 		}
 	}
 	return sidebarSection{title: "Todo", lines: lines}
@@ -183,35 +184,34 @@ func latestTodoSteps(plans []domain.PlanArtifact) []domain.PlanStep {
 
 func (m Model) filesSection(width int) sidebarSection {
 	palette := m.palette
-	var lines []string
-	for _, file := range m.modified.files {
-		stats := lipgloss.NewStyle().Foreground(palette.Diff.Added).Render(fmt.Sprintf("+%d", file.Insertions)) + " " +
-			lipgloss.NewStyle().Foreground(palette.Diff.Removed).Render(fmt.Sprintf("-%d", file.Deletions))
-		room := max(width-lipgloss.Width(stats)-1, 1)
-		path := truncateStart(oneLine(file.Path), room)
+	added, removed, muted := ui.Fg(palette.Diff.Added), ui.Fg(palette.Diff.Removed), ui.Fg(palette.Muted)
+	lines := make([]string, len(m.modified.files))
+	for i, file := range m.modified.files {
+		stats := added.Render(fmt.Sprintf("+%d", file.Insertions)) + " " + removed.Render(fmt.Sprintf("-%d", file.Deletions))
+		path := truncateStart(oneLine(file.Path), max(width-lipgloss.Width(stats)-1, 1))
 		gap := strings.Repeat(" ", max(width-lipgloss.Width(path)-lipgloss.Width(stats), 1))
-		lines = append(lines, lipgloss.NewStyle().Foreground(palette.Muted).Render(path)+gap+stats)
+		lines[i] = muted.Render(path) + gap + stats
 	}
 	return sidebarSection{title: "Modified Files", lines: lines}
 }
 
 func (m Model) subagentSection(width int) sidebarSection {
-	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
-	var lines []string
-	for _, agent := range m.activeProj.Subagents {
-		name := muted.Render(oneLine(subagentName(agent)))
-		lines = append(lines, alignLeftRight(name, subagentPill(m.palette, agent.Status), width))
+	muted := ui.Fg(m.palette.Muted)
+	lines := make([]string, len(m.activeProj.Subagents))
+	for i, agent := range m.activeProj.Subagents {
+		lines[i] = alignLeftRight(muted.Render(oneLine(subagentName(agent))), subagentPill(m.palette, agent.Status), width)
 	}
 	return sidebarSection{title: "Subagents", lines: lines}
 }
 
 func (m Model) workflowSection(width int) sidebarSection {
-	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
-	var lines []string
-	for _, workflow := range m.workflows[:min(len(m.workflows), sidebarWorkflowRows)] {
+	muted := ui.Fg(m.palette.Muted)
+	shown := m.workflows[:min(len(m.workflows), sidebarWorkflowRows)]
+	lines := make([]string, 0, len(shown)+1)
+	for _, workflow := range shown {
 		status := workflowPill(m.palette, workflow.Run.Status)
 		if pendingAsk(workflow) != nil {
-			status = lipgloss.NewStyle().Foreground(m.palette.Warning).Render("needs answer")
+			status = ui.Fg(m.palette.Warning).Render("needs answer")
 		}
 		lines = append(lines, alignLeftRight(muted.Render(oneLine(workflowName(workflow))), status, width))
 	}
@@ -222,12 +222,10 @@ func (m Model) workflowSection(width int) sidebarSection {
 }
 
 func (m Model) sidebarFooter(width int) []string {
-	palette := m.palette
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	text := lipgloss.NewStyle().Foreground(palette.Text)
+	muted, text := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text)
 	location := truncateStart(m.location(), width)
 	cut := strings.LastIndex(location, "/") + 1
-	version := lipgloss.NewStyle().Foreground(palette.Success).Render("• ") + text.Bold(true).Render("xocode")
+	version := ui.Fg(m.palette.Success).Render("• ") + text.Bold(true).Render("xocode")
 	return []string{
 		muted.Render(location[:cut]) + text.Render(location[cut:]),
 		version + muted.Render(strings.TrimRight(" "+m.version, " ")),
@@ -265,7 +263,15 @@ func (m Model) refreshModifiedFiles() (Model, tea.Cmd) {
 		m.modified.files = nil
 		return m, nil
 	}
-	return m, m.loadModifiedFilesCmd(m.activeThreadID, m.modified.revision)
+	threadID, rev := m.activeThreadID, m.modified.revision
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		diff, err := b.DiffThread(ctx, threadID)
+		msg := modifiedFilesMsg{threadID: threadID, revision: rev, err: err}
+		if diff != nil {
+			msg.files = diff.Files
+		}
+		return msg
+	})
 }
 
 func oneLine(value string) string {

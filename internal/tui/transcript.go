@@ -16,20 +16,10 @@ func (m Model) syncTranscript() Model {
 		return m
 	}
 	m.timeline = m.timeline.Show(m.activeProj.Thread.ID, transcript.Build(transcript.Source{
-		Projection: *m.activeProj,
-		Root:       m.activeWorkspaceDir(),
-		ProviderName: func(instance domain.ProviderInstanceID) string {
-			if probe := m.findProvider(instance); probe != nil {
-				return providerName(*probe)
-			}
-			return string(instance)
-		},
-		ModelName: func(instance domain.ProviderInstanceID, slug string) string {
-			if model, known := m.catalogModel(instance, slug); known && model.DisplayName != "" {
-				return model.DisplayName
-			}
-			return slug
-		},
+		Projection:   *m.activeProj,
+		Root:         m.activeWorkspaceDir(),
+		ProviderName: m.providerDisplayName,
+		ModelName:    m.modelDisplayName,
 	}))
 	return m
 }

@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-// Project represents a local repository or folder managed by xocode.
 type Project struct {
 	ID                    ProjectID       `json:"id"`
 	Title                 string          `json:"title"`
@@ -19,7 +18,6 @@ type Project struct {
 	DeletedAt             *time.Time      `json:"deletedAt,omitempty"`
 }
 
-// ThreadRelationship describes a child thread's relationship to its parent.
 type ThreadRelationship string
 
 const (
@@ -27,7 +25,6 @@ const (
 	ThreadRelationshipSubagent ThreadRelationship = "subagent"
 )
 
-// ThreadLineage captures parent/root ancestry for forks, subagents, and workflow steps.
 type ThreadLineage struct {
 	ParentThreadID       *ThreadID           `json:"parentThreadId,omitempty"`
 	RelationshipToParent *ThreadRelationship `json:"relationshipToParent,omitempty"`
@@ -39,26 +36,16 @@ func (l ThreadLineage) IsDelegatedTask() bool {
 	return l.ParentThreadID != nil && l.RelationshipToParent != nil && *l.RelationshipToParent == ThreadRelationshipSubagent
 }
 
-// IsListedThreadLineage reports whether the thread belongs in the primary sidebar thread list.
-// Subagents and workflow agent steps live inside their parent/workflow views.
 func IsListedThreadLineage(lineage ThreadLineage) bool {
-	if lineage.RelationshipToParent != nil && *lineage.RelationshipToParent == ThreadRelationshipSubagent {
-		return false
-	}
-	if lineage.WorkflowStep {
-		return false
-	}
-	return true
+	return !lineage.WorkflowStep && (lineage.RelationshipToParent == nil || *lineage.RelationshipToParent != ThreadRelationshipSubagent)
 }
 
-// ThreadWorkflowOrigin links a thread created for a workflow agent step back to its workflow run.
 type ThreadWorkflowOrigin struct {
 	RunID    WorkflowRunID `json:"runId"`
 	Workflow string        `json:"workflow"`
 	Step     string        `json:"step"`
 }
 
-// ThreadForkOrigin records where a forked thread branched from.
 type ThreadForkOrigin struct {
 	Type             string           `json:"type"` // "run" | "node" | "provider_thread" | "checkpoint"
 	ThreadID         ThreadID         `json:"threadId,omitempty"`
@@ -69,14 +56,12 @@ type ThreadForkOrigin struct {
 	ProviderTurnID   ProviderTurnID   `json:"providerTurnId,omitempty"`
 }
 
-// ThreadForkSourcePoint specifies the point from which a thread.fork command should branch.
 type ThreadForkSourcePoint struct {
 	Type         string       `json:"type"` // "latest_stable" | "run" | "checkpoint"
 	RunID        RunID        `json:"runId,omitempty"`
 	CheckpointID CheckpointID `json:"checkpointId,omitempty"`
 }
 
-// WorkspaceStrategy defines where a newly launched thread executes.
 const WorkspaceStrategyWorktree = "worktree"
 
 type WorkspaceStrategy struct {
@@ -86,7 +71,6 @@ type WorkspaceStrategy struct {
 	WorktreePath string `json:"worktreePath,omitempty"`
 }
 
-// AppThread is xocode's primary thread aggregate.
 type AppThread struct {
 	ID                     ThreadID              `json:"id"`
 	ProjectID              ProjectID             `json:"projectId"`
@@ -123,7 +107,6 @@ type RollbackFailure struct {
 	Message   string    `json:"message"`
 }
 
-// ContextTransferType classifies cross-thread / cross-provider context transfers.
 type ContextTransferType string
 
 const (
@@ -245,7 +228,6 @@ type ContextHandoff struct {
 	UpdatedAt                   time.Time               `json:"updatedAt"`
 }
 
-// RunStatus represents the lifecycle state of a thread run.
 type RunStatus string
 
 const (
@@ -291,7 +273,6 @@ type RunOutput struct {
 	SubmittedAt time.Time `json:"submittedAt"`
 }
 
-// Run represents a single user-initiated or system-initiated turn execution on a thread.
 type Run struct {
 	ID                         RunID              `json:"id"`
 	ThreadID                   ThreadID           `json:"threadId"`
@@ -833,7 +814,6 @@ type WebSearchResult struct {
 	Snippet string `json:"snippet,omitempty"`
 }
 
-// TurnItem is the unified timeline item persisted on a thread projection.
 type TextEdit struct {
 	Path string `json:"path"`
 	Old  string `json:"old,omitempty"`
@@ -854,7 +834,6 @@ type TurnItem struct {
 	Status           TurnItemStatus    `json:"status"`
 	Title            string            `json:"title,omitempty"`
 
-	// Message / text / reasoning / notice fields
 	MessageID      *MessageID             `json:"messageId,omitempty"`
 	Text           string                 `json:"text,omitempty"`
 	Streaming      bool                   `json:"streaming,omitempty"`
@@ -864,13 +843,11 @@ type TurnItem struct {
 	CreatedBy      Actor                  `json:"createdBy,omitempty"`
 	CreationSource CreationSource         `json:"creationSource,omitempty"`
 
-	// Plan / todo fields
 	PlanID      *PlanID    `json:"planId,omitempty"`
 	Markdown    string     `json:"markdown,omitempty"`
 	Steps       []PlanStep `json:"steps,omitempty"`
 	Explanation string     `json:"explanation,omitempty"`
 
-	// Command / tool / file change fields
 	ToolName    string             `json:"toolName,omitempty"`
 	Command     string             `json:"command,omitempty"`
 	Input       any                `json:"input,omitempty"`
@@ -886,7 +863,6 @@ type TurnItem struct {
 	FileResults []FileSearchResult `json:"fileResults,omitempty"`
 	WebResults  []WebSearchResult  `json:"webResults,omitempty"`
 
-	// Runtime request fields (approval_request / user_input_request)
 	RequestID   *RuntimeRequestID   `json:"requestId,omitempty"`
 	RequestKind RequestKind         `json:"requestKind,omitempty"`
 	Prompt      string              `json:"prompt,omitempty"`
@@ -895,24 +871,20 @@ type TurnItem struct {
 	Questions   []UserInputQuestion `json:"questions,omitempty"`
 	Answers     UserInputAnswers    `json:"answers,omitempty"`
 
-	// Checkpoint fields
 	CheckpointID *CheckpointID           `json:"checkpointId,omitempty"`
 	ScopeID      *CheckpointScopeID      `json:"scopeId,omitempty"`
 	Files        []CheckpointFileSummary `json:"files,omitempty"`
 	FilesTotal   *CheckpointFileTotals   `json:"filesTotal,omitempty"`
 
-	// Error / retry fields
 	Failure *ProviderFailure `json:"failure,omitempty"`
 	Retry   *ProviderRetry   `json:"retry,omitempty"`
 
-	// Handoff / fork fields
 	ContextHandoffID *ContextHandoffID      `json:"contextHandoffId,omitempty"`
 	HandoffStrategy  ContextHandoffStrategy `json:"handoffStrategy,omitempty"`
 	Summary          string                 `json:"summary,omitempty"`
 	TargetThreadID   *ThreadID              `json:"targetThreadId,omitempty"`
 	ForkSource       *ThreadForkOrigin      `json:"forkSource,omitempty"`
 
-	// Subagent fields
 	SubagentID         *NodeID            `json:"subagentId,omitempty"`
 	SubagentOrigin     SubagentOrigin     `json:"subagentOrigin,omitempty"`
 	Driver             ProviderDriverKind `json:"driver,omitempty"`

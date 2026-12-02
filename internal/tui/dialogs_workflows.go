@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -30,15 +29,13 @@ func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
 }
 
 func (m Model) openWorkflows() (Model, tea.Cmd) {
-	resume := dialog.Action[intent]{Key: "ctrl+r", Label: "resume", Intent: func(selected string) intent {
-		return func(m Model) (Model, tea.Cmd) {
-			workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
-			if !ok || !domain.CanResumeWorkflowRun(workflow.Run.Status) {
-				return m, m.setToast(toastError, "That workflow run cannot be resumed")
-			}
-			return m, m.resumeWorkflowCmd(workflow.Run.ID)
+	resume := keyAction("ctrl+r", "resume", false, func(m Model, selected string) (Model, tea.Cmd) {
+		workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
+		if !ok || !domain.CanResumeWorkflowRun(workflow.Run.Status) {
+			return m, m.setToast(toastError, "That workflow run cannot be resumed")
 		}
-	}}
+		return m, m.resumeWorkflowCmd(workflow.Run.ID)
+	})
 	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems}, resume)
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project))
@@ -51,21 +48,17 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 	for i, workflow := range m.workflows {
 		id := workflow.Run.ID
 		item := dialog.Item[intent]{
-			Key:   string(id),
-			Title: oneLine(workflowName(workflow)),
-			Hint:  string(workflow.Run.Status),
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.openWorkflow(id), nil
-			},
+			Key:    string(id),
+			Title:  oneLine(workflowName(workflow)),
+			Hint:   string(workflow.Run.Status),
+			Intent: func(m Model) (Model, tea.Cmd) { return m.openWorkflow(id), nil },
 		}
 		if name := workflow.Run.WorkflowName; name != item.Title {
 			item.Description = oneLine(name)
 		}
 		if pendingAsk(workflow) != nil {
 			item.Marker, item.MarkerColor, item.Hint = "?", m.palette.Warning, "needs answer"
-			item.Intent = func(m Model) (Model, tea.Cmd) {
-				return m.openWorkflowAsk(id)
-			}
+			item.Intent = func(m Model) (Model, tea.Cmd) { return m.openWorkflowAsk(id) }
 		}
 		items[i] = item
 	}
@@ -103,11 +96,10 @@ func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 		},
 		items: func(m Model) []dialog.Item[intent] {
 			workflow, _ := m.findWorkflow(id)
-			ask := pendingAsk(workflow)
-			if ask == nil {
-				return nil
+			if ask := pendingAsk(workflow); ask != nil {
+				return answerItems(id, *ask)
 			}
-			return answerItems(id, *ask)
+			return nil
 		},
 	})
 }
@@ -158,8 +150,8 @@ func (m Model) openWorkflowAskReason(input AnswerWorkflowAskInput, choiceLabel s
 }
 
 func stepLines(palette ui.Palette, workflow WorkflowOverview, width int) []string {
-	lines := make([]string, 0, len(workflow.Steps))
-	for _, step := range workflow.Steps {
+	lines := make([]string, len(workflow.Steps))
+	for i, step := range workflow.Steps {
 		icon, color := "○", palette.Muted
 		switch step.Status {
 		case domain.WorkflowStepCompleted:
@@ -171,18 +163,17 @@ func stepLines(palette ui.Palette, workflow WorkflowOverview, width int) []strin
 		case domain.WorkflowStepFailed:
 			icon, color = "✖", palette.Error
 		}
-		name := ansi.Truncate(oneLine(fmt.Sprintf("%s (%s)", step.Name, step.Kind)), max(width-2, 1), "…")
-		lines = append(lines, lipgloss.NewStyle().Foreground(color).Render(icon)+" "+name)
+		name := ui.Truncate(oneLine(fmt.Sprintf("%s (%s)", step.Name, step.Kind)), max(width-2, 1))
+		lines[i] = ui.Fg(color).Render(icon) + " " + name
 	}
 	return lines
 }
 
 func (m Model) findWorkflow(id domain.WorkflowRunID) (WorkflowOverview, bool) {
-	i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == id })
-	if i < 0 {
-		return WorkflowOverview{}, false
+	if i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == id }); i >= 0 {
+		return m.workflows[i], true
 	}
-	return m.workflows[i], true
+	return WorkflowOverview{}, false
 }
 
 func workflowName(workflow WorkflowOverview) string {
@@ -190,11 +181,10 @@ func workflowName(workflow WorkflowOverview) string {
 }
 
 func pendingAsk(workflow WorkflowOverview) *domain.WorkflowAsk {
-	i := slices.IndexFunc(workflow.Asks, func(a domain.WorkflowAsk) bool { return a.Status == domain.WorkflowAskPending })
-	if i < 0 {
-		return nil
+	if i := slices.IndexFunc(workflow.Asks, func(a domain.WorkflowAsk) bool { return a.Status == domain.WorkflowAskPending }); i >= 0 {
+		return &workflow.Asks[i]
 	}
-	return &workflow.Asks[i]
+	return nil
 }
 
 func (m Model) openSubagents() (Model, tea.Cmd) {
@@ -239,12 +229,10 @@ func (m Model) subagentBody(id domain.NodeID, width int) []string {
 		return []string{"This subagent is no longer listed"}
 	}
 	agent := m.activeProj.Subagents[i]
-	heading := lipgloss.NewStyle().Foreground(m.palette.Muted).Bold(true)
+	heading := ui.Fg(m.palette.Muted).Bold(true)
 	lines := []string{subagentPill(m.palette, agent.Status)}
 	for _, section := range []struct{ title, text string }{
-		{title: "Prompt", text: agent.Prompt},
-		{title: "Progress", text: agent.Progress},
-		{title: "Result", text: agent.Result},
+		{"Prompt", agent.Prompt}, {"Progress", agent.Progress}, {"Result", agent.Result},
 	} {
 		if strings.TrimSpace(section.text) == "" {
 			continue

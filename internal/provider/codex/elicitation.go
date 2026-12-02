@@ -50,7 +50,12 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 		return elicitationCancelled, nil
 	}
 	if !p.asksOnlyForConfirmation() {
-		s.emitNotice(turn, fmt.Sprintf("MCP server %s asked for input that xocode cannot collect, so the request was cancelled", p.ServerName))
+		s.emit(turn.scope.SystemNoticeEvent(
+			turn.nextOrdinal(),
+			fmt.Sprintf("MCP server %s asked for input that xocode cannot collect, so the request was cancelled", p.ServerName),
+			"warning",
+			time.Now().UTC(),
+		))
 		return elicitationCancelled, nil
 	}
 	policy := turn.input.RuntimePolicy
@@ -66,14 +71,13 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	if err != nil {
 		return nil, err
 	}
-	switch decision {
-	case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
+	if provider.IsAcceptedDecision(decision) {
 		return elicitationAccepted, nil
-	case domain.ApprovalCancel:
-		return elicitationCancelled, nil
-	default:
-		return elicitationDeclined, nil
 	}
+	if decision == domain.ApprovalCancel {
+		return elicitationCancelled, nil
+	}
+	return elicitationDeclined, nil
 }
 
 func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) (*activeTurnState, *agentAsker) {
@@ -99,33 +103,4 @@ func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) (*activeT
 		only = turn
 	}
 	return only, nil
-}
-
-func (s *Session) emitNotice(turn *activeTurnState, text string) {
-	now := time.Now().UTC()
-	runID := turn.input.RunID
-	providerThreadID := turn.input.ProviderThread.ID
-	providerTurnID := turn.providerTurnID
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventTurnItemUpdated,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		ProviderThreadID: &providerThreadID,
-		ProviderTurnID:   &providerTurnID,
-		TurnItem: &domain.TurnItem{
-			ID:               domain.NewTurnItemID(),
-			Type:             domain.TurnItemSystemNotice,
-			ThreadID:         turn.input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &providerThreadID,
-			ProviderTurnID:   &providerTurnID,
-			Ordinal:          turn.nextOrdinal(),
-			Status:           domain.TurnItemStatusCompleted,
-			Text:             text,
-			NoticeLevel:      "warning",
-			CreatedBy:        domain.ActorSystem,
-			CompletedAt:      &now,
-			UpdatedAt:        now,
-		},
-	})
 }

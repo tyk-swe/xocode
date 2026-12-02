@@ -2,10 +2,10 @@ package domain
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 )
 
-// EventType enumerates all domain events committed to the EventStore.
 type EventType string
 
 const (
@@ -54,7 +54,6 @@ const (
 	EventContextTransferUpdated EventType = "context-transfer.updated"
 )
 
-// DomainEvent is a single immutable fact emitted by command decision logic.
 type DomainEvent struct {
 	ID                 EventID            `json:"id"`
 	Type               EventType          `json:"type"`
@@ -67,13 +66,7 @@ type DomainEvent struct {
 	OccurredAt         time.Time          `json:"occurredAt"`
 }
 
-// NewDomainEvent marshals payload into a DomainEvent.
-func NewDomainEvent(
-	eventType EventType,
-	threadID ThreadID,
-	payload any,
-	occurredAt time.Time,
-) (DomainEvent, error) {
+func NewDomainEvent(eventType EventType, threadID ThreadID, payload any, occurredAt time.Time) (DomainEvent, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return DomainEvent{}, err
@@ -87,15 +80,12 @@ func NewDomainEvent(
 	}, nil
 }
 
-// StoredEvent wraps a committed DomainEvent with its monotonic global sequence number.
 type StoredEvent struct {
 	Sequence  int64       `json:"sequence"`
 	CommandID *CommandID  `json:"commandId,omitempty"`
 	Event     DomainEvent `json:"event"`
 }
 
-// OutboxEffectType identifies an asynchronous side-effect executed by EffectWorker
-// on a per-thread ordered lane.
 type OutboxEffectType string
 
 const (
@@ -142,31 +132,17 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectWorktreeCleanup,
 }
 
-// IsProcessBoundEffect reports whether effectType must be retired on process loss.
 func IsProcessBoundEffect(effectType OutboxEffectType) bool {
-	for _, t := range ProcessBoundEffectTypes {
-		if t == effectType {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ProcessBoundEffectTypes, effectType)
 }
 
-// IsReplaySafeEffect reports whether effectType can be safely requeued after process loss.
 func IsReplaySafeEffect(effectType OutboxEffectType) bool {
-	for _, t := range ReplaySafeEffectTypes {
-		if t == effectType {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ReplaySafeEffectTypes, effectType)
 }
 
-// OutboxEffectRequest is the typed payload for an outbox effect row.
 type OutboxEffectRequest struct {
 	Type OutboxEffectType `json:"type"`
 
-	// Turn / run targeting
 	RunID                *RunID             `json:"runId,omitempty"`
 	SourceRunID          *RunID             `json:"sourceRunId,omitempty"`
 	InterruptedAttemptID *RunAttemptID      `json:"interruptedAttemptId,omitempty"`
@@ -180,24 +156,20 @@ type OutboxEffectRequest struct {
 	Reason               string             `json:"reason,omitempty"`
 	Cause                string             `json:"cause,omitempty"` // e.g., "provider_exit"
 
-	// Runtime request response fields
 	RequestID *RuntimeRequestID `json:"requestId,omitempty"`
 	Decision  *ApprovalDecision `json:"decision,omitempty"`
 	Feedback  string            `json:"feedback,omitempty"`
 	Answers   UserInputAnswers  `json:"answers,omitempty"`
 
-	// Checkpoint / rollback fields
 	CheckpointID *CheckpointID      `json:"checkpointId,omitempty"`
 	ScopeID      *CheckpointScopeID `json:"scopeId,omitempty"`
 	RestoreFiles bool               `json:"restoreFiles,omitempty"`
 
-	// Subagent targeting (for subagent interrupt)
 	SubagentID   *NodeID `json:"subagentId,omitempty"`
 	NativeTaskID string  `json:"nativeTaskId,omitempty"`
 
 	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
 
-	// Worktree cleanup
 	WorktreePath string `json:"worktreePath,omitempty"`
 }
 
@@ -211,7 +183,6 @@ const (
 	OutboxStatusCancelled OutboxEffectStatus = "cancelled"
 )
 
-// OutboxEffect is a persisted row in the effect outbox table.
 type OutboxEffect struct {
 	ID           EffectID            `json:"id"`
 	CommandID    CommandID           `json:"commandId"`
@@ -227,7 +198,6 @@ type OutboxEffect struct {
 	LastError    string              `json:"lastError,omitempty"`
 }
 
-// PendingOutboxEffect is passed to OutboxStore.Enqueue within the atomic commit TX.
 type PendingOutboxEffect struct {
 	ID          EffectID            `json:"id"`
 	CommandID   CommandID           `json:"commandId"`

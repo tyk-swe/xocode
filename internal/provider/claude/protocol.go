@@ -152,7 +152,6 @@ type TaskPatch struct {
 	Status string `json:"status,omitempty"`
 }
 
-// SystemInitMessage is emitted as {"type":"system","subtype":"init",...}.
 type SystemInitMessage struct {
 	Type              string   `json:"type"`
 	Subtype           string   `json:"subtype"`
@@ -164,7 +163,6 @@ type SystemInitMessage struct {
 	ClaudeCodeVersion string   `json:"claude_code_version,omitempty"`
 }
 
-// SystemStatusMessage is emitted as {"type":"system","subtype":"status",...}.
 type SystemStatusMessage struct {
 	Type           string  `json:"type"`
 	Subtype        string  `json:"subtype"`
@@ -173,7 +171,6 @@ type SystemStatusMessage struct {
 	PermissionMode string  `json:"permissionMode,omitempty"`
 }
 
-// StreamEventMessage wraps Anthropic SSE events emitted with --include-partial-messages.
 type StreamEventMessage struct {
 	Type            string          `json:"type"`
 	UUID            string          `json:"uuid,omitempty"`
@@ -182,7 +179,6 @@ type StreamEventMessage struct {
 	Event           StreamEventBody `json:"event"`
 }
 
-// StreamEventBody represents an Anthropic streaming event payload.
 type StreamEventBody struct {
 	Type         string         `json:"type"`
 	Index        int            `json:"index,omitempty"`
@@ -192,7 +188,6 @@ type StreamEventBody struct {
 	Usage        *Usage         `json:"usage,omitempty"`
 }
 
-// MessageHeader appears inside message_start stream events.
 type MessageHeader struct {
 	ID    string `json:"id,omitempty"`
 	Model string `json:"model,omitempty"`
@@ -200,7 +195,6 @@ type MessageHeader struct {
 	Usage *Usage `json:"usage,omitempty"`
 }
 
-// StreamDelta represents content_block_delta / message_delta payloads.
 type StreamDelta struct {
 	Type        string `json:"type,omitempty"`
 	Text        string `json:"text,omitempty"`
@@ -209,7 +203,6 @@ type StreamDelta struct {
 	StopReason  string `json:"stop_reason,omitempty"`
 }
 
-// ContentBlock represents an Anthropic message content block.
 type ContentBlock struct {
 	Type      string          `json:"type"`
 	ID        string          `json:"id,omitempty"`
@@ -222,7 +215,6 @@ type ContentBlock struct {
 	IsError   bool            `json:"is_error,omitempty"`
 }
 
-// Usage captures token counts reported by Claude API / CLI messages.
 type Usage struct {
 	InputTokens              *int64 `json:"input_tokens,omitempty"`
 	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens,omitempty"`
@@ -230,61 +222,36 @@ type Usage struct {
 	OutputTokens             *int64 `json:"output_tokens,omitempty"`
 }
 
-// TotalInputTokens sums uncached, cache-creation, and cache-read input tokens.
+func positiveInt64(p *int64) int64 {
+	if p != nil && *p > 0 {
+		return *p
+	}
+	return 0
+}
+
 func (u Usage) TotalInputTokens() int64 {
-	var total int64
-	if u.InputTokens != nil && *u.InputTokens > 0 {
-		total += *u.InputTokens
-	}
-	if u.CacheCreationInputTokens != nil && *u.CacheCreationInputTokens > 0 {
-		total += *u.CacheCreationInputTokens
-	}
-	if u.CacheReadInputTokens != nil && *u.CacheReadInputTokens > 0 {
-		total += *u.CacheReadInputTokens
-	}
-	return total
+	return positiveInt64(u.InputTokens) + positiveInt64(u.CacheCreationInputTokens) + positiveInt64(u.CacheReadInputTokens)
 }
 
-// CachedInputTokens returns cache_read_input_tokens (clamped >= 0).
-func (u Usage) CachedInputTokens() int64 {
-	if u.CacheReadInputTokens != nil && *u.CacheReadInputTokens > 0 {
-		return *u.CacheReadInputTokens
+func (u Usage) CachedInputTokens() int64 { return positiveInt64(u.CacheReadInputTokens) }
+func (u Usage) OutputTokenCount() int64  { return positiveInt64(u.OutputTokens) }
+
+func overrideInt64Ptr(dst **int64, src *int64) {
+	if src != nil {
+		v := *src
+		*dst = &v
 	}
-	return 0
 }
 
-// OutputTokenCount returns output_tokens (clamped >= 0).
-func (u Usage) OutputTokenCount() int64 {
-	if u.OutputTokens != nil && *u.OutputTokens > 0 {
-		return *u.OutputTokens
-	}
-	return 0
-}
-
-// MergeStreamUsage merges a cumulative message_delta Usage into message_start Usage.
-// Absent/null fields retain previous values; explicit non-nil values replace them.
 func MergeStreamUsage(current, delta Usage) Usage {
 	out := current
-	if delta.InputTokens != nil {
-		v := *delta.InputTokens
-		out.InputTokens = &v
-	}
-	if delta.CacheCreationInputTokens != nil {
-		v := *delta.CacheCreationInputTokens
-		out.CacheCreationInputTokens = &v
-	}
-	if delta.CacheReadInputTokens != nil {
-		v := *delta.CacheReadInputTokens
-		out.CacheReadInputTokens = &v
-	}
-	if delta.OutputTokens != nil {
-		v := *delta.OutputTokens
-		out.OutputTokens = &v
-	}
+	overrideInt64Ptr(&out.InputTokens, delta.InputTokens)
+	overrideInt64Ptr(&out.CacheCreationInputTokens, delta.CacheCreationInputTokens)
+	overrideInt64Ptr(&out.CacheReadInputTokens, delta.CacheReadInputTokens)
+	overrideInt64Ptr(&out.OutputTokens, delta.OutputTokens)
 	return out
 }
 
-// AssistantMessagePayload is the nested Anthropic message object on assistant frames.
 type AssistantMessagePayload struct {
 	ID         string         `json:"id,omitempty"`
 	Role       string         `json:"role,omitempty"`
@@ -294,12 +261,10 @@ type AssistantMessagePayload struct {
 	Usage      *Usage         `json:"usage,omitempty"`
 }
 
-// APIErrorParams carries undeclared rate-limit metadata repeated on blocked assistant responses.
 type APIErrorParams struct {
 	RateLimitInfo *RateLimitInfo `json:"rate_limit_info,omitempty"`
 }
 
-// AssistantMessage is emitted as {"type":"assistant",...}.
 type AssistantMessage struct {
 	Type            string                  `json:"type"`
 	UUID            string                  `json:"uuid,omitempty"`
@@ -310,13 +275,11 @@ type AssistantMessage struct {
 	APIErrorParams  *APIErrorParams         `json:"api_error_params,omitempty"`
 }
 
-// UserMessagePayload is the nested message object on user frames (tool results).
 type UserMessagePayload struct {
 	Role    string          `json:"role,omitempty"`
 	Content json.RawMessage `json:"content,omitempty"`
 }
 
-// UserMessage is emitted as {"type":"user",...}, typically carrying tool_result blocks.
 type UserMessage struct {
 	Type            string             `json:"type"`
 	UUID            string             `json:"uuid,omitempty"`
@@ -339,7 +302,6 @@ type fileEditResult struct {
 	} `json:"structuredPatch"`
 }
 
-// FilePatch returns the unified diff of a file edit result, or "" for any other tool result.
 func (u *UserMessage) FilePatch() string {
 	var res fileEditResult
 	if json.Unmarshal(u.ToolUseResult, &res) != nil || res.FilePath == "" {
@@ -359,42 +321,34 @@ func (u *UserMessage) FilePatch() string {
 	return patch.String()
 }
 
-// ContentBlocks decodes UserMessage.Message.Content if it is a JSON array of ContentBlocks.
 func (u *UserMessage) ContentBlocks() []ContentBlock {
-	if u == nil || len(u.Message.Content) == 0 {
-		return nil
-	}
-	trimmed := strings.TrimSpace(string(u.Message.Content))
-	if !strings.HasPrefix(trimmed, "[") {
+	if u == nil || len(u.Message.Content) == 0 || !strings.HasPrefix(strings.TrimSpace(string(u.Message.Content)), "[") {
 		return nil
 	}
 	var blocks []ContentBlock
-	if err := json.Unmarshal(u.Message.Content, &blocks); err != nil {
+	if json.Unmarshal(u.Message.Content, &blocks) != nil {
 		return nil
 	}
 	return blocks
 }
 
-// ResultMessage is emitted at turn completion as {"type":"result",...}.
 type ResultMessage struct {
-	Type           string   `json:"type"`
-	Subtype        string   `json:"subtype"`
-	UUID           string   `json:"uuid,omitempty"`
-	SessionID      string   `json:"session_id,omitempty"`
-	IsError        bool     `json:"is_error"`
-	Result         string   `json:"result,omitempty"`
-	Errors         []string `json:"errors,omitempty"`
-	DurationMS     int64    `json:"duration_ms,omitempty"`
-	NumTurns       int      `json:"num_turns,omitempty"`
-	TotalCostUSD   float64  `json:"total_cost_usd,omitempty"`
-	Usage          *Usage   `json:"usage,omitempty"`
-	TerminalReason string   `json:"terminal_reason,omitempty"`
-	APIErrorStatus *int     `json:"api_error_status,omitempty"`
-
-	Origin *ResultOrigin `json:"origin,omitempty"`
+	Type           string        `json:"type"`
+	Subtype        string        `json:"subtype"`
+	UUID           string        `json:"uuid,omitempty"`
+	SessionID      string        `json:"session_id,omitempty"`
+	IsError        bool          `json:"is_error"`
+	Result         string        `json:"result,omitempty"`
+	Errors         []string      `json:"errors,omitempty"`
+	DurationMS     int64         `json:"duration_ms,omitempty"`
+	NumTurns       int           `json:"num_turns,omitempty"`
+	TotalCostUSD   float64       `json:"total_cost_usd,omitempty"`
+	Usage          *Usage        `json:"usage,omitempty"`
+	TerminalReason string        `json:"terminal_reason,omitempty"`
+	APIErrorStatus *int          `json:"api_error_status,omitempty"`
+	Origin         *ResultOrigin `json:"origin,omitempty"`
 }
 
-// RateLimitInfo describes a Claude rate-limit window or rejection.
 type RateLimitInfo struct {
 	Status        string   `json:"status,omitempty"`
 	RateLimitType string   `json:"rateLimitType,omitempty"`
@@ -403,14 +357,12 @@ type RateLimitInfo struct {
 	OverageStatus string   `json:"overageStatus,omitempty"`
 }
 
-// RateLimitEventMessage is emitted as {"type":"rate_limit_event",...}.
 type RateLimitEventMessage struct {
 	Type          string        `json:"type"`
 	SessionID     string        `json:"session_id,omitempty"`
 	RateLimitInfo RateLimitInfo `json:"rate_limit_info"`
 }
 
-// ControlRequestBody is the inner "request" object inside a control_request frame.
 type ControlRequestBody struct {
 	Subtype               string          `json:"subtype"`
 	ToolName              string          `json:"tool_name,omitempty"`
@@ -428,30 +380,26 @@ type ControlRequestBody struct {
 	Settings              map[string]any  `json:"settings,omitempty"`
 }
 
-// ControlRequestMessage is sent in either direction as {"type":"control_request",...}.
 type ControlRequestMessage struct {
 	Type      string             `json:"type"`
 	RequestID string             `json:"request_id"`
 	Request   ControlRequestBody `json:"request"`
 }
 
-// ControlResponseBody is the inner "response" object inside a control_response frame.
 type ControlResponseBody struct {
-	Subtype   string          `json:"subtype"` // "success" or "error"
+	Subtype   string          `json:"subtype"`
 	RequestID string          `json:"request_id"`
 	Response  json.RawMessage `json:"response,omitempty"`
 	Error     string          `json:"error,omitempty"`
 }
 
-// ControlResponseMessage is sent in either direction as {"type":"control_response",...}.
 type ControlResponseMessage struct {
 	Type     string              `json:"type"`
 	Response ControlResponseBody `json:"response"`
 }
 
-// PermissionResult is the payload returned in response to a `can_use_tool` control_request.
 type PermissionResult struct {
-	Behavior           string          `json:"behavior"` // "allow" or "deny"
+	Behavior           string          `json:"behavior"`
 	UpdatedInput       json.RawMessage `json:"updatedInput,omitempty"`
 	UpdatedPermissions json.RawMessage `json:"updatedPermissions,omitempty"`
 	Message            string          `json:"message,omitempty"`
@@ -459,12 +407,10 @@ type PermissionResult struct {
 	ToolUseID          string          `json:"toolUseID,omitempty"`
 }
 
-// AskUserQuestionInput decodes the tool input of Claude's AskUserQuestion tool.
 type AskUserQuestionInput struct {
 	Questions []AskUserQuestionItem `json:"questions"`
 }
 
-// AskUserQuestionItem represents one structured question from AskUserQuestion.
 type AskUserQuestionItem struct {
 	Header      string                  `json:"header,omitempty"`
 	Question    string                  `json:"question"`
@@ -472,13 +418,11 @@ type AskUserQuestionItem struct {
 	Options     []AskUserQuestionOption `json:"options,omitempty"`
 }
 
-// AskUserQuestionOption represents a selectable option in AskUserQuestion.
 type AskUserQuestionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 }
 
-// OutgoingUserMessage is the NDJSON frame sent to Claude CLI stdin to start or steer a turn.
 type OutgoingUserMessage struct {
 	Type            string              `json:"type"`
 	UUID            string              `json:"uuid,omitempty"`
@@ -529,52 +473,39 @@ func (b OutgoingMessageBody) MarshalJSON() ([]byte, error) {
 	}{b.Role, blocks})
 }
 
-// NewUserPromptFrame constructs an outgoing user prompt NDJSON frame.
 func NewUserPromptFrame(sessionID, commandID string, body OutgoingMessageBody) OutgoingUserMessage {
-	return OutgoingUserMessage{
-		Type:            "user",
-		UUID:            commandID,
-		SessionID:       sessionID,
-		ParentToolUseID: nil,
-		Message:         body,
-	}
+	return OutgoingUserMessage{Type: "user", UUID: commandID, SessionID: sessionID, Message: body}
 }
 
-// NewControlRequestFrame constructs an outgoing client->CLI control_request frame.
 func NewControlRequestFrame(requestID string, body ControlRequestBody) ControlRequestMessage {
-	return ControlRequestMessage{
-		Type:      "control_request",
-		RequestID: requestID,
-		Request:   body,
-	}
+	return ControlRequestMessage{Type: "control_request", RequestID: requestID, Request: body}
 }
 
-// NewControlSuccessResponse constructs a client->CLI control_response with subtype "success".
 func NewControlSuccessResponse(requestID string, payload any) (ControlResponseMessage, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return ControlResponseMessage{}, fmt.Errorf("marshal control response payload: %w", err)
 	}
 	return ControlResponseMessage{
-		Type: "control_response",
-		Response: ControlResponseBody{
-			Subtype:   "success",
-			RequestID: requestID,
-			Response:  raw,
-		},
+		Type:     "control_response",
+		Response: ControlResponseBody{Subtype: "success", RequestID: requestID, Response: raw},
 	}, nil
 }
 
-// NewControlErrorResponse constructs a client->CLI control_response with subtype "error".
 func NewControlErrorResponse(requestID, errMsg string) ControlResponseMessage {
 	return ControlResponseMessage{
-		Type: "control_response",
-		Response: ControlResponseBody{
-			Subtype:   "error",
-			RequestID: requestID,
-			Error:     errMsg,
-		},
+		Type:     "control_response",
+		Response: ControlResponseBody{Subtype: "error", RequestID: requestID, Error: errMsg},
 	}
+}
+
+func decodeFrameInto[T any](line []byte, dst **T, label string) error {
+	var msg T
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return fmt.Errorf("decode %s: %w", label, err)
+	}
+	*dst = &msg
+	return nil
 }
 
 func ParseFrame(line []byte) (*Frame, error) {
@@ -583,90 +514,44 @@ func ParseFrame(line []byte) (*Frame, error) {
 		return nil, fmt.Errorf("decode claude frame: %w", err)
 	}
 
+	var err error
 	switch frame.Type {
 	case "system":
 		switch frame.Subtype {
 		case "init":
-			var msg SystemInitMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
-				return nil, fmt.Errorf("decode system init: %w", err)
-			}
-			frame.SystemInit = &msg
+			err = decodeFrameInto(line, &frame.SystemInit, "system init")
 		case "status":
-			var msg SystemStatusMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
-				return nil, fmt.Errorf("decode system status: %w", err)
-			}
-			frame.SystemStatus = &msg
+			err = decodeFrameInto(line, &frame.SystemStatus, "system status")
 		case "task_started", "task_progress", "task_updated", "task_notification":
-			var msg TaskMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
-				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
-			}
-			frame.Task = &msg
+			err = decodeFrameInto(line, &frame.Task, "system "+frame.Subtype)
 		case "background_tasks_changed":
-			var msg BackgroundTasksMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
-				return nil, fmt.Errorf("decode system %s: %w", frame.Subtype, err)
-			}
-			frame.Background = &msg
+			err = decodeFrameInto(line, &frame.Background, "system "+frame.Subtype)
 		}
 	case "command_lifecycle":
-		var msg CommandLifecycle
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode command_lifecycle: %w", err)
-		}
-		frame.Command = &msg
+		err = decodeFrameInto(line, &frame.Command, "command_lifecycle")
 	case "stream_event":
-		var msg StreamEventMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode stream_event: %w", err)
-		}
-		frame.StreamEvent = &msg
+		err = decodeFrameInto(line, &frame.StreamEvent, "stream_event")
 	case "assistant":
-		var msg AssistantMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode assistant: %w", err)
-		}
-		frame.Assistant = &msg
+		err = decodeFrameInto(line, &frame.Assistant, "assistant")
 	case "user":
-		var msg UserMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode user: %w", err)
-		}
-		frame.User = &msg
+		err = decodeFrameInto(line, &frame.User, "user")
 	case "result":
-		var msg ResultMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode result: %w", err)
-		}
-		frame.Result = &msg
+		err = decodeFrameInto(line, &frame.Result, "result")
 	case "rate_limit_event":
-		var msg RateLimitEventMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode rate_limit_event: %w", err)
-		}
-		frame.RateLimitEvent = &msg
+		err = decodeFrameInto(line, &frame.RateLimitEvent, "rate_limit_event")
 	case "control_request":
-		var msg ControlRequestMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode control_request: %w", err)
-		}
-		frame.ControlRequest = &msg
+		err = decodeFrameInto(line, &frame.ControlRequest, "control_request")
 	case "control_response":
-		var msg ControlResponseMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			return nil, fmt.Errorf("decode control_response: %w", err)
-		}
-		frame.ControlResponse = &msg
+		err = decodeFrameInto(line, &frame.ControlResponse, "control_response")
 	}
-
+	if err != nil {
+		return nil, err
+	}
 	return &frame, nil
 }
 
-// FailureClassification represents a normalized provider failure derived from Claude frames.
 type FailureClassification struct {
-	Class     string // "usage_limit", "provider_error", "transport_error"
+	Class     string
 	Code      string
 	Message   string
 	Retryable bool
@@ -676,26 +561,19 @@ type FailureClassification struct {
 var gatewayResetAfterPattern = regexp.MustCompile(`\(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)`)
 var gateway503RateLimitPattern = regexp.MustCompile(`^API Error: 503 \[[^\]\r\n]+\] \[429\]: \{"type":"error","error":\{"type":"rate_limit_error",[^\r\n]*\} \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)`)
 
-// ParseResetAfter extracts a "(reset after 1h 2m 3s)" duration relative to now.
 func ParseResetAfter(text string, now time.Time) *time.Time {
 	m := gatewayResetAfterPattern.FindStringSubmatch(text)
 	if len(m) == 0 {
 		return nil
 	}
+	multipliers := [3]int64{3600, 60, 1}
 	var secs int64
-	if m[1] != "" {
-		if v, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			secs += v * 3600
+	for i, mult := range multipliers {
+		if m[i+1] == "" {
+			continue
 		}
-	}
-	if m[2] != "" {
-		if v, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-			secs += v * 60
-		}
-	}
-	if m[3] != "" {
-		if v, err := strconv.ParseInt(m[3], 10, 64); err == nil {
-			secs += v
+		if v, err := strconv.ParseInt(m[i+1], 10, 64); err == nil {
+			secs += v * mult
 		}
 	}
 	if secs <= 0 {
@@ -705,7 +583,6 @@ func ParseResetAfter(text string, now time.Time) *time.Time {
 	return &t
 }
 
-// ResetTimeFromEpochSeconds converts a positive Unix epoch seconds float to *time.Time.
 func ResetTimeFromEpochSeconds(resetsAt *float64) *time.Time {
 	if resetsAt == nil || *resetsAt <= 0 {
 		return nil
@@ -716,14 +593,20 @@ func ResetTimeFromEpochSeconds(resetsAt *float64) *time.Time {
 	return &t
 }
 
-// ClassifyResultFailure converts a Claude ResultMessage into a FailureClassification if it failed.
-// Returns nil when the result represents a normal success.
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
 func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitResetAt *time.Time, usageLimited bool) *FailureClassification {
 	if msg == nil {
 		return nil
 	}
 
-	// Gateway 503 wrapping 429 rate_limit_error.
 	if msg.Subtype == "success" && msg.IsError && msg.TerminalReason == "api_error" &&
 		msg.APIErrorStatus != nil && *msg.APIErrorStatus == 503 &&
 		gateway503RateLimitPattern.MatchString(msg.Result) {
@@ -740,23 +623,15 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		}
 	}
 
-	is401 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 401
-	is429 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 429
-	is529 := msg.APIErrorStatus != nil && *msg.APIErrorStatus == 529
+	status := 0
+	if msg.APIErrorStatus != nil {
+		status = *msg.APIErrorStatus
+	}
 	textLower := strings.ToLower(msg.Result + " " + strings.Join(msg.Errors, " "))
-	looksLikeAuthError := is401 ||
-		strings.Contains(textLower, "authentication_error") ||
-		strings.Contains(textLower, "invalid api key") ||
-		strings.Contains(textLower, "not logged in") ||
-		strings.Contains(textLower, "please run /login") ||
-		strings.Contains(textLower, "claude login") ||
-		strings.Contains(textLower, "unauthorized")
-	looksLikeUsageLimit := usageLimited || is429 ||
-		strings.Contains(textLower, "rate limit") ||
-		strings.Contains(textLower, "rate_limit") ||
-		strings.Contains(textLower, "usage limit") ||
-		strings.Contains(textLower, "quota exceeded") ||
-		strings.Contains(textLower, "hit your limit")
+	looksLikeAuthError := status == 401 ||
+		containsAny(textLower, "authentication_error", "invalid api key", "not logged in", "please run /login", "claude login", "unauthorized")
+	looksLikeUsageLimit := usageLimited || status == 429 ||
+		containsAny(textLower, "rate limit", "rate_limit", "usage limit", "quota exceeded", "hit your limit")
 
 	if msg.Subtype == "success" && !msg.IsError && !looksLikeUsageLimit {
 		return nil
@@ -775,7 +650,6 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	} else if msg.TerminalReason != "" {
 		code = msg.TerminalReason
 	}
-
 	if strings.Contains(textLower, "no conversation found with session id") {
 		code = provider.FailureNativeThreadUnavailable
 	}
@@ -784,15 +658,16 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	if message == "" && len(msg.Errors) > 0 {
 		message = strings.TrimSpace(strings.Join(msg.Errors, "\n"))
 	}
-	if looksLikeAuthError {
+	switch {
+	case looksLikeAuthError:
 		if message == "" {
 			message = "Claude authentication failed. Run `claude login` or set ANTHROPIC_API_KEY."
-		} else if !strings.Contains(textLower, "claude login") && !strings.Contains(textLower, "anthropic_api_key") {
-			message = message + " (run `claude login` or check ANTHROPIC_API_KEY)"
+		} else if !containsAny(textLower, "claude login", "anthropic_api_key") {
+			message += " (run `claude login` or check ANTHROPIC_API_KEY)"
 		}
-	} else if is529 {
+	case status == 529:
 		message = "Claude API is overloaded (529). Try again shortly."
-	} else if is429 && message == "" {
+	case status == 429 && message == "":
 		message = "Claude API rate limit reached. Try again later."
 	}
 	if message == "" {
@@ -800,7 +675,7 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	}
 
 	resetAt := rateLimitResetAt
-	if resetAt == nil && (is429 || looksLikeUsageLimit) {
+	if resetAt == nil && (status == 429 || looksLikeUsageLimit) {
 		resetAt = ParseResetAfter(msg.Result, receivedAt)
 	}
 
@@ -808,25 +683,24 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		Class:     class,
 		Code:      code,
 		Message:   message,
-		Retryable: !looksLikeAuthError && (is429 || is529 || class == string(domain.FailureClassUsageLimit)),
+		Retryable: !looksLikeAuthError && (status == 429 || status == 529 || class == string(domain.FailureClassUsageLimit)),
 		ResetAt:   resetAt,
 	}
 }
 
-// ExtractToolResultText extracts a human-readable string from a tool_result content field.
 func ExtractToolResultText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
+	if json.Unmarshal(raw, &s) == nil {
 		return s
 	}
 	var blocks []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(raw, &blocks); err == nil {
+	if json.Unmarshal(raw, &blocks) == nil {
 		parts := make([]string, 0, len(blocks))
 		for _, b := range blocks {
 			if b.Text != "" {
@@ -840,13 +714,9 @@ func ExtractToolResultText(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// ExtractProposedPlanMarkdown reads the plan markdown from an ExitPlanMode tool input.
 func ExtractProposedPlanMarkdown(input json.RawMessage) string {
-	if len(input) == 0 {
-		return ""
-	}
 	var obj map[string]any
-	if err := json.Unmarshal(input, &obj); err != nil {
+	if len(input) == 0 || json.Unmarshal(input, &obj) != nil {
 		return ""
 	}
 	for _, key := range []string{"plan", "markdown", "content"} {
@@ -857,7 +727,6 @@ func ExtractProposedPlanMarkdown(input json.RawMessage) string {
 	return ""
 }
 
-// SummarizeToolRequest builds a concise prompt description for a Claude tool approval.
 func SummarizeToolRequest(toolName string, input json.RawMessage) string {
 	var obj map[string]any
 	if len(input) > 0 {

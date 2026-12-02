@@ -13,10 +13,9 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// ToolCallScript describes a deterministic tool call emitted during a mock turn.
 type ToolCallScript struct {
 	ItemID       domain.TurnItemID
-	Type         domain.TurnItemType // defaults to TurnItemCommandExecution
+	Type         domain.TurnItemType
 	ToolName     string
 	Command      string
 	OutputChunks []string
@@ -25,7 +24,6 @@ type ToolCallScript struct {
 	DiffStr      string
 }
 
-// ApprovalScript pauses the mock turn until RespondToRuntimeRequest is received.
 type ApprovalScript struct {
 	RequestID  domain.RuntimeRequestID
 	ToolItemID *domain.TurnItemID
@@ -35,13 +33,11 @@ type ApprovalScript struct {
 	Options    []domain.ApprovalOption
 }
 
-// QuestionScript pauses the mock turn until RespondToRuntimeRequest provides answers.
 type QuestionScript struct {
 	RequestID domain.RuntimeRequestID
 	Questions []domain.UserInputQuestion
 }
 
-// TurnScript configures the exact deterministic event sequence for one StartTurn call.
 type TurnScript struct {
 	StartTurnErr     error
 	ReasoningDeltas  []string
@@ -62,7 +58,6 @@ type TurnScript struct {
 	BackgroundWork   bool
 }
 
-// RecordedResponse captures a runtime-request response received by a mock session.
 type RecordedResponse struct {
 	RequestID domain.RuntimeRequestID
 	Decision  *domain.ApprovalDecision
@@ -70,7 +65,6 @@ type RecordedResponse struct {
 	Answers   domain.UserInputAnswers
 }
 
-// Adapter is a deterministic, thread-safe ProviderAdapter for unit & V2 scenario tests.
 type Adapter struct {
 	mu           sync.Mutex
 	instanceID   domain.ProviderInstanceID
@@ -120,7 +114,6 @@ func (a *Adapter) offerTools(threadID domain.ThreadID, tools *provider.ToolServe
 	a.toolServers[threadID] = *tools
 }
 
-// DefaultCapabilities returns full Orchestrator V2 capabilities for the mock adapter.
 func DefaultCapabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -128,7 +121,6 @@ func DefaultCapabilities() domain.ProviderCapabilities {
 			SupportsModelSwitchInSession:              true,
 			SupportsProviderSwitchingViaHandoff:       true,
 			SupportsRuntimeModeSwitchInSession:        true,
-			PendingRequestsSurviveRestart:             false,
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:      true,
@@ -228,63 +220,59 @@ func DefaultCapabilities() domain.ProviderCapabilities {
 	}
 }
 
-// Option customizes a MockAdapter at construction time.
 type Option func(*Adapter)
 
 func WithInstanceID(id domain.ProviderInstanceID) Option {
 	return func(a *Adapter) { a.instanceID = id }
 }
-
 func WithDriver(driver domain.ProviderDriverKind) Option {
 	return func(a *Adapter) { a.driver = driver }
 }
-
-func WithDisplayName(name string) Option {
-	return func(a *Adapter) { a.displayName = name }
-}
-
+func WithDisplayName(name string) Option { return func(a *Adapter) { a.displayName = name } }
 func WithCapabilities(caps domain.ProviderCapabilities) Option {
 	return func(a *Adapter) { a.capabilities = caps }
 }
-
 func WithDefaultScript(script TurnScript) Option {
 	return func(a *Adapter) { a.defaultScript = script }
 }
-
 func WithScripts(scripts ...TurnScript) Option {
 	return func(a *Adapter) { a.scripts = append(a.scripts, scripts...) }
 }
-
-func WithRespondError(err error) Option {
-	return func(a *Adapter) { a.respondErr = err }
-}
-
+func WithRespondError(err error) Option { return func(a *Adapter) { a.respondErr = err } }
 func WithInterruptHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.interruptHook = hook }
 }
-
 func WithOpenHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.openHook = hook }
 }
-
 func WithRollbackHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.rollbackHook = hook }
 }
-
 func WithResumeHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.resumeHook = hook }
 }
-
 func WithLivePermissions(err error) Option {
-	return func(a *Adapter) {
-		a.livePermissions, a.permissionErr = true, err
-	}
+	return func(a *Adapter) { a.livePermissions, a.permissionErr = true, err }
+}
+
+func lockedClone[T any](mu *sync.Mutex, src *[]T) []T {
+	mu.Lock()
+	defer mu.Unlock()
+	return slices.Clone(*src)
 }
 
 func (a *Adapter) AppliedPolicies() []provider.RuntimePolicy {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return slices.Clone(a.appliedPolicies)
+	return lockedClone(&a.mu, &a.appliedPolicies)
+}
+func (a *Adapter) StartCalls() []provider.StartTurnInput { return lockedClone(&a.mu, &a.startCalls) }
+func (a *Adapter) SteerCalls() []provider.SteerTurnInput { return lockedClone(&a.mu, &a.steerCalls) }
+func (a *Adapter) InterruptCalls() []provider.InterruptTurnInput {
+	return lockedClone(&a.mu, &a.interrupts)
+}
+func (a *Adapter) Responses() []RecordedResponse         { return lockedClone(&a.mu, &a.responses) }
+func (a *Adapter) ForkCalls() []provider.ForkThreadInput { return lockedClone(&a.mu, &a.forks) }
+func (a *Adapter) RollbackCalls() []provider.RollbackThreadInput {
+	return lockedClone(&a.mu, &a.rollbacks)
 }
 
 type liveSession struct{ *Session }
@@ -317,7 +305,6 @@ func (a *Adapter) Driver() domain.ProviderDriverKind         { return a.driver }
 func (a *Adapter) DisplayName() string                       { return a.displayName }
 func (a *Adapter) Capabilities() domain.ProviderCapabilities { return a.capabilities }
 
-// EnqueueScript appends one or more scripted turn behaviors to the FIFO queue.
 func (a *Adapter) EnqueueScript(scripts ...TurnScript) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -355,13 +342,7 @@ func defaultMockOptions() []provider.ModelOptionDescriptor {
 				{ID: "max", Label: "Max"},
 			},
 		},
-		{
-			ID:          "fastMode",
-			Label:       "Fast Mode",
-			Kind:        provider.ModelOptionBoolean,
-			Role:        "speed",
-			DefaultBool: false,
-		},
+		{ID: "fastMode", Label: "Fast Mode", Kind: provider.ModelOptionBoolean, Role: "speed"},
 	}
 }
 
@@ -378,23 +359,12 @@ func (a *Adapter) Probe(_ context.Context) provider.ProbeResult {
 		DefaultModel: "mock-model-1",
 		Models: []provider.ModelInfo{
 			{
-				ID:                "mock-model-1",
-				DisplayName:       "Mock Model 1",
-				Description:       "Default deterministic mock model",
-				ContextWindow:     200000,
-				IsDefault:         true,
-				SupportsReasoning: true,
-				SupportsPlanMode:  true,
-				Options:           defaultMockOptions(),
+				ID: "mock-model-1", DisplayName: "Mock Model 1", Description: "Default deterministic mock model",
+				ContextWindow: 200000, IsDefault: true, SupportsReasoning: true, SupportsPlanMode: true, Options: defaultMockOptions(),
 			},
 			{
-				ID:                "mock-model-2",
-				DisplayName:       "Mock Model 2",
-				Description:       "Secondary deterministic mock model",
-				ContextWindow:     200000,
-				SupportsReasoning: true,
-				SupportsPlanMode:  true,
-				Options:           defaultMockOptions(),
+				ID: "mock-model-2", DisplayName: "Mock Model 2", Description: "Secondary deterministic mock model",
+				ContextWindow: 200000, SupportsReasoning: true, SupportsPlanMode: true, Options: defaultMockOptions(),
 			},
 		},
 		Capabilities: a.capabilities,
@@ -403,11 +373,7 @@ func (a *Adapter) Probe(_ context.Context) provider.ProbeResult {
 
 func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
 	res := a.Probe(ctx)
-	return provider.ModelCatalog{
-		Models:       res.Models,
-		DefaultModel: res.DefaultModel,
-		Source:       "mock",
-	}, nil
+	return provider.ModelCatalog{Models: res.Models, DefaultModel: res.DefaultModel, Source: "mock"}, nil
 }
 
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
@@ -417,25 +383,12 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		}
 	}
 	now := time.Now().UTC()
-	sessID := input.ProviderSessionID
-	if sessID == "" {
-		sessID = domain.NewProviderSessionID()
-	}
-	ps := domain.ProviderSession{
-		ID:                 sessID,
-		Driver:             a.driver,
-		ProviderInstanceID: a.instanceID,
-		Status:             domain.ProviderSessionReady,
-		Cwd:                input.RuntimePolicy.Cwd,
-		Model:              input.ModelSelection.Model,
-		Capabilities:       a.capabilities,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
+	sessID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
+	ps := provider.NewProviderSession(sessID, a.driver, a.instanceID, domain.ProviderSessionReady, input.RuntimePolicy.Cwd, input.ModelSelection.Model, a.capabilities, now)
 	s := &Session{
 		adapter:         a,
 		providerSession: ps,
-		events:          make(chan provider.ProviderEvent, 256),
+		emitter:         provider.NewEventEmitter(a.driver, sessID, 256),
 		threads:         make(map[domain.ProviderThreadID]*mockThreadState),
 		pendingReqs:     make(map[domain.RuntimeRequestID]chan provider.RespondToRequestInput),
 		interruptCh:     make(map[domain.ProviderTurnID]chan struct{}),
@@ -451,54 +404,15 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	a.mu.Unlock()
 
 	s.emit(provider.ProviderEvent{
-		Type:              provider.EventSessionUpdated,
-		Driver:            a.driver,
-		ProviderSessionID: sessID,
-		ThreadID:          input.ThreadID,
-		Timestamp:         now,
-		ProviderSession:   &ps,
+		Type:            provider.EventSessionUpdated,
+		ThreadID:        input.ThreadID,
+		Timestamp:       now,
+		ProviderSession: &ps,
 	})
 	if a.livePermissions {
 		return liveSession{s}, nil
 	}
 	return s, nil
-}
-
-// Inspection helpers for assertions in tests.
-func (a *Adapter) StartCalls() []provider.StartTurnInput {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]provider.StartTurnInput(nil), a.startCalls...)
-}
-
-func (a *Adapter) SteerCalls() []provider.SteerTurnInput {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]provider.SteerTurnInput(nil), a.steerCalls...)
-}
-
-func (a *Adapter) InterruptCalls() []provider.InterruptTurnInput {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]provider.InterruptTurnInput(nil), a.interrupts...)
-}
-
-func (a *Adapter) Responses() []RecordedResponse {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]RecordedResponse(nil), a.responses...)
-}
-
-func (a *Adapter) ForkCalls() []provider.ForkThreadInput {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]provider.ForkThreadInput(nil), a.forks...)
-}
-
-func (a *Adapter) RollbackCalls() []provider.RollbackThreadInput {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]provider.RollbackThreadInput(nil), a.rollbacks...)
 }
 
 type mockThreadState struct {
@@ -507,13 +421,11 @@ type mockThreadState struct {
 	turns    []domain.ProviderTurn
 }
 
-// Session implements provider.SessionHandle for MockAdapter.
 type Session struct {
 	adapter         *Adapter
 	mu              sync.Mutex
-	emitMu          sync.RWMutex
 	providerSession domain.ProviderSession
-	events          chan provider.ProviderEvent
+	emitter         *provider.EventEmitter
 	threads         map[domain.ProviderThreadID]*mockThreadState
 	pendingReqs     map[domain.RuntimeRequestID]chan provider.RespondToRequestInput
 	interruptCh     map[domain.ProviderTurnID]chan struct{}
@@ -531,7 +443,7 @@ type Session struct {
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.providerSession.ID }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.adapter.instanceID }
 func (s *Session) Driver() domain.ProviderDriverKind     { return s.adapter.driver }
-func (s *Session) Events() <-chan provider.ProviderEvent { return s.events }
+func (s *Session) Events() <-chan provider.ProviderEvent { return s.emitter.Channel() }
 
 func (s *Session) ProviderSession() domain.ProviderSession {
 	s.mu.Lock()
@@ -540,15 +452,20 @@ func (s *Session) ProviderSession() domain.ProviderSession {
 }
 
 func (s *Session) emit(ev provider.ProviderEvent) {
-	s.emitMu.RLock()
-	defer s.emitMu.RUnlock()
 	if s.closed.Load() {
 		return
 	}
-	select {
-	case s.events <- ev:
-	case <-s.done:
+	s.emitter.Emit(ev)
+}
+
+func (s *Session) newThread(appTID domain.ThreadID, nativePrefix string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
+	pt := provider.NewProviderThread(s.adapter.driver, s.adapter.instanceID, s.providerSession.ID, appTID, "", fork, nil)
+	pt.NativeThreadRef = &domain.ProviderRef{
+		Driver:   s.adapter.driver,
+		NativeID: nativePrefix + string(pt.ID),
+		Strength: domain.NativeRefStrong,
 	}
+	return pt
 }
 
 func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
@@ -558,26 +475,8 @@ func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInp
 	if s.closed.Load() {
 		return domain.ProviderThread{}, provider.ErrSessionStopped
 	}
-	now := time.Now().UTC()
-	ptID := domain.NewProviderThreadID()
-	sessID := s.providerSession.ID
-	appTID := input.ThreadID
-	pt := domain.ProviderThread{
-		ID:                 ptID,
-		Driver:             s.adapter.driver,
-		ProviderInstanceID: s.adapter.instanceID,
-		ProviderSessionID:  &sessID,
-		AppThreadID:        &appTID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   s.adapter.driver,
-			NativeID: "native-" + string(ptID),
-			Strength: domain.NativeRefStrong,
-		},
-		Status:    domain.ProviderThreadIdle,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	s.threads[ptID] = &mockThreadState{thread: pt}
+	pt := s.newThread(input.ThreadID, "native-", nil)
+	s.threads[pt.ID] = &mockThreadState{thread: pt}
 	return pt, nil
 }
 
@@ -608,14 +507,10 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	return pt, nil
 }
 
-func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) error {
-	s.mu.Lock()
+func (s *Session) StartTurn(_ context.Context, input provider.StartTurnInput) error {
 	if s.closed.Load() {
-		s.mu.Unlock()
 		return provider.ErrSessionStopped
 	}
-	s.mu.Unlock()
-
 	s.adapter.mu.Lock()
 	s.adapter.startCalls = append(s.adapter.startCalls, input)
 	s.adapter.mu.Unlock()
@@ -627,9 +522,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	turnID := domain.NewProviderTurnID()
 	ptID := input.ProviderThread.ID
-
 	intCh := make(chan struct{})
 	strCh := make(chan provider.SteerTurnInput, 4)
+
 	s.mu.Lock()
 	if s.closed.Load() {
 		s.mu.Unlock()
@@ -648,6 +543,42 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	return nil
 }
 
+func (s *Session) awaitScriptedRequest(
+	scope provider.TurnScope,
+	req domain.RuntimeRequest,
+	intCh <-chan struct{},
+	onResolve func(*domain.RuntimeRequest, provider.RespondToRequestInput),
+) (interrupted, stopped bool) {
+	respCh := make(chan provider.RespondToRequestInput, 1)
+	s.mu.Lock()
+	s.pendingReqs[req.ID] = respCh
+	s.mu.Unlock()
+
+	reqPending := req
+	ev := scope.Event(provider.EventRuntimeRequestUpdate)
+	ev.RuntimeRequest = &reqPending
+	ev.Timestamp = req.CreatedAt
+	s.emit(ev)
+
+	select {
+	case resp := <-respCh:
+		resolvedAt := time.Now().UTC()
+		reqResolved := req
+		reqResolved.Status = domain.RuntimeRequestResolved
+		reqResolved.ResolvedAt = &resolvedAt
+		onResolve(&reqResolved, resp)
+		evDone := scope.Event(provider.EventRuntimeRequestUpdate)
+		evDone.RuntimeRequest = &reqResolved
+		evDone.Timestamp = resolvedAt
+		s.emit(evDone)
+		return false, false
+	case <-intCh:
+		return true, false
+	case <-s.done:
+		return false, true
+	}
+}
+
 func (s *Session) runTurn(
 	input provider.StartTurnInput,
 	turnID domain.ProviderTurnID,
@@ -664,25 +595,10 @@ func (s *Session) runTurn(
 	}()
 
 	now := time.Now().UTC()
-	ptID := input.ProviderThread.ID
-	runID := input.RunID
-	attemptID := input.AttemptID
-
-	pturn := domain.ProviderTurn{
-		ID:               turnID,
-		ProviderThreadID: ptID,
-		NodeID:           input.RootNodeID,
-		RunAttemptID:     &attemptID,
-		NativeTurnRef: &domain.ProviderRef{
-			Driver:   s.adapter.driver,
-			NativeID: "native-" + string(turnID),
-			Strength: domain.NativeRefStrong,
-		},
-		Ordinal:   input.ProviderTurnOrdinal,
-		Status:    domain.ProviderTurnRunning,
-		Model:     input.ModelSelection.Model,
-		StartedAt: &now,
-	}
+	ptID, runID := input.ProviderThread.ID, input.RunID
+	scope := provider.NewTurnScope(s.adapter.driver, input, turnID, now)
+	pturn := *scope.ProviderTurn(domain.ProviderTurnRunning, input.ModelSelection.Model, nil, "native-"+string(turnID))
+	pturn.NativeThreadRef = nil
 
 	s.mu.Lock()
 	if ts, ok := s.threads[ptID]; ok {
@@ -701,35 +617,23 @@ func (s *Session) runTurn(
 	}
 	s.mu.Unlock()
 
-	// Emit turn.started (copy value so later in-place updates to pturn never race with readers)
 	ptStart := pturn
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventTurnStarted,
-		Driver:            s.adapter.driver,
-		ProviderSessionID: s.providerSession.ID,
-		ThreadID:          input.ThreadID,
-		RunID:             &runID,
-		ProviderThreadID:  &ptID,
-		ProviderTurnID:    &turnID,
-		RunOrdinal:        input.RunOrdinal,
-		Timestamp:         now,
-		ProviderTurn:      &ptStart,
-	})
-
-	checkInterrupted := func() bool {
-		select {
-		case <-intCh:
-			return true
-		case <-s.done:
-			return true
-		default:
-			return false
-		}
-	}
+	evStart := scope.Event(provider.EventTurnStarted)
+	evStart.RunOrdinal = input.RunOrdinal
+	evStart.Timestamp = now
+	evStart.ProviderTurn = &ptStart
+	s.emit(evStart)
 
 	sleepStep := func() bool {
 		if script.DelayPerStep <= 0 {
-			return !checkInterrupted()
+			select {
+			case <-intCh:
+				return false
+			case <-s.done:
+				return false
+			default:
+				return true
+			}
 		}
 		t := time.NewTimer(script.DelayPerStep)
 		defer t.Stop()
@@ -746,51 +650,33 @@ func (s *Session) runTurn(
 	emitInterrupted := func() {
 		doneAt := time.Now().UTC()
 		ptInt := pturn
-		ptInt.Status = domain.ProviderTurnInterrupted
-		ptInt.CompletedAt = &doneAt
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnTerminal,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			RunOrdinal:        input.RunOrdinal,
-			TerminalStatus:    domain.RunStatusInterrupted,
-			Reason:            "Stopped by user",
-			ThreadDisposition: provider.ThreadDispositionReusable,
-			Timestamp:         doneAt,
-			ProviderTurn:      &ptInt,
-		})
+		ptInt.Status, ptInt.CompletedAt = domain.ProviderTurnInterrupted, &doneAt
+		ev := scope.Event(provider.EventTurnTerminal)
+		ev.RunOrdinal = input.RunOrdinal
+		ev.TerminalStatus = domain.RunStatusInterrupted
+		ev.Reason = "Stopped by user"
+		ev.ThreadDisposition = provider.ThreadDispositionReusable
+		ev.Timestamp = doneAt
+		ev.ProviderTurn = &ptInt
+		s.emit(ev)
 	}
 
-	// Optional abrupt process exit simulation (crash / unexpected exit).
 	if script.DropSession {
 		s.exitReported.Store(true)
-		s.closeInternal()
+		s.beginShutdown()
 		return
 	}
 	if script.SimulateExitCode != nil {
 		code := *script.SimulateExitCode
 		s.exitReported.Store(true)
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventSessionExited,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			ExitCode:          &code,
-			Reason:            fmt.Sprintf("mock process exited with code %d", code),
-			Timestamp:         time.Now().UTC(),
-		})
-		s.closeInternal()
+		ev := scope.Event(provider.EventSessionExited)
+		ev.ExitCode = &code
+		ev.Reason = fmt.Sprintf("mock process exited with code %d", code)
+		s.emit(ev)
+		s.beginShutdown()
 		return
 	}
 
-	// Emit reasoning deltas
 	if len(script.ReasoningDeltas) > 0 {
 		reasonItemID := domain.NewTurnItemID()
 		var full string
@@ -800,70 +686,28 @@ func (s *Session) runTurn(
 				return
 			}
 			full += delta
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventReasoningDelta,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				RunID:             &runID,
-				ProviderThreadID:  &ptID,
-				ProviderTurnID:    &turnID,
-				ItemID:            &reasonItemID,
-				Delta:             delta,
-				Timestamp:         time.Now().UTC(),
-			})
+			ev := scope.Event(provider.EventReasoningDelta)
+			ev.ItemID, ev.Delta = &reasonItemID, delta
+			s.emit(ev)
 		}
 		doneAt := time.Now().UTC()
-		item := domain.TurnItem{
-			ID:               reasonItemID,
-			Type:             domain.TurnItemReasoning,
-			ThreadID:         input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			Status:           domain.TurnItemStatusCompleted,
-			Text:             full,
-			StartedAt:        &now,
-			CompletedAt:      &doneAt,
-			UpdatedAt:        doneAt,
-		}
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnItemUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			TurnItem:          &item,
-			Timestamp:         doneAt,
-		})
+		item := scope.TurnItem(reasonItemID, domain.TurnItemReasoning, nil, 0, domain.TurnItemStatusCompleted, doneAt)
+		item.Text, item.StartedAt, item.CompletedAt = full, &now, &doneAt
+		ev := scope.Event(provider.EventTurnItemUpdated)
+		ev.TurnItem, ev.Timestamp = &item, doneAt
+		s.emit(ev)
 	}
 
-	// Emit approval request if scripted
+	sessID := s.providerSession.ID
 	if script.Approval != nil {
-		reqID := script.Approval.RequestID
-		if reqID == "" {
-			reqID = domain.NewRuntimeRequestID()
-		}
-		respCh := make(chan provider.RespondToRequestInput, 1)
-		s.mu.Lock()
-		s.pendingReqs[reqID] = respCh
-		s.mu.Unlock()
-
-		kind := script.Approval.Kind
-		if kind == "" {
-			kind = domain.RequestKindCommand
-		}
-		sessID := s.providerSession.ID
 		req := domain.RuntimeRequest{
-			ID:             reqID,
+			ID:             cmp.Or(script.Approval.RequestID, domain.NewRuntimeRequestID()),
 			ThreadID:       input.ThreadID,
 			RunID:          &runID,
 			NodeID:         input.RootNodeID,
 			ProviderTurnID: &turnID,
 			ToolItemID:     script.Approval.ToolItemID,
-			Kind:           kind,
+			Kind:           cmp.Or(script.Approval.Kind, domain.RequestKindCommand),
 			Status:         domain.RuntimeRequestPending,
 			Prompt:         script.Approval.Prompt,
 			Reason:         script.Approval.Reason,
@@ -875,60 +719,21 @@ func (s *Session) runTurn(
 			},
 			CreatedAt: time.Now().UTC(),
 		}
-		reqPending := req
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventRuntimeRequestUpdate,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			RuntimeRequest:    &reqPending,
-			Timestamp:         req.CreatedAt,
+		interrupted, stopped := s.awaitScriptedRequest(scope, req, intCh, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
+			r.Decision, r.Feedback = resp.Decision, resp.Feedback
 		})
-
-		select {
-		case resp := <-respCh:
-			resolvedAt := time.Now().UTC()
-			reqResolved := req
-			reqResolved.Status = domain.RuntimeRequestResolved
-			reqResolved.Decision = resp.Decision
-			reqResolved.Feedback = resp.Feedback
-			reqResolved.ResolvedAt = &resolvedAt
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventRuntimeRequestUpdate,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				RunID:             &runID,
-				ProviderThreadID:  &ptID,
-				ProviderTurnID:    &turnID,
-				RuntimeRequest:    &reqResolved,
-				Timestamp:         resolvedAt,
-			})
-		case <-intCh:
+		if interrupted {
 			emitInterrupted()
 			return
-		case <-s.done:
+		}
+		if stopped {
 			return
 		}
 	}
 
-	// Emit structured question request if scripted
 	if script.Question != nil {
-		reqID := script.Question.RequestID
-		if reqID == "" {
-			reqID = domain.NewRuntimeRequestID()
-		}
-		respCh := make(chan provider.RespondToRequestInput, 1)
-		s.mu.Lock()
-		s.pendingReqs[reqID] = respCh
-		s.mu.Unlock()
-
-		sessID := s.providerSession.ID
 		req := domain.RuntimeRequest{
-			ID:             reqID,
+			ID:             cmp.Or(script.Question.RequestID, domain.NewRuntimeRequestID()),
 			ThreadID:       input.ThreadID,
 			RunID:          &runID,
 			NodeID:         input.RootNodeID,
@@ -943,83 +748,31 @@ func (s *Session) runTurn(
 			},
 			CreatedAt: time.Now().UTC(),
 		}
-		qPending := req
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventRuntimeRequestUpdate,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			RuntimeRequest:    &qPending,
-			Timestamp:         req.CreatedAt,
+		interrupted, stopped := s.awaitScriptedRequest(scope, req, intCh, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
+			r.Answers = resp.Answers
 		})
-
-		select {
-		case resp := <-respCh:
-			resolvedAt := time.Now().UTC()
-			qResolved := req
-			qResolved.Status = domain.RuntimeRequestResolved
-			qResolved.Answers = resp.Answers
-			qResolved.ResolvedAt = &resolvedAt
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventRuntimeRequestUpdate,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				RunID:             &runID,
-				ProviderThreadID:  &ptID,
-				ProviderTurnID:    &turnID,
-				RuntimeRequest:    &qResolved,
-				Timestamp:         resolvedAt,
-			})
-		case <-intCh:
+		if interrupted {
 			emitInterrupted()
 			return
-		case <-s.done:
+		}
+		if stopped {
 			return
 		}
 	}
 
-	// Emit tool calls if scripted
 	for _, tc := range script.ToolCalls {
 		if !sleepStep() {
 			emitInterrupted()
 			return
 		}
 		itemID := cmp.Or(tc.ItemID, domain.NewTurnItemID())
-		itemType := tc.Type
-		if itemType == "" {
-			itemType = domain.TurnItemCommandExecution
-		}
 		startedAt := time.Now().UTC()
-		runningItem := domain.TurnItem{
-			ID:               itemID,
-			Type:             itemType,
-			ThreadID:         input.ThreadID,
-			RunID:            &runID,
-			ProviderThreadID: &ptID,
-			ProviderTurnID:   &turnID,
-			Status:           domain.TurnItemStatusRunning,
-			ToolName:         tc.ToolName,
-			Command:          tc.Command,
-			FileName:         tc.FileName,
-			DiffStr:          tc.DiffStr,
-			StartedAt:        &startedAt,
-			UpdatedAt:        startedAt,
-		}
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnItemUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			TurnItem:          &runningItem,
-			Timestamp:         startedAt,
-		})
+		runningItem := scope.TurnItem(itemID, cmp.Or(tc.Type, domain.TurnItemCommandExecution), nil, 0, domain.TurnItemStatusRunning, startedAt)
+		runningItem.ToolName, runningItem.Command, runningItem.FileName, runningItem.DiffStr = tc.ToolName, tc.Command, tc.FileName, tc.DiffStr
+		runningItem.StartedAt = &startedAt
+		evRun := scope.Event(provider.EventTurnItemUpdated)
+		evRun.TurnItem, evRun.Timestamp = &runningItem, startedAt
+		s.emit(evRun)
 
 		var out string
 		for _, chunk := range tc.OutputChunks {
@@ -1028,18 +781,9 @@ func (s *Session) runTurn(
 				return
 			}
 			out += chunk
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventCommandOutputDelta,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				RunID:             &runID,
-				ProviderThreadID:  &ptID,
-				ProviderTurnID:    &turnID,
-				ItemID:            &itemID,
-				Delta:             chunk,
-				Timestamp:         time.Now().UTC(),
-			})
+			evOut := scope.Event(provider.EventCommandOutputDelta)
+			evOut.ItemID, evOut.Delta = &itemID, chunk
+			s.emit(evOut)
 		}
 		doneAt := time.Now().UTC()
 		exitCode := tc.ExitCode
@@ -1048,88 +792,39 @@ func (s *Session) runTurn(
 		if exitCode != 0 {
 			completedItem.Status = domain.TurnItemStatusFailed
 		}
-		completedItem.Output = out
-		completedItem.ExitCode = &exitCode
-		completedItem.CompletedAt = &doneAt
-		completedItem.UpdatedAt = doneAt
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnItemUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			TurnItem:          &completedItem,
-			Timestamp:         doneAt,
-		})
+		completedItem.Output, completedItem.ExitCode = out, &exitCode
+		completedItem.CompletedAt, completedItem.UpdatedAt = &doneAt, doneAt
+		evDone := scope.Event(provider.EventTurnItemUpdated)
+		evDone.TurnItem, evDone.Timestamp = &completedItem, doneAt
+		s.emit(evDone)
 	}
 
-	// Emit plan artifact if scripted
 	if script.ProposedPlan != "" {
-		plan := domain.PlanArtifact{
-			ID:       domain.NewPlanID(),
-			ThreadID: input.ThreadID,
-			RunID:    &runID,
-			NodeID:   input.RootNodeID,
-			Kind:     domain.PlanKindProposedPlan,
-			Status:   domain.PlanStatusDraft,
-			Markdown: script.ProposedPlan,
+		ev := scope.Event(provider.EventPlanUpdated)
+		ev.Plan = &domain.PlanArtifact{
+			ID: domain.NewPlanID(), ThreadID: input.ThreadID, RunID: &runID, NodeID: input.RootNodeID,
+			Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusDraft, Markdown: script.ProposedPlan,
 		}
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventPlanUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			Plan:              &plan,
-			Timestamp:         time.Now().UTC(),
-		})
+		s.emit(ev)
 	}
 	if len(script.TodoSteps) > 0 {
-		plan := domain.PlanArtifact{
-			ID:       domain.NewPlanID(),
-			ThreadID: input.ThreadID,
-			RunID:    &runID,
-			NodeID:   input.RootNodeID,
-			Kind:     domain.PlanKindTodoList,
-			Status:   domain.PlanStatusActive,
-			Steps:    script.TodoSteps,
+		ev := scope.Event(provider.EventPlanUpdated)
+		ev.Plan = &domain.PlanArtifact{
+			ID: domain.NewPlanID(), ThreadID: input.ThreadID, RunID: &runID, NodeID: input.RootNodeID,
+			Kind: domain.PlanKindTodoList, Status: domain.PlanStatusActive, Steps: script.TodoSteps,
 		}
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventPlanUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			Plan:              &plan,
-			Timestamp:         time.Now().UTC(),
-		})
+		s.emit(ev)
 	}
 
-	// Optional wait for steer
 	var steeredText string
 	if script.WaitForSteer {
 		select {
 		case steer := <-strCh:
 			steeredText = steer.Message.Text
 			msgID := steer.Message.MessageID
-			s.emit(provider.ProviderEvent{
-				Type:              provider.EventSteerUpdated,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				RunID:             &runID,
-				ProviderThreadID:  &ptID,
-				ProviderTurnID:    &turnID,
-				MessageID:         &msgID,
-				SteerStatus:       "completed",
-				Timestamp:         time.Now().UTC(),
-			})
+			ev := scope.Event(provider.EventSteerUpdated)
+			ev.MessageID, ev.SteerStatus = &msgID, "completed"
+			s.emit(ev)
 		case <-intCh:
 			emitInterrupted()
 			return
@@ -1138,7 +833,6 @@ func (s *Session) runTurn(
 		}
 	}
 
-	// Optional wait for interrupt
 	if script.WaitForInterrupt {
 		select {
 		case <-intCh:
@@ -1149,38 +843,27 @@ func (s *Session) runTurn(
 		}
 	}
 
-	// Scripted turn failure
 	if script.FailWith != nil {
 		doneAt := time.Now().UTC()
 		ptFail := pturn
-		ptFail.Status = domain.ProviderTurnFailed
-		ptFail.CompletedAt = &doneAt
-		ptFail.PromptDropped = script.DropPromptOnFail
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTurnTerminal,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			RunOrdinal:        input.RunOrdinal,
-			TerminalStatus:    domain.RunStatusFailed,
-			Failure:           script.FailWith,
-			ThreadDisposition: provider.ThreadDispositionReusable,
-			PromptDropped:     script.DropPromptOnFail,
-			Timestamp:         doneAt,
-			ProviderTurn:      &ptFail,
-		})
+		ptFail.Status, ptFail.CompletedAt, ptFail.PromptDropped = domain.ProviderTurnFailed, &doneAt, script.DropPromptOnFail
+		ev := scope.Event(provider.EventTurnTerminal)
+		ev.RunOrdinal = input.RunOrdinal
+		ev.TerminalStatus = domain.RunStatusFailed
+		ev.Failure = script.FailWith
+		ev.ThreadDisposition = provider.ThreadDispositionReusable
+		ev.PromptDropped = script.DropPromptOnFail
+		ev.Timestamp = doneAt
+		ev.ProviderTurn = &ptFail
+		s.emit(ev)
 		return
 	}
 
-	// Stream assistant text deltas
 	msgID := domain.NewMessageID()
 	var fullText string
 	deltas := script.TextDeltas
 	if steeredText != "" {
-		deltas = append(append([]string(nil), deltas...), " [steered: "+steeredText+"]")
+		deltas = append(slices.Clone(deltas), " [steered: "+steeredText+"]")
 	}
 	for _, delta := range deltas {
 		if !sleepStep() {
@@ -1188,51 +871,22 @@ func (s *Session) runTurn(
 			return
 		}
 		fullText += delta
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTextDelta,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			MessageID:         &msgID,
-			Delta:             delta,
-			Timestamp:         time.Now().UTC(),
-		})
+		ev := scope.Event(provider.EventTextDelta)
+		ev.MessageID, ev.Delta = &msgID, delta
+		s.emit(ev)
 	}
 
 	doneAt := time.Now().UTC()
-	msg := domain.ConversationMessage{
-		ID:             msgID,
-		ThreadID:       input.ThreadID,
-		RunID:          &runID,
-		Role:           domain.MessageRoleAssistant,
-		Text:           fullText,
-		Streaming:      false,
-		CreatedBy:      domain.ActorAgent,
-		CreationSource: domain.CreationSourceProvider,
-		CreatedAt:      now,
-		UpdatedAt:      doneAt,
-	}
-
+	msg := *scope.AssistantMessage(msgID, nil, fullText, now, doneAt)
 	s.mu.Lock()
 	if ts, ok := s.threads[ptID]; ok {
 		ts.messages = append(ts.messages, msg)
 	}
 	s.mu.Unlock()
 
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventMessageUpdated,
-		Driver:            s.adapter.driver,
-		ProviderSessionID: s.providerSession.ID,
-		ThreadID:          input.ThreadID,
-		RunID:             &runID,
-		ProviderThreadID:  &ptID,
-		ProviderTurnID:    &turnID,
-		Message:           &msg,
-		Timestamp:         doneAt,
-	})
+	evMsg := scope.Event(provider.EventMessageUpdated)
+	evMsg.Message, evMsg.Timestamp = &msg, doneAt
+	s.emit(evMsg)
 
 	ptDone := pturn
 	if script.TokenUsage != nil {
@@ -1240,72 +894,42 @@ func (s *Session) runTurn(
 		u.UpdatedAt = doneAt
 		ptDone.TokenUsage = &u
 		uEmit := u
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventTokenUsageUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			ProviderTurnID:    &turnID,
-			TokenUsage:        &uEmit,
-			Timestamp:         doneAt,
-		})
+		evTok := scope.Event(provider.EventTokenUsageUpdated)
+		evTok.TokenUsage, evTok.Timestamp = &uEmit, doneAt
+		s.emit(evTok)
 	}
 
-	background := domain.Subagent{
-		ID:        domain.NewNodeID(),
-		RunID:     &runID,
-		Title:     "background work",
-		Status:    domain.SubagentStatusRunning,
-		StartedAt: &doneAt,
-	}
-	reportBackground := func() {
-		reported := background
-		s.emit(provider.ProviderEvent{
-			Type:              provider.EventSubagentUpdated,
-			Driver:            s.adapter.driver,
-			ProviderSessionID: s.providerSession.ID,
-			ThreadID:          input.ThreadID,
-			RunID:             &runID,
-			ProviderThreadID:  &ptID,
-			Subagent:          &reported,
-			Timestamp:         doneAt,
-		})
-	}
 	if script.BackgroundWork {
+		background := domain.Subagent{
+			ID: domain.NewNodeID(), RunID: &runID, Title: "background work",
+			Status: domain.SubagentStatusRunning, StartedAt: &doneAt,
+		}
+		reportBackground := func() {
+			reported := background
+			s.emit(provider.ProviderEvent{
+				Type: provider.EventSubagentUpdated, ThreadID: input.ThreadID, RunID: &runID,
+				ProviderThreadID: &ptID, Subagent: &reported, Timestamp: doneAt,
+			})
+		}
 		reportBackground()
 		defer func() {
 			s.emit(provider.ProviderEvent{
-				Type:              provider.EventContinuationRequested,
-				Driver:            s.adapter.driver,
-				ProviderSessionID: s.providerSession.ID,
-				ThreadID:          input.ThreadID,
-				ProviderThreadID:  &ptID,
-				Timestamp:         doneAt,
+				Type: provider.EventContinuationRequested, ThreadID: input.ThreadID,
+				ProviderThreadID: &ptID, Timestamp: doneAt,
 			})
-			background.Status = domain.SubagentStatusCompleted
-			background.CompletedAt = &doneAt
+			background.Status, background.CompletedAt = domain.SubagentStatusCompleted, &doneAt
 			reportBackground()
 		}()
 	}
 
-	ptDone.Status = domain.ProviderTurnCompleted
-	ptDone.CompletedAt = &doneAt
-	s.emit(provider.ProviderEvent{
-		Type:              provider.EventTurnTerminal,
-		Driver:            s.adapter.driver,
-		ProviderSessionID: s.providerSession.ID,
-		ThreadID:          input.ThreadID,
-		RunID:             &runID,
-		ProviderThreadID:  &ptID,
-		ProviderTurnID:    &turnID,
-		RunOrdinal:        input.RunOrdinal,
-		TerminalStatus:    domain.RunStatusCompleted,
-		ThreadDisposition: provider.ThreadDispositionReusable,
-		Timestamp:         doneAt,
-		ProviderTurn:      &ptDone,
-	})
+	ptDone.Status, ptDone.CompletedAt = domain.ProviderTurnCompleted, &doneAt
+	evTerm := scope.Event(provider.EventTurnTerminal)
+	evTerm.RunOrdinal = input.RunOrdinal
+	evTerm.TerminalStatus = domain.RunStatusCompleted
+	evTerm.ThreadDisposition = provider.ThreadDispositionReusable
+	evTerm.Timestamp = doneAt
+	evTerm.ProviderTurn = &ptDone
+	s.emit(evTerm)
 }
 
 func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) error {
@@ -1344,10 +968,7 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 	}
 
 	s.mu.Lock()
-	turnID := input.ProviderTurnID
-	if turnID == "" {
-		turnID = s.latestTurns[input.ProviderThread.ID]
-	}
+	turnID := cmp.Or(input.ProviderTurnID, s.latestTurns[input.ProviderThread.ID])
 	ch, ok := s.interruptCh[turnID]
 	if ok {
 		delete(s.interruptCh, turnID)
@@ -1407,11 +1028,9 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		s.threads[input.ProviderThread.ID] = ts
 	}
 	if input.Target.Type == "thread_start" || input.Target.AppRunOrdinal == 0 {
-		ts.messages = nil
-		ts.turns = nil
+		ts.messages, ts.turns = nil, nil
 	} else if input.Target.AppRunOrdinal > 0 {
-		keepMsgs := input.Target.AppRunOrdinal * 2
-		if keepMsgs < len(ts.messages) {
+		if keepMsgs := input.Target.AppRunOrdinal * 2; keepMsgs < len(ts.messages) {
 			ts.messages = ts.messages[:keepMsgs]
 		}
 		if input.Target.AppRunOrdinal < len(ts.turns) {
@@ -1419,10 +1038,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		}
 	}
 	ts.thread.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{
-		ProviderThread: ts.thread,
-		Messages:       append([]domain.ConversationMessage(nil), ts.messages...),
-	}, nil
+	return provider.ThreadSnapshot{ProviderThread: ts.thread, Messages: slices.Clone(ts.messages)}, nil
 }
 
 func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
@@ -1436,37 +1052,15 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	ptID := domain.NewProviderThreadID()
-	sessID := s.providerSession.ID
-	targetTID := input.TargetThreadID
-	forked := domain.ProviderThread{
-		ID:                 ptID,
-		Driver:             s.adapter.driver,
-		ProviderInstanceID: s.adapter.instanceID,
-		ProviderSessionID:  &sessID,
-		AppThreadID:        &targetTID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   s.adapter.driver,
-			NativeID: "native-fork-" + string(ptID),
-			Strength: domain.NativeRefStrong,
-		},
-		Status: domain.ProviderThreadIdle,
-		ForkedFrom: &domain.ProviderThreadForkOrigin{
-			ProviderThreadID: input.SourceProviderThread.ID,
-			ProviderTurnID:   input.ProviderTurnID,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
+	forked := s.newThread(input.TargetThreadID, "native-fork-", &domain.ProviderThreadForkOrigin{
+		ProviderThreadID: input.SourceProviderThread.ID,
+		ProviderTurnID:   input.ProviderTurnID,
+	})
 	var copiedMsgs []domain.ConversationMessage
 	if src, ok := s.threads[input.SourceProviderThread.ID]; ok {
-		copiedMsgs = append([]domain.ConversationMessage(nil), src.messages...)
+		copiedMsgs = slices.Clone(src.messages)
 	}
-	s.threads[ptID] = &mockThreadState{
-		thread:   forked,
-		messages: copiedMsgs,
-	}
+	s.threads[forked.ID] = &mockThreadState{thread: forked, messages: copiedMsgs}
 	return forked, nil
 }
 
@@ -1474,10 +1068,7 @@ func (s *Session) ReadThreadSnapshot(_ context.Context, pt domain.ProviderThread
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ts, ok := s.threads[pt.ID]; ok {
-		return provider.ThreadSnapshot{
-			ProviderThread: ts.thread,
-			Messages:       append([]domain.ConversationMessage(nil), ts.messages...),
-		}, nil
+		return provider.ThreadSnapshot{ProviderThread: ts.thread, Messages: slices.Clone(ts.messages)}, nil
 	}
 	return provider.ThreadSnapshot{ProviderThread: pt}, nil
 }
@@ -1487,34 +1078,23 @@ func (s *Session) beginShutdown() {
 		s.mu.Lock()
 		s.closed.Store(true)
 		close(s.done)
+		s.emitter.Stop()
 		s.providerSession.Status = domain.ProviderSessionStopped
 		s.providerSession.UpdatedAt = time.Now().UTC()
 		s.mu.Unlock()
 		go func() {
 			s.wg.Wait()
-			s.emitMu.Lock()
 			if s.exitReported.CompareAndSwap(false, true) {
-				select {
-				case s.events <- provider.ProviderEvent{
-					Type:              provider.EventSessionExited,
-					Driver:            s.adapter.driver,
-					ProviderSessionID: s.providerSession.ID,
-					ThreadID:          s.threadID,
-					Reason:            "mock session closed",
-					Timestamp:         time.Now().UTC(),
-				}:
-				default:
-				}
+				s.emitter.Emit(provider.ProviderEvent{
+					Type:     provider.EventSessionExited,
+					ThreadID: s.threadID,
+					Reason:   "mock session closed",
+				})
 			}
-			close(s.events)
-			s.emitMu.Unlock()
+			s.emitter.Close()
 			close(s.eventsClosed)
 		}()
 	})
-}
-
-func (s *Session) closeInternal() {
-	s.beginShutdown()
 }
 
 func (s *Session) Close(_ context.Context) error {

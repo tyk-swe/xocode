@@ -2,11 +2,13 @@ package tui
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
@@ -80,18 +82,12 @@ func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
 
 func (m *Model) enterDraftMode() tea.Cmd {
 	preservedProjectID := m.activeProjectID()
-	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
-	m.git, m.modified = gitState{}, modifiedFiles{}
-	m.loadingThread = false
-	m.toastText = ""
-	m.composer = m.composer.StashDraft()
-	m.draftMode = true
-	m.activeThreadID = ""
-	m.activeProj = nil
-	m.editingQueuedRunID = ""
+	m.resetThreadViewState()
+	m.toastText, m.editingQueuedRunID = "", ""
+	m.draftMode, m.activeThreadID, m.activeProj = true, "", nil
 	m.diff, m.commits = nil, nil
 	m.timeline = m.timeline.Clear()
-	m.composer = m.composer.SeedHistory(nil)
+	m.composer = m.composer.StashDraft().SeedHistory(nil)
 	m.drafts++
 	m.resetDraftStateForProject(preservedProjectID)
 	scan := m.syncWorkspaceRoot()
@@ -105,15 +101,15 @@ func (m *Model) resetDraftState() {
 
 func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	def := m.defaultConfig.Defaults
-	opts := make(map[string]any)
-	if def.Effort != "" {
-		opts["effort"] = def.Effort
-	}
-	if def.FastMode {
-		opts["fastMode"] = true
-	}
-	if len(opts) == 0 {
-		opts = nil
+	var opts map[string]any
+	if def.Effort != "" || def.FastMode {
+		opts = make(map[string]any, 2)
+		if def.Effort != "" {
+			opts["effort"] = def.Effort
+		}
+		if def.FastMode {
+			opts["fastMode"] = true
+		}
 	}
 	rtMode := def.RuntimeMode
 	if !domain.ValidRuntimeMode(rtMode) {
@@ -132,32 +128,24 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 		InteractionMode: intMode,
 		UseWorktree:     def.UseWorktree,
 	}
-	if proj := m.findProject(m.draft.ProjectID); proj != nil {
-		if proj.DefaultModelSelection != nil {
-			if proj.DefaultModelSelection.InstanceID != "" {
-				m.draft.ProviderID = proj.DefaultModelSelection.InstanceID
-			}
-			if proj.DefaultModelSelection.Model != "" {
-				m.draft.Model = proj.DefaultModelSelection.Model
-			}
-			if len(proj.DefaultModelSelection.Options) > 0 {
-				m.draft.Options = cloneOptionMap(proj.DefaultModelSelection.Options)
+	if proj := m.findProject(projectID); proj != nil {
+		if sel := proj.DefaultModelSelection; sel != nil {
+			m.draft.ProviderID = cmp.Or(sel.InstanceID, m.draft.ProviderID)
+			m.draft.Model = cmp.Or(sel.Model, m.draft.Model)
+			if len(sel.Options) > 0 {
+				m.draft.Options = cloneOptionMap(sel.Options)
 			}
 		}
 		if proj.DefaultUseWorktree {
 			m.draft.UseWorktree = true
 		}
 	}
-	if m.lastPickedSelection != nil {
-		if m.lastPickedSelection.ProviderID != "" {
-			m.draft.ProviderID = m.lastPickedSelection.ProviderID
-		}
-		if m.lastPickedSelection.Model != "" {
-			m.draft.Model = m.lastPickedSelection.Model
-		}
-		m.draft.Options = cloneOptionMap(m.lastPickedSelection.Options)
-		if domain.ValidRuntimeMode(m.lastPickedSelection.RuntimeMode) {
-			m.draft.RuntimeMode = m.lastPickedSelection.RuntimeMode
+	if last := m.lastPickedSelection; last != nil {
+		m.draft.ProviderID = cmp.Or(last.ProviderID, m.draft.ProviderID)
+		m.draft.Model = cmp.Or(last.Model, m.draft.Model)
+		m.draft.Options = cloneOptionMap(last.Options)
+		if domain.ValidRuntimeMode(last.RuntimeMode) {
+			m.draft.RuntimeMode = last.RuntimeMode
 		}
 	}
 	m.syncDraftProviderDefaults()
@@ -169,17 +157,11 @@ func (m *Model) syncDraftProviderDefaults() {
 	}
 	prov := m.findProvider(m.draft.ProviderID)
 	if prov == nil {
-		for i := range m.providers {
-			if m.providers[i].Available {
-				prov = &m.providers[i]
-				break
-			}
+		if i := slices.IndexFunc(m.providers, func(p provider.ProbeResult) bool { return p.Available }); i >= 0 {
+			prov = &m.providers[i]
+		} else {
+			prov = &m.providers[0]
 		}
-	}
-	if prov == nil {
-		prov = &m.providers[0]
-	}
-	if m.draft.ProviderID == "" || m.findProvider(m.draft.ProviderID) == nil {
 		m.draft.ProviderID = prov.InstanceID
 	}
 	if m.draft.Model == "" {
@@ -227,7 +209,7 @@ func (m *Model) rememberSessionSelection(
 func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
-		ProjectID: m.draft.ProjectID,
+		ProjectID: cmp.Or(m.draft.ProjectID, m.activeProjectID()),
 		Title:     cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
 		ModelSelection: domain.ModelSelection{
 			InstanceID: m.draft.ProviderID,
@@ -242,9 +224,6 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	}
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
-	}
-	if input.ProjectID == "" {
-		input.ProjectID = m.activeProjectID()
 	}
 	return m, m.createThreadCmd(input, restore{draft: draft})
 }

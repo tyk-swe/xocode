@@ -143,13 +143,13 @@ func (s *Session) addAgent(n ItemNotification, threadID string, sub domain.Subag
 	sub.Driver = domain.DriverCodex
 	sub.ProviderInstanceID = s.adapter.cfg.InstanceID
 	sub.ProviderThreadID = &providerThreadID
-	sub.NativeTaskRef = &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: threadID, Strength: domain.NativeRefStrong}
+	sub.NativeTaskRef = turn.scope.StrongRef(threadID)
 	sub.Status = domain.SubagentStatusRunning
 	sub.StartedAt = &now
 	sub.UpdatedAt = now
 	s.agents[threadID] = &nativeAgent{turn: turn, subagent: sub}
 	s.mu.Unlock()
-	s.emitSubagent(sub)
+	s.emit(provider.SubagentEvent(sub))
 }
 
 func (s *Session) startAgentTurn(threadID, nativeTurnID string) bool {
@@ -207,22 +207,11 @@ func (s *Session) finishAgent(threadID string, apply func(*nativeAgent) bool) bo
 		return true
 	})
 	if known {
-		s.cancelEndedAgentRequests(threadID)
+		s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
+			return pr.agentID == threadID && s.askerLocked(threadID) == nil
+		})
 	}
 	return known
-}
-
-func (s *Session) cancelEndedAgentRequests(threadID string) {
-	s.mu.Lock()
-	var ended []*pendingRequest
-	for id, pending := range s.pendingReqs {
-		if pending.agentID == threadID && s.askerLocked(threadID) == nil {
-			ended = append(ended, pending)
-			delete(s.pendingReqs, id)
-		}
-	}
-	s.mu.Unlock()
-	s.emitCancelledRequests(ended, domain.RuntimeRequestCancelled)
 }
 
 func (s *Session) updateAgent(threadID string, apply func(*nativeAgent) bool) bool {
@@ -235,7 +224,7 @@ func (s *Session) updateAgent(threadID string, apply func(*nativeAgent) bool) bo
 	agent.subagent.UpdatedAt = time.Now().UTC()
 	sub := agent.subagent
 	s.mu.Unlock()
-	s.emitSubagent(sub)
+	s.emit(provider.SubagentEvent(sub))
 	return true
 }
 
@@ -261,14 +250,4 @@ func (s *Session) interruptAgents(ctx context.Context, parentThreadID string) er
 		}
 	}
 	return errors.Join(failures...)
-}
-
-func (s *Session) emitSubagent(sub domain.Subagent) {
-	s.emit(provider.ProviderEvent{
-		Type:             provider.EventSubagentUpdated,
-		ThreadID:         sub.ThreadID,
-		RunID:            sub.RunID,
-		ProviderThreadID: sub.ProviderThreadID,
-		Subagent:         &sub,
-	})
 }

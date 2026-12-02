@@ -31,17 +31,13 @@ func loopbackTransport() http.RoundTripper {
 	return &http.Transport{Proxy: nil}
 }
 
-func connect(ctx context.Context, server provider.ToolServer) (*mcp.ClientSession, error) {
+func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, out io.WriteCloser) error {
 	client := mcp.NewClient(implementation, nil)
-	return client.Connect(ctx, &mcp.StreamableClientTransport{
+	upstream, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             server.URL,
 		HTTPClient:           &http.Client{Transport: authorized{header: server.Authorization(), base: loopbackTransport()}},
 		DisableStandaloneSSE: true,
 	}, nil)
-}
-
-func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, out io.WriteCloser) error {
-	upstream, err := connect(ctx, server)
 	if err != nil {
 		return fmt.Errorf("reach the xocode tool server: %w", err)
 	}

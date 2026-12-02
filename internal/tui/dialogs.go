@@ -24,6 +24,19 @@ func (m Model) popDialog() Model {
 	return m
 }
 
+func keyAction(key, label string, confirm bool, act func(Model, string) (Model, tea.Cmd)) dialog.Action[intent] {
+	return dialog.Action[intent]{
+		Key: key, Label: label, Confirm: confirm,
+		Intent: func(selected string) intent {
+			return func(m Model) (Model, tea.Cmd) { return act(m, selected) }
+		},
+	}
+}
+
+func modelAction(key, label string, act func(Model) (Model, tea.Cmd)) dialog.Action[intent] {
+	return keyAction(key, label, false, func(m Model, _ string) (Model, tea.Cmd) { return act(m) })
+}
+
 type listSource struct {
 	items func(Model) []dialog.Item[intent]
 	typed func(Model, string) []dialog.Item[intent]

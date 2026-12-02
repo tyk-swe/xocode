@@ -37,6 +37,19 @@ func (c *threadChange) emitItem(item domain.TurnItem) error {
 	return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, item.RunID, item.NodeID)
 }
 
+func (c *threadChange) emitMessage(msg domain.ConversationMessage, appendDelta bool) error {
+	return c.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: appendDelta}, msg.RunID, msg.NodeID)
+}
+
+func (c *threadChange) addEffect(cmdID domain.CommandID, req domain.OutboxEffectRequest) {
+	c.effects = append(c.effects, domain.PendingOutboxEffect{
+		ID:        domain.NewEffectID(),
+		CommandID: cmdID,
+		ThreadID:  c.proj.Thread.ID,
+		Request:   req,
+	})
+}
+
 type workSettlement struct {
 	status domain.RunStatus
 	reason string
@@ -69,11 +82,10 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 
 	untouched := make(map[domain.NodeID]bool)
 	for _, sub := range proj.Subagents {
-		if sub.Origin == domain.SubagentOriginAppOwned || s.status == domain.RunStatusCompleted && sub.IsRunning() {
+		if sub.Origin == domain.SubagentOriginAppOwned || (s.status == domain.RunStatusCompleted && sub.IsRunning()) {
 			untouched[sub.ID] = true
 		}
 	}
-
 	if s.next != nil {
 		untouched[s.next.node] = true
 	}
@@ -141,7 +153,7 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 		}
 		msg.Streaming = false
 		msg.UpdatedAt = now
-		if err := change.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg}, msg.RunID, msg.NodeID); err != nil {
+		if err := change.emitMessage(msg, false); err != nil {
 			return settled, err
 		}
 	}
@@ -193,22 +205,13 @@ func cancelRequest(change *threadChange, req domain.RuntimeRequest, reason strin
 }
 
 func settledItemStatus(item domain.TurnItem, status domain.RunStatus) domain.TurnItemStatus {
-	switch {
-	case item.RequestID != nil:
+	if item.RequestID != nil {
 		return domain.TurnItemStatusCancelled
-	case item.Type == domain.TurnItemRunInterruptRequest:
+	}
+	if item.Type == domain.TurnItemRunInterruptRequest {
 		return domain.TurnItemStatusCompleted
 	}
-	switch status {
-	case domain.RunStatusFailed:
-		return domain.TurnItemStatusFailed
-	case domain.RunStatusInterrupted:
-		return domain.TurnItemStatusInterrupted
-	case domain.RunStatusCancelled:
-		return domain.TurnItemStatusCancelled
-	default:
-		return domain.TurnItemStatusCompleted
-	}
+	return mapRunStatus(status, domain.TurnItemStatusCompleted, domain.TurnItemStatusInterrupted, domain.TurnItemStatusFailed, domain.TurnItemStatusCancelled)
 }
 
 type runOutcome struct {
@@ -306,19 +309,15 @@ func runsOnSession(proj *domain.ThreadProjection, run domain.Run, sessionID doma
 	if run.ActiveAttemptID == nil {
 		return false
 	}
-	for _, att := range proj.Attempts {
-		if att.ID == *run.ActiveAttemptID {
-			return att.ProviderSessionID != nil && *att.ProviderSessionID == sessionID
-		}
-	}
-	return false
+	att := findByID(proj.Attempts, *run.ActiveAttemptID, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID })
+	return att != nil && att.ProviderSessionID != nil && *att.ProviderSessionID == sessionID
 }
 
 func everyRun(domain.Run) bool { return true }
 
 func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID, covers func(domain.Run) bool) error {
 	for _, run := range slices.Clone(change.proj.Runs) {
-		if run.Status != domain.RunStatusQueued || !covers(run) {
+		if !isQueued(run) || !covers(run) {
 			continue
 		}
 		decision, err := CommandPolicy{}.DecideQueuedRunCancel(*change.proj, domain.QueuedRunCancelCommand{
@@ -338,15 +337,54 @@ func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID, covers func(
 	return nil
 }
 
-func mapRunToProviderTurnStatus(s domain.RunStatus) domain.ProviderTurnStatus {
+func mapRunStatus[T any](s domain.RunStatus, completed, interrupted, failed, cancelled T) T {
 	switch s {
-	case domain.RunStatusFailed:
-		return domain.ProviderTurnFailed
 	case domain.RunStatusInterrupted:
-		return domain.ProviderTurnInterrupted
+		return interrupted
+	case domain.RunStatusFailed:
+		return failed
 	case domain.RunStatusCancelled:
-		return domain.ProviderTurnCancelled
+		return cancelled
 	default:
-		return domain.ProviderTurnCompleted
+		return completed
 	}
+}
+
+func mapSubagentStatus[T any](s domain.SubagentStatus, completed, failed, interrupted, cancelled, fallback T) T {
+	switch s {
+	case domain.SubagentStatusCompleted:
+		return completed
+	case domain.SubagentStatusFailed:
+		return failed
+	case domain.SubagentStatusInterrupted:
+		return interrupted
+	case domain.SubagentStatusCancelled:
+		return cancelled
+	default:
+		return fallback
+	}
+}
+
+func mapRunToProviderTurnStatus(s domain.RunStatus) domain.ProviderTurnStatus {
+	return mapRunStatus(s, domain.ProviderTurnCompleted, domain.ProviderTurnInterrupted, domain.ProviderTurnFailed, domain.ProviderTurnCancelled)
+}
+
+func mapRunToAttemptStatus(s domain.RunStatus) domain.RunAttemptStatus {
+	return mapRunStatus(s, domain.RunAttemptStatusCompleted, domain.RunAttemptStatusInterrupted, domain.RunAttemptStatusFailed, domain.RunAttemptStatusCancelled)
+}
+
+func mapRunToNodeStatus(s domain.RunStatus) domain.ExecutionNodeStatus {
+	return mapRunStatus(s, domain.NodeStatusCompleted, domain.NodeStatusInterrupted, domain.NodeStatusFailed, domain.NodeStatusCancelled)
+}
+
+func mapRunToSubagentStatus(s domain.RunStatus) domain.SubagentStatus {
+	return mapRunStatus(s, domain.SubagentStatusCompleted, domain.SubagentStatusInterrupted, domain.SubagentStatusFailed, domain.SubagentStatusCancelled)
+}
+
+func mapSubagentToNodeStatus(s domain.SubagentStatus) domain.ExecutionNodeStatus {
+	return mapSubagentStatus(s, domain.NodeStatusCompleted, domain.NodeStatusFailed, domain.NodeStatusInterrupted, domain.NodeStatusCancelled, domain.NodeStatusRunning)
+}
+
+func mapSubagentToTurnItemStatus(s domain.SubagentStatus) domain.TurnItemStatus {
+	return mapSubagentStatus(s, domain.TurnItemStatusCompleted, domain.TurnItemStatusFailed, domain.TurnItemStatusInterrupted, domain.TurnItemStatusCancelled, domain.TurnItemStatusRunning)
 }

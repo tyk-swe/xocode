@@ -93,40 +93,27 @@ func answerRelayed(
 	_, _ = st.Relay().Transition(settleCtx, request.ID, status, detail, store.RelayClaimed)
 }
 
+var relayedDecoders = map[domain.CommandType]func([]byte) (domain.Command, error){
+	domain.CmdMessageDispatch:          decodeCommand[domain.MessageDispatchCommand],
+	domain.CmdRunInterrupt:             decodeCommand[domain.RunInterruptCommand],
+	domain.CmdRuntimeRequestRespond:    decodeCommand[domain.RuntimeRequestRespondCommand],
+	domain.CmdThreadModelSelectionSet:  decodeCommand[domain.ThreadModelSelectionSetCommand],
+	domain.CmdThreadRuntimeModeSet:     decodeCommand[domain.ThreadRuntimeModeSetCommand],
+	domain.CmdThreadInteractionModeSet: decodeCommand[domain.ThreadInteractionModeSetCommand],
+	domain.CmdProviderSwitch:           decodeCommand[domain.ProviderSwitchCommand],
+	domain.CmdThreadStop:               decodeCommand[domain.ThreadStopCommand],
+	domain.CmdWorkflowCancel:           decodeCommand[domain.WorkflowCancelCommand],
+	domain.CmdQueueResume:              decodeCommand[domain.QueueResumeCommand],
+	domain.CmdQueuedRunStart:           decodeCommand[domain.QueuedRunStartCommand],
+	domain.CmdQueuedRunReorder:         decodeCommand[domain.QueuedRunReorderCommand],
+	domain.CmdQueuedRunCancel:          decodeCommand[domain.QueuedRunCancelCommand],
+	domain.CmdQueuedRunEdit:            decodeCommand[domain.QueuedRunEditCommand],
+	domain.CmdQueuedRunPromoteToSteer:  decodeCommand[domain.QueuedRunPromoteToSteerCommand],
+}
+
 func decodeRelayed(request store.RelayRequest) (domain.Command, error) {
-	var decode func([]byte) (domain.Command, error)
-	switch request.CommandType {
-	case domain.CmdMessageDispatch:
-		decode = decodeCommand[domain.MessageDispatchCommand]
-	case domain.CmdRunInterrupt:
-		decode = decodeCommand[domain.RunInterruptCommand]
-	case domain.CmdRuntimeRequestRespond:
-		decode = decodeCommand[domain.RuntimeRequestRespondCommand]
-	case domain.CmdThreadModelSelectionSet:
-		decode = decodeCommand[domain.ThreadModelSelectionSetCommand]
-	case domain.CmdThreadRuntimeModeSet:
-		decode = decodeCommand[domain.ThreadRuntimeModeSetCommand]
-	case domain.CmdThreadInteractionModeSet:
-		decode = decodeCommand[domain.ThreadInteractionModeSetCommand]
-	case domain.CmdProviderSwitch:
-		decode = decodeCommand[domain.ProviderSwitchCommand]
-	case domain.CmdThreadStop:
-		decode = decodeCommand[domain.ThreadStopCommand]
-	case domain.CmdWorkflowCancel:
-		decode = decodeCommand[domain.WorkflowCancelCommand]
-	case domain.CmdQueueResume:
-		decode = decodeCommand[domain.QueueResumeCommand]
-	case domain.CmdQueuedRunStart:
-		decode = decodeCommand[domain.QueuedRunStartCommand]
-	case domain.CmdQueuedRunReorder:
-		decode = decodeCommand[domain.QueuedRunReorderCommand]
-	case domain.CmdQueuedRunCancel:
-		decode = decodeCommand[domain.QueuedRunCancelCommand]
-	case domain.CmdQueuedRunEdit:
-		decode = decodeCommand[domain.QueuedRunEditCommand]
-	case domain.CmdQueuedRunPromoteToSteer:
-		decode = decodeCommand[domain.QueuedRunPromoteToSteerCommand]
-	default:
+	decode, ok := relayedDecoders[request.CommandType]
+	if !ok {
 		return nil, fmt.Errorf("%q commands cannot be relayed", request.CommandType)
 	}
 	command, err := decode(request.Payload)
@@ -202,10 +189,7 @@ func (a *App) SendMessage(
 			return orchestrator.SendMessageResult{}, err
 		}
 		result.DispatchMode.Type = domain.DispatchSteerActive
-		if slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
-			return effect.Request.Type == domain.EffectProviderTurnRestart &&
-				effect.Request.MessageID != nil && *effect.Request.MessageID == command.MessageID
-		}) {
+		if hasMessageEffect(effects, domain.EffectProviderTurnRestart, command.MessageID) {
 			result.DispatchMode.Type = domain.DispatchRestartActive
 		}
 	case run.Status == domain.RunStatusQueued:
@@ -359,10 +343,7 @@ func (a *App) waitForRelayedMessage(
 		if err != nil {
 			return domain.Run{}, domain.ThreadProjection{}, err
 		}
-		steering := slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
-			return effect.Request.Type == domain.EffectProviderTurnSteer &&
-				effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
-		})
+		steering := hasMessageEffect(effects, domain.EffectProviderTurnSteer, messageID)
 		if run, found := runOfMessage(proj, messageID); found && !steering &&
 			(domain.IsRunTerminal(run.Status) && !proj.AwaitsDelegatedWork() ||
 				run.Status == domain.RunStatusQueued && run.QueueHeld) {
@@ -383,6 +364,12 @@ func (a *App) waitForRelayedMessage(
 		case <-ticker.C:
 		}
 	}
+}
+
+func hasMessageEffect(effects []domain.OutboxEffect, typ domain.OutboxEffectType, messageID domain.MessageID) bool {
+	return slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
+		return effect.Request.Type == typ && effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
+	})
 }
 
 func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (domain.Run, bool) {

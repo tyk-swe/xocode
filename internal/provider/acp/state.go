@@ -2,6 +2,7 @@ package acp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -11,14 +12,12 @@ const (
 	toolOutputTruncatedPrefix = "[Earlier output truncated]\n\n"
 )
 
-// ToolCallState holds merged state for a single ACP tool call across `tool_call`
-// and `tool_call_update` notifications.
 type ToolCallState struct {
 	ToolCallID string
 	Name       string
 	Title      string
-	Kind       string // read, edit, delete, move, search, execute, think, fetch, other
-	Status     string // pending, in_progress, completed, failed, cancelled
+	Kind       string
+	Status     string
 	Command    string
 	Output     string
 	Locations  []ToolCallLocation
@@ -27,31 +26,25 @@ type ToolCallState struct {
 	RawOutput  any
 }
 
-// MergeToolCallUpdate merges an incoming `tool_call`, `tool_call_update`, or
-// `tool_call_content_chunk` into the previously tracked state for that toolCallId.
 func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolCallState {
 	next := &ToolCallState{ToolCallID: upd.ToolCallID}
 	if prev != nil {
 		*next = *prev
-		if len(prev.Locations) > 0 {
-			next.Locations = append([]ToolCallLocation(nil), prev.Locations...)
-		}
-		if len(prev.Diffs) > 0 {
-			next.Diffs = append([]ToolCallContent(nil), prev.Diffs...)
-		}
+		next.Locations = slices.Clone(prev.Locations)
+		next.Diffs = slices.Clone(prev.Diffs)
 	}
 
-	if upd.Name != nil && strings.TrimSpace(*upd.Name) != "" {
-		next.Name = strings.TrimSpace(*upd.Name)
+	if s := derefString(upd.Name); s != "" {
+		next.Name = s
 	}
-	if upd.Title != nil && strings.TrimSpace(*upd.Title) != "" {
-		next.Title = strings.TrimSpace(*upd.Title)
+	if s := derefString(upd.Title); s != "" {
+		next.Title = s
 	}
-	if upd.Kind != nil && strings.TrimSpace(*upd.Kind) != "" {
-		next.Kind = strings.TrimSpace(*upd.Kind)
+	if s := derefString(upd.Kind); s != "" {
+		next.Kind = s
 	}
-	if upd.Status != nil && strings.TrimSpace(*upd.Status) != "" {
-		next.Status = NormalizeToolStatus(*upd.Status)
+	if s := derefString(upd.Status); s != "" {
+		next.Status = NormalizeToolStatus(s)
 	} else if next.Status == "" && upd.SessionUpdate == "tool_call" {
 		next.Status = "pending"
 	}
@@ -62,11 +55,9 @@ func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolC
 	if upd.RawOutput != nil {
 		next.RawOutput = upd.RawOutput
 	}
-
 	if cmd := ExtractToolCommand(next.RawInput, next.Title, next.Kind); cmd != "" {
 		next.Command = cmd
 	}
-
 	if len(upd.Locations) > 0 {
 		next.Locations = mergeLocations(next.Locations, upd.Locations)
 	}
@@ -111,11 +102,9 @@ func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolC
 			next.Output = BoundToolOutput(rawText)
 		}
 	}
-
 	return next
 }
 
-// NormalizeToolStatus maps ACP tool call statuses into canonical forms.
 func NormalizeToolStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "pending":
@@ -133,7 +122,6 @@ func NormalizeToolStatus(raw string) string {
 	}
 }
 
-// IsTerminalToolStatus reports whether a tool call status is finished.
 func IsTerminalToolStatus(status string) bool {
 	switch NormalizeToolStatus(status) {
 	case "completed", "failed", "cancelled":
@@ -143,7 +131,6 @@ func IsTerminalToolStatus(status string) bool {
 	}
 }
 
-// ExtractToolCommand extracts a command string from rawInput or an execute tool's title.
 func ExtractToolCommand(rawInput any, title, kind string) string {
 	if m, ok := rawInput.(map[string]any); ok {
 		if cmd := stringifyCommandField(m["command"]); cmd != "" {
@@ -201,32 +188,22 @@ func extractRawOutputText(raw any) string {
 func mergeLocations(existing, incoming []ToolCallLocation) []ToolCallLocation {
 	seen := make(map[string]struct{}, len(existing)+len(incoming))
 	out := make([]ToolCallLocation, 0, len(existing)+len(incoming))
-	for _, loc := range existing {
-		p := strings.TrimSpace(loc.Path)
-		if p == "" {
-			continue
+	for _, list := range [][]ToolCallLocation{existing, incoming} {
+		for _, loc := range list {
+			p := strings.TrimSpace(loc.Path)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, ToolCallLocation{Path: p, Line: loc.Line})
 		}
-		if _, ok := seen[p]; ok {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, ToolCallLocation{Path: p, Line: loc.Line})
-	}
-	for _, loc := range incoming {
-		p := strings.TrimSpace(loc.Path)
-		if p == "" {
-			continue
-		}
-		if _, ok := seen[p]; ok {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, ToolCallLocation{Path: p, Line: loc.Line})
 	}
 	return out
 }
 
-// BoundToolOutput keeps the UTF-8-valid tail of cumulative tool output bounded at toolOutputMaxBytes.
 func BoundToolOutput(text string) string {
 	if len(text) <= toolOutputMaxBytes {
 		return text
@@ -235,32 +212,25 @@ func BoundToolOutput(text string) string {
 		return text
 	}
 	tail := text[len(text)-toolOutputMaxBytes:]
-	// Advance past any partial leading UTF-8 rune bytes.
 	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
 		tail = tail[1:]
 	}
 	return toolOutputTruncatedPrefix + tail
 }
 
-// FormatPermissionSummary produces a concise human-readable description of a permission request.
 func FormatPermissionSummary(req RequestPermissionRequest) string {
-	if req.ToolCall.Title != nil && strings.TrimSpace(*req.ToolCall.Title) != "" {
-		return strings.TrimSpace(*req.ToolCall.Title)
+	if s := derefString(req.ToolCall.Title); s != "" {
+		return s
 	}
-	if strings.TrimSpace(req.Title) != "" {
-		return strings.TrimSpace(req.Title)
+	if s := strings.TrimSpace(req.Title); s != "" {
+		return s
 	}
-	if req.ToolCall.Kind != nil && strings.TrimSpace(*req.ToolCall.Kind) != "" {
+	if s := derefString(req.ToolCall.Kind); s != "" {
 		return fmt.Sprintf("Allow %s tool call (%s)", *req.ToolCall.Kind, req.ToolCall.ToolCallID)
 	}
 	return fmt.Sprintf("Allow tool call %s", req.ToolCall.ToolCallID)
 }
 
-// ResolvePermissionDecision converts a chosen native optionID or decline intent
-// into a strict ACP RequestPermissionResponse.
-//   - Native optionIDs are passed through unchanged when matching one of req.Options.
-//   - If declined with no matching native reject option, returns `cancelled` so every
-//     permission request can always be declined.
 func ResolvePermissionDecision(req RequestPermissionRequest, optionID string, declined bool) RequestPermissionResponse {
 	if !declined && optionID != "" {
 		for _, opt := range req.Options {
@@ -268,9 +238,9 @@ func ResolvePermissionDecision(req RequestPermissionRequest, optionID string, de
 				return SelectedPermissionResponse(opt.OptionID)
 			}
 		}
+		return CancelledPermissionResponse()
 	}
 	if declined {
-		// If the caller explicitly chose a native reject option ID, pass it through unchanged.
 		if optionID != "" {
 			for _, opt := range req.Options {
 				if opt.OptionID == optionID && (opt.Kind == PermissionRejectOnce || opt.Kind == PermissionRejectAlways) {
@@ -278,14 +248,11 @@ func ResolvePermissionDecision(req RequestPermissionRequest, optionID string, de
 				}
 			}
 		}
-		// Otherwise prefer a native reject_once option if offered; else cancelled.
 		for _, opt := range req.Options {
 			if opt.Kind == PermissionRejectOnce {
 				return SelectedPermissionResponse(opt.OptionID)
 			}
 		}
-		return CancelledPermissionResponse()
 	}
-	// If non-declined without a valid option ID, never fabricate an approval; cancel honestly.
 	return CancelledPermissionResponse()
 }

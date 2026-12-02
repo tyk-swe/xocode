@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"strings"
@@ -36,26 +37,18 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 		switch cat {
 		case "thought_level", "thinking":
 			id = "effort"
-			if label == "" {
-				label = "Reasoning Effort"
-			}
+			label = cmp.Or(label, "Reasoning Effort")
 			role = "reasoning"
 			hasReasoning = true
 		case "mode":
-			if id == "" {
-				id = "mode"
-			}
-			if label == "" {
-				label = "Mode"
-			}
+			id = cmp.Or(id, "mode")
+			label = cmp.Or(label, "Mode")
 			role = "mode"
 		default:
 			if id == "" {
 				continue
 			}
-			if label == "" {
-				label = id
-			}
+			label = cmp.Or(label, id)
 		}
 
 		switch opt.Type {
@@ -71,13 +64,9 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 				if val == "" {
 					continue
 				}
-				chLabel := strings.TrimSpace(ch.Name)
-				if chLabel == "" {
-					chLabel = val
-				}
 				choices = append(choices, provider.ModelOptionChoice{
 					ID:          val,
-					Label:       chLabel,
+					Label:       cmp.Or(strings.TrimSpace(ch.Name), val),
 					Description: derefString(ch.Description),
 					IsDefault:   val == cur,
 				})
@@ -106,25 +95,25 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 	return modelOpt, descriptors, hasReasoning
 }
 
-func cloneDescriptors(in []provider.ModelOptionDescriptor) []provider.ModelOptionDescriptor {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]provider.ModelOptionDescriptor, len(in))
-	for i, d := range in {
-		cp := d
-		if len(d.Choices) > 0 {
-			cp.Choices = append([]provider.ModelOptionChoice(nil), d.Choices...)
-		}
-		out[i] = cp
-	}
-	return out
-}
-
 func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionModelState, configured []string) ([]provider.ModelInfo, string) {
 	modelOpt, descriptors, hasReasoning := mapACPConfigOptions(configOptions)
 	var discovered []provider.ModelInfo
 	var defaultSlug string
+
+	appendEntry := func(rawID, rawName string, desc *string) {
+		id := provider.NormalizeModelSlug(rawID)
+		if id == "" {
+			return
+		}
+		discovered = append(discovered, provider.ModelInfo{
+			ID:                id,
+			DisplayName:       cmp.Or(strings.TrimSpace(rawName), id),
+			Description:       derefString(desc),
+			IsDefault:         id == defaultSlug,
+			SupportsReasoning: hasReasoning,
+			Options:           provider.CloneOptionDescriptors(descriptors),
+		})
+	}
 
 	if modelOpt != nil {
 		cur := strings.TrimSpace(modelOpt.CurrentStringValue())
@@ -132,43 +121,12 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 			defaultSlug = cur
 		}
 		for _, ch := range modelOpt.SelectChoices() {
-			id := provider.NormalizeModelSlug(ch.Value)
-			if id == "" {
-				continue
-			}
-			name := strings.TrimSpace(ch.Name)
-			if name == "" {
-				name = id
-			}
-			discovered = append(discovered, provider.ModelInfo{
-				ID:                id,
-				DisplayName:       name,
-				Description:       derefString(ch.Description),
-				IsDefault:         id == defaultSlug,
-				SupportsReasoning: hasReasoning,
-				Options:           cloneDescriptors(descriptors),
-			})
+			appendEntry(ch.Value, ch.Name, ch.Description)
 		}
 	} else if models != nil && len(models.AvailableModels) > 0 {
-		cur := provider.NormalizeModelSlug(models.CurrentModelID)
-		defaultSlug = cur
+		defaultSlug = provider.NormalizeModelSlug(models.CurrentModelID)
 		for _, m := range models.AvailableModels {
-			id := provider.NormalizeModelSlug(m.ModelID)
-			if id == "" {
-				continue
-			}
-			name := strings.TrimSpace(m.Name)
-			if name == "" {
-				name = id
-			}
-			discovered = append(discovered, provider.ModelInfo{
-				ID:                id,
-				DisplayName:       name,
-				Description:       derefString(m.Description),
-				IsDefault:         id == defaultSlug,
-				SupportsReasoning: hasReasoning,
-				Options:           cloneDescriptors(descriptors),
-			})
+			appendEntry(m.ModelID, m.Name, m.Description)
 		}
 	}
 
@@ -176,7 +134,7 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 	if len(discovered) == 0 && len(descriptors) > 0 {
 		for i := range merged {
 			merged[i].SupportsReasoning = hasReasoning
-			merged[i].Options = cloneDescriptors(descriptors)
+			merged[i].Options = provider.CloneOptionDescriptors(descriptors)
 		}
 	}
 	return merged, defaultSlug
@@ -196,18 +154,14 @@ func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, mo
 
 func (a *Adapter) cachedModelsAndDefault() ([]provider.ModelInfo, string) {
 	a.catalogMu.RLock()
-	hasDiscovered := a.hasDiscovered
-	discovered := a.discoveredModels
-	discoveredDef := a.discoveredDefault
+	hasDiscovered, discovered, discoveredDef := a.hasDiscovered, a.discoveredModels, a.discoveredDefault
 	a.catalogMu.RUnlock()
 
-	var merged []provider.ModelInfo
+	var primary []provider.ModelInfo
 	if hasDiscovered {
-		merged = provider.MergeModelCatalog(discovered, nil, a.cfg.Models)
-	} else {
-		merged = provider.MergeModelCatalog(nil, nil, a.cfg.Models)
+		primary = discovered
 	}
-
+	merged := provider.MergeModelCatalog(primary, nil, a.cfg.Models)
 	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
 	if defModel == "" {
 		defModel = provider.ResolveDefaultModel(merged, discoveredDef)
@@ -216,20 +170,12 @@ func (a *Adapter) cachedModelsAndDefault() ([]provider.ModelInfo, string) {
 }
 
 func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
-	discoverCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		discoverCtx, cancel = context.WithTimeout(ctx, discoverDefaultTimeout)
-		defer cancel()
-	}
+	discoverCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
 
 	fallback := func() provider.ModelCatalog {
 		models, defModel := a.cachedModelsAndDefault()
-		return provider.ModelCatalog{
-			Models:       models,
-			DefaultModel: defModel,
-			Source:       "fallback",
-		}
+		return provider.ModelCatalog{Models: models, DefaultModel: defModel, Source: "fallback"}
 	}
 
 	cwd := strings.TrimSpace(a.cfg.Workdir)
@@ -263,9 +209,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		return fallback(), nil
 	}
 
-	cfgOpts := client.CurrentConfigOptions()
-	modelState := client.CurrentModels()
-	a.cacheDiscoveredCatalog(cfgOpts, modelState)
+	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels())
 
 	caps := client.AgentCapabilities()
 	if caps.SessionCapabilities != nil && resp.SessionID != "" {
@@ -279,9 +223,5 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	}
 
 	models, defModel := a.cachedModelsAndDefault()
-	return provider.ModelCatalog{
-		Models:       models,
-		DefaultModel: defModel,
-		Source:       "live",
-	}, nil
+	return provider.ModelCatalog{Models: models, DefaultModel: defModel, Source: "live"}, nil
 }

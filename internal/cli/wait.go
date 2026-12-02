@@ -1,18 +1,17 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"slices"
 
+	"github.com/spf13/cobra"
+
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
-
-func (s *rootState) drain(ctx context.Context, a *app.App) error {
-	return a.Drain(ctx)
-}
 
 func (s *rootState) drainWatching(
 	ctx context.Context,
@@ -35,6 +34,30 @@ func (s *rootState) awaitMessage(
 	stopWatching := s.watchRequests(ctx, a, out, threadAndSubagents(threadID))
 	defer stopWatching()
 	return a.WaitForSentMessage(ctx, threadID, messageID)
+}
+
+func (s *rootState) finishAwaitedMessage(
+	cmd *cobra.Command,
+	a *app.App,
+	threadID domain.ThreadID,
+	messageID domain.MessageID,
+	jsonPayload func(domain.Run, domain.ThreadProjection) map[string]any,
+) error {
+	run, proj, waitErr := s.awaitMessage(cmd.Context(), a, cmd.ErrOrStderr(), threadID, messageID)
+	if run.ID == "" {
+		return waitErr
+	}
+	runs := waitedRuns(proj, []domain.Run{run})
+	outcome := cmp.Or(waitErr, s.firstFailure(proj, runs))
+	if s.asJSON {
+		payload := jsonPayload(run, proj)
+		if outcome != nil {
+			payload["error"] = outcome.Error()
+		}
+		return cmp.Or(s.writeJSON(cmd, payload), outcome)
+	}
+	printRunResults(cmd.OutOrStdout(), proj, runs)
+	return outcome
 }
 
 func (s *rootState) runFailure(proj domain.ThreadProjection, run domain.Run) error {

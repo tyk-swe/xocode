@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"cmp"
+	"context"
 	"fmt"
 	"image/color"
 	"slices"
@@ -8,7 +10,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -47,26 +48,16 @@ func (m Model) composerMeta() composer.Meta {
 	meta := composer.Meta{
 		Mode:       interactionLabel(interaction),
 		Accent:     m.modeColor(interaction),
-		Model:      selection.Model,
-		Provider:   string(instance),
+		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
+		Provider:   m.providerDisplayName(instance),
 		Fast:       isFastModeEnabled(selection.Options),
 		Permission: spec.label,
 		Dangerous:  spec.dangerous,
 	}
-	if probe := m.findProvider(instance); probe != nil {
-		meta.Provider = providerName(*probe)
-	}
-	if model, known := m.catalogModel(instance, selection.Model); known && model.DisplayName != "" {
-		meta.Model = model.DisplayName
-	}
-	if meta.Model == "" {
-		meta.Model = "default"
-	}
 	if effort := extractEffortFromOptions(selection.Options); effort != "default" {
 		meta.Effort = effort
 	}
-	switch {
-	case m.editingQueuedRunID != "":
+	if m.editingQueuedRunID != "" {
 		meta.Notice = "editing queued prompt"
 	}
 	return meta
@@ -77,8 +68,7 @@ func (m Model) composerBox(width int) composer.Box {
 }
 
 func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
-	prevValue := m.composer.Value()
-	prevPopup := m.composer.PopupHeight(m.height)
+	prevValue, prevPopup := m.composer.Value(), m.composer.PopupHeight(m.height)
 	next, cmd := m.composer.Update(msg)
 	m.composer = next
 	if m.composer.Value() != prevValue || m.composer.PopupHeight(m.height) != prevPopup {
@@ -143,15 +133,14 @@ func (m Model) statusParts(width int) (string, string) {
 
 func (m Model) statusLeft(room int) string {
 	palette := m.palette
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	fit := func(line string) string { return ansi.Truncate(line, room, "…") }
+	muted := ui.Fg(palette.Muted)
 	switch {
 	case m.prompt == nil && m.activeRunInProgress():
 		interrupt := keyHint(palette, "esc", "interrupt")
 		if m.chord == chordInterrupt {
-			interrupt = lipgloss.NewStyle().Foreground(palette.Warning).Render("esc again to interrupt")
+			interrupt = ui.Fg(palette.Warning).Render("esc again to interrupt")
 		}
-		return fit(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode())) + " " + interrupt)
+		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+interrupt, room)
 	case m.sidebarVisible():
 		return ""
 	case m.activeThreadID == "":
@@ -163,26 +152,23 @@ func (m Model) statusLeft(room int) string {
 
 func (m Model) statusRight() []string {
 	palette := m.palette
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	warning := lipgloss.NewStyle().Foreground(palette.Warning)
 	var hints []string
 	switch usage := m.usageLine(); {
 	case m.prompt == nil && m.activeRunInProgress() && !m.composer.Empty():
 		hints = append(hints, m.followUpHint())
 	case usage != "":
-		hints = append(hints, muted.Render(usage))
+		hints = append(hints, ui.Fg(palette.Muted).Render(usage))
 	case m.activeThreadID == "":
 		hints = append(hints, keyHint(palette, "shift+tab", "mode"))
 	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
-		hints = append(hints, warning.Render(fmt.Sprintf("%d waiting %s l", waiting, keymap.LeaderKey)))
+		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting %s l", waiting, keymap.LeaderKey)))
 	}
 	return append(hints, keyHint(palette, "ctrl+p", "commands"))
 }
 
 func keyHint(palette ui.Palette, key, label string) string {
-	return lipgloss.NewStyle().Foreground(palette.Text).Render(key) + " " +
-		lipgloss.NewStyle().Foreground(palette.Muted).Render(label)
+	return ui.Fg(palette.Text).Render(key) + " " + ui.Fg(palette.Muted).Render(label)
 }
 
 func (m Model) followUpHint() string {
@@ -274,19 +260,10 @@ func (m Model) resumeQueue() (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, m.setToast(toastError, "No active thread")
 	}
-	return m, m.resumeQueueCmd(m.activeThreadID)
-}
-
-func (m Model) startQueuedRun(id domain.RunID) (Model, tea.Cmd) {
-	return m, m.startQueuedRunCmd(m.activeThreadID, id)
-}
-
-func (m Model) moveQueuedRunUp(id domain.RunID) (Model, tea.Cmd) {
-	return m.moveQueuedRun(id, -1)
-}
-
-func (m Model) moveQueuedRunDown(id domain.RunID) (Model, tea.Cmd) {
-	return m.moveQueuedRun(id, 1)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("Resumed the queue", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.ResumeQueue(ctx, threadID)
+	})
 }
 
 func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
@@ -304,15 +281,17 @@ func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
 	if after < len(queued) {
 		before = &queued[after].id
 	}
-	return m, m.moveQueuedRunCmd(m.activeThreadID, id, before)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.MoveQueuedRun(ctx, threadID, id, before)
+	})
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
-	var target domain.RunID
-	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-		target = *shell.ActiveRunID
-	}
-	return m, m.promoteQueuedRunCmd(m.activeThreadID, id, target)
+	threadID, target := m.activeThreadID, m.activeRunID()
+	return m, m.mutateCmd("Promoted queued message to steer", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.PromoteQueuedRunToSteer(ctx, threadID, id, target)
+	})
 }
 
 func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
@@ -322,7 +301,7 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 		return m, m.setToast(toastError, "That prompt is no longer queued")
 	}
 	m.editingQueuedRunID = id
-	m = m.withComposer(m.composer.StashDraft().SetValue(queued[i].text))
+	m = m.stashAndSetComposer(queued[i].text)
 	return m, m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
 }
 
@@ -330,46 +309,52 @@ func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if m.editingQueuedRunID == id {
 		m.editingQueuedRunID = ""
 	}
-	return m, m.cancelQueuedRunCmd(m.activeThreadID, id)
+	threadID := m.activeThreadID
+	return m, m.mutateCmd("Cancelled queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.CancelQueuedRun(ctx, threadID, id)
+	})
+}
+
+func (m Model) withQueuedRun(first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {
+	queued := m.queuedRuns()
+	if len(queued) == 0 {
+		return m, m.setToast(toastInfo, emptyMsg)
+	}
+	idx := len(queued) - 1
+	if first {
+		idx = 0
+	}
+	return act(m, queued[idx].id)
 }
 
 func (m Model) promoteOldestQueuedRun() (Model, tea.Cmd) {
-	queued := m.queuedRuns()
-	if len(queued) == 0 {
-		return m, m.setToast(toastInfo, "No queued runs to steer")
-	}
-	return m.steerQueuedRun(queued[0].id)
+	return m.withQueuedRun(true, "No queued runs to steer", Model.steerQueuedRun)
 }
 
 func (m Model) startEditLatestQueuedRun() (Model, tea.Cmd) {
-	queued := m.queuedRuns()
-	if len(queued) == 0 {
-		return m, m.setToast(toastInfo, "No queued runs to edit")
-	}
-	return m.editQueuedRun(queued[len(queued)-1].id)
+	return m.withQueuedRun(false, "No queued runs to edit", Model.editQueuedRun)
 }
 
 func (m Model) cancelLatestQueuedRun() (Model, tea.Cmd) {
-	queued := m.queuedRuns()
-	if len(queued) == 0 {
-		return m, m.setToast(toastInfo, "No queued runs to cancel")
-	}
-	return m.cancelQueuedRun(queued[len(queued)-1].id)
+	return m.withQueuedRun(false, "No queued runs to cancel", Model.cancelQueuedRun)
 }
 
 func (m Model) openQueued() (Model, tea.Cmd) {
-	selected := func(act func(Model, domain.RunID) (Model, tea.Cmd)) func(string) intent {
-		return func(key string) intent {
-			return func(m Model) (Model, tea.Cmd) { return act(m, domain.RunID(key)) }
-		}
+	onRun := func(key, label string, confirm bool, act func(Model, domain.RunID) (Model, tea.Cmd)) dialog.Action[intent] {
+		return keyAction(key, label, confirm, func(m Model, k string) (Model, tea.Cmd) { return act(m, domain.RunID(k)) })
 	}
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
-		dialog.Action[intent]{Key: "ctrl+s", Label: "steer now", Intent: selected(Model.steerQueuedRun)},
-		dialog.Action[intent]{Key: "ctrl+g", Label: "start now", Intent: selected(Model.startQueuedRun)},
-		dialog.Action[intent]{Key: "ctrl+r", Label: "resume", Intent: func(string) intent { return Model.resumeQueue }},
-		dialog.Action[intent]{Key: "shift+up", Label: "move up", Intent: selected(Model.moveQueuedRunUp)},
-		dialog.Action[intent]{Key: "shift+down", Label: "move down", Intent: selected(Model.moveQueuedRunDown)},
-		dialog.Action[intent]{Key: "ctrl+d", Label: "cancel", Confirm: true, Intent: selected(Model.cancelQueuedRun)},
+		onRun("ctrl+s", "steer now", false, Model.steerQueuedRun),
+		onRun("ctrl+g", "start now", false, func(m Model, id domain.RunID) (Model, tea.Cmd) {
+			threadID := m.activeThreadID
+			return m, m.mutateCmd("Started queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+				return b.StartQueuedRun(ctx, threadID, id)
+			})
+		}),
+		modelAction("ctrl+r", "resume", Model.resumeQueue),
+		onRun("shift+up", "move up", false, func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, -1) }),
+		onRun("shift+down", "move down", false, func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, 1) }),
+		onRun("ctrl+d", "cancel", true, Model.cancelQueuedRun),
 	)
 }
 
@@ -382,12 +367,10 @@ func (m Model) queuedItems() []dialog.Item[intent] {
 			hint = "held · edit"
 		}
 		items[i] = dialog.Item[intent]{
-			Key:   string(run.id),
-			Title: oneLine(run.text),
-			Hint:  hint,
-			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.editQueuedRun(run.id)
-			},
+			Key:    string(run.id),
+			Title:  oneLine(run.text),
+			Hint:   hint,
+			Intent: func(m Model) (Model, tea.Cmd) { return m.editQueuedRun(run.id) },
 		}
 	}
 	return items

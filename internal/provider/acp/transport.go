@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -32,13 +31,14 @@ type ProcessExitedError struct {
 
 func (e *ProcessExitedError) Error() string {
 	var base string
-	if e.Signal != "" {
+	switch {
+	case e.Signal != "":
 		base = fmt.Sprintf("acp process exited after signal %s", e.Signal)
-	} else if e.ExitCode != 0 {
+	case e.ExitCode != 0:
 		base = fmt.Sprintf("acp process exited with code %d", e.ExitCode)
-	} else if e.Cause != nil {
+	case e.Cause != nil:
 		base = fmt.Sprintf("acp process exited: %v", e.Cause)
-	} else {
+	default:
 		base = "acp process exited"
 	}
 	if s := strings.TrimSpace(e.Stderr); s != "" {
@@ -61,9 +61,7 @@ func (e *ProtocolParseError) Error() string {
 func (e *ProtocolParseError) Unwrap() error { return e.Cause }
 
 type RequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
-
 type NotificationHandler func(method string, params json.RawMessage)
-
 type TerminationHandler func(err error)
 
 type ProcessSpec struct {
@@ -78,8 +76,7 @@ type Transport struct {
 	out io.WriteCloser
 
 	writeMu sync.Mutex
-
-	nextID atomic.Int64
+	nextID  atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResult
@@ -135,7 +132,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
-	cmd.Env = buildProcessEnv(spec.Env)
+	cmd.Env = provider.MergeEnv(nil, spec.Env)
 	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -172,36 +169,12 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 			}
 		}()
 	}
-
 	return t, nil
-}
-
-func buildProcessEnv(overrides map[string]string) []string {
-	base := os.Environ()
-	if len(overrides) == 0 {
-		return base
-	}
-	merged := make(map[string]string, len(base)+len(overrides))
-	for _, entry := range base {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			merged[k] = v
-		}
-	}
-	for k, v := range overrides {
-		merged[k] = v
-	}
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
-	}
-	return out
 }
 
 func (t *Transport) SetHandlers(onReq RequestHandler, onNotif NotificationHandler, onTerm TerminationHandler) {
 	t.handlerMu.Lock()
-	t.onRequest = onReq
-	t.onNotification = onNotif
-	t.onTermination = onTerm
+	t.onRequest, t.onNotification, t.onTermination = onReq, onNotif, onTerm
 	t.handlerMu.Unlock()
 }
 
@@ -211,9 +184,7 @@ func (t *Transport) Start() {
 	go t.readLoop()
 }
 
-func (t *Transport) Done() <-chan struct{} {
-	return t.done
-}
+func (t *Transport) Done() <-chan struct{} { return t.done }
 
 func (t *Transport) TerminationError() error {
 	t.termMu.RLock()
@@ -231,23 +202,29 @@ func (t *Transport) waitProcess() {
 	})
 }
 
+func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) {
+	if params == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(params)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s for %s: %w", kind, method, err)
+	}
+	return b, nil
+}
+
 func (t *Transport) Call(ctx context.Context, method string, params any, out any) error {
 	if err := t.TerminationError(); err != nil {
+		return err
+	}
+	paramsRaw, err := marshalRPCParams("params", method, params)
+	if err != nil {
 		return err
 	}
 
 	id := t.nextID.Add(1)
 	idRaw, _ := json.Marshal(id)
 	idKey := canonicalIDKey(idRaw)
-
-	var paramsRaw json.RawMessage
-	if params != nil {
-		b, err := json.Marshal(params)
-		if err != nil {
-			return fmt.Errorf("marshal params for %s: %w", method, err)
-		}
-		paramsRaw = b
-	}
 
 	resCh := make(chan rpcResult, 1)
 	t.pendingMu.Lock()
@@ -258,13 +235,12 @@ func (t *Transport) Call(ctx context.Context, method string, params any, out any
 	t.pending[idKey] = resCh
 	t.pendingMu.Unlock()
 
-	msg := RPCMessage{
+	if err := t.writeMessage(RPCMessage{
 		JSONRPC: JSONRPCVersion,
 		ID:      idRaw,
 		Method:  method,
 		Params:  paramsRaw,
-	}
-	if err := t.writeMessage(msg); err != nil {
+	}); err != nil {
 		t.removePending(idKey)
 		return err
 	}
@@ -299,19 +275,11 @@ func (t *Transport) Notify(ctx context.Context, method string, params any) error
 	if err := t.TerminationError(); err != nil {
 		return err
 	}
-	var paramsRaw json.RawMessage
-	if params != nil {
-		b, err := json.Marshal(params)
-		if err != nil {
-			return fmt.Errorf("marshal notification params for %s: %w", method, err)
-		}
-		paramsRaw = b
+	paramsRaw, err := marshalRPCParams("notification params", method, params)
+	if err != nil {
+		return err
 	}
-	return t.writeMessage(RPCMessage{
-		JSONRPC: JSONRPCVersion,
-		Method:  method,
-		Params:  paramsRaw,
-	})
+	return t.writeMessage(RPCMessage{JSONRPC: JSONRPCVersion, Method: method, Params: paramsRaw})
 }
 
 func (t *Transport) writeMessage(msg RPCMessage) error {
@@ -333,22 +301,18 @@ func (t *Transport) writeMessage(msg RPCMessage) error {
 }
 
 func (t *Transport) writeResponse(id json.RawMessage, result any, rpcErr *RPCError) error {
-	msg := RPCMessage{
-		JSONRPC: JSONRPCVersion,
-		ID:      id,
-	}
-	if rpcErr != nil {
+	msg := RPCMessage{JSONRPC: JSONRPCVersion, ID: id}
+	switch {
+	case rpcErr != nil:
 		msg.Error = rpcErr
-	} else {
-		if result == nil {
-			msg.Result = json.RawMessage("{}")
+	case result == nil:
+		msg.Result = json.RawMessage("{}")
+	default:
+		b, err := json.Marshal(result)
+		if err != nil {
+			msg.Error = NewRPCError(ErrCodeInternalError, fmt.Sprintf("encode response: %v", err))
 		} else {
-			b, err := json.Marshal(result)
-			if err != nil {
-				msg.Error = NewRPCError(ErrCodeInternalError, fmt.Sprintf("encode response: %v", err))
-			} else {
-				msg.Result = b
-			}
+			msg.Result = b
 		}
 	}
 	return t.writeMessage(msg)
@@ -367,13 +331,10 @@ func (t *Transport) readLoop() {
 
 	for {
 		line, err := provider.ReadBoundedLine(reader, maxLineBytes)
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				if handleErr := t.handleLine(trimmed); handleErr != nil {
-					t.terminate(handleErr)
-					return
-				}
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			if handleErr := t.handleLine(trimmed); handleErr != nil {
+				t.terminate(handleErr)
+				return
 			}
 		}
 		if err != nil {
@@ -414,7 +375,9 @@ func (t *Transport) handleLine(line []byte) error {
 		return &ProtocolParseError{Line: truncateString(string(line), 256), Cause: err}
 	}
 
-	if msg.Method == "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
+	switch {
+	case msg.Method == "" && hasID:
 		key := canonicalIDKey(msg.ID)
 		t.pendingMu.Lock()
 		ch, ok := t.pending[key]
@@ -430,9 +393,8 @@ func (t *Transport) handleLine(line []byte) error {
 			}
 		}
 		return nil
-	}
 
-	if msg.Method != "" && (len(msg.ID) == 0 || string(msg.ID) == "null") {
+	case msg.Method != "" && !hasID:
 		t.handlerMu.RLock()
 		fn := t.onNotification
 		t.handlerMu.RUnlock()
@@ -440,9 +402,8 @@ func (t *Transport) handleLine(line []byte) error {
 			fn(msg.Method, msg.Params)
 		}
 		return nil
-	}
 
-	if msg.Method != "" && len(msg.ID) > 0 {
+	case msg.Method != "" && hasID:
 		idCopy := append(json.RawMessage(nil), msg.ID...)
 		paramsCopy := append(json.RawMessage(nil), msg.Params...)
 		method := msg.Method
@@ -461,11 +422,12 @@ func (t *Transport) handleLine(line []byte) error {
 			_ = t.writeResponse(idCopy, result, rpcErr)
 		}()
 		return nil
-	}
 
-	return &ProtocolParseError{
-		Line:  truncateString(string(line), 256),
-		Cause: errors.New("json-rpc message has neither method nor response id"),
+	default:
+		return &ProtocolParseError{
+			Line:  truncateString(string(line), 256),
+			Cause: errors.New("json-rpc message has neither method nor response id"),
+		}
 	}
 }
 
@@ -478,7 +440,6 @@ func (t *Transport) classifyProcessExit(readErr error) error {
 	}
 
 	provider.WaitClosed(t.waitDone, 250*time.Millisecond)
-
 	stderr := ""
 	if t.stderrTail != nil {
 		stderr = t.stderrTail.String()
@@ -519,7 +480,6 @@ func (t *Transport) terminate(err error) {
 		pending := t.pending
 		t.pending = make(map[string]chan rpcResult)
 		t.pendingMu.Unlock()
-
 		for _, ch := range pending {
 			ch <- rpcResult{err: err}
 		}
@@ -575,13 +535,13 @@ func canonicalIDKey(raw json.RawMessage) string {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
+	if json.Unmarshal(trimmed, &s) == nil {
 		return "s:" + s
 	}
 	var n json.Number
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	if err := dec.Decode(&n); err == nil {
+	if dec.Decode(&n) == nil {
 		return "n:" + n.String()
 	}
 	return "r:" + string(trimmed)
