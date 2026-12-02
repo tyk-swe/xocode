@@ -1,8 +1,10 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,10 +41,7 @@ type ProviderInstanceConfig struct {
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
-	if p.Enabled == nil {
-		return true
-	}
-	return *p.Enabled
+	return p.Enabled == nil || *p.Enabled
 }
 
 type DefaultsConfig struct {
@@ -58,10 +57,7 @@ type DefaultsConfig struct {
 }
 
 func (d DefaultsConfig) AutoCheckpointEnabled() bool {
-	if d.AutoCheckpoint == nil {
-		return true
-	}
-	return *d.AutoCheckpoint
+	return d.AutoCheckpoint == nil || *d.AutoCheckpoint
 }
 
 type Config struct {
@@ -89,8 +85,6 @@ func ConfigPath(homeDir string) string {
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
 // and codex-cli 0.172.0 app-server model/list.
 func DefaultConfig(homeDir string) Config {
-	enabled := true
-	autoChk := true
 	return Config{
 		HomeDir: homeDir,
 		DBPath:  filepath.Join(homeDir, DefaultDBFileName),
@@ -101,20 +95,20 @@ func DefaultConfig(homeDir string) Config {
 			RuntimeMode:      domain.RuntimeModeApprovalRequired,
 			InteractionMode:  domain.InteractionModeDefault,
 			UseWorktree:      false,
-			AutoCheckpoint:   &autoChk,
+			AutoCheckpoint:   new(true),
 		},
 		Providers: map[domain.ProviderInstanceID]ProviderInstanceConfig{
 			domain.DefaultInstanceIDForDriver(domain.DriverClaude): {
 				Driver:       domain.DriverClaude,
 				DisplayName:  "Claude Code",
-				Enabled:      &enabled,
+				Enabled:      new(true),
 				Command:      "claude",
 				DefaultModel: "claude-opus-5-5",
 			},
 			domain.DefaultInstanceIDForDriver(domain.DriverCodex): {
 				Driver:       domain.DriverCodex,
 				DisplayName:  "Codex",
-				Enabled:      &enabled,
+				Enabled:      new(true),
 				Command:      "codex",
 				DefaultModel: "gpt-6.2-sol",
 			},
@@ -147,24 +141,16 @@ func LoadFromDir(homeDir string) (Config, error) {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
-	cfg.HomeDir = homeDir
-	if parsed.DBPath != "" {
-		cfg.DBPath = parsed.DBPath
-	}
-	if parsed.Defaults.Provider != "" {
-		cfg.Defaults.Provider = parsed.Defaults.Provider
-	}
+	cfg.DBPath = cmp.Or(parsed.DBPath, cfg.DBPath)
+	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
 	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
-	if explicitDefaultModel != "" {
-		cfg.Defaults.Model = explicitDefaultModel
-	}
+	cfg.Defaults.Model = cmp.Or(explicitDefaultModel, cfg.Defaults.Model)
+
 	effort, err := domain.NormalizeEffort(parsed.Defaults.Effort)
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid defaults.effort: %w", err)
 	}
-	if effort != "" {
-		cfg.Defaults.Effort = effort
-	}
+	cfg.Defaults.Effort = cmp.Or(effort, cfg.Defaults.Effort)
 	cfg.Defaults.FastMode = parsed.Defaults.FastMode
 	if behavior := strings.TrimSpace(parsed.Defaults.FollowUpBehavior); behavior != "" {
 		if !ValidFollowUpBehavior(behavior) {
@@ -185,62 +171,21 @@ func LoadFromDir(homeDir string) (Config, error) {
 		cfg.Defaults.InteractionMode = parsed.Defaults.InteractionMode
 	}
 	cfg.Defaults.UseWorktree = parsed.Defaults.UseWorktree
-	if parsed.Defaults.AutoCheckpoint != nil {
-		cfg.Defaults.AutoCheckpoint = parsed.Defaults.AutoCheckpoint
-	}
+	cfg.Defaults.AutoCheckpoint = cmp.Or(parsed.Defaults.AutoCheckpoint, cfg.Defaults.AutoCheckpoint)
 
 	for id, inst := range parsed.Providers {
-		if inst.Driver == "" {
-			if base, ok := cfg.Providers[id]; ok {
-				inst.Driver = base.Driver
-			} else {
-				return Config{}, fmt.Errorf("provider %q missing required driver field", id)
-			}
-		}
 		if existing, ok := cfg.Providers[id]; ok {
-			merged := existing
-			if inst.Driver != "" {
-				merged.Driver = inst.Driver
-			}
-			if inst.DisplayName != "" {
-				merged.DisplayName = inst.DisplayName
-			}
-			if inst.Enabled != nil {
-				merged.Enabled = inst.Enabled
-			}
-			if inst.Command != "" {
-				merged.Command = inst.Command
-			}
-			if len(inst.Args) > 0 {
-				merged.Args = inst.Args
-			}
-			if len(inst.Env) > 0 {
-				if merged.Env == nil {
-					merged.Env = make(map[string]string, len(inst.Env))
-				}
-				for k, v := range inst.Env {
-					merged.Env[k] = v
-				}
-			}
-			if inst.DefaultModel != "" {
-				merged.DefaultModel = inst.DefaultModel
-			}
-			if len(inst.Models) > 0 {
-				merged.Models = inst.Models
-			}
-			if inst.Workdir != "" {
-				merged.Workdir = inst.Workdir
-			}
-			cfg.Providers[id] = merged
-		} else {
-			if inst.Driver == domain.DriverACP && inst.Command == "" {
-				return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
-			}
-			if inst.DisplayName == "" {
-				inst.DisplayName = string(id)
-			}
-			cfg.Providers[id] = inst
+			cfg.Providers[id] = mergeProviderConfig(existing, inst)
+			continue
 		}
+		if inst.Driver == "" {
+			return Config{}, fmt.Errorf("provider %q missing required driver field", id)
+		}
+		if inst.Driver == domain.DriverACP && inst.Command == "" {
+			return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
+		}
+		inst.DisplayName = cmp.Or(inst.DisplayName, string(id))
+		cfg.Providers[id] = inst
 	}
 
 	if explicitDefaultModel == "" {
@@ -254,7 +199,35 @@ func LoadFromDir(homeDir string) (Config, error) {
 	return cfg, nil
 }
 
-func Save(cfg Config) error {
+func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstanceConfig {
+	merged := ProviderInstanceConfig{
+		Driver:       cmp.Or(override.Driver, base.Driver),
+		DisplayName:  cmp.Or(override.DisplayName, base.DisplayName),
+		Enabled:      cmp.Or(override.Enabled, base.Enabled),
+		Command:      cmp.Or(override.Command, base.Command),
+		Args:         base.Args,
+		Env:          base.Env,
+		DefaultModel: cmp.Or(override.DefaultModel, base.DefaultModel),
+		Models:       base.Models,
+		Workdir:      cmp.Or(override.Workdir, base.Workdir),
+	}
+	if len(override.Args) > 0 {
+		merged.Args = override.Args
+	}
+	if len(override.Models) > 0 {
+		merged.Models = override.Models
+	}
+	if len(override.Env) > 0 {
+		merged.Env = maps.Clone(base.Env)
+		if merged.Env == nil {
+			merged.Env = make(map[string]string, len(override.Env))
+		}
+		maps.Copy(merged.Env, override.Env)
+	}
+	return merged
+}
+
+func Save(cfg Config) (retErr error) {
 	if cfg.HomeDir == "" {
 		homeDir, err := ResolveHomeDir()
 		if err != nil {
@@ -271,23 +244,22 @@ func Save(cfg Config) error {
 		return fmt.Errorf("open temp config in %s: %w", cfg.HomeDir, err)
 	}
 	tmp := f.Name()
+	defer func() {
+		if retErr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod temp config %s: %w", tmp, err)
 	}
-	enc := toml.NewEncoder(f)
-	if err := enc.Encode(cfg); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
 		return fmt.Errorf("encode config %s: %w", path, err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("close temp config %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("commit config %s: %w", path, err)
 	}
 	return nil
@@ -301,25 +273,20 @@ func (c Config) EffectiveDBPath() string {
 }
 
 func (c Config) DefaultModelSelection() domain.ModelSelection {
-	instID := c.Defaults.Provider
-	if instID == "" {
-		instID = domain.DefaultInstanceIDForDriver(domain.DriverClaude)
-	}
+	instID := cmp.Or(c.Defaults.Provider, domain.DefaultInstanceIDForDriver(domain.DriverClaude))
 	model := c.Defaults.Model
 	if model == "" {
-		if p, ok := c.Providers[instID]; ok && p.DefaultModel != "" {
-			model = p.DefaultModel
-		}
+		model = c.Providers[instID].DefaultModel
 	}
 	var opts map[string]any
-	if effort := strings.TrimSpace(c.Defaults.Effort); effort != "" {
-		opts = map[string]any{"effort": effort}
-	}
-	if c.Defaults.FastMode {
-		if opts == nil {
-			opts = make(map[string]any, 1)
+	if effort := strings.TrimSpace(c.Defaults.Effort); effort != "" || c.Defaults.FastMode {
+		opts = make(map[string]any, 2)
+		if effort != "" {
+			opts["effort"] = effort
 		}
-		opts["fastMode"] = true
+		if c.Defaults.FastMode {
+			opts["fastMode"] = true
+		}
 	}
 	return domain.ModelSelection{
 		InstanceID: instID,
