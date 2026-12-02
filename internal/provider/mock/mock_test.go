@@ -131,7 +131,6 @@ func TestMockAdapterApprovalQuestionSteerInterrupt(t *testing.T) {
 	defer func() { _ = sess.Close(ctx) }()
 	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: tid})
 
-	// Turn 1: approval -> question -> steer -> complete
 	run1 := domain.NewRunID()
 	if err := sess.StartTurn(ctx, provider.StartTurnInput{
 		ThreadID: tid, RunID: run1, RunOrdinal: 1, ProviderTurnOrdinal: 1,
@@ -190,7 +189,6 @@ loop1:
 		t.Fatalf("expected steered text in reply, got %q", finalMsg)
 	}
 
-	// Turn 2: interrupt mid-flight
 	if err := sess.StartTurn(ctx, provider.StartTurnInput{
 		ThreadID: tid, RunID: domain.NewRunID(), RunOrdinal: 2, ProviderTurnOrdinal: 2,
 		AttemptID: domain.NewRunAttemptID(), RootNodeID: domain.NewNodeID(),
@@ -243,7 +241,6 @@ func TestMockAdapterForkRollbackAndUnsupportedCapabilities(t *testing.T) {
 		t.Fatalf("RollbackThread failed: %+v err=%v", snap, err)
 	}
 
-	// Restricted capabilities must honestly return unsupported errors.
 	restricted := mock.New(mock.WithCapabilities(domain.ProviderCapabilities{}))
 	rsess, _ := restricted.OpenSession(ctx, provider.OpenSessionInput{ThreadID: tid})
 	defer func() { _ = rsess.Close(ctx) }()

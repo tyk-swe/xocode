@@ -9,7 +9,6 @@ import (
 	"strings"
 )
 
-// ProbeResult reports the outcome of a passive ACP binary availability check.
 type ProbeResult struct {
 	Available    bool
 	ResolvedPath string

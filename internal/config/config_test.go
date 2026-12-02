@@ -86,7 +86,6 @@ interaction_mode = "default"
 		t.Fatalf("expected nil Options when effort/fastMode unset, got %+v", sel.Options)
 	}
 
-	// Round-trip save/load with new fields populated.
 	cfg := DefaultConfig(dir)
 	cfg.Defaults.Effort = "high"
 	cfg.Defaults.FastMode = true

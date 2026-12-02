@@ -26,8 +26,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
-// Scenario 1: Send -> streaming deltas + tool calls -> turn completion ->
-// decoupled turn-end hidden-ref checkpoint capture -> diff inspection.
 func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
@@ -53,13 +51,11 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 	sub := h.Engine.Subscribe(tid)
 	defer sub.Close()
 
-	// Modify a workspace file during the turn (after baseline is captured on turn start).
 	res := h.Send(tid, "Update app.txt")
 	if res.RunID == nil {
 		t.Fatalf("expected non-nil RunID")
 	}
 
-	// Wait for turn to be running (baseline ordinal 0 already captured before StartTurn), then mutate file.
 	h.WaitFor(tid, "baseline captured", func(p domain.ThreadProjection) bool {
 		for _, cp := range p.Checkpoints {
 			if cp.OrdinalWithinScope == 0 && cp.Status == domain.CheckpointStatusReady {
@@ -84,7 +80,6 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("get projection: %v (ok=%v)", err, ok)
 	}
 
-	// Verify assistant message accumulated streaming deltas.
 	var foundAssistant bool
 	for _, m := range proj.Messages {
 		if m.Role == domain.MessageRoleAssistant && m.Text == "Updated the workspace." && !m.Streaming {
@@ -95,7 +90,6 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("expected completed assistant message, got %+v", proj.Messages)
 	}
 
-	// Verify tool call item with streamed command output.
 	var foundTool bool
 	for _, it := range proj.TurnItems {
 		if it.Type == domain.TurnItemCommandExecution && it.Command == "echo building" && it.Output == "build ok\n" && it.Status == domain.TurnItemStatusCompleted {
@@ -106,7 +100,6 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("expected completed tool item with output, got %+v", proj.TurnItems)
 	}
 
-	// Verify baseline (0) and turn-end (1) hidden-ref checkpoints exist in Git.
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
 	if err != nil {
 		t.Fatalf("ListRefs: %v", err)
@@ -115,7 +108,6 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("expected hidden refs 0 and 1, got %+v", refs)
 	}
 
-	// Inspect diff between baseline (0) and turn 1.
 	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, *finalRun.CheckpointID, false)
 	if err != nil {
 		t.Fatalf("DiffCheckpoint: %v", err)
@@ -124,7 +116,6 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("unexpected diff result: files=%+v patch=%s", diffRes.Files, diffRes.Patch)
 	}
 
-	// Verify live PubSub delivered committed events.
 	receivedEvents := 0
 	for {
 		select {
@@ -140,8 +131,6 @@ doneDrain:
 	}
 }
 
-// Scenario 2: Command receipt idempotency (duplicate CommandID returns cached receipt
-// without duplicating events, messages, or runs).
 func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
@@ -195,15 +184,12 @@ func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 	}
 }
 
-// Scenario 3: Active run queuing + automatic drain after turn & checkpoint settle +
-// live steering + mid-turn interrupt.
 func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
 	thread := h.CreateThread("Turn control")
 	tid := thread.Thread.ID
 
-	// Turn 1 waits for a live steer; Turn 2 (queued behind Turn 1) completes automatically after Turn 1 + checkpoint settle.
 	h.Mock.EnqueueScript(
 		mock.TurnScript{
 			WaitForSteer: true,
@@ -216,7 +202,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 
 	r1 := h.Send(tid, "Start turn 1")
 
-	// Wait until Turn 1 is actively running on provider.
 	h.WaitFor(tid, "run 1 running", func(p domain.ThreadProjection) bool {
 		for _, r := range p.Runs {
 			if r.ID == *r1.RunID && r.Status == domain.RunStatusRunning {
@@ -226,7 +211,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		return false
 	})
 
-	// Queue a follow-up message while Turn 1 is active.
 	r2 := h.Send(tid, "Queued follow-up", func(c *domain.MessageDispatchCommand) {
 		c.ExplicitQueue = true
 	})
@@ -234,7 +218,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		t.Fatalf("expected DispatchQueueAfterActive, got %s", r2.DispatchMode.Type)
 	}
 
-	// Send a live steer to Turn 1.
 	steerRes := h.Send(tid, "Focus on edge cases", func(c *domain.MessageDispatchCommand) {
 		c.DeliveryIntent = "steer"
 	})
@@ -242,7 +225,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		t.Fatalf("expected DispatchSteerActive, got %s", steerRes.DispatchMode.Type)
 	}
 
-	// Turn 1 finishes (with steered text) -> checkpoint 1 captures -> queued Turn 2 auto-drains & finishes!
 	run1Final := h.WaitForRun(tid, *r1.RunID)
 	if run1Final.Status != domain.RunStatusCompleted {
 		t.Fatalf("expected run 1 completed, got %s", run1Final.Status)
@@ -269,7 +251,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		t.Fatalf("expected 1 SteerTurn call, got %d", len(h.Mock.SteerCalls()))
 	}
 
-	// Now test mid-turn interrupt on Turn 3.
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	r3 := h.Send(tid, "Long running turn")
 	h.WaitFor(tid, "run 3 running", func(p domain.ThreadProjection) bool {
@@ -302,7 +283,6 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 	}
 }
 
-// Scenario 4: Interactive approval (approve + deny) & structured agent question runtime requests.
 func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
@@ -351,7 +331,6 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 
 	r1 := h.Send(tid, "Deploy setup")
 
-	// Wait for pending approval request.
 	h.WaitFor(tid, "pending approval", func(p domain.ThreadProjection) bool {
 		for _, req := range p.RuntimeRequests {
 			if req.ID == approvalReqID && req.Status == domain.RuntimeRequestPending {
@@ -375,7 +354,6 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 		t.Fatalf("RespondRuntimeRequest approval: %v", err)
 	}
 
-	// Wait for pending structured question.
 	h.WaitFor(tid, "pending question", func(p domain.ThreadProjection) bool {
 		for _, req := range p.RuntimeRequests {
 			if req.ID == questionReqID && req.Status == domain.RuntimeRequestPending {
@@ -402,7 +380,6 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 		t.Fatalf("expected run 1 completed, got %s", run1.Status)
 	}
 
-	// Second turn: test denying an approval request.
 	r2 := h.Send(tid, "Edit secrets")
 	projWithDeny := h.WaitFor(tid, "pending second approval", func(p domain.ThreadProjection) bool {
 		for _, req := range p.RuntimeRequests {
@@ -449,10 +426,6 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 	}
 }
 
-// Scenario 5: Coordinated rollback:
-// (a) rejected BEFORE touching files when provider lacks rollback capability;
-// (b) rejected BEFORE touching files when workspace is shared with another thread;
-// (c) succeeds on rollback-capable provider, reverting both conversation and workspace files and pruning newer refs.
 func TestScenario5_CoordinatedRollback(t *testing.T) {
 	t.Parallel()
 	noRollbackCaps := mock.DefaultCapabilities()
@@ -466,7 +439,6 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 
 	h := NewScenarioHarness(t, WithAdapters(noRollbackAdapter))
 
-	// --- Part (a): Provider without rollback capability MUST reject BEFORE touching files ---
 	tNoRB := h.CreateThread("No rollback thread", func(in *orchestrator.CreateThreadInput) {
 		in.ModelSelection = domain.ModelSelection{InstanceID: "mock-no-rollback", Model: "acp-1"}
 	})
@@ -491,7 +463,6 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	if !errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
 		t.Fatalf("expected ErrCapabilityUnsupported for non-rollback provider, got %v", err)
 	}
-	// Workspace file MUST remain untouched!
 	if got := h.ReadFile("app.txt"); got != "mutated by non-rollback provider\n" {
 		t.Fatalf("workspace file was mutated despite rollback rejection! got %q", got)
 	}
@@ -499,13 +470,11 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		t.Fatalf("expected 0 provider rollback calls, got %d", len(noRollbackAdapter.RollbackCalls()))
 	}
 
-	// Reset app.txt to clean state for Part (b) & (c), and delete the other thread so isolation is testable.
 	h.WriteFile("app.txt", "version 0\n")
 	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tNoRB.Thread.ID, Type: domain.CmdThreadDelete},
 	})
 
-	// --- Part (b) & (c): Rollback-capable provider ---
 	thread := h.CreateThread("Rollback capable")
 	tid := thread.Thread.ID
 
@@ -514,13 +483,11 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		mock.TurnScript{TextDeltas: []string{"turn 2 ok"}, DelayPerStep: 5 * time.Millisecond},
 	)
 
-	// Turn 1: writes version 1.
 	r1 := h.Send(tid, "Make change 1")
 	h.WaitFor(tid, "baseline 0", func(p domain.ThreadProjection) bool { return len(p.Checkpoints) >= 1 })
 	h.WriteFile("app.txt", "version 1\n")
 	h.WaitForRun(tid, *r1.RunID)
 
-	// Turn 2: writes version 2 + extra.txt.
 	r2 := h.Send(tid, "Make change 2")
 	h.WriteFile("app.txt", "version 2\n")
 	h.WriteFile("extra.txt", "should disappear on rollback\n")
@@ -537,7 +504,6 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		t.Fatalf("expected checkpoint ordinal 1, got %+v", proj.Checkpoints)
 	}
 
-	// Create a second active thread sharing the same workspace -> isolation check MUST reject unforced rollback!
 	sibling := h.CreateThread("Sibling sharing workspace")
 	_, err = h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdCheckpointRollback},
@@ -548,12 +514,10 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	if !errors.Is(err, checkpoint.ErrSharedWorkspace) {
 		t.Fatalf("expected ErrSharedWorkspace when another thread shares workspace, got %v", err)
 	}
-	// Files MUST remain untouched!
 	if got := h.ReadFile("app.txt"); got != "version 2\n" {
 		t.Fatalf("files touched despite shared workspace rejection: %q", got)
 	}
 
-	// Remove sibling thread so workspace is isolated again, then execute coordinated rollback to checkpoint 1!
 	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: sibling.Thread.ID, Type: domain.CmdThreadDelete},
 	})
@@ -568,7 +532,6 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		t.Fatalf("RollbackToCheckpoint: %v", err)
 	}
 
-	// Wait for rollback completion.
 	afterRB := h.WaitFor(tid, "rollback completed", func(p domain.ThreadProjection) bool {
 		if p.Thread.RollbackRequestID != nil {
 			return false
@@ -584,18 +547,15 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	if afterRB.Thread.RollbackFailure != nil {
 		t.Fatalf("unexpected rollback failure: %+v", afterRB.Thread.RollbackFailure)
 	}
-	// 1. Provider RollbackThread was invoked.
 	if len(h.Mock.RollbackCalls()) != 1 {
 		t.Fatalf("expected 1 provider RollbackThread call, got %d", len(h.Mock.RollbackCalls()))
 	}
-	// 2. Workspace files reverted to checkpoint 1 (and Turn 2's untracked file cleaned).
 	if got := h.ReadFile("app.txt"); got != "version 1\n" {
 		t.Fatalf("expected app.txt reverted to version 1, got %q", got)
 	}
 	if h.FileExists("extra.txt") {
 		t.Fatalf("expected extra.txt removed on rollback to checkpoint 1")
 	}
-	// 3. Newer checkpoint ref (ordinal 2) pruned while 0 and 1 remain.
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
 	if err != nil {
 		t.Fatalf("ListRefs after rollback: %v", err)
@@ -626,8 +586,6 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	}
 }
 
-// Scenario 6: Thread fork (native fork + portable context handoff fallback) and
-// mid-thread provider switch.
 func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	t.Parallel()
 	codexCaps := mock.DefaultCapabilities()
@@ -646,7 +604,6 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 
 	h := NewScenarioHarness(t, WithAdapters(codexAdapter, acpAdapter), WithDisableCheckpoints(true))
 
-	// Run 1 on primary mock provider.
 	h.Mock.EnqueueScript(
 		mock.TurnScript{TextDeltas: []string{"Original analysis complete."}},
 		mock.TurnScript{TextDeltas: []string{"Native fork continuation."}},
@@ -655,7 +612,6 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	r1 := h.Send(src.Thread.ID, "Analyze authentication module")
 	h.WaitForRun(src.Thread.ID, *r1.RunID)
 
-	// (a) Native fork on same driver/instance.
 	nativeFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
@@ -678,7 +634,6 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 		t.Fatalf("expected 1 native ForkThread call on mock adapter, got %d", len(h.Mock.ForkCalls()))
 	}
 
-	// (b) Cross-provider fork (mock -> acp-agent) MUST degrade cleanly to portable_context handoff.
 	acpAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Continued on ACP."}})
 	portableFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand: domain.BaseCommand{
@@ -705,7 +660,6 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 		t.Fatalf("expected portable handoff injected into ACP StartTurn AppContext, got %+v", acpStarts)
 	}
 
-	// (c) Mid-thread provider switch (mock -> codex) on src thread.
 	codexAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Codex took over cleanly."}})
 	sw, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
 		BaseCommand: domain.BaseCommand{
@@ -1257,9 +1211,6 @@ func waitForTask(
 	})
 }
 
-// Scenario 8: Process-loss / crash recovery on engine restart:
-// retires dead-process outbox effects, settles open runs/requests/tools/subagents cleanly
-// WITHOUT re-sending the prompt, and lets the user resume cleanly with a new message.
 func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
@@ -1268,11 +1219,6 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 	tid := thread.Thread.ID
 	now := time.Now().UTC()
 
-	// Simulate mid-turn crash state persisted in SQLite right before process exit:
-	// - active ProviderSession (running)
-	// - active Run (running) + active RunAttempt + active ProviderTurn
-	// - running tool TurnItem + pending RuntimeRequest + running Subagent
-	// - unsettled process-bound outbox effect (provider-turn.start)
 	proj, ok, err := h.Store.Projections().Get(context.Background(), tid)
 	if err != nil || !ok {
 		t.Fatalf("load projection: %v", err)
@@ -1403,7 +1349,6 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 	}
 	_ = st.Close()
 
-	// Restart a fresh Engine over the same SQLite DB -> RecoverOnStartup MUST reconcile everything!
 	summary := h.Restart()
 
 	if summary.RetiredEffects < 1 {
@@ -1413,19 +1358,16 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 		t.Fatalf("unexpected recovery summary: %+v", summary)
 	}
 
-	// Wait briefly to confirm the retired provider-turn.start is NEVER executed (no blind prompt re-send!).
 	time.Sleep(60 * time.Millisecond)
 	if len(h.Mock.StartCalls()) != 0 {
 		t.Fatalf("V2 invariant violation: dead-process prompt was re-sent on restart! calls=%d", len(h.Mock.StartCalls()))
 	}
 
-	// Verify outbox effect row is cancelled.
 	effRow, found, err := h.Store.Outbox().Get(context.Background(), deadEffID)
 	if err != nil || !found || effRow.Status != domain.OutboxStatusCancelled {
 		t.Fatalf("expected dead-process effect cancelled, got found=%v status=%s err=%v", found, effRow.Status, err)
 	}
 
-	// Verify projection entities are cleanly settled.
 	recovered, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
 	if recovered.Runs[0].Status != domain.RunStatusInterrupted || recovered.Runs[0].RecoveryNote == "" {
 		t.Fatalf("expected stale run interrupted with recovery note, got %+v", recovered.Runs[0])
@@ -1443,7 +1385,6 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 		t.Fatalf("expected running subagent interrupted, got %s", recovered.Subagents[0].Status)
 	}
 
-	// Verify user can cleanly continue the recovered thread with a new prompt!
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Resumed cleanly after restart."}})
 	res := h.Send(tid, "Continue where we left off")
 	r2 := h.WaitForRun(tid, *res.RunID)
@@ -1452,8 +1393,6 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 	}
 }
 
-// Scenario 9: Worktree creation & DeleteThread cleanup (removes worktree & purges checkpoint refs)
-// plus strict runtime policy validation.
 func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
@@ -1477,13 +1416,11 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 	r1 := h.Send(tid, "Work inside isolated worktree")
 	h.WaitForRun(tid, *r1.RunID)
 
-	// Verify hidden checkpoint refs exist.
 	refsBefore, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
 	if err != nil || len(refsBefore) == 0 {
 		t.Fatalf("expected checkpoint refs before delete, got %+v err=%v", refsBefore, err)
 	}
 
-	// Delete thread -> must purge hidden checkpoint refs AND remove the worktree.
 	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
@@ -1494,7 +1431,6 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 		t.Fatalf("DeleteThread: %v", err)
 	}
 
-	// Wait until outbox cleanup effects finish.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		unsettled, _ := h.Store.Outbox().ListByThread(context.Background(), tid, true)

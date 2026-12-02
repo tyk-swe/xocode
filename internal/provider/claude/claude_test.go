@@ -24,7 +24,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// TestHelperProcess acts as a fake `claude` CLI binary when GO_WANT_CLAUDE_HELPER=1.
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_CLAUDE_HELPER") != "1" {
 		return
@@ -39,7 +38,6 @@ func TestHelperProcess(t *testing.T) {
 		args = nil
 	}
 
-	// Passive --version probe: must never open a session.
 	if slices.Contains(args, "--version") {
 		if os.Getenv("XOCODE_CLAUDE_PROBE_FAIL") == "1" {
 			fmt.Fprintln(os.Stderr, "broken claude binary")
@@ -139,7 +137,6 @@ func TestHelperProcess(t *testing.T) {
 				},
 			},
 		})
-		// Thinking block
 		writeLine(map[string]any{
 			"type":       "stream_event",
 			"session_id": "sess_claude_001",
@@ -172,7 +169,6 @@ func TestHelperProcess(t *testing.T) {
 			"session_id": "sess_claude_001",
 			"event":      map[string]any{"type": "content_block_stop", "index": 0},
 		})
-		// Tool use block
 		writeLine(map[string]any{
 			"type":       "stream_event",
 			"session_id": "sess_claude_001",
@@ -200,7 +196,6 @@ func TestHelperProcess(t *testing.T) {
 			"session_id": "sess_claude_001",
 			"event":      map[string]any{"type": "content_block_stop", "index": 1},
 		})
-		// Tool result
 		writeLine(map[string]any{
 			"type":       "user",
 			"session_id": "sess_claude_001",
@@ -266,7 +261,6 @@ func TestHelperProcess(t *testing.T) {
 				"tool_use_result": edit.result,
 			})
 		}
-		// Assistant text deltas
 		writeLine(map[string]any{
 			"type":       "stream_event",
 			"session_id": "sess_claude_001",
@@ -383,7 +377,6 @@ func TestHelperProcess(t *testing.T) {
 			"subtype":    "init",
 			"session_id": "sess_claude_req",
 		})
-		// 1) Tool approval prompt
 		writeLine(map[string]any{
 			"type":       "control_request",
 			"request_id": "cli_req_bash",
@@ -403,7 +396,6 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 
-		// 2) AskUserQuestion prompt
 		writeLine(map[string]any{
 			"type":       "control_request",
 			"request_id": "cli_req_q",
@@ -1352,7 +1344,6 @@ loop:
 	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
 		t.Fatalf("expected completed terminal event, got %+v", termEv)
 	}
-	// Verify ordinals do not drift across streaming updates.
 	for i := 1; i < len(assistantOrds); i++ {
 		if assistantOrds[i] != assistantOrds[0] || assistantOrds[0] == 0 {
 			t.Fatalf("assistant item ordinal drifted or zero: %v", assistantOrds)
@@ -1571,7 +1562,6 @@ func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
 		t.Fatalf("StartTurn: %v", err)
 	}
 
-	// Call InterruptTurn immediately before the 80ms delayed system.init arrives!
 	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
 	}
@@ -1619,7 +1609,6 @@ func TestSteerTurn(t *testing.T) {
 	}
 	startReturned()
 
-	// Wait for session init before steering.
 	var turnID domain.ProviderTurnID
 	timeout := time.After(5 * time.Second)
 	for {
@@ -2071,7 +2060,6 @@ func TestWireFrameReplayAndGatewayRateLimit(t *testing.T) {
 		t.Fatalf("ResetAt = %v, want %v", gw.ResetAt, wantReset)
 	}
 
-	// Wire-frame replay directly into ParseFrame + Session.handleFrame.
 	rawFrames := []string{
 		`{"type":"system","subtype":"init","session_id":"sess_replay","model":"claude-opus-4-6","permissionMode":"default"}`,
 		`{"type":"assistant","session_id":"sess_replay","message":{"id":"msg_r1","role":"assistant","content":[{"type":"thinking","thinking":"step by step"},{"type":"text","text":"Replayed answer."}],"usage":{"input_tokens":50,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":12}}}`,
@@ -2221,7 +2209,6 @@ func TestDiscoverModelsLiveAndFallback(t *testing.T) {
 		t.Fatalf("expected custom model merged, got %+v", cat.Models[2])
 	}
 
-	// Error fallback
 	errAdapter := newFakeClaudeAdapter(t, "discover_error")
 	fb, err := errAdapter.DiscoverModels(context.Background())
 	if err != nil {
@@ -2231,7 +2218,6 @@ func TestDiscoverModelsLiveAndFallback(t *testing.T) {
 		t.Fatalf("expected clean fallback catalog on error, got %+v", fb)
 	}
 
-	// Timeout fallback
 	timeoutAdapter := newFakeClaudeAdapter(t, "discover_timeout")
 	tCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
@@ -2279,7 +2265,6 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 	defer sess.Close(ctx)
 	pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
 
-	// Turn 1: ultrathink + fastMode=true + thinking=true on launch.
 	in1 := makeTurnInput(threadID, pt, "fix parser", policy, "synth-model")
 	in1.ModelSelection.Options = map[string]any{"effort": "ultrathink", "fastMode": true, "thinking": true}
 	if err := sess.StartTurn(ctx, in1); err != nil {
@@ -2304,7 +2289,6 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 		t.Fatalf("expected Ultrathink prefix on prompt: %q", turn1Out)
 	}
 
-	// Turn 2: switch effort -> high, fastMode -> false, ultracode -> true, thinking -> false mid-session via apply_flag_settings.
 	in2 := makeTurnInput(threadID, pt, "follow up", policy, "synth-model")
 	in2.RunOrdinal = 2
 	in2.ProviderTurnOrdinal = 2
@@ -2328,8 +2312,6 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 		t.Fatalf("turn 2 prompt should not have Ultrathink prefix: %q", turn2Out)
 	}
 
-	// Turn 3: reset effort to default (empty options) must clear effortLevel via apply_flag_settings
-	// and must not re-apply remembered Ultrathink prefix on subsequent turns.
 	in3 := makeTurnInput(threadID, pt, "default effort turn", policy, "synth-model")
 	in3.RunOrdinal = 3
 	in3.ProviderTurnOrdinal = 3
@@ -2353,7 +2335,6 @@ func TestBuildCLIArgsEffortUltrathinkAndApplyFlagSettings(t *testing.T) {
 		t.Fatalf("turn 3 prompt should not have Ultrathink prefix: %q", turn3Out)
 	}
 
-	// Turn 4 -> Turn 5: ultrathink followed directly by empty effort must clear remembered ultrathink.
 	in4 := makeTurnInput(threadID, pt, "deep thought", policy, "synth-model")
 	in4.RunOrdinal = 4
 	in4.ProviderTurnOrdinal = 4
@@ -2454,7 +2435,6 @@ func TestParseInitializeModelsLegacyClassification(t *testing.T) {
 		}
 	}
 
-	// Default model is never collapsed as legacy even if its slug matches a legacy pattern.
 	legacyDefaultPayload, err := json.Marshal(map[string]any{
 		"models": []map[string]any{
 			{"value": "default", "resolvedModel": "claude-sonnet-5", "displayName": "Default"},

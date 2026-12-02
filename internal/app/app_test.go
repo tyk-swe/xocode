@@ -65,7 +65,6 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 	repoDir := filepath.Join(t.TempDir(), "repo")
 	initTestGitRepo(t, repoDir)
 
-	// Persist a custom ACP provider in config.toml to verify registry auto-loading.
 	cfg := config.DefaultConfig(homeDir)
 	cfg.Defaults.RuntimeMode = domain.RuntimeModeAutoAcceptEdits
 	cfg.Providers["my-acp"] = config.ProviderInstanceConfig{
@@ -96,7 +95,6 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 	}
 	defer func() { _ = a.Close(context.Background()) }()
 
-	// Verify built-in + configured ACP + injected mock providers are registered.
 	for _, id := range []domain.ProviderInstanceID{"claude", "codex", "my-acp", "mock"} {
 		if _, ok := a.Registry().Get(id); !ok {
 			t.Fatalf("expected provider %q registered in app registry", id)
@@ -108,7 +106,6 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 		t.Fatalf("EnsureProject: created=%v err=%v", created, err)
 	}
 
-	// Execute a real multi-step durable workflow with shell -> agent (via OrchestratorAgentRunner) -> ask -> shell.
 	wfYAML := `
 name: ci-pipeline
 version: 1
@@ -154,8 +151,6 @@ steps:
 		t.Fatalf("expected paused run at ask gate, got %s (detail=%s)", run.Status, run.Detail)
 	}
 
-	// Verify the agent step created a hidden workflow-step thread (Lineage.WorkflowStep=true)
-	// that does NOT appear in the primary sidebar thread list.
 	detail, ok, err := a.Workflows().GetRun(ctx, run.ID)
 	if err != nil || !ok {
 		t.Fatalf("GetRun: ok=%v err=%v", ok, err)
@@ -201,7 +196,6 @@ steps:
 		}
 	}
 
-	// Answer the ask gate and resume to completion.
 	asks, err := a.Workflows().ListOpenAsks(ctx, run.ID)
 	if err != nil || len(asks) != 1 {
 		t.Fatalf("ListOpenAsks: len=%d err=%v", len(asks), err)
@@ -217,7 +211,6 @@ steps:
 		t.Fatalf("expected completed workflow run, got %s", resumed.Status)
 	}
 
-	// Seed an orphan hidden Git checkpoint ref and verify Doctor detects and fixes it.
 	if _, err := a.Checkpoints().CaptureBaseline(ctx, project.WorkspaceRoot, "thr_orphan_test"); err != nil {
 		t.Fatalf("CaptureBaseline orphan: %v", err)
 	}
@@ -240,14 +233,12 @@ steps:
 		t.Fatalf("expected vacuum and 1 pruned orphan ref, got %+v", fixedReport.Fix)
 	}
 
-	// Verify orphan ref is gone from Git.
 	orphanRef, _ := checkpoint.RefName("thr_orphan_test", 0)
 	hasOrphan, err := a.Checkpoints().HasRef(ctx, project.WorkspaceRoot, orphanRef)
 	if err != nil || hasOrphan {
 		t.Fatalf("expected orphan ref deleted, has=%v err=%v", hasOrphan, err)
 	}
 
-	// Close and reopen App to verify durable persistence and clean startup recovery.
 	if err := a.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -302,14 +293,12 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 
 	backend := a.TUIBackend()
 
-	// Subscribe to live events from the real App backend.
 	evCh, unsub, err := backend.Subscribe(ctx)
 	if err != nil {
 		t.Fatalf("backend.Subscribe: %v", err)
 	}
 	defer unsub()
 
-	// Create a thread through TUIBackend with an initial message.
 	createdProj, err := backend.CreateThread(ctx, tui.CreateThreadInput{
 		ProjectID: project.ID,
 		Title:     "TUI Smoke Thread",
@@ -326,7 +315,6 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 		t.Fatalf("expected initial run created")
 	}
 
-	// Confirm we receive live thread update events until the run completes.
 	gotUpdate := false
 	deadline := time.After(10 * time.Second)
 	for {
@@ -349,7 +337,6 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 	}
 doneWaiting:
 
-	// Initialize the real Bubble Tea Model against the real App TUIBackend and pump Init commands.
 	m := tui.NewModel(backend, tui.WithContext(ctx), tui.WithInitialProject(project.ID))
 	defer m.Close()
 
@@ -358,7 +345,6 @@ doneWaiting:
 		t.Fatalf("expected non-nil Init tea.Cmd")
 	}
 
-	// Execute batch commands from Init() and feed resulting messages into Update().
 	runBatch := func(cmd tea.Cmd) {
 		if cmd == nil {
 			return
@@ -469,7 +455,6 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 	}
 	defer func() { _ = a.Close(context.Background()) }()
 
-	// Verify buildRegistry forwarded configured Models into Claude and Codex adapters.
 	hasModel := func(models []provider.ModelInfo, slug string) bool {
 		for _, m := range models {
 			if m.ID == slug {
@@ -490,7 +475,6 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 		t.Fatalf("expected codex probe to include configured custom model, got %+v", probeByID["codex"].Models)
 	}
 
-	// Before discovery, ProbeProviders returns the adapter's static probe models and has not run live discovery.
 	if hasModel(probeByID["mock-live"].Models, "live-model-alpha") {
 		t.Fatalf("did not expect live-discovered model before DiscoverProviderModels")
 	}
@@ -498,7 +482,6 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 		t.Fatalf("expected zero discovery calls before DiscoverProviderModels, got %d", liveAdapter.discoverCalls.Load())
 	}
 
-	// Run concurrent live discovery and confirm cache enriches subsequent ProbeProviders calls.
 	discovered := a.DiscoverProviderModels(ctx)
 	liveRes, ok := discovered["mock-live"]
 	if !ok {
@@ -530,7 +513,6 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 		t.Fatalf("expected Config to return isolated copy, got effort=%q model=%q", dc2.Defaults.Effort, dc2.Providers["claude"].DefaultModel)
 	}
 
-	// Verify ResolveModelSelection propagates Defaults.Effort and Defaults.FastMode without overriding project options.
 	selDefault, err := a.ResolveModelSelection(nil, "mock-live", "live-model-alpha")
 	if err != nil {
 		t.Fatalf("ResolveModelSelection default: %v", err)
@@ -601,7 +583,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 
 	backend := a.TUIBackend()
 
-	// Exercise Git inspection & diff helpers through TUIBackend.
 	gitStatus, err := backend.InspectWorkspaceGit(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("InspectWorkspaceGit: %v", err)
@@ -642,7 +623,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("BranchDiff(base=%q): files=%d err=%v", baseBranch, len(branchDiff.Files), err)
 	}
 
-	// Exercise inbox mutations (rename, pin, settle, mark read) and queued run controls.
 	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{
 		ProjectID: project.ID,
 		Title:     "Initial Title",
@@ -672,7 +652,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	if err != nil || pinned.Thread.PinnedAt == nil {
 		t.Fatalf("SetThreadPinned: pinnedAt=%v err=%v", pinned.Thread.PinnedAt, err)
 	}
-	// Queue two messages while the first turn is active, then edit one and cancel the other.
 	if err := backend.SendMessage(ctx, tui.SendMessageInput{
 		ThreadID:     tid,
 		Text:         "First queued follow-up",

@@ -28,7 +28,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
-// fakeBackend is a rich, thread-safe in-memory Backend used by headless Bubble Tea tests.
 type fakeBackend struct {
 	mu sync.Mutex
 
@@ -46,7 +45,6 @@ type fakeBackend struct {
 	commitDiffs         map[string]checkpoint.DiffResult
 	gitStatus           checkpoint.WorkspaceGitStatus
 
-	// Recorded calls for assertions
 	sentMessages        []SendMessageInput
 	interruptedRuns     []domain.RunID
 	stoppedThreads      []domain.ThreadID
@@ -90,7 +88,6 @@ type fakeBackend struct {
 	failCreate          error
 	mutationOrder       []string
 
-	// Subscription channels
 	subs []chan Event
 }
 
@@ -288,7 +285,6 @@ func newFakeBackend() *fakeBackend {
 		UpdatedAt: now.Add(-10 * time.Minute),
 	}
 
-	// Subagent child thread should NOT appear in main sidebar thread list.
 	subRel := domain.ThreadRelationshipSubagent
 	parentID := domain.ThreadID("thr_1")
 	tSub := &domain.ThreadProjection{
@@ -1301,8 +1297,6 @@ func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...O
 	return m
 }
 
-// --- Tests ---
-
 func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -1335,7 +1329,6 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 		t.Errorf("expected thr_2 timeline message after selection")
 	}
 
-	// Responsive resize checks: wide (160x45), medium (100x30), narrow (80x24), tiny (44x14).
 	sizes := [][2]int{{160, 45}, {100, 30}, {80, 24}, {44, 14}}
 	for _, sz := range sizes {
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
@@ -1368,7 +1361,6 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	// Push live streaming projection update through Subscribe channel.
 	runID := domain.RunID("run_live_1")
 	proj := *m.ActiveProjection()
 	proj.Runs = append(proj.Runs, domain.Run{
@@ -1393,7 +1385,6 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 		Projection: &proj,
 	})
 
-	// Receive the event through waitForEventCmd from the live subscription channel.
 	ch := m.sub.channel()
 	if ch == nil {
 		t.Fatalf("expected active subscription channel")
@@ -1417,14 +1408,12 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	m := bootModel(t, fb, 160, 45)
 	defer m.Close()
 
-	// 1. Send normal message when idle -> DispatchStartImmediately.
 	m = typeText(t, m, "Add unit tests for parser")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchStartImmediately {
 		t.Fatalf("expected 1 immediate message, got %+v", fb.sentMessages)
 	}
 
-	// 2. Simulate active run on backend -> default follow-up (steer), Alt+Enter alternate (queue), /steer, /stop.
 	activeRunID := domain.RunID("run_active_2")
 	fb.mu.Lock()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
@@ -1436,41 +1425,35 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
 
-	// Default follow-up behavior is steer when supported.
 	m = typeText(t, m, "Steer active turn by default")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
 		t.Fatalf("expected steer message on Enter with default steer follow-up, got %+v", fb.sentMessages)
 	}
 
-	// Alt+Enter sends the alternate follow-up mode (queue).
 	m = typeText(t, m, "Follow up after this turn")
 	m = leader(t, m, tea.KeyEnter)
 	if len(fb.sentMessages) != 3 || fb.sentMessages[2].DispatchMode != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected queued message on Alt+Enter alternate send, got %+v", fb.sentMessages)
 	}
 
-	// Reload projection to verify queued-message bar renders.
 	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
 	if !strings.Contains(screen(m), "1 queued · Follow up after this turn") {
 		t.Errorf("expected the queued prompt above the composer:\n%s", screen(m))
 	}
 
-	// /steer
 	m = typeText(t, m, "/steer focus on edge cases first")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 4 || fb.sentMessages[3].DispatchMode != domain.DispatchSteerActive || fb.sentMessages[3].Text != "focus on edge cases first" {
 		t.Fatalf("expected steer dispatch, got %+v", fb.sentMessages)
 	}
 
-	// /stop
 	m = typeText(t, m, "/stop enough for now")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.interruptedRuns) != 1 || fb.interruptedRuns[0] != activeRunID {
 		t.Fatalf("expected interrupt on %s, got %+v", activeRunID, fb.interruptedRuns)
 	}
 
-	// /mode (both runtime mode & interaction mode)
 	m = typeText(t, m, "/mode auto-edit")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.runtimeModeSets) != 1 || fb.runtimeModeSets[0] != domain.RuntimeModeAutoAcceptEdits {
@@ -1490,7 +1473,6 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd(m.ActiveThreadID()))
 
-	// /model & /provider
 	m = typeText(t, m, "/model claude-opus-4")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "claude-opus-4" {
@@ -1512,7 +1494,6 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 		t.Errorf("expected the thread diff in the diff viewer, got:\n%s", screen(m))
 	}
 
-	// /help opens help overlay and Esc closes it
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = typeText(t, m, "/help")
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -1524,7 +1505,6 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 		t.Fatalf("expected help closed on Esc")
 	}
 
-	// /fork creates and switches to forked thread
 	m = typeText(t, m, "/fork experiment branch")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.forkInputs) != 1 || fb.forkInputs[0].Title != "experiment branch" {
@@ -2553,7 +2533,6 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 		m = sendKey(t, m, press(tea.KeyEscape))
 		m = sendKey(t, m, press('c', tea.ModCtrl))
 
-		// Open @ file mention popup, verify zero overflow, and Tab-complete.
 		m = typeText(t, m, "check @eng")
 		atView := screen(m)
 		assertStrictFrameBounds(t, fmt.Sprintf("at-popup-%dx%d", sz[0], sz[1]), atView, sz[0], sz[1])
@@ -2568,17 +2547,14 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 		m.Close()
 	}
 
-	// Prompt recall, draft stash, Shift+Tab plan toggle, and queued run controls.
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Shift+Tab in Composer toggles Plan mode.
 	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
 	if len(fb.interactionSets) != 1 || fb.interactionSets[0] != domain.InteractionModePlan {
 		t.Fatalf("expected Shift+Tab in composer to toggle Plan mode, got %+v", fb.interactionSets)
 	}
 
-	// Draft stash (Ctrl+S) and restore.
 	m = typeText(t, m, "work in progress draft")
 	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "" {
@@ -2590,14 +2566,12 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 	}
 	m = sendKey(t, m, press('c', tea.ModCtrl))
 
-	// Prompt recall (Up on empty composer recalls previous thread user message).
 	m = sendKey(t, m, press(tea.KeyUp))
 	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
 		t.Fatalf("expected Up on empty composer to recall prior user prompt, got %q", m.composer.Value())
 	}
 	m = sendKey(t, m, press('c', tea.ModCtrl))
 
-	// Queued run controls: Alt+S promote to steer, Alt+Up edit, Alt+X cancel.
 	fb.mu.Lock()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
 		domain.Run{ID: "run_active_q", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
@@ -2772,7 +2746,6 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 		m := bootModel(t, fb, sz[0], sz[1])
 		assertStrictFrameBounds(t, fmt.Sprintf("default-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 
-		// Toast shows and auto-dismisses cleanly when toastDismissMsg fires.
 		m.setToast(toastInfo, "Transient info notice")
 		assertStrictFrameBounds(t, fmt.Sprintf("toast-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 		next, _ := m.Update(toastDismissMsg{id: m.toastID})
@@ -2789,7 +2762,6 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 		m = sendKey(t, m, press(tea.KeyDown))
 		m = sendKey(t, m, press(tea.KeyEscape))
 
-		// Command Palette & Model Picker overlays stay strictly within bounds.
 		m = sendKey(t, m, press('p', tea.ModCtrl))
 		assertStrictFrameBounds(t, fmt.Sprintf("palette-%dx%d", sz[0], sz[1]), screen(m), sz[0], sz[1])
 		m = sendKey(t, m, press(tea.KeyEscape))
@@ -2845,14 +2817,12 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 		}
 	}
 
-	// Start thr_1 on claude with full-access.
 	fb.threads["thr_1"].Thread.ProviderInstanceID = "claude"
 	fb.threads["thr_1"].Thread.RuntimeMode = domain.RuntimeModeFullAccess
 
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Switching from claude (full-access) to acp-local (approval-required) must apply runtime mode BEFORE provider switch.
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "acp-default")
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -2864,8 +2834,6 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 		t.Fatalf("expected runtime mode applied before incompatible provider switch, got order %v", fb.mutationOrder)
 	}
 
-	// Active run on acp-local (SupportsActiveSteering=false, SupportsSteeringByInterruptRestart=true):
-	// default Enter and Alt+Enter follow-up must queue instead of sending DispatchSteerActive.
 	activeRunID := domain.RunID("run_acp_active")
 	fb.mu.Lock()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
@@ -2910,7 +2878,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// /effort high must update canonical "effort" and remove any stale "reasoningEffort".
 	m, cmd := m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"high"}})
 	m = runCmd(t, m, cmd)
 	opts := m.ActiveProjection().Thread.ModelSelection.Options
@@ -2921,7 +2888,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 		t.Fatalf("expected /effort high to remove competing reasoningEffort key, got %+v", opts)
 	}
 
-	// /effort default must clear canonical "effort" as well.
 	m, cmd = m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"default"}})
 	m = runCmd(t, m, cmd)
 	opts = m.ActiveProjection().Thread.ModelSelection.Options
@@ -2929,7 +2895,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 		t.Fatalf("expected /effort default to clear canonical effort key, got %+v", opts)
 	}
 
-	// /fast on must reconcile competing serviceTier="default" and set fastMode=true.
 	m, cmd = m.executeSlashCommand(SlashCommand{Name: "fast", Args: []string{"on"}})
 	m = runCmd(t, m, cmd)
 	opts = m.ActiveProjection().Thread.ModelSelection.Options
@@ -2940,7 +2905,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 		t.Fatalf("expected /fast on to remove competing serviceTier, got %+v", opts)
 	}
 
-	// /fast off must clear serviceTier and preserve explicit fastMode=false.
 	fb.threads["thr_1"].Thread.ModelSelection.Options["serviceTier"] = "priority"
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	m, cmd = m.executeSlashCommand(SlashCommand{Name: "fast", Args: []string{"off"}})
@@ -2953,7 +2917,6 @@ func TestSlashEffortFastReconciliationAndSequentialPlanImplement(t *testing.T) {
 		t.Fatalf("expected /fast off to remove competing serviceTier, got %+v", opts)
 	}
 
-	// Draft mode: /effort and /fast must also reconcile canonical effort, serviceTier, and explicit fastMode=false.
 	m.enterDraftMode()
 	m.draft.Options = map[string]any{"effort": "low", "serviceTier": "priority"}
 	m, _ = m.executeSlashCommand(SlashCommand{Name: "effort", Args: []string{"xhigh"}})
@@ -3045,14 +3008,12 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	m := bootModel(t, fb, 140, 36)
 	defer m.Close()
 
-	// Select thr_2 belonging to prj_2 (not projects[0]).
 	selected, cmd := m.selectThread("thr_2")
 	m = runCmd(t, selected, cmd)
 	if m.activeProjectID() != "prj_2" {
 		t.Fatalf("expected active project prj_2, got %q", m.activeProjectID())
 	}
 
-	// Ctrl+N must preserve prj_2 (and its defaults) when entering Draft Thread mode.
 	m = leader(t, m, 'n')
 	if !m.IsDraftMode() || m.draft.ProjectID != "prj_2" || !m.draft.UseWorktree {
 		t.Fatalf("expected draft mode to preserve prj_2 and its defaults, got draft=%+v", m.draft)

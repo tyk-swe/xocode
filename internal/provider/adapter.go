@@ -9,7 +9,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// Sentinel errors for capability-driven handling and classification in the orchestrator.
 var (
 	ErrUnsupported             = errors.New("provider operation unsupported")
 	ErrSteerUnsupported        = errors.New("provider does not support active-run steering")
@@ -24,7 +23,6 @@ var (
 	ErrProtocol                = errors.New("provider protocol error")
 )
 
-// AdapterError carries structured diagnostic context from a provider adapter.
 type AdapterError struct {
 	Driver              domain.ProviderDriverKind
 	Code                string
@@ -54,7 +52,6 @@ func (e *AdapterError) Error() string {
 
 func (e *AdapterError) Unwrap() error { return e.Err }
 
-// ToProviderFailure converts an AdapterError into a domain.ProviderFailure.
 func (e *AdapterError) ToProviderFailure() domain.ProviderFailure {
 	class := e.Class
 	if class == "" {
@@ -117,7 +114,6 @@ type ModelDiscoverer interface {
 	DiscoverModels(ctx context.Context) (ModelCatalog, error)
 }
 
-// ProbeResult is returned by passive provider health checks (no interactive turn started).
 type ProbeResult struct {
 	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
 	Driver         domain.ProviderDriverKind   `json:"driver"`
@@ -133,7 +129,6 @@ type ProbeResult struct {
 	Error          string                      `json:"error,omitempty"`
 }
 
-// RuntimePolicy communicates permission, interaction, and workspace constraints to an adapter.
 type RuntimePolicy struct {
 	RuntimeMode     domain.RuntimeMode     `json:"runtimeMode"`
 	InteractionMode domain.InteractionMode `json:"interactionMode"`
@@ -146,7 +141,6 @@ type PermissionApplier interface {
 	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
 }
 
-// TurnMessage carries the user/system prompt payload passed to StartTurn or SteerTurn.
 type TurnMessage struct {
 	MessageID      domain.MessageID        `json:"messageId"`
 	Text           string                  `json:"text"`
@@ -156,14 +150,12 @@ type TurnMessage struct {
 	SenderThreadID *domain.ThreadID        `json:"senderThreadId,omitempty"`
 }
 
-// AppContextNote is optional supplemental context (e.g. portable handoff or workspace metadata).
 type AppContextNote struct {
 	Key       string     `json:"key"`
 	Text      string     `json:"text"`
 	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
 }
 
-// OpenSessionInput configures a new live provider session.
 type OpenSessionInput struct {
 	ThreadID            domain.ThreadID          `json:"threadId"`
 	ProviderSessionID   domain.ProviderSessionID `json:"providerSessionId"`
@@ -175,7 +167,6 @@ type OpenSessionInput struct {
 
 const FailureNativeThreadUnavailable = "native_thread_unavailable"
 
-// EnsureThreadInput creates or attaches a provider-native thread inside a live session.
 type EnsureThreadInput struct {
 	ThreadID       domain.ThreadID       `json:"threadId"`
 	Title          string                `json:"title,omitempty"`
@@ -184,7 +175,6 @@ type EnsureThreadInput struct {
 	Tools          *ToolServer           `json:"-"`
 }
 
-// ResumeThreadInput resumes an existing provider-native thread inside a live session.
 type ResumeThreadInput struct {
 	ProviderThread domain.ProviderThread  `json:"providerThread"`
 	ThreadID       domain.ThreadID        `json:"threadId,omitempty"`
@@ -193,7 +183,6 @@ type ResumeThreadInput struct {
 	Tools          *ToolServer            `json:"-"`
 }
 
-// StartTurnInput starts a new provider turn on an ensured/resumed provider thread.
 type StartTurnInput struct {
 	AppThread           domain.AppThread      `json:"appThread"`
 	ThreadID            domain.ThreadID       `json:"threadId"`
@@ -212,7 +201,6 @@ type StartTurnInput struct {
 	Continuation        bool                  `json:"continuation,omitempty"`
 }
 
-// SteerTurnInput steers an active provider turn mid-flight.
 type SteerTurnInput struct {
 	ThreadID       domain.ThreadID        `json:"threadId"`
 	RunID          domain.RunID           `json:"runId"`
@@ -223,14 +211,12 @@ type SteerTurnInput struct {
 	AppContext     []AppContextNote       `json:"appContext,omitempty"`
 }
 
-// InterruptTurnInput requests cancellation/interruption of an active turn.
 type InterruptTurnInput struct {
 	ProviderThread        domain.ProviderThread `json:"providerThread"`
 	ProviderTurnID        domain.ProviderTurnID `json:"providerTurnId"`
 	RequestRuntimeRestart bool                  `json:"requestRuntimeRestart,omitempty"`
 }
 
-// RespondToRequestInput sends a user approval decision or question answers back to a live session.
 type RespondToRequestInput struct {
 	RequestID domain.RuntimeRequestID  `json:"requestId"`
 	Decision  *domain.ApprovalDecision `json:"decision,omitempty"`
@@ -238,7 +224,6 @@ type RespondToRequestInput struct {
 	Answers   domain.UserInputAnswers  `json:"answers,omitempty"`
 }
 
-// RollbackTarget specifies the point to which the provider conversation should roll back.
 type RollbackTarget struct {
 	Type          string               `json:"type"` // "thread_start" | "provider_turn"
 	CheckpointID  domain.CheckpointID  `json:"checkpointId"`
@@ -246,7 +231,6 @@ type RollbackTarget struct {
 	ProviderTurn  *domain.ProviderTurn `json:"providerTurn,omitempty"`
 }
 
-// RollbackThreadInput asks the provider to rewind its native conversation state.
 type RollbackThreadInput struct {
 	ProviderThread      domain.ProviderThread `json:"providerThread"`
 	Target              RollbackTarget        `json:"target"`
@@ -254,7 +238,6 @@ type RollbackThreadInput struct {
 	Tools               *ToolServer           `json:"-"`
 }
 
-// ForkThreadInput asks the provider to natively fork a conversation thread.
 type ForkThreadInput struct {
 	SourceProviderThread domain.ProviderThread  `json:"sourceProviderThread"`
 	SourceProviderTurns  []domain.ProviderTurn  `json:"sourceProviderTurns,omitempty"`
@@ -265,7 +248,6 @@ type ForkThreadInput struct {
 	Tools                *ToolServer            `json:"-"`
 }
 
-// ThreadSnapshot represents a conversation snapshot read back from a provider.
 type ThreadSnapshot struct {
 	ProviderThread  domain.ProviderThread        `json:"providerThread"`
 	Messages        []domain.ConversationMessage `json:"messages,omitempty"`
@@ -273,7 +255,6 @@ type ThreadSnapshot struct {
 	RawPayload      any                          `json:"rawPayload,omitempty"`
 }
 
-// ProviderEventType enumerates normalized events emitted by a SessionHandle.
 type ProviderEventType string
 
 const (
@@ -297,7 +278,6 @@ const (
 	EventContinuationRequested ProviderEventType = "continuation.requested"
 )
 
-// TurnTerminalDisposition indicates whether the provider thread remains reusable after turn end.
 type TurnTerminalDisposition string
 
 const (
@@ -305,7 +285,6 @@ const (
 	ThreadDispositionBroken   TurnTerminalDisposition = "broken"
 )
 
-// ProviderEvent is the normalized event envelope emitted by every ProviderAdapter session.
 type ProviderEvent struct {
 	Type              ProviderEventType         `json:"type"`
 	Driver            domain.ProviderDriverKind `json:"driver"`
@@ -347,7 +326,6 @@ type ProviderEvent struct {
 	ExitCode          *int                    `json:"exitCode,omitempty"`
 }
 
-// SessionHandle represents one live running provider session (e.g., child stdio process).
 // Adapters must close Events() when the session exits or Close is called.
 type SessionHandle interface {
 	SessionID() domain.ProviderSessionID
@@ -368,7 +346,6 @@ type SessionHandle interface {
 	Close(ctx context.Context) error
 }
 
-// ProviderAdapter is the driver-level factory and capability descriptor registered in Registry.
 type ProviderAdapter interface {
 	InstanceID() domain.ProviderInstanceID
 	Driver() domain.ProviderDriverKind

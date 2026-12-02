@@ -142,7 +142,6 @@ steps:
 			t.Fatalf("expected hold choice require_reason=true")
 		}
 
-		// ResolveInputs checks required inputs & defaults.
 		if _, err := workflow.ResolveInputs(def, map[string]any{}); err == nil {
 			t.Fatalf("expected missing required input error")
 		}
@@ -239,7 +238,6 @@ steps:
 		if err := os.MkdirAll(projWfDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Subdirectory and dotfile should be ignored.
 		if err := os.MkdirAll(filepath.Join(globalWfDir, "helpers"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -372,7 +370,6 @@ steps:
 		t.Fatalf("unexpected rendered run title: %q", run.Title)
 	}
 
-	// Verify open ask was persisted.
 	openAsks, err := runner.ListOpenAsks(ctx, run.ID)
 	if err != nil {
 		t.Fatalf("ListOpenAsks failed: %v", err)
@@ -388,7 +385,6 @@ steps:
 		t.Fatalf("expected persisted RequireReason metadata on choices, got %+v", ask.Choices)
 	}
 
-	// Verify dedupeKey returns the same run without starting a new one.
 	dupRun, err := runner.Start(ctx, def, projID, workDir, map[string]any{"env": "prod"}, "dedupe-1")
 	if err != nil {
 		t.Fatalf("deduplicated Start failed: %v", err)
@@ -397,7 +393,6 @@ steps:
 		t.Fatalf("expected deduplicated run %s, got %s", run.ID, dupRun.ID)
 	}
 
-	// Verify Resume before answering stays paused and does not create duplicate asks.
 	stillPaused, err := runner.Resume(ctx, run.ID)
 	if err != nil {
 		t.Fatalf("Resume while pending ask failed: %v", err)
@@ -410,7 +405,6 @@ steps:
 		t.Fatalf("expected still 1 open ask, got %d (err=%v)", len(openAsks2), err)
 	}
 
-	// Verify choice validation & require_reason enforcement.
 	if _, err := runner.AnswerAsk(ctx, run.ID, ask.ID, workflow.AskAnswer{Choice: "bogus"}); err == nil {
 		t.Fatalf("expected invalid choice error")
 	}
@@ -418,7 +412,6 @@ steps:
 		t.Fatalf("expected require_reason validation error")
 	}
 
-	// Answer the ask cleanly.
 	answered, err := runner.AnswerAsk(ctx, run.ID, ask.ID, workflow.AskAnswer{
 		Choice: "approve",
 		Reason: "looks great",
@@ -430,7 +423,6 @@ steps:
 		t.Fatalf("unexpected answered ask: %+v", answered)
 	}
 
-	// Resume should SKIP build and analyze, and run deploy with all interpolated outputs!
 	completedRun, err := runner.Resume(ctx, run.ID)
 	if err != nil {
 		t.Fatalf("Resume failed: %v", err)
@@ -439,7 +431,6 @@ steps:
 		t.Fatalf("expected completed run, got %s (detail=%s)", completedRun.Status, completedRun.Detail)
 	}
 
-	// Confirm shell step "build" ran EXACTLY ONCE.
 	counterBytes, err := os.ReadFile(counterFile)
 	if err != nil {
 		t.Fatalf("read shell counter file: %v", err)
@@ -448,7 +439,6 @@ steps:
 		t.Fatalf("expected build shell step to execute exactly once, got %q", string(counterBytes))
 	}
 
-	// Confirm agent step "analyze" ran EXACTLY ONCE and received proper parameters.
 	agentCalls := agent.Calls()
 	if len(agentCalls) != 1 {
 		t.Fatalf("expected agent step to execute exactly once, got %d calls", len(agentCalls))
@@ -460,7 +450,6 @@ steps:
 		t.Fatalf("unexpected agent request fields: %+v", agentCalls[0])
 	}
 
-	// Inspect persisted RunDetail.
 	detail, ok, err := runner.GetRun(ctx, run.ID)
 	if err != nil || !ok {
 		t.Fatalf("GetRun failed: ok=%v err=%v", ok, err)
@@ -482,7 +471,6 @@ steps:
 		t.Fatalf("expected 1 answered ask in RunDetail, got %+v", detail.Asks)
 	}
 
-	// Verify ListRuns and live subscription channel received events.
 	runs, err := runner.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projID})
 	if err != nil || len(runs) != 1 || runs[0].ID != run.ID {
 		t.Fatalf("ListRuns unexpected: len=%d err=%v", len(runs), err)
@@ -548,12 +536,10 @@ steps:
 		t.Fatalf("expected paused at ask_confirm, got %s", run.Status)
 	}
 
-	// Simulate an abrupt process exit: close SQLite handle completely!
 	if err := st1.Close(); err != nil {
 		t.Fatalf("close store 1: %v", err)
 	}
 
-	// Process restarts: open brand-new Store & brand-new Runner over the same DB file.
 	st2, err := store.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("reopen store 2: %v", err)
@@ -579,8 +565,6 @@ steps:
 		t.Fatalf("AnswerAsk on runner2 failed: %v", err)
 	}
 
-	// Simulate a second crash mid-run: manually force run status to "running" and add an
-	// incomplete "running" step for agent_work (as if process died mid-agent turn).
 	persistedRun, ok, err := st2.Workflows().GetRun(ctx, run.ID)
 	if err != nil || !ok {
 		t.Fatalf("GetRun failed: %v", err)
@@ -613,7 +597,6 @@ steps:
 		t.Fatalf("expected the interrupted step failed and the run paused, got run=%s steps=%+v", recovered.Run.Status, recovered.Steps)
 	}
 
-	// Resume on runner2 should skip prepare & ask_confirm, re-execute crashed agent_work, and run finalize!
 	resumed, err := runner2.Resume(ctx, run.ID)
 	if err != nil {
 		t.Fatalf("Resume after crash failed: %v", err)
@@ -622,7 +605,6 @@ steps:
 		t.Fatalf("expected completed run after crash recovery, got %s (%s)", resumed.Status, resumed.Detail)
 	}
 
-	// Step 1 must NOT have re-run.
 	marker, err := os.ReadFile(step1Marker)
 	if err != nil {
 		t.Fatalf("read step1 marker: %v", err)
@@ -758,8 +740,6 @@ steps:
 		t.Fatalf("Parse failed: %v", err)
 	}
 
-	// First run: setup succeeds, flaky_auto fails once then auto-retries and succeeds,
-	// manual_retry fails twice (1 + 1 retry) -> run pauses cleanly!
 	run, err := runner.Start(ctx, def, domain.NewProjectID(), workDir, nil, "")
 	if !errors.Is(err, workflow.ErrStepFailed) {
 		t.Fatalf("expected ErrStepFailed, got: %v", err)
@@ -779,7 +759,6 @@ steps:
 		t.Fatalf("expected manual_retry failed after 2 attempts, got status=%s attempts=%d", detail.Steps[2].Status, detail.Steps[2].Attempts)
 	}
 
-	// Fix the external condition and manually Resume!
 	if err := os.WriteFile(gateFile, []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +771,6 @@ steps:
 		t.Fatalf("expected completed run after manual resume, got %s", resumed.Status)
 	}
 
-	// Setup agent step must NOT have been re-executed.
 	if step1Count.Load() != 1 {
 		t.Fatalf("expected setup agent step called once, got %d", step1Count.Load())
 	}
@@ -837,7 +815,6 @@ steps:
 			t.Fatalf("Parse failed: %v", err)
 		}
 
-		// Subscribe to discover runID as soon as run starts.
 		evCh, unsub := runner.Subscribe(16)
 		defer unsub()
 
@@ -893,7 +870,6 @@ steps:
 			t.Fatalf("expected 1 cancelled step, got %+v", detail.Steps)
 		}
 
-		// Attempting to Resume a cancelled run returns ErrRunTerminal.
 		if _, err := runner.Resume(ctx, runID); !errors.Is(err, workflow.ErrRunTerminal) {
 			t.Fatalf("expected ErrRunTerminal on resuming cancelled run, got %v", err)
 		}

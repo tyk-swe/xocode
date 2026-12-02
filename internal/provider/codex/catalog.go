@@ -167,7 +167,6 @@ func defaultCodexServiceTierOption() provider.ModelOptionDescriptor {
 	}
 }
 
-// CuratedModels returns the static Codex fallback catalog.
 // Source: codex-cli 0.172.0 live app-server model/list and OpenAI docs, verified 2026-11-29.
 func CuratedModels() []provider.ModelInfo {
 	ultraEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultra"}

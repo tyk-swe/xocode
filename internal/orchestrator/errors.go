@@ -7,7 +7,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// Sentinel errors returned by the Orchestrator V2 engine and pure CommandPolicy.
 var (
 	ErrThreadNotFound         = errors.New("orchestrator: thread not found")
 	ErrProjectNotFound        = errors.New("orchestrator: project not found")
@@ -26,7 +25,6 @@ var (
 	ErrStalled                = errors.New("orchestrator: nothing can finish the remaining work")
 )
 
-// PolicyError describes a pure CommandPolicy rejection with capability diagnostic context.
 type PolicyError struct {
 	Err        error
 	CommandID  domain.CommandID

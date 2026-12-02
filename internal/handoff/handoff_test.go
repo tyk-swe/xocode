@@ -83,7 +83,6 @@ func TestBuildHandoffExcludesRolledBackAndRespectsBudget(t *testing.T) {
 		t.Fatalf("expected full history coverage, got %+v", full.History)
 	}
 
-	// Build with a very tight char budget to verify truncation prioritizes newest entries and never exceeds maxChars.
 	proj2 := sampleProjection()
 	run2 := proj2.Runs[1].ID
 	for i := 0; i < 20; i++ {
@@ -114,7 +113,6 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 	caps := mock.DefaultCapabilities()
 	pt := &proj.ProviderThreads[0]
 
-	// 1. Same driver & instance, strong ref, native fork advertised -> native_fork.
 	res := ResolveForkStrategy(ForkStrategyInput{
 		SourceProjection:     proj,
 		SourceDriver:         domain.DriverClaude,
@@ -132,7 +130,6 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 		t.Fatalf("expected nil handoff for native_fork")
 	}
 
-	// 2. Cross-driver fork (Claude -> Codex) -> portable_context.
 	cross := ResolveForkStrategy(ForkStrategyInput{
 		SourceProjection:     proj,
 		SourceDriver:         domain.DriverClaude,
@@ -150,7 +147,6 @@ func TestResolveForkStrategyNativeVsPortable(t *testing.T) {
 		t.Fatalf("expected populated portable handoff, got %+v", cross.Handoff)
 	}
 
-	// 3. Same driver, but provider lacks CanForkThread -> portable_context.
 	noForkCaps := caps
 	noForkCaps.Threads.CanForkThread = false
 	fallback := ResolveForkStrategy(ForkStrategyInput{

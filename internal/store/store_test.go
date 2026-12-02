@@ -47,7 +47,6 @@ func TestOpenWALAndIdempotentMigration(t *testing.T) {
 	}
 	_ = s1.Close()
 
-	// Re-opening should be idempotent across migrations.
 	s2, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open 2: %v", err)
@@ -87,7 +86,6 @@ func TestWithTxAtomicityAndRollback(t *testing.T) {
 		t.Fatalf("expected sentinel error, got %v", err)
 	}
 
-	// Verify nothing persisted after rollback.
 	seq, err := s.Events().LatestSequence(ctx, tid)
 	if err != nil || seq != 0 {
 		t.Fatalf("expected seq 0 after rollback, got seq=%d err=%v", seq, err)
@@ -200,7 +198,6 @@ func TestProjectionStoreAndFiltering(t *testing.T) {
 		t.Fatalf("upsert archived: %v", err)
 	}
 
-	// Default list omits subagents and archived threads.
 	listed, err := s.Projections().ListShells(ctx, ThreadListFilter{ProjectID: pid})
 	if err != nil {
 		t.Fatalf("ListShells default: %v", err)
@@ -209,7 +206,6 @@ func TestProjectionStoreAndFiltering(t *testing.T) {
 		t.Fatalf("expected only root thread, got %+v", listed)
 	}
 
-	// Listing children by ParentThreadID with IncludeSubagents finds the subagent.
 	children, err := s.Projections().ListShells(ctx, ThreadListFilter{
 		ParentThreadID:   rootID,
 		IncludeSubagents: true,
@@ -221,7 +217,6 @@ func TestProjectionStoreAndFiltering(t *testing.T) {
 		t.Fatalf("expected subagent child, got %+v", children)
 	}
 
-	// ListAllProjections includes subagents and archived (all non-deleted).
 	all, err := s.Projections().ListAllProjections(ctx)
 	if err != nil || len(all) != 3 {
 		t.Fatalf("ListAllProjections = %d (err=%v), want 3", len(all), err)
@@ -287,7 +282,6 @@ func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 
-	// First claim gets A1.
 	claimed1, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now)
 	if err != nil || !ok || claimed1.ID != effA1 {
 		t.Fatalf("claim 1 = (%v, %v, %v), want %s", claimed1.ID, ok, err, effA1)
@@ -299,12 +293,10 @@ func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
 		t.Fatalf("claim 2 = (%v, %v, %v), want %s", claimed2.ID, ok, err, effB1)
 	}
 
-	// Third claim must find nothing because threadA is busy and threadB is busy.
 	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-3", now); err != nil || ok {
 		t.Fatalf("expected no claimable effect while both lanes running, ok=%v err=%v", ok, err)
 	}
 
-	// Retry A1 with 10s backoff: A2 must STILL be blocked behind A1!
 	if retried, err := s.Outbox().Retry(ctx, effA1, "worker-1", "transient git lock", 10*time.Second, now); err != nil || !retried {
 		t.Fatalf("Retry A1: retried=%v err=%v", retried, err)
 	}
@@ -312,8 +304,6 @@ func TestOutboxPerThreadOrderedLanesAndProcessLossReconcile(t *testing.T) {
 		t.Fatalf("A2 must not bypass backoff-retrying A1! ok=%v err=%v", ok, err)
 	}
 
-	// Once 10s elapse, A1 is claimed again, and let's simulate process crash while BOTH A1 (replay-safe)
-	// and B1 (process-bound) are running and A2 (process-bound) is pending!
 	claimedA1Again, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now.Add(11*time.Second))
 	if err != nil || !ok || claimedA1Again.ID != effA1 {
 		t.Fatalf("reclaim A1 failed: id=%s ok=%v err=%v", claimedA1Again.ID, ok, err)
@@ -346,7 +336,6 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now().UTC()
 
-	// ProjectStore
 	proj := domain.Project{
 		ID:            domain.NewProjectID(),
 		Title:         "xocode",
@@ -362,7 +351,6 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 		t.Fatalf("FindActiveByWorkspaceRoot: found=%+v ok=%v err=%v", found, ok, err)
 	}
 
-	// WorkflowStore
 	run := domain.WorkflowRun{
 		ID:           domain.NewWorkflowRunID(),
 		ProjectID:    proj.ID,
@@ -412,7 +400,6 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 	if err != nil || !answered {
 		t.Fatalf("AnswerAsk 1: answered=%v err=%v", answered, err)
 	}
-	// Second answer must be idempotent no-op.
 	answeredAgain, err := s.Workflows().AnswerAsk(ctx, ask.ID, "no", "too late", now.Add(2*time.Minute))
 	if err != nil || answeredAgain {
 		t.Fatalf("AnswerAsk 2 should be false: answered=%v err=%v", answeredAgain, err)

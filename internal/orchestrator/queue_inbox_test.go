@@ -188,7 +188,6 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("expected 2 queued runs, got %d", shell.QueuedRunCount)
 	}
 
-	// Edit q1 with idempotent CommandID.
 	editCmd := domain.QueuedRunEditCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
@@ -211,7 +210,6 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("expected edited message text, got %+v", msgQ1)
 	}
 
-	// Cancel q2 and verify it disappears from VisibleTurnItems and decrements QueuedRunCount.
 	if _, err := env.engine.CancelQueuedRun(ctx, domain.QueuedRunCancelCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunCancel},
 		RunID:       *q2.RunID,
@@ -229,7 +227,6 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		}
 	}
 
-	// Promote q1 to steer active run 1.
 	if _, err := env.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
 		QueuedRunID: *q1.RunID,
@@ -265,7 +262,6 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("expected promoted message to appear as steer TurnItem on active run")
 	}
 
-	// Pure policy check: promoting to steer when provider lacks SupportsActiveSteering fails cleanly.
 	noSteerCaps := mock.DefaultCapabilities()
 	noSteerCaps.Turns.SupportsActiveSteering = false
 	noSteerCaps.Turns.SupportsSteeringByInterruptRestart = false
@@ -389,8 +385,6 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 		t.Fatalf("wait for first run completion: %v", err)
 	}
 
-	// Verify handleProviderTurnSteer declines once the target run is terminal, and that
-	// reporting the terminal steer failure preserves and delivers the message on a fresh run.
 	msgID := queued.MessageID
 	eff := domain.OutboxEffect{
 		ID:       domain.NewEffectID(),
@@ -510,7 +504,6 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	thread := env.createThread("Initial Title", false)
 	tid := thread.Thread.ID
 
-	// Rename thread and reject blank title.
 	if _, err := env.engine.RenameThread(ctx, RenameThreadInput{ThreadID: tid, Title: "   "}); !errors.Is(err, ErrCommandRejected) {
 		t.Fatalf("expected ErrCommandRejected for empty title, got %v", err)
 	}
@@ -518,7 +511,6 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("RenameThread: %v", err)
 	}
 
-	// Pin and unpin thread.
 	if _, err := env.engine.SetThreadPinned(ctx, SetThreadPinnedInput{ThreadID: tid, Pinned: true}); err != nil {
 		t.Fatalf("SetThreadPinned(true): %v", err)
 	}
@@ -539,7 +531,6 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("expected unpinned shell, got pinned=%v at=%v", shell.Pinned, shell.PinnedAt)
 	}
 
-	// Settle thread -> sending a new message automatically un-settles it.
 	if _, err := env.engine.SetThreadSettled(ctx, SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
 		t.Fatalf("SetThreadSettled(true): %v", err)
 	}
@@ -572,7 +563,6 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	}
 	updatedBeforeRead := proj.UpdatedAt
 
-	// MarkThreadRead clears unseen completion without bumping UpdatedAt.
 	if _, err := env.engine.MarkThreadRead(ctx, tid); err != nil {
 		t.Fatalf("MarkThreadRead: %v", err)
 	}
@@ -585,7 +575,6 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("MarkThreadRead should not change UpdatedAt: before=%v after=%v", updatedBeforeRead, proj.UpdatedAt)
 	}
 
-	// Verify auto-unsettle on pending approval, pending user input, and run failure via ApplyEvent.
 	now := time.Now().UTC()
 	settleEv, _ := domain.NewDomainEvent(domain.EventThreadSettledUpdated, tid, ThreadSettledUpdatedPayload{Settled: true, SettledAt: &now}, now)
 	if err := ApplyEvent(&proj, settleEv); err != nil {
@@ -637,7 +626,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 
 	env := newOrchestratorTestEnv(t, true)
 
-	// Two threads sharing the main checkout -> NOT isolated.
 	thread1 := env.createThread("Shared Checkout 1", false)
 	_ = env.createThread("Shared Checkout 2", false)
 	tid := thread1.Thread.ID
@@ -646,7 +634,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected non-worktree thread to report UsesIsolatedWorktree=false")
 	}
 
-	// Turn 1
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1 ok"}})
 	res1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
@@ -662,7 +649,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("write v1: %v", err)
 	}
 
-	// Turn 2
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 2 ok"}})
 	res2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
@@ -693,7 +679,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected checkpoint ordinal 1, got %+v", proj.Checkpoints)
 	}
 
-	// RestoreFiles: true MUST be rejected on a shared checkout.
 	_, err = env.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		CheckpointID: cp1ID,
@@ -703,7 +688,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected ErrSharedWorkspace when RestoreFiles=true on shared checkout, got %v", err)
 	}
 
-	// RestoreFiles: false ("Revert and keep changes") succeeds cleanly and keeps workspace files!
 	_, err = env.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		CheckpointID: cp1ID,
@@ -742,7 +726,6 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected rolled-back ref ordinal 2 pruned, got %+v", refs)
 	}
 
-	// Isolated worktree thread reports UsesIsolatedWorktree=true.
 	wtThread := env.createThread("Isolated Worktree", true)
 	if shell := domain.BuildThreadShell(wtThread); !shell.UsesIsolatedWorktree || !shell.IsIsolatedWorktree() {
 		t.Fatalf("expected worktree thread to report UsesIsolatedWorktree=true")
