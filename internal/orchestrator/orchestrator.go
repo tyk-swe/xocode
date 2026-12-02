@@ -861,6 +861,7 @@ func (e *Engine) UnarchiveThread(ctx context.Context, cmd domain.ThreadUnarchive
 
 func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+	deleted := false
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
@@ -909,10 +910,11 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 				WorktreePath: change.proj.Thread.WorktreePath,
 			})
 		}
+		deleted = true
 		return nil
 	})
-	if err == nil {
-		e.worker.CancelInFlightStart(cmd.ThreadID)
+	if err == nil && deleted {
+		e.worker.CancelInFlightStart(cmd.ThreadID, "")
 	}
 	return receipt, err
 }
@@ -1679,6 +1681,7 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 
 func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+	var interruptedRunID domain.RunID
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunInterrupt, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
@@ -1704,6 +1707,7 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 			return err
 		}
 		rid := targetRun.ID
+		interruptedRunID = rid
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
 			Type:   domain.EffectProviderTurnInterrupt,
 			RunID:  &rid,
@@ -1711,14 +1715,15 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 		})
 		return requestTaskStops(change, cmd.CommandID, "", cmd.Reason)
 	})
-	if err == nil {
-		e.worker.CancelInFlightStart(cmd.ThreadID)
+	if err == nil && interruptedRunID != "" {
+		e.worker.CancelInFlightStart(cmd.ThreadID, interruptedRunID)
 	}
 	return receipt, err
 }
 
 func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+	var interruptedRunID domain.RunID
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadStop, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
@@ -1728,6 +1733,7 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 				return err
 			}
 			rid := active.ID
+			interruptedRunID = rid
 			change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
 				Type:   domain.EffectProviderTurnInterrupt,
 				RunID:  &rid,
@@ -1746,8 +1752,8 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 		}
 		return nil
 	})
-	if err == nil {
-		e.worker.CancelInFlightStart(cmd.ThreadID)
+	if err == nil && interruptedRunID != "" {
+		e.worker.CancelInFlightStart(cmd.ThreadID, interruptedRunID)
 	}
 	return receipt, err
 }

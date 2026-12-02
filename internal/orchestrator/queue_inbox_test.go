@@ -1375,21 +1375,33 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 
 	env := newOrchestratorTestEnv(t, false)
 	tid := env.createThread("Hung Start", false).Thread.ID
+	env.engine.worker.Stop()
+
+	sent1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:        "first turn",
+	})
+	if err != nil || sent1.RunID == nil {
+		t.Fatalf("SendMessage 1: err=%v runID=%v", err, sent1.RunID)
+	}
+
 	started := make(chan struct{})
 	cancelled := make(chan struct{})
-	startCtx, cancelStart := context.WithCancel(ctx)
-	unregister := env.engine.worker.registerStartCancel(tid, cancelStart)
-	defer unregister()
+	startCtx1, cancelStart1 := context.WithCancel(ctx)
+	unregister1 := env.engine.worker.registerStartCancel(tid, *sent1.RunID, cancelStart1)
+	defer unregister1()
 
 	go func() {
 		close(started)
-		<-startCtx.Done()
+		<-startCtx1.Done()
 		close(cancelled)
 	}()
 	<-started
 
+	interruptCmdID := domain.NewCommandID()
 	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
-		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
+		BaseCommand: domain.BaseCommand{CommandID: interruptCmdID, ThreadID: tid, Type: domain.CmdRunInterrupt},
+		RunID:       *sent1.RunID,
 		Reason:      "cancel startup",
 	}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
@@ -1398,6 +1410,46 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 	case <-cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("expected InterruptTurn to cancel in-flight start immediately")
+	}
+
+	unregister1()
+	env.engine.worker.Start(context.Background())
+	if run1, err := env.engine.WaitForRun(ctx, tid, *sent1.RunID); err != nil || run1.Status != domain.RunStatusInterrupted {
+		t.Fatalf("WaitForRun 1: run=%+v err=%v", run1, err)
+	}
+
+	env.engine.worker.Stop()
+	sent2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:        "second turn",
+	})
+	if err != nil || sent2.RunID == nil {
+		t.Fatalf("SendMessage 2: err=%v runID=%v", err, sent2.RunID)
+	}
+	startCtx2, cancelStart2 := context.WithCancel(ctx)
+	unregister2 := env.engine.worker.registerStartCancel(tid, *sent2.RunID, cancelStart2)
+	defer unregister2()
+
+	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{CommandID: interruptCmdID, ThreadID: tid, Type: domain.CmdRunInterrupt},
+		RunID:       *sent1.RunID,
+		Reason:      "idempotent retry",
+	}); err != nil {
+		t.Fatalf("InterruptTurn idempotent retry: %v", err)
+	}
+	if startCtx2.Err() != nil {
+		t.Fatal("idempotent retry of an earlier interrupt must not cancel a newer run's startup")
+	}
+
+	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
+		RunID:       *sent1.RunID,
+		Reason:      "already terminal run",
+	}); err != nil {
+		t.Fatalf("InterruptTurn terminal run: %v", err)
+	}
+	if startCtx2.Err() != nil {
+		t.Fatal("interrupt targeting a terminal run must not cancel a newer run's startup")
 	}
 }
 

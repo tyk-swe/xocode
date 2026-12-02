@@ -45,6 +45,11 @@ type EffectOutcome struct {
 	Failure        *domain.ProviderFailure
 }
 
+type inFlightStart struct {
+	runID  domain.RunID
+	cancel context.CancelFunc
+}
+
 type EffectWorker struct {
 	engine       *Engine
 	workerCount  int
@@ -54,7 +59,7 @@ type EffectWorker struct {
 	controlWakeCh chan struct{}
 
 	startMu      sync.Mutex
-	startCancels map[domain.ThreadID]context.CancelFunc
+	startCancels map[domain.ThreadID]*inFlightStart
 
 	mu      sync.Mutex
 	started bool
@@ -75,7 +80,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 		pollInterval:  pollInterval,
 		wakeCh:        make(chan struct{}, workerCount),
 		controlWakeCh: make(chan struct{}, 1),
-		startCancels:  make(map[domain.ThreadID]context.CancelFunc),
+		startCancels:  make(map[domain.ThreadID]*inFlightStart),
 	}
 }
 
@@ -90,25 +95,32 @@ func (w *EffectWorker) Wake() {
 	}
 }
 
-func (w *EffectWorker) registerStartCancel(threadID domain.ThreadID, cancel context.CancelFunc) func() {
+func (w *EffectWorker) registerStartCancel(threadID domain.ThreadID, runID domain.RunID, cancel context.CancelFunc) func() {
+	entry := &inFlightStart{runID: runID, cancel: cancel}
 	w.startMu.Lock()
-	w.startCancels[threadID] = cancel
+	w.startCancels[threadID] = entry
 	w.startMu.Unlock()
 	return func() {
 		w.startMu.Lock()
-		delete(w.startCancels, threadID)
+		if w.startCancels[threadID] == entry {
+			delete(w.startCancels, threadID)
+		}
 		w.startMu.Unlock()
 		cancel()
 	}
 }
 
-func (w *EffectWorker) CancelInFlightStart(threadID domain.ThreadID) {
+func (w *EffectWorker) CancelInFlightStart(threadID domain.ThreadID, runID domain.RunID) {
 	w.startMu.Lock()
-	cancel := w.startCancels[threadID]
+	entry := w.startCancels[threadID]
 	w.startMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry == nil || entry.cancel == nil {
+		return
 	}
+	if runID != "" && entry.runID != runID {
+		return
+	}
+	entry.cancel()
 }
 
 func (w *EffectWorker) Start(parentCtx context.Context) {
@@ -400,8 +412,12 @@ func (w *EffectWorker) ensureBaselineCheckpoint(ctx context.Context, proj *domai
 }
 
 func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEffect) error {
+	var startRunID domain.RunID
+	if eff.Request.RunID != nil {
+		startRunID = *eff.Request.RunID
+	}
 	startCtx, cancelStart := context.WithCancel(ctx)
-	defer w.registerStartCancel(eff.ThreadID, cancelStart)()
+	defer w.registerStartCancel(eff.ThreadID, startRunID, cancelStart)()
 
 	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1271,5 +1272,66 @@ func runFakeACPAgent(scenario string) {
 				Error:   NewRPCError(ErrCodeMethodNotFound, "unknown method: "+msg.Method),
 			})
 		}
+	}
+}
+
+type signalingPipeWriter struct {
+	w       *io.PipeWriter
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *signalingPipeWriter) Write(p []byte) (int, error) {
+	s.once.Do(func() { close(s.started) })
+	return s.w.Write(p)
+}
+
+func (s *signalingPipeWriter) Close() error {
+	return s.w.Close()
+}
+
+func TestACPTransportCloseUnblocksBlockedWriter(t *testing.T) {
+	t.Parallel()
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+	outR, outW := io.Pipe()
+	defer func() { _ = outR.Close() }()
+
+	writing := make(chan struct{})
+	writer := &signalingPipeWriter{w: outW, started: writing}
+	tr := NewTransport(inR, writer)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- tr.Notify(context.Background(), "blocked", map[string]string{"payload": "fill"})
+	}()
+
+	select {
+	case <-writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for write to block")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- tr.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close deadlocked waiting for blocked writer mutex")
+	}
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked write to fail after Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked write did not unblock after Close")
 	}
 }

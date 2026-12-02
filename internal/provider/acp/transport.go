@@ -75,9 +75,10 @@ type Transport struct {
 	in  io.ReadCloser
 	out io.WriteCloser
 
-	writeMu   sync.Mutex
-	outClosed bool
-	nextID    atomic.Int64
+	writeMu      sync.Mutex
+	outClosed    atomic.Bool
+	outCloseOnce sync.Once
+	nextID       atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResult
@@ -221,15 +222,12 @@ func (t *Transport) waitProcess() {
 }
 
 func (t *Transport) closeOut() {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	if t.outClosed {
-		return
-	}
-	t.outClosed = true
-	if t.out != nil {
-		_ = t.out.Close()
-	}
+	t.outClosed.Store(true)
+	t.outCloseOnce.Do(func() {
+		if t.out != nil {
+			_ = t.out.Close()
+		}
+	})
 }
 
 func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) {
@@ -321,7 +319,7 @@ func (t *Transport) writeMessage(msg RPCMessage) error {
 
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	if t.outClosed {
+	if t.outClosed.Load() {
 		return provider.ErrSessionStopped
 	}
 	if err := t.TerminationError(); err != nil {

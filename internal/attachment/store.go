@@ -92,6 +92,14 @@ func (s Store) Remove(ids ...string) error {
 }
 
 func (s Store) importFile(source string) (domain.ChatAttachment, error) {
+	preInfo, err := os.Stat(source)
+	if err != nil {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %s is not a regular file", ErrRejected, source)
+	}
+
 	file, err := os.Open(source)
 	if err != nil {
 		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
