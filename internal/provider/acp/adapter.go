@@ -193,25 +193,15 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sessID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	now := time.Now().UTC()
 	s := &Session{
-		adapter:    a,
-		id:         sessID,
-		instanceID: a.cfg.InstanceID,
-		cwd:        cwd,
-		threadID:   input.ThreadID,
-		emitter:    provider.NewEventEmitter(domain.DriverACP, sessID, 256),
-		done:       make(chan struct{}),
-		turnsByID:  make(map[domain.ProviderTurnID]*turnState),
-		session: domain.ProviderSession{
-			ID:                 sessID,
-			Driver:             domain.DriverACP,
-			ProviderInstanceID: a.cfg.InstanceID,
-			Status:             domain.ProviderSessionStarting,
-			Cwd:                cwd,
-			Model:              input.ModelSelection.Model,
-			Capabilities:       a.Capabilities(),
-			CreatedAt:          now,
-			UpdatedAt:          now,
-		},
+		adapter:      a,
+		id:           sessID,
+		instanceID:   a.cfg.InstanceID,
+		cwd:          cwd,
+		threadID:     input.ThreadID,
+		emitter:      provider.NewEventEmitter(domain.DriverACP, sessID, 256),
+		done:         make(chan struct{}),
+		turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+		session:      provider.NewProviderSession(sessID, domain.DriverACP, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, input.ModelSelection.Model, a.Capabilities(), now),
 		pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
 	}
 	s.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, s.onCoalescedDelta)
@@ -341,24 +331,7 @@ func (s *Session) emitSessionUpdated(threadID domain.ThreadID, runID *domain.Run
 }
 
 func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeSessionID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
-	now := time.Now().UTC()
-	pt := domain.ProviderThread{
-		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverACP,
-		ProviderInstanceID: s.instanceID,
-		ProviderSessionID:  &s.id,
-		AppThreadID:        &appThreadID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
-			NativeID: nativeSessionID,
-			Strength: domain.NativeRefStrong,
-		},
-		Status:     domain.ProviderThreadIdle,
-		ForkedFrom: fork,
-		Metadata:   s.buildThreadMetadata(),
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
+	pt := provider.NewProviderThread(domain.DriverACP, s.instanceID, s.id, appThreadID, nativeSessionID, fork, s.buildThreadMetadata())
 	s.setProviderThread(pt, nativeSessionID)
 	return pt
 }
@@ -1131,22 +1104,11 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	nodeID := ts.scope.RootNodeID
 
 	if upd.Kind == "reasoning" {
-		itemID := domain.TurnItemID(upd.ItemID)
 		ts.mu.Lock()
 		ord, termStatus := ts.reasoningOrdinal, ts.termStatus
 		ts.mu.Unlock()
-
-		if upd.Delta != "" {
-			ev := ts.scope.Event(provider.EventReasoningDelta)
-			ev.ItemID = &itemID
-			ev.Delta = upd.Delta
-			ev.Timestamp = now
-			s.emit(ev)
-		}
 		status := domain.TurnItemStatusRunning
-		var completedAt *time.Time
 		if upd.Completed {
-			completedAt = &now
 			switch termStatus {
 			case domain.RunStatusCancelled, domain.RunStatusInterrupted:
 				status = domain.TurnItemStatusCancelled
@@ -1156,33 +1118,12 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 				status = domain.TurnItemStatusCompleted
 			}
 		}
-		ti := ts.scope.TurnItem(itemID, domain.TurnItemReasoning, &nodeID, ord, status, now)
-		ti.Text = upd.Text
-		ti.Streaming = !upd.Completed
-		ti.CompletedAt = completedAt
-		ev := ts.scope.Event(provider.EventTurnItemUpdated)
-		ev.TurnItem = &ti
-		ev.Timestamp = now
-		s.emit(ev)
+		ts.scope.EmitCoalescedReasoning(s.emitter, upd, domain.TurnItemID(upd.ItemID), &nodeID, "", ord, status, nil, now)
 		return
 	}
 
 	msgID := domain.MessageID(upd.ItemID)
-	itemID := domain.AssistantMessageItemID(msgID)
-	if upd.Delta != "" {
-		ev := ts.scope.Event(provider.EventTextDelta)
-		ev.MessageID = &msgID
-		ev.ItemID = &itemID
-		ev.Delta = upd.Delta
-		ev.Timestamp = now
-		s.emit(ev)
-	}
-	if upd.Completed {
-		ev := ts.scope.Event(provider.EventMessageUpdated)
-		ev.Message = ts.scope.AssistantMessage(msgID, &nodeID, upd.Text, ts.scope.StartedAt, now)
-		ev.Timestamp = now
-		s.emit(ev)
-	}
+	ts.scope.EmitCoalescedAssistant(s.emitter, upd, msgID, domain.AssistantMessageItemID(msgID), &nodeID, "", 0, ts.scope.StartedAt, nil, false, now)
 }
 
 func (s *Session) handleTransportTermination(err error) {

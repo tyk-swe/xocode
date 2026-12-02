@@ -384,17 +384,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	}
 	now := time.Now().UTC()
 	sessID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
-	ps := domain.ProviderSession{
-		ID:                 sessID,
-		Driver:             a.driver,
-		ProviderInstanceID: a.instanceID,
-		Status:             domain.ProviderSessionReady,
-		Cwd:                input.RuntimePolicy.Cwd,
-		Model:              input.ModelSelection.Model,
-		Capabilities:       a.capabilities,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
+	ps := provider.NewProviderSession(sessID, a.driver, a.instanceID, domain.ProviderSessionReady, input.RuntimePolicy.Cwd, input.ModelSelection.Model, a.capabilities, now)
 	s := &Session{
 		adapter:         a,
 		providerSession: ps,
@@ -469,25 +459,13 @@ func (s *Session) emit(ev provider.ProviderEvent) {
 }
 
 func (s *Session) newThread(appTID domain.ThreadID, nativePrefix string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
-	now := time.Now().UTC()
-	ptID := domain.NewProviderThreadID()
-	sessID := s.providerSession.ID
-	return domain.ProviderThread{
-		ID:                 ptID,
-		Driver:             s.adapter.driver,
-		ProviderInstanceID: s.adapter.instanceID,
-		ProviderSessionID:  &sessID,
-		AppThreadID:        &appTID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   s.adapter.driver,
-			NativeID: nativePrefix + string(ptID),
-			Strength: domain.NativeRefStrong,
-		},
-		Status:     domain.ProviderThreadIdle,
-		ForkedFrom: fork,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+	pt := provider.NewProviderThread(s.adapter.driver, s.adapter.instanceID, s.providerSession.ID, appTID, "", fork, nil)
+	pt.NativeThreadRef = &domain.ProviderRef{
+		Driver:   s.adapter.driver,
+		NativeID: nativePrefix + string(pt.ID),
+		Strength: domain.NativeRefStrong,
 	}
+	return pt
 }
 
 func (s *Session) EnsureThread(_ context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {

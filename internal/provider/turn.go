@@ -204,3 +204,197 @@ func ProcessExitedEvent(threadID domain.ThreadID, exitErr error) ProviderEvent {
 	}
 	return ev
 }
+
+func NewProviderSession(
+	id domain.ProviderSessionID,
+	driver domain.ProviderDriverKind,
+	instanceID domain.ProviderInstanceID,
+	status domain.ProviderSessionStatus,
+	cwd, model string,
+	caps domain.ProviderCapabilities,
+	now time.Time,
+) domain.ProviderSession {
+	return domain.ProviderSession{
+		ID:                 id,
+		Driver:             driver,
+		ProviderInstanceID: instanceID,
+		Status:             status,
+		Cwd:                cwd,
+		Model:              model,
+		Capabilities:       caps,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+}
+
+func NewProviderThread(
+	driver domain.ProviderDriverKind,
+	instanceID domain.ProviderInstanceID,
+	sessionID domain.ProviderSessionID,
+	appThreadID domain.ThreadID,
+	nativeID string,
+	fork *domain.ProviderThreadForkOrigin,
+	metadata map[string]any,
+) domain.ProviderThread {
+	now := time.Now().UTC()
+	var nativeRef *domain.ProviderRef
+	if nativeID != "" {
+		nativeRef = &domain.ProviderRef{
+			Driver:   driver,
+			NativeID: nativeID,
+			Strength: domain.NativeRefStrong,
+		}
+	}
+	return domain.ProviderThread{
+		ID:                 domain.NewProviderThreadID(),
+		Driver:             driver,
+		ProviderInstanceID: instanceID,
+		ProviderSessionID:  &sessionID,
+		AppThreadID:        &appThreadID,
+		NativeThreadRef:    nativeRef,
+		Status:             domain.ProviderThreadIdle,
+		ForkedFrom:         fork,
+		Metadata:           metadata,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+}
+
+func (s TurnScope) NewRuntimeRequestPair(
+	sessionID domain.ProviderSessionID,
+	nativeReqID string,
+	toolItemID *domain.TurnItemID,
+	kind domain.RequestKind,
+	itemType domain.TurnItemType,
+	ordinal int,
+	supportsFeedback bool,
+) (domain.RuntimeRequest, domain.TurnItem) {
+	now := time.Now().UTC()
+	reqID := domain.NewRuntimeRequestID()
+	nodeID := domain.NewNodeID()
+	runID := s.RunID
+	turnID := s.ProviderTurnID
+
+	rtReq := domain.RuntimeRequest{
+		ID:               reqID,
+		ThreadID:         s.ThreadID,
+		RunID:            &runID,
+		NodeID:           nodeID,
+		ProviderTurnID:   &turnID,
+		NativeRequestRef: s.StrongRef(nativeReqID),
+		ToolItemID:       toolItemID,
+		Kind:             kind,
+		Status:           domain.RuntimeRequestPending,
+		ResponseCapability: domain.RuntimeRequestResponseCapability{
+			Type:              "live",
+			ProviderSessionID: &sessionID,
+			SupportsFeedback:  supportsFeedback,
+		},
+		CreatedAt: now,
+	}
+	turnItem := s.TurnItem(domain.TurnItemID("reqitem_"+string(reqID)), itemType, &nodeID, ordinal, domain.TurnItemStatusWaiting, now)
+	turnItem.RequestID = &reqID
+	turnItem.RequestKind = kind
+	turnItem.StartedAt = &now
+	return rtReq, turnItem
+}
+
+func ExitTurnOutcome(interrupted bool, exitErr error, defaultMsg string) (domain.RunStatus, domain.ProviderTurnStatus, domain.TurnItemStatus, *domain.ProviderFailure) {
+	if interrupted {
+		return domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted, nil
+	}
+	msg := defaultMsg
+	if exitErr != nil {
+		msg = exitErr.Error()
+	}
+	retryable := false
+	return domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed, &domain.ProviderFailure{
+		Class:     domain.FailureClassTransportError,
+		Code:      "process_exited",
+		Message:   msg,
+		Retryable: &retryable,
+	}
+}
+
+func (s TurnScope) EmitCoalescedReasoning(
+	emitter *EventEmitter,
+	upd TextDeltaUpdate,
+	itemID domain.TurnItemID,
+	nodeID *domain.NodeID,
+	nativeID string,
+	ordinal int,
+	status domain.TurnItemStatus,
+	startedAt *time.Time,
+	now time.Time,
+) {
+	if upd.Delta != "" {
+		ev := s.Event(EventReasoningDelta)
+		ev.ItemID = &itemID
+		ev.Delta = upd.Delta
+		ev.Timestamp = now
+		emitter.Emit(ev)
+	}
+	ti := s.TurnItem(itemID, domain.TurnItemReasoning, nodeID, ordinal, status, now)
+	ti.NativeItemRef = s.StrongRef(nativeID)
+	ti.Text = upd.Text
+	ti.Streaming = !upd.Completed
+	ti.StartedAt = startedAt
+	if upd.Completed {
+		ti.CompletedAt = &now
+	}
+	ev := s.Event(EventTurnItemUpdated)
+	ev.TurnItem = &ti
+	ev.Timestamp = now
+	emitter.Emit(ev)
+}
+
+func (s TurnScope) EmitCoalescedAssistant(
+	emitter *EventEmitter,
+	upd TextDeltaUpdate,
+	msgID domain.MessageID,
+	itemID domain.TurnItemID,
+	nodeID *domain.NodeID,
+	nativeID string,
+	ordinal int,
+	createdAt time.Time,
+	startedAt *time.Time,
+	emitTurnItem bool,
+	now time.Time,
+) {
+	if upd.Delta != "" {
+		ev := s.Event(EventTextDelta)
+		ev.MessageID = &msgID
+		ev.ItemID = &itemID
+		ev.Delta = upd.Delta
+		ev.Timestamp = now
+		emitter.Emit(ev)
+	}
+	if upd.Completed {
+		ev := s.Event(EventMessageUpdated)
+		ev.Message = s.AssistantMessage(msgID, nodeID, upd.Text, createdAt, now)
+		ev.Timestamp = now
+		emitter.Emit(ev)
+	}
+	if !emitTurnItem {
+		return
+	}
+	status := domain.TurnItemStatusRunning
+	var completedAt *time.Time
+	if upd.Completed {
+		status = domain.TurnItemStatusCompleted
+		completedAt = &now
+	}
+	ti := s.TurnItem(itemID, domain.TurnItemAssistantMessage, nodeID, ordinal, status, now)
+	ti.NativeItemRef = s.StrongRef(nativeID)
+	ti.MessageID = &msgID
+	ti.Text = upd.Text
+	ti.Streaming = !upd.Completed
+	ti.CreatedBy = domain.ActorAgent
+	ti.CreationSource = domain.CreationSourceProvider
+	ti.StartedAt = startedAt
+	ti.CompletedAt = completedAt
+	ev := s.Event(EventTurnItemUpdated)
+	ev.TurnItem = &ti
+	ev.Timestamp = now
+	emitter.Emit(ev)
+}

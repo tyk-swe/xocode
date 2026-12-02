@@ -197,6 +197,22 @@ func isMethodNotFound(err error) bool {
 	return errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound
 }
 
+func (c *Client) trySetCategoryConfigOption(ctx context.Context, sessionID string, opt *SessionConfigOption, value string) (handled, applied bool, err error) {
+	if opt == nil {
+		return false, false, nil
+	}
+	if !optionOffersValue(*opt, value) {
+		return true, false, nil
+	}
+	if opt.CurrentStringValue() == value {
+		return true, true, nil
+	}
+	if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), value); err != nil {
+		return true, false, err
+	}
+	return true, true, nil
+}
+
 func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, error) {
 	modeID = strings.TrimSpace(modeID)
 	if modeID == "" {
@@ -207,19 +223,9 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 	configOpt, modes := c.findConfigOptionByCategoryLocked("mode"), c.modes
 	c.mu.RUnlock()
 
-	if configOpt != nil {
-		if !optionOffersValue(*configOpt, modeID) {
-			return false, nil
-		}
-		if configOpt.CurrentStringValue() == modeID {
-			return true, nil
-		}
-		if err := c.SetConfigOption(ctx, sessionID, configOpt.EffectiveID(), modeID); err != nil {
-			return false, err
-		}
-		return true, nil
+	if handled, applied, err := c.trySetCategoryConfigOption(ctx, sessionID, configOpt, modeID); handled {
+		return applied, err
 	}
-
 	if modes == nil || !slices.ContainsFunc(modes.AvailableModes, func(m SessionMode) bool { return m.ID == modeID }) {
 		return false, nil
 	}
@@ -254,19 +260,9 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool,
 	configOpt, models := c.findConfigOptionByCategoryLocked("model"), c.models
 	c.mu.RUnlock()
 
-	if configOpt != nil {
-		if !optionOffersValue(*configOpt, modelID) {
-			return false, nil
-		}
-		if configOpt.CurrentStringValue() == modelID {
-			return true, nil
-		}
-		if err := c.SetConfigOption(ctx, sessionID, configOpt.EffectiveID(), modelID); err != nil {
-			return false, err
-		}
-		return true, nil
+	if handled, applied, err := c.trySetCategoryConfigOption(ctx, sessionID, configOpt, modelID); handled {
+		return applied, err
 	}
-
 	if models == nil || !slices.ContainsFunc(models.AvailableModels, func(m ModelInfo) bool { return m.ModelID == modelID }) {
 		return false, nil
 	}

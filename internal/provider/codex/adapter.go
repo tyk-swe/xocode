@@ -192,17 +192,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		toolThreads:     make(map[string]struct{}),
 		agents:          make(map[string]*nativeAgent),
 		pendingReqs:     make(map[domain.RuntimeRequestID]*pendingRequest),
-		providerSess: domain.ProviderSession{
-			ID:                 sessionID,
-			Driver:             domain.DriverCodex,
-			ProviderInstanceID: a.cfg.InstanceID,
-			Status:             domain.ProviderSessionStarting,
-			Cwd:                cwd,
-			Model:              model,
-			Capabilities:       a.Capabilities(),
-			CreatedAt:          now,
-			UpdatedAt:          now,
-		},
+		providerSess:    provider.NewProviderSession(sessionID, domain.DriverCodex, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, model, a.Capabilities(), now),
 	}
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
@@ -406,23 +396,7 @@ func (s *Session) ProviderSession() domain.ProviderSession {
 }
 
 func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
-	now := time.Now().UTC()
-	return domain.ProviderThread{
-		ID:                 domain.NewProviderThreadID(),
-		Driver:             domain.DriverCodex,
-		ProviderInstanceID: s.adapter.cfg.InstanceID,
-		ProviderSessionID:  &s.sessionID,
-		AppThreadID:        &appThreadID,
-		NativeThreadRef: &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: nativeID,
-			Strength: domain.NativeRefStrong,
-		},
-		Status:     domain.ProviderThreadIdle,
-		ForkedFrom: fork,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
+	return provider.NewProviderThread(domain.DriverCodex, s.adapter.cfg.InstanceID, s.sessionID, appThreadID, nativeID, fork, nil)
 }
 
 func (s *Session) markTurnStarted(turn *activeTurnState, nativeTurnID string) {
@@ -1449,51 +1423,19 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 		status = domain.TurnItemStatusCompleted
 		completedAt = &now
 	}
+	nodeID, startedAt := st.nodeID, st.startedAt
 
 	switch upd.Kind {
 	case "reasoning":
-		if upd.Delta != "" {
-			ev := turn.scope.Event(provider.EventReasoningDelta)
-			itemID := st.itemID
-			ev.ItemID = &itemID
-			ev.Delta = upd.Delta
-			s.emit(ev)
-		}
-		st.itemType = domain.TurnItemReasoning
-		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
-			ti.Text = upd.Text
-			ti.Streaming = !upd.Completed
-		})
-
+		turn.scope.EmitCoalescedReasoning(s.emitter, upd, st.itemID, &nodeID, upd.ItemID, st.ordinal, status, &startedAt, now)
 	case "plan":
 		st.itemType = domain.TurnItemProposedPlan
 		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
 			ti.Markdown = upd.Text
 			ti.Streaming = !upd.Completed
 		})
-
 	default:
-		msgID, itemID, nodeID := st.messageID, st.itemID, st.nodeID
-		if upd.Delta != "" {
-			ev := turn.scope.Event(provider.EventTextDelta)
-			ev.MessageID = &msgID
-			ev.ItemID = &itemID
-			ev.Delta = upd.Delta
-			s.emit(ev)
-		}
-		if upd.Completed {
-			ev := turn.scope.Event(provider.EventMessageUpdated)
-			ev.Message = turn.scope.AssistantMessage(msgID, &nodeID, upd.Text, st.startedAt, now)
-			s.emit(ev)
-		}
-		st.itemType = domain.TurnItemAssistantMessage
-		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
-			ti.MessageID = &msgID
-			ti.Text = upd.Text
-			ti.Streaming = !upd.Completed
-			ti.CreatedBy = domain.ActorAgent
-			ti.CreationSource = domain.CreationSourceProvider
-		})
+		turn.scope.EmitCoalescedAssistant(s.emitter, upd, st.messageID, st.itemID, &nodeID, upd.ItemID, st.ordinal, st.startedAt, &startedAt, true, now)
 	}
 }
 
@@ -1565,33 +1507,7 @@ func (s *Session) newRequestPair(
 	kind domain.RequestKind,
 	itemType domain.TurnItemType,
 ) (domain.RuntimeRequest, domain.TurnItem) {
-	now := time.Now().UTC()
-	reqID := domain.NewRuntimeRequestID()
-	nodeID := domain.NewNodeID()
-	runID := turn.input.RunID
-	turnID := turn.providerTurnID
-
-	rtReq := domain.RuntimeRequest{
-		ID:               reqID,
-		ThreadID:         turn.input.ThreadID,
-		RunID:            &runID,
-		NodeID:           nodeID,
-		ProviderTurnID:   &turnID,
-		NativeRequestRef: turn.scope.StrongRef(nativeReqID),
-		ToolItemID:       toolItemID,
-		Kind:             kind,
-		Status:           domain.RuntimeRequestPending,
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:              "live",
-			ProviderSessionID: &s.sessionID,
-		},
-		CreatedAt: now,
-	}
-	turnItem := turn.scope.TurnItem(domain.TurnItemID("reqitem_"+string(reqID)), itemType, &nodeID, turn.nextOrdinal(), domain.TurnItemStatusWaiting, now)
-	turnItem.RequestID = &reqID
-	turnItem.RequestKind = kind
-	turnItem.StartedAt = &now
-	return rtReq, turnItem
+	return turn.scope.NewRuntimeRequestPair(s.sessionID, nativeReqID, toolItemID, kind, itemType, turn.nextOrdinal(), false)
 }
 
 func (s *Session) awaitApproval(
@@ -1906,23 +1822,11 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 		delete(s.activeByAppID, turn.providerTurnID)
 		s.mu.Unlock()
 
-		termStatus, turnStatus, toolStatus := domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed
-		var failure *domain.ProviderFailure
-		if intentionalClose || turn.interruptReq.Load() {
-			termStatus, turnStatus, toolStatus = domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted
-		} else {
-			msg := "Codex app-server exited unexpectedly before completing the turn."
-			if exitErr != nil {
-				msg = exitErr.Error()
-			}
-			retryable := false
-			failure = &domain.ProviderFailure{
-				Class:     domain.FailureClassTransportError,
-				Code:      "process_exited",
-				Message:   msg,
-				Retryable: &retryable,
-			}
-		}
+		termStatus, turnStatus, toolStatus, failure := provider.ExitTurnOutcome(
+			intentionalClose || turn.interruptReq.Load(),
+			exitErr,
+			"Codex app-server exited unexpectedly before completing the turn.",
+		)
 
 		s.settleOpenItems(turn, toolStatus)
 
