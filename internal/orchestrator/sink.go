@@ -195,8 +195,11 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 		return nil
 	})
-	if err != nil || res.DuplicateReceipt {
-		return res, err
+	if err != nil {
+		return CommitResult{}, err
+	}
+	if res.DuplicateReceipt {
+		return res, nil
 	}
 
 	if len(res.StoredEvents) > 0 && s.hasSubscribersFor(res.StoredEvents) {
