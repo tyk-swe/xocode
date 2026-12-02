@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -36,30 +37,192 @@ func (s *rootState) watchRequests(
 	out io.Writer,
 	relevant func(domain.ThreadShell) bool,
 ) (stop func()) {
+	return s.watchActivity(ctx, a, out, relevant, "", nil, false)
+}
+
+func (s *rootState) watchActivity(
+	ctx context.Context,
+	a *app.App,
+	out io.Writer,
+	relevant func(domain.ThreadShell) bool,
+	progressThread domain.ThreadID,
+	initialSeen map[domain.TurnItemID]domain.TurnItemStatus,
+	showProgress bool,
+) (stop func()) {
 	invocation := s.invocation()
 	watchCtx, cancel := context.WithCancel(ctx)
+	var liveSub *orchestrator.Subscription
+	if showProgress && !a.IsReader() {
+		liveSub = a.Engine().SubscribeAll()
+	}
+	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(initialSeen))
+	for id, status := range initialSeen {
+		seenProgress[id] = status
+	}
 	var watching sync.WaitGroup
 	watching.Go(func() {
 		ticker := time.NewTicker(requestPollInterval)
 		defer ticker.Stop()
+		if liveSub != nil {
+			defer liveSub.Close()
+		}
 		announced := map[domain.RuntimeRequestID]bool{}
-		for {
+		emitProjectionProgress := func(proj domain.ThreadProjection) {
+			if !showProgress || progressThread == "" {
+				return
+			}
+			if proj.Thread.ID != progressThread {
+				parent, rel := proj.Thread.Lineage.ParentThreadID, proj.Thread.Lineage.RelationshipToParent
+				if parent == nil || *parent != progressThread || rel == nil || *rel != domain.ThreadRelationshipSubagent {
+					return
+				}
+			}
+			for _, item := range proj.TurnItems {
+				if line, ok := formatProgressLine(item, seenProgress); ok {
+					fmt.Fprintln(out, printable(line))
+				}
+			}
+		}
+		pollOnce := func() {
 			for _, request := range pendingRequests(watchCtx, a, relevant) {
 				if !announced[request.ID] {
 					announced[request.ID] = true
 					fmt.Fprint(out, describeRequest(invocation, request))
 				}
 			}
+			if showProgress && progressThread != "" {
+				if proj, ok, err := a.Engine().GetThreadProjection(watchCtx, progressThread); err == nil && ok {
+					emitProjectionProgress(proj)
+				}
+			}
+		}
+		var liveCh <-chan orchestrator.LiveEvent
+		if liveSub != nil {
+			liveCh = liveSub.Events()
+		}
+		pollOnce()
+		for {
 			select {
 			case <-watchCtx.Done():
 				return
+			case ev, ok := <-liveCh:
+				if !ok {
+					liveCh = nil
+					continue
+				}
+				if ev.Projection != nil {
+					emitProjectionProgress(*ev.Projection)
+				}
 			case <-ticker.C:
+				pollOnce()
 			}
 		}
 	})
 	return func() {
 		cancel()
 		watching.Wait()
+	}
+}
+
+func snapshotSeenItems(proj domain.ThreadProjection) map[domain.TurnItemID]domain.TurnItemStatus {
+	seen := make(map[domain.TurnItemID]domain.TurnItemStatus, len(proj.TurnItems))
+	for _, item := range proj.TurnItems {
+		seen[item.ID] = item.Status
+	}
+	return seen
+}
+
+func formatProgressLine(item domain.TurnItem, seen map[domain.TurnItemID]domain.TurnItemStatus) (string, bool) {
+	prev, had := seen[item.ID]
+	if had && prev == item.Status {
+		return "", false
+	}
+	isFailure := item.Status == domain.TurnItemStatusFailed || (item.ExitCode != nil && *item.ExitCode != 0)
+	if had && !isFailure && item.Type != domain.TurnItemSubagent {
+		return "", false
+	}
+
+	line := describeProgressItem(item)
+	if line == "" {
+		return "", false
+	}
+	seen[item.ID] = item.Status
+	return line, true
+}
+
+func describeProgressItem(item domain.TurnItem) string {
+	switch item.Type {
+	case domain.TurnItemCommandExecution:
+		cmdText := truncateText(cmp.Or(item.Command, item.Title), 90)
+		if cmdText == "" {
+			return ""
+		}
+		if item.ExitCode != nil && *item.ExitCode != 0 {
+			return fmt.Sprintf("> Command failed (exit %d): %s", *item.ExitCode, cmdText)
+		}
+		if item.Status == domain.TurnItemStatusFailed {
+			return fmt.Sprintf("> Command failed: %s", cmdText)
+		}
+		return fmt.Sprintf("> Running: %s", cmdText)
+	case domain.TurnItemFileRead:
+		target := truncateText(cmp.Or(item.FileName, item.Command, item.Title), 90)
+		if target == "" {
+			return ""
+		}
+		return fmt.Sprintf("> Reading: %s", target)
+	case domain.TurnItemFileChange:
+		var paths []string
+		for _, ch := range item.FileChanges {
+			if ch.Path != "" {
+				paths = append(paths, ch.Path)
+			}
+		}
+		target := truncateText(cmp.Or(strings.Join(paths, ", "), item.FileName, item.Title), 90)
+		if target == "" {
+			target = "files"
+		}
+		if item.Status == domain.TurnItemStatusFailed {
+			return fmt.Sprintf("> Edit failed: %s", target)
+		}
+		return fmt.Sprintf("> Editing: %s", target)
+	case domain.TurnItemFileSearch:
+		query := truncateText(cmp.Or(item.Pattern, item.Command, item.Title), 90)
+		if query == "" {
+			return ""
+		}
+		return fmt.Sprintf("> Searching: %s", query)
+	case domain.TurnItemWebSearch:
+		query := truncateText(cmp.Or(item.Pattern, item.Command, item.Title), 90)
+		if query == "" {
+			return ""
+		}
+		return fmt.Sprintf("> Web search: %s", query)
+	case domain.TurnItemDynamicTool:
+		name := truncateText(cmp.Or(item.ToolName, item.Title), 90)
+		if name == "" {
+			return ""
+		}
+		if item.Status == domain.TurnItemStatusFailed {
+			return fmt.Sprintf("> Tool failed: %s", name)
+		}
+		return fmt.Sprintf("> Tool: %s", name)
+	case domain.TurnItemSubagent:
+		title := truncateText(cmp.Or(item.Title, item.Prompt, string(item.ID)), 70)
+		return fmt.Sprintf("> Subagent [%s]: %s", item.Status, title)
+	case domain.TurnItemProposedPlan:
+		title := truncateText(cmp.Or(item.Title, "Proposed plan"), 80)
+		return fmt.Sprintf("> Plan: %s", title)
+	case domain.TurnItemError:
+		msg := item.Text
+		if item.Failure != nil && item.Failure.Message != "" {
+			msg = item.Failure.Message
+		}
+		if strings.TrimSpace(msg) == "" {
+			return ""
+		}
+		return fmt.Sprintf("> Error: %s", truncateText(msg, 120))
+	default:
+		return ""
 	}
 }
 

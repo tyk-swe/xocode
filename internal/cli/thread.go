@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -32,6 +34,10 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadSendCmd(st),
 		newThreadListCmd(st),
 		newThreadShowCmd(st),
+		newThreadRenameCmd(st),
+		newThreadArchiveCmd(st),
+		newThreadUnarchiveCmd(st),
+		newThreadModeCmd(st),
 		newThreadForkCmd(st),
 		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
@@ -42,6 +48,45 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadDeleteCmd(st),
 	)
 	return cmd
+}
+
+func readPromptInput(cmd *cobra.Command, args []string, fileFlag string) (string, bool, error) {
+	file := strings.TrimSpace(fileFlag)
+	if file != "" {
+		if len(args) > 0 {
+			return "", false, fmt.Errorf("cannot combine --file with positional prompt arguments")
+		}
+		if file == "-" {
+			data, err := io.ReadAll(cmd.InOrStdin())
+			if err != nil {
+				return "", false, fmt.Errorf("read prompt from stdin: %w", err)
+			}
+			return strings.TrimSpace(string(data)), true, nil
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return "", false, fmt.Errorf("read prompt file %q: %w", file, err)
+		}
+		return strings.TrimSpace(string(data)), true, nil
+	}
+	if len(args) == 1 && args[0] == "-" {
+		data, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", false, fmt.Errorf("read prompt from stdin: %w", err)
+		}
+		return strings.TrimSpace(string(data)), true, nil
+	}
+	return strings.TrimSpace(strings.Join(args, " ")), len(args) > 0, nil
+}
+
+func validateWaitOutputFlags(asJSON, waitFlag, outputOnly bool) error {
+	if outputOnly && asJSON {
+		return fmt.Errorf("--output-only cannot be used with --json")
+	}
+	if outputOnly && !waitFlag {
+		return fmt.Errorf("--output-only cannot be used with --wait=false")
+	}
+	return nil
 }
 
 func newThreadStartCmd(st *rootState) *cobra.Command {
@@ -57,13 +102,20 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		branchFlag      string
 		baseBranchFlag  string
 		titleFlag       string
+		fileFlag        string
+		waitFlag        bool
+		outputOnlyFlag  bool
+		quietFlag       bool
 		attachFlags     []string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "start [prompt]",
+		Use:   "start [prompt|-]",
 		Short: "Start a new coding-agent thread (optionally with an initial prompt)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateWaitOutputFlags(st.asJSON, waitFlag, outputOnlyFlag); err != nil {
+				return err
+			}
 			effort, err := domain.NormalizeEffort(effortFlag)
 			if err != nil {
 				return err
@@ -74,6 +126,17 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			worktreeChanged := cmd.Flags().Changed("worktree")
 			if worktreeChanged && !useWorktree && (branch != "" || baseBranch != "") {
 				return fmt.Errorf("--branch and --base cannot be used with --worktree=false")
+			}
+
+			prompt, fromInput, err := readPromptInput(cmd, args, fileFlag)
+			if err != nil {
+				return err
+			}
+			if fromInput && prompt == "" && len(attachFlags) == 0 {
+				return fmt.Errorf("prompt must not be empty without attachments")
+			}
+			if !waitFlag && (prompt != "" || len(attachFlags) > 0) {
+				return fmt.Errorf("--wait=false cannot run an initial prompt because xocode has no background daemon (omit the prompt to create an idle thread without waiting)")
 			}
 
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
@@ -105,7 +168,6 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				}
 				interactionMode = cmp.Or(interactionMode, a.Config().Defaults.InteractionMode)
 
-				prompt := strings.TrimSpace(strings.Join(args, " "))
 				var initMsg *domain.InitialMessageInput
 				if prompt != "" || len(attachFlags) > 0 {
 					initMsg = &domain.InitialMessageInput{
@@ -146,7 +208,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				if !st.asJSON {
+				if !st.asJSON && !quietFlag && !outputOnlyFlag {
 					printThreadCreated(cmd.OutOrStdout(), proj)
 				}
 				if initMsg == nil {
@@ -159,7 +221,10 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					return nil
 				}
 
-				return st.finishAwaitedMessage(cmd, a, proj.Thread.ID, initMsg.MessageID, func(run domain.Run, finalProj domain.ThreadProjection) map[string]any {
+				return st.finishAwaitedMessage(cmd, a, proj.Thread.ID, initMsg.MessageID, waitOutputOptions{
+					quiet:      quietFlag,
+					outputOnly: outputOnlyFlag,
+				}, func(run domain.Run, finalProj domain.ThreadProjection) map[string]any {
 					return map[string]any{
 						"thread":     finalProj.Thread,
 						"projection": finalProj,
@@ -181,7 +246,10 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&branchFlag, "branch", "", "Branch name when creating a worktree")
 	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
-	cmd.Flags().Bool("wait", false, "Has no effect, start always waits for the initial turn")
+	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "Read initial prompt from file (use - for stdin)")
+	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the initial turn to finish (pass --wait=false to return immediately)")
+	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
 	return cmd
 }
@@ -240,33 +308,52 @@ func applySendModelOverride(
 
 func newThreadSendCmd(st *rootState) *cobra.Command {
 	var (
-		modelFlag   string
-		effortFlag  string
-		fastFlag    bool
-		steerFlag   bool
-		queueFlag   bool
-		attachFlags []string
+		modelFlag      string
+		effortFlag     string
+		fastFlag       bool
+		steerFlag      bool
+		queueFlag      bool
+		fileFlag       string
+		waitFlag       bool
+		outputOnlyFlag bool
+		quietFlag      bool
+		attachFlags    []string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "send <thread-id> [message]",
+		Use:   "send <thread-id> [message|-]",
 		Short: "Send a message to an existing thread",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateWaitOutputFlags(st.asJSON, waitFlag, outputOnlyFlag); err != nil {
+				return err
+			}
 			effort, err := domain.NormalizeEffort(effortFlag)
 			if err != nil {
 				return err
+			}
+
+			text, _, err := readPromptInput(cmd, args[1:], fileFlag)
+			if err != nil {
+				return err
+			}
+			if text == "" && len(attachFlags) == 0 {
+				return fmt.Errorf("message must not be empty without attachments")
 			}
 
 			open := func(ctx context.Context) (*app.App, error) {
 				return st.openSender(ctx, steerFlag || queueFlag)
 			}
 			return st.withApp(cmd, open, func(ctx context.Context, a *app.App) error {
-				threadID := domain.ThreadID(args[0])
-				text := strings.TrimSpace(strings.Join(args[1:], " "))
-				if text == "" && len(attachFlags) == 0 {
-					return fmt.Errorf("message must not be empty without attachments")
+				if !waitFlag && !a.IsReader() {
+					return fmt.Errorf("--wait=false requires another running xocode session (use --queue or --steer while xocode is running)")
 				}
+				existingProj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				threadID := existingProj.Thread.ID
+				initialSeen := snapshotSeenItems(existingProj)
 
 				modelSelOverride, err := applySendModelOverride(ctx, a, threadID, modelFlag, effort, cmd.Flags().Changed("fast"), fastFlag)
 				if err != nil {
@@ -301,7 +388,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				if !st.asJSON {
+				if !st.asJSON && !quietFlag && !outputOnlyFlag {
 					runLabel := ""
 					if res.RunID != nil {
 						runLabel = fmt.Sprintf(", run=%s", *res.RunID)
@@ -309,8 +396,30 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(cmd.OutOrStdout(), "Sent message %s to thread %s (mode=%s%s)\n",
 						res.MessageID, threadID, res.DispatchMode.Type, runLabel)
 				}
+				if !waitFlag {
+					if st.asJSON {
+						payload := map[string]any{
+							"threadId":     threadID,
+							"messageId":    res.MessageID,
+							"dispatchMode": res.DispatchMode,
+							"receipt":      res.Receipt,
+						}
+						if res.RunID != nil {
+							payload["runId"] = *res.RunID
+						}
+						if modelSelOverride != nil {
+							payload["modelSelection"] = modelSelOverride
+						}
+						return st.writeJSON(cmd, payload)
+					}
+					return nil
+				}
 
-				return st.finishAwaitedMessage(cmd, a, threadID, res.MessageID, func(run domain.Run, proj domain.ThreadProjection) map[string]any {
+				return st.finishAwaitedMessage(cmd, a, threadID, res.MessageID, waitOutputOptions{
+					quiet:       quietFlag,
+					outputOnly:  outputOnlyFlag,
+					initialSeen: initialSeen,
+				}, func(run domain.Run, proj domain.ThreadProjection) map[string]any {
 					payload := map[string]any{
 						"threadId":     threadID,
 						"messageId":    res.MessageID,
@@ -334,7 +443,10 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
-	cmd.Flags().Bool("wait", false, "Has no effect, send always waits for the resulting run")
+	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "Read message text from file (use - for stdin)")
+	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the resulting run to finish (pass --wait=false to return immediately)")
+	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	cmd.MarkFlagsMutuallyExclusive("steer", "queue")
 	return cmd
@@ -365,6 +477,54 @@ func applyModelOptionFlags(sel domain.ModelSelection, effort string, fastChanged
 	return out
 }
 
+func formatRelativeTime(now, at time.Time) string {
+	if at.IsZero() {
+		return "-"
+	}
+	age := now.Sub(at)
+	if age < 0 {
+		age = 0
+	}
+	switch {
+	case age < time.Minute:
+		return "just now"
+	case age < time.Hour:
+		return fmt.Sprintf("%dm ago", int(age.Minutes()))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(age.Hours()))
+	case age < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(age.Hours()/24))
+	default:
+		return at.Local().Format("2006-01-02")
+	}
+}
+
+func formatThreadListBranch(s domain.ThreadShell) string {
+	branch := strings.TrimSpace(s.Branch)
+	if s.WorktreePath != "" {
+		if branch == "" {
+			return "worktree"
+		}
+		return branch + " (wt)"
+	}
+	return valueOrDash(branch)
+}
+
+func formatThreadListStatus(s domain.ThreadShell) string {
+	status := string(s.Status)
+	if s.PendingRuntimeRequest != nil {
+		kind := "approval"
+		if s.PendingRuntimeRequest.Kind == domain.RequestKindUserInput {
+			kind = "input"
+		}
+		status += fmt.Sprintf(" (pending %s)", kind)
+	}
+	if s.ArchivedAt != nil {
+		status += " (archived)"
+	}
+	return status
+}
+
 func newThreadListCmd(st *rootState) *cobra.Command {
 	var (
 		projectFlag string
@@ -388,15 +548,29 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return writeList(st, cmd, shells, "No threads found.",
-					"ID\tSTATUS\tPROVIDER\tMODEL\tCHECKPOINTS\tTITLE",
-					func(w io.Writer, s domain.ThreadShell) {
-						status := string(s.Status)
-						if s.ArchivedAt != nil {
-							status += " (archived)"
+				projectNames := make(map[domain.ProjectID]string)
+				if !st.asJSON {
+					if projects, perr := a.Engine().ListProjects(ctx); perr == nil {
+						for _, p := range projects {
+							projectNames[p.ID] = cmp.Or(strings.TrimSpace(p.Title), string(p.ID))
 						}
-						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n",
-							s.ID, status, s.ProviderInstanceID, s.ModelSelection.Model, s.CheckpointCount, truncateText(s.Title, 50))
+					}
+				}
+				now := time.Now()
+				return writeList(st, cmd, shells, "No threads found.",
+					"ID\tPROJECT\tSTATUS\tBRANCH\tPROVIDER\tMODEL\tCHECKPOINTS\tUPDATED\tTITLE",
+					func(w io.Writer, s domain.ThreadShell) {
+						projName := cmp.Or(projectNames[s.ProjectID], string(s.ProjectID))
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+							s.ID,
+							truncateText(projName, 24),
+							formatThreadListStatus(s),
+							truncateText(formatThreadListBranch(s), 28),
+							s.ProviderInstanceID,
+							valueOrDash(s.ModelSelection.Model),
+							s.CheckpointCount,
+							formatRelativeTime(now, s.UpdatedAt),
+							truncateText(s.Title, 50))
 					})
 			})
 		},
@@ -407,14 +581,87 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func threadShowContextUsage(proj domain.ThreadProjection) (*domain.TokenUsage, *float64) {
+	var totalCost *float64
+	for _, pt := range proj.ProviderThreads {
+		if pt.ContextUsage == nil || pt.ContextUsage.TotalCostUSD == nil {
+			continue
+		}
+		sum := *pt.ContextUsage.TotalCostUSD
+		if totalCost != nil {
+			sum += *totalCost
+		}
+		totalCost = &sum
+	}
+	if id := proj.Thread.ActiveProviderThreadID; id != nil {
+		for _, pt := range proj.ProviderThreads {
+			if pt.ID == *id && pt.ContextUsage != nil {
+				return pt.ContextUsage, totalCost
+			}
+		}
+	}
+	for i := len(proj.ProviderThreads) - 1; i >= 0; i-- {
+		if proj.ProviderThreads[i].ContextUsage != nil {
+			return proj.ProviderThreads[i].ContextUsage, totalCost
+		}
+	}
+	return nil, totalCost
+}
+
+func runErrorFailure(proj domain.ThreadProjection, run domain.Run) (string, string) {
+	for i := len(proj.TurnItems) - 1; i >= 0; i-- {
+		it := proj.TurnItems[i]
+		if it.Type != domain.TurnItemError || it.RunID == nil || *it.RunID != run.ID {
+			continue
+		}
+		if it.Failure != nil {
+			return string(it.Failure.Class), cmp.Or(it.Failure.Message, it.Text)
+		}
+		if strings.TrimSpace(it.Text) != "" {
+			return "", it.Text
+		}
+	}
+	return "", app.RunFailureDetail(proj, run)
+}
+
+func summarizeToolItem(it domain.TurnItem) (string, bool) {
+	switch it.Type {
+	case domain.TurnItemCommandExecution:
+		detail := fmt.Sprintf("command %q", truncateText(cmp.Or(it.Command, it.Title), 70))
+		if it.ExitCode != nil {
+			detail += fmt.Sprintf(" (exit=%d)", *it.ExitCode)
+		}
+		return detail, true
+	case domain.TurnItemFileRead:
+		return fmt.Sprintf("read %s", truncateText(cmp.Or(it.FileName, it.Command, it.Title), 70)), true
+	case domain.TurnItemFileChange:
+		paths := make([]string, 0, len(it.FileChanges))
+		for _, fc := range it.FileChanges {
+			if fc.Path != "" {
+				paths = append(paths, fc.Path)
+			}
+		}
+		target := cmp.Or(strings.Join(paths, ", "), it.FileName, it.Title, "files")
+		return fmt.Sprintf("edit %s", truncateText(target, 70)), true
+	case domain.TurnItemFileSearch:
+		return fmt.Sprintf("search %q", truncateText(cmp.Or(it.Pattern, it.Command, it.Title), 70)), true
+	case domain.TurnItemWebSearch:
+		return fmt.Sprintf("web %q", truncateText(cmp.Or(it.Pattern, it.Command, it.Title), 70)), true
+	case domain.TurnItemDynamicTool:
+		return fmt.Sprintf("tool %s", truncateText(cmp.Or(it.ToolName, it.Title), 70)), true
+	default:
+		return "", false
+	}
+}
+
 func newThreadShowCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show <thread-id>",
-		Short: "Show full thread state, runs, messages, checkpoints, and pending requests",
+		Short: "Show full thread state, runs, tools, plans, usage, messages, checkpoints, and pending requests",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				proj, err := loadProjection(ctx, a, domain.ThreadID(args[0]))
+				proj, err := resolveThreadProjection(ctx, a, args[0])
 				if err != nil {
 					return err
 				}
@@ -427,14 +674,47 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Thread:      %s\n", proj.Thread.ID)
 				fmt.Fprintf(out, "Title:       %s\n", proj.Thread.Title)
 				fmt.Fprintf(out, "Project:     %s\n", proj.Thread.ProjectID)
-				fmt.Fprintf(out, "Status:      %s\n", shell.Status)
+				fmt.Fprintf(out, "Status:      %s\n", formatThreadListStatus(shell))
 				fmt.Fprintf(out, "Provider:    %s (%s)\n", proj.Thread.ProviderInstanceID, proj.Thread.ModelSelection.Model)
 				fmt.Fprintf(out, "Modes:       runtime=%s, interaction=%s\n", proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
 				if proj.Thread.WorktreePath != "" {
 					fmt.Fprintf(out, "Worktree:    %s (branch=%s)\n", proj.Thread.WorktreePath, proj.Thread.Branch)
+				} else if proj.Thread.Branch != "" {
+					fmt.Fprintf(out, "Branch:      %s\n", proj.Thread.Branch)
 				}
 				if proj.Thread.ForkedFrom != nil {
 					fmt.Fprintf(out, "Forked From: %s (%s)\n", proj.Thread.ForkedFrom.ThreadID, proj.Thread.ForkedFrom.Type)
+				}
+
+				if usage, totalCost := threadShowContextUsage(proj); usage != nil || totalCost != nil {
+					var parts []string
+					if usage != nil {
+						if usage.UsedTokens > 0 {
+							toks := fmt.Sprintf("used=%d", usage.UsedTokens)
+							if usage.MaxTokens != nil && *usage.MaxTokens > 0 {
+								toks += fmt.Sprintf("/%d", *usage.MaxTokens)
+							}
+							parts = append(parts, toks)
+						}
+						if usage.InputTokens > 0 {
+							parts = append(parts, fmt.Sprintf("in=%d", usage.InputTokens))
+						}
+						if usage.CachedInputTokens > 0 {
+							parts = append(parts, fmt.Sprintf("cached=%d", usage.CachedInputTokens))
+						}
+						if usage.OutputTokens > 0 {
+							parts = append(parts, fmt.Sprintf("out=%d", usage.OutputTokens))
+						}
+						if usage.ReasoningOutputTokens > 0 {
+							parts = append(parts, fmt.Sprintf("reasoning=%d", usage.ReasoningOutputTokens))
+						}
+					}
+					if totalCost != nil {
+						parts = append(parts, fmt.Sprintf("cost=$%.4f", *totalCost))
+					}
+					if len(parts) > 0 {
+						fmt.Fprintf(out, "Usage:       %s\n", strings.Join(parts, ", "))
+					}
 				}
 
 				if len(proj.Runs) > 0 {
@@ -445,6 +725,47 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 							cp = fmt.Sprintf(" checkpoint=%s", *r.CheckpointID)
 						}
 						fmt.Fprintf(out, "  #%d %s [%s]%s\n", r.Ordinal, r.ID, r.Status, cp)
+						if class, detail := runErrorFailure(proj, r); detail != "" {
+							if class != "" {
+								fmt.Fprintf(out, "    failure [%s]: %s\n", class, detail)
+							} else {
+								fmt.Fprintf(out, "    failure: %s\n", detail)
+							}
+						}
+					}
+				}
+
+				var toolLines []string
+				for _, it := range proj.TurnItems {
+					if summary, ok := summarizeToolItem(it); ok {
+						line := fmt.Sprintf("  [%s] %s", it.Status, summary)
+						if it.Failure != nil && it.Failure.Message != "" {
+							line += fmt.Sprintf(" (error: %s)", truncateText(it.Failure.Message, 80))
+						}
+						toolLines = append(toolLines, line)
+					}
+				}
+				if len(toolLines) > 0 {
+					fmt.Fprintf(out, "\nTools (%d):\n", len(toolLines))
+					for _, line := range toolLines {
+						fmt.Fprintln(out, line)
+					}
+				}
+
+				if len(proj.Plans) > 0 {
+					fmt.Fprintf(out, "\nPlans (%d):\n", len(proj.Plans))
+					for _, plan := range proj.Plans {
+						fmt.Fprintf(out, "  %s [%s/%s]", plan.ID, plan.Kind, plan.Status)
+						if plan.Explanation != "" {
+							fmt.Fprintf(out, " %s", truncateText(plan.Explanation, 80))
+						}
+						fmt.Fprintln(out)
+						for _, step := range plan.Steps {
+							fmt.Fprintf(out, "    - [%s] %s\n", cmp.Or(step.Status, "pending"), truncateText(step.Text, 80))
+						}
+						if len(plan.Steps) == 0 && strings.TrimSpace(plan.Markdown) != "" {
+							fmt.Fprintf(out, "    %s\n", truncateText(plan.Markdown, 100))
+						}
 					}
 				}
 
@@ -490,6 +811,160 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 	}
 }
 
+func newThreadRenameCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "rename <thread-id> <title>",
+		Short: "Rename a thread",
+		Args:  cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			title := strings.TrimSpace(strings.Join(args[1:], " "))
+			if title == "" {
+				return fmt.Errorf("title must not be empty")
+			}
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				proj, err := a.RenameThread(ctx, orchestrator.RenameThreadInput{
+					CommandID: domain.NewCommandID(),
+					ThreadID:  tid,
+					Title:     title,
+				})
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"threadId":   tid,
+					"title":      proj.Thread.Title,
+					"thread":     proj.Thread,
+					"projection": proj,
+				}, "Renamed thread %s to %q\n", tid, proj.Thread.Title)
+			})
+		},
+	}
+}
+
+func newThreadArchiveCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "archive <thread-id>",
+		Short: "Archive a thread",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				receipt, err := a.Engine().ArchiveThread(ctx, domain.ThreadArchiveCommand{
+					BaseCommand: newBaseCommand(tid, domain.CmdThreadArchive),
+				})
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"archived": true,
+					"threadId": tid,
+					"receipt":  receipt,
+				}, "Archived thread %s\n", tid)
+			})
+		},
+	}
+}
+
+func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "unarchive <thread-id>",
+		Short: "Unarchive a thread",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				receipt, err := a.Engine().UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{
+					BaseCommand: newBaseCommand(tid, domain.CmdThreadUnarchive),
+				})
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"archived": false,
+					"threadId": tid,
+					"receipt":  receipt,
+				}, "Unarchived thread %s\n", tid)
+			})
+		},
+	}
+}
+
+func newThreadModeCmd(st *rootState) *cobra.Command {
+	var (
+		runtimeFlag     string
+		interactionFlag string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "mode <thread-id>",
+		Short: "Update a thread's runtime permission mode and/or interaction mode",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			runtimeMode := domain.RuntimeMode(strings.TrimSpace(runtimeFlag))
+			interactionMode := domain.InteractionMode(strings.TrimSpace(interactionFlag))
+			if runtimeMode == "" && interactionMode == "" {
+				return fmt.Errorf("provide --mode and/or --interaction")
+			}
+			if runtimeMode != "" && !domain.ValidRuntimeMode(runtimeMode) {
+				return fmt.Errorf("invalid runtime mode %q", runtimeMode)
+			}
+			if interactionMode != "" && !domain.ValidInteractionMode(interactionMode) {
+				return fmt.Errorf("invalid interaction mode %q", interactionMode)
+			}
+			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				if runtimeMode != "" {
+					if _, err := a.Submit(ctx, domain.ThreadRuntimeModeSetCommand{
+						BaseCommand: newBaseCommand(tid, domain.CmdThreadRuntimeModeSet),
+						RuntimeMode: runtimeMode,
+					}); err != nil {
+						return err
+					}
+				}
+				if interactionMode != "" {
+					if _, err := a.Submit(ctx, domain.ThreadInteractionModeSetCommand{
+						BaseCommand:     newBaseCommand(tid, domain.CmdThreadInteractionModeSet),
+						InteractionMode: interactionMode,
+					}); err != nil {
+						return err
+					}
+				}
+				if err := a.Drain(ctx); err != nil {
+					return err
+				}
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"threadId":        tid,
+					"runtimeMode":     proj.Thread.RuntimeMode,
+					"interactionMode": proj.Thread.InteractionMode,
+					"thread":          proj.Thread,
+				}, "Updated thread %s modes (runtime=%s, interaction=%s)\n",
+					tid, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Runtime permission mode (approval-required, auto-accept-edits, auto, full-access)")
+	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode (default, plan)")
+	return cmd
+}
+
 func newThreadForkCmd(st *rootState) *cobra.Command {
 	var (
 		runFlag        string
@@ -505,20 +980,28 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				sourceID := domain.ThreadID(args[0])
+				srcProj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				sourceID := srcProj.Thread.ID
 				sourcePoint := domain.ThreadForkSourcePoint{Type: "latest_stable"}
 				if r := strings.TrimSpace(runFlag); r != "" {
-					sourcePoint = domain.ThreadForkSourcePoint{Type: "run", RunID: domain.RunID(r)}
+					runID, err := resolveRunID(srcProj, r)
+					if err != nil {
+						return err
+					}
+					sourcePoint = domain.ThreadForkSourcePoint{Type: "run", RunID: runID}
 				} else if c := strings.TrimSpace(checkpointFlag); c != "" {
-					sourcePoint = domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: domain.CheckpointID(c)}
+					cp, err := resolveCheckpoint(srcProj.Checkpoints, c)
+					if err != nil {
+						return err
+					}
+					sourcePoint = domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: cp.ID}
 				}
 
 				var modelSel *domain.ModelSelection
 				if strings.TrimSpace(providerFlag) != "" || strings.TrimSpace(modelFlag) != "" {
-					srcProj, err := loadProjection(ctx, a, sourceID)
-					if err != nil {
-						return err
-					}
 					instID := cmp.Or(domain.ProviderInstanceID(strings.TrimSpace(providerFlag)), srcProj.Thread.ProviderInstanceID)
 					resolved, err := a.ResolveModelSelection(nil, instID, modelFlag)
 					if err != nil {
@@ -571,10 +1054,17 @@ func newThreadMergeBackCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				forkID := domain.ThreadID(args[0])
+				forkProj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				forkID := forkProj.Thread.ID
 				command := domain.ThreadMergeBackCommand{BaseCommand: newBaseCommand(forkID, domain.CmdThreadMergeBack)}
 				if runFlag != "" {
-					runID := domain.RunID(runFlag)
+					runID, err := resolveRunID(forkProj, runFlag)
+					if err != nil {
+						return err
+					}
 					command.SourceRunID = &runID
 				}
 				res, err := a.Engine().MergeBackThread(ctx, command)
@@ -610,7 +1100,10 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("--provider is required")
 			}
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
 				modelSel, err := a.ResolveModelSelection(nil, domain.ProviderInstanceID(strings.TrimSpace(providerFlag)), modelFlag)
 				if err != nil {
 					return err
@@ -650,11 +1143,11 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
-				proj, err := loadProjection(ctx, a, tid)
+				proj, err := resolveThreadProjection(ctx, a, args[0])
 				if err != nil {
 					return err
 				}
+				tid := proj.Thread.ID
 
 				shell := domain.BuildThreadShell(proj)
 				action := "stopped"
@@ -701,10 +1194,12 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
-				reqID := domain.RuntimeRequestID(args[1])
-
-				proj, err := loadProjection(ctx, a, tid)
+				proj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				tid := proj.Thread.ID
+				reqID, err := resolveRuntimeRequestID(proj, args[1])
 				if err != nil {
 					return err
 				}
@@ -776,8 +1271,15 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 			}
 
 			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
-				reqID := domain.RuntimeRequestID(args[1])
+				proj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				tid := proj.Thread.ID
+				reqID, err := resolveRuntimeRequestID(proj, args[1])
+				if err != nil {
+					return err
+				}
 
 				receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
 					BaseCommand: newBaseCommand(tid, domain.CmdRuntimeRequestRespond),
@@ -812,7 +1314,10 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
 				if force {
 					_, _ = a.Engine().StopThread(ctx, domain.ThreadStopCommand{
 						BaseCommand:        newBaseCommand(tid, domain.CmdThreadStop),

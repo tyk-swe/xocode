@@ -11,10 +11,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
-	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -30,16 +30,26 @@ type TUIRequest struct {
 
 type TUIRunner func(ctx context.Context, req TUIRequest) error
 
+type InteractiveCheck func(stdin io.Reader, stdout io.Writer) bool
+
 type cliConfig struct {
-	appOpts   []app.Option
-	stdout    io.Writer
-	stderr    io.Writer
-	tuiRunner TUIRunner
+	appOpts          []app.Option
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	tuiRunner        TUIRunner
+	interactiveCheck InteractiveCheck
 }
 
 func WithAppOptions(opts ...app.Option) Option {
 	return func(c *cliConfig) {
 		c.appOpts = append(c.appOpts, opts...)
+	}
+}
+
+func WithStdin(stdin io.Reader) Option {
+	return func(c *cliConfig) {
+		c.stdin = stdin
 	}
 }
 
@@ -54,6 +64,25 @@ func WithTUIRunner(fn TUIRunner) Option {
 	return func(c *cliConfig) {
 		c.tuiRunner = fn
 	}
+}
+
+func WithInteractiveCheck(fn InteractiveCheck) Option {
+	return func(c *cliConfig) {
+		c.interactiveCheck = fn
+	}
+}
+
+func IsInteractiveTTY(stdin io.Reader, stdout io.Writer) bool {
+	return isTerminalFile(stdin) && isTerminalFile(stdout)
+}
+
+func isTerminalFile(v any) bool {
+	f, ok := v.(uv.File)
+	if !ok || f == nil {
+		return false
+	}
+	_, _, err := uv.NewConsole(f, f, nil).GetSize()
+	return err == nil
 }
 
 type rootState struct {
@@ -217,8 +246,36 @@ func valueOrDash(s string) string {
 	return s
 }
 
+func (s *rootState) isInteractiveTTY() bool {
+	if s.cfg.interactiveCheck != nil {
+		return s.cfg.interactiveCheck(s.cfg.stdin, s.cfg.stdout)
+	}
+	_, inFile := s.cfg.stdin.(*os.File)
+	_, outFile := s.cfg.stdout.(*os.File)
+	if inFile && outFile {
+		return IsInteractiveTTY(s.cfg.stdin, s.cfg.stdout)
+	}
+	return true
+}
+
+func looksLikePath(arg string) bool {
+	if arg == "." || arg == ".." || strings.HasPrefix(arg, "~") || filepath.IsAbs(arg) {
+		return true
+	}
+	return strings.ContainsAny(arg, `/\`)
+}
+
+func unknownCommandError(cmd *cobra.Command, arg string) error {
+	if suggestions := cmd.SuggestionsFor(arg); len(suggestions) > 0 {
+		return fmt.Errorf("unknown command %q for %q\n\nDid you mean this?\n\t%s\n\nRun '%s --help' for usage",
+			arg, cmd.CommandPath(), strings.Join(suggestions, "\n\t"), cmd.CommandPath())
+	}
+	return fmt.Errorf("unknown command %q for %q (run '%s --help' for usage)", arg, cmd.CommandPath(), cmd.CommandPath())
+}
+
 func NewRootCommand(opts ...Option) *cobra.Command {
 	cfg := cliConfig{
+		stdin:  os.Stdin,
 		stdout: os.Stdout,
 		stderr: os.Stderr,
 	}
@@ -236,12 +293,23 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 		Long: `xocode is an embedded Orchestrator V2 coding-agent CLI and TUI supporting
 Claude Code, Codex, and custom ACP agents with hidden-ref Git checkpoints,
 worktrees, approvals, steering, forking, subagents, and durable workflows.`,
-		Args:          cobra.MaximumNArgs(1),
-		SilenceUsage:  true,
-		SilenceErrors: true,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) >= 1 {
+				if _, err := os.Stat(args[0]); err != nil && !looksLikePath(args[0]) {
+					return unknownCommandError(cmd, args[0])
+				}
+			}
+			return cobra.MaximumNArgs(1)(cmd, args)
+		},
+		SilenceUsage:               true,
+		SilenceErrors:              true,
+		SuggestionsMinimumDistance: 2,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if st.cfg.tuiRunner == nil {
 				return fmt.Errorf("interactive TUI runner is not configured")
+			}
+			if !st.isInteractiveTTY() {
+				return fmt.Errorf("interactive TUI requires a terminal (run `xocode --help` for CLI commands or `xocode thread start` to run non-interactively)")
 			}
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
 				req := TUIRequest{App: a, Version: currentBuildInfo().Version}
@@ -249,11 +317,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				if len(args) == 1 {
 					targetPath = args[0]
 				} else if cwd, err := os.Getwd(); err == nil {
-					if isRepo, _ := checkpoint.IsGitRepo(ctx, cwd); isRepo {
-						targetPath = cwd
-					} else if existing, ok, _ := a.Store().Projects().FindActiveByWorkspaceRoot(ctx, filepath.Clean(cwd)); ok {
-						req.InitialProject = existing.ID
-					}
+					targetPath = cwd
 				}
 				if targetPath != "" {
 					proj, _, err := a.EnsureProject(ctx, targetPath)
@@ -267,6 +331,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		},
 	}
 
+	root.SetIn(cfg.stdin)
 	root.SetOut(cfg.stdout)
 	root.SetErr(cfg.stderr)
 

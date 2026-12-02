@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -47,6 +48,9 @@ func newProviderCmd(st *rootState) *cobra.Command {
 		newProviderStatusCmd(st),
 		newProviderModelsCmd(st),
 		newProviderAddACPCmd(st),
+		newProviderRemoveCmd(st),
+		newProviderSetEnabledCmd(st, true),
+		newProviderSetEnabledCmd(st, false),
 	)
 	return cmd
 }
@@ -386,6 +390,99 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&workdirFlag, "workdir", "", "Optional default working directory")
 	_ = cmd.MarkFlagRequired("command")
 	return cmd
+}
+
+func newProviderRemoveCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:     "remove <id>",
+		Aliases: []string{"rm", "delete"},
+		Short:   "Remove a custom provider instance from config.toml",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
+			if id == "" {
+				return fmt.Errorf("provider id must not be empty")
+			}
+			homeDir, err := st.effectiveHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg, err := config.LoadFromDir(homeDir)
+			if err != nil {
+				return err
+			}
+			if _, ok := cfg.Providers[id]; !ok {
+				return fmt.Errorf("provider %q is not configured", id)
+			}
+			if _, isBuiltIn := config.DefaultConfig(homeDir).Providers[id]; isBuiltIn {
+				return fmt.Errorf("cannot remove built-in provider %q (use `xocode provider disable %s` instead)", id, id)
+			}
+			delete(cfg.Providers, id)
+			if cfg.Defaults.Provider == id {
+				cfg.Defaults.Provider = ""
+				cfg.Defaults.Model = ""
+				for _, candidate := range slices.Sorted(maps.Keys(cfg.Providers)) {
+					if cfg.Providers[candidate].IsEnabled() {
+						cfg.Defaults.Provider = candidate
+						cfg.Defaults.Model = cfg.Providers[candidate].DefaultModel
+						break
+					}
+				}
+			}
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+			path := config.ConfigPath(cfg.HomeDir)
+			return st.writeResult(cmd, map[string]any{
+				"removed":    true,
+				"id":         id,
+				"configPath": path,
+			}, "Removed provider %q from %s\n", id, path)
+		},
+	}
+}
+
+func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
+	use, short, verb := "disable <id>", "Disable a configured provider in config.toml", "Disabled"
+	if enable {
+		use, short, verb = "enable <id>", "Enable a configured provider in config.toml", "Enabled"
+	}
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
+			if id == "" {
+				return fmt.Errorf("provider id must not be empty")
+			}
+			homeDir, err := st.effectiveHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg, err := config.LoadFromDir(homeDir)
+			if err != nil {
+				return err
+			}
+			p, ok := cfg.Providers[id]
+			if !ok {
+				return fmt.Errorf("provider %q is not configured", id)
+			}
+			enabled := enable
+			p.Enabled = &enabled
+			cfg.Providers[id] = p
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+			path := config.ConfigPath(cfg.HomeDir)
+			return st.writeResult(cmd, map[string]any{
+				"id":         id,
+				"enabled":    enable,
+				"configPath": path,
+				"provider":   p,
+			}, "%s provider %q in %s\n", verb, id, path)
+		},
+	}
 }
 
 func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {

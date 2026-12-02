@@ -2,9 +2,12 @@ package cli
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -25,9 +28,13 @@ type configShowOutput struct {
 func newConfigCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "config",
-		Short: "Inspect effective xocode configuration",
+		Short: "Inspect and update xocode configuration",
 	}
-	cmd.AddCommand(newConfigShowCmd(st))
+	cmd.AddCommand(
+		newConfigShowCmd(st),
+		newConfigInitCmd(st),
+		newConfigSetCmd(st),
+	)
 	return cmd
 }
 
@@ -92,4 +99,193 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			return tw.Flush()
 		},
 	}
+}
+
+func newConfigInitCmd(st *rootState) *cobra.Command {
+	var forceFlag bool
+
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Write a default config.toml in the xocode home directory",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			homeDir, err := st.effectiveHomeDir()
+			if err != nil {
+				return err
+			}
+			path := config.ConfigPath(homeDir)
+			if !forceFlag {
+				if _, err := os.Stat(path); err == nil {
+					return fmt.Errorf("config file %s already exists (use --force to overwrite)", path)
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			cfg := config.DefaultConfig(homeDir)
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+			return st.writeResult(cmd, map[string]any{
+				"configPath": path,
+				"defaults":   cfg.Defaults,
+				"providers":  cfg.Providers,
+			}, "Initialized config at %s\n", path)
+		},
+	}
+
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite an existing config.toml")
+	return cmd
+}
+
+func newConfigSetCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "set <key> <value>",
+		Short: "Set a configuration value in config.toml",
+		Long: `Set a configuration key in config.toml. Supported keys:
+  defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
+  defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
+  defaults.use_worktree, defaults.auto_checkpoint, db_path,
+  providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
+  providers.<id>.enabled, providers.<id>.workdir`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			homeDir, err := st.effectiveHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg, err := config.LoadFromDir(homeDir)
+			if err != nil {
+				return err
+			}
+			key, value := strings.TrimSpace(args[0]), strings.TrimSpace(args[1])
+			if err := applyConfigSet(&cfg, key, value); err != nil {
+				return err
+			}
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+			path := config.ConfigPath(cfg.HomeDir)
+			return st.writeResult(cmd, map[string]any{
+				"key":        key,
+				"value":      value,
+				"configPath": path,
+				"defaults":   cfg.Defaults,
+			}, "Set %s = %s in %s\n", key, value, path)
+		},
+	}
+}
+
+func applyConfigSet(cfg *config.Config, key, value string) error {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	switch normalized {
+	case "defaults.provider", "provider":
+		id := domain.ProviderInstanceID(value)
+		target, ok := cfg.Providers[id]
+		if !ok {
+			return fmt.Errorf("provider %q is not configured", value)
+		}
+		if cfg.Defaults.Provider != id {
+			cfg.Defaults.Provider = id
+			cfg.Defaults.Model = target.DefaultModel
+		}
+		return nil
+	case "defaults.model", "model":
+		cfg.Defaults.Model = value
+		return nil
+	case "defaults.effort", "effort":
+		if value == "" || strings.EqualFold(value, "default") {
+			cfg.Defaults.Effort = ""
+			return nil
+		}
+		effort, err := domain.NormalizeEffort(value)
+		if err != nil {
+			return err
+		}
+		cfg.Defaults.Effort = effort
+		return nil
+	case "defaults.fast_mode", "fast_mode":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Defaults.FastMode = v
+		return nil
+	case "defaults.follow_up_behavior", "follow_up_behavior":
+		if !config.ValidFollowUpBehavior(value) {
+			return fmt.Errorf("invalid follow_up_behavior %q (expected steer or queue)", value)
+		}
+		cfg.Defaults.FollowUpBehavior = value
+		return nil
+	case "defaults.runtime_mode", "runtime_mode":
+		mode := domain.RuntimeMode(value)
+		if !domain.ValidRuntimeMode(mode) {
+			return fmt.Errorf("invalid runtime_mode %q", value)
+		}
+		cfg.Defaults.RuntimeMode = mode
+		return nil
+	case "defaults.interaction_mode", "interaction_mode":
+		mode := domain.InteractionMode(value)
+		if !domain.ValidInteractionMode(mode) {
+			return fmt.Errorf("invalid interaction_mode %q", value)
+		}
+		cfg.Defaults.InteractionMode = mode
+		return nil
+	case "defaults.use_worktree", "use_worktree":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Defaults.UseWorktree = v
+		return nil
+	case "defaults.auto_checkpoint", "auto_checkpoint":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Defaults.AutoCheckpoint = &v
+		return nil
+	case "db_path":
+		if value == "" {
+			return fmt.Errorf("db_path must not be empty")
+		}
+		cfg.DBPath = value
+		return nil
+	}
+
+	if rest, ok := strings.CutPrefix(key, "providers."); ok {
+		parts := strings.SplitN(rest, ".", 2)
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
+			id := domain.ProviderInstanceID(strings.TrimSpace(parts[0]))
+			field := strings.ToLower(strings.TrimSpace(parts[1]))
+			p, exists := cfg.Providers[id]
+			if !exists {
+				return fmt.Errorf("provider %q is not configured", id)
+			}
+			switch field {
+			case "default_model":
+				p.DefaultModel = value
+			case "command":
+				if value == "" {
+					return fmt.Errorf("%s must not be empty", key)
+				}
+				p.Command = value
+			case "display_name":
+				p.DisplayName = value
+			case "enabled":
+				v, err := strconv.ParseBool(value)
+				if err != nil {
+					return fmt.Errorf("invalid boolean for %s: %q", key, value)
+				}
+				p.Enabled = &v
+			case "workdir":
+				p.Workdir = value
+			default:
+				return fmt.Errorf("unsupported provider config field %q (expected default_model, command, display_name, enabled, or workdir)", field)
+			}
+			cfg.Providers[id] = p
+			return nil
+		}
+	}
+
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, db_path, providers.<id>.<field>)", key)
 }

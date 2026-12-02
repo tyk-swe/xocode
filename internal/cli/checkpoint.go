@@ -37,13 +37,12 @@ func newCheckpointListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
-				proj, err := loadProjection(ctx, a, tid)
+				proj, err := resolveThreadProjection(ctx, a, args[0])
 				if err != nil {
 					return err
 				}
 				return writeList(st, cmd, proj.Checkpoints,
-					fmt.Sprintf("No checkpoints captured for thread %s.", tid),
+					fmt.Sprintf("No checkpoints captured for thread %s.", proj.Thread.ID),
 					"ORD\tID\tSTATUS\tCOMMIT\tFILES\tREF",
 					func(w io.Writer, cp domain.Checkpoint) {
 						files := "-"
@@ -71,28 +70,39 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
+				proj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				tid := proj.Thread.ID
 				var diffOpts []checkpoint.DiffOption
 				if statFlag {
 					diffOpts = append(diffOpts, checkpoint.WithStatOnly(true))
 				}
 
-				var (
-					res *checkpoint.DiffResult
-					err error
-				)
+				var res *checkpoint.DiffResult
 				if strings.TrimSpace(checkpointFlag) != "" {
-					proj, perr := loadProjection(ctx, a, tid)
-					if perr != nil {
-						return perr
-					}
 					cp, cerr := resolveCheckpoint(proj.Checkpoints, checkpointFlag)
 					if cerr != nil {
 						return cerr
 					}
 					res, err = a.Engine().DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
 				} else {
+					if len(proj.Checkpoints) == 0 {
+						if st.asJSON {
+							return st.writeJSON(cmd, &checkpoint.DiffResult{Files: []checkpoint.FileDiffStat{}})
+						}
+						fmt.Fprintf(cmd.OutOrStdout(), "No checkpoints captured yet for thread %s.\n", tid)
+						return nil
+					}
 					res, err = a.Engine().DiffThread(ctx, tid, diffOpts...)
+					if errors.Is(err, checkpoint.ErrCheckpointNotFound) {
+						if st.asJSON {
+							return st.writeJSON(cmd, &checkpoint.DiffResult{Files: []checkpoint.FileDiffStat{}})
+						}
+						fmt.Fprintf(cmd.OutOrStdout(), "No checkpoints captured yet for thread %s.\n", tid)
+						return nil
+					}
 				}
 				if err != nil {
 					return err
@@ -149,11 +159,11 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid := domain.ThreadID(args[0])
-				proj, err := loadProjection(ctx, a, tid)
+				proj, err := resolveThreadProjection(ctx, a, args[0])
 				if err != nil {
 					return err
 				}
+				tid := proj.Thread.ID
 				targetCP, err := resolveCheckpoint(proj.Checkpoints, args[1])
 				if err != nil {
 					return err
@@ -211,6 +221,19 @@ func resolveCheckpoint(checkpoints []domain.Checkpoint, idOrOrdinal string) (dom
 			if cp.OrdinalWithinScope == ord {
 				return cp, nil
 			}
+		}
+	}
+	ids := make([]domain.CheckpointID, len(checkpoints))
+	for i, cp := range checkpoints {
+		ids[i] = cp.ID
+	}
+	matchedID, err := matchUniquePrefix("checkpoint", q, ids, orchestrator.ErrCheckpointNotFound)
+	if err != nil {
+		return domain.Checkpoint{}, err
+	}
+	for _, cp := range checkpoints {
+		if cp.ID == matchedID {
+			return cp, nil
 		}
 	}
 	return domain.Checkpoint{}, fmt.Errorf("%w: %s", orchestrator.ErrCheckpointNotFound, idOrOrdinal)
