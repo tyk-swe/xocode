@@ -291,26 +291,6 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 	return diffTreeRefs(ctx, repoRoot, emptyTree, commitOID, "", sha, "", commitOID, cfg, defaultCommandTimeout)
 }
 
-func ListBranches(ctx context.Context, workdir string) ([]string, error) {
-	workspaceDir, err := resolveWorkingDir(ctx, workdir, defaultCommandTimeout)
-	if err != nil {
-		return nil, err
-	}
-	res, err := runGitArgs(ctx, workspaceDir, "list-branches", defaultCommandTimeout,
-		"--no-optional-locks", "for-each-ref", "--format=%(refname:short)", "--sort=-committerdate", "refs/heads",
-	)
-	if err != nil {
-		return nil, err
-	}
-	branches := []string{}
-	for line := range strings.Lines(string(res.stdout)) {
-		if name := strings.TrimSpace(line); name != "" {
-			branches = append(branches, name)
-		}
-	}
-	return branches, nil
-}
-
 func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duration) (string, error) {
 	res, err := runGitArgs(ctx, repoRoot, "detect-base-branch", timeout,
 		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",

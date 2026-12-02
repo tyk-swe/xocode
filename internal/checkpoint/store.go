@@ -55,8 +55,6 @@ type Store struct {
 	locks   map[string]*sync.Mutex
 }
 
-var DefaultStore = NewStore()
-
 func NewStore() *Store {
 	return &Store{
 		CaptureTimeout:  defaultCaptureTimeout,
@@ -457,44 +455,4 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 
 func (s *Store) DeleteThreadRefs(ctx context.Context, repoDir, threadID string) ([]string, error) {
 	return s.DeleteRefsAfter(ctx, repoDir, threadID, -1)
-}
-
-func CaptureBaseline(ctx context.Context, repoDir, threadID string, excludePaths ...string) (*Checkpoint, error) {
-	return DefaultStore.CaptureBaseline(ctx, repoDir, threadID, excludePaths...)
-}
-
-func CaptureTurn(ctx context.Context, repoDir, threadID string, ordinal int, excludePaths ...string) (*Checkpoint, error) {
-	return DefaultStore.CaptureTurn(ctx, repoDir, threadID, ordinal, excludePaths...)
-}
-
-func Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, error) {
-	return DefaultStore.Capture(ctx, opts)
-}
-
-func HasRef(ctx context.Context, repoDir, ref string) (bool, error) {
-	return DefaultStore.HasRef(ctx, repoDir, ref)
-}
-
-func ResolveRef(ctx context.Context, repoDir, ref string) (string, error) {
-	return DefaultStore.ResolveRef(ctx, repoDir, ref)
-}
-
-func ListRefs(ctx context.Context, repoDir, threadID string) ([]CheckpointRefInfo, error) {
-	return DefaultStore.ListRefs(ctx, repoDir, threadID)
-}
-
-func ListAllCheckpointRefs(ctx context.Context, repoDir string) ([]string, error) {
-	return DefaultStore.ListAllCheckpointRefs(ctx, repoDir)
-}
-
-func DeleteRef(ctx context.Context, repoDir, ref string) error {
-	return DefaultStore.DeleteRef(ctx, repoDir, ref)
-}
-
-func DeleteRefsAfter(ctx context.Context, repoDir, threadID string, keepOrdinal int) ([]string, error) {
-	return DefaultStore.DeleteRefsAfter(ctx, repoDir, threadID, keepOrdinal)
-}
-
-func DeleteThreadRefs(ctx context.Context, repoDir, threadID string) ([]string, error) {
-	return DefaultStore.DeleteThreadRefs(ctx, repoDir, threadID)
 }

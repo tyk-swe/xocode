@@ -172,10 +172,6 @@ func (s *OutboxStore) claimNextFiltered(
 	)
 }
 
-func (s *OutboxStore) NextClaimableAt(ctx context.Context) (*time.Time, error) {
-	return s.NextClaimableAtOfTypes(ctx, nil)
-}
-
 func (s *OutboxStore) NextClaimableAtOfTypes(ctx context.Context, types []domain.OutboxEffectType) (*time.Time, error) {
 	var args []any
 	typeFilter := ""

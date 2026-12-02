@@ -360,14 +360,6 @@ func (b *TUIBackend) DismissRuntimeRequest(ctx context.Context, threadID domain.
 	})
 }
 
-func (b *TUIBackend) ListCheckpoints(ctx context.Context, threadID domain.ThreadID) ([]domain.Checkpoint, error) {
-	proj, err := b.GetThread(ctx, threadID)
-	if err != nil {
-		return nil, err
-	}
-	return append([]domain.Checkpoint(nil), proj.Checkpoints...), nil
-}
-
 func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
 	return b.app.engine.DiffCheckpoint(ctx, threadID, checkpointID, false)
 }
@@ -387,27 +379,23 @@ func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackC
 }
 
 func (b *TUIBackend) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
-	return b.app.InspectWorkspaceGit(ctx, workdir)
+	return checkpoint.InspectWorkspaceGit(ctx, workdir)
 }
 
 func (b *TUIBackend) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
-	return b.app.UncommittedDiff(ctx, workdir)
+	return checkpoint.UncommittedDiff(ctx, workdir)
 }
 
 func (b *TUIBackend) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
-	return b.app.BranchDiff(ctx, workdir, baseRef)
+	return checkpoint.BranchDiff(ctx, workdir, baseRef)
 }
 
 func (b *TUIBackend) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
-	return b.app.RecentCommits(ctx, workdir, limit)
+	return checkpoint.RecentCommits(ctx, workdir, limit)
 }
 
 func (b *TUIBackend) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
-	return b.app.CommitDiff(ctx, workdir, sha)
-}
-
-func (b *TUIBackend) ListBranches(ctx context.Context, workdir string) ([]string, error) {
-	return b.app.ListBranches(ctx, workdir)
+	return checkpoint.CommitDiff(ctx, workdir, sha)
 }
 
 func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) {

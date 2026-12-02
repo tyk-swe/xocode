@@ -549,6 +549,7 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "gitrepo")
 	initTestGitRepo(t, repoDir)
+	baseBranch := runGit(t, repoDir, "branch", "--show-current")
 	runGit(t, repoDir, "checkout", "-b", "feat/work")
 	if err := os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("committed feature\n"), 0o644); err != nil {
 		t.Fatalf("write feature.txt: %v", err)
@@ -596,11 +597,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("UncommittedDiff: files=%d err=%v", len(uncommitted.Files), err)
 	}
 
-	branches, err := backend.ListBranches(ctx, repoDir)
-	if err != nil || len(branches) < 2 {
-		t.Fatalf("ListBranches: branches=%v err=%v", branches, err)
-	}
-
 	commits, err := backend.RecentCommits(ctx, repoDir, 5)
 	if err != nil || len(commits) < 2 {
 		t.Fatalf("RecentCommits: len=%d err=%v", len(commits), err)
@@ -611,13 +607,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("CommitDiff: files=%d err=%v", len(commitDiff.Files), err)
 	}
 
-	baseBranch := ""
-	for _, b := range branches {
-		if b != "feat/work" {
-			baseBranch = b
-			break
-		}
-	}
 	branchDiff, err := backend.BranchDiff(ctx, repoDir, baseBranch)
 	if err != nil || len(branchDiff.Files) == 0 {
 		t.Fatalf("BranchDiff(base=%q): files=%d err=%v", baseBranch, len(branchDiff.Files), err)

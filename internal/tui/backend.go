@@ -145,7 +145,6 @@ type Backend interface {
 	RespondRuntimeRequest(ctx context.Context, input RespondRuntimeRequestInput) error
 	DismissRuntimeRequest(ctx context.Context, threadID domain.ThreadID, requestID domain.RuntimeRequestID) error
 
-	ListCheckpoints(ctx context.Context, threadID domain.ThreadID) ([]domain.Checkpoint, error)
 	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error)
 	DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error)
 	RollbackCheckpoint(ctx context.Context, input RollbackCheckpointInput) error
@@ -154,7 +153,6 @@ type Backend interface {
 	BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error)
 	RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error)
 	CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error)
-	ListBranches(ctx context.Context, workdir string) ([]string, error)
 
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult

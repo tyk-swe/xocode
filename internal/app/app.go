@@ -39,7 +39,6 @@ type openConfig struct {
 	disableCheckpoints bool
 	workerCount        int
 	workerPollInterval time.Duration
-	clock              func() time.Time
 	sharedRead         bool
 	relayClaimTimeout  time.Duration
 }
@@ -75,10 +74,6 @@ func WithWorkerCount(n int) Option {
 
 func WithWorkerPollInterval(d time.Duration) Option {
 	return func(c *openConfig) { c.workerPollInterval = d }
-}
-
-func WithClock(clock func() time.Time) Option {
-	return func(c *openConfig) { c.clock = clock }
 }
 
 func WithRelayClaimTimeout(d time.Duration) Option {
@@ -211,7 +206,6 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		WorkerCount:        oc.workerCount,
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
-		Clock:              oc.clock,
 		Attachments:        a.attachments,
 		Tools:              a.tools,
 	})
@@ -219,11 +213,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	var wfOpts []workflow.RunnerOption
-	if oc.clock != nil {
-		wfOpts = append(wfOpts, workflow.WithClock(oc.clock))
-	}
-	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg), wfOpts...)
+	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
 
 	a.lock, a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, oc.sharedRead, a.serveTools)
 	if err != nil {
@@ -584,30 +574,6 @@ func (a *App) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID
 		BeforeRunID: before,
 	})
 	return a.loadAfter(ctx, threadID, err)
-}
-
-func (a *App) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
-	return checkpoint.InspectWorkspaceGit(ctx, workdir)
-}
-
-func (a *App) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
-	return checkpoint.UncommittedDiff(ctx, workdir)
-}
-
-func (a *App) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
-	return checkpoint.BranchDiff(ctx, workdir, baseRef)
-}
-
-func (a *App) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
-	return checkpoint.RecentCommits(ctx, workdir, limit)
-}
-
-func (a *App) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
-	return checkpoint.CommitDiff(ctx, workdir, sha)
-}
-
-func (a *App) ListBranches(ctx context.Context, workdir string) ([]string, error) {
-	return checkpoint.ListBranches(ctx, workdir)
 }
 
 func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {

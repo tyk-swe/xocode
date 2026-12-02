@@ -836,16 +836,6 @@ func (f *fakeBackend) DismissRuntimeRequest(_ context.Context, threadID domain.T
 	return nil
 }
 
-func (f *fakeBackend) ListCheckpoints(_ context.Context, threadID domain.ThreadID) ([]domain.Checkpoint, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return nil, errors.New("thread not found")
-	}
-	return append([]domain.Checkpoint(nil), p.Checkpoints...), nil
-}
-
 func (f *fakeBackend) DiffCheckpoint(_ context.Context, _ domain.ThreadID, cpID domain.CheckpointID) (*checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1071,10 +1061,6 @@ func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string) (checkpoint.D
 		return d, nil
 	}
 	return checkpoint.DiffResult{ToRef: sha}, nil
-}
-
-func (f *fakeBackend) ListBranches(_ context.Context, _ string) ([]string, error) {
-	return []string{"main"}, nil
 }
 
 func (f *fakeBackend) ListWorkflows(_ context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error) {

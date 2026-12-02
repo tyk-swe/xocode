@@ -1114,14 +1114,6 @@ func TestWorkspaceGitInspectAndFourModeDiffs(t *testing.T) {
 	runTestGit(t, repo, "commit", "-m", "feat: update readme")
 	featCommit2 := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
 
-	branches, err := ListBranches(ctx, repo)
-	if err != nil {
-		t.Fatalf("ListBranches: %v", err)
-	}
-	if len(branches) != 2 || branches[0] != "feat/ux" {
-		t.Fatalf("unexpected branches: %+v", branches)
-	}
-
 	commits, err := RecentCommits(ctx, repo, 3)
 	if err != nil {
 		t.Fatalf("RecentCommits: %v", err)

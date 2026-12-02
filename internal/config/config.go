@@ -144,14 +144,6 @@ func DefaultConfig(homeDir string) Config {
 	}
 }
 
-func Load() (Config, error) {
-	homeDir, err := ResolveHomeDir()
-	if err != nil {
-		return Config{}, err
-	}
-	return LoadFromDir(homeDir)
-}
-
 func LoadFromDir(homeDir string) (Config, error) {
 	cfg := DefaultConfig(homeDir)
 	path := ConfigPath(homeDir)

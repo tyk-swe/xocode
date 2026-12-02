@@ -145,7 +145,3 @@ func hasRemovingLine(stdout string) bool {
 	}
 	return false
 }
-
-func RestoreRef(ctx context.Context, repoDir, targetRef string, opts ...RestoreOption) error {
-	return DefaultStore.RestoreRef(ctx, repoDir, targetRef, opts...)
-}
