@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -58,14 +60,9 @@ func (r *Registry) MustGet(instanceID domain.ProviderInstanceID) (ProviderAdapte
 func (r *Registry) List() []ProviderAdapter {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]ProviderAdapter, 0, len(r.adapters))
-	for _, a := range r.adapters {
-		out = append(out, a)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].InstanceID() < out[j].InstanceID()
+	return slices.SortedFunc(maps.Values(r.adapters), func(a, b ProviderAdapter) int {
+		return cmp.Compare(a.InstanceID(), b.InstanceID())
 	})
-	return out
 }
 
 func (r *Registry) Capabilities(instanceID domain.ProviderInstanceID) (domain.ProviderCapabilities, error) {

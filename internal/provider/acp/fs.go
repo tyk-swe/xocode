@@ -7,13 +7,10 @@ import (
 	"strings"
 )
 
-// ClientFS provides workspace-contained client filesystem handlers for ACP
-// `fs/read_text_file` and `fs/write_text_file` requests when explicitly enabled.
 type ClientFS struct {
 	RootDir string
 }
 
-// ReadTextFile implements `fs/read_text_file` with strict workspace path containment.
 func (f *ClientFS) ReadTextFile(req ReadTextFileRequest) (*ReadTextFileResponse, *RPCError) {
 	resolved, rpcErr := f.resolveContainedPath(req.Path)
 	if rpcErr != nil {
@@ -33,7 +30,6 @@ func (f *ClientFS) ReadTextFile(req ReadTextFileRequest) (*ReadTextFileResponse,
 	return &ReadTextFileResponse{Content: content}, nil
 }
 
-// WriteTextFile implements `fs/write_text_file` with strict workspace path containment.
 func (f *ClientFS) WriteTextFile(req WriteTextFileRequest) (*WriteTextFileResponse, *RPCError) {
 	resolved, rpcErr := f.resolveContainedPath(req.Path)
 	if rpcErr != nil {

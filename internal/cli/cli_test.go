@@ -132,12 +132,10 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 	repoDir := filepath.Join(t.TempDir(), "myrepo")
 	initCLITestRepo(t, repoDir)
 
-	// Configure two mock adapters: primary "mock" and secondary "mock2" (for cross-provider handoff test).
 	mock1 := mock.New(mock.WithInstanceID("mock"))
 	mock2 := mock.New(mock.WithInstanceID("mock2"), mock.WithDriver(domain.DriverACP))
 	adapters := []provider.ProviderAdapter{mock1, mock2}
 
-	// 1. version --json
 	out, _, err := runCLI(t, homeDir, adapters, "version", "--json")
 	if err != nil {
 		t.Fatalf("version: %v", err)
@@ -147,7 +145,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected version JSON: %s (err=%v)", out, err)
 	}
 
-	// 2. project add & list
 	out, _, err = runCLI(t, homeDir, adapters, "project", "add", repoDir, "--json")
 	if err != nil {
 		t.Fatalf("project add: %v", err)
@@ -169,7 +166,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected 1 project, got %s (err=%v)", out, err)
 	}
 
-	// 3. thread start --wait --json (captures baseline 0 + turn 1 checkpoints)
 	mock1.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"First turn done."},
 		DelayPerStep: 5 * time.Millisecond,
@@ -201,7 +197,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected baseline + turn 1 checkpoints, got %d", len(startResp.Projection.Checkpoints))
 	}
 
-	// 4. Mutate repo file before turn 2, then thread send --wait --json (captures checkpoint 2 with diff).
 	if err := os.WriteFile(filepath.Join(repoDir, "app.txt"), []byte("version 2\nadded line\n"), 0o644); err != nil {
 		t.Fatalf("write app.txt: %v", err)
 	}
@@ -223,7 +218,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected thread send output: %s (err=%v)", out, err)
 	}
 
-	// 5. checkpoint list, diff (--stat and full), and rollback to checkpoint 1
 	out, _, err = runCLI(t, homeDir, adapters, "checkpoint", "list", tid, "--json")
 	if err != nil {
 		t.Fatalf("checkpoint list: %v", err)
@@ -253,7 +247,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected app.txt restored to 'version 0\\n', got %q", string(restoredBytes))
 	}
 
-	// 6. thread fork & switch-provider
 	out, _, err = runCLI(t, homeDir, adapters, "thread", "fork", tid, "--title", "Forked CLI Thread", "--json")
 	if err != nil {
 		t.Fatalf("thread fork: %v", err)
@@ -274,7 +267,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected portable_context strategy on cross-driver switch, got:\n%s", out)
 	}
 
-	// 7. thread list, show, stop, delete
 	out, _, err = runCLI(t, homeDir, adapters, "thread", "list", "--project", repoDir, "--json")
 	if err != nil {
 		t.Fatalf("thread list: %v", err)
@@ -294,7 +286,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("thread delete: %v", err)
 	}
 
-	// 8. workflow defs, run (with real OrchestratorAgentRunner agent step!), asks, answer --resume, show, list, cancel
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
 	if err := os.MkdirAll(wfDir, 0o755); err != nil {
 		t.Fatalf("mkdir workflows dir: %v", err)
@@ -389,7 +380,6 @@ steps:
 		t.Fatalf("workflow list: %v", err)
 	}
 
-	// 9. provider list, status, add-acp
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "custom-acp", "--command", "echo", "--arg", "--stdio", "--json")
 	if err != nil {
 		t.Fatalf("provider add-acp: %v", err)
@@ -409,7 +399,6 @@ steps:
 		t.Fatalf("expected claude in provider status, got:\n%s", out)
 	}
 
-	// 10. doctor --fix --json
 	out, _, err = runCLI(t, homeDir, adapters, "doctor", "--fix", "--json")
 	if err != nil {
 		t.Fatalf("doctor --fix: %v", err)
@@ -474,7 +463,6 @@ func TestCLIHumanOutputWorkflowCancelAndProjectRemove(t *testing.T) {
 		t.Fatalf("doctor human: out=%q err=%v", out, err)
 	}
 
-	// Workflow cancel + separate answer/resume test
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
 	if err := os.MkdirAll(wfDir, 0o755); err != nil {
 		t.Fatalf("mkdir workflows dir: %v", err)
@@ -497,7 +485,6 @@ steps:
 		t.Fatalf("write yaml: %v", err)
 	}
 
-	// Run 1: cancel while paused
 	out, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
 	if err != nil {
 		t.Fatalf("workflow run 1: %v", err)
@@ -513,7 +500,6 @@ steps:
 		t.Fatalf("workflow cancel: out=%q err=%v", out, err)
 	}
 
-	// Run 2: answer without --resume, then explicit `workflow resume`
 	out, _, err = runCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
 	if err != nil {
 		t.Fatalf("workflow run 2: %v", err)
@@ -533,7 +519,6 @@ steps:
 		t.Fatalf("workflow resume: out=%q err=%v", out, err)
 	}
 
-	// Remove project
 	if out, _, err := runCLI(t, homeDir, adapters, "project", "remove", "Demo Repo"); err != nil || !strings.Contains(out, "Removed project") {
 		t.Fatalf("project remove: out=%q err=%v", out, err)
 	}
@@ -557,7 +542,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 
-	// 1. config show (--json and human)
 	out, _, err := runCLI(t, homeDir, adapters, "config", "show", "--json")
 	if err != nil {
 		t.Fatalf("config show --json: %v", err)
@@ -585,7 +569,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("config show human: out=%q err=%v", humanCfg, err)
 	}
 
-	// 2. provider add-acp with repeatable --model flags + provider list modelCount
 	out, _, err = runCLI(t, homeDir, adapters,
 		"provider", "add-acp", "acp-models",
 		"--command", "echo",
@@ -640,7 +623,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected acp-models and mock in provider list, got %+v", listed)
 	}
 
-	// 3. provider models (single provider live + all providers fallback)
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "models", "mock", "--json")
 	if err != nil {
 		t.Fatalf("provider models mock --json: %v", err)
@@ -682,7 +664,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		}
 	}
 
-	// 4. thread start --effort --fast and validation
 	if _, _, err := runCLI(t, homeDir, adapters, "thread", "start", "Bad effort", "--project", repoDir, "--provider", "mock", "--effort", "invalid-tier"); err == nil {
 		t.Fatalf("expected error for invalid --effort")
 	}
@@ -713,7 +694,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected effort=high and fastMode=true on created thread, got %+v", startResp.Thread.ModelSelection.Options)
 	}
 
-	// 5. thread send --model --effort --fast=false updates thread selection and dispatches turn
 	mockAdapter.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"Second turn with updated model"},
 		DelayPerStep: 5 * time.Millisecond,
@@ -782,7 +762,6 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	}
 	_ = a.Close(ctx)
 
-	// thread send --fast must clear competing serviceTier="default" and set fastMode=true.
 	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast on"}, DelayPerStep: 5 * time.Millisecond})
 	out, _, err = runCLI(t, homeDir, adapters,
 		"thread", "send", string(startResp.Thread.ID), "Enable fast",
@@ -805,7 +784,6 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 		t.Fatalf("expected competing serviceTier removed by --fast, got %+v", opts)
 	}
 
-	// Seed serviceTier="priority", then verify --fast=false clears it too.
 	a, err = app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
 	if err != nil {
 		t.Fatalf("app.Open 2: %v", err)

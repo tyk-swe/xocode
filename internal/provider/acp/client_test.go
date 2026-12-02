@@ -17,8 +17,6 @@ import (
 	"time"
 )
 
-// TestHelperProcess runs a deterministic fake ACP JSON-RPC 2.0 stdio agent subprocess
-// controlled by GO_WANT_ACP_HELPER=1 and ACP_HELPER_SCENARIO.
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
 		return
@@ -74,7 +72,6 @@ func TestACPClientHandshakeAndCapabilities(t *testing.T) {
 		t.Fatalf("expected promptCapabilities.image=true, got %+v", resp.AgentCapabilities.PromptCapabilities)
 	}
 
-	// ForkSession must refuse honestly when not advertised.
 	if _, err := client.ForkSession(ctx, "sess-1", t.TempDir(), nil); err == nil {
 		t.Fatalf("expected ForkSession to fail when unadvertised")
 	}
@@ -124,7 +121,6 @@ func TestACPClientLazyConfigModeAndModel(t *testing.T) {
 		t.Fatalf("expected applied=false for unoffered mode")
 	}
 
-	// Offered mode applies cleanly.
 	applied, err = client.SetMode(ctx, sess.SessionID, "plan")
 	if err != nil {
 		t.Fatalf("SetMode(plan): %v", err)
@@ -133,19 +129,16 @@ func TestACPClientLazyConfigModeAndModel(t *testing.T) {
 		t.Fatalf("expected applied=true for offered mode 'plan'")
 	}
 
-	// "Default" sentinel must NEVER be sent to provider.
 	applied, err = client.SetModel(ctx, sess.SessionID, DefaultModelSentinel)
 	if err != nil || applied {
 		t.Fatalf("SetModel(Default) must be skipped cleanly: applied=%v err=%v", applied, err)
 	}
 
-	// Unoffered model must NOT fail.
 	applied, err = client.SetModel(ctx, sess.SessionID, "unknown-model-xyz")
 	if err != nil || applied {
 		t.Fatalf("SetModel(unknown) must be skipped cleanly: applied=%v err=%v", applied, err)
 	}
 
-	// Offered model applies cleanly.
 	applied, err = client.SetModel(ctx, sess.SessionID, "model-fast")
 	if err != nil || !applied {
 		t.Fatalf("SetModel(model-fast) expected applied=true, got applied=%v err=%v", applied, err)
@@ -202,7 +195,6 @@ func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
 		t.Fatalf("NewSession: %v", err)
 	}
 
-	// LoadSession should succeed since fake agent advertises loadSession=true.
 	if _, err := client.LoadSession(ctx, sess.SessionID, t.TempDir(), nil); err != nil {
 		t.Fatalf("LoadSession: %v", err)
 	}
@@ -243,7 +235,6 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Test 1: Approve passing native optionId through unchanged.
 	var (
 		receivedOptions []PermissionOption
 		approvedMsg     strings.Builder
@@ -281,7 +272,6 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 		t.Fatalf("expected agent to echo native optionId, got %q", approvedMsg.String())
 	}
 
-	// Test 2: Decline when agent only offers allow options (must still allow decline via cancelled).
 	var declinedMsg strings.Builder
 	client2 := spawnFakeACPClient(t, "standard", ClientOptions{
 		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
@@ -332,7 +322,6 @@ func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
 		t.Fatalf("NewSession: %v", err)
 	}
 
-	// Cancel while idle must be a no-op (gated on prompt active).
 	sent, err := client.Cancel(ctx, sess.SessionID)
 	if err != nil {
 		t.Fatalf("idle Cancel returned error: %v", err)
@@ -341,7 +330,6 @@ func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
 		t.Fatalf("expected Cancel to be gated (sent=false) when no prompt is active")
 	}
 
-	// Start a slow prompt, wait for it to start, then cancel.
 	type promptOut struct {
 		resp *PromptResponse
 		err  error
@@ -387,7 +375,6 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 	if err := os.WriteFile(insideFile, []byte("line1\nline2\nline3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Symlink pointing outside workspace must be blocked!
 	symlinkPath := filepath.Join(root, "escape_link.txt")
 	if err := os.Symlink(outsideFile, symlinkPath); err != nil {
 		t.Fatal(err)
@@ -407,7 +394,6 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 		t.Fatalf("expected symlink escape to be rejected")
 	}
 
-	// Verify agent calling unadvertised fs/read_text_file and terminal/create gets -32601.
 	var reply strings.Builder
 	client := spawnFakeACPClient(t, "standard", ClientOptions{
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
@@ -512,19 +498,16 @@ func TestProbeBinaryPassive(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Nonexistent binary.
 	res := ProbeBinary(ctx, "definitely-not-a-real-acp-binary-xyz-999")
 	if res.Available {
 		t.Fatalf("expected nonexistent binary to report Available=false")
 	}
 
-	// Real executable file (current test binary) — must NOT execute it.
 	res = ProbeBinary(ctx, os.Args[0])
 	if !res.Available || res.ResolvedPath == "" {
 		t.Fatalf("expected executable path to report Available=true, got %+v", res)
 	}
 
-	// Non-executable file must report Available=false.
 	tmp := filepath.Join(t.TempDir(), "not-exec")
 	if err := os.WriteFile(tmp, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -597,8 +580,6 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 	}
 }
 
-// --- Fake ACP JSON-RPC 2.0 Agent Subprocess Implementation ---
-
 func runFakeACPAgent(scenario string) {
 	reader := bufio.NewScanner(os.Stdin)
 	reader.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -611,7 +592,6 @@ func runFakeACPAgent(scenario string) {
 		writeMu.Unlock()
 	}
 
-	// Track responses to agent->client requests.
 	var respMu sync.Mutex
 	pendingClientReqs := make(map[string]chan RPCMessage)
 	var nextAgentReqID int64 = 100
@@ -663,7 +643,6 @@ func runFakeACPAgent(scenario string) {
 			continue
 		}
 
-		// Response to an agent->client request.
 		if msg.Method == "" && len(msg.ID) > 0 {
 			key := canonicalIDKey(msg.ID)
 			respMu.Lock()
@@ -676,7 +655,6 @@ func runFakeACPAgent(scenario string) {
 			continue
 		}
 
-		// Notification from client.
 		if msg.Method == MethodSessionCancel {
 			cancelMu.Lock()
 			if cancelCh != nil {

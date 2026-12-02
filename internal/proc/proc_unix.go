@@ -1,6 +1,6 @@
 //go:build unix
 
-package checkpoint
+package proc
 
 import (
 	"os/exec"
@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func configureGitCommand(cmd *exec.Cmd) {
+func KillGroupOnCancel(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {

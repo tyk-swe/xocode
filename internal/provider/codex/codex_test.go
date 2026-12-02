@@ -20,7 +20,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-// TestHelperProcess acts as a fake `codex` CLI / `codex app-server` when GO_WANT_CODEX_HELPER=1.
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
 		return
@@ -317,7 +316,6 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID,
 					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": nowSec},
 				})
-				// Reasoning
 				sendNotif("item/started", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_r1", "type": "reasoning"},
@@ -329,7 +327,6 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_r1", "type": "reasoning", "summary": []string{"Checking files..."}},
 				})
-				// Command execution with output delta
 				sendNotif("item/started", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_cmd1", "type": "commandExecution", "command": "go test ./...", "status": "inProgress"},
@@ -357,7 +354,6 @@ func TestHelperProcess(t *testing.T) {
 					"item": map[string]any{"id": "itm_mixed1", "type": "commandExecution", "command": "cat main.go && make", "status": "completed",
 						"commandActions": append(readActions, map[string]any{"type": "unknown", "command": "make"})},
 				})
-				// File change item
 				sendNotif("item/completed", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{
@@ -367,7 +363,6 @@ func TestHelperProcess(t *testing.T) {
 						},
 					},
 				})
-				// Todo plan update
 				sendNotif("turn/plan/updated", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"explanation": "Work plan",
@@ -376,7 +371,6 @@ func TestHelperProcess(t *testing.T) {
 						{"step": "Summarize", "status": "inProgress"},
 					},
 				})
-				// Assistant message streaming
 				sendNotif("item/started", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_msg1", "type": "agentMessage", "text": ""},
@@ -391,7 +385,6 @@ func TestHelperProcess(t *testing.T) {
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"item": map[string]any{"id": "itm_msg1", "type": "agentMessage", "text": "All tests passed!"},
 				})
-				// Token usage
 				sendNotif("thread/tokenUsage/updated", map[string]any{
 					"threadId": p.ThreadID, "turnId": nativeTurnID,
 					"tokenUsage": map[string]any{
@@ -432,7 +425,6 @@ func TestHelperProcess(t *testing.T) {
 					},
 				})
 
-				// Server-initiated command approval request (string RPC ID)
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      "srv_cmd_1",
@@ -458,7 +450,6 @@ func TestHelperProcess(t *testing.T) {
 					os.Exit(1)
 				}
 
-				// Server-initiated fileChange approval request (integer RPC ID) -> declined
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      77,
@@ -483,7 +474,6 @@ func TestHelperProcess(t *testing.T) {
 					os.Exit(1)
 				}
 
-				// Server-initiated user input question
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      "srv_q_1",
@@ -1369,7 +1359,6 @@ func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
 		t.Fatalf("StartTurn: %v", err)
 	}
 
-	// Immediately interrupt before the 80ms delayed turn/started arrives!
 	if err := sess.InterruptTurn(ctx, provider.InterruptTurnInput{ProviderThread: pt}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
 	}
@@ -1434,7 +1423,6 @@ func TestResumeOnlyReportsAMissingThreadAsLost(t *testing.T) {
 }
 
 func TestSteerForkAndRollback(t *testing.T) {
-	// 1) Steer + Fork + Rollback (thread/rollback)
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("XOCODE_FAKE_PID_FILE", pidFile)
 	adapter := newFakeCodexAdapter(t, "steer")
@@ -1858,7 +1846,6 @@ func TestCuratedCatalogAndDiscoverModels(t *testing.T) {
 		t.Fatalf("expected custom model merged with IsCustom=true, got %+v", cat.Models[2])
 	}
 
-	// Verify deprecated additionalSpeedTiers mapped to serviceTier descriptor on second page model.
 	var hasServiceTier bool
 	for _, opt := range cat.Models[1].Options {
 		if opt.ID == "serviceTier" && len(opt.Choices) >= 2 {
@@ -1869,7 +1856,6 @@ func TestCuratedCatalogAndDiscoverModels(t *testing.T) {
 		t.Fatalf("expected additionalSpeedTiers fallback mapped to serviceTier: %+v", cat.Models[1].Options)
 	}
 
-	// Error and timeout fallbacks.
 	errAdapter := newFakeCodexAdapter(t, "model_list_error")
 	fb, err := errAdapter.DiscoverModels(context.Background())
 	if err != nil || fb.Source != "fallback" || len(fb.Models) == 0 {
@@ -1906,7 +1892,6 @@ func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	// Turn 1: plan mode + canonical effort + fastMode -> serviceTier=priority + auto_review.
 	in1 := makeCodexTurnInput(threadID, pt, "plan feature", planPolicy, "synth-codex-1")
 	in1.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": true}
 	if err := sess.StartTurn(ctx, in1); err != nil {
@@ -1934,7 +1919,6 @@ func TestTurnStartParamsOptionsAndCollaborationMode(t *testing.T) {
 		t.Fatalf("unexpected plan collaborationMode: %+v", got1.CollaborationMode)
 	}
 
-	// Turn 2: exit plan mode -> mode="default" with settings.model preserved + reasoningEffort fallback.
 	defaultPolicy := planPolicy
 	defaultPolicy.InteractionMode = domain.InteractionModeDefault
 	in2 := makeCodexTurnInput(threadID, pt, "implement feature", defaultPolicy, "synth-codex-1")
@@ -2060,7 +2044,6 @@ func TestMapCodexModelListItemsLegacyClassification(t *testing.T) {
 		}
 	}
 
-	// Default model is never marked legacy even if its slug matches a legacy pattern.
 	defLegacyModels, _ := mapCodexModelListItems([]ModelListItem{
 		{ID: "gpt-5.6-terra", Model: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra", IsDefault: true},
 		{ID: "gpt-6-sol", Model: "gpt-6-sol", DisplayName: "GPT-6 Sol"},

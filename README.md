@@ -38,7 +38,7 @@
   - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. A queued prompt keeps its attachments when you edit it, and pasting more adds to them.
   - xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
   - PNG, JPEG, GIF, and WebP images, recognized by their content, are sent to Claude Code, Codex, and ACP agents that accept images. Other files are passed to the agent by path. Claude Code can read exactly the files you attached without asking.
-  - A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB in total, and other files up to 50 MiB each.
+  - A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB in total, and other files up to 50 MiB each and 250 MiB in total.
 - **Hidden-Ref Git Checkpoints & Worktrees**
   - Captures workspace snapshots into `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE` without mutating your Git index, stash, or branches.
   - Supports isolated per-thread Git worktrees (`--worktree`), per-turn and full-thread unified diffs, and safe workspace-isolated coordinated rollbacks.
@@ -51,7 +51,7 @@
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
   - Subagents that Claude Code and Codex start themselves appear in the transcript, the subagents dialog and `thread show` with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
   - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when xocode exits. Outside Linux, force-quitting xocode can leave them running until they finish.
-  - Resumable YAML workflows (`.xocode/workflows/*.yaml` and `~/.xocode/workflows/*.yaml`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
+  - Resumable YAML workflows (`.yaml` or `.yml` files in `.xocode/workflows/` and `~/.xocode/workflows/`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build
 
@@ -101,13 +101,14 @@ These commands also work from a second terminal, which hands them to the running
 
 - `thread approve` and `thread answer`
 - `thread stop`
+- `thread mode`
 - `thread send` with `--steer` or `--queue`, including the model flags
 - `thread queue resume`, `start`, `move` and `cancel` (`thread queue list` only reads)
 - `workflow cancel`
 
 The TUI, every other command that changes state, and `doctor --fix` fail while another process is using the home. To run a second instance, pass a different `--home`.
 
-There is no background daemon, so a command that changes state stays open until the work it started has finished. `thread start` with a prompt and `thread send` wait for their run and print the reply. The old `--wait` flag is still accepted and has no effect. Both exit with an error when the run fails, is interrupted or ends up held in the queue, and a held run comes with the command that resumes it. A command also exits with an error if nothing can finish the remaining work, and starting a provider session times out after two minutes.
+There is no background daemon, so a command that changes state stays open until the work it started has finished. `thread start` with a prompt and `thread send` wait for their run and print the reply. `--wait=false` returns without waiting, which only works where another process does the work: `thread start` accepts it without a prompt, and `thread send` accepts it while another xocode process is running. Both exit with an error when the run fails, is interrupted or ends up held in the queue, and a held run comes with the command that resumes it. A command also exits with an error if nothing can finish the remaining work, and starting a provider session times out after two minutes.
 
 A command that is waiting on a run prints each pending approval or question to stderr, along with the exact command that answers it.
 
@@ -128,23 +129,29 @@ Opens Home for `[path]`, or for the current Git repository or registered project
 ```text
 xocode project add <path> [--title <name>]
 xocode project list
-xocode project remove <id-or-path>
+xocode project remove <id-or-path>          (aliases: rm, delete)
 ```
 
 ### Threads
 
 ```text
-xocode thread start [prompt] [--project <id|path>] [--provider <id>] [--model <id>]
-                             [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
-                             [--mode <runtime-mode>] [--interaction <default|plan>]
-                             [--worktree] [--branch <name>] [--base <ref>]
-                             [--title <title>] [--attach <path>]...
-xocode thread send <thread-id> [message] [--model <id>]
-                                         [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>]
-                                         [--fast] [--steer | --queue]
-                                         [--attach <path>]...
+xocode thread start [prompt|-] [--project <id|path>] [--provider <id>] [--model <id>]
+                               [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
+                               [--mode <runtime-mode>] [--interaction <default|plan>]
+                               [--worktree] [--branch <name>] [--base <ref>]
+                               [--title <title>] [--attach <path>]... [-f <file>]
+                               [--output-only] [-q]
+xocode thread send <thread-id> [message|-] [--model <id>]
+                                           [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>]
+                                           [--fast] [--steer | --queue]
+                                           [--attach <path>]... [-f <file>]
+                                           [--output-only] [-q]
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
+xocode thread rename <thread-id> <title>
+xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]
+xocode thread archive <thread-id>
+xocode thread unarchive <thread-id>
 xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
 xocode thread merge-back <fork-thread-id> [--run <run-id>]
@@ -153,13 +160,15 @@ xocode thread stop <thread-id> [--reason <text>]
 xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel> | --option <index|label>]
                                                [--feedback <text>]
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
-xocode thread delete <thread-id> [--force]
+xocode thread delete <thread-id> [--force]  (alias: rm)
 xocode thread queue list <thread-id>
 xocode thread queue resume <thread-id>
 xocode thread queue start <thread-id> <run-id>
 xocode thread queue move <thread-id> <run-id> [--before <run-id>]
 xocode thread queue cancel <thread-id> <run-id>
 ```
+
+A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates.
 
 ### Checkpoints
 
@@ -192,13 +201,18 @@ xocode provider status
 xocode provider models [provider-id] [--live=false]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
-                                             [--env K=V ...]
+                                             [--env K=V ...] [--workdir <dir>]
+xocode provider remove <id>                  (aliases: rm, delete)
+xocode provider enable <id>
+xocode provider disable <id>
 xocode config show
+xocode config init [--force]
+xocode config set <key> <value>
 xocode doctor [--fix]
 xocode version
 ```
 
-`provider models` runs live model discovery by default, and `--live=false` shows the fallback catalog without querying provider CLIs. `doctor` checks Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs, and `--fix` repairs stale metadata and runs `VACUUM`.
+`provider models` runs live model discovery by default, and `--live=false` shows the fallback catalog without querying provider CLIs. `config set --help` lists the keys it accepts. `doctor` checks Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs, and `--fix` repairs stale metadata and runs `VACUUM`.
 
 ## Interactive TUI Reference
 
@@ -233,7 +247,7 @@ xocode version
 | `Up` / `Down` | Recall earlier prompts |
 | `Ctrl+S` | Stash or restore the prompt |
 | `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
-| `PgUp` / `PgDn` | Scroll the transcript |
+| `PgUp` / `PgDn` | Scroll the transcript a page (`Ctrl+U` / `Ctrl+D` half a page, `Ctrl+Up` / `Ctrl+Down` a line) |
 | `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
 | `?` | With an empty prompt, show help |
 
@@ -241,11 +255,12 @@ xocode version
 
 | Where | Keys |
 | --- | --- |
-| Threads | `Ctrl+F` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Ctrl+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
+| Threads | `Alt+P` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Alt+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
 | Models | `Tab` / `Shift+Tab` switch provider, `Ctrl+F` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
 | Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
-| Diff viewer | `J` / `K` scroll, `N` / `P` file, `]` / `[` hunk, `S` single file, `B` file list, `D` source, `R` roll back a turn, `Q` or `Esc` close |
+| Workflows | `Ctrl+R` resume, `Alt+X` twice to cancel |
+| Diff viewer | `j` / `k` scroll, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `d` source, `r` roll back a turn, `q` or `Esc` close |
 
 ### Composer Slash Commands
 
@@ -255,11 +270,13 @@ xocode version
 | `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
 | `/threads`, `/sessions` | Switch thread |
 | `/open` | Open a thread or project |
+| `/project add [path]` | Add a project directory |
 | `/rename [title]` | Rename the thread |
-| `/pin`, `/settle` | Pin or settle the thread |
+| `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
+| `/delete` | Delete the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
 | `/merge-back` | Hand this fork's work to its parent thread |
-| `/models [model-id]` | Pick a model, or switch to the one you name |
+| `/models [model-id]`, `/model` | Pick a model, or switch to the one you name |
 | `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
 | `/effort [level]` | Change reasoning effort |
 | `/speed [on\|off]`, `/fast` | Change speed |
@@ -267,21 +284,25 @@ xocode version
 | `/mode [mode]` | Switch mode, or set `supervised`, `auto-edits`, `auto`, `full`, `plan`, `build`, or `default` |
 | `/plan` | Toggle Plan mode |
 | `/diff [checkpoint-id\|ordinal]` | View the diff |
-| `/undo [checkpoint-id\|ordinal]` | Undo the last turn, or roll back to a checkpoint |
+| `/checkpoints`, `/checkpoint`, `/timeline` | Show checkpoints |
+| `/undo [checkpoint-id\|ordinal]`, `/rollback` | Undo the last turn, or roll back to a checkpoint |
 | `/status` | View provider and workspace status |
-| `/workflows [resume\|list]` | Open workflows or resume one |
+| `/workflows [resume\|list]`, `/workflow` | Open workflows or resume one |
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |
 | `/queue <message>` | Queue a follow-up after the running turn |
+| `/attach <path>` | Attach a file or image to the prompt |
 | `/resume` | Resume a held queue |
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 
 ## Configuration & Custom ACP Agents
 
-Configuration is stored in `~/.xocode/config.toml` (overrideable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`:
+Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`:
 
 ```toml
+# db_path = "/custom/path/state.db"  (optional, defaults to state.db in the home)
+
 [defaults]
 provider = "claude"
 model = "claude-opus-5-5"
@@ -312,6 +333,8 @@ command = "my-acp-cli"
 args = ["--stdio"]
 default_model = "default"
 models = ["custom-model-1"]
+workdir = "/path/to/agent/dir"
+enabled = true
 
 [providers.my-acp-agent.env]
 MY_AGENT_LOG = "warn"
@@ -319,7 +342,7 @@ MY_AGENT_LOG = "warn"
 
 ## Example Durable Workflow YAML
 
-Place workflow definitions in `<project>/.xocode/workflows/*.yaml` (project overrides) or `~/.xocode/workflows/*.yaml` (global):
+Place workflow definitions as `.yaml` or `.yml` files in `<project>/.xocode/workflows/` (project overrides) or `~/.xocode/workflows/` (global):
 
 ```yaml
 name: release-check
@@ -371,6 +394,8 @@ steps:
     cmd: 'echo "Release approved for {{.Inputs.target}}"'
 ```
 
+Other fields: a workflow takes `concurrency`, an input takes `description` and `required`, and any step takes `description` and `retries`. A shell step takes `cwd` and `env` (and `command` as another name for `cmd`). An agent step takes `model`, `runtime_mode`, `interaction_mode` and `worktree`. An `on_choice` target is `continue`, `stop`, `cancel`, or the `id` of a later step.
+
 Run and resume across interruptions:
 
 ```bash
@@ -392,8 +417,12 @@ internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/
 internal/handoff/           Fork & provider-switch strategy resolver and bounded portable context handoff
 internal/workflow/          YAML workflow loader, template interpolation, durable step runner & ask gates
 internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp, mock)
+internal/mcpserver/         Loopback MCP server and stdio bridge that give agents the delegation tools
+internal/attachment/        Private copies of files and images attached to prompts
+internal/proc/              Process-group handling for the Git and shell commands xocode runs
 internal/config/            ~/.xocode/config.toml loader & atomic writer
 internal/domain/            Core Orchestrator V2 IDs, entities, commands, events, projections, capabilities
+internal/testkit/           Test harness for end-to-end orchestrator tests on the mock provider
 ```
 
 ## License & Attribution

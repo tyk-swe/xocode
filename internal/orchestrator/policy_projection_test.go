@@ -15,7 +15,6 @@ func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
 	policy := CommandPolicy{}
 	caps := mock.DefaultCapabilities()
 
-	// Restricted capabilities: only approval-required and default interaction mode; no rollback.
 	restricted := caps
 	restricted.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
 	restricted.RuntimePolicy.SupportedInteractionModes = []domain.InteractionMode{domain.InteractionModeDefault}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,10 @@ func WithDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, 
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, d)
+}
+
+func ContainsAny(s string, needles ...string) bool {
+	return slices.ContainsFunc(needles, func(needle string) bool { return strings.Contains(s, needle) })
 }
 
 func CanonicalizeCWD(cwd string) string {

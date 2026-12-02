@@ -103,14 +103,6 @@ func WithRetryDelay(d time.Duration) RunnerOption {
 	}
 }
 
-func WithClock(now func() time.Time) RunnerOption {
-	return func(r *Runner) {
-		if now != nil {
-			r.now = now
-		}
-	}
-}
-
 type activeRun struct {
 	workflowName string
 	cancel       context.CancelFunc

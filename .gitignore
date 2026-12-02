@@ -17,8 +17,8 @@
 *.sqlite
 *.sqlite3
 
-# Local config / runtime state
-.xocode/state.db*
+# Local secrets
+.env
 
 # OS / Editor files
 .DS_Store

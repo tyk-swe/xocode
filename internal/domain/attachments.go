@@ -3,7 +3,6 @@ package domain
 import (
 	"fmt"
 	"regexp"
-	"slices"
 )
 
 type AttachmentKind string
@@ -29,22 +28,11 @@ type ChatAttachment struct {
 	Size     int64          `json:"size,omitempty"`
 }
 
-const attachmentIDExpression = `atch_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`
-
-var (
-	attachmentIDInText = regexp.MustCompile(attachmentIDExpression)
-	attachmentIDAlone  = regexp.MustCompile("^" + attachmentIDExpression + "$")
-)
+var attachmentIDAlone = regexp.MustCompile(`^atch_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func NewAttachmentID() string { return newPrefixedID("atch") }
 
 func IsAttachmentID(id string) bool { return attachmentIDAlone.MatchString(id) }
-
-func AttachmentIDs(text string) []string {
-	ids := attachmentIDInText.FindAllString(text, -1)
-	slices.Sort(ids)
-	return slices.Compact(ids)
-}
 
 func CheckAttachmentLimits(attachments []ChatAttachment) error {
 	if len(attachments) > MaxAttachmentsPerMessage {

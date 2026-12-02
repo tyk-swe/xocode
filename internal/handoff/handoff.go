@@ -152,16 +152,8 @@ func BuildHandoff(proj *domain.ThreadProjection, maxChars int) *domain.ContextHa
 	return BuildHandoffAt(proj, nil, maxChars, time.Time{})
 }
 
-func BuildHandoffThroughRun(proj *domain.ThreadProjection, throughRunID *domain.RunID, maxChars int) *domain.ContextHandoff {
-	return BuildHandoffAt(proj, throughRunID, maxChars, time.Time{})
-}
-
 func BuildHandoffAt(proj *domain.ThreadProjection, throughRunID *domain.RunID, maxChars int, now time.Time) *domain.ContextHandoff {
 	return buildHandoff(proj, throughRunID, maxChars, domain.HandoffFullThreadSummary, "Portable conversation context handoff.\nThread", true, now)
-}
-
-func BuildMergeBack(fork *domain.ThreadProjection, throughRunID domain.RunID, maxChars int) *domain.ContextHandoff {
-	return BuildMergeBackAt(fork, throughRunID, maxChars, time.Time{})
 }
 
 func BuildMergeBackAt(fork *domain.ThreadProjection, throughRunID domain.RunID, maxChars int, now time.Time) *domain.ContextHandoff {

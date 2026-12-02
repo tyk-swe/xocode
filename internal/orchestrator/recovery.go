@@ -7,7 +7,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-// RecoverySummary reports what RecoverOnStartup reconciled after a previous process exit or crash.
 type RecoverySummary struct {
 	RetiredEffects   int
 	RequeuedEffects  int
@@ -87,7 +86,6 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 
 	change := &threadChange{proj: &proj, now: e.now()}
 
-	// 1. Stop any provider sessions left open from the previous process.
 	for _, ps := range proj.ProviderSessions {
 		if ps.Status == domain.ProviderSessionStopped || ps.Status == domain.ProviderSessionError {
 			continue
@@ -103,12 +101,10 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		summary.StoppedSessions++
 	}
 
-	// 2. Mark active provider threads idle.
 	if err := idleProviderThreads(change, func(domain.ProviderThread) bool { return true }); err != nil {
 		return summary, err
 	}
 
-	// 3. Settle open runs (except RunStatusWaiting that still has a replayable checkpoint.capture effect).
 	for _, run := range proj.Runs {
 		if !domain.IsRunActive(run.Status) {
 			continue
@@ -138,7 +134,6 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 	summary.SettledTurnItems = settled.turnItems
 	summary.SettledSubagents = settled.subagents
 
-	// 5. Clear orphaned rollback request if no replayable rollback effect remains.
 	if proj.Thread.RollbackRequestID != nil && !hasPendingRollback {
 		payload := CheckpointRollbackFailedPayload{
 			RequestID: *proj.Thread.RollbackRequestID,

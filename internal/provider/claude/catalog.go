@@ -66,7 +66,6 @@ func claudeThinkingOption() provider.ModelOptionDescriptor {
 	return provider.ModelOptionDescriptor{ID: "thinking", Label: "Extended Thinking", Kind: provider.ModelOptionBoolean, Role: "reasoning", DefaultBool: true}
 }
 
-// CuratedModels returns the static Claude fallback catalog.
 // Source: Anthropic docs (platform.claude.com) and claude CLI v2.1.332 initialize, verified 2026-11-29.
 func CuratedModels() []provider.ModelInfo {
 	fullEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultrathink"}

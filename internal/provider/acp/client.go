@@ -100,12 +100,6 @@ func (c *Client) advertisedClientCapabilities() *ClientCapabilities {
 	return caps
 }
 
-func (c *Client) InitializeResponse() *InitializeResponse {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.initResp
-}
-
 func (c *Client) AgentCapabilities() AgentCapabilities {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

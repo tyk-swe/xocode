@@ -74,15 +74,6 @@ func (m Model) RefreshFiles() (Model, tea.Cmd) {
 	return m, func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
 }
 
-func (m Model) ForceRefreshFiles() (Model, tea.Cmd) {
-	if m.root == "" {
-		return m, nil
-	}
-	root := m.root
-	m.scannedAt = time.Now()
-	return m, func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
-}
-
 func (m Model) Completing() bool {
 	return m.popup.kind != popupNone
 }

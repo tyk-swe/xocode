@@ -4,13 +4,15 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type LaunchOptions struct {
@@ -641,11 +643,7 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 }
 
 func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchChangeKind) string {
-	paths := make([]string, 0, len(changes))
-	for p := range changes {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
+	paths := slices.Sorted(maps.Keys(changes))
 	lines := make([]string, 0, len(paths)+1)
 	for _, p := range paths {
 		ch := changes[p]
@@ -874,15 +872,6 @@ func ParseCodexResetText(message string, failedAt time.Time, loc *time.Location)
 	return &reset
 }
 
-func containsAny(s string, needles ...string) bool {
-	for _, n := range needles {
-		if strings.Contains(s, n) {
-			return true
-		}
-	}
-	return false
-}
-
 func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *RateLimitSnapshot) FailureClassification {
 	if errPayload == nil {
 		return FailureClassification{Class: "provider_error", Message: "Codex turn failed."}
@@ -898,9 +887,9 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 
 	lower := strings.ToLower(msg + " " + errPayload.Message)
 	isAuthError := httpStatus == 401 || code == "unauthorized" ||
-		containsAny(lower, "unauthorized", "invalid_api_key", "invalid api key", "not logged in", "please sign in", "codex login")
+		provider.ContainsAny(lower, "unauthorized", "invalid_api_key", "invalid api key", "not logged in", "please sign in", "codex login")
 	isUsageLimit := httpStatus == 429 || code == "usageLimitExceeded" || code == "rateLimitExceeded" ||
-		containsAny(lower,
+		provider.ContainsAny(lower,
 			"usage limit", "rate limit",
 			"subscription sharing usage limit",
 			"subscription_sharing_usage_limit_exceeded",
@@ -911,7 +900,7 @@ func ClassifyTurnError(errPayload *TurnErrorPayload, failedAt time.Time, snap *R
 	switch {
 	case isAuthError:
 		class = string(domain.FailureClassPermissionError)
-		if !containsAny(lower, "codex login", "openai_api_key") {
+		if !provider.ContainsAny(lower, "codex login", "openai_api_key") {
 			msg += " (run `codex login` or check OPENAI_API_KEY)"
 		}
 	case isUsageLimit:

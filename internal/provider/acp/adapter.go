@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -707,14 +706,10 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 		}
 	}
 
-	keys := make([]string, 0, len(sel.Options))
-	for k := range sel.Options {
-		if k != "effort" && k != "reasoningEffort" {
-			keys = append(keys, k)
+	for _, k := range slices.Sorted(maps.Keys(sel.Options)) {
+		if k == "effort" || k == "reasoningEffort" {
+			continue
 		}
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
 		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
 			return err
 		}

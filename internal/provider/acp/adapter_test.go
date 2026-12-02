@@ -106,7 +106,6 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Construct from config.ProviderInstanceConfig (mirrors ~/.xocode/config.toml).
 	adapter := NewAdapterFromConfig("my-acp", config.ProviderInstanceConfig{
 		Driver:       domain.DriverACP,
 		DisplayName:  "My ACP",
@@ -127,7 +126,6 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 	if len(probe.Models) != 2 {
 		t.Fatalf("expected 2 configured models in probe, got %+v", probe.Models)
 	}
-	// Honest capability assertions: no rollback, no active steering, only approval-required mode.
 	if probe.Capabilities.Checkpointing.ProviderCanRollbackConversation || probe.Capabilities.Threads.CanRollbackThread {
 		t.Fatalf("ACP must not claim rollback capability")
 	}
@@ -139,7 +137,6 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 		t.Fatalf("ACP must only advertise approval-required mode honestly, got %+v", probe.Capabilities.RuntimePolicy.SupportedRuntimeModes)
 	}
 
-	// Missing binary probe.
 	missing := NewAdapter(Config{InstanceID: "missing-acp", Command: "nonexistent-acp-cli-binary-12345"})
 	missProbe := missing.Probe(ctx)
 	if missProbe.Installed || missProbe.Available || missProbe.Error == "" {
@@ -152,7 +149,6 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Standard agent advertises loadSession=true, mcpCapabilities.stdio=true, no fork.
 	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
 	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
@@ -189,7 +185,6 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	// Refusal checks: Rollback, Fork (unadvertised), Steer, ReadThreadSnapshot.
 	if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
 		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
 	}
@@ -203,7 +198,6 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 		t.Fatalf("expected ErrUnsupported from ReadThreadSnapshot, got %v", err)
 	}
 
-	// Minimal v2 agent does NOT advertise loadSession -> ResumeThread refuses honestly.
 	minAdapter := newTestACPAdapter(t, "v2_minimal")
 	minSess, err := minAdapter.OpenSession(ctx, provider.OpenSessionInput{
 		ThreadID:      domain.NewThreadID(),
@@ -402,7 +396,6 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	// 1. Approve via standard ApprovalAccept -> must pass native_allow_once_42 through unchanged!
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission")); err != nil {
 		t.Fatalf("StartTurn(ask_permission): %v", err)
 	}
@@ -449,7 +442,6 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 		t.Fatalf("an approved request was recorded as %q", got)
 	}
 
-	// 2. Decline when agent offers only allow options -> must always offer Decline and send cancelled!
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_no_reject")); err != nil {
 		t.Fatalf("StartTurn(ask_permission_no_reject): %v", err)
 	}
@@ -619,7 +611,6 @@ func TestAdapterProcessCrashCleanTerminalSettlement(t *testing.T) {
 		t.Fatalf("StartTurn(crash_now): %v", err)
 	}
 
-	// Drain Events() until channel closes WITHOUT calling Close() first.
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	var events []provider.ProviderEvent
@@ -807,13 +798,11 @@ func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
 		t.Fatalf("expected effort, mode, and fast descriptors on discovered ACP model: %+v", cat.Models[0].Options)
 	}
 
-	// Probe should now return the cached discovered catalog without launching a subprocess.
 	probe := adapter.Probe(ctx)
 	if len(probe.Models) != 3 || probe.DefaultModel != "acp-model-a" {
 		t.Fatalf("expected Probe to surface cached ACP catalog, got %+v", probe)
 	}
 
-	// Verify lazy thought_level + extra option application during session lifecycle.
 	threadID := domain.NewThreadID()
 	sessHandle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
 		ThreadID:      threadID,
@@ -846,12 +835,10 @@ func TestAdapterDiscoverConfigOptionsAndThoughtLevel(t *testing.T) {
 		t.Fatalf("unexpected native thread ref: %+v", pt.NativeThreadRef)
 	}
 
-	// Unoffered thought level must never error.
 	applied, err := sess.Client().SetThoughtLevel(ctx, "sess-cfg-1", "nonexistent-level")
 	if err != nil || applied {
 		t.Fatalf("unoffered thought level should return (false, nil), got applied=%v err=%v", applied, err)
 	}
-	// Offered thought level applies cleanly.
 	applied, err = sess.Client().SetThoughtLevel(ctx, "sess-cfg-1", "high")
 	if err != nil || !applied {
 		t.Fatalf("offered thought level should return (true, nil), got applied=%v err=%v", applied, err)

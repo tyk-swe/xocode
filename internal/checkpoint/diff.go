@@ -432,15 +432,3 @@ func truncateUTF8WithMarker(raw []byte, maxBytes int, marker string) string {
 	}
 	return string(prefix) + marker
 }
-
-func DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, opts ...DiffOption) (*DiffResult, error) {
-	return DefaultStore.DiffRefs(ctx, repoDir, fromRef, toRef, opts...)
-}
-
-func DiffTurn(ctx context.Context, repoDir, threadID string, ordinal int, opts ...DiffOption) (*DiffResult, error) {
-	return DefaultStore.DiffTurn(ctx, repoDir, threadID, ordinal, opts...)
-}
-
-func DiffThread(ctx context.Context, repoDir, threadID string, opts ...DiffOption) (*DiffResult, error) {
-	return DefaultStore.DiffThread(ctx, repoDir, threadID, opts...)
-}
