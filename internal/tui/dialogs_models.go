@@ -107,31 +107,38 @@ func (m Model) providerModelItems(instance provider.ProbeResult) (listed, starre
 		resolvedCurrentID = resolved.ID
 	}
 	tab := []string{string(instance.InstanceID)}
-	var failures, favorite, regular, older []dialog.Item[intent]
+	var failures, favorite, regular, older, search []dialog.Item[intent]
 	if instance.Error != "" {
 		failures = []dialog.Item[intent]{{Tabs: tab, Title: instance.Error, Disabled: true}}
 	}
 	for _, model := range catalogModels(instance, selection) {
 		current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
 		item := m.catalogItem(instance, model, current)
-		item.Tabs = tab
+		item.Tabs, item.BrowseOnly = tab, true
+		found := item
+		found.Tabs, found.BrowseOnly, found.SearchOnly = nil, false, true
+		found.Description = strings.Join(slices.DeleteFunc([]string{providerName(instance), item.Description}, func(part string) bool { return part == "" }), " · ")
+		search = append(search, found)
 		switch {
 		case item.Starred:
 			favorite = append(favorite, item)
 			starredItem := item
-			starredItem.Tabs, starredItem.Description, starredItem.BrowseOnly = []string{favoritesTab}, providerName(instance), true
+			starredItem.Tabs, starredItem.Description = []string{favoritesTab}, providerName(instance)
 			starred = append(starred, starredItem)
 		case model.IsLegacy && !current:
-			item.SearchOnly = !m.expandLegacyModels
 			older = append(older, item)
 		default:
 			regular = append(regular, item)
 		}
 	}
 	if len(older) == 0 {
-		return slices.Concat(failures, favorite, regular), starred
+		return slices.Concat(failures, favorite, regular, search), starred
 	}
-	return slices.Concat(failures, favorite, regular, older, []dialog.Item[intent]{m.olderModelsItem(instance.InstanceID, len(older))}), starred
+	toggle := []dialog.Item[intent]{m.olderModelsItem(instance.InstanceID, len(older))}
+	if !m.expandLegacyModels {
+		return slices.Concat(failures, favorite, regular, toggle, search), starred
+	}
+	return slices.Concat(failures, favorite, regular, older, toggle, search), starred
 }
 
 func (m Model) catalogItem(instance provider.ProbeResult, model provider.ModelInfo, current bool) dialog.Item[intent] {

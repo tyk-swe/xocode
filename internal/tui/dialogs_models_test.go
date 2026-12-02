@@ -317,6 +317,9 @@ func TestModelsDialogTabsScopeTheListAndSearchSpansThem(t *testing.T) {
 			t.Fatalf("clicking a tab should switch to it:\n%s", screen(m))
 		}
 		m = typeText(t, m, "quick")
+		if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "SynthClaude") {
+			t.Fatalf("search results should name their provider, got %q", line)
+		}
 		m = sendKey(t, m, press(tea.KeyEnter))
 		if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
 			t.Fatalf("search should reach models outside the open tab, got %+v", fb.modelSelections)
