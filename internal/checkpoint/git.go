@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 const (
@@ -226,7 +228,7 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 	cmd := exec.CommandContext(runCtx, "git", opts.args...)
 	cmd.Dir = opts.dir
 	cmd.Env = buildGitEnv(opts.env)
-	configureGitCommand(cmd)
+	proc.KillGroupOnCancel(cmd)
 
 	if opts.stdin != nil {
 		cmd.Stdin = bytes.NewReader(opts.stdin)

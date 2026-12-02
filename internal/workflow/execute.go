@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -619,7 +620,7 @@ func (r *Runner) runShellStep(
 		cmd.Dir = cwd
 	}
 	cmd.Env = env
-	configureShellCommand(cmd)
+	proc.KillGroupOnCancel(cmd)
 
 	stdoutBuf := &cappedBuffer{limit: maxShellOutputBytes}
 	stderrBuf := &cappedBuffer{limit: maxShellOutputBytes}

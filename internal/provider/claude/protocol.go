@@ -599,15 +599,6 @@ func ResetTimeFromEpochSeconds(resetsAt *float64) *time.Time {
 	return &t
 }
 
-func containsAny(s string, needles ...string) bool {
-	for _, n := range needles {
-		if strings.Contains(s, n) {
-			return true
-		}
-	}
-	return false
-}
-
 func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitResetAt *time.Time, usageLimited bool) *FailureClassification {
 	if msg == nil {
 		return nil
@@ -635,9 +626,9 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	}
 	textLower := strings.ToLower(msg.Result + " " + strings.Join(msg.Errors, " "))
 	looksLikeAuthError := status == 401 ||
-		containsAny(textLower, "authentication_error", "invalid api key", "not logged in", "please run /login", "claude login", "unauthorized")
+		provider.ContainsAny(textLower, "authentication_error", "invalid api key", "not logged in", "please run /login", "claude login", "unauthorized")
 	looksLikeUsageLimit := usageLimited || status == 429 ||
-		containsAny(textLower, "rate limit", "rate_limit", "usage limit", "quota exceeded", "hit your limit")
+		provider.ContainsAny(textLower, "rate limit", "rate_limit", "usage limit", "quota exceeded", "hit your limit")
 
 	if msg.Subtype == "success" && !msg.IsError && !looksLikeUsageLimit {
 		return nil
@@ -668,7 +659,7 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 	case looksLikeAuthError:
 		if message == "" {
 			message = "Claude authentication failed. Run `claude login` or set ANTHROPIC_API_KEY."
-		} else if !containsAny(textLower, "claude login", "anthropic_api_key") {
+		} else if !provider.ContainsAny(textLower, "claude login", "anthropic_api_key") {
 			message += " (run `claude login` or check ANTHROPIC_API_KEY)"
 		}
 	case status == 529:
