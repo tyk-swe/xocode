@@ -2,6 +2,7 @@ package composer
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -65,6 +66,35 @@ func (m Model) Draft() Draft {
 func (m Model) Restore(draft Draft) Model {
 	m.recall, m.dismissed = -1, ""
 	return m.replace(draft)
+}
+
+func (m Model) AttachFile(rawPath string) (Model, error) {
+	candidate := strings.TrimSpace(rawPath)
+	if candidate == "" {
+		return m, fmt.Errorf("file path is required")
+	}
+	for _, path := range pastedPaths(candidate) {
+		resolved := path
+		if !filepath.IsAbs(resolved) && m.root != "" {
+			resolved = filepath.Join(m.root, resolved)
+		}
+		if abs, err := filepath.Abs(resolved); err == nil {
+			resolved = abs
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		taken := m.presentPastes()
+		label := uniqueLabel("[Attached "+filepath.Base(resolved), taken)
+		if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
+			m.input.InsertString(" ")
+		}
+		m = m.insertPaste(taken, paste{label: label, text: label, file: resolved})
+		m.input.InsertString(" ")
+		return m.sync(), nil
+	}
+	return m, fmt.Errorf("file not found: %s", candidate)
 }
 
 func (m Model) paste(content string) (Model, tea.Cmd) {

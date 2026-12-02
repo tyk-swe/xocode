@@ -1,10 +1,14 @@
 package composer
 
 import (
+	"bytes"
+	"context"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -15,8 +19,10 @@ import (
 )
 
 const (
-	fileLimit = 800
-	PopupRows = 10
+	fileLimit       = 5000
+	fileRefreshTTL  = 5 * time.Second
+	gitFilesTimeout = 2 * time.Second
+	PopupRows       = 10
 )
 
 var skippedDirs = []string{".git", "node_modules", "vendor", ".xocode", "dist", "build"}
@@ -51,11 +57,30 @@ func (m Model) SetRoot(root string) (Model, tea.Cmd) {
 	if root == m.root {
 		return m, nil
 	}
-	m.root, m.files = root, nil
+	m.root, m.files, m.scannedAt = root, nil, time.Time{}
 	if root == "" {
 		return m.sync(), nil
 	}
+	m.scannedAt = time.Now()
 	return m.sync(), func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
+}
+
+func (m Model) RefreshFiles() (Model, tea.Cmd) {
+	if m.root == "" || (!m.scannedAt.IsZero() && time.Since(m.scannedAt) < fileRefreshTTL) {
+		return m, nil
+	}
+	root := m.root
+	m.scannedAt = time.Now()
+	return m, func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
+}
+
+func (m Model) ForceRefreshFiles() (Model, tea.Cmd) {
+	if m.root == "" {
+		return m, nil
+	}
+	root := m.root
+	m.scannedAt = time.Now()
+	return m, func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
 }
 
 func (m Model) Completing() bool {
@@ -184,6 +209,9 @@ func matchFiles(files []string, query string) []string {
 }
 
 func scanFiles(root string, limit int) []string {
+	if gitFiles, ok := scanGitFiles(root, limit); ok {
+		return gitFiles
+	}
 	var files []string
 	walk := func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -210,4 +238,25 @@ func scanFiles(root string, limit int) []string {
 	}
 	slices.Sort(files)
 	return files
+}
+
+func scanGitFiles(root string, limit int) ([]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitFilesTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").Output()
+	if err != nil {
+		return nil, false
+	}
+	var files []string
+	for raw := range bytes.SplitSeq(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		files = append(files, filepath.ToSlash(string(raw)))
+		if len(files) >= limit {
+			break
+		}
+	}
+	slices.Sort(files)
+	return files, true
 }

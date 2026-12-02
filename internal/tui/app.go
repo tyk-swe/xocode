@@ -83,6 +83,7 @@ type Model struct {
 	now                 func() time.Time
 
 	wordmarkRect paneRect
+	headerRect   paneRect
 	popupRect    paneRect
 	queueRect    paneRect
 	timelineRect paneRect
@@ -97,6 +98,7 @@ type Model struct {
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
 	workflows       []WorkflowOverview
+	workflowDefs    []WorkflowDefinition
 	git             gitState
 	modified        modifiedFiles
 	version         string
@@ -327,6 +329,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case projectAddedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Add project failed: "+msg.err.Error())
+		}
+		m.upsertProject(msg.project)
+		m.initialProject = msg.project.ID
+		m, draftCmd := m.startDraft(msg.project.ID)
+		return m, tea.Batch(draftCmd, m.setToast(toastSuccess, "Added project "+cmp.Or(msg.project.Title, msg.project.WorkspaceRoot)))
+
 	case workflowsLoadedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load workflows: "+msg.err.Error())
@@ -335,6 +346,30 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.workflows = msg.workflows
 		}
 		return m, nil
+
+	case workflowDefsLoadedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Failed to load workflow definitions: "+msg.err.Error())
+		}
+		if msg.projectID == m.activeProjectID() {
+			m.workflowDefs = msg.defs
+		}
+		return m, nil
+
+	case workflowStartedMsg:
+		var cmds []tea.Cmd
+		if msg.workflow.Run.ID != "" {
+			m.upsertWorkflow(msg.workflow)
+		}
+		if msg.err != nil {
+			cmds = append(cmds, m.setToast(toastError, "Workflow failed: "+msg.err.Error()))
+		} else if msg.workflow.Run.ID != "" {
+			cmds = append(cmds, m.setToast(toastSuccess, "Workflow "+cmp.Or(msg.workflow.Run.WorkflowName, string(msg.workflow.Run.ID))+": "+string(msg.workflow.Run.Status)))
+		}
+		if msg.projectID != "" {
+			cmds = append(cmds, m.loadWorkflowsCmd(msg.projectID))
+		}
+		return m, tea.Batch(cmds...)
 
 	case modifiedFilesMsg:
 		if msg.threadID != m.activeThreadID || msg.revision != m.modified.revision {
@@ -515,6 +550,15 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.Message != "" {
 			return m, m.setToast(toastInfo, ev.Message)
 		}
+	case EventResync:
+		cmds := []tea.Cmd{m.loadSnapshotCmd()}
+		if m.activeThreadID != "" {
+			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+		}
+		if pid := m.activeProjectID(); pid != "" {
+			cmds = append(cmds, m.loadWorkflowsCmd(pid))
+		}
+		return m, tea.Batch(cmds...)
 	}
 	return m, nil
 }
@@ -947,6 +991,16 @@ func extractUserPrompts(p *domain.ThreadProjection) []string {
 		}
 	}
 	return prompts
+}
+
+func (m *Model) upsertProject(project domain.Project) {
+	if i := slices.IndexFunc(m.projects, func(p domain.Project) bool { return p.ID == project.ID }); i >= 0 {
+		updated := slices.Clone(m.projects)
+		updated[i] = project
+		m.projects = updated
+		return
+	}
+	m.projects = append(slices.Clip(m.projects), project)
 }
 
 func (m *Model) upsertWorkflow(workflow WorkflowOverview) {

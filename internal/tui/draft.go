@@ -207,9 +207,14 @@ func (m *Model) rememberSessionSelection(
 }
 
 func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
+	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
+	if projectID == "" {
+		m = m.recover(restore{draft: draft})
+		return m, m.setToast(toastError, "No project registered · run /project add [path] or press ctrl+o")
+	}
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
-		ProjectID: cmp.Or(m.draft.ProjectID, m.activeProjectID()),
+		ProjectID: projectID,
 		Title:     cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
 		ModelSelection: domain.ModelSelection{
 			InstanceID: m.draft.ProviderID,

@@ -24,6 +24,7 @@ type View struct {
 	width      int
 	height     int
 	selected   int
+	listOffset int
 	offset     int
 	single     bool
 	listHidden bool
@@ -108,6 +109,16 @@ func (v View) Scroll(delta int) View {
 	return v
 }
 
+func (v View) ListColumns() int {
+	return v.listColumns()
+}
+
+func (v View) ScrollList(delta int) View {
+	limit := max(len(v.files)-v.height, 0)
+	v.listOffset = min(max(v.listOffset+delta, 0), limit)
+	return v
+}
+
 func (v View) Click(x, y int) View {
 	if x >= v.listColumns() || y < 0 || y >= v.height {
 		return v
@@ -130,6 +141,11 @@ func (v View) selectFile(i int) View {
 		return v
 	}
 	v.selected = min(max(i, 0), len(v.files)-1)
+	if v.selected < v.listOffset {
+		v.listOffset = v.selected
+	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
+		v.listOffset = v.selected - v.height + 1
+	}
 	if v.single {
 		v.offset = 0
 		return v.layout()
@@ -238,7 +254,8 @@ func (v View) counts(file File, base lipgloss.Style) string {
 }
 
 func (v View) listStart() int {
-	return min(max(v.selected-v.height/2, 0), max(len(v.files)-v.height, 0))
+	limit := max(len(v.files)-v.height, 0)
+	return min(max(v.listOffset, 0), limit)
 }
 
 func (v View) listRow(i int) string {

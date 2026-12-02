@@ -37,14 +37,14 @@ func (m *Model) setToast(level toastKind, text string) tea.Cmd {
 }
 
 func (m Model) toastPanel() (paneRect, string) {
-	accent := m.palette.Selected
+	accent := m.palette.Build
 	switch m.toastLevel {
 	case toastSuccess:
 		accent = m.palette.Success
 	case toastError:
 		accent = m.palette.Error
 	}
-	limit := max(min(toastWidth, m.width-toastChrome)-toastChrome, 1)
+	limit := max(min(toastWidth-toastChrome, m.width-toastChrome-2*toastMargin), 1)
 	lines := strings.Split(ansi.Wrap(strings.TrimSpace(ui.SanitizeText(m.toastText)), limit, ""), "\n")
 	if len(lines) > toastRows {
 		lines = append(lines[:toastRows-1], ansi.Truncate(lines[toastRows-1], limit-1, "")+"…")

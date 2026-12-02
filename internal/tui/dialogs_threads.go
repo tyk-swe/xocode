@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -56,7 +58,7 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		})
 	}
 	return []dialog.Action[intent]{
-		toggle("ctrl+f", "pin", flagPinned),
+		toggle("alt+p", "pin", flagPinned),
 		onThread("ctrl+r", "rename", false, Model.openRename),
 		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
@@ -64,11 +66,49 @@ func (m Model) threadActions() []dialog.Action[intent] {
 			})
 		}),
 		toggle("ctrl+s", "settle", flagSettled),
-		toggle("ctrl+a", "archive", flagArchived),
+		toggle("alt+a", "archive", flagArchived),
 		modelAction("ctrl+l", "archived", func(m Model) (Model, tea.Cmd) { m.showArchived = !m.showArchived; return m, nil }),
 		modelAction("ctrl+g", "group", func(m Model) (Model, tea.Cmd) { m.groupThreads = !m.groupThreads; return m, nil }),
 		modelAction("ctrl+z", "undo", Model.undoThreadChange),
 	}
+}
+
+func (m Model) openAddProject() (Model, tea.Cmd) {
+	cwd, _ := os.Getwd()
+	form, cmd := dialog.NewForm(m.palette, "Add project", "add", []dialog.Field{
+		{Label: "Directory", Value: cwd, Placeholder: "/path/to/project"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			path := strings.TrimSpace(values[0])
+			if path == "" {
+				return m, nil
+			}
+			return m, m.addProjectCmd(path)
+		}
+	})
+	return m.pushDialog(form), cmd
+}
+
+func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
+	title := string(id)
+	if thread, ok := m.findThread(id); ok && thread.Title != "" {
+		title = thread.Title
+	}
+	return m.openList("Delete thread?", dialog.Medium, listSource{
+		note: func(Model) string {
+			return "Permanently delete \"" + oneLine(title) + "\" and clean up its hidden checkpoint refs and worktree?"
+		},
+		items: func(Model) []dialog.Item[intent] {
+			return []dialog.Item[intent]{
+				{Key: "cancel", Title: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+				{Key: "delete", Title: "Delete permanently", Hint: "cannot undo", Intent: func(m Model) (Model, tea.Cmd) {
+					return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+						return threadDeletedMsg{threadID: id, err: b.DeleteThread(ctx, id)}
+					})
+				}},
+			}
+		},
+	})
 }
 
 func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
@@ -171,9 +211,18 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 }
 
 func (m Model) threadItem(thread domain.ThreadShell, category, detail string) dialog.Item[intent] {
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if detail != "" {
 		parts = append(parts, detail)
+	}
+	if thread.Branch != "" {
+		branch := "⎇ " + oneLine(thread.Branch)
+		if thread.IsIsolatedWorktree() {
+			branch += " (wt)"
+		}
+		parts = append(parts, branch)
+	} else if thread.IsIsolatedWorktree() {
+		parts = append(parts, "worktree")
 	}
 	if thread.QueuedRunCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", thread.QueuedRunCount))
@@ -263,5 +312,28 @@ func (m Model) openItems() []dialog.Item[intent] {
 			Intent:      func(m Model) (Model, tea.Cmd) { return m.startDraft(project.ID) },
 		})
 	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		cleanCwd := filepath.Clean(cwd)
+		registered := slices.ContainsFunc(m.projects, func(p domain.Project) bool {
+			return p.ArchivedAt == nil && p.DeletedAt == nil && filepath.Clean(p.WorkspaceRoot) == cleanCwd
+		})
+		if !registered {
+			items = append(items, dialog.Item[intent]{
+				Key:         "action:register-cwd",
+				Category:    categoryProjects,
+				Title:       "Register current directory",
+				Description: cleanCwd,
+				Hint:        "add project",
+				Intent:      func(m Model) (Model, tea.Cmd) { return m, m.addProjectCmd(cleanCwd) },
+			})
+		}
+	}
+	items = append(items, dialog.Item[intent]{
+		Key:      "action:add-project",
+		Category: categoryProjects,
+		Title:    "Add project directory…",
+		Hint:     "/project add",
+		Intent:   func(m Model) (Model, tea.Cmd) { return m.openAddProject() },
+	})
 	return items
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -25,13 +26,13 @@ const helpKeyColumn = 24
 
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
-	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadFork,
-		keymap.RunStop, keymap.DiffOpen:
+	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
+		keymap.ThreadFork, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.ThreadMergeBack:
 		return m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil &&
 			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
-	case keymap.Rollback:
+	case keymap.Rollback, keymap.CheckpointsOpen:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
 		return len(m.queuedRuns()) > 0
@@ -56,8 +57,8 @@ func (m Model) enabled(id keymap.ID) bool {
 
 func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
 	command, ok := keymap.ForKey(scope, key)
-	movesCursor := (key == "home" || key == "end") && m.composer.Value() != ""
-	if !ok || !m.enabled(command.ID) || movesCursor || key == "?" && !m.canOpenHelpWithQuestionMark() {
+	editsEditor := (key == "home" || key == "end" || key == "ctrl+u" || key == "ctrl+d") && m.composer.Value() != ""
+	if !ok || !m.enabled(command.ID) || editsEditor || key == "?" && !m.canOpenHelpWithQuestionMark() {
 		return "", false
 	}
 	return command.ID, true
@@ -142,9 +143,15 @@ var paneHelp = []struct {
 	title string
 	rows  [][2]string
 }{
+	{title: "Composer and files", rows: [][2]string{
+		{"@file", "Mention a workspace file with fuzzy autocomplete"},
+		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
+		{"/project add [path]", "Register a local directory as a project"},
+	}},
 	{title: "Transcript and context", rows: [][2]string{
 		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
-		{"←→, enter on a prompt", "Choose an answer and confirm it"},
+		{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
+		{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
@@ -178,9 +185,16 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openThreads()
 	case keymap.OpenProject:
 		return m.openOpen()
+	case keymap.ProjectAdd:
+		return m.handleProjectCommand(sc)
 	case keymap.ThreadUndo:
 		return m.undoThreadChange()
 	case keymap.ModeToggle:
+		if sc.Name == "plan" {
+			if key, _, ok := m.readyPlan(); ok && m.hiddenPlans[key] {
+				return m.hidePlan(key, false), nil
+			}
+		}
 		return m.togglePlanMode()
 	case keymap.EffortOpen:
 		return m.setEffort(sc.Args)
@@ -191,6 +205,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, nil
 	case keymap.ScrollPageDown:
 		m.timeline = m.timeline.PageDown()
+		return m, nil
+	case keymap.ScrollHalfUp:
+		m.timeline = m.timeline.HalfPageUp()
+		return m, nil
+	case keymap.ScrollHalfDown:
+		m.timeline = m.timeline.HalfPageDown()
+		return m, nil
+	case keymap.ScrollLineUp:
+		m.timeline = m.timeline.LineUp(1)
+		return m, nil
+	case keymap.ScrollLineDown:
+		m.timeline = m.timeline.LineDown(1)
 		return m, nil
 	case keymap.ScrollTop:
 		m.timeline = m.timeline.Top()
@@ -232,6 +258,13 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 	case keymap.ThreadSettle:
 		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
+	case keymap.ThreadArchive:
+		return m.toggleThreadFlag(flagArchived, m.activeThreadID)
+	case keymap.ThreadDelete:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to delete")
+		}
+		return m.openDeleteThread(m.activeThreadID)
 	case keymap.ThreadFork:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to fork")
@@ -265,6 +298,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m.closeDiff(), nil
 		}
 		return m.showDiff(m.defaultDiffSource())
+	case keymap.CheckpointsOpen:
+		return m.openCheckpoints()
 	case keymap.Rollback:
 		if m.activeThreadID == "" || m.activeProj == nil || len(m.activeProj.Checkpoints) == 0 {
 			return m, m.setToast(toastError, "No checkpoints available to roll back")
@@ -339,6 +374,15 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		next, notice := m.composer.Stash()
 		m = m.withComposer(next)
 		return m, m.setToast(toastInfo, notice)
+	case keymap.InputAttach:
+		if strings.TrimSpace(sc.Raw) == "" {
+			return m, m.setToast(toastError, "Usage: /attach <path>")
+		}
+		next, err := m.composer.AttachFile(sc.Raw)
+		if err != nil {
+			return m, m.setToast(toastError, err.Error())
+		}
+		return m.withComposer(next), m.setToast(toastSuccess, "Attached file")
 	case keymap.InputNewline:
 		return m.withComposer(m.composer.Newline()), nil
 	case keymap.InputAlternate:
@@ -481,11 +525,29 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 	})
 }
 
+func (m Model) handleProjectCommand(sc SlashCommand) (Model, tea.Cmd) {
+	if len(sc.Args) == 0 {
+		return m.openAddProject()
+	}
+	target := strings.TrimSpace(sc.Raw)
+	if strings.EqualFold(sc.Args[0], "add") {
+		target = strings.TrimSpace(strings.TrimPrefix(target, sc.Args[0]))
+		if target == "" {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return m, m.setToast(toastError, "Could not determine current directory: "+err.Error())
+			}
+			target = cwd
+		}
+	}
+	return m, m.addProjectCmd(target)
+}
+
 func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsRuntimeMode(mode) {
 		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support runtime mode %q", mode))
 	}
-	if m.draftMode || m.activeThreadID == "" {
+	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
 		m.draft.RuntimeMode = mode
 		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, mode)
 		m.recalculateLayout()

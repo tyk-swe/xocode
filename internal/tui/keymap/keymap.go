@@ -14,10 +14,13 @@ const (
 	ThreadRename     ID = "thread.rename"
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
+	ThreadArchive    ID = "thread.archive"
+	ThreadDelete     ID = "thread.delete"
 	ThreadFork       ID = "thread.fork"
 	ThreadMergeBack  ID = "thread.merge-back"
 	ThreadsOpen      ID = "threads.open"
 	OpenProject      ID = "open.open"
+	ProjectAdd       ID = "project.add"
 	ThreadUndo       ID = "thread.undo"
 	RunStop          ID = "run.stop"
 	RunSteer         ID = "run.steer"
@@ -37,6 +40,7 @@ const (
 	ModeToggle       ID = "mode.toggle"
 	DraftWorktree    ID = "draft.worktree"
 	DiffOpen         ID = "diff.open"
+	CheckpointsOpen  ID = "checkpoints.open"
 	Rollback         ID = "rollback.open"
 	TranscriptExpand ID = "transcript.expand"
 	SidebarToggle    ID = "sidebar.toggle"
@@ -45,10 +49,15 @@ const (
 	WorkflowsOpen    ID = "workflows.open"
 	StateRefresh     ID = "state.refresh"
 	InputStash       ID = "input.stash"
+	InputAttach      ID = "input.attach"
 	InputNewline     ID = "input.newline"
 	InputAlternate   ID = "input.alternate"
 	ScrollPageUp     ID = "transcript.page_up"
 	ScrollPageDown   ID = "transcript.page_down"
+	ScrollHalfUp     ID = "transcript.half_up"
+	ScrollHalfDown   ID = "transcript.half_down"
+	ScrollLineUp     ID = "transcript.line_up"
+	ScrollLineDown   ID = "transcript.line_down"
 	ScrollTop        ID = "transcript.top"
 	ScrollBottom     ID = "transcript.bottom"
 )
@@ -112,9 +121,12 @@ var commands = []Command{
 	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]"},
 	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
+	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
+	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive"},
+	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
 	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back"},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
@@ -128,6 +140,7 @@ var commands = []Command{
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
 	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
+	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
@@ -144,12 +157,17 @@ var commands = []Command{
 	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
+	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
 	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents"},
 	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list]"},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},
 	{ID: ScrollPageDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a page", Keys: []string{"pgdown"}, Hidden: true},
+	{ID: ScrollHalfUp, Scope: Composer, Category: CategoryView, Title: "Scroll up half a page", Keys: []string{"ctrl+u"}, Hidden: true},
+	{ID: ScrollHalfDown, Scope: Composer, Category: CategoryView, Title: "Scroll down half a page", Keys: []string{"ctrl+d"}, Hidden: true},
+	{ID: ScrollLineUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a line", Keys: []string{"ctrl+up"}, Hidden: true},
+	{ID: ScrollLineDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a line", Keys: []string{"ctrl+down"}, Hidden: true},
 	{ID: ScrollTop, Scope: Composer, Category: CategoryView, Title: "Jump to the first message", Keys: []string{"ctrl+g", "home"}, Hidden: true},
 	{ID: ScrollBottom, Scope: Composer, Category: CategoryView, Title: "Jump to the latest message", Keys: []string{"ctrl+alt+g", "end"}, Hidden: true},
 

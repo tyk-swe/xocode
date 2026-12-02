@@ -45,6 +45,9 @@ func (m Model) openMessage(message transcript.OpenMessage) (Model, tea.Cmd) {
 	return m.openList("Message", dialog.Medium, listSource{
 		note: func(Model) string { return firstLinePreview(message.Text, dialog.Medium) },
 		items: func(m Model) []dialog.Item[intent] {
+			if m.activeProj == nil {
+				return nil
+			}
 			fork := dialog.Item[intent]{Key: "fork", Title: "Fork from here"}
 			earlier := slices.DeleteFunc(keptRuns(m.activeProj), func(run domain.Run) bool { return run.Ordinal >= message.Turn })
 			if len(earlier) == 0 {

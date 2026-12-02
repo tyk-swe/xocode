@@ -172,4 +172,13 @@ func TestNavigationMovesBetweenFilesAndHunks(t *testing.T) {
 	if got := rows(press(wide, "b"))[1]; strings.Contains(got, "second.go") {
 		t.Fatalf("b must hide the file list, got %q", got)
 	}
+
+	shortWide := view(t, result, 120, 1)
+	if got := rows(shortWide)[0]; !strings.Contains(got, "first.go") {
+		t.Fatalf("expected first.go at top of 1-row file list, got %q", got)
+	}
+	scrolled := shortWide.ScrollList(1)
+	if got := rows(scrolled)[0]; !strings.Contains(got, "second.go") {
+		t.Fatalf("ScrollList(1) must scroll file list to second.go, got %q", got)
+	}
 }

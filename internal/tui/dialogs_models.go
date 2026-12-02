@@ -119,10 +119,18 @@ func (m Model) modelItem(instance domain.ProviderInstanceID, model provider.Mode
 			return m.applySelection(selectionChange{instance: instance, model: model.ID, options: m.optionsFor(instance, model)})
 		},
 	}
-	if m.switchBlocked(instance) {
+	switch {
+	case m.switchBlocked(instance):
 		item.Disabled, item.Hint = true, blockedProviderHint
+	case m.providerUnavailable(instance):
+		item.Disabled, item.Hint = true, "unavailable"
 	}
 	return item
+}
+
+func (m Model) providerUnavailable(instance domain.ProviderInstanceID) bool {
+	p := m.findProvider(instance)
+	return p != nil && !p.Available
 }
 
 func (m Model) catalogModel(instance domain.ProviderInstanceID, modelID string) (provider.ModelInfo, bool) {

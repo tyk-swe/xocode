@@ -59,6 +59,8 @@ func (m Model) composerMeta() composer.Meta {
 	}
 	if m.editingQueuedRunID != "" {
 		meta.Notice = "editing queued prompt"
+	} else if p := m.activeProvider(); p != nil && !p.Available {
+		meta.Notice = "unavailable · xocode doctor"
 	}
 	return meta
 }

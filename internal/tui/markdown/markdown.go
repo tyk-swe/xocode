@@ -57,6 +57,19 @@ func New(palette ui.Palette) Renderer {
 	}
 }
 
+func (r Renderer) headingStyle(level int) lipgloss.Style {
+	switch level {
+	case 1:
+		return r.heading.Underline(true)
+	case 2:
+		return r.heading
+	case 3:
+		return lipgloss.NewStyle().Foreground(r.palette.Text).Bold(true)
+	default:
+		return lipgloss.NewStyle().Foreground(r.palette.Secondary).Bold(true)
+	}
+}
+
 func (r Renderer) Render(text string, width int) string {
 	return r.renderBlocks(text, width, nil)
 }
@@ -99,8 +112,9 @@ func (r Renderer) renderBlocks(text string, maxWidth int, proseStyle *lipgloss.S
 			continue
 		}
 
-		if _, headingText, ok := parseHeading(line); ok {
-			out = append(out, wrapStyledLines(r.renderInline(headingText, &r.heading), maxWidth)...)
+		if level, headingText, ok := parseHeading(line); ok {
+			style := r.headingStyle(level)
+			out = append(out, wrapStyledLines(r.renderInline(headingText, &style), maxWidth)...)
 			i++
 			continue
 		}

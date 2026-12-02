@@ -27,13 +27,14 @@ type answer struct {
 }
 
 type Question struct {
-	palette ui.Palette
-	request domain.RuntimeRequest
-	step    int
-	answers []answer
-	editing bool
-	warning string
-	input   textinput.Model
+	palette      ui.Palette
+	request      domain.RuntimeRequest
+	step         int
+	reviewCursor int
+	answers      []answer
+	editing      bool
+	warning      string
+	input        textinput.Model
 }
 
 func NewQuestion(palette ui.Palette, request domain.RuntimeRequest) (Question, tea.Cmd) {
@@ -89,7 +90,7 @@ func (q Question) with(change answer) Question {
 }
 
 func (q Question) enter(step int) (Question, tea.Cmd) {
-	q.step, q.editing, q.warning = step, false, ""
+	q.step, q.reviewCursor, q.editing, q.warning = step, 0, false, ""
 	q.input.Blur()
 	if step >= len(q.request.Questions) || len(q.current().Options) > 0 {
 		return q, nil
@@ -133,12 +134,18 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 			}
 			return q.submit()
 		case "esc":
+			if !armed {
+				return q, Result{Handled: true}
+			}
 			return q.dismiss()
 		}
 		return q, Result{}
 	}
 	switch name {
 	case "esc":
+		if !armed {
+			return q, Result{Handled: true}
+		}
 		return q.dismiss()
 	case "left", "h", "shift+tab":
 		return q.move(-1)
@@ -154,6 +161,14 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 		return q.choose(q.answers[q.step].cursor)
 	}
 	if q.reviewing() {
+		switch name {
+		case "up", "k":
+			q.reviewCursor = max(q.reviewCursor-1, 0)
+			return q, Result{Handled: true}
+		case "down", "j":
+			q.reviewCursor = min(q.reviewCursor+1, max(len(q.request.Questions)-1, 0))
+			return q, Result{Handled: true}
+		}
 		return q, Result{}
 	}
 	change := q.answers[q.step]
@@ -294,7 +309,11 @@ func (q Question) Click(x, y int, size Size, armed bool) (Prompt, Result) {
 }
 
 func (q Question) Scroll(delta int, _ Size) Prompt {
-	if q.editing || q.reviewing() || len(q.request.Questions) == 0 {
+	if q.editing || len(q.request.Questions) == 0 {
+		return q
+	}
+	if q.reviewing() {
+		q.reviewCursor = min(max(q.reviewCursor+delta, 0), len(q.request.Questions)-1)
 		return q
 	}
 	change := q.answers[q.step]
@@ -305,7 +324,7 @@ func (q Question) Scroll(delta int, _ Size) Prompt {
 func (q Question) View(size Size) []string { return q.layout(size).rows }
 
 func (q Question) layout(size Size) sheet {
-	s := newSheet(q.palette, q.palette.Selected, size.Width).add("")
+	s := newSheet(q.palette, q.palette.Build, size.Width).add("")
 	text, muted := ui.Fg(q.palette.Text), ui.Fg(q.palette.Muted)
 	if len(q.request.Questions) == 0 {
 		return s.text(q.request.Prompt, q.palette.Text).add("").
@@ -323,12 +342,31 @@ func (q Question) layout(size Size) sheet {
 	s = s.add(text.Bold(true).Render(title))
 	keys := []string{"↑↓", "select", "enter", "choose"}
 	if q.reviewing() {
+		blocks := make([][]string, len(q.request.Questions))
 		for i, question := range q.request.Questions {
 			label := cmp.Or(question.Header, question.Question)
 			given := cmp.Or(strings.Join(q.values(i), ", "), "(no answer)")
-			s = s.clickable(i, muted.Render(ui.Sanitize(label)+": ")+text.Render(ui.Sanitize(given)))
+			rowStyle := text
+			if i == q.reviewCursor && len(q.request.Questions) > 1 {
+				rowStyle = ui.Fg(q.palette.Secondary).Background(q.palette.Element)
+			}
+			blocks[i] = []string{muted.Render(ui.Sanitize(label)+": ") + rowStyle.Render(ui.Sanitize(given))}
 		}
-		keys = []string{"enter", "submit"}
+		room := max(size.Height-len(s.rows)-3, 1)
+		cursor := min(max(q.reviewCursor, 0), len(blocks)-1)
+		first := windowStart(blocks, cursor, room)
+		used := 0
+		for i := first; i < len(blocks); i++ {
+			if used > 0 && used+len(blocks[i]) > room {
+				break
+			}
+			s, used = s.clickable(i, blocks[i]...), used+len(blocks[i])
+		}
+		if len(blocks) > room {
+			keys = []string{"↑↓", "scroll", "enter", "submit"}
+		} else {
+			keys = []string{"enter", "submit"}
+		}
 	} else {
 		s = s.text(q.current().Question, q.palette.Text).add("")
 		s = q.options(s, size.Height-len(s.rows)-3)

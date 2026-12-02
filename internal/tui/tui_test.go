@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
 // fakeBackend is a rich, thread-safe in-memory Backend used by headless Bubble Tea tests.
@@ -36,6 +37,7 @@ type fakeBackend struct {
 	providers           []provider.ProbeResult
 	discoveredProviders map[domain.ProviderInstanceID]provider.ProbeResult
 	workflows           map[domain.ProjectID][]WorkflowOverview
+	workflowDefs        map[domain.ProjectID][]WorkflowDefinition
 	diffs               map[domain.CheckpointID]*checkpoint.DiffResult
 	thrDiffs            map[domain.ThreadID]*checkpoint.DiffResult
 	uncommittedDiff     checkpoint.DiffResult
@@ -59,6 +61,9 @@ type fakeBackend struct {
 	rollbackInputs      []RollbackCheckpointInput
 	answeredAsks        []AnswerWorkflowAskInput
 	resumedWorkflows    []domain.WorkflowRunID
+	startedWorkflows    []string
+	cancelledWorkflows  []domain.WorkflowRunID
+	addedProjects       []string
 	listWorkflowsCalls  int
 	archivedThreads     []domain.ThreadID
 	deletedThreads      []domain.ThreadID
@@ -500,6 +505,28 @@ func (f *fakeBackend) LoadSnapshot(context.Context) (domain.ShellSnapshot, error
 		Threads:          active,
 		ArchivedThreads:  archived,
 	}, nil
+}
+
+func (f *fakeBackend) AddProject(_ context.Context, path string) (domain.Project, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := filepath.Clean(path)
+	f.addedProjects = append(f.addedProjects, clean)
+	for _, p := range f.projects {
+		if filepath.Clean(p.WorkspaceRoot) == clean {
+			return p, nil
+		}
+	}
+	now := time.Now().UTC()
+	proj := domain.Project{
+		ID:            domain.ProjectID(fmt.Sprintf("prj_added_%d", len(f.projects)+1)),
+		Title:         filepath.Base(clean),
+		WorkspaceRoot: clean,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	f.projects = append(f.projects, proj)
+	return proj, nil
 }
 
 func (f *fakeBackend) GetThread(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -1035,6 +1062,48 @@ func (f *fakeBackend) ListWorkflows(_ context.Context, projectID domain.ProjectI
 	defer f.mu.Unlock()
 	f.listWorkflowsCalls++
 	return append([]WorkflowOverview(nil), f.workflows[projectID]...), nil
+}
+
+func (f *fakeBackend) ListWorkflowDefs(_ context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]WorkflowDefinition(nil), f.workflowDefs[projectID]...), nil
+}
+
+func (f *fakeBackend) StartWorkflow(_ context.Context, projectID domain.ProjectID, nameOrPath string, _ map[string]any) (WorkflowOverview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startedWorkflows = append(f.startedWorkflows, nameOrPath)
+	overview := WorkflowOverview{
+		Run: domain.WorkflowRun{
+			ID:           domain.WorkflowRunID(fmt.Sprintf("wfr_started_%d", len(f.startedWorkflows))),
+			ProjectID:    projectID,
+			WorkflowName: nameOrPath,
+			Title:        nameOrPath,
+			Status:       domain.WorkflowRunCompleted,
+		},
+	}
+	if f.workflows == nil {
+		f.workflows = make(map[domain.ProjectID][]WorkflowOverview)
+	}
+	f.workflows[projectID] = append([]WorkflowOverview{overview}, f.workflows[projectID]...)
+	return overview, nil
+}
+
+func (f *fakeBackend) CancelWorkflow(_ context.Context, runID domain.WorkflowRunID, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelledWorkflows = append(f.cancelledWorkflows, runID)
+	for pid, list := range f.workflows {
+		for i := range list {
+			if list[i].Run.ID == runID {
+				list[i].Run.Status = domain.WorkflowRunCancelled
+				f.workflows[pid] = list
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 func (f *fakeBackend) AnswerWorkflowAsk(_ context.Context, input AnswerWorkflowAskInput) error {
@@ -1722,16 +1791,16 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 
 	m = leader(t, m, 'd')
 	m = sendKey(t, m, typed('r'))
-	assertScreen(t, m, nil, []string{"Revert to this checkpoint?"})
+	assertScreen(t, m, nil, []string{"Revert Turn 1?"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	openTurn()
-	assertScreen(t, m, []string{"Revert to this checkpoint?", "Revert and keep changes", "Revert files too"}, []string{"worktree only"})
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert and keep changes", "Revert files too"}, []string{"shared checkout", "local checkout"})
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_1" || fb.rollbackInputs[0].RestoreFiles {
 		t.Fatalf("expected the default rollback to keep files, got %+v", fb.rollbackInputs)
 	}
-	assertScreen(t, m, []string{"Build the Bubble Tea TUI layout."}, []string{"Revert to this checkpoint?"})
+	assertScreen(t, m, []string{"Build the Bubble Tea TUI layout."}, []string{"Revert Turn 1?"})
 	if !strings.Contains(m.composer.Value(), "Build the Bubble Tea TUI layout.") {
 		t.Errorf("expected original prompt restored to composer, got %q", m.composer.Value())
 	}
@@ -1741,11 +1810,14 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	openTurn()
-	assertScreen(t, m, []string{"worktree only"}, nil)
+	assertScreen(t, m, []string{"shared checkout"}, nil)
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 2 || fb.rollbackInputs[1].RestoreFiles {
-		t.Fatalf("reverting files must stay blocked outside an isolated worktree, got %+v", fb.rollbackInputs)
+	assertScreen(t, m, []string{"Shared workspace warning", "Force revert files"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.rollbackInputs) != 2 || !fb.rollbackInputs[1].RestoreFiles || !fb.rollbackInputs[1].Force {
+		t.Fatalf("confirming shared-workspace warning must perform forced file revert, got %+v", fb.rollbackInputs)
 	}
 
 	_ = fb.SwitchProvider(context.Background(), "thr_1", domain.ModelSelection{InstanceID: "acp-local", Model: "acp-default"})
@@ -2306,6 +2378,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 	defer m.Close()
 	m.now = func() time.Time { return clock }
 	ctrl := func(code rune) { m = sendKey(t, m, press(code, tea.ModCtrl)) }
+	alt := func(code rune) { m = sendKey(t, m, press(code, tea.ModAlt)) }
 	line := func(label string) int {
 		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(row string) bool { return strings.Contains(row, label) })
 	}
@@ -2317,7 +2390,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 		t.Fatalf("expected the settled thread under Settled and a working thread:\n%s", screen(m))
 	}
 
-	ctrl('f')
+	alt('p')
 	if !pinned() || line("Pinned") < 0 {
 		t.Fatalf("expected the current thread pinned:\n%s", screen(m))
 	}
@@ -2335,7 +2408,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 		t.Fatalf("the selection must follow a thread that moves between groups:\n%s", screen(m))
 	}
 
-	ctrl('f')
+	alt('p')
 	clock = clock.Add(time.Minute)
 	ctrl('z')
 	if !pinned() {
@@ -2368,7 +2441,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 	}
 
 	m = typeText(t, m, "Finished")
-	ctrl('a')
+	alt('a')
 	if !slices.Contains(fb.archivedThreads, domain.ThreadID("thr_3")) || line("Finished Cleanup") >= 0 {
 		t.Fatalf("expected the archived thread hidden:\n%s", screen(m))
 	}
@@ -3730,7 +3803,7 @@ func TestRollbackRestoresPromptAndStashesDraftForBothModes(t *testing.T) {
 
 	m = typeText(t, m, "unsaved draft note")
 	m = leader(t, m, 'u')
-	assertScreen(t, m, []string{"Revert to this checkpoint?", "Revert files too"}, nil)
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert files too"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -3742,6 +3815,11 @@ func TestRollbackRestoresPromptAndStashesDraftForBothModes(t *testing.T) {
 	}
 
 	m = sendKey(t, m, press('c', tea.ModCtrl))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
+		t.Fatalf("expected ctrl+c cleared prompt stashed and restorable first, got %q", m.composer.Value())
+	}
+	m = m.withComposer(m.composer.Reset())
 	m = sendKey(t, m, press('s', tea.ModCtrl))
 	if m.composer.Value() != "unsaved draft note" {
 		t.Fatalf("expected previous draft stashed and restorable, got %q", m.composer.Value())
@@ -3784,6 +3862,7 @@ func TestFreeTextQuestionShowsBackHintWhileEditing(t *testing.T) {
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
+	m, tick := fakeClock(m)
 	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID:        "req_free",
@@ -3800,6 +3879,7 @@ func TestFreeTextQuestionShowsBackHintWhileEditing(t *testing.T) {
 		t.Fatalf("first esc while editing should exit edit mode, not dismiss")
 	}
 	assertScreen(t, m, []string{"esc dismiss"}, nil)
+	tick()
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_free"}) {
 		t.Fatalf("second esc should dismiss free-text question, got %+v", fb.dismissedRequests)
@@ -3851,5 +3931,414 @@ func TestMutationErrorAndEditQueuedPromptPreserveToast(t *testing.T) {
 	}
 	if got.composer.Value() != "recovered draft" {
 		t.Fatalf("expected composer text recovered, got %q", got.composer.Value())
+	}
+}
+
+func TestFirstRunNoProjectOnboardingAndAddProject(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = nil
+	fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+	m := NewModel(fb)
+	defer m.Close()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = runCmd(t, next.(Model), m.Init())
+
+	assertScreen(t, m, []string{"No project registered"}, nil)
+	m = typeText(t, m, "hello world")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 0 {
+		t.Fatalf("submitting without a project must not call CreateThread, got %+v", fb.createdInputs)
+	}
+	if m.composer.Value() != "hello world" {
+		t.Fatalf("draft must be preserved when no project is registered, got %q", m.composer.Value())
+	}
+	assertScreen(t, m, []string{"/project add"}, nil)
+
+	m = sendKey(t, m, press('o', tea.ModCtrl))
+	assertScreen(t, m, []string{"Add project directory"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	projectDir := t.TempDir()
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/project add "+projectDir)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.addedProjects, []string{filepath.Clean(projectDir)}) {
+		t.Fatalf("expected project added via /project add, got %v", fb.addedProjects)
+	}
+	if m.activeProjectID() == "" {
+		t.Fatal("expected activeProjectID set after adding project")
+	}
+}
+
+func TestNilActiveProjGuardsPreventPanics(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, _ = m.selectThread("thr_2")
+	if m.activeThreadID != "thr_2" || m.activeProj != nil {
+		t.Fatalf("expected activeThreadID=thr_2 with nil activeProj, got id=%q proj=%v", m.activeThreadID, m.activeProj)
+	}
+	m, _ = m.setPermissions(domain.RuntimeModeAuto)
+
+	m2 := bootModel(t, fb, 120, 36)
+	defer m2.Close()
+	m2, _ = m2.openMessage(transcript.OpenMessage{Turn: 1, Text: "Build the Bubble Tea TUI layout."})
+	nextAny, _ := m2.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadDeleted, ThreadID: "thr_1"}})
+	got := nextAny.(Model)
+	if got.activeProj != nil {
+		t.Fatal("expected activeProj cleared after EventThreadDeleted")
+	}
+}
+
+func TestUnavailableProviderWarningAndDisabledModels(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	for i := range fb.providers {
+		fb.providers[i].Available = false
+		fb.providers[i].Error = "CLI not found in PATH"
+	}
+	m := NewModel(fb)
+	defer m.Close()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = runCmd(t, next.(Model), m.Init())
+
+	assertScreen(t, m, []string{"unavailable", "xocode doctor"}, nil)
+
+	m = leader(t, m, 'm')
+	assertScreen(t, m, []string{"unavailable"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.providerSwitches) != 0 || len(fb.modelSelections) != 0 {
+		t.Fatalf("unavailable provider models must not be selectable, got switches=%+v sets=%+v", fb.providerSwitches, fb.modelSelections)
+	}
+}
+
+func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	delete(fb.threads, "thr_2")
+	fb.threads["thr_1"].Thread.WorktreePath = ""
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = leader(t, m, 'u')
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert files too", "local checkout"}, []string{"shared checkout"})
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles || fb.rollbackInputs[0].Force {
+		t.Fatalf("sole local-checkout thread must revert files without bypassing isolation check (Force=false), got %+v", fb.rollbackInputs)
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/checkpoints")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Checkpoints", "#1", "+45 -12", "cccc3333dd", "#0 Baseline"}, nil)
+	m = sendKey(t, m, press('f', tea.ModAlt))
+	if len(fb.forkInputs) != 1 || fb.forkInputs[0].SourcePoint.Type != "checkpoint" {
+		t.Fatalf("alt+f in checkpoints dialog must fork from checkpoint, got %+v", fb.forkInputs)
+	}
+
+	subRunID := domain.RunID("run_sub_active")
+	fbSub := newFakeBackend()
+	delete(fbSub.threads, "thr_2")
+	fbSub.threads["thr_1"].Thread.WorktreePath = ""
+	fbSub.threads["thr_sub_hidden"].Runs = []domain.Run{{
+		ID: subRunID, ThreadID: "thr_sub_hidden", Status: domain.RunStatusRunning,
+	}}
+	mSub := bootModel(t, fbSub, 140, 40)
+	defer mSub.Close()
+
+	mSub = leader(t, mSub, 'u')
+	assertScreen(t, mSub, []string{"Revert Turn 1?", "Revert files too", "shared checkout"}, []string{"local checkout"})
+	mSub = sendKey(t, mSub, press(tea.KeyDown))
+	mSub = sendKey(t, mSub, press(tea.KeyEnter))
+	assertScreen(t, mSub, []string{"Shared workspace warning", "Force revert files"}, nil)
+	if len(fbSub.rollbackInputs) != 0 {
+		t.Fatalf("active subagent conflict must require confirmation before rollback, got %+v", fbSub.rollbackInputs)
+	}
+
+	now := time.Now()
+	fbArch := newFakeBackend()
+	fbArch.threads["thr_1"].Thread.WorktreePath = ""
+	fbArch.threads["thr_2"].Thread.ArchivedAt = &now
+	mArch := bootModel(t, fbArch, 140, 40)
+	defer mArch.Close()
+
+	mArch = leader(t, mArch, 'u')
+	assertScreen(t, mArch, []string{"Revert Turn 1?", "Revert files too", "shared checkout"}, []string{"local checkout"})
+}
+
+func TestKeyboardHalfPageAndLineScrollRespectsComposerInput(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var longReply strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&longReply, "Paragraph line %02d for scrolling.\n\n", i)
+	}
+	fb.threads["thr_1"].TurnItems = append(fb.threads["thr_1"].TurnItems, domain.TurnItem{
+		ID: "itm_long", Type: domain.TurnItemAssistantMessage, ThreadID: "thr_1", Ordinal: 50,
+		Status: domain.TurnItemStatusCompleted, Text: longReply.String(),
+	})
+	m := bootModel(t, fb, 120, 24)
+	defer m.Close()
+
+	before := screen(m)
+	m = sendKey(t, m, press('u', tea.ModCtrl))
+	afterHalfUp := screen(m)
+	if afterHalfUp == before || !strings.Contains(afterHalfUp, "Jump to latest") {
+		t.Fatalf("ctrl+u on empty composer must scroll transcript up")
+	}
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModCtrl))
+	if !strings.Contains(screen(m), "Jump to latest") {
+		t.Fatalf("ctrl+up must scroll transcript up by a line")
+	}
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModCtrl))
+
+	m = typeText(t, m, "draft text")
+	m = sendKey(t, m, press('u', tea.ModCtrl))
+	if m.composer.Value() != "" {
+		t.Fatalf("ctrl+u with non-empty composer should kill line, got %q", m.composer.Value())
+	}
+}
+
+func TestWorkflowFreeTextAskStartAndCancel(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.workflows["prj_1"] = []WorkflowOverview{
+		{
+			Run: domain.WorkflowRun{
+				ID: "wfr_free", ProjectID: "prj_1", WorkflowName: "notes", Title: "Release notes", Status: domain.WorkflowRunPaused,
+			},
+			Steps: []domain.WorkflowStep{{Name: "ask-note", Kind: "ask", Status: domain.WorkflowStepWaiting}},
+			Asks: []domain.WorkflowAsk{{
+				ID: "wfa_free", WorkflowRunID: "wfr_free", StepName: "ask-note",
+				Question: "Summarize this release:", Status: domain.WorkflowAskPending,
+			}},
+		},
+		{
+			Run: domain.WorkflowRun{
+				ID: "wfr_failed", ProjectID: "prj_1", WorkflowName: "ci", Title: "Failed build", Status: domain.WorkflowRunFailed,
+			},
+		},
+	}
+	fb.workflowDefs = map[domain.ProjectID][]WorkflowDefinition{
+		"prj_1": {{Name: "deploy", Description: "Run deployment", StepCount: 2}},
+	}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Release notes", "Start workflow", "deploy"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Summarize this release:", "Answer"}, []string{"Approve"})
+	m = typeText(t, m, "Shipped TUI UX polish")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	want := AnswerWorkflowAskInput{RunID: "wfr_free", AskID: "wfa_free", Choice: "Shipped TUI UX polish"}
+	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0] != want {
+		t.Fatalf("free-text ask answer = %+v, want [%+v]", fb.answeredAsks, want)
+	}
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	if !slices.Equal(fb.cancelledWorkflows, []domain.WorkflowRunID{"wfr_free"}) {
+		t.Fatalf("expected alt+x confirmed to cancel workflow, got %v", fb.cancelledWorkflows)
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	if !slices.Equal(fb.cancelledWorkflows, []domain.WorkflowRunID{"wfr_free"}) {
+		t.Fatalf("failed workflow run must not be cancellable, got %v", fb.cancelledWorkflows)
+	}
+	assertScreen(t, m, []string{"cannot be cancelled"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.startedWorkflows, []string{"deploy"}) {
+		t.Fatalf("expected workflow definition started, got %v", fb.startedWorkflows)
+	}
+}
+
+func TestDockEscGuardPermissionHotkeysAndScrollableQuestionReview(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_perm", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			Prompt: "Run build?",
+			Options: []domain.ApprovalOption{
+				{Decision: domain.ApprovalAccept, Label: "Allow once"},
+				{Decision: domain.ApprovalDecline, Label: "Deny"},
+			},
+		}}
+	})
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.dismissedRequests) != 0 {
+		t.Fatalf("unarmed esc must not dismiss permission prompt, got %v", fb.dismissedRequests)
+	}
+	tick()
+	m = sendKey(t, m, typed('2'))
+	if len(fb.requestResponses) != 0 {
+		t.Fatalf("pressing 2 must only highlight option 2 without submitting")
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 1 || fb.requestResponses[0].Decision == nil || *fb.requestResponses[0].Decision != domain.ApprovalDecline {
+		t.Fatalf("expected Enter after 2 to submit Decline, got %+v", fb.requestResponses)
+	}
+
+	var questions []domain.UserInputQuestion
+	for i := range 6 {
+		questions = append(questions, domain.UserInputQuestion{
+			ID: fmt.Sprintf("q%d", i+1), Header: fmt.Sprintf("Field %d", i+1),
+			Question: fmt.Sprintf("Pick %d", i+1),
+			Options:  []domain.UserInputQuestionOption{{Label: fmt.Sprintf("Opt %d", i+1), Value: fmt.Sprintf("v%d", i+1)}},
+		})
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 14})
+	m = showThread(t, fb, next.(Model), func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_multi", ThreadID: "thr_1", Kind: domain.RequestKindUserInput,
+			Status: domain.RuntimeRequestPending, Questions: questions,
+		}}
+	})
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.dismissedRequests) != 0 {
+		t.Fatalf("unarmed esc must not dismiss question prompt")
+	}
+	tick()
+	for range 6 {
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
+	assertScreen(t, m, []string{"Review your answers", "Field 1"}, nil)
+	for range 5 {
+		m = sendKey(t, m, press(tea.KeyDown))
+	}
+	assertScreen(t, m, []string{"Review your answers", "Field 6"}, nil)
+}
+
+func TestThreadsReadlineSafetySlashArchiveDeleteAndCompactHeader(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 100, 30)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"Implement TUI", "⎇ main (wt)"}, nil)
+
+	m.git = newGitState(checkpoint.WorkspaceGitStatus{Branch: "feat/tui"}, nil)
+	footer := m.sidebarFooter(40)[0]
+	if !strings.Contains(ansi.Strip(footer), ":feat/tui") {
+		t.Fatalf("expected full branch in sidebar footer, got %q", ansi.Strip(footer))
+	}
+	if mutedFeat := lipgloss.NewStyle().Foreground(m.palette.Muted).Render("feat/"); strings.Contains(footer, mutedFeat) {
+		t.Fatalf("branch prefix feat/ must not be muted as a directory path: %q", footer)
+	}
+
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"⎇ feat/tui (wt)"}, nil)
+	m = typeText(t, m, "Implement")
+	m = sendKey(t, m, press('a', tea.ModCtrl))
+	if len(fb.archivedThreads) != 0 {
+		t.Fatalf("ctrl+a must not archive while searching in Threads dialog, got %v", fb.archivedThreads)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = typeText(t, m, "/archive")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Contains(fb.archivedThreads, domain.ThreadID("thr_1")) {
+		t.Fatalf("expected /archive to archive active thread, got %v", fb.archivedThreads)
+	}
+	m = typeText(t, m, "/delete")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Delete thread?", "Delete permanently"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Contains(fb.deletedThreads, domain.ThreadID("thr_1")) {
+		t.Fatalf("expected confirmed /delete to delete thread, got %v", fb.deletedThreads)
+	}
+}
+
+func TestCtrlCStashesDraftAndDoubleCtrlCGuardsBusyBackgroundThreads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].Runs = []domain.Run{{ID: "run_bg", ThreadID: "thr_2", Ordinal: 1, Status: domain.RunStatusRunning}}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	ctrlC := press('c', tea.ModCtrl)
+
+	m = typeText(t, m, "important prompt")
+	m = sendKey(t, m, ctrlC)
+	if m.composer.Value() != "" {
+		t.Fatalf("expected composer cleared, got %q", m.composer.Value())
+	}
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "important prompt" {
+		t.Fatalf("expected ctrl+c cleared draft restorable via ctrl+s, got %q", m.composer.Value())
+	}
+	m = sendKey(t, m, ctrlC)
+
+	nextAny, cmd := m.Update(ctrlC)
+	m = nextAny.(Model)
+	if cmd == nil {
+		t.Fatal("expected warning toast & chord timer on first ctrl+c with busy background thread")
+	}
+	if _, quit := cmd().(tea.QuitMsg); quit {
+		t.Fatal("first ctrl+c must not quit when background threads are running")
+	}
+	assertScreen(t, m, []string{"Active threads running or waiting", "press ctrl+c again", "to quit"}, nil)
+
+	_, cmd = m.Update(ctrlC)
+	if cmd == nil {
+		t.Fatal("second ctrl+c must quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("expected tea.QuitMsg on second ctrl+c")
+	}
+}
+
+func TestSlashAttachPlanReopenAndEventResync(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+
+	sample := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(sample, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = typeText(t, m, "/attach "+sample)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(m.composer.Draft().Files(), []string{sample}) {
+		t.Fatalf("expected /attach to attach %s, got %v", sample, m.composer.Draft().Files())
+	}
+	m = m.withComposer(m.composer.Reset())
+
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) { proposePlan(p, 1) })
+	tick()
+	assertScreen(t, m, []string{"Plan ready"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, nil, []string{"Plan ready"})
+	m = typeText(t, m, "/plan")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Plan ready"}, nil)
+
+	fb.mu.Lock()
+	fb.threads["thr_1"].Thread.Title = "Resynced Title"
+	fb.mu.Unlock()
+	nextAny, cmd := m.Update(backendEventMsg{ok: true, event: Event{Type: EventResync}})
+	m = runCmd(t, nextAny.(Model), cmd)
+	if m.activeProj == nil || m.activeProj.Thread.Title != "Resynced Title" {
+		t.Fatalf("expected EventResync to reload active thread, got %+v", m.activeProj)
 	}
 }

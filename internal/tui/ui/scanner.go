@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	ScannerInterval = 40 * time.Millisecond
+	ScannerInterval = 80 * time.Millisecond
 	scannerCells    = 8
 	scannerTrail    = 6
 	holdAtEnd       = 9
