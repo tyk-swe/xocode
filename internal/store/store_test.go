@@ -616,3 +616,124 @@ func TestParseTimeNormalizesRFC3339OffsetToUTC(t *testing.T) {
 		t.Fatalf("parseTime = %v (%v), want %v (UTC)", got, got.Location(), want)
 	}
 }
+
+func TestOutboxReconcileCancelsRollbackAndUnknownRunningEffects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	rbEff := domain.NewEffectID()
+	unknownEff := domain.NewEffectID()
+	nextEff := domain.NewEffectID()
+
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{
+		{
+			ID:          rbEff,
+			CommandID:   domain.NewCommandID(),
+			ThreadID:    tid,
+			Request:     domain.OutboxEffectRequest{Type: domain.EffectProviderThreadRollback},
+			AvailableAt: &now,
+		},
+		{
+			ID:          unknownEff,
+			CommandID:   domain.NewCommandID(),
+			ThreadID:    domain.NewThreadID(),
+			Request:     domain.OutboxEffectRequest{Type: domain.OutboxEffectType("unknown.future-effect")},
+			AvailableAt: &now,
+		},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || !ok {
+		t.Fatalf("ClaimNext 1: ok=%v err=%v", ok, err)
+	}
+	claimedUnknown, ok, err := s.Outbox().ClaimNext(ctx, "worker-2", now)
+	if err != nil || !ok || claimedUnknown.ID != unknownEff {
+		t.Fatalf("ClaimNext 2: id=%s ok=%v err=%v", claimedUnknown.ID, ok, err)
+	}
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+		ID:          nextEff,
+		CommandID:   domain.NewCommandID(),
+		ThreadID:    claimedUnknown.ThreadID,
+		Request:     domain.OutboxEffectRequest{Type: domain.EffectCheckpointCapture},
+		AvailableAt: &now,
+	}}); err != nil {
+		t.Fatalf("Enqueue follow-up: %v", err)
+	}
+
+	res, err := s.Outbox().ReconcileAfterProcessLoss(ctx, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ReconcileAfterProcessLoss: %v", err)
+	}
+	if res.Cancelled != 2 || res.Requeued != 0 {
+		t.Fatalf("reconcile = %+v, want Cancelled=2 Requeued=0", res)
+	}
+	gotRB, _, _ := s.Outbox().Get(ctx, rbEff)
+	gotUnknown, _, _ := s.Outbox().Get(ctx, unknownEff)
+	if gotRB.Status != domain.OutboxStatusCancelled || gotUnknown.Status != domain.OutboxStatusCancelled {
+		t.Fatalf("expected rollback & unknown effects cancelled, got rb=%s unknown=%s", gotRB.Status, gotUnknown.Status)
+	}
+	claimedNext, ok, err := s.Outbox().ClaimNext(ctx, "worker-3", now.Add(2*time.Second))
+	if err != nil || !ok || claimedNext.ID != nextEff {
+		t.Fatalf("expected lane unblocked after unknown running effect cancelled, got id=%s ok=%v err=%v", claimedNext.ID, ok, err)
+	}
+}
+
+func TestOutboxClaimNextOfTypesRespectsLaneFIFO(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	tidBlocked := domain.NewThreadID()
+	tidFree := domain.NewThreadID()
+
+	startEff := domain.NewEffectID()
+	blockedCtrl := domain.NewEffectID()
+	freeCtrl := domain.NewEffectID()
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{
+		{ID: startEff, CommandID: domain.NewCommandID(), ThreadID: tidBlocked, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnStart}, AvailableAt: &now},
+		{ID: blockedCtrl, CommandID: domain.NewCommandID(), ThreadID: tidBlocked, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnInterrupt}, AvailableAt: &now},
+		{ID: freeCtrl, CommandID: domain.NewCommandID(), ThreadID: tidFree, Request: domain.OutboxEffectRequest{Type: domain.EffectRuntimeRequestRespond}, AvailableAt: &now},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	ctrlTypes := []domain.OutboxEffectType{domain.EffectProviderTurnInterrupt, domain.EffectRuntimeRequestRespond}
+	claimed, ok, err := s.Outbox().ClaimNextOfTypes(ctx, "ctrl-1", now, ctrlTypes)
+	if err != nil || !ok || claimed.ID != freeCtrl {
+		t.Fatalf("expected free thread control effect %s, got id=%s ok=%v err=%v", freeCtrl, claimed.ID, ok, err)
+	}
+	if _, ok, err := s.Outbox().ClaimNextOfTypes(ctx, "ctrl-1", now, ctrlTypes); err != nil || ok {
+		t.Fatalf("expected blocked control effect to stay behind pending start effect, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestRelayTransitionRejectsEmptyFromAndWorkflowAnswerAskIsConditional(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if ok, err := s.Relay().Transition(ctx, domain.NewCommandID(), RelayApplied, ""); err == nil || ok {
+		t.Fatalf("expected error on empty from statuses, got ok=%v err=%v", ok, err)
+	}
+
+	now := time.Now().UTC()
+	runID := domain.NewWorkflowRunID()
+	stepID := domain.NewWorkflowStepID()
+	askID := domain.NewWorkflowAskID()
+	if err := s.Workflows().UpsertRun(ctx, domain.WorkflowRun{
+		ID: runID, ProjectID: domain.NewProjectID(), WorkflowName: "wf", Status: domain.WorkflowRunPaused, StartedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	if err := s.Workflows().UpsertAsk(ctx, domain.WorkflowAsk{
+		ID: askID, WorkflowRunID: runID, StepID: stepID, StepName: "gate", Status: domain.WorkflowAskCancelled, Question: "Proceed?", AskedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertAsk: %v", err)
+	}
+	answered, err := s.Workflows().AnswerAsk(ctx, askID, "yes", "", now)
+	if err != nil || answered {
+		t.Fatalf("expected cancelled ask not to be answerable, answered=%v err=%v", answered, err)
+	}
+}

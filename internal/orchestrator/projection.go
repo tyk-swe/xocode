@@ -423,6 +423,29 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 				proj.Runs[i].Status = domain.RunStatusRolledBack
 			}
 		}
+		for i := range proj.Plans {
+			if proj.Plans[i].RunID != nil {
+				if _, ok := rolledBack[*proj.Plans[i].RunID]; ok && proj.Plans[i].Status != domain.PlanStatusSuperseded {
+					proj.Plans[i].Status = domain.PlanStatusSuperseded
+				}
+			}
+		}
+		for i := range proj.RuntimeRequests {
+			req := &proj.RuntimeRequests[i]
+			if req.Status != domain.RuntimeRequestPending || req.RunID == nil {
+				continue
+			}
+			if _, ok := rolledBack[*req.RunID]; ok {
+				ts := ev.OccurredAt
+				req.Status = domain.RuntimeRequestCancelled
+				req.ResolvedAt = &ts
+				req.Reason = "Rolled back"
+				req.ResponseCapability = domain.RuntimeRequestResponseCapability{
+					Type:   "not_resumable",
+					Reason: "Rolled back",
+				}
+			}
+		}
 		staleCPs := toSet(p.StaleCheckpointIDs)
 		for i := range proj.Checkpoints {
 			if _, ok := staleCPs[proj.Checkpoints[i].ID]; ok {
@@ -484,6 +507,16 @@ func sameRunIDPtr(a, b *domain.RunID) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+func RebuildProjectionFromEvents(events []domain.StoredEvent) (domain.ThreadProjection, error) {
+	var proj domain.ThreadProjection
+	for _, se := range events {
+		if err := ApplyEvent(&proj, se.Event); err != nil {
+			return domain.ThreadProjection{}, fmt.Errorf("rebuild projection at seq %d (%s): %w", se.Sequence, se.Event.Type, err)
+		}
+	}
+	return proj, nil
 }
 
 func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {

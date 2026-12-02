@@ -82,6 +82,9 @@ func (s *RelayStore) Transition(
 	detail string,
 	from ...RelayStatus,
 ) (bool, error) {
+	if len(from) == 0 {
+		return false, fmt.Errorf("relay store move %s to %s: at least one source status is required", id, to)
+	}
 	args := make([]any, 0, 4+len(from))
 	args = append(args, to, detail, formatTime(time.Now()), string(id))
 	for _, status := range from {

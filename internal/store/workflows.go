@@ -204,8 +204,15 @@ func (s *WorkflowStore) AnswerAsk(
 	ask.Choice = choice
 	ask.Reason = reason
 	ask.AnsweredAt = &ts
-	if err := s.UpsertAsk(ctx, ask); err != nil {
-		return false, err
+	raw, err := json.Marshal(ask)
+	if err != nil {
+		return false, fmt.Errorf("workflow store marshal ask: %w", err)
 	}
-	return true, nil
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("workflow store answer ask (%s)", askID),
+		`UPDATE workflow_asks
+		SET status = ?, payload_json = ?, answered_at = ?
+		WHERE ask_id = ? AND status = 'pending'`,
+		string(ask.Status), string(raw), formatNullTime(ask.AnsweredAt), string(askID),
+	)
 }

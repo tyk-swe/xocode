@@ -10,6 +10,13 @@ import (
 
 type threadAmendment func(*threadChange) error
 
+func validateReceiptMatch(existing domain.CommandReceipt, cmdType domain.CommandType, aggID string) error {
+	if existing.CommandType != cmdType || (aggID != "" && existing.AggregateID != aggID) {
+		return fmt.Errorf("%w: command %s was already used for another request", ErrCommandRejected, existing.CommandID)
+	}
+	return nil
+}
+
 func (e *Engine) amendThread(
 	ctx context.Context,
 	threadID domain.ThreadID,
@@ -21,8 +28,13 @@ func (e *Engine) amendThread(
 	unlock := e.lockThread(threadID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil || found {
-		return existing, err
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+		return domain.CommandReceipt{}, err
+	} else if found {
+		if err := validateReceiptMatch(existing, cmdType, string(threadID)); err != nil {
+			return domain.CommandReceipt{}, err
+		}
+		return existing, nil
 	}
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil {
@@ -191,6 +203,23 @@ func (e *Engine) recordUnconfirmedAnswer(
 		return nil
 	}
 	failure.Message = "Answer delivery not confirmed. " + failure.Message
+	updatedReq := *req
+	updatedReq.Reason = failure.Message
+	if err := change.emit(domain.EventRuntimeRequestUpdated, updatedReq, updatedReq.RunID, &updatedReq.NodeID); err != nil {
+		return err
+	}
+	for _, item := range change.proj.TurnItems {
+		if item.RequestID == nil || *item.RequestID != requestID {
+			continue
+		}
+		item.Status = domain.TurnItemStatusFailed
+		item.Reason = failure.Message
+		item.UpdatedAt = change.now
+		if err := change.emitItem(item); err != nil {
+			return err
+		}
+		break
+	}
 	if err := change.emitItem(errorItem(change, *run, failure)); err != nil {
 		return err
 	}

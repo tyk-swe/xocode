@@ -118,7 +118,37 @@ func (s *OutboxStore) ClaimNext(
 	workerID string,
 	now time.Time,
 ) (domain.OutboxEffect, bool, error) {
+	return s.claimNextFiltered(ctx, workerID, now, nil)
+}
+
+func (s *OutboxStore) ClaimNextOfTypes(
+	ctx context.Context,
+	workerID string,
+	now time.Time,
+	types []domain.OutboxEffectType,
+) (domain.OutboxEffect, bool, error) {
+	if len(types) == 0 {
+		return domain.OutboxEffect{}, false, nil
+	}
+	return s.claimNextFiltered(ctx, workerID, now, types)
+}
+
+func (s *OutboxStore) claimNextFiltered(
+	ctx context.Context,
+	workerID string,
+	now time.Time,
+	types []domain.OutboxEffectType,
+) (domain.OutboxEffect, bool, error) {
 	nowStr := formatTime(nowOrUTC(now))
+	args := make([]any, 0, 3+len(types))
+	args = append(args, workerID, nowStr, nowStr)
+	typeFilter := ""
+	if len(types) > 0 {
+		typeFilter = " AND candidate.effect_type IN (" + placeholders(len(types)) + ")"
+		for _, t := range types {
+			args = append(args, string(t))
+		}
+	}
 	return queryOne(
 		ctx, s.exec, "outbox claim next", scanOutboxRow,
 		`UPDATE outbox_effects
@@ -132,23 +162,37 @@ func (s *OutboxStore) ClaimNext(
 			SELECT candidate.effect_id
 			FROM outbox_effects AS candidate
 			WHERE candidate.status = 'pending'
-				AND candidate.available_at <= ?
+				AND candidate.available_at <= ?`+typeFilter+`
 				AND `+outboxLaneUnblockedSQL+`
 			ORDER BY candidate.available_at ASC, candidate.seq ASC
 			LIMIT 1
 		)
 		RETURNING `+outboxColumns,
-		workerID, nowStr, nowStr,
+		args...,
 	)
 }
 
 func (s *OutboxStore) NextClaimableAt(ctx context.Context) (*time.Time, error) {
+	return s.NextClaimableAtOfTypes(ctx, nil)
+}
+
+func (s *OutboxStore) NextClaimableAtOfTypes(ctx context.Context, types []domain.OutboxEffectType) (*time.Time, error) {
+	var args []any
+	typeFilter := ""
+	if len(types) > 0 {
+		typeFilter = " AND candidate.effect_type IN (" + placeholders(len(types)) + ")"
+		args = make([]any, 0, len(types))
+		for _, t := range types {
+			args = append(args, string(t))
+		}
+	}
 	var avail sql.NullString
 	err := s.exec.QueryRowContext(
 		ctx,
 		`SELECT MIN(candidate.available_at)
 		FROM outbox_effects AS candidate
-		WHERE candidate.status = 'pending' AND `+outboxLaneUnblockedSQL,
+		WHERE candidate.status = 'pending'`+typeFilter+` AND `+outboxLaneUnblockedSQL,
+		args...,
 	).Scan(&avail)
 	if err != nil {
 		return nil, fmt.Errorf("outbox next claimable at: %w", err)
@@ -211,6 +255,35 @@ func (s *OutboxStore) ReconcileAfterProcessLoss(
 	ctx context.Context,
 	now time.Time,
 ) (ProcessLossReconcileResult, error) {
+	if db, ok := s.exec.(*sql.DB); ok {
+		var result ProcessLossReconcileResult
+		sqlTx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return result, fmt.Errorf("outbox reconcile begin tx: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = sqlTx.Rollback()
+			}
+		}()
+		result, err = (&OutboxStore{exec: sqlTx}).reconcileAfterProcessLoss(ctx, now)
+		if err != nil {
+			return ProcessLossReconcileResult{}, err
+		}
+		if err := sqlTx.Commit(); err != nil {
+			return ProcessLossReconcileResult{}, fmt.Errorf("outbox reconcile commit tx: %w", err)
+		}
+		committed = true
+		return result, nil
+	}
+	return s.reconcileAfterProcessLoss(ctx, now)
+}
+
+func (s *OutboxStore) reconcileAfterProcessLoss(
+	ctx context.Context,
+	now time.Time,
+) (ProcessLossReconcileResult, error) {
 	nowStr := formatTime(nowOrUTC(now))
 	var result ProcessLossReconcileResult
 
@@ -227,8 +300,6 @@ func (s *OutboxStore) ReconcileAfterProcessLoss(
 	if err != nil {
 		return result, err
 	}
-	result.CancelledIDs = cancelled
-	result.Cancelled = len(cancelled)
 
 	requeued, err := s.reconcileEffectTypes(
 		ctx,
@@ -243,6 +314,21 @@ func (s *OutboxStore) ReconcileAfterProcessLoss(
 	if err != nil {
 		return result, err
 	}
+
+	unknownRunning, err := queryRows(
+		ctx, s.exec, "outbox reconcile cancel unknown running", scanStringID[domain.EffectID],
+		`UPDATE outbox_effects
+		SET status = 'cancelled', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = ?
+		WHERE status = 'running'
+		RETURNING effect_id`,
+		nowStr, nowStr, "Cancelled unrecognized running effect after the previous xocode process ended.",
+	)
+	if err != nil {
+		return result, err
+	}
+
+	result.CancelledIDs = append(cancelled, unknownRunning...)
+	result.Cancelled = len(result.CancelledIDs)
 	result.RequeuedIDs = requeued
 	result.Requeued = len(requeued)
 	return result, nil

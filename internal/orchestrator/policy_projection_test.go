@@ -377,3 +377,57 @@ func TestQueuedRunCommandsRejectArchivedThread(t *testing.T) {
 		t.Fatalf("DecideQueuedRunPromoteToSteer on archived thread = %v, want ErrThreadArchived", err)
 	}
 }
+
+func TestApplyEventRollbackSupersedesPlansCancelsRequestsAndMatchesReplay(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := domain.NewThreadID()
+	run1 := domain.NewRunID()
+	run2 := domain.NewRunID()
+	planID := domain.NewPlanID()
+	reqID := domain.NewRuntimeRequestID()
+	cp1 := domain.NewCheckpointID()
+	cp2 := domain.NewCheckpointID()
+
+	makeEvent := func(seq int64, typ domain.EventType, payload any, at time.Time) domain.StoredEvent {
+		ev, err := domain.NewDomainEvent(typ, tid, payload, at)
+		if err != nil {
+			t.Fatalf("NewDomainEvent(%s): %v", typ, err)
+		}
+		return domain.StoredEvent{Sequence: seq, Event: ev}
+	}
+
+	stored := []domain.StoredEvent{
+		makeEvent(1, domain.EventThreadCreated, domain.AppThread{
+			ID: tid, ProjectID: domain.NewProjectID(), Title: "Rollback Replay", ProviderInstanceID: "mock",
+			RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModePlan, CreatedAt: now, UpdatedAt: now,
+		}, now),
+		makeEvent(2, domain.EventRunCreated, domain.Run{ID: run1, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: now}, now.Add(time.Second)),
+		makeEvent(3, domain.EventCheckpointCaptured, domain.Checkpoint{ID: cp1, ThreadID: tid, RunID: &run1, OrdinalWithinScope: 1, Status: domain.CheckpointStatusReady}, now.Add(2*time.Second)),
+		makeEvent(4, domain.EventRunCreated, domain.Run{ID: run2, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusCompleted, RequestedAt: now.Add(3 * time.Second)}, now.Add(3*time.Second)),
+		makeEvent(5, domain.EventPlanUpdated, domain.PlanArtifact{ID: planID, ThreadID: tid, RunID: &run2, Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusActive, Markdown: "# Plan"}, now.Add(4*time.Second)),
+		makeEvent(6, domain.EventRuntimeRequestUpdated, domain.RuntimeRequest{ID: reqID, ThreadID: tid, RunID: &run2, Kind: domain.RequestKindUserInput, Status: domain.RuntimeRequestPending, Prompt: "Pick one"}, now.Add(5*time.Second)),
+		makeEvent(7, domain.EventCheckpointCaptured, domain.Checkpoint{ID: cp2, ThreadID: tid, RunID: &run2, OrdinalWithinScope: 2, Status: domain.CheckpointStatusReady}, now.Add(6*time.Second)),
+		makeEvent(8, domain.EventCheckpointRollbackCompleted, CheckpointRollbackCompletedPayload{
+			RequestID:          domain.NewCommandID(),
+			CheckpointID:       cp1,
+			RolledBackRunIDs:   []domain.RunID{run2},
+			StaleCheckpointIDs: []domain.CheckpointID{cp2},
+		}, now.Add(7*time.Second)),
+	}
+
+	rebuilt, err := RebuildProjectionFromEvents(stored)
+	if err != nil {
+		t.Fatalf("RebuildProjectionFromEvents: %v", err)
+	}
+	if rebuilt.Plans[0].Status != domain.PlanStatusSuperseded {
+		t.Fatalf("expected rolled-back plan superseded, got %s", rebuilt.Plans[0].Status)
+	}
+	if rebuilt.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled {
+		t.Fatalf("expected rolled-back pending request cancelled, got %s", rebuilt.RuntimeRequests[0].Status)
+	}
+	shell := domain.BuildThreadShell(rebuilt)
+	if shell.HasActionablePlan || shell.PendingRuntimeRequest != nil {
+		t.Fatalf("expected shell cleared after rollback, plan=%v req=%+v", shell.HasActionablePlan, shell.PendingRuntimeRequest)
+	}
+}

@@ -107,8 +107,6 @@ const (
 	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
 )
 
-// ProcessBoundEffectTypes are tied to a live child provider process and MUST be
-// cancelled/retired on startup recovery after process loss (never blindly replayed).
 var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderApplyModelSelection,
 	EffectProviderApplyPermissionMode,
@@ -117,13 +115,12 @@ var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderTurnSteer,
 	EffectProviderTurnRestart,
 	EffectRuntimeRequestRespond,
+	EffectProviderThreadRollback,
 	EffectProviderSubagentsStop,
 }
 
-// ReplaySafeEffectTypes can be safely requeued after process loss.
 var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectProviderSessionDetach,
-	EffectProviderThreadRollback,
 	EffectCheckpointCapture,
 	EffectDelegatedTasksStop,
 	EffectDelegatedTasksTighten,
