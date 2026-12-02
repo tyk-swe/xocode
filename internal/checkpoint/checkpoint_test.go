@@ -38,6 +38,8 @@ func initTestRepo(t *testing.T) string {
 	runTestGit(t, dir, "init", "-b", "main")
 	runTestGit(t, dir, "config", "user.name", "Test User")
 	runTestGit(t, dir, "config", "user.email", "test@example.com")
+	runTestGit(t, dir, "config", "gc.auto", "0")
+	runTestGit(t, dir, "config", "maintenance.auto", "false")
 	writeTestFile(t, filepath.Join(dir, "README.md"), "hello\nline2\n")
 	writeTestFile(t, filepath.Join(dir, ".gitignore"), "*.log\nignored_dir/\n")
 	runTestGit(t, dir, "add", "README.md", ".gitignore")
@@ -828,6 +830,41 @@ func TestCheckRestoreIsolation(t *testing.T) {
 			t.Fatalf("expected ViolationWorktreeMismatch, got %+v", res)
 		}
 	})
+
+	t.Run("main checkout exempts completed descendant subagent and clean side chat", func(t *testing.T) {
+		res, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "parent-main",
+				WorkspaceDir: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "child-main", WorkspaceDir: wtASymlink, IsSubagent: true, ParentThreadID: "parent-main", Completed: true},
+				{ThreadID: "side-main", WorkspaceDir: wtASymlink, IsSideChat: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.Isolated || !res.UsesMainWorktree {
+			t.Fatalf("expected main-workspace parent isolated from completed descendant subagent, got %+v", res)
+		}
+
+		resActive, err := CheckRestoreIsolation(RestoreIsolationRequest{
+			Target: ThreadWorkspace{
+				ThreadID:     "parent-main",
+				WorkspaceDir: wtA,
+			},
+			OtherThreads: []ThreadWorkspace{
+				{ThreadID: "child-main", WorkspaceDir: wtA, IsSubagent: true, ParentThreadID: "parent-main", Active: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if resActive.Isolated || resActive.Violation != ViolationSharedWorkspace {
+			t.Fatalf("expected active main-workspace subagent to block restore, got %+v", resActive)
+		}
+	})
 }
 
 func TestWorktreeLifecycleAndCheckpointsInsideWorktree(t *testing.T) {
@@ -1308,5 +1345,262 @@ func TestListAllCheckpointRefsIgnoresInheritedGitEnv(t *testing.T) {
 		if refs[i] != want[i] {
 			t.Fatalf("refs[%d] = %q, want %q (all=%v)", i, refs[i], want[i], refs)
 		}
+	}
+}
+
+func TestUntrackedNestedGitRepoDoesNotBreakCaptureOrInspect(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	emptyNested := filepath.Join(repo, "scratch_repo")
+	if err := os.MkdirAll(emptyNested, 0o755); err != nil {
+		t.Fatalf("mkdir scratch_repo: %v", err)
+	}
+	runTestGit(t, emptyNested, "init", "-b", "main")
+
+	deepNested := filepath.Join(repo, "vendor_tmp", "unborn_sub")
+	if err := os.MkdirAll(deepNested, 0o755); err != nil {
+		t.Fatalf("mkdir unborn_sub: %v", err)
+	}
+	runTestGit(t, deepNested, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(repo, "vendor_tmp", "keep.txt"), "kept\n")
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "nested-git")
+	if err != nil {
+		t.Fatalf("CaptureBaseline with unborn nested git repo: %v", err)
+	}
+	treeFiles := runTestGit(t, repo, "ls-tree", "-r", "--name-only", cp0.CommitOID)
+	if !strings.Contains(treeFiles, "vendor_tmp/keep.txt") {
+		t.Fatalf("expected sibling file captured, got:\n%s", treeFiles)
+	}
+	if strings.Contains(treeFiles, "scratch_repo") || strings.Contains(treeFiles, "unborn_sub") {
+		t.Fatalf("expected untracked nested git repos excluded, got:\n%s", treeFiles)
+	}
+
+	writeTestFile(t, filepath.Join(repo, "README.md"), "updated with nested repo\n")
+	if _, err := store.CaptureTurn(ctx, repo, "nested-git", 1); err != nil {
+		t.Fatalf("CaptureTurn with unborn nested git repo: %v", err)
+	}
+	if _, err := InspectWorkspaceGit(ctx, repo); err != nil {
+		t.Fatalf("InspectWorkspaceGit with unborn nested git repo: %v", err)
+	}
+	diff, err := UncommittedDiff(ctx, repo)
+	if err != nil {
+		t.Fatalf("UncommittedDiff with unborn nested git repo: %v", err)
+	}
+	if len(diff.Files) != 2 {
+		t.Fatalf("expected README.md and vendor_tmp/keep.txt in UncommittedDiff, got %+v", diff.Files)
+	}
+	if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef with unborn nested git repo: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+		t.Fatalf("README.md = %q, want baseline", got)
+	}
+	if _, err := os.Stat(filepath.Join(emptyNested, ".git")); err != nil {
+		t.Fatalf("expected nested git repo preserved after restore: %v", err)
+	}
+}
+
+func TestSubdirectoryWorkspaceCaptureDiffAndRestoreConsistency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	subdir := filepath.Join(repo, "packages", "app")
+	writeTestFile(t, filepath.Join(subdir, "main.go"), "package app\n")
+	writeTestFile(t, filepath.Join(repo, "root_file.txt"), "root v1\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "add subdir and root file")
+
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, subdir, "subdir-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline from subdir: %v", err)
+	}
+	if cp0.RepoRoot != repo || cp0.WorkspaceDir != subdir {
+		t.Fatalf("unexpected paths: root=%q workspace=%q", cp0.RepoRoot, cp0.WorkspaceDir)
+	}
+
+	writeTestFile(t, filepath.Join(subdir, "main.go"), "package app // turn 1\n")
+	writeTestFile(t, filepath.Join(repo, "root_file.txt"), "root v2\n")
+	writeTestFile(t, filepath.Join(repo, "sibling_new.txt"), "outside subdir\n")
+	writeTestFile(t, filepath.Join(repo, "excluded.txt"), "skip me\n")
+
+	cp1, err := store.CaptureTurn(ctx, subdir, "subdir-thread", 1, "excluded.txt")
+	if err != nil {
+		t.Fatalf("CaptureTurn from subdir: %v", err)
+	}
+	diff, err := store.DiffRefs(ctx, subdir, cp0.Ref, cp1.Ref)
+	if err != nil {
+		t.Fatalf("DiffRefs from subdir: %v", err)
+	}
+	paths := make(map[string]bool, len(diff.Files))
+	for _, f := range diff.Files {
+		paths[f.Path] = true
+	}
+	for _, wantPath := range []string{"packages/app/main.go", "root_file.txt", "sibling_new.txt"} {
+		if !paths[wantPath] {
+			t.Fatalf("expected %s in subdir capture diff, got %+v", wantPath, diff.Files)
+		}
+	}
+	if paths["excluded.txt"] {
+		t.Fatalf("expected excluded.txt omitted from capture, got %+v", diff.Files)
+	}
+
+	if err := store.RestoreRef(ctx, subdir, cp0.Ref, WithRestoreExcludePaths("excluded.txt")); err != nil {
+		t.Fatalf("RestoreRef from subdir: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "root_file.txt")); got != "root v1\n" {
+		t.Fatalf("root_file.txt = %q, want root v1", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "sibling_new.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sibling_new.txt removed on restore, stat err = %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "excluded.txt")); got != "skip me\n" {
+		t.Fatalf("excluded.txt should be preserved, got %q", got)
+	}
+}
+
+func TestDiffTurnAndCaptureTurnWithOrdinalGaps(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "gap-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1\n")
+	cp1, err := store.CaptureTurn(ctx, repo, "gap-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn(1): %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 2\n")
+	if _, err := store.CaptureTurn(ctx, repo, "gap-thread", 2); err != nil {
+		t.Fatalf("CaptureTurn(2): %v", err)
+	}
+	if _, err := store.DeleteRefsAfter(ctx, repo, "gap-thread", 1); err != nil {
+		t.Fatalf("DeleteRefsAfter(1): %v", err)
+	}
+
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 3 after rollback\n")
+	cp3, err := store.CaptureTurn(ctx, repo, "gap-thread", 3)
+	if err != nil {
+		t.Fatalf("CaptureTurn(3): %v", err)
+	}
+	if cp3.ParentOID != cp1.CommitOID {
+		t.Fatalf("cp3 parent = %s, want cp1 %s (cp0=%s)", cp3.ParentOID, cp1.CommitOID, cp0.CommitOID)
+	}
+
+	diff, err := store.DiffTurn(ctx, repo, "gap-thread", 3)
+	if err != nil {
+		t.Fatalf("DiffTurn(3) across ordinal gap: %v", err)
+	}
+	if diff.FromRef != cp1.Ref || diff.ToRef != cp3.Ref {
+		t.Fatalf("DiffTurn(3) refs = (%s -> %s), want (%s -> %s)", diff.FromRef, diff.ToRef, cp1.Ref, cp3.Ref)
+	}
+	if !strings.Contains(diff.Patch, "-turn 1") || !strings.Contains(diff.Patch, "+turn 3 after rollback") {
+		t.Fatalf("unexpected gap diff patch:\n%s", diff.Patch)
+	}
+}
+
+func TestReadOnlyInspectAndUncommittedDiffDoNotWriteGitObjects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	listObjects := func() []string {
+		var files []string
+		err := filepath.WalkDir(filepath.Join(repo, ".git", "objects"), func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				files = append(files, path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk .git/objects: %v", err)
+		}
+		return files
+	}
+
+	writeTestFile(t, filepath.Join(repo, "README.md"), "dirty tracked change\n")
+	writeTestFile(t, filepath.Join(repo, "untracked_blob.txt"), "do not persist into .git/objects\n")
+	before := listObjects()
+
+	status, err := InspectWorkspaceGit(ctx, repo)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit: %v", err)
+	}
+	if status.UncommittedFiles != 2 {
+		t.Fatalf("expected 2 uncommitted files, got %+v", status)
+	}
+	diff, err := UncommittedDiff(ctx, repo)
+	if err != nil {
+		t.Fatalf("UncommittedDiff: %v", err)
+	}
+	if len(diff.Files) != 2 || !strings.Contains(diff.Patch, "+do not persist into .git/objects") {
+		t.Fatalf("unexpected UncommittedDiff: %+v", diff)
+	}
+
+	after := listObjects()
+	if len(before) != len(after) {
+		t.Fatalf(".git/objects grew during read-only inspection: before=%d after=%d", len(before), len(after))
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf(".git/objects changed at %d: %s vs %s", i, before[i], after[i])
+		}
+	}
+}
+
+func TestRestoreRefRestoresSameSizeRacyGitEdit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	target := filepath.Join(repo, "same_size.txt")
+	writeTestFile(t, target, "value 01\n")
+	runTestGit(t, repo, "add", "same_size.txt")
+	runTestGit(t, repo, "commit", "-m", "add same_size.txt")
+
+	indexPath := filepath.Join(repo, ".git", "index")
+	indexInfo, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("stat .git/index: %v", err)
+	}
+	racyTime := indexInfo.ModTime().Add(-2 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(indexPath, racyTime, racyTime); err != nil {
+		t.Fatalf("chtimes index: %v", err)
+	}
+	if err := os.Chtimes(target, racyTime, racyTime); err != nil {
+		t.Fatalf("chtimes target: %v", err)
+	}
+	runTestGit(t, repo, "update-index", "--refresh")
+	if err := os.Chtimes(indexPath, racyTime, racyTime); err != nil {
+		t.Fatalf("chtimes index after refresh: %v", err)
+	}
+
+	cp0, err := store.CaptureBaseline(ctx, repo, "racy-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+
+	writeTestFile(t, target, "value 02\n")
+	if err := os.Chtimes(target, racyTime, racyTime); err != nil {
+		t.Fatalf("chtimes target after same-size edit: %v", err)
+	}
+
+	if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef: %v", err)
+	}
+	if got := readTestFile(t, target); got != "value 01\n" {
+		t.Fatalf("same_size.txt = %q, want %q", got, "value 01\n")
 	}
 }

@@ -276,16 +276,6 @@ func (r *Runner) prepareStart(
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 
-	if dedupeKey != "" {
-		existing, found, err := r.findByDedupeKey(ctx, projectID, def.Name, dedupeKey)
-		if err != nil {
-			return nil, nil, err
-		}
-		if found {
-			return nil, &existing, nil
-		}
-	}
-
 	now := r.now()
 	runID := domain.NewWorkflowRunID()
 	title := def.Name
@@ -309,28 +299,58 @@ func (r *Runner) prepareStart(
 	if err != nil {
 		return nil, nil, err
 	}
-	runCtx, act, err := r.registerActive(ctx, runID, def)
-	if err != nil {
-		return nil, nil, err
-	}
 
-	run := domain.WorkflowRun{
-		ID:            runID,
-		ProjectID:     projectID,
-		WorkflowName:  def.Name,
-		Version:       def.Version,
-		Title:         title,
-		Status:        domain.WorkflowRunRunning,
-		SourcePath:    def.SourcePath,
-		DefinitionRaw: metaRaw,
-		Inputs:        resolvedInputs,
-		StartedAt:     now,
-		UpdatedAt:     now,
-	}
-	if err := r.workflows.UpsertRun(ctx, run); err != nil {
-		r.releaseActive(runID, act)
-		act.cancel()
+	var (
+		existing *domain.WorkflowRun
+		runCtx   context.Context
+		act      *activeRun
+		run      domain.WorkflowRun
+	)
+
+	err = r.store.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		if dedupeKey != "" {
+			foundRun, found, err := findByDedupeKeyTx(ctx, ws, projectID, def.Name, dedupeKey)
+			if err != nil {
+				return err
+			}
+			if found {
+				existing = &foundRun
+				return nil
+			}
+		}
+		if err := checkConcurrencyTx(ctx, ws, def, ""); err != nil {
+			return err
+		}
+		var regErr error
+		runCtx, act, regErr = r.registerActive(ctx, runID, def)
+		if regErr != nil {
+			return regErr
+		}
+		run = domain.WorkflowRun{
+			ID:            runID,
+			ProjectID:     projectID,
+			WorkflowName:  def.Name,
+			Version:       def.Version,
+			Title:         title,
+			Status:        domain.WorkflowRunRunning,
+			SourcePath:    def.SourcePath,
+			DefinitionRaw: metaRaw,
+			Inputs:        resolvedInputs,
+			StartedAt:     now,
+			UpdatedAt:     now,
+		}
+		return ws.UpsertRun(ctx, run)
+	})
+	if err != nil {
+		if act != nil {
+			r.releaseActive(runID, act)
+			act.cancel()
+		}
 		return nil, nil, err
+	}
+	if existing != nil {
+		return nil, existing, nil
 	}
 	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, nil, nil
 }
@@ -348,45 +368,67 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) 
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 
-	run, ok, err := r.workflows.GetRun(ctx, runID)
-	if err != nil {
-		return nil, domain.WorkflowRun{}, err
-	}
-	if !ok {
-		return nil, domain.WorkflowRun{}, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
-	}
-	if !domain.CanResumeWorkflowRun(run.Status) {
-		return nil, run, fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
-	}
+	var (
+		run            domain.WorkflowRun
+		def            Definition
+		workDir        string
+		resolvedInputs map[string]any
+		runCtx         context.Context
+		act            *activeRun
+	)
 
-	meta, err := decodePersistedMetadata(run)
-	if err != nil {
-		return nil, run, err
-	}
-	def := meta.Definition
-	normalizeDefinition(&def)
-	if err := Validate(def); err != nil {
-		return nil, run, err
-	}
-	resolvedInputs, err := ResolveInputs(def, run.Inputs)
-	if err != nil {
-		return nil, run, err
-	}
+	err := r.store.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		loaded, ok, err := ws.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
+		}
+		run = loaded
+		if run.Status == domain.WorkflowRunRunning {
+			return fmt.Errorf("%w: %s", ErrRunAlreadyActive, runID)
+		}
+		if !domain.CanResumeWorkflowRun(run.Status) {
+			return fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
+		}
 
-	runCtx, act, err := r.registerActive(ctx, runID, def)
-	if err != nil {
-		return nil, run, err
-	}
+		meta, err := decodePersistedMetadata(run)
+		if err != nil {
+			return err
+		}
+		def = meta.Definition
+		workDir = meta.WorkDir
+		normalizeDefinition(&def)
+		if err := Validate(def); err != nil {
+			return err
+		}
+		resolvedInputs, err = ResolveInputs(def, run.Inputs)
+		if err != nil {
+			return err
+		}
+		if err := checkConcurrencyTx(ctx, ws, def, runID); err != nil {
+			return err
+		}
+		runCtx, act, err = r.registerActive(ctx, runID, def)
+		if err != nil {
+			return err
+		}
 
-	run.Status = domain.WorkflowRunRunning
-	run.Detail = ""
-	run.UpdatedAt = r.now()
-	if err := r.workflows.UpsertRun(ctx, run); err != nil {
-		r.releaseActive(runID, act)
-		act.cancel()
+		run.Status = domain.WorkflowRunRunning
+		run.Detail = ""
+		run.UpdatedAt = r.now()
+		return ws.UpsertRun(ctx, run)
+	})
+	if err != nil {
+		if act != nil {
+			r.releaseActive(runID, act)
+			act.cancel()
+		}
 		return nil, run, err
 	}
-	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: meta.WorkDir, inputs: resolvedInputs}, run, nil
+	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, run, nil
 }
 
 func (r *Runner) registerActive(ctx context.Context, runID domain.WorkflowRunID, def Definition) (context.Context, *activeRun, error) {
@@ -496,7 +538,7 @@ func (r *Runner) AnswerAsk(
 func validateAskAnswer(run domain.WorkflowRun, stepName string, answer AskAnswer) error {
 	meta, err := decodePersistedMetadata(run)
 	if err != nil {
-		return nil
+		return err
 	}
 	idx := slices.IndexFunc(meta.Definition.Steps, func(s StepSpec) bool { return s.ID == stepName })
 	if idx < 0 || len(meta.Definition.Steps[idx].Choices) == 0 {
@@ -519,66 +561,77 @@ func (r *Runner) Cancel(ctx context.Context, runID domain.WorkflowRunID, reason 
 		reason = "cancelled"
 	}
 
-	r.mu.Lock()
-	act := r.active[runID]
-	if act != nil {
-		act.markCancelled(reason)
-	}
-	r.mu.Unlock()
-
-	if act != nil {
-		select {
-		case <-act.done:
-		case <-ctx.Done():
-			return domain.WorkflowRun{}, ctx.Err()
-		}
-	}
-
-	now := r.now()
 	var updatedRun domain.WorkflowRun
 	var cancelledAsks []domain.WorkflowAsk
 	alreadyCancelled := false
 
-	err := r.store.WithTx(ctx, func(tx *store.Tx) error {
-		ws := tx.Workflows()
-		run, ok, err := ws.GetRun(ctx, runID)
-		if err != nil {
-			return err
+	for {
+		r.startMu.Lock()
+		r.mu.Lock()
+		act := r.active[runID]
+		if act != nil {
+			act.markCancelled(reason)
 		}
-		if !ok {
-			return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
-		}
-		if run.Status == domain.WorkflowRunCompleted || run.Status == domain.WorkflowRunStopped {
-			return fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
-		}
-		alreadyCancelled = run.Status == domain.WorkflowRunCancelled
+		r.mu.Unlock()
 
-		cancelledAsks, err = cancelPendingAsksTx(ctx, ws, runID, reason, now)
-		if err != nil {
-			return err
+		if act != nil {
+			r.startMu.Unlock()
+			select {
+			case <-act.done:
+			case <-ctx.Done():
+				return domain.WorkflowRun{}, ctx.Err()
+			}
+			continue
 		}
-		steps, err := ws.ListSteps(ctx, runID)
-		if err != nil {
-			return err
-		}
-		for _, st := range steps {
-			if st.Status == domain.WorkflowStepRunning || st.Status == domain.WorkflowStepWaiting || st.Status == domain.WorkflowStepPending {
-				finishStep(&st, domain.WorkflowStepCancelled, reason, now)
-				if err := ws.UpsertStep(ctx, st); err != nil {
+
+		now := r.now()
+		err := r.store.WithTx(ctx, func(tx *store.Tx) error {
+			ws := tx.Workflows()
+			run, ok, err := ws.GetRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
+			}
+			if run.Status == domain.WorkflowRunCompleted || run.Status == domain.WorkflowRunStopped {
+				return fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
+			}
+			alreadyCancelled = run.Status == domain.WorkflowRunCancelled
+
+			cancelledAsks, err = cancelPendingAsksTx(ctx, ws, runID, reason, now)
+			if err != nil {
+				return err
+			}
+			steps, err := ws.ListSteps(ctx, runID)
+			if err != nil {
+				return err
+			}
+			changedStep := false
+			for _, st := range steps {
+				if st.Status == domain.WorkflowStepRunning || st.Status == domain.WorkflowStepWaiting || st.Status == domain.WorkflowStepPending {
+					finishStep(&st, domain.WorkflowStepCancelled, reason, now)
+					if err := ws.UpsertStep(ctx, st); err != nil {
+						return err
+					}
+					changedStep = true
+				}
+			}
+
+			if !alreadyCancelled || len(cancelledAsks) > 0 || changedStep {
+				finishRun(&run, domain.WorkflowRunCancelled, reason, now, false)
+				if err := ws.UpsertRun(ctx, run); err != nil {
 					return err
 				}
 			}
+			updatedRun = run
+			return nil
+		})
+		r.startMu.Unlock()
+		if err != nil {
+			return domain.WorkflowRun{}, err
 		}
-
-		finishRun(&run, domain.WorkflowRunCancelled, reason, now, false)
-		if err := ws.UpsertRun(ctx, run); err != nil {
-			return err
-		}
-		updatedRun = run
-		return nil
-	})
-	if err != nil {
-		return domain.WorkflowRun{}, err
+		break
 	}
 
 	for i := range cancelledAsks {
@@ -644,13 +697,34 @@ func (r *Runner) activeCountLocked(name string) int {
 	return count
 }
 
-func (r *Runner) findByDedupeKey(
+func checkConcurrencyTx(ctx context.Context, ws *store.WorkflowStore, def Definition, excludeRunID domain.WorkflowRunID) error {
+	if def.Concurrency <= 0 {
+		return nil
+	}
+	running, err := ws.ListRuns(ctx, store.WorkflowRunFilter{Status: domain.WorkflowRunRunning})
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, run := range running {
+		if run.WorkflowName == def.Name && run.ID != excludeRunID {
+			count++
+		}
+	}
+	if count >= def.Concurrency {
+		return fmt.Errorf("%w: %s (limit %d)", ErrConcurrencyLimit, def.Name, def.Concurrency)
+	}
+	return nil
+}
+
+func findByDedupeKeyTx(
 	ctx context.Context,
+	ws *store.WorkflowStore,
 	projectID domain.ProjectID,
 	workflowName string,
 	dedupeKey string,
 ) (domain.WorkflowRun, bool, error) {
-	runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
+	runs, err := ws.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
 	if err != nil {
 		return domain.WorkflowRun{}, false, err
 	}

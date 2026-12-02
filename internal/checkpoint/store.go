@@ -114,11 +114,24 @@ func (s *Store) CaptureBaseline(ctx context.Context, repoDir, threadID string, e
 	})
 }
 
+func (s *Store) previousRef(ctx context.Context, repoDir, threadID string, ordinal int) (string, error) {
+	refs, err := s.ListRefs(ctx, repoDir, threadID)
+	if err != nil {
+		return "", err
+	}
+	for i := len(refs) - 1; i >= 0; i-- {
+		if refs[i].Ordinal < ordinal {
+			return refs[i].Ref, nil
+		}
+	}
+	return RefName(threadID, ordinal-1)
+}
+
 func (s *Store) CaptureTurn(ctx context.Context, repoDir, threadID string, ordinal int, excludePaths ...string) (*Checkpoint, error) {
 	if ordinal < 1 {
 		return nil, fmt.Errorf("%w: turn ordinal must be >= 1, got %d", ErrInvalidOrdinal, ordinal)
 	}
-	parentRef, err := RefName(threadID, ordinal-1)
+	parentRef, err := s.previousRef(ctx, repoDir, threadID, ordinal)
 	if err != nil {
 		return nil, err
 	}
@@ -144,30 +157,31 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	capCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	workspaceDir, repoRoot, _, err := resolveRepoDirs(capCtx, opts.RepoDir, timeout)
+	dirs, err := resolveRepoDirs(capCtx, opts.RepoDir, timeout)
 	if err != nil {
 		return nil, err
 	}
+	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
 
 	unlock := s.lockRepo(repoRoot)
 	defer unlock()
 
 	if opts.SkipIfExists {
-		if existingOID, ok, err := resolveCommitRef(capCtx, workspaceDir, ref, timeout); err != nil {
+		if existingOID, ok, err := resolveCommitRef(capCtx, repoRoot, ref, timeout); err != nil {
 			return nil, err
 		} else if ok {
 			return s.inspectCheckpointCommit(capCtx, workspaceDir, repoRoot, opts.ThreadID, opts.Ordinal, ref, existingOID, timeout)
 		}
 	}
 
-	headOID, headExists, err := resolveHeadCommit(capCtx, workspaceDir, timeout)
+	headOID, headExists, err := resolveHeadCommit(capCtx, repoRoot, timeout)
 	if err != nil {
 		return nil, err
 	}
 
 	var parentOID string
 	if opts.ParentRef != "" {
-		if resolved, ok, err := resolveCommitRef(capCtx, workspaceDir, opts.ParentRef, timeout); err != nil {
+		if resolved, ok, err := resolveCommitRef(capCtx, repoRoot, opts.ParentRef, timeout); err != nil {
 			return nil, err
 		} else if ok {
 			parentOID = resolved
@@ -184,8 +198,8 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		"GIT_COMMITTER_EMAIL": s.authorEmail(),
 	}
 	indexEnv, cleanup, err := stageWorkspaceToTempIndex(
-		capCtx, workspaceDir, "capture", "xocode-checkpoint-index-*",
-		headOID, headExists, opts.ExcludePaths, nil, authorEnv, timeout,
+		capCtx, repoRoot, "capture", "xocode-checkpoint-index-*",
+		headOID, headExists, opts.ExcludePaths, nil, authorEnv, "", timeout,
 	)
 	if err != nil {
 		return nil, err
@@ -194,7 +208,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 
 	treeRes, err := runGit(capCtx, gitExecOptions{
 		op:      "capture.write-tree",
-		dir:     workspaceDir,
+		dir:     repoRoot,
 		args:    slices.Concat(scratchIndexConfigFlags, []string{"write-tree"}),
 		env:     indexEnv,
 		timeout: timeout,
@@ -216,7 +230,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 
 	commitRes, err := runGit(capCtx, gitExecOptions{
 		op:      "capture.commit-tree",
-		dir:     workspaceDir,
+		dir:     repoRoot,
 		args:    commitArgs,
 		env:     indexEnv,
 		timeout: timeout,
@@ -229,7 +243,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		return nil, errors.New("checkpoint: git commit-tree returned empty commit oid")
 	}
 
-	if _, err := runGitArgs(capCtx, workspaceDir, "capture.update-ref", timeout, "update-ref", ref, commitOID); err != nil {
+	if _, err := runGitArgs(capCtx, repoRoot, "capture.update-ref", timeout, "update-ref", ref, commitOID); err != nil {
 		return nil, err
 	}
 
@@ -254,7 +268,7 @@ func (s *Store) inspectCheckpointCommit(
 	ref, commitOID string,
 	timeout time.Duration,
 ) (*Checkpoint, error) {
-	res, err := runGitArgs(ctx, workspaceDir, "capture.inspect", timeout,
+	res, err := runGitArgs(ctx, repoRoot, "capture.inspect", timeout,
 		"-c", "log.showSignature=false", "log", "--no-walk", "--format=%T%x00%P%x00%ct", commitOID,
 	)
 	if err != nil {
@@ -276,7 +290,7 @@ func (s *Store) inspectCheckpointCommit(
 			capturedAt = time.Unix(sec, 0).UTC()
 		}
 	}
-	headOID, _, _ := resolveHeadCommit(ctx, workspaceDir, timeout)
+	headOID, _, _ := resolveHeadCommit(ctx, repoRoot, timeout)
 	return &Checkpoint{
 		ThreadID:     threadID,
 		Ordinal:      ordinal,
@@ -402,15 +416,15 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	if err != nil {
 		return nil, err
 	}
-	workspaceDir, repoRoot, _, err := resolveRepoDirs(ctx, repoDir, s.commandTimeout())
+	dirs, err := resolveRepoDirs(ctx, repoDir, s.commandTimeout())
 	if err != nil {
 		return nil, err
 	}
 
-	unlock := s.lockRepo(repoRoot)
+	unlock := s.lockRepo(dirs.repoRoot)
 	defer unlock()
 
-	refs, err := s.listRefsInDir(ctx, workspaceDir, threadID, prefix)
+	refs, err := s.listRefsInDir(ctx, dirs.repoRoot, threadID, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +445,7 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	}
 	if _, err := runGit(ctx, gitExecOptions{
 		op:      "delete-refs",
-		dir:     workspaceDir,
+		dir:     dirs.repoRoot,
 		args:    []string{"update-ref", "--stdin"},
 		stdin:   stdin.Bytes(),
 		timeout: s.commandTimeout(),

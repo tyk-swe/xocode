@@ -98,12 +98,12 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 	}
 
 	timeout := s.commandTimeout()
-	workspaceDir, err := resolveWorkingDir(ctx, repoDir, timeout)
+	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	fromOID, ok, err := resolveCommitRef(ctx, workspaceDir, fromRef, timeout)
+	fromOID, ok, err := resolveCommitRef(ctx, dirs.repoRoot, fromRef, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, fromRef)
 	}
 
-	toOID, ok, err := resolveCommitRef(ctx, workspaceDir, toRef, timeout)
+	toOID, ok, err := resolveCommitRef(ctx, dirs.repoRoot, toRef, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, op
 		return nil, fmt.Errorf("%w: %s", ErrCheckpointNotFound, toRef)
 	}
 
-	result, err := diffTreeRefs(ctx, workspaceDir, fromOID+"^{commit}", toOID+"^{commit}", fromRef, toRef, fromOID, toOID, resolveDiffConfig(opts), timeout)
+	result, err := diffTreeRefs(ctx, dirs.repoRoot, fromOID+"^{commit}", toOID+"^{commit}", fromRef, toRef, fromOID, toOID, resolveDiffConfig(opts), timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -130,11 +130,11 @@ func (s *Store) DiffTurn(ctx context.Context, repoDir, threadID string, ordinal 
 	if ordinal < 1 {
 		return nil, fmt.Errorf("%w: turn diff ordinal must be >= 1, got %d", ErrInvalidOrdinal, ordinal)
 	}
-	fromRef, err := RefName(threadID, ordinal-1)
+	toRef, err := RefName(threadID, ordinal)
 	if err != nil {
 		return nil, err
 	}
-	toRef, err := RefName(threadID, ordinal)
+	fromRef, err := s.previousRef(ctx, repoDir, threadID, ordinal)
 	if err != nil {
 		return nil, err
 	}

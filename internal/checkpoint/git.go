@@ -285,17 +285,24 @@ func isNotGitRepoStderr(stderr string) bool {
 		strings.Contains(lower, "must be run in a work tree")
 }
 
-func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (workspaceDir, repoRoot string, isWorktree bool, err error) {
+type repoDirs struct {
+	workspaceDir string
+	repoRoot     string
+	commonDir    string
+	isWorktree   bool
+}
+
+func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (repoDirs, error) {
 	canonical, err := CanonicalizePath(dir)
 	if err != nil {
-		return "", "", false, err
+		return repoDirs{}, err
 	}
 	info, err := os.Stat(canonical)
 	if err != nil {
-		return "", "", false, err
+		return repoDirs{}, err
 	}
 	if !info.IsDir() {
-		return "", "", false, fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
+		return repoDirs{}, fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
 	}
 
 	res, err := runGitArgs(ctx, canonical, "detect-repo", timeout,
@@ -303,20 +310,20 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (wo
 	)
 	if err != nil {
 		if isContextError(err) {
-			return "", "", false, err
+			return repoDirs{}, err
 		}
 		if isNotGitRepoStderr(string(res.stderr)) || res.exitCode == 128 {
-			return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+			return repoDirs{}, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 		}
-		return "", "", false, err
+		return repoDirs{}, err
 	}
 	lines := strings.Split(strings.TrimRight(string(res.stdout), "\r\n"), "\n")
 	if len(lines) < 4 || strings.TrimSpace(lines[0]) != "true" || strings.TrimSpace(lines[1]) == "" {
-		return "", "", false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+		return repoDirs{}, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 	}
 	root, err := CanonicalizePath(strings.TrimSpace(lines[1]))
 	if err != nil {
-		return "", "", false, err
+		return repoDirs{}, err
 	}
 	resolveGitPath := func(raw string) (string, error) {
 		p := strings.TrimSpace(raw)
@@ -327,18 +334,23 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (wo
 	}
 	gitDir, err := resolveGitPath(lines[2])
 	if err != nil {
-		return "", "", false, err
+		return repoDirs{}, err
 	}
 	commonDir, err := resolveGitPath(lines[3])
 	if err != nil {
-		return "", "", false, err
+		return repoDirs{}, err
 	}
-	return canonical, root, gitDir != commonDir, nil
+	return repoDirs{
+		workspaceDir: canonical,
+		repoRoot:     root,
+		commonDir:    commonDir,
+		isWorktree:   gitDir != commonDir,
+	}, nil
 }
 
 func resolveWorkingDir(ctx context.Context, dir string, timeout time.Duration) (string, error) {
-	canonical, _, _, err := resolveRepoDirs(ctx, dir, timeout)
-	return canonical, err
+	dirs, err := resolveRepoDirs(ctx, dir, timeout)
+	return dirs.workspaceDir, err
 }
 
 func IsGitRepo(ctx context.Context, dir string) (bool, error) {
@@ -352,8 +364,8 @@ func IsGitRepo(ctx context.Context, dir string) (bool, error) {
 }
 
 func RepoRoot(ctx context.Context, dir string) (string, error) {
-	_, root, _, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
-	return root, err
+	dirs, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	return dirs.repoRoot, err
 }
 
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
@@ -412,6 +424,7 @@ func stageWorkspaceToTempIndex(
 	excludePaths []string,
 	prefixFlags []string,
 	extraEnv map[string]string,
+	alternateObjectsDir string,
 	timeout time.Duration,
 ) (map[string]string, func(), error) {
 	tmpDir, err := os.MkdirTemp("", tempPattern)
@@ -420,9 +433,22 @@ func stageWorkspaceToTempIndex(
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 
-	indexEnv := make(map[string]string, len(extraEnv)+1)
+	indexEnv := make(map[string]string, len(extraEnv)+2)
 	maps.Copy(indexEnv, extraEnv)
 	indexEnv["GIT_INDEX_FILE"] = filepath.Join(tmpDir, "index")
+
+	if alternateObjectsDir != "" {
+		tmpObjects := filepath.Join(tmpDir, "objects")
+		if err := os.MkdirAll(filepath.Join(tmpObjects, "info"), 0o700); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("checkpoint: create temp objects dir: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpObjects, "info", "alternates"), []byte(alternateObjectsDir+"\n"), 0o600); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("checkpoint: write temp alternates: %w", err)
+		}
+		indexEnv["GIT_OBJECT_DIRECTORY"] = tmpObjects
+	}
 
 	baseFlags := slices.Concat(prefixFlags, scratchIndexConfigFlags)
 	if headExists {
@@ -438,7 +464,13 @@ func stageWorkspaceToTempIndex(
 		}
 	}
 
-	excludeSpecs := normalizeExcludePathspecs(filterIgnoredExcludePaths(ctx, dir, excludePaths, timeout))
+	nestedRepos, err := listUntrackedNestedGitRepos(ctx, dir, indexEnv, baseFlags, timeout)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	allExcludes := slices.Concat(filterIgnoredExcludePaths(ctx, dir, excludePaths, timeout), nestedRepos)
+	excludeSpecs := normalizeExcludePathspecs(allExcludes)
 	if _, err := runGit(ctx, gitExecOptions{
 		op:      opPrefix + ".add",
 		dir:     dir,
@@ -451,6 +483,39 @@ func stageWorkspaceToTempIndex(
 	}
 
 	return indexEnv, cleanup, nil
+}
+
+func listUntrackedNestedGitRepos(
+	ctx context.Context,
+	dir string,
+	indexEnv map[string]string,
+	baseFlags []string,
+	timeout time.Duration,
+) ([]string, error) {
+	res, err := runGit(ctx, gitExecOptions{
+		op:      "stage.list-untracked",
+		dir:     dir,
+		args:    slices.Concat(baseFlags, []string{"ls-files", "--others", "--exclude-standard", "-z"}),
+		env:     indexEnv,
+		timeout: timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var nested []string
+	for _, entry := range bytes.Split(res.stdout, []byte{0}) {
+		if len(entry) == 0 || entry[len(entry)-1] != '/' {
+			continue
+		}
+		rel := strings.TrimRight(string(entry), "/")
+		if rel == "" {
+			continue
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, filepath.FromSlash(rel), ".git")); statErr == nil {
+			nested = append(nested, rel)
+		}
+	}
+	return nested, nil
 }
 
 func cleanRelativePath(p string) string {
@@ -472,7 +537,7 @@ func normalizeExcludePathspecs(excludePaths []string) []string {
 			continue
 		}
 		seen[clean] = struct{}{}
-		out = append(out, ":(exclude,literal)"+clean)
+		out = append(out, ":(top,exclude,literal)"+clean)
 	}
 	return out
 }

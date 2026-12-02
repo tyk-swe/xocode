@@ -1310,3 +1310,267 @@ steps:
 		t.Fatalf("expected single overridden env entry, got %q", detail.Steps[0].Output)
 	}
 }
+
+func TestParentContextCancelPausesRunResumably(t *testing.T) {
+	t.Parallel()
+	st, _ := openTestStore(t)
+	workDir := t.TempDir()
+
+	started := make(chan struct{})
+	var calls atomic.Int32
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-ctx.Done()
+				return workflow.AgentStepResult{ThreadID: req.ThreadID}, ctx.Err()
+			}
+			return workflow.AgentStepResult{ThreadID: req.ThreadID, Output: "resumed-ok"}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	def, err := workflow.Parse([]byte(`
+name: graceful-shutdown
+steps:
+  - id: step1
+    type: agent
+    prompt: long work
+  - id: step2
+    type: shell
+    cmd: "echo after:{{.Steps.step1.Output}}"
+`), "shutdown.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	type res struct {
+		run domain.WorkflowRun
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		r, err := runner.Start(parentCtx, def, domain.NewProjectID(), workDir, nil, "")
+		done <- res{run: r, err: err}
+	}()
+
+	<-started
+	cancelParent()
+	first := <-done
+	if !errors.Is(first.err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on parent shutdown, got %v", first.err)
+	}
+	if first.run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected paused run on parent ctx cancel, got %s", first.run.Status)
+	}
+
+	resumed, err := runner.Resume(context.Background(), first.run.ID)
+	if err != nil {
+		t.Fatalf("Resume after parent ctx cancel failed: %v", err)
+	}
+	if resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run after resume, got %s", resumed.Status)
+	}
+	detail, ok, err := runner.GetRun(context.Background(), first.run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun: ok=%v err=%v", ok, err)
+	}
+	if detail.Steps[1].Output != "after:resumed-ok" {
+		t.Fatalf("unexpected step2 output: %q", detail.Steps[1].Output)
+	}
+}
+
+func TestCancelSerializesWithResumeAndDBEnforcesConcurrencyAndRunningStatus(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	def, err := workflow.Parse([]byte(`
+name: cross-runner-limit
+concurrency: 1
+steps:
+  - id: gate
+    type: ask
+    title: Proceed?
+    choices: [go]
+  - id: work
+    type: agent
+    prompt: do work
+`), "limit.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	agent1 := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			close(started)
+			<-release
+			return workflow.AgentStepResult{Output: "done"}, nil
+		},
+	}
+	runner1 := workflow.NewRunner(st, agent1)
+	runner2 := workflow.NewRunner(st, &fakeAgentRunner{})
+
+	run, err := runner1.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	asks, err := runner1.ListOpenAsks(ctx, run.ID)
+	if err != nil || len(asks) != 1 {
+		t.Fatalf("ListOpenAsks: len=%d err=%v", len(asks), err)
+	}
+	if _, err := runner1.AnswerAsk(ctx, run.ID, asks[0].ID, workflow.AskAnswer{Choice: "go"}); err != nil {
+		t.Fatalf("AnswerAsk: %v", err)
+	}
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := runner1.Resume(ctx, run.ID)
+		done1 <- err
+	}()
+	<-started
+
+	if _, err := runner2.Resume(ctx, run.ID); !errors.Is(err, workflow.ErrRunAlreadyActive) {
+		t.Fatalf("cross-runner Resume on running run = %v, want ErrRunAlreadyActive", err)
+	}
+	if _, err := runner2.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, ""); !errors.Is(err, workflow.ErrConcurrencyLimit) {
+		t.Fatalf("cross-runner Start over concurrency limit = %v, want ErrConcurrencyLimit", err)
+	}
+
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("runner1 Resume: %v", err)
+	}
+
+	raceAgent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			select {
+			case <-ctx.Done():
+				return workflow.AgentStepResult{ThreadID: req.ThreadID}, ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+				return workflow.AgentStepResult{ThreadID: req.ThreadID, Output: "finished"}, nil
+			}
+		},
+	}
+	raceRunner := workflow.NewRunner(st, raceAgent)
+	for range 8 {
+		r, err := raceRunner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		if err != nil {
+			t.Fatalf("Start race run: %v", err)
+		}
+		open, err := raceRunner.ListOpenAsks(ctx, r.ID)
+		if err != nil || len(open) != 1 {
+			t.Fatalf("ListOpenAsks: len=%d err=%v", len(open), err)
+		}
+		if _, err := raceRunner.AnswerAsk(ctx, r.ID, open[0].ID, workflow.AskAnswer{Choice: "go"}); err != nil {
+			t.Fatalf("AnswerAsk: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var cancelErr error
+		go func() {
+			defer wg.Done()
+			_, _ = raceRunner.Resume(ctx, r.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			_, cancelErr = raceRunner.Cancel(ctx, r.ID, "race cancel")
+		}()
+		wg.Wait()
+		detail, ok, err := raceRunner.GetRun(ctx, r.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun: ok=%v err=%v", ok, err)
+		}
+		if cancelErr == nil && detail.Run.Status != domain.WorkflowRunCancelled {
+			t.Fatalf("Cancel succeeded but persisted status is %s", detail.Run.Status)
+		}
+		if cancelErr != nil && !errors.Is(cancelErr, workflow.ErrRunTerminal) {
+			t.Fatalf("unexpected Cancel error: %v", cancelErr)
+		}
+	}
+}
+
+func TestEvalWhenPreInterpolationAskMetadataAndIntOverflow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tmplCtx := workflow.TemplateContext{
+		Inputs: map[string]any{"env": "prod", "b64": "YWJj=="},
+		Steps: map[string]workflow.StepTemplateData{
+			"diff": {Output: "a==b"},
+		},
+	}
+
+	cases := []struct {
+		expr    string
+		want    bool
+		wantErr bool
+	}{
+		{expr: `{{.Steps.diff.Output}}`, want: true},
+		{expr: `{{.Inputs.b64}}`, want: true},
+		{expr: `{{.Steps.diff.Output}} == "a==b"`, want: true},
+		{expr: `{{.Steps.diff.Output}} == ok`, want: false},
+		{expr: `{{.Steps.diff.Output}} != "a==b"`, want: false},
+		{expr: `{{.Inputs.env}} == "prod"`, want: true},
+		{expr: `{{eq .Inputs.env "prod"}}`, want: true},
+		{expr: `{{.Inputs.env}} && true`, wantErr: true},
+		{expr: `{{.Inputs.env}} || false`, wantErr: true},
+		{expr: `a == b == c`, wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := workflow.EvalWhen(tc.expr, tmplCtx)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("EvalWhen(%q) = (%v, nil), want error", tc.expr, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("EvalWhen(%q) = (%v, %v), want (%v, nil)", tc.expr, got, err, tc.want)
+		}
+	}
+
+	if _, err := workflow.Parse([]byte("name: bad-when\nsteps:\n  - id: s1\n    type: shell\n    when: 'a && b'\n    cmd: echo hi\n"), ""); err == nil {
+		t.Fatalf("expected Parse to reject unsupported && in when")
+	}
+
+	intDef, err := workflow.Parse([]byte("name: int-overflow\ninputs:\n  n:\n    type: int\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo {{.Inputs.n}}\n"), "")
+	if err != nil {
+		t.Fatalf("Parse intDef: %v", err)
+	}
+	for _, bad := range []any{uint64(math.MaxUint64), float64(math.MaxInt), 1e30, -1e30} {
+		if _, err := workflow.ResolveInputs(intDef, map[string]any{"n": bad}); err == nil {
+			t.Fatalf("expected ResolveInputs to reject overflow value %v (%T)", bad, bad)
+		}
+	}
+
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, &fakeAgentRunner{})
+	runID := domain.NewWorkflowRunID()
+	stepID := domain.NewWorkflowStepID()
+	askID := domain.NewWorkflowAskID()
+	if err := st.Workflows().UpsertRun(ctx, domain.WorkflowRun{
+		ID:            runID,
+		ProjectID:     domain.NewProjectID(),
+		WorkflowName:  "corrupt-meta",
+		Status:        domain.WorkflowRunPaused,
+		DefinitionRaw: "",
+	}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	if err := st.Workflows().UpsertAsk(ctx, domain.WorkflowAsk{
+		ID:            askID,
+		WorkflowRunID: runID,
+		StepID:        stepID,
+		StepName:      "gate",
+		Status:        domain.WorkflowAskPending,
+		Question:      "Proceed?",
+	}); err != nil {
+		t.Fatalf("UpsertAsk: %v", err)
+	}
+	if _, err := runner.AnswerAsk(ctx, runID, askID, workflow.AskAnswer{Choice: "anything"}); err == nil {
+		t.Fatalf("expected AnswerAsk to fail when persisted workflow metadata cannot be decoded")
+	}
+}
