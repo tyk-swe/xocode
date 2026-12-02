@@ -2,7 +2,7 @@
 
 Install Go 1.26 or newer and ensure `git` is available on your `PATH`. Normal
 builds use pure-Go SQLite (`modernc.org/sqlite`) with zero CGO dependencies.
-Running the race detector (`go test -race ./...`) requires a C compiler on the
+Running the race detector (`go test -race -count=1 ./...`) requires a C compiler on the
 host toolchain. Run commands from the repository root.
 
 | Command | Purpose |
@@ -51,6 +51,9 @@ architecture:
 - `internal/config`: `config.toml` loader and atomic writer.
 - `internal/app`: embedded runtime wiring, TUI backend, workflow agent runner, and `doctor` diagnostics.
 - `internal/cli` and `internal/tui`: Cobra CLI commands and Bubble Tea interactive TUI.
+- `internal/attachment`: private copies of files and images attached to prompts.
+- `internal/mcpserver`: loopback MCP server and stdio bridge that give provider sessions the delegation tools.
+- `internal/proc`: process-group handling shared by the Git and shell commands xocode runs.
 - `internal/testkit`: deterministic end-to-end orchestrator test harness using the mock provider.
 
 Run `gofmt -l cmd internal`, `go vet ./...`, and `go test -race -count=1 ./...`

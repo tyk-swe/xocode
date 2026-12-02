@@ -135,17 +135,21 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 
 xocode is a single-binary Go CLI and Bubble Tea TUI implementing Orchestrator V2 without a background daemon. Preserve these package boundaries and architectural invariants:
 
-- `cmd/xocode`: thin entrypoint with signal handling only. Never place business logic here
+- `cmd/xocode`: thin entrypoint that handles signals and hands `cli` the function that starts `tui`. Never place business logic here
 - `internal/domain`: core IDs, entities, commands, events, projections, workflow types, and provider capabilities. Does zero I/O and imports only the Go standard library and `github.com/google/uuid`
-- `internal/orchestrator`: pure command decision policy (`Decide`), `EventSink`, per-thread ordered `EffectWorker`, and startup crash recovery. Command decisions must perform zero I/O, run under per-thread locks, honor idempotent command receipts, and emit `(events, projections, outboxEffects)` deterministically
+- `internal/orchestrator`: pure command decision policy (the `Decide*` methods of `CommandPolicy`), `EventSink`, per-thread ordered `EffectWorker`, and startup crash recovery. Command decisions must perform zero I/O, run under per-thread locks, honor idempotent command receipts, and emit `(events, projections, outboxEffects)` deterministically
 - `internal/store`: pure-Go SQLite WAL storage (`modernc.org/sqlite`, zero CGO). Domain events, materialized projections, command receipts, and outbox effects must commit together in a single atomic SQLite transaction. Schema migrations in `internal/store/migrations.go` are forward-only and sequential
 - Per-thread ordered effect lanes: `EffectWorker` must execute outbox effects strictly in FIFO order per thread. On startup crash recovery, retire process-bound effects tied to dead provider child processes instead of blindly resending prompts, requeue only replay-safe effects (such as checkpoint capture and cleanup), and settle interrupted runs and runtime requests honestly
 - `internal/checkpoint`: hidden-ref Git checkpoints (`refs/xocode/checkpoints/<thread-id>/<ordinal>`), diffs, coordinated rollbacks, and worktrees. Always stage snapshots via an isolated temporary `GIT_INDEX_FILE` and never mutate the user's Git index, stash, or active branches. Coordinated rollback must verify provider rollback capability before touching workspace files
 - `internal/provider` and `internal/handoff`: capability-driven adapters (`claude`, `codex`, `acp`, `mock`). Never fake unsupported permission modes or rollback semantics. Use bounded portable context handoffs via `internal/handoff` when switching across incompatible drivers
 - `internal/workflow`: YAML workflow loader, template interpolation, durable SQLite-backed step runner, and human ask gates
 - `internal/config`: `~/.xocode/config.toml` loading and atomic writing
-- `internal/app`: the single composition root that wires `store`, `orchestrator`, `provider`, `checkpoint`, `workflow`, `config`, `cli`, and `tui` together. Avoid cross-importing `cli` and `tui` directly
-- Keep third-party Go dependencies permissive or weak file-level copyleft only (`Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`) and preserve the T3 Code MIT attribution in `NOTICE`
+- `internal/app`: the single composition root that wires `store`, `orchestrator`, `provider`, `checkpoint`, `workflow`, `config`, `attachment`, and `mcpserver` together and implements the backend that `tui` renders. `internal/cli` (Cobra commands) and `internal/tui` (Bubble Tea UI) sit on top of it. Avoid cross-importing `cli` and `tui` directly
+- `internal/attachment`: private copies of files and images attached to prompts
+- `internal/mcpserver`: loopback MCP server and stdio bridge that give provider sessions the delegation tools
+- `internal/proc`: process-group handling shared by the Git and shell commands xocode runs
+- `internal/testkit`: end-to-end orchestrator test harness on the mock provider
+- Keep third-party Go dependencies permissive or weak file-level copyleft only (`Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`, `Unicode-DFS-2016`, `Unicode-3.0`) and preserve the T3 Code MIT attribution in `NOTICE`
 
 ## Agent skills
 
