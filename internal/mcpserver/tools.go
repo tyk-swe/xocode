@@ -113,11 +113,7 @@ func (t taskTools) projection(ctx context.Context, thread domain.ThreadID) (doma
 	return proj, nil
 }
 
-func (t taskTools) capabilities(
-	ctx context.Context,
-	_ *mcp.CallToolRequest,
-	input capabilitiesInput,
-) (*mcp.CallToolResult, capabilitiesOutput, error) {
+func (t taskTools) capabilities(ctx context.Context, _ *mcp.CallToolRequest, input capabilitiesInput) (*mcp.CallToolResult, capabilitiesOutput, error) {
 	proj, err := t.projection(ctx, t.thread)
 	if err != nil {
 		return nil, capabilitiesOutput{}, err
@@ -263,19 +259,15 @@ func inherited(mode string) string {
 	return mode
 }
 
-func commandID(kind string, thread domain.ThreadID, clientRequestID string) domain.CommandID {
+func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
 	if clientRequestID == "" {
 		return domain.NewCommandID()
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{kind, string(thread), clientRequestID}, "\x00")))
+	sum := sha256.Sum256([]byte("delegate\x00" + string(thread) + "\x00" + clientRequestID))
 	return domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
 }
 
-func (t taskTools) delegate(
-	ctx context.Context,
-	_ *mcp.CallToolRequest,
-	input delegateInput,
-) (*mcp.CallToolResult, taskStarted, error) {
+func (t taskTools) delegate(ctx context.Context, _ *mcp.CallToolRequest, input delegateInput) (*mcp.CallToolResult, taskStarted, error) {
 	prompt, err := input.prompt()
 	if err != nil {
 		return nil, taskStarted{}, err
@@ -294,7 +286,7 @@ func (t taskTools) delegate(
 	}
 	spawned, err := t.backend.Orchestrator.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
 		BaseCommand: domain.BaseCommand{
-			CommandID: commandID("delegate", t.thread, input.ClientRequestID),
+			CommandID: delegateCommandID(t.thread, input.ClientRequestID),
 			ThreadID:  t.thread,
 			Type:      domain.CmdDelegatedTaskRequest,
 		},
@@ -391,20 +383,12 @@ func (t taskTools) state(ctx context.Context, id string) (taskState, error) {
 	return state, nil
 }
 
-func (t taskTools) status(
-	ctx context.Context,
-	_ *mcp.CallToolRequest,
-	input taskInput,
-) (*mcp.CallToolResult, taskState, error) {
+func (t taskTools) status(ctx context.Context, _ *mcp.CallToolRequest, input taskInput) (*mcp.CallToolResult, taskState, error) {
 	state, err := t.state(ctx, input.TaskID)
 	return nil, state, err
 }
 
-func (t taskTools) cancel(
-	ctx context.Context,
-	_ *mcp.CallToolRequest,
-	input taskInput,
-) (*mcp.CallToolResult, taskState, error) {
+func (t taskTools) cancel(ctx context.Context, _ *mcp.CallToolRequest, input taskInput) (*mcp.CallToolResult, taskState, error) {
 	task, err := t.task(ctx, input.TaskID)
 	if err != nil {
 		return nil, taskState{}, err
