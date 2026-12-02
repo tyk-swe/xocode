@@ -659,15 +659,18 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		message = strings.TrimSpace(strings.Join(msg.Errors, "\n"))
 	}
 	switch {
-	case looksLikeAuthError && message == "":
-		message = "Claude authentication failed. Run `claude login` or set ANTHROPIC_API_KEY."
-	case looksLikeAuthError && !containsAny(textLower, "claude login", "anthropic_api_key"):
-		message += " (run `claude login` or check ANTHROPIC_API_KEY)"
+	case looksLikeAuthError:
+		if message == "" {
+			message = "Claude authentication failed. Run `claude login` or set ANTHROPIC_API_KEY."
+		} else if !containsAny(textLower, "claude login", "anthropic_api_key") {
+			message += " (run `claude login` or check ANTHROPIC_API_KEY)"
+		}
 	case status == 529:
 		message = "Claude API is overloaded (529). Try again shortly."
 	case status == 429 && message == "":
 		message = "Claude API rate limit reached. Try again later."
-	case message == "":
+	}
+	if message == "" {
 		message = fmt.Sprintf("Claude turn failed (%s).", code)
 	}
 
