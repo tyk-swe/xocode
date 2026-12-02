@@ -49,8 +49,7 @@ type PlanChosen struct {
 }
 
 type PlanClosed struct {
-	Plan  string
-	Typed bool
+	Plan string
 }
 
 func (Decided) outcome()    {}

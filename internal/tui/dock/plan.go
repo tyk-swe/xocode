@@ -2,7 +2,6 @@ package dock
 
 import (
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -32,7 +31,7 @@ func (p Plan) Fullscreen() bool { return false }
 
 func (p Plan) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 	if _, pasted := msg.(tea.PasteMsg); pasted {
-		return p, Result{Outcome: PlanClosed{Plan: p.key, Typed: true}}
+		return p, Result{Outcome: PlanClosed{Plan: p.key}}
 	}
 	key, isKey := msg.(tea.KeyPressMsg)
 	if !isKey {
@@ -53,7 +52,7 @@ func (p Plan) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 		if key.Text == "" || key.Text == "?" {
 			return p, Result{}
 		}
-		return p, Result{Outcome: PlanClosed{Plan: p.key, Typed: true}}
+		return p, Result{Outcome: PlanClosed{Plan: p.key}}
 	}
 	return p, Result{Handled: true}
 }
@@ -77,8 +76,7 @@ func (p Plan) View(size Size) []string { return p.layout(size).rows }
 
 func (p Plan) layout(size Size) sheet {
 	s := newSheet(p.palette, p.palette.Plan, size.Width).add("")
-	title := lipgloss.NewStyle().Foreground(p.palette.Text).Bold(true)
-	s = s.add(title.Render("Plan ready")).
+	s = s.add(ui.Fg(p.palette.Text).Bold(true).Render("Plan ready")).
 		text("Implement it now, or type to ask for changes", p.palette.Muted).
 		add("")
 	return s.buttons(planLabels, p.selected, hint(p.palette, "←→", "select", "enter", "confirm", "esc", "hide"))

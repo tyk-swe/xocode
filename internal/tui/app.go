@@ -56,23 +56,20 @@ type Model struct {
 	defaultConfig  config.Config
 	initialProject domain.ProjectID
 
-	width               int
-	height              int
-	sidebar             sidebarState
-	sidebarScroll       int
-	prompt              dock.Prompt
-	promptShownAt       time.Time
-	hiddenPlans         map[string]bool
-	toastText           string
-	toastLevel          toastKind
-	toastID             int
-	loadingSnapshot     bool
-	loadingThread       bool
-	discoveringModels   bool
-	subscriptionStarted bool
-	scanning            bool
-	scanFrame           int
-	drafts              int
+	width             int
+	height            int
+	sidebar           sidebarState
+	sidebarScroll     int
+	prompt            dock.Prompt
+	promptShownAt     time.Time
+	hiddenPlans       map[string]bool
+	toastText         string
+	toastLevel        toastKind
+	toastID           int
+	discoveringModels bool
+	scanning          bool
+	scanFrame         int
+	drafts            int
 
 	draftMode           bool
 	draft               draftState
@@ -235,7 +232,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case snapshotLoadedMsg:
-		m.loadingSnapshot = false
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 		}
@@ -243,7 +239,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		if m.activeThreadID != "" {
 			m.markSeen(m.activeThreadID)
-			m.loadingThread = true
 			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
 		} else if !m.draftMode {
 			m.draftMode = true
@@ -280,7 +275,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.threadID != m.activeThreadID || m.activeThreadID == "" {
 			return m, nil
 		}
-		m.loadingThread = false
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
 		}
@@ -401,7 +395,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Event stream unavailable: "+msg.err.Error())
 		}
-		m.subscriptionStarted = true
 		m.sub.set(msg.ch, msg.unsub)
 		return m, waitForEventCmd(msg.ch)
 
@@ -690,7 +683,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 		m.resetThreadViewState()
 		m.composer = m.composer.StashDraft()
 	}
-	m.draftMode, m.activeThreadID, m.loadingThread = false, id, true
+	m.draftMode, m.activeThreadID = false, id
 	m.recalculateLayout()
 	m.markSeen(id)
 	return m, tea.Batch(m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {

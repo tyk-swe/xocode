@@ -7,6 +7,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type chord uint8
@@ -128,14 +129,12 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 }
 
 func (m Model) leaderLegend(width int) []string {
-	text := lipgloss.NewStyle().Foreground(m.palette.Text)
-	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
-	lines := []string{" " + text.Bold(true).Render(keymap.LeaderKey)}
+	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(keymap.LeaderKey)}
 	for _, command := range keymap.Commands() {
 		if command.Leader == "" || !m.enabled(command.ID) {
 			continue
 		}
-		hint := text.Render(leaderLabel(command.Leader)) + " " + muted.Render(command.Hint)
+		hint := keyHint(m.palette, leaderLabel(command.Leader), command.Hint)
 		if lipgloss.Width(lines[len(lines)-1])+lipgloss.Width(hint)+3 > width {
 			lines = append(lines, " "+hint)
 			continue

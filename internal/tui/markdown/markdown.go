@@ -437,16 +437,17 @@ func (r Renderer) renderFencedCodeBlock(lang string, codeLines []string, maxWidt
 	}
 
 	barTarget := min(maxWidth, 40)
+	rule := strings.Repeat("─", max(barTarget-1, 0))
 	if lang != "" {
 		prefix := r.border.Render("╭─ ") + r.codeLang.Render(" "+lang+" ") + " "
 		if prefixW := ansi.StringWidth(prefix); prefixW >= maxWidth {
-			out = append(out, ansi.Truncate(prefix, maxWidth, "…"))
+			out = append(out, ui.Truncate(prefix, maxWidth))
 		} else {
 			rem := min(max(barTarget-prefixW, 0), maxWidth-prefixW)
 			out = append(out, prefix+r.border.Render(strings.Repeat("─", rem)))
 		}
 	} else {
-		out = append(out, r.border.Render("╭"+strings.Repeat("─", max(barTarget-1, 0))))
+		out = append(out, r.border.Render("╭"+rule))
 	}
 
 	gutter := r.border.Render("│ ")
@@ -465,7 +466,7 @@ func (r Renderer) renderFencedCodeBlock(lang string, codeLines []string, maxWidt
 		}
 	}
 
-	return append(out, r.border.Render("╰"+strings.Repeat("─", max(barTarget-1, 0))))
+	return append(out, r.border.Render("╰"+rule))
 }
 
 func isHorizontalRule(trimmed string) bool {
@@ -993,23 +994,19 @@ func (r Renderer) styleBareFilePaths(text string, baseStyle *lipgloss.Style) str
 	}
 
 	var out strings.Builder
+	isSpace := func(b byte) bool { return b == ' ' || b == '\t' }
 	for i := 0; i < len(text); {
-		start := i
-		if text[i] == ' ' || text[i] == '\t' {
-			for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
-				i++
-			}
-			out.WriteString(renderPlain(text[start:i]))
-			continue
-		}
-		for i < len(text) && text[i] != ' ' && text[i] != '\t' {
+		start, wantSpace := i, isSpace(text[i])
+		for i < len(text) && isSpace(text[i]) == wantSpace {
 			i++
 		}
 		tok := text[start:i]
-		lead, core, trail := trimTokenPunctuation(tok)
-		if strings.Contains(core, "/") && looksLikeFilePath(core) {
-			out.WriteString(renderPlain(lead) + r.inlineCode.Render(core) + renderPlain(trail))
-			continue
+		if !wantSpace {
+			lead, core, trail := trimTokenPunctuation(tok)
+			if strings.Contains(core, "/") && looksLikeFilePath(core) {
+				out.WriteString(renderPlain(lead) + r.inlineCode.Render(core) + renderPlain(trail))
+				continue
+			}
 		}
 		out.WriteString(renderPlain(tok))
 	}

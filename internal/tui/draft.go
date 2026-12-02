@@ -83,7 +83,7 @@ func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
 func (m *Model) enterDraftMode() tea.Cmd {
 	preservedProjectID := m.activeProjectID()
 	m.resetThreadViewState()
-	m.loadingThread, m.toastText, m.editingQueuedRunID = false, "", ""
+	m.toastText, m.editingQueuedRunID = "", ""
 	m.draftMode, m.activeThreadID, m.activeProj = true, "", nil
 	m.diff, m.commits = nil, nil
 	m.timeline = m.timeline.Clear()
