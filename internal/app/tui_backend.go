@@ -422,6 +422,17 @@ func (b *TUIBackend) DefaultConfig() config.Config {
 	return b.app.Config()
 }
 
+func (b *TUIBackend) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
+	return b.app.store.Favorites().List(ctx)
+}
+
+func (b *TUIBackend) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error) {
+	if err := b.app.store.Favorites().Set(ctx, ref, favorite); err != nil {
+		return nil, err
+	}
+	return b.app.store.Favorites().List(ctx)
+}
+
 func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {
 	runs, err := b.app.workflows.ListRuns(ctx, store.WorkflowRunFilter{
 		ProjectID: projectID,

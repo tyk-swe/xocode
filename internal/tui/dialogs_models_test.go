@@ -268,12 +268,12 @@ func TestModelsDialogAppliesTheChosenModel(t *testing.T) {
 	}
 }
 
-func TestModelsDialogHidesLegacyModelsUntilAsked(t *testing.T) {
+func TestModelsDialogFoldsOlderModelsIntoOneRow(t *testing.T) {
 	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"})
 	m = leader(t, m, 'm')
-	if strings.Contains(screen(m), "Synth Legacy") {
-		t.Fatalf("legacy models should start hidden:\n%s", screen(m))
+	if strings.Contains(screen(m), "Synth Legacy") || !strings.Contains(screen(m), "Older models (2)") {
+		t.Fatalf("legacy models should start folded into one row:\n%s", screen(m))
 	}
 	m = typeText(t, m, "vintage")
 	if !strings.Contains(screen(m), "Synth Legacy Beta") {
@@ -281,16 +281,119 @@ func TestModelsDialogHidesLegacyModelsUntilAsked(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press('l', tea.ModCtrl))
+	m = clickOn(t, m, "Older models (2)")
 	for _, name := range []string{"Synth Legacy Alpha", "Synth Legacy Beta"} {
-		if !strings.Contains(screen(m), name) {
-			t.Fatalf("ctrl+l should list %s:\n%s", name, screen(m))
+		if len(m.dialogs) != 1 || !strings.Contains(screen(m), name) {
+			t.Fatalf("expanding older models should list %s in the open dialog:\n%s", name, screen(m))
 		}
 	}
 	m = clickOn(t, m, "Synth Legacy Beta")
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-legacy-beta" {
 		t.Fatalf("clicking a model should apply it, got %+v", fb.modelSelections)
 	}
+}
+
+func TestModelsDialogTabsScopeTheListAndSearchSpansThem(t *testing.T) {
+	t.Parallel()
+	primary := domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}
+	t.Run("tab switches provider", func(t *testing.T) {
+		fb, m := bootWithSelection(t, primary)
+		m = leader(t, m, 'm')
+		if !strings.Contains(screen(m), "Synth Quick") || strings.Contains(screen(m), "Codex Nova") {
+			t.Fatalf("expected only the current provider's models:\n%s", screen(m))
+		}
+		m = sendKey(t, m, press(tea.KeyTab))
+		if !strings.Contains(screen(m), "Codex Nova") || strings.Contains(screen(m), "Synth Quick") {
+			t.Fatalf("tab should show only the next provider's models:\n%s", screen(m))
+		}
+		m = sendKey(t, m, press(tea.KeyEnter))
+		applied(t, fb, domain.ModelSelection{InstanceID: "synth-codex", Model: "cx-nova", Options: map[string]any{"effort": "low", "serviceTier": "default"}})
+	})
+	t.Run("search from another tab finds every provider", func(t *testing.T) {
+		fb, m := bootWithSelection(t, primary)
+		m = leader(t, m, 'm')
+		m = clickOn(t, m, "SynthCodex")
+		if !strings.Contains(screen(m), "Codex Nova") || strings.Contains(screen(m), "Synth Quick") {
+			t.Fatalf("clicking a tab should switch to it:\n%s", screen(m))
+		}
+		m = typeText(t, m, "quick")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
+			t.Fatalf("search should reach models outside the open tab, got %+v", fb.modelSelections)
+		}
+	})
+}
+
+func TestModelsDialogFavoritesPersistAndLead(t *testing.T) {
+	t.Parallel()
+	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"})
+	quick := domain.ModelRef{InstanceID: "synth-claude", Model: "sc-quick"}
+	m = leader(t, m, 'm')
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	if !reflect.DeepEqual(fb.favoriteChanges, []favoriteChange{{ref: quick, favorite: true}}) {
+		t.Fatalf("ctrl+f should star the highlighted model, got %+v", fb.favoriteChanges)
+	}
+	if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "★") {
+		t.Fatalf("a starred model should show a star, got %q", line)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = leader(t, m, 'm')
+	if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "SynthClaude") || strings.Contains(screen(m), "Older models") {
+		t.Fatalf("the dialog should open on the Favorites tab:\n%s", screen(m))
+	}
+	m = typeText(t, m, "synth")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
+		t.Fatalf("a favorite should rank first in search, got %+v", fb.modelSelections)
+	}
+
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "org/custom-slug-9")
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	if len(fb.favoriteChanges) != 1 {
+		t.Fatalf("a typed model that no provider lists cannot be starred, got %+v", fb.favoriteChanges)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = leader(t, m, 'm')
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	if len(fb.favoriteChanges) != 2 || fb.favoriteChanges[1] != (favoriteChange{ref: quick}) || !strings.Contains(screen(m), "No favorites yet") {
+		t.Fatalf("ctrl+f again should unstar it, got %+v\n%s", fb.favoriteChanges, screen(m))
+	}
+}
+
+func TestModelsDialogRefusesToStarACustomModel(t *testing.T) {
+	t.Parallel()
+	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-codex", Model: "custom/private-model"})
+	m = leader(t, m, 'm')
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	if len(fb.favoriteChanges) != 0 || !strings.Contains(screen(m), "Only listed models can be favorites") {
+		t.Fatalf("the current custom model is not in any catalog and cannot be starred, got %+v\n%s", fb.favoriteChanges, screen(m))
+	}
+}
+
+func TestModelSearchPutsAnExactTitleFirst(t *testing.T) {
+	t.Parallel()
+	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}, func(fb *fakeBackend) {
+		fb.providers[0].Models = append([]provider.ModelInfo{{ID: "sc-quick-plus", DisplayName: "Synth Quick Plus"}}, fb.providers[0].Models...)
+	})
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "synth quick")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
+		t.Fatalf("an exact title match should rank first, got %+v", fb.modelSelections)
+	}
+}
+
+func screenLine(m Model, label string) string {
+	for line := range strings.SplitSeq(screen(m), "\n") {
+		if strings.Contains(line, label) {
+			return line
+		}
+	}
+	return ""
 }
 
 func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
@@ -326,6 +429,8 @@ func TestModelsDialogBlocksProviderSwitchDuringARun(t *testing.T) {
 		})
 	})
 	m = leader(t, m, 'm')
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
 	if !strings.Contains(screen(m), "acp-cli not found on PATH") {
 		t.Fatalf("expected the offline provider's error:\n%s", screen(m))
 	}
@@ -452,6 +557,12 @@ func TestModelDialogsSurviveMissingProvidersAndSmallScreens(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 12})
 	m = leader(t, next.(Model), 'm')
 	assertStrictFrameBounds(t, "models", m.render(), 40, 12)
+	m = sendKey(t, m, press(tea.KeyTab))
+	assertStrictFrameBounds(t, "models tab", m.render(), 40, 12)
+	m = clickOn(t, m, "‹")
+	if !strings.Contains(screen(m), "Synth Quick") {
+		t.Fatalf("clicking the overflow marker should open the previous hidden tab:\n%s", screen(m))
+	}
 	m = sendKey(t, m, press('t', tea.ModCtrl))
 	assertStrictFrameBounds(t, "effort", m.render(), 40, 12)
 }

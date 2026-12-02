@@ -17,6 +17,8 @@ const (
 	customModelCategory = "Custom model"
 	modelKeySeparator   = "\x00"
 	blockedProviderHint = "stop the run first"
+	favoritesTab        = "\x00favorites"
+	olderModelsKey      = "older-models:"
 )
 
 type selectionChange struct {
@@ -27,12 +29,10 @@ type selectionChange struct {
 }
 
 func (m Model) openModels() (Model, tea.Cmd) {
-	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems},
+	m.expandLegacyModels = m.currentModelIsLegacy()
+	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems, tabs: Model.modelTabs},
+		keyAction("ctrl+f", "favorite", false, Model.toggleFavoriteForKey),
 		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
-		modelAction("ctrl+l", "legacy", func(m Model) (Model, tea.Cmd) {
-			m.showLegacyModels = !m.showLegacyModels
-			return m, nil
-		}),
 		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
 			m.discoveringModels = true
 			return m, m.discoverModelsCmd()
@@ -40,47 +40,147 @@ func (m Model) openModels() (Model, tea.Cmd) {
 	)
 }
 
+func (m Model) currentModelIsLegacy() bool {
+	instance, selection, _, _ := m.currentSelectionSnapshot()
+	model, ok := m.catalogModel(instance, selection.Model)
+	return ok && model.IsLegacy
+}
+
+func (m Model) modelTabs() ([]dialog.Tab, string) {
+	if len(m.providers) == 0 {
+		return nil, ""
+	}
+	providerTabs := make([]dialog.Tab, len(m.providers))
+	for i, instance := range m.providers {
+		providerTabs[i] = dialog.Tab{Key: string(instance.InstanceID), Label: providerName(instance)}
+	}
+	tabs := append([]dialog.Tab{{Key: favoritesTab, Label: "★ Favorites"}}, providerTabs...)
+	if m.hasListedFavorite() {
+		return tabs, favoritesTab
+	}
+	current, _, _, _ := m.currentSelectionSnapshot()
+	return tabs, string(current)
+}
+
+func (m Model) isFavorite(instance domain.ProviderInstanceID, modelID string) bool {
+	return slices.ContainsFunc(m.favoriteModels, func(ref domain.ModelRef) bool {
+		return ref.InstanceID == instance && strings.EqualFold(ref.Model, modelID)
+	})
+}
+
+func (m Model) hasListedFavorite() bool {
+	_, selection, _, _ := m.currentSelectionSnapshot()
+	return slices.ContainsFunc(m.providers, func(instance provider.ProbeResult) bool {
+		return slices.ContainsFunc(catalogModels(instance, selection), func(model provider.ModelInfo) bool {
+			return m.isFavorite(instance.InstanceID, model.ID)
+		})
+	})
+}
+
 func (m Model) modelItems() []dialog.Item[intent] {
-	var items []dialog.Item[intent]
+	var status []dialog.Item[intent]
 	if m.discoveringModels {
-		items = append(items, dialog.Item[intent]{Title: "Discovering models…", Disabled: true})
+		status = []dialog.Item[intent]{{Title: "Discovering models…", Disabled: true}}
 	}
 	if len(m.providers) == 0 {
-		return append(items, dialog.Item[intent]{Title: "No provider available", Disabled: true})
+		return append(status, dialog.Item[intent]{Title: "No provider available", Disabled: true})
 	}
+	var browse, favorites []dialog.Item[intent]
+	for _, instance := range m.providers {
+		listed, starred := m.providerModelItems(instance)
+		browse = append(browse, listed...)
+		favorites = append(favorites, starred...)
+	}
+	if len(favorites) == 0 {
+		favorites = []dialog.Item[intent]{{
+			Tabs: []string{favoritesTab}, Title: "No favorites yet", Description: "ctrl+f stars a model",
+			Disabled: true, BrowseOnly: true,
+		}}
+	}
+	return slices.Concat(status, browse, favorites)
+}
+
+func (m Model) providerModelItems(instance provider.ProbeResult) (listed, starred []dialog.Item[intent]) {
 	currentInstance, selection, _, _ := m.currentSelectionSnapshot()
 	resolvedCurrentID := ""
 	if resolved, ok := m.catalogModel(currentInstance, selection.Model); ok {
 		resolvedCurrentID = resolved.ID
 	}
-	for _, instance := range m.providers {
-		category := providerName(instance)
-		if !instance.Available {
-			category += " · unavailable"
-		}
-		if instance.Error != "" {
-			items = append(items, dialog.Item[intent]{Category: category, Title: instance.Error, Disabled: true})
-		}
-		for _, model := range catalogModels(instance, selection) {
-			current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
-			item := m.modelItem(instance.InstanceID, model)
-			item.Category, item.Title, item.Current = category, model.DisplayName, current
-			item.Keywords = strings.Join(append([]string{model.ID, model.Description}, model.Aliases...), " ")
-			item.SearchOnly = model.IsLegacy && !m.showLegacyModels && !current
-			if model.ContextWindow > 0 {
-				item.Description = formatContextWindow(model.ContextWindow)
-			}
-			switch {
-			case item.Disabled:
-			case model.IsCustom:
-				item.Hint = "custom"
-			case model.IsLegacy:
-				item.Hint = "legacy"
-			}
-			items = append(items, item)
+	tab := []string{string(instance.InstanceID)}
+	var failures, favorite, regular, older []dialog.Item[intent]
+	if instance.Error != "" {
+		failures = []dialog.Item[intent]{{Tabs: tab, Title: instance.Error, Disabled: true}}
+	}
+	for _, model := range catalogModels(instance, selection) {
+		current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
+		item := m.catalogItem(instance, model, current)
+		item.Tabs = tab
+		switch {
+		case item.Starred:
+			favorite = append(favorite, item)
+			starredItem := item
+			starredItem.Tabs, starredItem.Description, starredItem.BrowseOnly = []string{favoritesTab}, providerName(instance), true
+			starred = append(starred, starredItem)
+		case model.IsLegacy && !current:
+			item.SearchOnly = !m.expandLegacyModels
+			older = append(older, item)
+		default:
+			regular = append(regular, item)
 		}
 	}
-	return items
+	if len(older) == 0 {
+		return slices.Concat(failures, favorite, regular), starred
+	}
+	return slices.Concat(failures, favorite, regular, older, []dialog.Item[intent]{m.olderModelsItem(instance.InstanceID, len(older))}), starred
+}
+
+func (m Model) catalogItem(instance provider.ProbeResult, model provider.ModelInfo, current bool) dialog.Item[intent] {
+	item := m.modelItem(instance.InstanceID, model)
+	item.Title, item.Current, item.Starred = model.DisplayName, current, m.isFavorite(instance.InstanceID, model.ID)
+	item.Keywords = strings.Join(append([]string{model.ID, model.Description, providerName(instance)}, model.Aliases...), " ")
+	if model.ContextWindow > 0 {
+		item.Description = formatContextWindow(model.ContextWindow)
+	}
+	switch {
+	case item.Disabled:
+	case model.IsCustom:
+		item.Hint = "custom"
+	case model.IsLegacy:
+		item.Hint = "legacy"
+	}
+	return item
+}
+
+func (m Model) olderModelsItem(instance domain.ProviderInstanceID, count int) dialog.Item[intent] {
+	hint := "▸"
+	if m.expandLegacyModels {
+		hint = "▾"
+	}
+	return dialog.Item[intent]{
+		Key:        olderModelsKey + string(instance),
+		Tabs:       []string{string(instance)},
+		Title:      fmt.Sprintf("Older models (%d)", count),
+		Hint:       hint,
+		BrowseOnly: true,
+		KeepOpen:   true,
+		Intent: func(m Model) (Model, tea.Cmd) {
+			m.expandLegacyModels = !m.expandLegacyModels
+			return m, nil
+		},
+	}
+}
+
+func (m Model) toggleFavoriteForKey(key string) (Model, tea.Cmd) {
+	instance, modelID, ok := strings.Cut(key, modelKeySeparator)
+	if !ok {
+		return m, nil
+	}
+	model, listed := m.catalogModel(domain.ProviderInstanceID(instance), modelID)
+	if !listed || model.IsCustom {
+		return m, m.setToast(toastInfo, "Only listed models can be favorites")
+	}
+	ref := domain.ModelRef{InstanceID: domain.ProviderInstanceID(instance), Model: model.ID}
+	return m, m.setFavoriteCmd(ref, !m.isFavorite(ref.InstanceID, ref.Model))
 }
 
 func (m Model) customModelItems(query string) []dialog.Item[intent] {

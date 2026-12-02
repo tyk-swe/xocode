@@ -32,6 +32,10 @@ type (
 		providers []provider.ProbeResult
 		err       error
 	}
+	favoritesLoadedMsg struct {
+		favorites []domain.ModelRef
+		err       error
+	}
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
 	}
@@ -158,6 +162,20 @@ func (m Model) loadProvidersCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		provs, err := b.ListProviders(ctx)
 		return providersLoadedMsg{providers: provs, err: err}
+	})
+}
+
+func (m Model) loadFavoritesCmd() tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		favorites, err := b.ListFavoriteModels(ctx)
+		return favoritesLoadedMsg{favorites: favorites, err: err}
+	})
+}
+
+func (m Model) setFavoriteCmd(ref domain.ModelRef, favorite bool) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		favorites, err := b.SetFavoriteModel(ctx, ref, favorite)
+		return favoritesLoadedMsg{favorites: favorites, err: err}
 	})
 }
 

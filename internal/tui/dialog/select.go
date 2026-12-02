@@ -30,10 +30,14 @@ type Item[I any] struct {
 	Hint        string
 	Marker      string
 	MarkerColor color.Color
+	Tabs        []string
 	Suggested   bool
+	Starred     bool
 	Current     bool
 	Disabled    bool
 	SearchOnly  bool
+	BrowseOnly  bool
+	KeepOpen    bool
 	Intent      I
 }
 
@@ -53,6 +57,8 @@ type Select[I any] struct {
 	typed   func(query string) []Item[I]
 	items   []Item[I]
 	actions []Action[I]
+	tabs    []Tab
+	tab     string
 	armed   confirmation
 	input   textinput.Model
 	rows    []row
@@ -84,6 +90,7 @@ func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	selected, previous := s.selectedKey(), s.cursor
 	s.base = items
+	s.tab = s.resolveTab("")
 	s = s.rebuild()
 	if selected != "" {
 		if s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Key == selected }); s.cursor >= 0 {
@@ -93,6 +100,19 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	if s.cursor = s.nextSelectable(previous-1, 1); s.cursor < 0 {
 		s.cursor = s.nextSelectable(len(s.rows), -1)
 	}
+	return s
+}
+
+func (s Select[I]) reseat(selected string) Select[I] {
+	for _, match := range []func(Item[I]) bool{
+		func(item Item[I]) bool { return selected != "" && item.Key == selected },
+		func(item Item[I]) bool { return item.Current },
+	} {
+		if s.cursor = s.rowWhere(match); s.cursor >= 0 {
+			return s
+		}
+	}
+	s.cursor = s.nextSelectable(-1, 1)
 	return s
 }
 
@@ -161,7 +181,7 @@ func (s Select[I]) groupedRows() []row {
 		if !slices.Contains(categories, item.Category) {
 			categories = append(categories, item.Category)
 		}
-		if item.SearchOnly {
+		if item.SearchOnly || !s.inActiveTab(item) {
 			continue
 		}
 		if item.Suggested {
@@ -194,28 +214,45 @@ func (s Select[I]) appendGroup(rows []row, title string, indexes []int) []row {
 
 func (s Select[I]) matchRows(query string) []row {
 	words := strings.Fields(strings.ToLower(query))
-	titles := make([]string, len(s.items))
-	var inTitle, elsewhere []int
+	phrase := strings.Join(words, " ")
+	var searchable, exact, inTitle, elsewhere []int
 	for i, item := range s.items {
-		titles[i] = item.Title
+		if item.BrowseOnly {
+			continue
+		}
+		searchable = append(searchable, i)
 		switch {
+		case strings.Join(strings.Fields(strings.ToLower(item.Title)), " ") == phrase:
+			exact = append(exact, i)
 		case containsAll(item.Title, words):
 			inTitle = append(inTitle, i)
 		case containsAll(strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " "), words):
 			elsewhere = append(elsewhere, i)
 		}
 	}
-	ranked := append(inTitle, elsewhere...)
+	matched := slices.Concat(exact, inTitle, elsewhere)
+	titles := make([]string, len(searchable))
+	for j, i := range searchable {
+		titles[j] = s.items[i].Title
+	}
+	var fuzzyOnly []int
 	for _, match := range fuzzy.Find(query, titles) {
-		if !slices.Contains(ranked, match.Index) {
-			ranked = append(ranked, match.Index)
+		if i := searchable[match.Index]; !slices.Contains(matched, i) {
+			fuzzyOnly = append(fuzzyOnly, i)
 		}
 	}
+	ranked := slices.Concat(s.starredFirst(exact), s.starredFirst(inTitle), s.starredFirst(elsewhere), s.starredFirst(fuzzyOnly))
 	rows := make([]row, len(ranked))
 	for position, i := range ranked {
 		rows[position] = row{item: i, disabled: s.items[i].Disabled}
 	}
 	return rows
+}
+
+func (s Select[I]) starredFirst(indexes []int) []int {
+	starred := func(i int) bool { return s.items[i].Starred }
+	unstarred := func(i int) bool { return !s.items[i].Starred }
+	return slices.Concat(slices.DeleteFunc(slices.Clone(indexes), unstarred), slices.DeleteFunc(slices.Clone(indexes), starred))
 }
 
 func containsAll(text string, words []string) bool {
@@ -258,7 +295,7 @@ func (s Select[I]) page(step int) Select[I] {
 
 func (s Select[I]) listHeight(screen Size) int {
 	preferred := max(screen.Height/2-6, 3)
-	available := screen.Height - headerLines - len(s.noteLines(screen)) - searchLines - s.footerHeight(screen) - 1
+	available := screen.Height - headerLines - len(s.noteLines(screen)) - s.tabLines() - searchLines - s.footerHeight(screen) - 1
 	return max(min(len(s.rows), preferred, available), 1)
 }
 
@@ -349,6 +386,14 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s.page(-1).scrolled(screen), nil, Result[I]{}
 		case "pgdown":
 			return s.page(1).scrolled(screen), nil, Result[I]{}
+		case "tab":
+			if s.browsingTabs() {
+				return s.cycleTab(1).scrolled(screen), nil, Result[I]{}
+			}
+		case "shift+tab":
+			if s.browsingTabs() {
+				return s.cycleTab(-1).scrolled(screen), nil, Result[I]{}
+			}
 		case "enter":
 			return s, nil, s.choose(s.cursor)
 		}
@@ -363,7 +408,11 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, Result[I]{Close: true}
 		}
 		height := s.listHeight(screen)
-		line := msg.Y - area.Min.Y - headerLines - len(s.noteLines(screen)) - searchLines
+		tabLine := msg.Y - area.Min.Y - headerLines - len(s.noteLines(screen))
+		if key, ok := s.tabAt(msg.X-area.Min.X-inset, area.Dx()); msg.Button == tea.MouseLeft && s.browsingTabs() && tabLine == 0 && ok {
+			return s.selectTab(key).scrolled(screen), nil, Result[I]{}
+		}
+		line := tabLine - s.tabLines() - searchLines
 		if msg.Button != tea.MouseLeft || line < 0 {
 			return s, nil, Result[I]{}
 		}
@@ -398,18 +447,23 @@ func (s Select[I]) choose(index int) Result[I] {
 	if index < 0 || index >= len(s.rows) || !s.rows[index].selectable() {
 		return Result[I]{}
 	}
-	return Result[I]{Close: true, Chosen: true, Intent: s.items[s.rows[index].item].Intent}
+	item := s.items[s.rows[index].item]
+	return Result[I]{Close: !item.KeepOpen, Chosen: true, Intent: item.Intent}
 }
 
 func (s Select[I]) Panel(screen Size) Panel {
 	height := s.listHeight(screen)
 	note := s.noteLines(screen)
-	area := place(screen, s.width, headerLines+len(note)+searchLines+height+s.footerHeight(screen)+1)
+	area := place(screen, s.width, headerLines+len(note)+s.tabLines()+searchLines+height+s.footerHeight(screen)+1)
 	width := area.Dx()
 	input := s.input
 	input.SetWidth(max(width-2*inset-1, 1))
 
-	lines := append(append(header(s.palette, s.title, width), note...), strings.Repeat(" ", inset)+input.View(), "")
+	lines := append(header(s.palette, s.title, width), note...)
+	if s.browsingTabs() {
+		lines = append(lines, s.tabRow(width))
+	}
+	lines = append(lines, strings.Repeat(" ", inset)+input.View(), "")
 	if len(s.rows) == 0 {
 		lines = append(lines, strings.Repeat(" ", inset)+ui.Fg(s.palette.Muted).Render("No results found"))
 	}
@@ -452,16 +506,24 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 
 	room := max(width-2*inset, 0)
 	hint := ui.Truncate(item.Hint, room/2)
-	if hint != "" {
-		room = max(room-lipgloss.Width(hint)-2, 0)
+	star := ""
+	if item.Starred {
+		star = "★"
+		if hint != "" {
+			hint = " " + hint
+		}
+	}
+	tail := lipgloss.Width(star + hint)
+	if tail > 0 {
+		room = max(room-tail-2, 0)
 	}
 	title := ui.Truncate(item.Title, room)
 	description := ""
 	if left := room - lipgloss.Width(title) - 1; item.Description != "" && left > 1 {
 		description = " " + ui.Truncate(item.Description, left)
 	}
-	gap := max(width-2*inset-lipgloss.Width(title)-lipgloss.Width(description)-lipgloss.Width(hint), 0)
-	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)+hint) +
-		text.Render(strings.Repeat(" ", inset-1))
+	gap := max(width-2*inset-lipgloss.Width(title)-lipgloss.Width(description)-tail, 0)
+	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)) +
+		muted.Foreground(s.palette.Warning).Render(star) + muted.Render(hint) + text.Render(strings.Repeat(" ", inset-1))
 	return " " + bar + body
 }

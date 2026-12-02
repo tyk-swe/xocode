@@ -162,6 +162,7 @@ func (s *Store) Outbox() *OutboxStore           { return &OutboxStore{exec: s.db
 func (s *Store) Projects() *ProjectStore        { return &ProjectStore{exec: s.db} }
 func (s *Store) Workflows() *WorkflowStore      { return &WorkflowStore{exec: s.db} }
 func (s *Store) Relay() *RelayStore             { return &RelayStore{exec: s.db} }
+func (s *Store) Favorites() *FavoriteModelStore { return &FavoriteModelStore{exec: s.db} }
 
 func (t *Tx) Events() *EventStore            { return &EventStore{exec: t.tx} }
 func (t *Tx) Projections() *ProjectionStore  { return &ProjectionStore{exec: t.tx} }

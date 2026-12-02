@@ -41,6 +41,7 @@ type listSource struct {
 	items func(Model) []dialog.Item[intent]
 	typed func(Model, string) []dialog.Item[intent]
 	note  func(Model) string
+	tabs  func(Model) ([]dialog.Tab, string)
 }
 
 type listDialog struct {
@@ -55,6 +56,9 @@ func (l listDialog) sync(m Model) listDialog {
 	}
 	if note := l.source.note; note != nil {
 		l.Select = l.WithNote(note(m))
+	}
+	if tabs := l.source.tabs; tabs != nil {
+		l.Select = l.WithTabs(tabs(m))
 	}
 	l.Select = l.WithItems(l.source.items(m))
 	return l

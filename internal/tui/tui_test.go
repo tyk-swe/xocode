@@ -54,6 +54,8 @@ type fakeBackend struct {
 	interactionSets     []domain.InteractionMode
 	modelSelections     []domain.ModelSelection
 	providerSwitches    []domain.ModelSelection
+	favorites           []domain.ModelRef
+	favoriteChanges     []favoriteChange
 	forkInputs          []ForkThreadInput
 	createdInputs       []CreateThreadInput
 	requestResponses    []RespondRuntimeRequestInput
@@ -875,6 +877,28 @@ func (f *fakeBackend) RollbackCheckpoint(_ context.Context, input RollbackCheckp
 	defer f.mu.Unlock()
 	f.rollbackInputs = append(f.rollbackInputs, input)
 	return nil
+}
+
+type favoriteChange struct {
+	ref      domain.ModelRef
+	favorite bool
+}
+
+func (f *fakeBackend) ListFavoriteModels(context.Context) ([]domain.ModelRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.favorites), nil
+}
+
+func (f *fakeBackend) SetFavoriteModel(_ context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.favoriteChanges = append(f.favoriteChanges, favoriteChange{ref: ref, favorite: favorite})
+	f.favorites = slices.DeleteFunc(f.favorites, func(r domain.ModelRef) bool { return r == ref })
+	if favorite {
+		f.favorites = append(f.favorites, ref)
+	}
+	return slices.Clone(f.favorites), nil
 }
 
 func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, error) {
@@ -2781,7 +2805,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	defer m.Close()
 
 	m = clickOn(t, m, "Claude Sonnet 4")
-	if !strings.Contains(screen(m), "legacy ctrl+l") {
+	if !strings.Contains(screen(m), "favorite ctrl+f") {
 		t.Fatalf("expected clicking the model name to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -3163,7 +3187,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 
 	m = typeText(t, m, "/provider")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if !strings.Contains(screen(m), "legacy ctrl+l") {
+	if !strings.Contains(screen(m), "favorite ctrl+f") {
 		t.Fatalf("expected one Enter on the /provider popup to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -3390,7 +3414,7 @@ func TestComposerDetailsStayClickableOnNarrowWidth(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = clickOn(t, m, "claude-very")
-	if !strings.Contains(screen(m), "legacy ctrl+l") || m.draft.InteractionMode != domain.InteractionModePlan {
+	if !strings.Contains(screen(m), "favorite ctrl+f") || m.draft.InteractionMode != domain.InteractionModePlan {
 		t.Fatalf("clicking the model must only open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
