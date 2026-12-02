@@ -2,7 +2,6 @@ package domain
 
 import "time"
 
-// CommandType identifies every command accepted by the Orchestrator V2 engine.
 type CommandType string
 
 const (
@@ -43,13 +42,11 @@ const (
 	CmdDelegatedTaskComplete CommandType = "delegated_task.complete"
 	CmdSubagentStop          CommandType = "subagent.stop"
 
-	// Internal commands emitted by EffectWorker, Provider adapters, and Recovery.
 	CmdProviderSessionDetach CommandType = "provider-session.detach"
 	CmdProviderTurnFailed    CommandType = "provider-turn.failed"
 	CmdRunOutputSubmit       CommandType = "run.output.submit"
 )
 
-// DispatchModeType determines how a dispatched message interacts with any active run.
 type DispatchModeType string
 
 const (
@@ -66,14 +63,12 @@ type DispatchMode struct {
 	WorkspaceStrategy *WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
 }
 
-// Command is the common interface implemented by all V2 orchestration commands.
 type Command interface {
 	GetCommandID() CommandID
 	GetThreadID() ThreadID
 	GetType() CommandType
 }
 
-// BaseCommand provides the common routing and idempotency header for commands.
 type BaseCommand struct {
 	CommandID CommandID   `json:"commandId"`
 	ThreadID  ThreadID    `json:"threadId"`
@@ -331,7 +326,6 @@ type RunOutputSubmitCommand struct {
 	Value any   `json:"value"`
 }
 
-// CommandReceipt records idempotent processing of a dispatched command.
 type CommandReceiptStatus string
 
 const (

@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-// ThreadProjection is the materialized read-model of an AppThread and all its associated records.
 type ThreadProjection struct {
 	Thread           AppThread             `json:"thread"`
 	Runs             []Run                 `json:"runs,omitempty"`
@@ -28,7 +27,6 @@ type ThreadProjection struct {
 	UpdatedAt        time.Time             `json:"updatedAt"`
 }
 
-// ShellThreadStatus summarizes a thread's run status for sidebar/list views.
 type ShellThreadStatus string
 
 const (
@@ -71,7 +69,6 @@ const (
 	StatusPillDone      ThreadStatusPill = "Done"
 )
 
-// ThreadShell is the lightweight projection summary rendered in sidebars and CLI list output.
 type ThreadShell struct {
 	ID                     ThreadID                      `json:"id"`
 	ProjectID              ProjectID                     `json:"projectId"`
@@ -126,17 +123,13 @@ func (s ThreadShell) StatusPill() ThreadStatusPill {
 		}
 		return StatusPillApproval
 	}
-	if s.ActiveRunID != nil ||
-		s.Status == ShellStatusPreparing ||
-		s.Status == ShellStatusStarting ||
-		s.Status == ShellStatusRunning ||
-		s.Status == ShellStatusWaiting {
+	if s.ActiveRunID != nil || IsRunActive(RunStatus(s.Status)) {
 		return StatusPillWorking
 	}
 	if s.HasUnseenFailure {
 		return StatusPillFailed
 	}
-	if s.InteractionMode == InteractionModePlan && s.ActiveRunID == nil && s.HasActionablePlan {
+	if s.InteractionMode == InteractionModePlan && s.HasActionablePlan {
 		return StatusPillPlanReady
 	}
 	if s.HasUnseenCompletion {
@@ -266,8 +259,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 			}
 		}
 		if IsRunActive(r.Status) {
-			id := r.ID
-			shell.ActiveRunID = &id
+			shell.ActiveRunID = new(r.ID)
 			shell.Status = ShellThreadStatus(r.Status)
 		}
 		if r.Status == RunStatusQueued {
@@ -278,21 +270,16 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 	}
 	if latestRun != nil {
-		id := latestRun.ID
-		shell.LatestRunID = &id
+		shell.LatestRunID = new(latestRun.ID)
 		if shell.ActiveRunID == nil {
 			shell.Status = ShellThreadStatus(latestRun.Status)
 		}
 	}
 	if latestFinishedRun != nil {
 		finishedAt := runFinishedAt(latestFinishedRun, p.UpdatedAt)
-		unseen := p.Thread.LastReadAt == nil || finishedAt.After(*p.Thread.LastReadAt)
-		if unseen {
-			if latestFinishedRun.Status == RunStatusFailed {
-				shell.HasUnseenFailure = true
-			} else if latestFinishedRun.Status == RunStatusCompleted && shell.ActiveRunID == nil {
-				shell.HasUnseenCompletion = true
-			}
+		if p.Thread.LastReadAt == nil || finishedAt.After(*p.Thread.LastReadAt) {
+			shell.HasUnseenFailure = latestFinishedRun.Status == RunStatusFailed
+			shell.HasUnseenCompletion = latestFinishedRun.Status == RunStatusCompleted && shell.ActiveRunID == nil
 		}
 	}
 
@@ -336,17 +323,13 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 	}
 
-	for _, plan := range p.Plans {
-		if plan.Kind == PlanKindProposedPlan && (plan.Status == PlanStatusDraft || plan.Status == PlanStatusActive) {
-			shell.HasActionablePlan = true
-			break
-		}
-	}
+	shell.HasActionablePlan = slices.ContainsFunc(p.Plans, func(plan PlanArtifact) bool {
+		return plan.Kind == PlanKindProposedPlan && (plan.Status == PlanStatusDraft || plan.Status == PlanStatusActive)
+	})
 
 	return shell
 }
 
-// ShellSnapshot captures projects and active/archived thread shells at a sequence cursor.
 type ShellSnapshot struct {
 	SnapshotSequence int64         `json:"snapshotSequence"`
 	Projects         []Project     `json:"projects"`

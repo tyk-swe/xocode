@@ -2,9 +2,6 @@ package domain
 
 import "github.com/google/uuid"
 
-// Typed identifiers owned by xocode (Orchestrator V2 invariant: App IDs are primary;
-// provider-native IDs are stored separately as scoped ProviderRefs).
-
 type ProjectID string
 type ThreadID string
 type RunID string
@@ -31,7 +28,6 @@ type WorkflowRunID string
 type WorkflowStepID string
 type WorkflowAskID string
 
-// Standard built-in provider driver kinds.
 const (
 	DriverClaude ProviderDriverKind = "claude"
 	DriverCodex  ProviderDriverKind = "codex"
@@ -96,7 +92,6 @@ func (id WorkflowRunID) String() string      { return string(id) }
 func (id WorkflowStepID) String() string     { return string(id) }
 func (id WorkflowAskID) String() string      { return string(id) }
 
-// DefaultInstanceIDForDriver returns the canonical instance ID for a built-in driver.
 func DefaultInstanceIDForDriver(driver ProviderDriverKind) ProviderInstanceID {
 	return ProviderInstanceID(driver)
 }

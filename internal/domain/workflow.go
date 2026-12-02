@@ -68,7 +68,6 @@ type WorkflowAskOption struct {
 	RequireReason bool   `yaml:"require_reason,omitempty" json:"requireReason,omitempty"`
 }
 
-// WorkflowRun is the durable persisted state of a workflow execution.
 type WorkflowRun struct {
 	ID            WorkflowRunID     `json:"id"`
 	ProjectID     ProjectID         `json:"projectId"`
@@ -89,7 +88,6 @@ type WorkflowRun struct {
 	EndedAt       *time.Time        `json:"endedAt,omitempty"`
 }
 
-// WorkflowStep is the durable persisted state of a single step within a WorkflowRun.
 type WorkflowStep struct {
 	ID            WorkflowStepID     `json:"id"`
 	WorkflowRunID WorkflowRunID      `json:"workflowRunId"`
@@ -108,7 +106,6 @@ type WorkflowStep struct {
 	UpdatedAt     time.Time          `json:"updatedAt"`
 }
 
-// WorkflowAsk is a human approval/decision gate created by an `ask` workflow step.
 type WorkflowAsk struct {
 	ID            WorkflowAskID       `json:"id"`
 	WorkflowRunID WorkflowRunID       `json:"workflowRunId"`

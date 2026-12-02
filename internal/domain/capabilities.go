@@ -1,6 +1,7 @@
 package domain
 
-// NativeRefStrength describes how reliably a provider-native identifier can be resumed or matched.
+import "slices"
+
 type NativeRefStrength string
 
 const (
@@ -9,7 +10,6 @@ const (
 	NativeRefNone   NativeRefStrength = "none"
 )
 
-// ProviderRef binds an xocode-owned entity to a provider-native identifier.
 type ProviderRef struct {
 	Driver      ProviderDriverKind `json:"driver"`
 	NativeID    string             `json:"nativeId,omitempty"`
@@ -18,8 +18,6 @@ type ProviderRef struct {
 	Ordinal     *int               `json:"ordinal,omitempty"`
 }
 
-// RuntimePolicyEnforcement indicates whether permission modes are enforced natively by the provider
-// or only at the client boundary.
 type RuntimePolicyEnforcement string
 
 const (
@@ -27,7 +25,6 @@ const (
 	RuntimePolicyClientBoundary RuntimePolicyEnforcement = "client-boundary"
 )
 
-// TerminalStatusQuality describes how reliably a provider signals turn completion/failure.
 type TerminalStatusQuality string
 
 const (
@@ -154,8 +151,6 @@ type IdentityCapabilities struct {
 	NativeRequestIDs NativeRefStrength `json:"nativeRequestIds"`
 }
 
-// ProviderCapabilities declares what a provider adapter honestly supports.
-// Orchestration and UI inspect these flags rather than branching on provider names.
 type ProviderCapabilities struct {
 	Sessions      SessionCapabilities       `json:"sessions"`
 	Threads       ThreadCapabilities        `json:"threads"`
@@ -171,33 +166,20 @@ type ProviderCapabilities struct {
 	RuntimePolicy RuntimePolicyCapabilities `json:"runtimePolicy"`
 }
 
-// SupportsRuntimeMode reports whether the provider declares support for mode.
 func (c ProviderCapabilities) SupportsRuntimeMode(mode RuntimeMode) bool {
 	if len(c.RuntimePolicy.SupportedRuntimeModes) == 0 {
 		return mode == RuntimeModeApprovalRequired
 	}
-	for _, m := range c.RuntimePolicy.SupportedRuntimeModes {
-		if m == mode {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.RuntimePolicy.SupportedRuntimeModes, mode)
 }
 
-// SupportsInteractionMode reports whether the provider declares support for mode.
 func (c ProviderCapabilities) SupportsInteractionMode(mode InteractionMode) bool {
 	if len(c.RuntimePolicy.SupportedInteractionModes) == 0 {
 		return mode == InteractionModeDefault
 	}
-	for _, m := range c.RuntimePolicy.SupportedInteractionModes {
-		if m == mode {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.RuntimePolicy.SupportedInteractionModes, mode)
 }
 
-// CanRollbackWithConversation reports whether a full conversation+workspace rollback is supported.
 func (c ProviderCapabilities) CanRollbackWithConversation() bool {
 	return c.Threads.CanRollbackThread && c.Checkpointing.ProviderCanRollbackConversation
 }
