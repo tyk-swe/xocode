@@ -13,7 +13,6 @@ import (
 
 const defaultSubscriberBuffer = 256
 
-// LiveEvent is delivered to in-process PubSub subscribers strictly after a SQLite transaction commits.
 type LiveEvent struct {
 	Sequence   int64
 	ThreadID   domain.ThreadID
@@ -21,28 +20,20 @@ type LiveEvent struct {
 	Projection *domain.ThreadProjection
 }
 
-// Subscription represents a live stream subscription for a single thread or all threads.
 type Subscription struct {
 	id        uint64
-	threadID  domain.ThreadID // empty for global SubscribeAll
+	threadID  domain.ThreadID
 	ch        chan LiveEvent
 	sink      *EventSink
 	closeOnce sync.Once
 }
 
-// Events returns the read-only live event channel.
-func (s *Subscription) Events() <-chan LiveEvent {
-	return s.ch
-}
+func (s *Subscription) Events() <-chan LiveEvent { return s.ch }
 
-// Close unsubscribes and closes the underlying channel cleanly (idempotent).
 func (s *Subscription) Close() {
-	s.closeOnce.Do(func() {
-		s.sink.unsubscribe(s.id, s.threadID)
-	})
+	s.closeOnce.Do(func() { s.sink.unsubscribe(s.id, s.threadID) })
 }
 
-// CommitInput bundles all state transitions committed atomically in a single SQLite TX.
 type CommitInput struct {
 	CommandID   *domain.CommandID
 	Receipt     *domain.CommandReceipt
@@ -51,7 +42,6 @@ type CommitInput struct {
 	Effects     []domain.PendingOutboxEffect
 }
 
-// CommitResult returns the committed events and command receipt (or cached receipt if duplicate).
 type CommitResult struct {
 	StoredEvents     []domain.StoredEvent
 	Receipt          *domain.CommandReceipt
@@ -59,9 +49,6 @@ type CommitResult struct {
 	LastSequence     int64
 }
 
-// EventSink enforces V2 Invariant #2: domain events, updated thread projections, command receipts,
-// and outbox effects commit in ONE SQLite transaction, and subscribers + EffectWorker lanes are
-// notified strictly after the transaction commits.
 type EventSink struct {
 	store *store.Store
 
@@ -75,7 +62,6 @@ type EventSink struct {
 	onWake func()
 }
 
-// NewEventSink creates an EventSink backed by st.
 func NewEventSink(st *store.Store) *EventSink {
 	return &EventSink{
 		store:    st,
@@ -84,21 +70,25 @@ func NewEventSink(st *store.Store) *EventSink {
 	}
 }
 
-// SetWakeCallback registers the function called after any transaction that enqueues outbox effects.
 func (s *EventSink) SetWakeCallback(fn func()) {
 	s.wakeMu.Lock()
 	s.onWake = fn
 	s.wakeMu.Unlock()
 }
 
-// Subscribe creates a live subscription filtered to threadID.
-func (s *EventSink) Subscribe(threadID domain.ThreadID) *Subscription {
+func (s *EventSink) Subscribe(threadID domain.ThreadID) *Subscription { return s.subscribe(threadID) }
+
+func (s *EventSink) SubscribeAll() *Subscription { return s.subscribe("") }
+
+func (s *EventSink) subscribe(threadID domain.ThreadID) *Subscription {
 	id := s.nextSubID.Add(1)
 	ch := make(chan LiveEvent, defaultSubscriberBuffer)
 
 	s.subMu.Lock()
 	if s.closed {
 		close(ch)
+	} else if threadID == "" {
+		s.global[id] = ch
 	} else {
 		m := s.byThread[threadID]
 		if m == nil {
@@ -109,105 +99,65 @@ func (s *EventSink) Subscribe(threadID domain.ThreadID) *Subscription {
 	}
 	s.subMu.Unlock()
 
-	return &Subscription{
-		id:       id,
-		threadID: threadID,
-		ch:       ch,
-		sink:     s,
-	}
-}
-
-// SubscribeAll creates a live subscription receiving events from all threads.
-func (s *EventSink) SubscribeAll() *Subscription {
-	id := s.nextSubID.Add(1)
-	ch := make(chan LiveEvent, defaultSubscriberBuffer)
-
-	s.subMu.Lock()
-	if s.closed {
-		close(ch)
-	} else {
-		s.global[id] = ch
-	}
-	s.subMu.Unlock()
-
-	return &Subscription{
-		id:   id,
-		ch:   ch,
-		sink: s,
-	}
+	return &Subscription{id: id, threadID: threadID, ch: ch, sink: s}
 }
 
 func (s *EventSink) unsubscribe(id uint64, threadID domain.ThreadID) {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
 
-	if threadID == "" {
-		if ch, ok := s.global[id]; ok {
-			delete(s.global, id)
-			close(ch)
-		}
-		return
+	subs := s.global
+	if threadID != "" {
+		subs = s.byThread[threadID]
 	}
-	if m, ok := s.byThread[threadID]; ok {
-		if ch, exists := m[id]; exists {
-			delete(m, id)
-			close(ch)
-		}
-		if len(m) == 0 {
-			delete(s.byThread, threadID)
-		}
+	if ch, ok := subs[id]; ok {
+		delete(subs, id)
+		close(ch)
+	}
+	if threadID != "" && len(subs) == 0 {
+		delete(s.byThread, threadID)
 	}
 }
 
-// Close shuts down all active subscriptions cleanly.
 func (s *EventSink) Close() {
 	s.subMu.Lock()
+	defer s.subMu.Unlock()
 	if s.closed {
-		s.subMu.Unlock()
 		return
 	}
 	s.closed = true
-	for id, ch := range s.global {
-		delete(s.global, id)
+	for _, ch := range s.global {
 		close(ch)
 	}
-	for tid, m := range s.byThread {
-		for id, ch := range m {
-			delete(m, id)
+	clear(s.global)
+	for _, m := range s.byThread {
+		for _, ch := range m {
 			close(ch)
 		}
-		delete(s.byThread, tid)
 	}
-	s.subMu.Unlock()
+	clear(s.byThread)
 }
 
-// Commit atomically writes events, projections, command receipt, and outbox effects in one
-// SQLite transaction, then publishes live updates and wakes EffectWorker lanes post-commit.
 func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult, error) {
 	var res CommitResult
 	effects := append(slices.Clone(input.Effects), taskDeliveries(input)...)
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
-		// 1. Idempotency check inside the transaction so concurrent duplicate commands cannot double-commit.
 		if input.Receipt != nil && input.Receipt.CommandID != "" {
 			existing, found, err := tx.Receipts().GetByCommandID(ctx, input.Receipt.CommandID)
 			if err != nil {
 				return err
 			}
 			if found {
-				cp := existing
-				res.Receipt = &cp
+				res.Receipt = &existing
 				res.DuplicateReceipt = true
 				res.LastSequence = existing.ResultSequence
 				return nil
 			}
 		}
 
-		// 2. Append immutable domain events.
-		var stored []domain.StoredEvent
 		if len(input.Events) > 0 {
-			var err error
-			stored, err = tx.Events().Append(ctx, input.CommandID, input.Events)
+			stored, err := tx.Events().Append(ctx, input.CommandID, input.Events)
 			if err != nil {
 				return err
 			}
@@ -221,21 +171,16 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 			res.LastSequence = latest
 		}
 
-		// 3. Upsert materialized thread projections.
 		for _, proj := range input.Projections {
 			if err := tx.Projections().Upsert(ctx, proj, res.LastSequence); err != nil {
 				return err
 			}
 		}
-
-		// 4. Enqueue outbox effects.
 		if len(effects) > 0 {
 			if err := tx.Outbox().Enqueue(ctx, effects); err != nil {
 				return err
 			}
 		}
-
-		// 5. Persist command receipt.
 		if input.Receipt != nil && input.Receipt.CommandID != "" {
 			r := *input.Receipt
 			r.ResultSequence = res.LastSequence
@@ -248,15 +193,10 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 			}
 			res.Receipt = &r
 		}
-
 		return nil
 	})
-	if err != nil {
-		return CommitResult{}, err
-	}
-
-	if res.DuplicateReceipt {
-		return res, nil
+	if err != nil || res.DuplicateReceipt {
+		return res, err
 	}
 
 	if len(res.StoredEvents) > 0 && s.hasSubscribersFor(res.StoredEvents) {
@@ -267,7 +207,6 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		s.publish(res.StoredEvents, projByThread)
 	}
 
-	// Post-commit: wake EffectWorker lanes when new effects were enqueued.
 	if len(effects) > 0 {
 		s.wakeMu.RLock()
 		wake := s.onWake
@@ -276,7 +215,6 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 			wake()
 		}
 	}
-
 	return res, nil
 }
 
@@ -289,12 +227,9 @@ func (s *EventSink) hasSubscribersFor(stored []domain.StoredEvent) bool {
 	if len(s.global) > 0 {
 		return true
 	}
-	for _, se := range stored {
-		if len(s.byThread[se.Event.ThreadID]) > 0 {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(stored, func(se domain.StoredEvent) bool {
+		return len(s.byThread[se.Event.ThreadID]) > 0
+	})
 }
 
 func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain.ThreadID]domain.ThreadProjection) {
@@ -307,8 +242,7 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 	for _, se := range stored {
 		var projPtr *domain.ThreadProjection
 		if p, ok := projByThread[se.Event.ThreadID]; ok {
-			cp := p
-			projPtr = &cp
+			projPtr = &p
 		}
 		live := LiveEvent{
 			Sequence:   se.Sequence,
@@ -316,19 +250,16 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 			Event:      se,
 			Projection: projPtr,
 		}
-		if subs := s.byThread[se.Event.ThreadID]; len(subs) > 0 {
-			for _, ch := range subs {
-				select {
-				case ch <- live:
-				default:
-				}
-			}
-		}
-		for _, ch := range s.global {
-			select {
-			case ch <- live:
-			default:
-			}
+		sendLive(s.byThread[se.Event.ThreadID], live)
+		sendLive(s.global, live)
+	}
+}
+
+func sendLive(subs map[uint64]chan LiveEvent, live LiveEvent) {
+	for _, ch := range subs {
+		select {
+		case ch <- live:
+		default:
 		}
 	}
 }

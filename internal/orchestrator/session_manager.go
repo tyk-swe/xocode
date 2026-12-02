@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -27,8 +28,6 @@ type managedSession struct {
 	closed     bool
 }
 
-// SessionManager tracks live provider.SessionHandles, pumps normalized ProviderEvents back
-// into the Engine, and guarantees clean teardown on detach or engine shutdown.
 type SessionManager struct {
 	engine *Engine
 
@@ -51,8 +50,8 @@ func newSessionManager(engine *Engine) *SessionManager {
 func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.SessionHandle, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	ms, ok := m.byThread[threadID]
-	if !ok || ms == nil || ms.closed {
+	ms := m.byThread[threadID]
+	if ms == nil || ms.closed {
 		return nil, false
 	}
 	return ms.handle, true
@@ -82,7 +81,7 @@ func (m *SessionManager) ShareSession(
 	if m.closed || ms == nil || !ms.serves(adapter, policy, model) {
 		return nil, false
 	}
-	if prev, had := m.byThread[threadID]; had && prev != ms {
+	if prev := m.byThread[threadID]; prev != nil && prev != ms {
 		delete(prev.refThreads, threadID)
 	}
 	ms.refThreads[threadID] = struct{}{}
@@ -113,10 +112,7 @@ func (m *SessionManager) EnsureSession(
 		_ = m.DetachThread(ctx, threadID)
 	}
 
-	if input.ProviderSessionID == "" {
-		input.ProviderSessionID = domain.NewProviderSessionID()
-	}
-
+	input.ProviderSessionID = cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	handle, err := adapter.OpenSession(ctx, input)
 	if err != nil {
 		return nil, false, fmt.Errorf("open provider session (%s): %w", adapter.InstanceID(), err)
@@ -150,12 +146,8 @@ func (m *SessionManager) pumpEvents(defaultThreadID domain.ThreadID, ms *managed
 	defer m.pumpWG.Done()
 	exited := false
 	for ev := range ms.handle.Events() {
-		if ev.ThreadID == "" {
-			ev.ThreadID = defaultThreadID
-		}
-		if ev.ProviderSessionID == "" {
-			ev.ProviderSessionID = ms.handle.SessionID()
-		}
+		ev.ThreadID = cmp.Or(ev.ThreadID, defaultThreadID)
+		ev.ProviderSessionID = cmp.Or(ev.ProviderSessionID, ms.handle.SessionID())
 		if ev.Type != provider.EventSessionExited {
 			m.ingest(ev)
 			continue
@@ -213,27 +205,29 @@ func (m *SessionManager) ingest(ev provider.ProviderEvent) {
 	}
 }
 
-func (m *SessionManager) markClosed(ms *managedSession) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *SessionManager) unlinkLocked(ms *managedSession) {
 	ms.closed = true
-	if cur, ok := m.bySession[ms.handle.SessionID()]; ok && cur == ms {
+	if m.bySession[ms.handle.SessionID()] == ms {
 		delete(m.bySession, ms.handle.SessionID())
 	}
 	for tid := range ms.refThreads {
-		if cur, ok := m.byThread[tid]; ok && cur == ms {
+		if m.byThread[tid] == ms {
 			delete(m.byThread, tid)
 		}
 	}
 }
 
-// DetachThread unbinds threadID from its live session and closes the session if no other threads share it.
+func (m *SessionManager) markClosed(ms *managedSession) {
+	m.mu.Lock()
+	m.unlinkLocked(ms)
+	m.mu.Unlock()
+}
+
 func (m *SessionManager) DetachThread(ctx context.Context, threadID domain.ThreadID) error {
 	var toClose provider.SessionHandle
 
 	m.mu.Lock()
-	ms, ok := m.byThread[threadID]
-	if ok && ms != nil {
+	if ms := m.byThread[threadID]; ms != nil {
 		delete(m.byThread, threadID)
 		delete(ms.refThreads, threadID)
 		if len(ms.refThreads) == 0 && !ms.closed {
@@ -250,20 +244,12 @@ func (m *SessionManager) DetachThread(ctx context.Context, threadID domain.Threa
 	return nil
 }
 
-// DetachSession forcibly closes and removes sessionID regardless of thread bindings.
 func (m *SessionManager) DetachSession(ctx context.Context, sessionID domain.ProviderSessionID) error {
 	var toClose provider.SessionHandle
 
 	m.mu.Lock()
-	ms, ok := m.bySession[sessionID]
-	if ok && ms != nil && !ms.closed {
-		ms.closed = true
-		delete(m.bySession, sessionID)
-		for tid := range ms.refThreads {
-			if cur, exists := m.byThread[tid]; exists && cur == ms {
-				delete(m.byThread, tid)
-			}
-		}
+	if ms := m.bySession[sessionID]; ms != nil && !ms.closed {
+		m.unlinkLocked(ms)
 		toClose = ms.handle
 	}
 	m.mu.Unlock()
@@ -274,21 +260,18 @@ func (m *SessionManager) DetachSession(ctx context.Context, sessionID domain.Pro
 	return nil
 }
 
-// CloseAll closes all live provider sessions and waits for all event pumps to drain cleanly.
 func (m *SessionManager) CloseAll(ctx context.Context) {
 	m.mu.Lock()
 	m.closed = true
 	handles := make([]provider.SessionHandle, 0, len(m.bySession))
-	for id, ms := range m.bySession {
+	for _, ms := range m.bySession {
 		if ms != nil && !ms.closed {
 			ms.closed = true
 			handles = append(handles, ms.handle)
 		}
-		delete(m.bySession, id)
 	}
-	for tid := range m.byThread {
-		delete(m.byThread, tid)
-	}
+	clear(m.bySession)
+	clear(m.byThread)
 	m.mu.Unlock()
 
 	for _, h := range handles {

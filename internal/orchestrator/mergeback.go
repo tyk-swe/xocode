@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -16,9 +17,7 @@ type MergeBackResult struct {
 }
 
 func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBackCommand) (MergeBackResult, error) {
-	if cmd.CommandID == "" {
-		cmd.CommandID = domain.NewCommandID()
-	}
+	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	fork, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
 	if err != nil {
 		return MergeBackResult{}, err
@@ -101,14 +100,7 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 		return MergeBackResult{}, err
 	}
 
-	receipt := domain.CommandReceipt{
-		CommandID:     cmd.CommandID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(parentID),
-		CommandType:   domain.CmdThreadMergeBack,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
+	receipt := newThreadReceipt(cmd.CommandID, parentID, domain.CmdThreadMergeBack, now)
 	res, err := e.sink.Commit(ctx, CommitInput{
 		CommandID:   &cmd.CommandID,
 		Receipt:     &receipt,

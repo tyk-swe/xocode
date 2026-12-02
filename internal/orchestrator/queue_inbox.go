@@ -29,12 +29,7 @@ type SetThreadSettledInput struct {
 func (e *Engine) RenameThread(ctx context.Context, input RenameThreadInput) (domain.CommandReceipt, error) {
 	trimmed := strings.TrimSpace(input.Title)
 	if trimmed == "" {
-		return domain.CommandReceipt{}, &PolicyError{
-			Err:       ErrCommandRejected,
-			CommandID: input.CommandID,
-			ThreadID:  input.ThreadID,
-			Detail:    "thread title must not be empty",
-		}
+		return domain.CommandReceipt{}, policyErr(ErrCommandRejected, input.CommandID, input.ThreadID, "", "", "thread title must not be empty")
 	}
 	return e.UpdateThread(ctx, domain.ThreadMetadataUpdateCommand{
 		BaseCommand: domain.BaseCommand{
@@ -98,10 +93,7 @@ func (e *Engine) EditQueuedRun(ctx context.Context, cmd domain.QueuedRunEditComm
 			if err != nil {
 				return CommandDecision{}, err
 			}
-			if err := e.policy.ValidateRuntimeMode(proj.Thread.RuntimeMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
-				return CommandDecision{}, err
-			}
-			if err := e.policy.ValidateInteractionMode(proj.Thread.InteractionMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
+			if err := e.policy.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
 				return CommandDecision{}, err
 			}
 		}

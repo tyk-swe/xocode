@@ -51,14 +51,12 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 		if err != nil {
 			return summary, err
 		}
-		if threadSummary.SettledThreads > 0 {
-			summary.SettledThreads += threadSummary.SettledThreads
-			summary.InterruptedRuns += threadSummary.InterruptedRuns
-			summary.StoppedSessions += threadSummary.StoppedSessions
-			summary.ClosedRequests += threadSummary.ClosedRequests
-			summary.SettledTurnItems += threadSummary.SettledTurnItems
-			summary.SettledSubagents += threadSummary.SettledSubagents
-		}
+		summary.SettledThreads += threadSummary.SettledThreads
+		summary.InterruptedRuns += threadSummary.InterruptedRuns
+		summary.StoppedSessions += threadSummary.StoppedSessions
+		summary.ClosedRequests += threadSummary.ClosedRequests
+		summary.SettledTurnItems += threadSummary.SettledTurnItems
+		summary.SettledSubagents += threadSummary.SettledSubagents
 	}
 
 	return summary, nil
