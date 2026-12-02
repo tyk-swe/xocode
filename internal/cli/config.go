@@ -277,6 +277,9 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 					return fmt.Errorf("invalid boolean for %s: %q", key, value)
 				}
 				p.Enabled = &v
+				cfg.Providers[id] = p
+				reconcileDefaultProvider(cfg)
+				return nil
 			case "workdir":
 				p.Workdir = value
 			default:

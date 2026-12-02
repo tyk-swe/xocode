@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 
@@ -418,17 +417,7 @@ func newProviderRemoveCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("cannot remove built-in provider %q (use `xocode provider disable %s` instead)", id, id)
 			}
 			delete(cfg.Providers, id)
-			if cfg.Defaults.Provider == id {
-				cfg.Defaults.Provider = ""
-				cfg.Defaults.Model = ""
-				for _, candidate := range slices.Sorted(maps.Keys(cfg.Providers)) {
-					if cfg.Providers[candidate].IsEnabled() {
-						cfg.Defaults.Provider = candidate
-						cfg.Defaults.Model = cfg.Providers[candidate].DefaultModel
-						break
-					}
-				}
-			}
+			reconcileDefaultProvider(&cfg)
 			if err := config.Save(cfg); err != nil {
 				return err
 			}
@@ -471,6 +460,7 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			enabled := enable
 			p.Enabled = &enabled
 			cfg.Providers[id] = p
+			reconcileDefaultProvider(&cfg)
 			if err := config.Save(cfg); err != nil {
 				return err
 			}
@@ -483,6 +473,21 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			}, "%s provider %q in %s\n", verb, id, path)
 		},
 	}
+}
+
+func reconcileDefaultProvider(cfg *config.Config) {
+	if cfg.Defaults.Provider != "" {
+		if prov, ok := cfg.Providers[cfg.Defaults.Provider]; ok && prov.IsEnabled() {
+			return
+		}
+	}
+	fallback := config.FallbackEnabledProvider(cfg.Providers)
+	cfg.Defaults.Provider = fallback
+	if fallback != "" {
+		cfg.Defaults.Model = strings.TrimSpace(cfg.Providers[fallback].DefaultModel)
+		return
+	}
+	cfg.Defaults.Model = ""
 }
 
 func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {

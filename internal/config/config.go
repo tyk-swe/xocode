@@ -243,7 +243,7 @@ func LoadFromDir(homeDir string) (Config, error) {
 			return Config{}, fmt.Errorf("invalid defaults.provider %q: provider is disabled", cfg.Defaults.Provider)
 		}
 	} else if prov, ok := cfg.Providers[cfg.Defaults.Provider]; !ok || !prov.IsEnabled() {
-		cfg.Defaults.Provider = fallbackEnabledProvider(cfg.Providers)
+		cfg.Defaults.Provider = FallbackEnabledProvider(cfg.Providers)
 	}
 
 	if explicitDefaultModel == "" {
@@ -257,7 +257,7 @@ func LoadFromDir(homeDir string) (Config, error) {
 	return cfg, nil
 }
 
-func fallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderInstanceConfig) domain.ProviderInstanceID {
+func FallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderInstanceConfig) domain.ProviderInstanceID {
 	for _, preferred := range []domain.ProviderInstanceID{
 		domain.DefaultInstanceIDForDriver(domain.DriverClaude),
 		domain.DefaultInstanceIDForDriver(domain.DriverCodex),

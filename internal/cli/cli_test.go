@@ -2517,16 +2517,38 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if _, _, err := runCLI(t, homeDir, adapters, "provider", "disable", "codex"); err != nil {
 		t.Fatalf("provider disable codex: %v", err)
 	}
-	cfg, _ = config.LoadFromDir(homeDir)
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after disabling active default provider: %v", err)
+	}
 	if cfg.Providers["codex"].IsEnabled() {
 		t.Fatalf("expected codex disabled")
+	}
+	if cfg.Defaults.Provider != "claude" {
+		t.Fatalf("expected defaults.provider to fall back to claude after disabling codex, got %q", cfg.Defaults.Provider)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.claude.enabled", "false"); err != nil {
+		t.Fatalf("config set providers.claude.enabled=false: %v", err)
+	}
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after disabling claude via config set: %v", err)
+	}
+	if cfg.Defaults.Provider != "temp-acp" {
+		t.Fatalf("expected defaults.provider to fall back to temp-acp, got %q", cfg.Defaults.Provider)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "claude"); err != nil {
+		t.Fatalf("provider enable claude: %v", err)
 	}
 	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "codex"); err != nil {
 		t.Fatalf("provider enable codex: %v", err)
 	}
-	cfg, _ = config.LoadFromDir(homeDir)
-	if !cfg.Providers["codex"].IsEnabled() {
-		t.Fatalf("expected codex re-enabled")
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after re-enabling providers: %v", err)
+	}
+	if !cfg.Providers["codex"].IsEnabled() || !cfg.Providers["claude"].IsEnabled() {
+		t.Fatalf("expected codex and claude re-enabled")
 	}
 	if _, _, err := runCLI(t, homeDir, adapters, "provider", "remove", "claude"); err == nil || !strings.Contains(err.Error(), "disable") {
 		t.Fatalf("expected error removing built-in provider, got: %v", err)
