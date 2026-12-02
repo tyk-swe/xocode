@@ -174,11 +174,7 @@ func (m Model) renameThreadCmd(threadID domain.ThreadID, title string) tea.Cmd {
 }
 
 func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
-	threadID := m.activeThreadID
-	var runID domain.RunID
-	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-		runID = *shell.ActiveRunID
-	}
+	threadID, runID := m.activeThreadID, m.activeRunID()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		if runID == "" {
 			return actionResultMsg{notice: "Thread stopped", err: b.StopThread(ctx, threadID, reason)}

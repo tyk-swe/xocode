@@ -70,8 +70,7 @@ func (m Model) openRollback(target domain.Checkpoint) (Model, tea.Cmd) {
 func (m Model) rollbackTo(input RollbackCheckpointInput, prompt string) (Model, tea.Cmd) {
 	m = m.closeDiff()
 	if strings.TrimSpace(prompt) != "" {
-		m.composer = m.composer.StashDraft()
-		m = m.withComposer(m.composer.SetValue(prompt))
+		m = m.stashAndSetComposer(prompt)
 	}
 	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
 		return b.RollbackCheckpoint(ctx, input)

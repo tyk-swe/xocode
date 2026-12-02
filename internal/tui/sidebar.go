@@ -91,7 +91,7 @@ func (m Model) closeSidebarOverlay() Model {
 func (m Model) scrollSidebar(delta int) Model {
 	body := len(m.sidebarBody(m.sidebarRect.w - 2*sidebarInset))
 	limit := max(body-max(m.sidebarRect.h-sidebarChromeLines, 1), 0)
-	m.sidebarScroll = clampInt(m.sidebarScroll+delta, 0, limit)
+	m.sidebarScroll = min(max(m.sidebarScroll+delta, 0), limit)
 	return m
 }
 
@@ -99,7 +99,7 @@ func (m Model) sidebarView() string {
 	width := m.sidebarRect.w - 2*sidebarInset
 	body := m.sidebarBody(width)
 	height := max(m.sidebarRect.h-sidebarChromeLines, 1)
-	from := clampInt(m.sidebarScroll, 0, max(len(body)-height, 0))
+	from := min(max(m.sidebarScroll, 0), max(len(body)-height, 0))
 	visible := make([]string, height)
 	copy(visible, body[from:])
 	lines := slices.Concat([]string{""}, visible, []string{""}, m.sidebarFooter(width), []string{""})

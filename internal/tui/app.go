@@ -3,7 +3,6 @@ package tui
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -38,19 +37,10 @@ func (s *subState) set(ch <-chan Event, unsub func()) {
 	if s.unsub != nil {
 		s.unsub()
 	}
-	s.ch = ch
-	s.unsub = unsub
+	s.ch, s.unsub = ch, unsub
 }
 
-func (s *subState) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.unsub != nil {
-		s.unsub()
-		s.unsub = nil
-	}
-	s.ch = nil
-}
+func (s *subState) close() { s.set(nil, nil) }
 
 func (s *subState) channel() <-chan Event {
 	s.mu.Lock()
@@ -59,12 +49,11 @@ func (s *subState) channel() <-chan Event {
 }
 
 type Model struct {
-	backend       Backend
-	ctx           context.Context
-	palette       ui.Palette
-	sub           *subState
-	defaultConfig config.Config
-
+	backend        Backend
+	ctx            context.Context
+	palette        ui.Palette
+	sub            *subState
+	defaultConfig  config.Config
 	initialProject domain.ProjectID
 
 	width               int
@@ -127,26 +116,18 @@ type Model struct {
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
-	cfg := modelConfig{
-		ctx: context.Background(),
-	}
+	cfg := modelConfig{ctx: context.Background()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
 	palette := ui.Dark()
-
 	defCfg := config.DefaultConfig("")
 	if backend != nil {
 		defCfg = backend.DefaultConfig()
 	}
-
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		homeDir = ""
-	}
-
+	homeDir, _ := os.UserHomeDir()
 	m := Model{
 		version:           cfg.version,
 		homeDir:           homeDir,
@@ -174,12 +155,9 @@ func Run(ctx context.Context, backend Backend, opts ...Option) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	allOpts := append([]Option{WithContext(ctx)}, opts...)
-	m := NewModel(backend, allOpts...)
+	m := NewModel(backend, append([]Option{WithContext(ctx)}, opts...)...)
 	defer m.Close()
-
-	prog := tea.NewProgram(m, programOptions(ctx, os.Environ())...)
-	_, err := prog.Run()
+	_, err := tea.NewProgram(m, programOptions(ctx, os.Environ())...).Run()
 	return err
 }
 
@@ -200,17 +178,9 @@ func (m Model) Close() {
 	}
 }
 
-func (m Model) ActiveThreadID() domain.ThreadID {
-	return m.activeThreadID
-}
-
-func (m Model) ActiveProjection() *domain.ThreadProjection {
-	return m.activeProj
-}
-
-func (m Model) IsDraftMode() bool {
-	return m.draftMode
-}
+func (m Model) ActiveThreadID() domain.ThreadID            { return m.activeThreadID }
+func (m Model) ActiveProjection() *domain.ThreadProjection { return m.activeProj }
+func (m Model) IsDraftMode() bool                          { return m.draftMode }
 
 func (m Model) Init() tea.Cmd {
 	if m.backend == nil {
@@ -250,17 +220,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
-
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
 			m.chord = chordNone
 		}
 		return m, nil
-
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
 		return m, nil
-
 	case toastDismissMsg:
 		if msg.id == m.toastID {
 			m.toastText = ""
@@ -272,10 +239,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 		}
-		m.projects = msg.snapshot.Projects
-		m.threads = msg.snapshot.Threads
-		m.archivedThreads = msg.snapshot.ArchivedThreads
-
+		m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
 		var cmds []tea.Cmd
 		if m.activeThreadID != "" {
 			m.markSeen(m.activeThreadID)
@@ -327,22 +291,18 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.recover(msg.lost)
 			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
-		m.draftMode = false
-		m.activeThreadID = msg.projection.Thread.ID
-		m, projCmd := m.applyThreadProjection(msg.projection)
-		return m, projCmd
+		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
+		return m.applyThreadProjection(msg.projection)
 
 	case threadForkedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Fork failed: "+msg.err.Error())
 		}
 		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
-		m.draftMode = false
-		m.activeThreadID = msg.projection.Thread.ID
+		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection)
 		if msg.prompt != "" {
-			m.composer = m.composer.StashDraft()
-			m = m.withComposer(m.composer.SetValue(msg.prompt))
+			m = m.stashAndSetComposer(msg.prompt)
 		}
 		return m, tea.Batch(toastCmd, projCmd)
 
@@ -356,8 +316,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
-			m = m.recover(msg.lost)
-			return m, m.setToast(toastError, msg.err.Error())
+			return m.recover(msg.lost), m.setToast(toastError, msg.err.Error())
 		}
 		var cmds []tea.Cmd
 		if msg.notice != "" {
@@ -450,16 +409,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !msg.ok {
 			return m, nil
 		}
-		nextWait := waitForEventCmd(m.sub.channel())
 		m, evCmd := m.handleBackendEvent(msg.event)
-		return m, tea.Batch(nextWait, evCmd)
+		return m, tea.Batch(waitForEventCmd(m.sub.channel()), evCmd)
 
 	case tea.MouseMsg:
 		return m.handleMouseMsg(msg)
-
 	case tea.KeyPressMsg:
 		return m.handleKeyMsg(msg)
-
 	case tea.PasteMsg:
 		return m.handlePaste(msg)
 	}
@@ -472,6 +428,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	}
 	return m, nil
+}
+
+func (m *Model) resetThreadViewState() {
+	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
+	m.git, m.modified = gitState{}, modifiedFiles{}
+}
+
+func (m Model) stashAndSetComposer(text string) Model {
+	return m.withComposer(m.composer.StashDraft().SetValue(text))
 }
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
@@ -487,17 +452,13 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.C
 	if m.activeThreadID != proj.Thread.ID {
 		m.diff, m.commits = nil, nil
 	}
-	m.activeProj = &pCopy
-	m.activeThreadID = proj.Thread.ID
-	m.draftMode = false
+	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 
 	m.upsertThread(domain.BuildThreadShell(proj), false)
 	m.markSeen(proj.Thread.ID)
-
 	m = m.syncTranscript()
 	if threadChanged {
-		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
-		m.git, m.modified = gitState{}, modifiedFiles{}
+		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
 		m.composer = m.composer.SeedHistory(extractUserPrompts(&pCopy))
 	}
@@ -534,23 +495,17 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.ThreadID != "" && ev.ThreadID == m.activeThreadID {
 			return m, m.loadThreadCmd(ev.ThreadID)
 		}
-		return m, nil
-
 	case EventThreadDeleted:
 		m.removeThread(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
-			scan := m.enterDraftMode()
-			return m, scan
+			return m, m.enterDraftMode()
 		}
-		return m, nil
-
 	case EventShellUpdated:
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
 			return m, nil
 		}
 		return m, m.loadSnapshotCmd()
-
 	case EventWorkflowUpdated:
 		if ev.Workflow != nil {
 			m.upsertWorkflow(*ev.Workflow)
@@ -559,23 +514,29 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if pid := m.activeProjectID(); pid != "" {
 			return m, m.loadWorkflowsCmd(pid)
 		}
-		return m, nil
-
 	case EventNotice:
 		if ev.Err != nil {
 			return m, m.setToast(toastError, ev.Err.Error())
-		} else if ev.Message != "" {
+		}
+		if ev.Message != "" {
 			return m, m.setToast(toastInfo, ev.Message)
 		}
-		return m, nil
 	}
 	return m, nil
 }
 
-func isVerticalWheel(msg tea.MouseMsg) bool {
-	button := msg.Mouse().Button
-	_, wheel := msg.(tea.MouseWheelMsg)
-	return wheel && (button == tea.MouseWheelUp || button == tea.MouseWheelDown)
+func wheelStep(msg tea.MouseMsg, step int) (int, bool) {
+	if _, ok := msg.(tea.MouseWheelMsg); !ok {
+		return 0, false
+	}
+	switch msg.Mouse().Button {
+	case tea.MouseWheelUp:
+		return -step, true
+	case tea.MouseWheelDown:
+		return step, true
+	default:
+		return 0, false
+	}
 }
 
 func isLeftClick(msg tea.MouseMsg) bool {
@@ -591,33 +552,26 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.handleDiffMouse(msg)
 	}
 
+	mouse := msg.Mouse()
 	if m.sidebarVisible() {
-		mouse := msg.Mouse()
-		inside := m.sidebarRect.contains(mouse.X, mouse.Y)
-		switch {
-		case inside && isVerticalWheel(msg):
-			if mouse.Button == tea.MouseWheelUp {
-				return m.scrollSidebar(-sidebarWheelLines), nil
+		if m.sidebarRect.contains(mouse.X, mouse.Y) {
+			if delta, ok := wheelStep(msg, sidebarWheelLines); ok {
+				return m.scrollSidebar(delta), nil
 			}
-			return m.scrollSidebar(sidebarWheelLines), nil
-		case inside:
 			return m, nil
-		case m.sidebarOverlaid():
+		}
+		if m.sidebarOverlaid() {
 			if isLeftClick(msg) {
 				return m.closeSidebarOverlay(), nil
 			}
 			return m, nil
 		}
 	}
-	mouse := msg.Mouse()
+
 	docked := m.prompt != nil && m.composerRect.contains(mouse.X, mouse.Y)
-	if isVerticalWheel(msg) {
+	if delta, ok := wheelStep(msg, 1); ok {
 		switch {
 		case docked:
-			delta := 1
-			if mouse.Button == tea.MouseWheelUp {
-				delta = -1
-			}
 			m.prompt = m.prompt.Scroll(delta, m.promptSize(m.composerRect.w))
 		case m.timelineRect.contains(mouse.X, mouse.Y):
 			timeline, cmd := m.timeline.Scroll(msg)
@@ -649,7 +603,6 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	key := msg.String()
-
 	if m.composer.Completing() {
 		switch key {
 		case "tab":
@@ -679,7 +632,6 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		if next, ok := m.composer.Recall(delta); ok {
 			return m.withComposer(next), nil
 		}
-
 	case "enter":
 		draft := m.composer.Draft()
 		text := strings.TrimSpace(draft.Text())
@@ -687,13 +639,11 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			return m, nil
 		}
 		m = m.withComposer(m.composer.Reset())
-
 		if _, command := ParseSlashCommand(strings.TrimSpace(draft.Value())); command {
 			if sc, ok := ParseSlashCommand(text); ok {
 				return m.executeSlashCommand(sc)
 			}
 		}
-
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
 			input := EditQueuedRunInput{
 				ThreadID:        m.activeThreadID,
@@ -707,10 +657,8 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 				return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: restore{draft: draft}}
 			})
 		}
-
 		m.composer = m.composer.Record(draft)
 		return m.dispatchUserMessage(draft, "")
-
 	case "esc":
 		return m.handleComposerEscape()
 	}
@@ -737,18 +685,14 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	if id != m.activeThreadID {
-		m.activeProj = nil
-		m.diff, m.commits = nil, nil
+		m.activeProj, m.diff, m.commits = nil, nil, nil
 		m.timeline = m.timeline.Clear()
-		m.git, m.modified = gitState{}, modifiedFiles{}
-		m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
+		m.resetThreadViewState()
 		m.composer = m.composer.StashDraft()
 	}
-	m.draftMode = false
-	m.activeThreadID = id
+	m.draftMode, m.activeThreadID, m.loadingThread = false, id, true
 	m.recalculateLayout()
 	m.markSeen(id)
-	m.loadingThread = true
 	return m, tea.Batch(m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
 		return b.MarkThreadRead(ctx, id)
 	}))
@@ -776,8 +720,15 @@ func (m Model) currentSelectionSnapshot() (domain.ProviderInstanceID, domain.Mod
 	return th.ProviderInstanceID, th.ModelSelection, th.RuntimeMode, th.InteractionMode
 }
 
+func (m Model) activeRunID() domain.RunID {
+	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
+		return *shell.ActiveRunID
+	}
+	return ""
+}
+
 func (m Model) activeRunInProgress() bool {
-	return !m.draftMode && m.activeShell() != nil && m.activeShell().ActiveRunID != nil
+	return !m.draftMode && m.activeRunID() != ""
 }
 
 func (m Model) reconcileModeForProvider(provID domain.ProviderInstanceID, preferred domain.RuntimeMode) domain.RuntimeMode {
@@ -828,17 +779,11 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 		m.recalculateLayout()
 		return m, nil
 	}
-
 	next := domain.InteractionModePlan
 	if m.activeProj.Thread.InteractionMode == domain.InteractionModePlan {
 		next = domain.InteractionModeDefault
 	}
-	if caps := m.activeCapabilities(); caps != nil && !caps.SupportsInteractionMode(next) {
-		return m, m.setToast(toastError, fmt.Sprintf("Provider does not support interaction mode %q", next))
-	}
-	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.SetInteractionMode(ctx, m.activeThreadID, next)
-	})
+	return m.setInteraction(next)
 }
 
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
@@ -854,8 +799,7 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 	if m.defaultFollowUpMode() == domain.DispatchSteerActive {
 		return domain.DispatchQueueAfterActive
 	}
-	caps := m.activeCapabilities()
-	if caps != nil && !caps.Turns.CanSteer() {
+	if caps := m.activeCapabilities(); caps != nil && !caps.Turns.CanSteer() {
 		return domain.DispatchQueueAfterActive
 	}
 	return domain.DispatchSteerActive
@@ -867,7 +811,7 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 	}
 	mode := explicitMode
 	if mode == "" {
-		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
+		if m.activeRunID() != "" {
 			mode = m.defaultFollowUpMode()
 		} else {
 			mode = domain.DispatchStartImmediately
@@ -889,11 +833,9 @@ func (m Model) activeShell() *domain.ThreadShell {
 		sh := domain.BuildThreadShell(*m.activeProj)
 		return &sh
 	}
-	for i := range m.threads {
-		if m.threads[i].ID == m.activeThreadID {
-			sh := m.threads[i]
-			return &sh
-		}
+	if i := slices.IndexFunc(m.threads, func(s domain.ThreadShell) bool { return s.ID == m.activeThreadID }); i >= 0 {
+		sh := m.threads[i]
+		return &sh
 	}
 	return nil
 }
@@ -915,11 +857,9 @@ func (m Model) activeProjectID() domain.ProjectID {
 }
 
 func (m Model) findProject(id domain.ProjectID) *domain.Project {
-	for i := range m.projects {
-		if m.projects[i].ID == id {
-			p := m.projects[i]
-			return &p
-		}
+	if i := slices.IndexFunc(m.projects, func(p domain.Project) bool { return p.ID == id }); i >= 0 {
+		p := m.projects[i]
+		return &p
 	}
 	return nil
 }
@@ -935,23 +875,35 @@ func (m Model) activeWorkspaceDir() string {
 }
 
 func (m Model) findProvider(id domain.ProviderInstanceID) *provider.ProbeResult {
-	for i := range m.providers {
-		if m.providers[i].InstanceID == id {
-			p := m.providers[i]
-			return &p
-		}
+	if i := slices.IndexFunc(m.providers, func(p provider.ProbeResult) bool { return p.InstanceID == id }); i >= 0 {
+		p := m.providers[i]
+		return &p
 	}
 	return nil
 }
 
-func (m Model) activeProvider() *provider.ProbeResult {
-	if m.activeProj == nil {
-		if m.draftMode {
-			return m.findProvider(m.draft.ProviderID)
-		}
-		return nil
+func (m Model) providerDisplayName(id domain.ProviderInstanceID) string {
+	if probe := m.findProvider(id); probe != nil {
+		return providerName(*probe)
 	}
-	return m.findProvider(m.activeProj.Thread.ProviderInstanceID)
+	return string(id)
+}
+
+func (m Model) modelDisplayName(id domain.ProviderInstanceID, slug string) string {
+	if model, known := m.catalogModel(id, slug); known && model.DisplayName != "" {
+		return model.DisplayName
+	}
+	return slug
+}
+
+func (m Model) activeProvider() *provider.ProbeResult {
+	if m.activeProj != nil {
+		return m.findProvider(m.activeProj.Thread.ProviderInstanceID)
+	}
+	if m.draftMode {
+		return m.findProvider(m.draft.ProviderID)
+	}
+	return nil
 }
 
 func (m Model) activeCapabilities() *domain.ProviderCapabilities {
@@ -970,18 +922,15 @@ func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, bool) {
 	if m.activeProj == nil {
 		return domain.Checkpoint{}, false
 	}
-	clean := strings.TrimPrefix(strings.TrimSpace(arg), "#")
-	if ord, err := strconv.Atoi(clean); err == nil {
-		for _, cp := range m.activeProj.Checkpoints {
-			if cp.OrdinalWithinScope == ord {
-				return cp, true
-			}
+	if ord, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(arg), "#")); err == nil {
+		if i := slices.IndexFunc(m.activeProj.Checkpoints, func(cp domain.Checkpoint) bool { return cp.OrdinalWithinScope == ord }); i >= 0 {
+			return m.activeProj.Checkpoints[i], true
 		}
 	}
-	for _, cp := range m.activeProj.Checkpoints {
-		if string(cp.ID) == arg || strings.HasPrefix(string(cp.ID), arg) || strings.HasPrefix(cp.CommitSHA, arg) {
-			return cp, true
-		}
+	if i := slices.IndexFunc(m.activeProj.Checkpoints, func(cp domain.Checkpoint) bool {
+		return string(cp.ID) == arg || strings.HasPrefix(string(cp.ID), arg) || strings.HasPrefix(cp.CommitSHA, arg)
+	}); i >= 0 {
+		return m.activeProj.Checkpoints[i], true
 	}
 	return domain.Checkpoint{}, false
 }
@@ -1010,12 +959,11 @@ func (m *Model) upsertWorkflow(workflow WorkflowOverview) {
 	if workflow.Run.ProjectID != m.activeProjectID() {
 		return
 	}
-	i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == workflow.Run.ID })
-	if i < 0 {
-		m.workflows = append([]WorkflowOverview{workflow}, m.workflows...)
+	if i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == workflow.Run.ID }); i >= 0 {
+		updated := slices.Clone(m.workflows)
+		updated[i] = workflow
+		m.workflows = updated
 		return
 	}
-	updated := slices.Clone(m.workflows)
-	updated[i] = workflow
-	m.workflows = updated
+	m.workflows = append([]WorkflowOverview{workflow}, m.workflows...)
 }

@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -36,15 +35,13 @@ func wordmarkRows(width, height int) int {
 }
 
 func (m Model) wordmark() string {
-	palette := m.palette
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	bold := lipgloss.NewStyle().Foreground(palette.Text).Bold(true)
+	muted, bold := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text).Bold(true)
 	if m.wordmarkRect.h < len(wordmarkBold) {
 		return lipgloss.PlaceHorizontal(m.wordmarkRect.w, lipgloss.Center, muted.Render("xo")+bold.Render("code"))
 	}
 	lines := make([]string, len(wordmarkBold))
 	for i := range lines {
-		lines[i] = shaded(wordmarkMuted[i], muted, palette) + " " + shaded(wordmarkBold[i], bold, palette)
+		lines[i] = shaded(wordmarkMuted[i], muted, m.palette) + " " + shaded(wordmarkBold[i], bold, m.palette)
 	}
 	return lipgloss.PlaceHorizontal(m.wordmarkRect.w, lipgloss.Center, strings.Join(lines, "\n"))
 }
@@ -72,14 +69,12 @@ func (m Model) homeFooterVisible() bool {
 
 func (m Model) homeFooter(width int) string {
 	version := strings.TrimSpace("xocode " + m.version)
-	return lipgloss.PlaceHorizontal(width, lipgloss.Right, lipgloss.NewStyle().Foreground(m.palette.Muted).Render(version))
+	return lipgloss.PlaceHorizontal(width, lipgloss.Right, ui.Fg(m.palette.Muted).Render(version))
 }
 
 func (m Model) draftTitle(width int) string {
-	palette := m.palette
-	line := lipgloss.NewStyle().Foreground(palette.Muted).Render("New thread ") +
-		lipgloss.NewStyle().Foreground(palette.Text).Bold(true).Render(oneLine(m.draft.Title))
-	return ansi.Truncate(line, width, "…")
+	line := ui.Fg(m.palette.Muted).Render("New thread ") + ui.Fg(m.palette.Text).Bold(true).Render(oneLine(m.draft.Title))
+	return ui.Truncate(line, width)
 }
 
 func (m Model) draftLocation(width int) string {
@@ -95,7 +90,7 @@ func (m Model) draftLocation(width int) string {
 	}
 	if location := m.location(); location != "" {
 		room := max(width-lipgloss.Width(worktree)-lipgloss.Width(" · "), minLocationWidth)
-		return ansi.Truncate(truncateStart(location, room)+" · "+worktree, width, "…")
+		return ui.Truncate(truncateStart(location, room)+" · "+worktree, width)
 	}
-	return ansi.Truncate(worktree, width, "…")
+	return ui.Truncate(worktree, width)
 }

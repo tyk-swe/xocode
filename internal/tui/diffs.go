@@ -9,7 +9,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -206,13 +205,11 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	mouse := msg.Mouse()
-	switch {
-	case isVerticalWheel(msg) && mouse.Button == tea.MouseWheelUp:
-		return m.withDiffView(m.diff.view.Scroll(-diffWheelLines)), nil
-	case isVerticalWheel(msg):
-		return m.withDiffView(m.diff.view.Scroll(diffWheelLines)), nil
-	case isLeftClick(msg):
+	if delta, ok := wheelStep(msg, diffWheelLines); ok {
+		return m.withDiffView(m.diff.view.Scroll(delta)), nil
+	}
+	if isLeftClick(msg) {
+		mouse := msg.Mouse()
 		return m.withDiffView(m.diff.view.Click(mouse.X, mouse.Y-diffBodyTop)), nil
 	}
 	return m, nil
@@ -307,17 +304,17 @@ func pluralize(count int, noun string) string {
 func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	screen := *m.diff
 	palette := m.palette
-	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	strong := lipgloss.NewStyle().Foreground(palette.Text).Bold(true)
+	muted := ui.Fg(palette.Muted)
+	strong := ui.Fg(palette.Text).Bold(true)
 	files, added, removed := screen.view.Totals()
 	totals := muted.Render(pluralize(files, "file")) + "  " +
-		lipgloss.NewStyle().Foreground(palette.Diff.Added).Render(fmt.Sprintf("+%d", added)) + " " +
-		lipgloss.NewStyle().Foreground(palette.Diff.Removed).Render(fmt.Sprintf("-%d", removed))
+		ui.Fg(palette.Diff.Added).Render(fmt.Sprintf("+%d", added)) + " " +
+		ui.Fg(palette.Diff.Removed).Render(fmt.Sprintf("-%d", removed))
 	if screen.truncated {
-		totals = lipgloss.NewStyle().Foreground(palette.Warning).Render("truncated") + "  " + totals
+		totals = ui.Fg(palette.Warning).Render("truncated") + "  " + totals
 	}
 	inner := max(m.width-2, 1)
-	title := ansi.Truncate(strong.Render("Diff")+muted.Render("  "+ui.Sanitize(m.diffTitle(screen.source))), inner, "…")
+	title := ui.Truncate(strong.Render("Diff")+muted.Render("  "+ui.Sanitize(m.diffTitle(screen.source))), inner)
 	paneRect{x: 1, w: inner, h: 1}.draw(canvas, alignLeftRight(title, totals, inner), nil)
 
 	body := paneRect{y: diffBodyTop, w: m.width, h: m.height - diffChromeRows}
@@ -326,7 +323,7 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	case !screen.loaded:
 		note = muted.Render("Loading diff…")
 	case screen.failure != "":
-		note = lipgloss.NewStyle().Foreground(palette.Error).Width(inner).Render(ui.Sanitize(screen.failure))
+		note = ui.Fg(palette.Error).Width(inner).Render(ui.Sanitize(screen.failure))
 	case files == 0:
 		note = muted.Render("No changes")
 	}
@@ -339,8 +336,6 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 }
 
 func (m Model) diffHints(width int) string {
-	keys := lipgloss.NewStyle().Foreground(m.palette.Text)
-	labels := lipgloss.NewStyle().Foreground(m.palette.Muted)
 	hints := [][2]string{{"esc", "back"}, {"d", "source"}}
 	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 		hints = append(hints, [2]string{"r", "roll back"})
@@ -349,7 +344,7 @@ func (m Model) diffHints(width int) string {
 		[2]string{"s", "single file"}, [2]string{"b", "file list"})
 	parts := make([]string, len(hints))
 	for i, hint := range hints {
-		parts[i] = keys.Render(hint[0]) + " " + labels.Render(hint[1])
+		parts[i] = keyHint(m.palette, hint[0], hint[1])
 	}
-	return ansi.Truncate(strings.Join(parts, "   "), width, "…")
+	return ui.Truncate(strings.Join(parts, "   "), width)
 }
