@@ -3,6 +3,7 @@ package composer_test
 import (
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -288,5 +289,60 @@ func TestPastedFilePathsBecomeAttachments(t *testing.T) {
 	m = press(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
 	if got := m.Draft(); got.Value() != "[Attached diagram.png]" || !slices.Equal(got.Files(), []string{image}) {
 		t.Fatalf("deleting a chip should drop its attachment, got %q %v", got.Value(), got.Files())
+	}
+}
+
+func TestMultilineHistoryRecallAllowsLineNavigation(t *testing.T) {
+	t.Parallel()
+	m := newModel().
+		Record(composer.Plain("older prompt")).
+		Record(composer.Plain("line one\nline two"))
+
+	m, ok := m.Recall(-1)
+	if !ok || m.Value() != "line one\nline two" {
+		t.Fatalf("expected multiline prompt recalled, got ok=%v value=%q", ok, m.Value())
+	}
+	if _, ok := m.Recall(-1); ok {
+		t.Fatal("Recall(-1) must yield to cursor line movement when not on the first line")
+	}
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if _, ok := m.Recall(1); ok {
+		t.Fatal("Recall(1) must yield to cursor line movement when not on the last line")
+	}
+	m, ok = m.Recall(-1)
+	if !ok || m.Value() != "older prompt" {
+		t.Fatalf("Recall(-1) on the first line should step to earlier history, got ok=%v value=%q", ok, m.Value())
+	}
+}
+
+func TestGitFilesRespectsGitignoreAndAttachFile(t *testing.T) {
+	t.Parallel()
+	root := workspace(t, ".gitignore", "src/app.go", "ignored.log")
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", root, "init", "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+
+	m := rooted(newModel(), root)
+	m = typeText(m, "@")
+	popup := ansi.Strip(strings.Join(m.Popup(60, m.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "src/app.go") || strings.Contains(popup, "ignored.log") {
+		t.Fatalf("expected git ls-files to include src/app.go and exclude ignored.log, got:\n%s", popup)
+	}
+
+	m = m.Reset()
+	attached, err := m.AttachFile("src/app.go")
+	if err != nil {
+		t.Fatalf("AttachFile relative: %v", err)
+	}
+	wantPath := filepath.Join(root, "src", "app.go")
+	if !slices.Equal(attached.Draft().Files(), []string{wantPath}) {
+		t.Fatalf("expected %s attached, got %v", wantPath, attached.Draft().Files())
+	}
+	if _, err := m.AttachFile("does-not-exist.txt"); err == nil {
+		t.Fatal("expected error for missing file")
 	}
 }

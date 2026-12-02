@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -88,14 +89,23 @@ func (e *Engine) CancelQueuedRun(ctx context.Context, cmd domain.QueuedRunCancel
 func (e *Engine) EditQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunEdit)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
-			adapter, err := e.registry.MustGet(cmd.ModelSelection.InstanceID)
+		if cmd.ModelSelection != nil {
+			ms := *cmd.ModelSelection
+			if ms.InstanceID != "" && ms.InstanceID != proj.Thread.ProviderInstanceID {
+				return CommandDecision{}, policyErr(
+					ErrCommandRejected, cmd.CommandID, cmd.ThreadID, ms.InstanceID, "",
+					fmt.Sprintf("moving from provider %s to %s needs a provider switch", proj.Thread.ProviderInstanceID, ms.InstanceID),
+				)
+			}
+			ms.InstanceID = proj.Thread.ProviderInstanceID
+			adapter, err := e.registry.MustGet(ms.InstanceID)
 			if err != nil {
 				return CommandDecision{}, err
 			}
-			if err := e.policy.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, cmd.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
+			if err := e.policy.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, ms.InstanceID, adapter.Capabilities()); err != nil {
 				return CommandDecision{}, err
 			}
+			cmd.ModelSelection = &ms
 		}
 		return e.policy.DecideQueuedRunEdit(proj, cmd, now)
 	})

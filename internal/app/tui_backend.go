@@ -3,6 +3,9 @@ package app
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -16,8 +19,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
+const tuiSubscribeBuffer = 128
+
 type TUIBackend struct {
-	app *App
+	app           *App
+	subscribeSize int
 }
 
 var _ tui.Backend = (*TUIBackend)(nil)
@@ -58,6 +64,11 @@ func (b *TUIBackend) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, er
 		Threads:          active,
 		ArchivedThreads:  archived,
 	}, nil
+}
+
+func (b *TUIBackend) AddProject(ctx context.Context, path string) (domain.Project, error) {
+	proj, _, err := b.app.EnsureProject(ctx, path)
+	return proj, err
 }
 
 func (b *TUIBackend) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -371,7 +382,7 @@ func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackC
 		ScopeID:      input.ScopeID,
 		CheckpointID: input.CheckpointID,
 		RestoreFiles: input.RestoreFiles,
-	})
+	}, orchestrator.WithForceRollback(input.Force))
 	return err
 }
 
@@ -445,6 +456,75 @@ func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.Project
 	return overviews, nil
 }
 
+func (b *TUIBackend) ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowDefinition, error) {
+	projectDir := ""
+	if projectID != "" {
+		if proj, ok, err := b.app.engine.GetProject(ctx, projectID); err == nil && ok {
+			projectDir = proj.WorkspaceRoot
+		}
+	}
+	defs, err := workflow.Discover(b.app.cfg.HomeDir, projectDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.WorkflowDefinition, len(defs))
+	for i, def := range defs {
+		inputs := make([]tui.WorkflowInputSpec, 0, len(def.Inputs))
+		for _, name := range slices.Sorted(maps.Keys(def.Inputs)) {
+			spec := def.Inputs[name]
+			defaultVal := ""
+			if spec.Default != nil {
+				defaultVal = fmt.Sprint(spec.Default)
+			}
+			inputs = append(inputs, tui.WorkflowInputSpec{
+				Name:        name,
+				Description: spec.Description,
+				Required:    spec.Required,
+				Default:     defaultVal,
+			})
+		}
+		out[i] = tui.WorkflowDefinition{
+			Name:        def.Name,
+			Version:     def.Version,
+			Description: def.Description,
+			SourcePath:  def.SourcePath,
+			StepCount:   len(def.Steps),
+			Inputs:      inputs,
+		}
+	}
+	return out, nil
+}
+
+func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.ProjectID, nameOrPath string, inputs map[string]any) (tui.WorkflowOverview, error) {
+	proj, ok, err := b.app.engine.GetProject(ctx, projectID)
+	if err != nil {
+		return tui.WorkflowOverview{}, err
+	}
+	if !ok {
+		return tui.WorkflowOverview{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, projectID)
+	}
+	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, nameOrPath)
+	if err != nil {
+		return tui.WorkflowOverview{}, err
+	}
+	if !found {
+		return tui.WorkflowOverview{}, fmt.Errorf("workflow definition %q not found", nameOrPath)
+	}
+	run, err := b.app.workflows.Start(ctx, def, proj.ID, proj.WorkspaceRoot, inputs, "")
+	overview := tui.WorkflowOverview{Run: run}
+	if run.ID != "" {
+		if detail, ok, derr := b.app.workflows.GetRun(context.WithoutCancel(ctx), run.ID); derr == nil && ok {
+			overview = tui.WorkflowOverview{Run: detail.Run, Steps: detail.Steps, Asks: detail.Asks}
+		}
+	}
+	return overview, err
+}
+
+func (b *TUIBackend) CancelWorkflow(ctx context.Context, runID domain.WorkflowRunID, reason string) error {
+	_, err := b.app.CancelWorkflow(ctx, runID, reason)
+	return err
+}
+
 func (b *TUIBackend) AnswerWorkflowAsk(ctx context.Context, input tui.AnswerWorkflowAskInput) error {
 	_, err := b.app.workflows.AnswerAsk(ctx, input.RunID, input.AskID, workflow.AskAnswer{
 		Choice: input.Choice,
@@ -465,7 +545,11 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	subCtx, cancel := context.WithCancel(ctx)
 	orchSub := b.app.engine.SubscribeAll()
 	wfCh, wfUnsub := b.app.workflows.Subscribe(64)
-	out := make(chan tui.Event, 128)
+	bufSize := b.subscribeSize
+	if bufSize <= 0 {
+		bufSize = tuiSubscribeBuffer
+	}
+	out := make(chan tui.Event, bufSize)
 
 	var once sync.Once
 	done := make(chan struct{})
@@ -478,14 +562,15 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		})
 	}
 
-	send := func(ev tui.Event) bool {
+	var resyncPending bool
+	enqueue := func(ev tui.Event) {
+		if resyncPending {
+			return
+		}
 		select {
 		case out <- ev:
-			return true
-		case <-subCtx.Done():
-			return false
 		default:
-			return true
+			resyncPending = true
 		}
 	}
 
@@ -494,18 +579,22 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		defer close(out)
 
 		orchCh := orchSub.Events()
-		for orchCh != nil || wfCh != nil {
+		for orchCh != nil || wfCh != nil || resyncPending {
+			var resyncCh chan<- tui.Event
+			if resyncPending {
+				resyncCh = out
+			}
 			select {
 			case <-subCtx.Done():
 				return
+			case resyncCh <- tui.Event{Type: tui.EventResync}:
+				resyncPending = false
 			case live, ok := <-orchCh:
 				if !ok {
 					orchCh = nil
 					continue
 				}
-				if !send(b.convertLiveEvent(live)) {
-					return
-				}
+				enqueue(b.convertLiveEvent(live))
 			case wfEv, ok := <-wfCh:
 				if !ok {
 					wfCh = nil
@@ -515,9 +604,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 				if detail, found, err := b.app.workflows.GetRun(subCtx, wfEv.Run.ID); err == nil && found {
 					overview = tui.WorkflowOverview{Run: detail.Run, Steps: detail.Steps, Asks: detail.Asks}
 				}
-				if !send(tui.Event{Type: tui.EventWorkflowUpdated, Workflow: &overview}) {
-					return
-				}
+				enqueue(tui.Event{Type: tui.EventWorkflowUpdated, Workflow: &overview})
 			}
 		}
 	}()

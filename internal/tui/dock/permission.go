@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -132,9 +133,17 @@ func (p Permission) Update(msg tea.Msg, size Size, armed bool) (Prompt, Result) 
 			return p.confirm()
 		}
 	case "esc":
+		if !armed {
+			return p, Result{Handled: true}
+		}
 		return p, Result{Handled: true, Outcome: Dismissed{ThreadID: p.request.ThreadID, RequestID: p.request.ID}}
 	default:
-		return p, Result{}
+		number, err := strconv.Atoi(name)
+		if err != nil || number < 1 || number > len(p.options()) {
+			return p, Result{}
+		}
+		p.selected = number - 1
+		return p, Result{Handled: true}
 	}
 	return p, Result{Handled: true}
 }
@@ -270,7 +279,7 @@ func (p Permission) tail(s sheet) sheet {
 	}
 	labels := make([]string, len(options))
 	for i, option := range options {
-		labels[i] = option.Label
+		labels[i] = fmt.Sprintf("%d. %s", i+1, option.Label)
 	}
 	toggle := "fullscreen"
 	if p.full {

@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -36,7 +34,7 @@ func (a *App) serveTools() error {
 		Orchestrator: a.engine,
 		Instances:    instances,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
-			return slices.Collect(maps.Values(a.DiscoverProviderModels(ctx)))
+			return a.CachedProviderModels(ctx)
 		},
 	})
 }

@@ -367,6 +367,9 @@ func (e *Engine) commitDelegation(
 func (e *Engine) StopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
+		if change.proj.Thread.DeletedAt != nil {
+			return ErrThreadDeleted
+		}
 		known := slices.ContainsFunc(change.proj.Subagents, func(sub domain.Subagent) bool {
 			return sub.ID == cmd.SubagentID && sub.Origin == domain.SubagentOriginAppOwned
 		})
@@ -532,7 +535,8 @@ func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID dom
 		return err
 	}
 	last, started := child.LatestStartedRun()
-	interrupted := started && last.CompletedAt != nil && !last.CompletedAt.After(e.recoveredAt)
+	recoveredAt := e.recoveredAtTime()
+	interrupted := started && last.CompletedAt != nil && !last.CompletedAt.After(recoveredAt)
 	return e.buildFollowUp(change, cmdID, queuedMessage{
 		message: domain.ConversationMessage{
 			ID: domain.MessageID(deterministicPrefixedID("msg", cmdID, change.proj.Thread.ID, "task-result")),

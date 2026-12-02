@@ -36,22 +36,30 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 		}
 		return m, m.resumeWorkflowCmd(workflow.Run.ID)
 	})
-	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems}, resume)
+	cancel := keyAction("alt+x", "cancel", true, func(m Model, selected string) (Model, tea.Cmd) {
+		workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
+		if !ok || domain.IsWorkflowRunTerminal(workflow.Run.Status) {
+			return m, m.setToast(toastError, "That workflow run cannot be cancelled")
+		}
+		return m, m.cancelWorkflowCmd(workflow.Run.ID, "Cancelled from TUI")
+	})
+	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems}, resume, cancel)
 	if project := m.activeProjectID(); project != "" {
-		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project))
+		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
 	}
 	return m, cmd
 }
 
 func (m Model) workflowItems() []dialog.Item[intent] {
-	items := make([]dialog.Item[intent], len(m.workflows))
-	for i, workflow := range m.workflows {
+	items := make([]dialog.Item[intent], 0, len(m.workflows)+len(m.workflowDefs))
+	for _, workflow := range m.workflows {
 		id := workflow.Run.ID
 		item := dialog.Item[intent]{
-			Key:    string(id),
-			Title:  oneLine(workflowName(workflow)),
-			Hint:   string(workflow.Run.Status),
-			Intent: func(m Model) (Model, tea.Cmd) { return m.openWorkflow(id), nil },
+			Key:      string(id),
+			Category: "Runs",
+			Title:    oneLine(workflowName(workflow)),
+			Hint:     string(workflow.Run.Status),
+			Intent:   func(m Model) (Model, tea.Cmd) { return m.openWorkflow(id), nil },
 		}
 		if name := workflow.Run.WorkflowName; name != item.Title {
 			item.Description = oneLine(name)
@@ -60,9 +68,60 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			item.Marker, item.MarkerColor, item.Hint = "?", m.palette.Warning, "needs answer"
 			item.Intent = func(m Model) (Model, tea.Cmd) { return m.openWorkflowAsk(id) }
 		}
-		items[i] = item
+		items = append(items, item)
+	}
+	for _, def := range m.workflowDefs {
+		definition := def
+		items = append(items, dialog.Item[intent]{
+			Key:         "def:" + def.Name,
+			Category:    "Start workflow",
+			Title:       oneLine(def.Name),
+			Description: oneLine(def.Description),
+			Hint:        fmt.Sprintf("%d steps · run", def.StepCount),
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.openStartWorkflow(definition)
+			},
+		})
 	}
 	return items
+}
+
+func (m Model) openStartWorkflow(def WorkflowDefinition) (Model, tea.Cmd) {
+	projectID := m.activeProjectID()
+	if projectID == "" {
+		return m, m.setToast(toastError, "No active project for workflow")
+	}
+	if len(def.Inputs) == 0 {
+		return m, tea.Batch(m.setToast(toastInfo, "Starting workflow "+def.Name+"…"), m.startWorkflowCmd(projectID, def.Name, nil))
+	}
+	fields := make([]dialog.Field, len(def.Inputs))
+	for i, spec := range def.Inputs {
+		label := spec.Name
+		if spec.Required {
+			label += " *"
+		}
+		fields[i] = dialog.Field{
+			Label:       label,
+			Value:       spec.Default,
+			Placeholder: cmp.Or(spec.Description, spec.Name),
+		}
+	}
+	form, cmd := dialog.NewForm(m.palette, "Run "+def.Name, "start", fields, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			inputs := make(map[string]any, len(def.Inputs))
+			for i, spec := range def.Inputs {
+				if values[i] == "" && spec.Required {
+					next, focusCmd := m.openStartWorkflow(def)
+					return next, tea.Batch(focusCmd, next.setToast(toastError, "Input "+spec.Name+" is required"))
+				}
+				if values[i] != "" {
+					inputs[spec.Name] = values[i]
+				}
+			}
+			return m, tea.Batch(m.setToast(toastInfo, "Starting workflow "+def.Name+"…"), m.startWorkflowCmd(projectID, def.Name, inputs))
+		}
+	})
+	return m.pushDialog(form), cmd
 }
 
 func (m Model) openWorkflow(id domain.WorkflowRunID) Model {
@@ -81,8 +140,14 @@ func (m Model) openWorkflow(id domain.WorkflowRunID) Model {
 
 func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 	title := "Workflow question"
-	if workflow, ok := m.findWorkflow(id); ok {
+	workflow, ok := m.findWorkflow(id)
+	if ok {
 		title = oneLine(workflowName(workflow))
+	}
+	if ok {
+		if ask := pendingAsk(workflow); ask != nil && len(ask.Choices) == 0 {
+			return m.openWorkflowAskFreeText(workflow, *ask)
+		}
 	}
 	return m.openList(title, dialog.Large, listSource{
 		note: func(m Model) string {
@@ -91,7 +156,8 @@ func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 			if !ok || ask == nil {
 				return "This question has been answered"
 			}
-			steps := stepLines(m.palette, workflow, dialog.Large)
+			noteWidth := max(min(dialog.Large, m.width-2)-8, 1)
+			steps := stepLines(m.palette, workflow, noteWidth)
 			return strings.Join(append(steps, "", ui.Sanitize(strings.TrimSpace(ask.Question))), "\n")
 		},
 		items: func(m Model) []dialog.Item[intent] {
@@ -104,11 +170,30 @@ func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 	})
 }
 
+func (m Model) openWorkflowAskFreeText(workflow WorkflowOverview, ask domain.WorkflowAsk) (Model, tea.Cmd) {
+	noteWidth := max(min(dialog.Large, m.width-2)-8, 1)
+	note := strings.Join(append(stepLines(m.palette, workflow, noteWidth), "", ui.Sanitize(strings.TrimSpace(ask.Question))), "\n")
+	form, cmd := dialog.NewForm(m.palette, oneLine(workflowName(workflow)), "submit", []dialog.Field{
+		{Label: "Answer", Placeholder: "Type your answer"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			answer := strings.TrimSpace(values[0])
+			if answer == "" {
+				next, focusCmd := m.openWorkflowAskFreeText(workflow, ask)
+				return next, tea.Batch(focusCmd, next.setToast(toastError, "Answer is required"))
+			}
+			return m, m.answerWorkflowAskCmd(AnswerWorkflowAskInput{
+				RunID:  workflow.Run.ID,
+				AskID:  ask.ID,
+				Choice: answer,
+			})
+		}
+	})
+	return m.pushDialog(form.WithWidth(dialog.Large).WithNote(note)), cmd
+}
+
 func answerItems(id domain.WorkflowRunID, ask domain.WorkflowAsk) []dialog.Item[intent] {
 	choices := ask.Choices
-	if len(choices) == 0 {
-		choices = []domain.WorkflowAskOption{{Label: "Approve", Value: "approve"}}
-	}
 	items := make([]dialog.Item[intent], len(choices))
 	for i, choice := range choices {
 		input := AnswerWorkflowAskInput{RunID: id, AskID: ask.ID, Choice: cmp.Or(choice.Value, choice.Label)}

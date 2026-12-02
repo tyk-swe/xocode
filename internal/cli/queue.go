@@ -57,7 +57,7 @@ func newQueueListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				proj, err := loadProjection(ctx, a, domain.ThreadID(args[0]))
+				proj, err := resolveThreadProjection(ctx, a, args[0])
 				if err != nil {
 					return err
 				}
@@ -80,10 +80,13 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 		Short: "Release held messages and run them",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			threadID := domain.ThreadID(args[0])
-			return st.runQueued(cmd, threadID, fmt.Sprintf("Resumed the queue of thread %s", threadID),
-				domain.QueueResumeCommand{BaseCommand: newBaseCommand(threadID, domain.CmdQueueResume)},
-				func(domain.Run) bool { return true })
+			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
+				tid := before.Thread.ID
+				return fmt.Sprintf("Resumed the queue of thread %s", tid),
+					domain.QueueResumeCommand{BaseCommand: newBaseCommand(tid, domain.CmdQueueResume)},
+					func(domain.Run) bool { return true },
+					nil
+			})
 		},
 	}
 }
@@ -94,13 +97,20 @@ func newQueueStartCmd(st *rootState) *cobra.Command {
 		Short: "Run one queued message now and leave the others held",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			threadID, runID := domain.ThreadID(args[0]), domain.RunID(args[1])
-			return st.runQueued(cmd, threadID, fmt.Sprintf("Started run %s on thread %s", runID, threadID),
-				domain.QueuedRunStartCommand{
-					BaseCommand: newBaseCommand(threadID, domain.CmdQueuedRunStart),
-					RunID:       runID,
-				},
-				func(run domain.Run) bool { return run.ID == runID })
+			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
+				tid := before.Thread.ID
+				runID, err := resolveRunID(before, args[1])
+				if err != nil {
+					return "", nil, nil, err
+				}
+				return fmt.Sprintf("Started run %s on thread %s", runID, tid),
+					domain.QueuedRunStartCommand{
+						BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunStart),
+						RunID:       runID,
+					},
+					func(run domain.Run) bool { return run.ID == runID },
+					nil
+			})
 		},
 	}
 }
@@ -112,18 +122,27 @@ func newQueueMoveCmd(st *rootState) *cobra.Command {
 		Short: "Move a queued message before another one, or to the end",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			threadID, runID := domain.ThreadID(args[0]), domain.RunID(args[1])
-			command := domain.QueuedRunReorderCommand{
-				BaseCommand: newBaseCommand(threadID, domain.CmdQueuedRunReorder),
-				RunID:       runID,
-			}
-			done := fmt.Sprintf("Moved run %s to the end of the queue", runID)
-			if before != "" {
-				beforeID := domain.RunID(before)
-				command.BeforeRunID = &beforeID
-				done = fmt.Sprintf("Moved run %s before run %s", runID, beforeID)
-			}
-			return st.editQueue(cmd, threadID, done, command)
+			return st.editQueue(cmd, args[0], func(proj domain.ThreadProjection) (string, domain.Command, error) {
+				tid := proj.Thread.ID
+				runID, err := resolveRunID(proj, args[1])
+				if err != nil {
+					return "", nil, err
+				}
+				command := domain.QueuedRunReorderCommand{
+					BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunReorder),
+					RunID:       runID,
+				}
+				done := fmt.Sprintf("Moved run %s to the end of the queue", runID)
+				if before != "" {
+					beforeID, err := resolveRunID(proj, before)
+					if err != nil {
+						return "", nil, err
+					}
+					command.BeforeRunID = &beforeID
+					done = fmt.Sprintf("Moved run %s before run %s", runID, beforeID)
+				}
+				return done, command, nil
+			})
 		},
 	}
 	cmd.Flags().StringVar(&before, "before", "", "Queued run ID to move in front of (default: the end)")
@@ -136,35 +155,57 @@ func newQueueCancelCmd(st *rootState) *cobra.Command {
 		Short: "Remove a queued message",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			threadID, runID := domain.ThreadID(args[0]), domain.RunID(args[1])
-			return st.editQueue(cmd, threadID, fmt.Sprintf("Cancelled queued run %s", runID),
-				domain.QueuedRunCancelCommand{
-					BaseCommand: newBaseCommand(threadID, domain.CmdQueuedRunCancel),
-					RunID:       runID,
-				})
+			return st.editQueue(cmd, args[0], func(proj domain.ThreadProjection) (string, domain.Command, error) {
+				tid := proj.Thread.ID
+				runID, err := resolveRunID(proj, args[1])
+				if err != nil {
+					return "", nil, err
+				}
+				return fmt.Sprintf("Cancelled queued run %s", runID),
+					domain.QueuedRunCancelCommand{
+						BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunCancel),
+						RunID:       runID,
+					},
+					nil
+			})
 		},
 	}
 }
 
-func (s *rootState) editQueue(cmd *cobra.Command, threadID domain.ThreadID, done string, command domain.Command) error {
+func (s *rootState) editQueue(
+	cmd *cobra.Command,
+	rawThreadID string,
+	build func(domain.ThreadProjection) (string, domain.Command, error),
+) error {
 	return s.withController(cmd, func(ctx context.Context, a *app.App) error {
+		proj, err := resolveThreadProjection(ctx, a, rawThreadID)
+		if err != nil {
+			return err
+		}
+		done, command, err := build(proj)
+		if err != nil {
+			return err
+		}
 		receipt, err := a.Submit(ctx, command)
 		if err = errors.Join(err, a.Drain(ctx)); err != nil {
 			return err
 		}
-		return s.writeResult(cmd, map[string]any{"threadId": threadID, "receipt": receipt}, "%s\n", done)
+		return s.writeResult(cmd, map[string]any{"threadId": proj.Thread.ID, "receipt": receipt}, "%s\n", done)
 	})
 }
 
 func (s *rootState) runQueued(
 	cmd *cobra.Command,
-	threadID domain.ThreadID,
-	started string,
-	command domain.Command,
-	selected func(domain.Run) bool,
+	rawThreadID string,
+	build func(domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error),
 ) error {
 	return s.withController(cmd, func(ctx context.Context, a *app.App) error {
-		before, err := loadProjection(ctx, a, threadID)
+		before, err := resolveThreadProjection(ctx, a, rawThreadID)
+		if err != nil {
+			return err
+		}
+		threadID := before.Thread.ID
+		started, command, selected, err := build(before)
 		if err != nil {
 			return err
 		}

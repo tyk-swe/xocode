@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -117,6 +119,14 @@ func TestImportRejectsTheWholeMessageWhenOneAttachmentIsUnusable(t *testing.T) {
 	for i := range tooManyFiles {
 		tooManyFiles[i] = usable
 	}
+	largeFile := source(t, "large.bin", []byte("binary payload"))
+	if err := os.Truncate(largeFile, domain.MaxFileAttachmentBytes); err != nil {
+		t.Fatal(err)
+	}
+	tooManyFileBytes := make([]string, attachment.MaxFileAttachmentTotalBytes/domain.MaxFileAttachmentBytes+1)
+	for i := range tooManyFileBytes {
+		tooManyFileBytes[i] = largeFile
+	}
 
 	cases := map[string][]string{
 		"missing":         {usable, filepath.Join(t.TempDir(), "absent")},
@@ -125,6 +135,7 @@ func TestImportRejectsTheWholeMessageWhenOneAttachmentIsUnusable(t *testing.T) {
 		"image too large": {usable, oversized},
 		"file too large":  {usable, oversizedFile},
 		"images in total": tooManyImages,
+		"files in total":  tooManyFileBytes,
 		"too many":        tooManyFiles,
 	}
 	for name, paths := range cases {
@@ -138,5 +149,32 @@ func TestImportRejectsTheWholeMessageWhenOneAttachmentIsUnusable(t *testing.T) {
 				t.Fatalf("a rejected message left copies behind: %v", left)
 			}
 		})
+	}
+}
+
+func TestImportRejectsNamedPipeWithoutBlocking(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("named pipes via mkfifo are Unix-only")
+	}
+	fifoPath := filepath.Join(t.TempDir(), "input.fifo")
+	if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v (%s)", err, string(out))
+	}
+
+	store, _ := newStore(t)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := store.Import([]string{fifoPath})
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, attachment.ErrRejected) {
+			t.Fatalf("expected ErrRejected for FIFO, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Import blocked opening a named pipe with no writer")
 	}
 }

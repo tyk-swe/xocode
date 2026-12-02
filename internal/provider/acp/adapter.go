@@ -45,6 +45,7 @@ type Adapter struct {
 	discoveredModels  []provider.ModelInfo
 	discoveredDefault string
 	hasDiscovered     bool
+	discoveredCaps    *AgentCapabilities
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -76,7 +77,20 @@ func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverA
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
+	a.catalogMu.RLock()
+	caps := a.discoveredCaps
+	a.catalogMu.RUnlock()
+	if caps != nil {
+		return buildCapabilities(*caps)
+	}
 	return buildCapabilities(AgentCapabilities{})
+}
+
+func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
+	cp := caps
+	a.catalogMu.Lock()
+	a.discoveredCaps = &cp
+	a.catalogMu.Unlock()
 }
 
 func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities {
@@ -228,7 +242,9 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		return nil, classifyACPError(err, true)
 	}
 
-	negotiatedCaps := buildCapabilities(client.AgentCapabilities())
+	agentCaps := client.AgentCapabilities()
+	a.cacheDiscoveredCapabilities(agentCaps)
+	negotiatedCaps := buildCapabilities(agentCaps)
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -272,25 +288,32 @@ type Session struct {
 	done   chan struct{}
 }
 
+type openRequestRecord struct {
+	request domain.RuntimeRequest
+	item    *domain.TurnItem
+}
+
 type turnState struct {
 	scope      provider.TurnScope
 	model      string
 	cancelFunc context.CancelFunc
 	settleDone chan struct{}
 
-	mu               sync.Mutex
-	settled          bool
-	interrupted      bool
-	termStatus       domain.RunStatus
-	nextOrdinal      int
-	assistantMsgID   *domain.MessageID
-	reasoningItemID  *domain.TurnItemID
-	reasoningOrdinal int
-	planID           *domain.PlanID
-	planItemID       *domain.TurnItemID
-	planOrdinal      int
-	tools            map[string]*trackedTool
-	openRequests     map[domain.RuntimeRequestID]domain.RuntimeRequest
+	mu                   sync.Mutex
+	settled              bool
+	interrupted          bool
+	termStatus           domain.RunStatus
+	nextOrdinal          int
+	assistantMsgID       *domain.MessageID
+	assistantNativeMsgID string
+	msgOrdinals          map[domain.MessageID]int
+	reasoningItemID      *domain.TurnItemID
+	reasoningOrdinal     int
+	planID               *domain.PlanID
+	planItemID           *domain.TurnItemID
+	planOrdinal          int
+	tools                map[string]*trackedTool
+	openRequests         map[domain.RuntimeRequestID]openRequestRecord
 }
 
 type trackedTool struct {
@@ -456,8 +479,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		model:        input.ModelSelection.Model,
 		cancelFunc:   turnCancel,
 		settleDone:   make(chan struct{}),
+		msgOrdinals:  make(map[domain.MessageID]int),
 		tools:        make(map[string]*trackedTool),
-		openRequests: make(map[domain.RuntimeRequestID]domain.RuntimeRequest),
+		openRequests: make(map[domain.RuntimeRequestID]openRequestRecord),
 	}
 
 	s.mu.Lock()
@@ -810,10 +834,22 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			return
 		}
 		var itemKey, kind string
+		var prevMsgID *domain.MessageID
 		if upd.SessionUpdate == "agent_message_chunk" {
+			if ts.assistantMsgID != nil && upd.MessageID != "" && ts.assistantNativeMsgID != "" && upd.MessageID != ts.assistantNativeMsgID {
+				prev := *ts.assistantMsgID
+				prevMsgID = &prev
+				ts.assistantMsgID = nil
+				ts.assistantNativeMsgID = ""
+			}
 			if ts.assistantMsgID == nil {
 				mid := domain.NewMessageID()
 				ts.assistantMsgID = &mid
+				ts.nextOrdinal++
+				ts.msgOrdinals[mid] = ts.nextOrdinal
+				ts.assistantNativeMsgID = upd.MessageID
+			} else if ts.assistantNativeMsgID == "" && upd.MessageID != "" {
+				ts.assistantNativeMsgID = upd.MessageID
 			}
 			itemKey, kind = string(*ts.assistantMsgID), "text"
 		} else {
@@ -826,12 +862,22 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			itemKey, kind = string(*ts.reasoningItemID), "reasoning"
 		}
 		ts.mu.Unlock()
+		if prevMsgID != nil {
+			s.coalescer.Complete(turnID.String(), string(*prevMsgID), "text", "", false)
+		}
 		s.coalescer.Append(turnID.String(), itemKey, kind, delta)
 
 	case "tool_call", "tool_call_update", "tool_call_content_chunk":
 		if strings.TrimSpace(upd.ToolCallID) == "" {
 			ts.mu.Unlock()
 			return
+		}
+		var prevMsgID *domain.MessageID
+		if ts.assistantMsgID != nil {
+			prev := *ts.assistantMsgID
+			prevMsgID = &prev
+			ts.assistantMsgID = nil
+			ts.assistantNativeMsgID = ""
 		}
 		tracked := ts.tools[upd.ToolCallID]
 		prevOutput := ""
@@ -850,6 +896,9 @@ func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateE
 			outputDelta = tracked.state.Output[len(prevOutput):]
 		}
 		ts.mu.Unlock()
+		if prevMsgID != nil {
+			s.coalescer.Complete(turnID.String(), string(*prevMsgID), "text", "", false)
+		}
 		s.coalescer.FlushPending(turnID.String())
 
 		if outputDelta != "" && item.Type == domain.TurnItemCommandExecution {
@@ -996,10 +1045,23 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	s.pendingPerms[reqID] = pending
 	s.permMu.Unlock()
 
+	var approvalItem *domain.TurnItem
 	if ts != nil {
 		ts.mu.Lock()
+		ts.nextOrdinal++
+		ord := ts.nextOrdinal
+		itemNodeID := nodeID
+		ti := ts.scope.TurnItem(domain.TurnItemID("reqitem_"+string(reqID)), domain.TurnItemApprovalRequest, &itemNodeID, ord, domain.TurnItemStatusWaiting, now)
+		ti.RequestID = &reqID
+		ti.RequestKind = domainReq.Kind
+		ti.Prompt = domainReq.Prompt
+		ti.Reason = domainReq.Reason
+		ti.Options = domainReq.Options
+		ti.ToolName = cmp.Or(derefString(req.ToolCall.Name), derefString(req.ToolCall.Kind))
+		ti.StartedAt = &now
+		approvalItem = &ti
 		if !ts.settled {
-			ts.openRequests[reqID] = domainReq
+			ts.openRequests[reqID] = openRequestRecord{request: domainReq, item: &ti}
 		}
 		ts.mu.Unlock()
 	}
@@ -1015,6 +1077,18 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 		Timestamp:        now,
 		RuntimeRequest:   &reqCopy,
 	})
+	if approvalItem != nil {
+		itemCopy := *approvalItem
+		s.emit(provider.ProviderEvent{
+			Type:             provider.EventTurnItemUpdated,
+			ThreadID:         threadID,
+			RunID:            runID,
+			ProviderThreadID: ptID,
+			ProviderTurnID:   turnID,
+			Timestamp:        now,
+			TurnItem:         &itemCopy,
+		})
+	}
 
 	var acpResp RequestPermissionResponse
 	var resolvedStatus domain.RuntimeRequestStatus
@@ -1059,6 +1133,24 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 				Timestamp:        resolvedAt,
 				RuntimeRequest:   &reqDone,
 			})
+			if approvalItem != nil {
+				itemDone := *approvalItem
+				itemDone.Status = domain.TurnItemStatusCancelled
+				if resolvedStatus == domain.RuntimeRequestResolved && provider.IsAcceptedDecision(dec) {
+					itemDone.Status = domain.TurnItemStatusCompleted
+				}
+				itemDone.CompletedAt = &resolvedAt
+				itemDone.UpdatedAt = resolvedAt
+				s.emit(provider.ProviderEvent{
+					Type:             provider.EventTurnItemUpdated,
+					ThreadID:         threadID,
+					RunID:            runID,
+					ProviderThreadID: ptID,
+					ProviderTurnID:   turnID,
+					Timestamp:        resolvedAt,
+					TurnItem:         &itemDone,
+				})
+			}
 			s.mu.Lock()
 			if s.session.Status == domain.ProviderSessionWaiting {
 				s.session.Status = domain.ProviderSessionRunning
@@ -1123,7 +1215,10 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	}
 
 	msgID := domain.MessageID(upd.ItemID)
-	ts.scope.EmitCoalescedAssistant(s.emitter, upd, msgID, domain.AssistantMessageItemID(msgID), &nodeID, "", 0, ts.scope.StartedAt, nil, false, now)
+	ts.mu.Lock()
+	ord := ts.msgOrdinals[msgID]
+	ts.mu.Unlock()
+	ts.scope.EmitCoalescedAssistant(s.emitter, upd, msgID, domain.AssistantMessageItemID(msgID), &nodeID, "", ord, ts.scope.StartedAt, nil, true, now)
 }
 
 func (s *Session) handleTransportTermination(err error) {
@@ -1160,7 +1255,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	interrupted := ts.interrupted
 
 	var openTools []*trackedTool
-	var openReqs []domain.RuntimeRequest
+	var openReqs []openRequestRecord
 	for _, t := range ts.tools {
 		if t.state != nil && !IsTerminalToolStatus(t.state.Status) {
 			openTools = append(openTools, t)
@@ -1249,14 +1344,25 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		s.emit(ev)
 	}
 
-	for _, r := range openReqs {
+	for _, rec := range openReqs {
 		dec := domain.ApprovalCancel
+		r := rec.request
 		r.Status, r.ResolvedAt, r.Decision = domain.RuntimeRequestCancelled, &now, &dec
 		reqCopy := r
 		ev := ts.scope.Event(provider.EventRuntimeRequestUpdate)
 		ev.RuntimeRequest = &reqCopy
 		ev.Timestamp = now
 		s.emit(ev)
+		if rec.item != nil {
+			itemCopy := *rec.item
+			itemCopy.Status = domain.TurnItemStatusCancelled
+			itemCopy.CompletedAt = &now
+			itemCopy.UpdatedAt = now
+			evItem := ts.scope.Event(provider.EventTurnItemUpdated)
+			evItem.TurnItem = &itemCopy
+			evItem.Timestamp = now
+			s.emit(evItem)
+		}
 	}
 
 	var turnUsage *domain.TokenUsage

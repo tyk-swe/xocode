@@ -162,12 +162,17 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServ
 	if mcpServers == nil {
 		mcpServers = []MCPServer{}
 	}
+	caps := c.AgentCapabilities()
 	method := MethodSessionLoad
 	c.mu.RLock()
-	if c.initResp != nil && c.initResp.ProtocolGeneration == 2 {
-		method = MethodSessionResume
+	gen := 0
+	if c.initResp != nil {
+		gen = c.initResp.ProtocolGeneration
 	}
 	c.mu.RUnlock()
+	if gen == 2 || (!caps.LoadSession && caps.SessionCapabilities != nil && caps.SessionCapabilities.Resume != nil) {
+		method = MethodSessionResume
+	}
 
 	var resp LoadSessionResponse
 	if err := c.transport.Call(ctx, method, LoadSessionRequest{SessionID: sessionID, Cwd: cwd, MCPServers: mcpServers}, &resp); err != nil {

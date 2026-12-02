@@ -75,6 +75,20 @@ type (
 		workflows []WorkflowOverview
 		err       error
 	}
+	workflowDefsLoadedMsg struct {
+		projectID domain.ProjectID
+		defs      []WorkflowDefinition
+		err       error
+	}
+	workflowStartedMsg struct {
+		projectID domain.ProjectID
+		workflow  WorkflowOverview
+		err       error
+	}
+	projectAddedMsg struct {
+		project domain.Project
+		err     error
+	}
 	diffLoadedMsg struct {
 		threadID domain.ThreadID
 		source   diffSource
@@ -130,6 +144,13 @@ func (m Model) loadSnapshotCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		snap, err := b.LoadSnapshot(ctx)
 		return snapshotLoadedMsg{snapshot: snap, err: err}
+	})
+}
+
+func (m Model) addProjectCmd(path string) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		proj, err := b.AddProject(ctx, path)
+		return projectAddedMsg{project: proj, err: err}
 	})
 }
 
@@ -242,6 +263,26 @@ func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		wfs, err := b.ListWorkflows(ctx, projectID)
 		return workflowsLoadedMsg{projectID: projectID, workflows: wfs, err: err}
+	})
+}
+
+func (m Model) loadWorkflowDefsCmd(projectID domain.ProjectID) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		defs, err := b.ListWorkflowDefs(ctx, projectID)
+		return workflowDefsLoadedMsg{projectID: projectID, defs: defs, err: err}
+	})
+}
+
+func (m Model) startWorkflowCmd(projectID domain.ProjectID, nameOrPath string, inputs map[string]any) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		overview, err := b.StartWorkflow(ctx, projectID, nameOrPath, inputs)
+		return workflowStartedMsg{projectID: projectID, workflow: overview, err: err}
+	})
+}
+
+func (m Model) cancelWorkflowCmd(runID domain.WorkflowRunID, reason string) tea.Cmd {
+	return m.actionCmd("Workflow cancelled", true, func(ctx context.Context, b Backend) error {
+		return b.CancelWorkflow(ctx, runID, reason)
 	})
 }
 

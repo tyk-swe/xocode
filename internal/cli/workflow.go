@@ -224,7 +224,10 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				runID := domain.WorkflowRunID(args[0])
+				runID, err := resolveWorkflowRunID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
 				detail, ok, err := a.Workflows().GetRun(ctx, runID)
 				if err != nil {
 					return err
@@ -285,7 +288,15 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				asks, err := a.Workflows().ListOpenAsks(ctx, domain.WorkflowRunID(strings.TrimSpace(runFlag)))
+				var runID domain.WorkflowRunID
+				if trimmed := strings.TrimSpace(runFlag); trimmed != "" {
+					var err error
+					runID, err = resolveWorkflowRunID(ctx, a, trimmed)
+					if err != nil {
+						return err
+					}
+				}
+				asks, err := a.Workflows().ListOpenAsks(ctx, runID)
 				if err != nil {
 					return err
 				}
@@ -333,8 +344,21 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 			}
 
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				runID := domain.WorkflowRunID(args[0])
-				askID := domain.WorkflowAskID(args[1])
+				runID, err := resolveWorkflowRunID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				detail, ok, err := a.Workflows().GetRun(ctx, runID)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return fmt.Errorf("%w: %s", workflow.ErrRunNotFound, runID)
+				}
+				askID, err := resolveWorkflowAskID(detail.Asks, args[1])
+				if err != nil {
+					return err
+				}
 
 				ask, err := a.Workflows().AnswerAsk(ctx, runID, askID, workflow.AskAnswer{
 					Choice: choice,
@@ -397,7 +421,10 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				runID := domain.WorkflowRunID(args[0])
+				runID, err := resolveWorkflowRunID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
 					return a.Workflows().Resume(ctx, runID)
 				})
@@ -417,7 +444,11 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				run, err := a.CancelWorkflow(ctx, domain.WorkflowRunID(args[0]), reason)
+				runID, err := resolveWorkflowRunID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				run, err := a.CancelWorkflow(ctx, runID, reason)
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
 				}

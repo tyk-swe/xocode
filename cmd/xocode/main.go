@@ -27,7 +27,10 @@ func main() {
 		return tui.Run(ctx, req.App.TUIBackend(), opts...)
 	}
 
-	if err := cli.Execute(ctx, cli.WithTUIRunner(runTUI)); err != nil {
+	if err := cli.Execute(ctx,
+		cli.WithTUIRunner(runTUI),
+		cli.WithInteractiveCheck(cli.IsInteractiveTTY),
+	); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

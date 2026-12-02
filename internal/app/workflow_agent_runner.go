@@ -192,7 +192,7 @@ func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID
 		if msg.Role != domain.MessageRoleAssistant {
 			continue
 		}
-		if msg.RunID != nil && *msg.RunID != runID {
+		if msg.RunID == nil || *msg.RunID != runID {
 			continue
 		}
 		if t := strings.TrimSpace(msg.Text); t != "" {
@@ -206,7 +206,7 @@ func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID
 		if item.Type != domain.TurnItemAssistantMessage {
 			continue
 		}
-		if item.RunID != nil && *item.RunID != runID {
+		if item.RunID == nil || *item.RunID != runID {
 			continue
 		}
 		if t := strings.TrimSpace(item.Text); t != "" {

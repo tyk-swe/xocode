@@ -406,8 +406,13 @@ func (e *Engine) decideThread(
 	unlock := e.lockThread(base.ThreadID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, base.CommandID); err != nil || found {
-		return existing, err
+	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, base.CommandID); err != nil {
+		return domain.CommandReceipt{}, err
+	} else if found {
+		if err := validateReceiptMatch(existing, base.Type, string(base.ThreadID)); err != nil {
+			return domain.CommandReceipt{}, err
+		}
+		return existing, nil
 	}
 	proj, ok, err := e.store.Projections().Get(ctx, base.ThreadID)
 	if err != nil {

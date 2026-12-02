@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -38,10 +39,12 @@ func Attaching[T any](
 		return none, err
 	}
 	result, failure := dispatch(attachments)
-	if failure == nil || ctx.Err() != nil {
-		return result, failure
+	if failure == nil {
+		return result, nil
 	}
-	_, applied, err := a.store.Receipts().GetByCommandID(ctx, commandID)
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, applied, err := a.store.Receipts().GetByCommandID(checkCtx, commandID)
 	if err != nil || applied {
 		return result, errors.Join(failure, err)
 	}

@@ -287,15 +287,28 @@ func (t *activeTurnState) providerTurn(status domain.ProviderTurnStatus, model s
 }
 
 type replyItem struct {
-	kind        string
-	id          domain.TurnItemID
-	messageID   domain.MessageID
-	ordinal     int
-	snapshotted bool
+	kind         string
+	id           domain.TurnItemID
+	messageID    domain.MessageID
+	ordinal      int
+	snapshotted  bool
+	streamed     bool
+	streamedText string
+}
+
+func (t *activeTurnState) markStreamed(id domain.TurnItemID, text string) {
+	if i := slices.IndexFunc(t.replies, func(r replyItem) bool { return r.id == id }); i >= 0 {
+		t.replies[i].streamed = true
+		t.replies[i].streamedText = text
+	}
 }
 
 func (t *activeTurnState) beginAPIMessage(id string) {
 	if id == "" || id == t.apiMessageID {
+		return
+	}
+	if t.apiMessageID == "" {
+		t.apiMessageID = id
 		return
 	}
 	t.apiMessageID = id
@@ -431,6 +444,7 @@ type Session struct {
 	tasks          map[string]*nativeTask
 	lastInput      provider.StartTurnInput
 	reportsCommand bool
+	initialized    bool
 	idleInit       bool
 	wake           *bufferedWake
 	reportTimer    *time.Timer
@@ -569,6 +583,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 			return nil, err
 		}
 		opts.ToolConfig = path
+		opts.Env = provider.WithLocalNoProxy(opts.Env)
 	}
 
 	clientCtx, cancel := context.WithCancel(context.Background())
@@ -589,6 +604,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		}()
 	}
 	s.client, s.toolConfig, s.clientCancel = client, opts.ToolConfig, cancel
+	s.initialized = false
 	s.model, s.appliedModel, s.appliedSettings = model, model, settings
 	s.providerSess.Status = domain.ProviderSessionRunning
 	s.providerSess.Cwd, s.providerSess.Model = cwd, model
@@ -664,9 +680,16 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if err := client.SendUserMessage(nativeSessionID, commandID, prompt); err != nil {
 		s.mu.Lock()
 		turn.settled.Store(true)
+		delete(s.turnsByID, turn.providerTurnID)
 		s.activeTurn = nil
 		s.mu.Unlock()
 		return claudeErr(domain.FailureClassTransportError, true, err)
+	}
+	s.mu.Lock()
+	initialized := s.initialized
+	s.mu.Unlock()
+	if initialized {
+		turn.markStarted()
 	}
 	return nil
 }
@@ -722,7 +745,7 @@ func (s *Session) applySelection(ctx context.Context, client *Client, model stri
 }
 
 func (s *Session) SteerTurn(_ context.Context, input provider.SteerTurnInput) error {
-	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, nil)
+	prompt, err := userMessage(input.Message.Attachments, input.Message.Text, provider.AppContextTexts(input.AppContext))
 	commandID := uuid.NewString()
 	s.mu.Lock()
 	client, turn, nativeSessionID := s.client, s.activeTurn, s.nativeSessID
@@ -1003,6 +1026,7 @@ func (s *Session) handleSystemInit(init *SystemInitMessage) {
 		s.recordNativeSessionID(init.SessionID)
 	}
 	s.mu.Lock()
+	s.initialized = true
 	if init.Model != "" {
 		s.model, s.providerSess.Model = init.Model, init.Model
 	}
@@ -1053,7 +1077,7 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		}
 		s.mu.Unlock()
 		if usageCopy != nil {
-			s.emitTokenUsage(turn, *usageCopy, nil)
+			s.emitTokenUsage(turn, *usageCopy, nil, nil)
 		}
 
 	case "content_block_start":
@@ -1113,7 +1137,10 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		}
 		switch blk.blockType {
 		case "text", "thinking":
-			s.coalescer.Complete(turn.providerTurnID.String(), blk.itemID.String(), blk.blockType, "", false)
+			text := s.coalescer.Complete(turn.providerTurnID.String(), blk.itemID.String(), blk.blockType, "", false)
+			s.mu.Lock()
+			turn.markStreamed(blk.itemID, text)
+			s.mu.Unlock()
 		case "tool_use":
 			if blk.toolUseID != "" && blk.inputBuf.Len() > 0 {
 				s.ensureToolStarted(turn, blk.toolUseID, blk.toolName, json.RawMessage(blk.inputBuf.String()))
@@ -1126,7 +1153,7 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 			turn.currentUsage = MergeStreamUsage(turn.currentUsage, *body.Usage)
 			usageCopy := turn.currentUsage
 			s.mu.Unlock()
-			s.emitTokenUsage(turn, usageCopy, nil)
+			s.emitTokenUsage(turn, usageCopy, nil, nil)
 		}
 	}
 }
@@ -1165,7 +1192,7 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 	turn.beginAPIMessage(msg.Message.ID)
 	s.mu.Unlock()
 	if usageCopy != nil {
-		s.emitTokenUsage(turn, *usageCopy, nil)
+		s.emitTokenUsage(turn, *usageCopy, nil, nil)
 	}
 
 	for _, blk := range msg.Message.Content {
@@ -1182,11 +1209,34 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 
 func (s *Session) completeReply(turn *activeTurnState, kind, text string) {
 	s.mu.Lock()
-	itemID := turn.snapshotReply(kind).id
-	s.mu.Unlock()
-	if text != "" {
-		s.coalescer.Complete(turn.providerTurnID.String(), itemID.String(), kind, text, false)
+	reply := turn.snapshotReply(kind)
+	if reply.streamed && text != "" && kind != "thinking" {
+		turn.finalText = text
 	}
+	s.mu.Unlock()
+	if text == "" {
+		return
+	}
+	if reply.streamed {
+		if text == reply.streamedText {
+			return
+		}
+		now := time.Now().UTC()
+		upd := provider.TextDeltaUpdate{
+			TurnID:    turn.providerTurnID.String(),
+			ItemID:    reply.id.String(),
+			Kind:      kind,
+			Text:      text,
+			Completed: true,
+		}
+		if kind == "thinking" {
+			turn.scope.EmitCoalescedReasoning(s.emitter, upd, reply.id, nil, "", reply.ordinal, domain.TurnItemStatusCompleted, nil, now)
+			return
+		}
+		turn.scope.EmitCoalescedAssistant(s.emitter, upd, reply.messageID, reply.id, nil, "", reply.ordinal, turn.startedAt, nil, true, now)
+		return
+	}
+	s.coalescer.Complete(turn.providerTurnID.String(), reply.id.String(), kind, text, false)
 }
 
 func (s *Session) handleUserMessage(msg *UserMessage) {
@@ -1264,8 +1314,12 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 		c := res.TotalCostUSD
 		costPtr = &c
 	}
-	if finalUsage.TotalInputTokens() > 0 || finalUsage.OutputTokenCount() > 0 || costPtr != nil {
-		s.emitTokenUsage(turn, finalUsage, costPtr)
+	s.mu.Lock()
+	currentModel := s.model
+	s.mu.Unlock()
+	maxTokens := contextWindowFromModelUsage(res.ModelUsage, currentModel)
+	if finalUsage.TotalInputTokens() > 0 || finalUsage.OutputTokenCount() > 0 || costPtr != nil || maxTokens != nil {
+		s.emitTokenUsage(turn, finalUsage, costPtr, maxTokens)
 	}
 
 	now := time.Now().UTC()
@@ -1740,11 +1794,35 @@ func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, cove
 	}
 }
 
-func (s *Session) emitTokenUsage(turn *activeTurnState, usage Usage, costUSD *float64) {
+func contextWindowFromModelUsage(usage map[string]ModelUsageEntry, currentModel string) *int {
+	if len(usage) == 0 {
+		return nil
+	}
+	if currentModel != "" {
+		if entry, ok := usage[currentModel]; ok && entry.ContextWindow > 0 {
+			v := int(entry.ContextWindow)
+			return &v
+		}
+	}
+	var best int64
+	for _, entry := range usage {
+		if entry.ContextWindow > best {
+			best = entry.ContextWindow
+		}
+	}
+	if best <= 0 {
+		return nil
+	}
+	v := int(best)
+	return &v
+}
+
+func (s *Session) emitTokenUsage(turn *activeTurnState, usage Usage, costUSD *float64, maxTokens *int) {
 	inTok, cachedTok, outTok := int(usage.TotalInputTokens()), int(usage.CachedInputTokens()), int(usage.OutputTokenCount())
 	ev := turn.scope.Event(provider.EventTokenUsageUpdated)
 	ev.TokenUsage = &domain.TokenUsage{
 		UsedTokens:        inTok + outTok,
+		MaxTokens:         maxTokens,
 		InputTokens:       inTok,
 		CachedInputTokens: cachedTok,
 		OutputTokens:      outTok,
@@ -1755,13 +1833,13 @@ func (s *Session) emitTokenUsage(turn *activeTurnState, usage Usage, costUSD *fl
 }
 
 func (s *Session) handleProcessExit(exitErr error) {
-	s.settleMu.Lock()
-	s.settleOnExit(exitErr, false)
-	s.emitSessionExited(exitErr)
-	s.settleMu.Unlock()
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
+	s.settleMu.Lock()
+	s.settleOnExit(exitErr, closed)
+	s.emitSessionExited(exitErr)
+	s.settleMu.Unlock()
 	if !closed {
 		s.emitter.Close()
 	}

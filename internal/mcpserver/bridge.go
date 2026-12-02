@@ -43,7 +43,7 @@ func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, o
 	}
 	defer func() { _ = upstream.Close() }()
 
-	local := mcp.NewServer(implementation, nil)
+	local := mcp.NewServer(implementation, &mcp.ServerOptions{Instructions: instructions})
 	for tool, err := range upstream.Tools(ctx, nil) {
 		if err != nil {
 			return fmt.Errorf("list xocode tools: %w", err)

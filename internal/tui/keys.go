@@ -16,6 +16,7 @@ const (
 	chordNone chord = iota
 	chordLeader
 	chordInterrupt
+	chordQuit
 )
 
 const (
@@ -76,6 +77,7 @@ func (m Model) handleEditorKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	confirmQuit := m.chord == chordQuit
 	m.chord = chordNone
 	switch {
 	case len(m.dialogs) > 0:
@@ -89,12 +91,24 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	case m.prompt == nil && m.composer.Value() != "":
 		m.editingQueuedRunID = ""
-		return m.withComposer(m.composer.Reset()), nil
+		return m.withComposer(m.composer.StashDraft()), nil
 	case m.activeRunInProgress():
 		return m, m.interruptActiveRunCmd("Interrupted by user (Ctrl+C)")
+	case m.hasBusyThreads() && !confirmQuit:
+		next, armCmd := m.arm(chordQuit, interruptTimeout)
+		return next, tea.Batch(armCmd, next.setToast(toastInfo, "Active threads running or waiting · press ctrl+c again to quit"))
 	}
 	m.Close()
 	return m, tea.Quit
+}
+
+func (m Model) hasBusyThreads() bool {
+	for _, thread := range m.threads {
+		if isWorkingThread(thread) || thread.PendingRuntimeRequest != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Model) handleLeaderKey(key string) (Model, tea.Cmd) {

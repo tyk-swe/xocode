@@ -89,7 +89,7 @@ func Dark() Palette {
 			Added:         lipgloss.Color("#4fd6be"),
 			AddedBg:       lipgloss.Color("#20303b"),
 			AddedGutter:   lipgloss.Color("#1b2b34"),
-			Removed:       lipgloss.Color("#c53b53"),
+			Removed:       lipgloss.Color("#ff7b8a"),
 			RemovedBg:     lipgloss.Color("#37222c"),
 			RemovedGutter: lipgloss.Color("#2d1f26"),
 			LineNumber:    lipgloss.Color("#8f8f8f"),

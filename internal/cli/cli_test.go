@@ -2001,3 +2001,609 @@ steps:
 		<-queuedDone
 	})
 }
+
+func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
+	t.Run("non-TTY stdin and stdout reject interactive TUI cleanly", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", os.DevNull, err)
+		}
+		defer func() { _ = devNull.Close() }()
+
+		if cli.IsInteractiveTTY(devNull, devNull) {
+			t.Fatalf("expected IsInteractiveTTY(%s) to be false", os.DevNull)
+		}
+
+		called := false
+		var stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithStdin(devNull),
+			cli.WithStreams(devNull, &stderr),
+			cli.WithTUIRunner(func(context.Context, cli.TUIRequest) error {
+				called = true
+				return nil
+			}),
+		)
+		root.SetArgs([]string{"--home", homeDir})
+		err = root.ExecuteContext(context.Background())
+		if err == nil {
+			t.Fatalf("expected non-TTY TUI invocation to fail")
+		}
+		if called {
+			t.Fatalf("expected TUI runner not to be called when non-TTY")
+		}
+		for _, want := range []string{"terminal", "xocode --help", "xocode thread start"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected non-TTY error to mention %q, got: %v", want, err)
+			}
+		}
+	})
+
+	t.Run("typoed subcommands report unknown command with suggestion instead of workspace path", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		for _, args := range [][]string{
+			{"--home", homeDir, "threads"},
+			{"--home", homeDir, "threads", "list"},
+		} {
+			root := cli.NewRootCommand(
+				cli.WithStreams(&stdout, &stderr),
+				cli.WithTUIRunner(func(context.Context, cli.TUIRequest) error { return nil }),
+			)
+			root.SetArgs(args)
+			err := root.ExecuteContext(context.Background())
+			if err == nil {
+				t.Fatalf("expected error for typoed subcommand %v", args)
+			}
+			if !strings.Contains(err.Error(), `unknown command "threads"`) || !strings.Contains(err.Error(), "Did you mean this?\n\tthread") {
+				t.Fatalf("expected unknown command with suggestion for thread on %v, got: %v", args, err)
+			}
+		}
+
+		rootPath := cli.NewRootCommand(
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithTUIRunner(func(context.Context, cli.TUIRequest) error { return nil }),
+		)
+		rootPath.SetArgs([]string{"--home", homeDir, "./definitely-missing-dir"})
+		err := rootPath.ExecuteContext(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "workspace path") {
+			t.Fatalf("expected workspace path error for explicit relative path, got: %v", err)
+		}
+	})
+
+	t.Run("non-git cwd auto-registers project on root TUI launch", func(t *testing.T) {
+		homeDir := t.TempDir()
+		nonGitDir := filepath.Join(t.TempDir(), "plain-folder")
+		if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+			t.Fatalf("mkdir nonGitDir: %v", err)
+		}
+		t.Chdir(nonGitDir)
+
+		var gotReq cli.TUIRequest
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+			cli.WithTUIRunner(func(_ context.Context, req cli.TUIRequest) error {
+				gotReq = req
+				return nil
+			}),
+		)
+		root.SetArgs([]string{"--home", homeDir})
+		if err := root.ExecuteContext(context.Background()); err != nil {
+			t.Fatalf("root launch in non-git dir: %v", err)
+		}
+		if gotReq.InitialProject == "" {
+			t.Fatalf("expected InitialProject to be auto-registered for non-git cwd")
+		}
+	})
+}
+
+func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "prompt-repo")
+	initCLITestRepo(t, repoDir)
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	t.Run("stdin and --file prompt sources with --output-only and progress streaming", func(t *testing.T) {
+		mockAdapter.EnqueueScript(mock.TurnScript{
+			ToolCalls: []mock.ToolCallScript{
+				{
+					ItemID:   "itm_cmd_1",
+					Type:     domain.TurnItemCommandExecution,
+					ToolName: "bash",
+					Command:  "go test ./...",
+					ExitCode: 0,
+				},
+				{
+					ItemID:   "itm_late_meta",
+					Type:     domain.TurnItemCommandExecution,
+					ToolName: "bash",
+					Command:  "",
+					ExitCode: 0,
+				},
+				{
+					ItemID:   "itm_late_meta",
+					Type:     domain.TurnItemCommandExecution,
+					ToolName: "bash",
+					Command:  "make check",
+					ExitCode: 0,
+				},
+			},
+			TextDeltas:   []string{"All tests green."},
+			DelayPerStep: 5 * time.Millisecond,
+		})
+
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithAppOptions(
+				app.WithExtraAdapters(adapters...),
+				app.WithWorkerCount(2),
+				app.WithWorkerPollInterval(10*time.Millisecond),
+			),
+			cli.WithStdin(strings.NewReader("Check test suite\n")),
+			cli.WithStreams(&stdout, &stderr),
+		)
+		root.SetArgs([]string{"--home", homeDir, "thread", "start", "-", "--project", repoDir, "--provider", "mock", "--model", "mock-1"})
+		if err := root.ExecuteContext(context.Background()); err != nil {
+			t.Fatalf("thread start from stdin: %v\nstderr=%s", err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "All tests green.") {
+			t.Fatalf("expected assistant reply on stdout, got: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "> Running: go test ./...") {
+			t.Fatalf("expected streamed tool progress on stderr, got: %q", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "> Running: make check") {
+			t.Fatalf("expected late-populated command progress on stderr, got: %q", stderr.String())
+		}
+
+		promptFile := filepath.Join(t.TempDir(), "prompt.txt")
+		if err := os.WriteFile(promptFile, []byte("Reply concisely from file\n"), 0o644); err != nil {
+			t.Fatalf("write prompt file: %v", err)
+		}
+		mockAdapter.EnqueueScript(mock.TurnScript{
+			ToolCalls: []mock.ToolCallScript{
+				{
+					ItemID:   "itm_read_1",
+					Type:     domain.TurnItemFileRead,
+					FileName: "README.md",
+				},
+			},
+			TextDeltas:   []string{"Concise reply."},
+			DelayPerStep: 5 * time.Millisecond,
+		})
+		outOnly, errOnly, err := runCLI(t, homeDir, adapters,
+			"thread", "start", "--file", promptFile, "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--output-only")
+		if err != nil {
+			t.Fatalf("thread start --file --output-only: %v", err)
+		}
+		if outOnly != "Concise reply.\n" {
+			t.Fatalf("expected only assistant reply on stdout, got: %q", outOnly)
+		}
+		if errOnly != "" {
+			t.Fatalf("expected no stderr progress with --output-only, got: %q", errOnly)
+		}
+
+		if _, _, err := runCLI(t, homeDir, adapters, "thread", "start", "extra", "--file", promptFile); err == nil {
+			t.Fatalf("expected error combining --file with positional prompt")
+		}
+		if _, _, err := runCLI(t, homeDir, adapters, "thread", "start", "hi", "--output-only", "--json"); err == nil {
+			t.Fatalf("expected error combining --output-only with --json")
+		}
+		if _, _, err := runCLI(t, homeDir, adapters, "thread", "start", "hi", "--output-only", "--wait=false"); err == nil {
+			t.Fatalf("expected error combining --output-only with --wait=false")
+		}
+	})
+
+	t.Run("--wait=false rejects standalone turns and returns immediately when relayed", func(t *testing.T) {
+		standaloneHome := t.TempDir()
+		standaloneRepo := filepath.Join(t.TempDir(), "standalone-repo")
+		initCLITestRepo(t, standaloneRepo)
+		standaloneAdapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+		if _, _, err := runCLI(t, standaloneHome, standaloneAdapters,
+			"thread", "start", "Say hello", "--project", standaloneRepo, "--provider", "mock", "--model", "mock-1", "--wait=false"); err == nil ||
+			!strings.Contains(err.Error(), "no background daemon") {
+			t.Fatalf("expected standalone thread start with prompt and --wait=false to fail cleanly, got: %v", err)
+		}
+
+		idleOut, _, err := runCLI(t, standaloneHome, standaloneAdapters,
+			"thread", "start", "--project", standaloneRepo, "--provider", "mock", "--model", "mock-1", "--title", "Idle", "--wait=false", "--json")
+		if err != nil {
+			t.Fatalf("idle thread start --wait=false should succeed: %v", err)
+		}
+		var idleResp struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		if err := json.Unmarshal([]byte(idleOut), &idleResp); err != nil || idleResp.Thread.ID == "" {
+			t.Fatalf("unexpected idle thread JSON: %s (err=%v)", idleOut, err)
+		}
+		if _, _, err := runCLI(t, standaloneHome, standaloneAdapters,
+			"thread", "send", string(idleResp.Thread.ID), "Say hello", "--wait=false"); err == nil ||
+			!strings.Contains(err.Error(), "running xocode session") {
+			t.Fatalf("expected standalone thread send --wait=false to fail cleanly, got: %v", err)
+		}
+		showAfter, _, err := runCLI(t, standaloneHome, standaloneAdapters, "thread", "show", string(idleResp.Thread.ID), "--json")
+		if err != nil {
+			t.Fatalf("thread show after rejected --wait=false: %v", err)
+		}
+		var projAfter domain.ThreadProjection
+		if err := json.Unmarshal([]byte(showAfter), &projAfter); err != nil {
+			t.Fatalf("unmarshal projAfter: %v", err)
+		}
+		if len(projAfter.Runs) != 0 {
+			t.Fatalf("expected no interrupted runs left behind, got %d runs", len(projAfter.Runs))
+		}
+
+		waitHome := t.TempDir()
+		waitRepo := filepath.Join(t.TempDir(), "wait-repo")
+		initCLITestRepo(t, waitRepo)
+
+		blocker := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: domain.NewRuntimeRequestID(),
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "Block until approved",
+				},
+				TextDeltas: []string{"done after approval"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+		waitAdapters := []provider.ProviderAdapter{blocker}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		owner, err := app.Open(ctx, app.WithHomeDir(waitHome), app.WithExtraAdapters(blocker), app.WithDisableCheckpoints(true))
+		if err != nil {
+			t.Fatalf("open owner: %v", err)
+		}
+		defer func() { _ = owner.Close(context.Background()) }()
+
+		proj, _, err := owner.EnsureProject(ctx, waitRepo)
+		if err != nil {
+			t.Fatalf("EnsureProject: %v", err)
+		}
+		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      proj.ID,
+			Title:          "Blocking Thread",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "block"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		}); err != nil {
+			t.Fatalf("wait for pending approval: %v", err)
+		}
+
+		var out, errBuf bytes.Buffer
+		sendCtx, sendCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer sendCancel()
+		if err := executeCLI(sendCtx, waitHome, waitAdapters, &out, &errBuf,
+			"thread", "send", string(created.Thread.ID), "queued no-wait", "--queue", "--wait=false", "--json"); err != nil {
+			t.Fatalf("thread send --queue --wait=false: %v", err)
+		}
+		var resp struct {
+			ThreadID  domain.ThreadID  `json:"threadId"`
+			MessageID domain.MessageID `json:"messageId"`
+			RunID     domain.RunID     `json:"runId"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.RunID == "" {
+			t.Fatalf("unexpected --wait=false JSON: %s (err=%v)", out.String(), err)
+		}
+	})
+}
+
+func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "prefix-repo")
+	initCLITestRepo(t, repoDir)
+
+	maxTok := 200000
+	cost := 0.0125
+	exitZero := 0
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "project", "add", repoDir, "--title", "Atlas"); err != nil {
+		t.Fatalf("project add: %v", err)
+	}
+
+	out1, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
+		"--worktree", "--branch", "feat-prefix", "--title", "Thread One", "--json")
+	if err != nil {
+		t.Fatalf("thread start 1: %v", err)
+	}
+	var start1 struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out1), &start1); err != nil {
+		t.Fatalf("unmarshal start1: %v", err)
+	}
+	tid1 := string(start1.Thread.ID)
+
+	out2, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
+		"--title", "Thread Two", "--json")
+	if err != nil {
+		t.Fatalf("thread start 2: %v", err)
+	}
+	var start2 struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out2), &start2); err != nil {
+		t.Fatalf("unmarshal start2: %v", err)
+	}
+	tid2 := string(start2.Thread.ID)
+
+	diffOut, _, err := runCLI(t, homeDir, adapters, "checkpoint", "diff", tid1[:12])
+	if err != nil {
+		t.Fatalf("checkpoint diff with 0 checkpoints: %v", err)
+	}
+	if !strings.Contains(diffOut, "No checkpoints captured yet") {
+		t.Fatalf("expected friendly 0-checkpoint message, got: %q", diffOut)
+	}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "show", "thr_"); err == nil ||
+		!strings.Contains(err.Error(), "ambiguous thread ID prefix") ||
+		!strings.Contains(err.Error(), tid1) || !strings.Contains(err.Error(), tid2) {
+		t.Fatalf("expected ambiguous thread prefix error listing both IDs, got: %v", err)
+	}
+
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		ToolCalls: []mock.ToolCallScript{
+			{
+				ItemID:   "itm_tool_1",
+				Type:     domain.TurnItemCommandExecution,
+				ToolName: "bash",
+				Command:  "ls -la",
+				ExitCode: exitZero,
+			},
+		},
+		TodoSteps: []domain.PlanStep{
+			{ID: "s1", Text: "Inspect files", Status: "completed"},
+			{ID: "s2", Text: "Run build", Status: "running"},
+		},
+		TokenUsage: &domain.TokenUsage{
+			UsedTokens:   1500,
+			MaxTokens:    &maxTok,
+			InputTokens:  1000,
+			OutputTokens: 500,
+			TotalCostUSD: &cost,
+			UpdatedAt:    time.Now().UTC(),
+		},
+		TextDeltas:   []string{"Inspected."},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Run inspection"); err != nil {
+		t.Fatalf("thread send by prefix: %v", err)
+	}
+
+	listOut, _, err := runCLI(t, homeDir, adapters, "thread", "list")
+	if err != nil {
+		t.Fatalf("thread list: %v", err)
+	}
+	for _, want := range []string{"PROJECT", "BRANCH", "UPDATED", "Atlas", "feat-prefix (wt)"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("expected %q in enriched thread list:\n%s", want, listOut)
+		}
+	}
+
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		FailWith: &domain.ProviderFailure{
+			Class:   domain.FailureClassPermissionError,
+			Message: "API key rejected",
+		},
+		DelayPerStep: 5 * time.Millisecond,
+	})
+	_, _, _ = runCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Trigger auth error")
+
+	showOut, _, err := runCLI(t, homeDir, adapters, "thread", "show", tid1[:12])
+	if err != nil {
+		t.Fatalf("thread show by prefix: %v", err)
+	}
+	for _, want := range []string{"Usage:", "used=1500/200000", "cost=$0.0125", "Tools (1):", "ls -la", "Plans (1):", "Inspect files", "failure [permission_error]: API key rejected"} {
+		if !strings.Contains(showOut, want) {
+			t.Fatalf("expected %q in enriched thread show:\n%s", want, showOut)
+		}
+	}
+
+	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatalf("mkdir wfDir: %v", err)
+	}
+	wfYAML := `name: prefix-wf
+version: 1
+steps:
+  - id: gate
+    type: ask
+    prompt: "Ship it?"
+    choices:
+      - yes
+`
+	if err := os.WriteFile(filepath.Join(wfDir, "prefix-wf.yaml"), []byte(wfYAML), 0o644); err != nil {
+		t.Fatalf("write wf: %v", err)
+	}
+	wfOut, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "prefix-wf", "--project", repoDir, "--json")
+	if err != nil {
+		t.Fatalf("workflow run: %v", err)
+	}
+	var wfResp struct {
+		Run  domain.WorkflowRun   `json:"run"`
+		Asks []domain.WorkflowAsk `json:"asks"`
+	}
+	if err := json.Unmarshal([]byte(wfOut), &wfResp); err != nil || len(wfResp.Asks) != 1 {
+		t.Fatalf("unmarshal wfResp: %v (%s)", err, wfOut)
+	}
+	wrid := string(wfResp.Run.ID)
+	askID := string(wfResp.Asks[0].ID)
+
+	if out, _, err := runCLI(t, homeDir, adapters, "workflow", "show", wrid[:12]); err != nil || !strings.Contains(out, wrid) {
+		t.Fatalf("workflow show by prefix: out=%q err=%v", out, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "workflow", "answer", wrid[:12], askID[:12], "--choice", "yes", "--resume"); err != nil {
+		t.Fatalf("workflow answer by prefix: %v", err)
+	}
+}
+
+func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "mgmt-repo")
+	initCLITestRepo(t, repoDir)
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	if out, _, err := runCLI(t, homeDir, adapters, "config", "init"); err != nil || !strings.Contains(out, "Initialized config") {
+		t.Fatalf("config init: out=%q err=%v", out, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "init"); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected config init without --force to fail, got: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "init", "--force"); err != nil {
+		t.Fatalf("config init --force: %v", err)
+	}
+
+	for _, kv := range [][2]string{
+		{"defaults.provider", "codex"},
+		{"defaults.effort", "high"},
+		{"defaults.fast_mode", "true"},
+		{"defaults.follow_up_behavior", "queue"},
+		{"defaults.runtime_mode", "auto"},
+		{"defaults.interaction_mode", "plan"},
+		{"defaults.use_worktree", "true"},
+		{"defaults.auto_checkpoint", "false"},
+		{"providers.codex.display_name", "Codex CLI"},
+	} {
+		if _, _, err := runCLI(t, homeDir, adapters, "config", "set", kv[0], kv[1]); err != nil {
+			t.Fatalf("config set %s=%s: %v", kv[0], kv[1], err)
+		}
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "unknown.key", "val"); err == nil {
+		t.Fatalf("expected error for unknown config key")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "defaults.runtime_mode", "bogus"); err == nil {
+		t.Fatalf("expected error for invalid runtime_mode")
+	}
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir: %v", err)
+	}
+	if cfg.Defaults.Provider != "codex" || cfg.Defaults.Effort != "high" || !cfg.Defaults.FastMode ||
+		cfg.Defaults.FollowUpBehavior != "queue" || cfg.Defaults.RuntimeMode != domain.RuntimeModeAuto ||
+		cfg.Defaults.InteractionMode != domain.InteractionModePlan || !cfg.Defaults.UseWorktree ||
+		cfg.Defaults.AutoCheckpointEnabled() || cfg.Providers["codex"].DisplayName != "Codex CLI" {
+		t.Fatalf("unexpected saved config: %+v", cfg)
+	}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "add-acp", "temp-acp", "--command", "echo"); err != nil {
+		t.Fatalf("provider add-acp: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "disable", "codex"); err != nil {
+		t.Fatalf("provider disable codex: %v", err)
+	}
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after disabling active default provider: %v", err)
+	}
+	if cfg.Providers["codex"].IsEnabled() {
+		t.Fatalf("expected codex disabled")
+	}
+	if cfg.Defaults.Provider != "claude" {
+		t.Fatalf("expected defaults.provider to fall back to claude after disabling codex, got %q", cfg.Defaults.Provider)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.claude.enabled", "false"); err != nil {
+		t.Fatalf("config set providers.claude.enabled=false: %v", err)
+	}
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after disabling claude via config set: %v", err)
+	}
+	if cfg.Defaults.Provider != "temp-acp" {
+		t.Fatalf("expected defaults.provider to fall back to temp-acp, got %q", cfg.Defaults.Provider)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "claude"); err != nil {
+		t.Fatalf("provider enable claude: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "codex"); err != nil {
+		t.Fatalf("provider enable codex: %v", err)
+	}
+	cfg, err = config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir after re-enabling providers: %v", err)
+	}
+	if !cfg.Providers["codex"].IsEnabled() || !cfg.Providers["claude"].IsEnabled() {
+		t.Fatalf("expected codex and claude re-enabled")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "remove", "claude"); err == nil || !strings.Contains(err.Error(), "disable") {
+		t.Fatalf("expected error removing built-in provider, got: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "provider", "remove", "temp-acp"); err != nil {
+		t.Fatalf("provider remove temp-acp: %v", err)
+	}
+	cfg, _ = config.LoadFromDir(homeDir)
+	if _, exists := cfg.Providers["temp-acp"]; exists {
+		t.Fatalf("expected temp-acp removed from config")
+	}
+
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
+		"--worktree=false", "--title", "Original Name", "--json")
+	if err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &started); err != nil {
+		t.Fatalf("unmarshal started: %v", err)
+	}
+	prefix := string(started.Thread.ID)[:12]
+
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "rename", prefix, "Updated", "Title"); err != nil {
+		t.Fatalf("thread rename: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "mode", prefix, "--mode", "full-access", "--interaction", "default"); err != nil {
+		t.Fatalf("thread mode: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "mode", prefix); err == nil {
+		t.Fatalf("expected thread mode with no flags to fail")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "archive", prefix); err != nil {
+		t.Fatalf("thread archive: %v", err)
+	}
+	listActive, _, err := runCLI(t, homeDir, adapters, "thread", "list", "--json")
+	if err != nil || strings.Contains(listActive, string(started.Thread.ID)) {
+		t.Fatalf("expected archived thread hidden from default thread list, got: %s (err=%v)", listActive, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "unarchive", prefix); err != nil {
+		t.Fatalf("thread unarchive: %v", err)
+	}
+	showJSON, _, err := runCLI(t, homeDir, adapters, "thread", "show", prefix, "--json")
+	if err != nil {
+		t.Fatalf("thread show after management ops: %v", err)
+	}
+	var proj domain.ThreadProjection
+	if err := json.Unmarshal([]byte(showJSON), &proj); err != nil {
+		t.Fatalf("unmarshal projection: %v", err)
+	}
+	if proj.Thread.Title != "Updated Title" || proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess ||
+		proj.Thread.InteractionMode != domain.InteractionModeDefault || proj.Thread.ArchivedAt != nil {
+		t.Fatalf("unexpected thread state after rename/mode/unarchive: %+v", proj.Thread)
+	}
+}

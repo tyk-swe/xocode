@@ -58,7 +58,7 @@ func (m *Model) recalculateLayout() {
 	m.composer = m.composer.SetPlaceholder(m.placeholder()).Resize(cw, maxRows)
 	ch := len(m.composerBox(cw).Lines)
 	queueH := min(len(m.queuedRuns()), 1)
-	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}
+	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect, m.headerRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}, paneRect{}
 	if home {
 		logoH := wordmarkRows(w, h)
 		gap := min(logoH, 1)
@@ -83,6 +83,11 @@ func (m *Model) recalculateLayout() {
 	if h >= compactHeight {
 		spacing = 1
 	}
+	headerH := 0
+	if !m.sidebarVisible() && h >= compactHeight && (m.prompt == nil || !m.prompt.Fullscreen()) && cy-queueH-spacing > 2 {
+		headerH = 1
+		m.headerRect = paneRect{x: margin, y: 0, w: cw, h: 1}
+	}
 	popupH := 0
 	if m.prompt == nil {
 		popupH = m.composer.PopupHeight(cy - queueH)
@@ -91,7 +96,7 @@ func (m *Model) recalculateLayout() {
 	m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
 	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
-	m.timelineRect = paneRect{x: margin, w: cw, h: max(cy-queueH-spacing, 0)}
+	m.timelineRect = paneRect{x: margin, y: headerH, w: cw, h: max(cy-queueH-spacing-headerH, 0)}
 	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
 }
 
@@ -129,12 +134,23 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 		if m.draft.Title != "" {
 			title := paneRect{x: m.composerRect.x + composerInset, y: m.composerRect.y - 1, w: m.composerRect.w - composerInset, h: 1}
 			title.draw(buf, m.draftTitle(title.w), nil)
+		} else if banner := m.homeBanner(m.composerRect.w - composerInset); banner != "" && m.composerRect.y > 0 {
+			bar := paneRect{x: m.composerRect.x + composerInset, y: m.composerRect.y - 1, w: m.composerRect.w - composerInset, h: 1}
+			bar.draw(buf, banner, nil)
+		}
+		if recentY := m.statusRect.y + 2; recentY < m.height-1 {
+			if recent := m.homeRecentThreads(m.composerRect.w - 1); recent != "" {
+				paneRect{x: m.composerRect.x + 1, y: recentY, w: m.composerRect.w - 1, h: 1}.draw(buf, recent, nil)
+			}
 		}
 		if m.homeFooterVisible() {
 			footer := paneRect{y: m.height - 1, w: m.width - 2, h: 1}
 			footer.draw(buf, m.homeFooter(footer.w), nil)
 		}
 	} else {
+		if m.headerRect.h > 0 {
+			m.headerRect.draw(buf, m.threadHeader(m.headerRect.w), nil)
+		}
 		body := lipgloss.NewStyle().Foreground(m.palette.Muted).Render("Loading thread…")
 		if m.activeProj != nil {
 			body = m.timeline.View(m.scanFrame / 2)

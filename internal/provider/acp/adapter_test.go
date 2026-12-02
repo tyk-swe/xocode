@@ -1196,7 +1196,7 @@ func TestAdapterTextBeforeToolPreservesTimelineOrder(t *testing.T) {
 
 	firstTextIdx := -1
 	firstToolIdx := -1
-	finalText := ""
+	var completedMsgs []string
 	for i, ev := range events {
 		if ev.Type == provider.EventTextDelta && firstTextIdx == -1 && strings.Contains(ev.Delta, "Checking tests first.") {
 			firstTextIdx = i
@@ -1205,7 +1205,7 @@ func TestAdapterTextBeforeToolPreservesTimelineOrder(t *testing.T) {
 			firstToolIdx = i
 		}
 		if ev.Type == provider.EventMessageUpdated && ev.Message != nil && !ev.Message.Streaming {
-			finalText = ev.Message.Text
+			completedMsgs = append(completedMsgs, ev.Message.Text)
 		}
 	}
 	if firstTextIdx == -1 || firstToolIdx == -1 {
@@ -1214,7 +1214,110 @@ func TestAdapterTextBeforeToolPreservesTimelineOrder(t *testing.T) {
 	if firstTextIdx >= firstToolIdx {
 		t.Fatalf("expected text delta before tool call, got firstTextIdx=%d >= firstToolIdx=%d", firstTextIdx, firstToolIdx)
 	}
-	if finalText != "Checking tests first. All green." {
-		t.Fatalf("final completed message = %q, want %q", finalText, "Checking tests first. All green.")
+	wantMsgs := []string{"Checking tests first.", " All green."}
+	if !slices.Equal(completedMsgs, wantMsgs) {
+		t.Fatalf("completed messages = %q, want %q", completedMsgs, wantMsgs)
+	}
+}
+
+func TestAdapterDiscoverModelsCachesNegotiatedCapabilities(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Config{
+		InstanceID:  "acp-caps-cache",
+		DisplayName: "ACP Caps",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=^TestHelperProcess$"},
+		Env:         map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_SCENARIO": "standard"},
+	})
+	if adapter.Capabilities().Turns.SupportsNativeResume {
+		t.Fatal("baseline ACP capabilities should not advertise native resume before discovery")
+	}
+	if _, err := adapter.DiscoverModels(ctx); err != nil {
+		t.Fatalf("DiscoverModels: %v", err)
+	}
+	caps := adapter.Capabilities()
+	if !caps.Turns.SupportsNativeResume {
+		t.Fatalf("expected discovered ACP capabilities cached on adapter, got %+v", caps)
+	}
+}
+
+func TestAdapterApprovalAndMessageIDTimelineParity(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Config{
+		InstanceID:    "acp-timeline",
+		DisplayName:   "ACP Timeline",
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=^TestHelperProcess$"},
+		Env:           map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_SCENARIO": "standard"},
+		FlushInterval: 5 * time.Millisecond,
+	})
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission")); err != nil {
+		t.Fatalf("StartTurn ask_permission: %v", err)
+	}
+	var sawApprovalPending, sawApprovalCompleted bool
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				dec := domain.ApprovalAccept
+				if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &dec}); err != nil {
+					t.Fatalf("RespondToRuntimeRequest: %v", err)
+				}
+			}
+			if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemApprovalRequest {
+				if ev.TurnItem.Status == domain.TurnItemStatusWaiting {
+					sawApprovalPending = true
+				}
+				if ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+					sawApprovalCompleted = true
+				}
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				goto checkSplit
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for ask_permission turn")
+		}
+	}
+checkSplit:
+	if !sawApprovalPending || !sawApprovalCompleted {
+		t.Fatalf("expected TurnItemApprovalRequest pending and completed, got pending=%v completed=%v", sawApprovalPending, sawApprovalCompleted)
+	}
+
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "split_message_ids")); err != nil {
+		t.Fatalf("StartTurn split_message_ids: %v", err)
+	}
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	})
+	var completedItems []string
+	for _, ev := range events {
+		if ev.Type == provider.EventTurnItemUpdated && ev.TurnItem != nil &&
+			ev.TurnItem.Type == domain.TurnItemAssistantMessage && ev.TurnItem.Status == domain.TurnItemStatusCompleted {
+			completedItems = append(completedItems, ev.TurnItem.Text)
+		}
+	}
+	want := []string{"First part.", "Second part."}
+	if !slices.Equal(completedItems, want) {
+		t.Fatalf("completed assistant TurnItems = %q, want %q", completedItems, want)
 	}
 }

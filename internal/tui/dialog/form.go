@@ -7,6 +7,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -21,6 +22,8 @@ type Form[I any] struct {
 	palette ui.Palette
 	title   string
 	action  string
+	note    string
+	width   int
 	labels  []string
 	inputs  []textinput.Model
 	focus   int
@@ -36,8 +39,20 @@ func NewForm[I any](palette ui.Palette, title, action string, fields []Field, su
 		inputs[i].SetValue(field.Value)
 		inputs[i].CursorEnd()
 	}
-	form := Form[I]{palette: palette, title: title, action: action, labels: labels, inputs: inputs, submit: submit}
+	form := Form[I]{palette: palette, title: title, action: action, width: Medium, labels: labels, inputs: inputs, submit: submit}
 	return form.focused(0)
+}
+
+func (f Form[I]) WithNote(note string) Form[I] {
+	f.note = note
+	return f
+}
+
+func (f Form[I]) WithWidth(width int) Form[I] {
+	if width > 0 {
+		f.width = width
+	}
+	return f
 }
 
 func (f Form[I]) focused(index int) (Form[I], tea.Cmd) {
@@ -56,6 +71,20 @@ func (f Form[I]) values() []string {
 		values[i] = strings.TrimSpace(input.Value())
 	}
 	return values
+}
+
+func (f Form[I]) noteLines(screen Size) []string {
+	if f.note == "" {
+		return nil
+	}
+	width := max(place(screen, f.width, 1).Dx()-2*inset, 1)
+	text := ui.Fg(f.palette.Text)
+	var lines []string
+	for line := range strings.SplitSeq(ansi.Wrap(f.note, width, ""), "\n") {
+		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
+	}
+	limit := max(screen.Height/3, 1)
+	return append(lines[max(len(lines)-limit, 0):], "")
 }
 
 func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
@@ -78,7 +107,7 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		if clickedOutsideOrClose(msg, area) {
 			return f, nil, Result[I]{Close: true}
 		}
-		if index := slices.Index(f.inputRows(), msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {
+		if index := slices.Index(f.inputRows(len(f.noteLines(screen))), msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {
 			next, cmd := f.focused(index)
 			return next, cmd, Result[I]{}
 		}
@@ -90,9 +119,9 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 	return f, cmd, Result[I]{}
 }
 
-func (f Form[I]) inputRows() []int {
+func (f Form[I]) inputRows(noteCount int) []int {
 	rows := make([]int, len(f.inputs))
-	row := headerLines
+	row := headerLines + noteCount
 	for i, label := range f.labels {
 		if label != "" {
 			row++
@@ -104,16 +133,17 @@ func (f Form[I]) inputRows() []int {
 }
 
 func (f Form[I]) Panel(screen Size) Panel {
-	rows := f.inputRows()
-	area := place(screen, Medium, rows[len(rows)-1]+4)
+	note := f.noteLines(screen)
+	rows := f.inputRows(len(note))
+	area := place(screen, f.width, rows[len(rows)-1]+4)
 	indent := strings.Repeat(" ", inset)
 	muted := lipgloss.NewStyle().Foreground(f.palette.Muted)
-	lines := header(f.palette, f.title, area.Dx())
+	lines := append(header(f.palette, f.title, area.Dx()), note...)
 	for i, input := range f.inputs {
 		if label := f.labels[i]; label != "" {
 			style := muted
 			if i == f.focus {
-				style = lipgloss.NewStyle().Foreground(f.palette.Selected)
+				style = lipgloss.NewStyle().Foreground(f.palette.Build).Bold(true)
 			}
 			lines = append(lines, indent+style.Render(label))
 		}

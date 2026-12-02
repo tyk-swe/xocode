@@ -18,6 +18,7 @@ const (
 	EventShellUpdated    EventType = "shell.updated"
 	EventWorkflowUpdated EventType = "workflow.updated"
 	EventNotice          EventType = "notice"
+	EventResync          EventType = "resync"
 )
 
 // WorkflowOverview bundles a workflow run with its persisted steps and human ask gates.
@@ -25,6 +26,22 @@ type WorkflowOverview struct {
 	Run   domain.WorkflowRun
 	Steps []domain.WorkflowStep
 	Asks  []domain.WorkflowAsk
+}
+
+type WorkflowInputSpec struct {
+	Name        string
+	Description string
+	Required    bool
+	Default     string
+}
+
+type WorkflowDefinition struct {
+	Name        string
+	Version     int
+	Description string
+	SourcePath  string
+	StepCount   int
+	Inputs      []WorkflowInputSpec
 }
 
 // Event carries a live update pushed by Backend.Subscribe.
@@ -83,6 +100,7 @@ type RollbackCheckpointInput struct {
 	ScopeID      domain.CheckpointScopeID
 	CheckpointID domain.CheckpointID
 	RestoreFiles bool
+	Force        bool
 }
 
 // AnswerWorkflowAskInput submits a human choice for a pending workflow ask gate.
@@ -106,6 +124,7 @@ type EditQueuedRunInput struct {
 type Backend interface {
 	// Projects & threads
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
+	AddProject(ctx context.Context, path string) (domain.Project, error)
 	GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error)
 	RenameThread(ctx context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error)
@@ -158,6 +177,9 @@ type Backend interface {
 
 	// Durable workflows
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)
+	ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error)
+	StartWorkflow(ctx context.Context, projectID domain.ProjectID, nameOrPath string, inputs map[string]any) (WorkflowOverview, error)
+	CancelWorkflow(ctx context.Context, runID domain.WorkflowRunID, reason string) error
 	AnswerWorkflowAsk(ctx context.Context, input AnswerWorkflowAskInput) error
 	ResumeWorkflow(ctx context.Context, runID domain.WorkflowRunID) error
 

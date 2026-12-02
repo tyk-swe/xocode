@@ -266,4 +266,17 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 		}
 
 	})
+
+	t.Run("headings differentiate H1 H2 H3 visually", func(t *testing.T) {
+		t.Parallel()
+		h1 := renderer.Render("# Title", 40)
+		h2 := renderer.Render("## Title", 40)
+		h3 := renderer.Render("### Title", 40)
+		if h1 == h2 || h2 == h3 || h1 == h3 {
+			t.Fatalf("expected distinct ANSI styles for H1, H2, H3:\nh1=%q\nh2=%q\nh3=%q", h1, h2, h3)
+		}
+		for _, out := range []string{h1, h2, h3} {
+			assertBalancedCSI(t, out)
+		}
+	})
 }

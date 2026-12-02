@@ -31,20 +31,29 @@ type managedSession struct {
 type SessionManager struct {
 	engine *Engine
 
-	mu        sync.RWMutex
-	closed    bool
-	bySession map[domain.ProviderSessionID]*managedSession
-	byThread  map[domain.ThreadID]*managedSession
+	mu           sync.RWMutex
+	closed       bool
+	shuttingDown bool
+	bySession    map[domain.ProviderSessionID]*managedSession
+	byThread     map[domain.ThreadID]*managedSession
+	detachedGen  map[domain.ThreadID]uint64
 
 	pumpWG sync.WaitGroup
 }
 
 func newSessionManager(engine *Engine) *SessionManager {
 	return &SessionManager{
-		engine:    engine,
-		bySession: make(map[domain.ProviderSessionID]*managedSession),
-		byThread:  make(map[domain.ThreadID]*managedSession),
+		engine:      engine,
+		bySession:   make(map[domain.ProviderSessionID]*managedSession),
+		byThread:    make(map[domain.ThreadID]*managedSession),
+		detachedGen: make(map[domain.ThreadID]uint64),
 	}
+}
+
+func (m *SessionManager) isShuttingDown() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.shuttingDown
 }
 
 func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.SessionHandle, bool) {
@@ -75,18 +84,33 @@ func (m *SessionManager) ShareSession(
 	policy provider.RuntimePolicy,
 	model string,
 ) (provider.SessionHandle, bool) {
+	var toClose provider.SessionHandle
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	ms := m.byThread[sourceThreadID]
 	if m.closed || ms == nil || !ms.serves(adapter, policy, model) {
+		m.mu.Unlock()
 		return nil, false
 	}
 	if prev := m.byThread[threadID]; prev != nil && prev != ms {
 		delete(prev.refThreads, threadID)
+		if len(prev.refThreads) == 0 && !prev.closed {
+			prev.closed = true
+			if m.bySession[prev.handle.SessionID()] == prev {
+				delete(m.bySession, prev.handle.SessionID())
+			}
+			toClose = prev.handle
+		}
 	}
 	ms.refThreads[threadID] = struct{}{}
 	m.byThread[threadID] = ms
-	return ms.handle, true
+	handle := ms.handle
+	m.mu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close(context.Background())
+	}
+	return handle, true
 }
 
 func (m *SessionManager) EnsureSession(
@@ -112,6 +136,10 @@ func (m *SessionManager) EnsureSession(
 		_ = m.DetachThread(ctx, threadID)
 	}
 
+	m.mu.RLock()
+	startGen := m.detachedGen[threadID]
+	m.mu.RUnlock()
+
 	input.ProviderSessionID = cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	handle, err := adapter.OpenSession(ctx, input)
 	if err != nil {
@@ -127,16 +155,36 @@ func (m *SessionManager) EnsureSession(
 		tools:      map[domain.ThreadID]provider.ToolServer{},
 	}
 
+	var replaced provider.SessionHandle
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		_ = handle.Close(context.Background())
 		return nil, false, ErrEngineClosed
 	}
+	if m.detachedGen[threadID] != startGen {
+		m.mu.Unlock()
+		_ = handle.Close(context.Background())
+		return nil, false, provider.ErrSessionStopped
+	}
+	if prev := m.byThread[threadID]; prev != nil && prev != ms {
+		delete(prev.refThreads, threadID)
+		if len(prev.refThreads) == 0 && !prev.closed {
+			prev.closed = true
+			if m.bySession[prev.handle.SessionID()] == prev {
+				delete(m.bySession, prev.handle.SessionID())
+			}
+			replaced = prev.handle
+		}
+	}
 	m.bySession[handle.SessionID()] = ms
 	m.byThread[threadID] = ms
 	m.pumpWG.Add(1)
 	m.mu.Unlock()
+
+	if replaced != nil {
+		_ = replaced.Close(context.Background())
+	}
 
 	go m.pumpEvents(threadID, ms)
 	return handle, true, nil
@@ -227,6 +275,7 @@ func (m *SessionManager) DetachThread(ctx context.Context, threadID domain.Threa
 	var toClose provider.SessionHandle
 
 	m.mu.Lock()
+	m.detachedGen[threadID]++
 	if ms := m.byThread[threadID]; ms != nil {
 		delete(m.byThread, threadID)
 		delete(ms.refThreads, threadID)
@@ -263,6 +312,7 @@ func (m *SessionManager) DetachSession(ctx context.Context, sessionID domain.Pro
 func (m *SessionManager) CloseAll(ctx context.Context) {
 	m.mu.Lock()
 	m.closed = true
+	m.shuttingDown = true
 	handles := make([]provider.SessionHandle, 0, len(m.bySession))
 	for _, ms := range m.bySession {
 		if ms != nil && !ms.closed {
@@ -277,5 +327,18 @@ func (m *SessionManager) CloseAll(ctx context.Context) {
 	for _, h := range handles {
 		_ = h.Close(ctx)
 	}
-	m.pumpWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		m.pumpWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }

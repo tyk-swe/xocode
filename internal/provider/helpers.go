@@ -64,6 +64,84 @@ func MergeEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
+func EnsureBaseEnv(env []string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	overrides := make(map[string]string, len(env))
+	for _, entry := range env {
+		if key, val, ok := strings.Cut(entry, "="); ok {
+			overrides[key] = val
+		}
+	}
+	return MergeEnv(os.Environ(), overrides)
+}
+
+func WithLocalNoProxy(env []string) []string {
+	base := EnsureBaseEnv(env)
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	hasProxy := false
+	for _, entry := range base {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(val) == "" {
+			continue
+		}
+		if strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "ALL_PROXY") {
+			hasProxy = true
+			break
+		}
+	}
+	if !hasProxy {
+		return base
+	}
+	overrides := map[string]string{
+		"NO_PROXY": appendLoopbackNoProxy(envValue(base, "NO_PROXY")),
+	}
+	if existing, found := lookupEnvValue(base, "no_proxy"); found {
+		overrides["no_proxy"] = appendLoopbackNoProxy(existing)
+	}
+	return MergeEnv(base, overrides)
+}
+
+func lookupEnvValue(env []string, key string) (string, bool) {
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func envValue(env []string, key string) string {
+	v, _ := lookupEnvValue(env, key)
+	return v
+}
+
+func appendLoopbackNoProxy(current string) string {
+	parts := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	for _, raw := range strings.Split(current, ",") {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		lower := strings.ToLower(item)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		parts = append(parts, item)
+	}
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		if _, ok := seen[host]; !ok {
+			parts = append(parts, host)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
 func ReadBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	var out []byte
 	for {
@@ -86,23 +164,46 @@ func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []
 	probeCtx, cancel := WithDefaultTimeout(ctx, probeDefaultTimeout)
 	defer cancel()
 
+	effectiveEnv := EnsureBaseEnv(env)
+	run := func(args []string) (string, error) {
+		cmd := exec.CommandContext(probeCtx, bin, args...)
+		if len(effectiveEnv) > 0 {
+			cmd.Env = effectiveEnv
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("%s --version failed: %w (%s)", bin, err, strings.TrimSpace(string(out)))
+		}
+		version := strings.TrimSpace(string(out))
+		if idx := strings.IndexByte(version, '\n'); idx >= 0 {
+			version = strings.TrimSpace(version[:idx])
+		}
+		return version, nil
+	}
+
+	if len(extraArgs) == 0 {
+		return run([]string{"--version"})
+	}
 	args := make([]string, 0, len(extraArgs)+1)
 	args = append(args, extraArgs...)
 	args = append(args, "--version")
+	version, err := run(args)
+	if err == nil || isTestHarnessArgs(extraArgs) {
+		return version, err
+	}
+	if fallback, fallbackErr := run([]string{"--version"}); fallbackErr == nil {
+		return fallback, nil
+	}
+	return "", err
+}
 
-	cmd := exec.CommandContext(probeCtx, bin, args...)
-	if len(env) > 0 {
-		cmd.Env = env
+func isTestHarnessArgs(args []string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-test.") {
+			return true
+		}
 	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%s --version failed: %w (%s)", bin, err, strings.TrimSpace(string(out)))
-	}
-	version := strings.TrimSpace(string(out))
-	if idx := strings.IndexByte(version, '\n'); idx >= 0 {
-		version = strings.TrimSpace(version[:idx])
-	}
-	return version, nil
+	return false
 }
 
 type ProbeCLISpec struct {

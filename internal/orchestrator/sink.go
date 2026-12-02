@@ -24,11 +24,14 @@ type Subscription struct {
 	id        uint64
 	threadID  domain.ThreadID
 	ch        chan LiveEvent
+	dropped   atomic.Uint64
 	sink      *EventSink
 	closeOnce sync.Once
 }
 
 func (s *Subscription) Events() <-chan LiveEvent { return s.ch }
+
+func (s *Subscription) Dropped() uint64 { return s.dropped.Load() }
 
 func (s *Subscription) Close() {
 	s.closeOnce.Do(func() { s.sink.unsubscribe(s.id, s.threadID) })
@@ -55,8 +58,8 @@ type EventSink struct {
 	subMu     sync.RWMutex
 	closed    bool
 	nextSubID atomic.Uint64
-	byThread  map[domain.ThreadID]map[uint64]chan LiveEvent
-	global    map[uint64]chan LiveEvent
+	byThread  map[domain.ThreadID]map[uint64]*Subscription
+	global    map[uint64]*Subscription
 
 	wakeMu sync.RWMutex
 	onWake func()
@@ -65,8 +68,8 @@ type EventSink struct {
 func NewEventSink(st *store.Store) *EventSink {
 	return &EventSink{
 		store:    st,
-		byThread: make(map[domain.ThreadID]map[uint64]chan LiveEvent),
-		global:   make(map[uint64]chan LiveEvent),
+		byThread: make(map[domain.ThreadID]map[uint64]*Subscription),
+		global:   make(map[uint64]*Subscription),
 	}
 }
 
@@ -83,23 +86,24 @@ func (s *EventSink) SubscribeAll() *Subscription { return s.subscribe("") }
 func (s *EventSink) subscribe(threadID domain.ThreadID) *Subscription {
 	id := s.nextSubID.Add(1)
 	ch := make(chan LiveEvent, defaultSubscriberBuffer)
+	sub := &Subscription{id: id, threadID: threadID, ch: ch, sink: s}
 
 	s.subMu.Lock()
 	if s.closed {
 		close(ch)
 	} else if threadID == "" {
-		s.global[id] = ch
+		s.global[id] = sub
 	} else {
 		m := s.byThread[threadID]
 		if m == nil {
-			m = make(map[uint64]chan LiveEvent)
+			m = make(map[uint64]*Subscription)
 			s.byThread[threadID] = m
 		}
-		m[id] = ch
+		m[id] = sub
 	}
 	s.subMu.Unlock()
 
-	return &Subscription{id: id, threadID: threadID, ch: ch, sink: s}
+	return sub
 }
 
 func (s *EventSink) unsubscribe(id uint64, threadID domain.ThreadID) {
@@ -110,9 +114,9 @@ func (s *EventSink) unsubscribe(id uint64, threadID domain.ThreadID) {
 	if threadID != "" {
 		subs = s.byThread[threadID]
 	}
-	if ch, ok := subs[id]; ok {
+	if sub, ok := subs[id]; ok {
 		delete(subs, id)
-		close(ch)
+		close(sub.ch)
 	}
 	if threadID != "" && len(subs) == 0 {
 		delete(s.byThread, threadID)
@@ -126,13 +130,13 @@ func (s *EventSink) Close() {
 		return
 	}
 	s.closed = true
-	for _, ch := range s.global {
-		close(ch)
+	for _, sub := range s.global {
+		close(sub.ch)
 	}
 	clear(s.global)
 	for _, m := range s.byThread {
-		for _, ch := range m {
-			close(ch)
+		for _, sub := range m {
+			close(sub.ch)
 		}
 	}
 	clear(s.byThread)
@@ -243,26 +247,28 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 	}
 
 	for _, se := range stored {
-		var projPtr *domain.ThreadProjection
-		if p, ok := projByThread[se.Event.ThreadID]; ok {
-			projPtr = &p
-		}
+		proj, hasProj := projByThread[se.Event.ThreadID]
 		live := LiveEvent{
-			Sequence:   se.Sequence,
-			ThreadID:   se.Event.ThreadID,
-			Event:      se,
-			Projection: projPtr,
+			Sequence: se.Sequence,
+			ThreadID: se.Event.ThreadID,
+			Event:    se,
 		}
-		sendLive(s.byThread[se.Event.ThreadID], live)
-		sendLive(s.global, live)
+		sendLive(s.byThread[se.Event.ThreadID], live, proj, hasProj)
+		sendLive(s.global, live, proj, hasProj)
 	}
 }
 
-func sendLive(subs map[uint64]chan LiveEvent, live LiveEvent) {
-	for _, ch := range subs {
+func sendLive(subs map[uint64]*Subscription, base LiveEvent, proj domain.ThreadProjection, hasProj bool) {
+	for _, sub := range subs {
+		live := base
+		if hasProj {
+			cloned := CloneProjection(proj)
+			live.Projection = &cloned
+		}
 		select {
-		case ch <- live:
+		case sub.ch <- live:
 		default:
+			sub.dropped.Add(1)
 		}
 	}
 }

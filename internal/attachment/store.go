@@ -16,7 +16,10 @@ import (
 
 var ErrRejected = errors.New("attachment rejected")
 
-const maxNameBytes = 180
+const (
+	maxNameBytes                = 180
+	MaxFileAttachmentTotalBytes = 250 << 20
+)
 
 type Store struct {
 	root string
@@ -30,17 +33,43 @@ func New(homeDir string) (Store, error) {
 	return Store{root: root}, nil
 }
 
+func (s Store) ListIDs() ([]string, error) {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list attachments in %s: %w", s.root, err)
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && domain.IsAttachmentID(entry.Name()) {
+			ids = append(ids, entry.Name())
+		}
+	}
+	return ids, nil
+}
+
 func (s Store) Import(paths []string) ([]domain.ChatAttachment, error) {
 	if len(paths) > domain.MaxAttachmentsPerMessage {
 		return nil, fmt.Errorf("%w: a message takes at most %d attachments", ErrRejected, domain.MaxAttachmentsPerMessage)
 	}
 	var imported []domain.ChatAttachment
+	var totalFileBytes int64
 	for _, path := range paths {
 		attachment, err := s.importFile(path)
 		if err == nil {
 			imported = append(imported, attachment)
-			if exceeded := domain.CheckAttachmentLimits(imported); exceeded != nil {
-				err = fmt.Errorf("%w: %w", ErrRejected, exceeded)
+			if attachment.Kind == domain.AttachmentKindFile {
+				totalFileBytes += attachment.Size
+				if totalFileBytes > MaxFileAttachmentTotalBytes {
+					err = fmt.Errorf("%w: file attachments exceed the %d MiB per-message total limit", ErrRejected, MaxFileAttachmentTotalBytes>>20)
+				}
+			}
+			if err == nil {
+				if exceeded := domain.CheckAttachmentLimits(imported); exceeded != nil {
+					err = fmt.Errorf("%w: %w", ErrRejected, exceeded)
+				}
 			}
 		}
 		if err != nil {
@@ -63,18 +92,27 @@ func (s Store) Remove(ids ...string) error {
 }
 
 func (s Store) importFile(source string) (domain.ChatAttachment, error) {
-	info, err := os.Stat(source)
+	preInfo, err := os.Stat(source)
+	if err != nil {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %s is not a regular file", ErrRejected, source)
+	}
+
+	file, err := os.Open(source)
+	if err != nil {
+		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
 	if err != nil {
 		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
 	}
 	if !info.Mode().IsRegular() {
 		return domain.ChatAttachment{}, fmt.Errorf("%w: %s is not a regular file", ErrRejected, source)
 	}
-	file, err := os.Open(source)
-	if err != nil {
-		return domain.ChatAttachment{}, fmt.Errorf("%w: %w", ErrRejected, err)
-	}
-	defer func() { _ = file.Close() }()
 
 	head, err := io.ReadAll(io.LimitReader(file, 512))
 	if err != nil {

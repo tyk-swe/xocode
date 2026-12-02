@@ -171,6 +171,7 @@ type ThreadForkCommand struct {
 	SourcePoint    ThreadForkSourcePoint `json:"sourcePoint"`
 	Title          string                `json:"title,omitempty"`
 	ModelSelection *ModelSelection       `json:"modelSelection,omitempty"`
+	Workspace      *WorkspaceStrategy    `json:"workspace,omitempty"`
 	CreatedBy      Actor                 `json:"createdBy"`
 	CreationSource CreationSource        `json:"creationSource"`
 }

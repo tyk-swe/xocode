@@ -101,10 +101,10 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		if len(otherPaths) == 0 {
 			continue
 		}
-		if other.IsSideChat && !other.Active && !other.HasWorkspaceMutations && sameWorktreePath(targetWorktree, other.WorktreePath) {
+		if other.IsSideChat && !other.Active && !other.HasWorkspaceMutations && sameWorkspace(targetDir, targetWorktree, other) {
 			continue
 		}
-		if other.Completed && !other.Active && isDescendantSubagent(req.Target.ThreadID, other, byID) && sameWorktreePath(targetWorktree, other.WorktreePath) {
+		if other.Completed && !other.Active && isDescendantSubagent(req.Target.ThreadID, other, byID) && sameWorkspace(targetDir, targetWorktree, other) {
 			continue
 		}
 		if anyPathOverlaps(restoredDirs, otherPaths) {
@@ -178,6 +178,17 @@ func canonicalizePaths(raws []string) []string {
 		out = append(out, canon)
 	}
 	return out
+}
+
+func sameWorkspace(canonicalTargetDir, canonicalTargetWorktree string, other ThreadWorkspace) bool {
+	if canonicalTargetWorktree != "" {
+		return sameWorktreePath(canonicalTargetWorktree, other.WorktreePath)
+	}
+	if strings.TrimSpace(other.WorktreePath) != "" || strings.TrimSpace(other.WorkspaceDir) == "" {
+		return false
+	}
+	otherCanon, err := CanonicalizePath(other.WorkspaceDir)
+	return err == nil && canonicalTargetDir == otherCanon
 }
 
 func sameWorktreePath(canonicalTargetWorktree, otherWorktreeRaw string) bool {

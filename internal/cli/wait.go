@@ -13,6 +13,12 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+type waitOutputOptions struct {
+	quiet       bool
+	outputOnly  bool
+	initialSeen map[domain.TurnItemID]domain.TurnItemStatus
+}
+
 func (s *rootState) drainWatching(
 	ctx context.Context,
 	a *app.App,
@@ -30,8 +36,10 @@ func (s *rootState) awaitMessage(
 	out io.Writer,
 	threadID domain.ThreadID,
 	messageID domain.MessageID,
+	opts waitOutputOptions,
 ) (domain.Run, domain.ThreadProjection, error) {
-	stopWatching := s.watchRequests(ctx, a, out, threadAndSubagents(threadID))
+	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
+	stopWatching := s.watchActivity(ctx, a, out, threadAndSubagents(threadID), threadID, opts.initialSeen, showProgress)
 	defer stopWatching()
 	return a.WaitForSentMessage(ctx, threadID, messageID)
 }
@@ -41,9 +49,10 @@ func (s *rootState) finishAwaitedMessage(
 	a *app.App,
 	threadID domain.ThreadID,
 	messageID domain.MessageID,
+	opts waitOutputOptions,
 	jsonPayload func(domain.Run, domain.ThreadProjection) map[string]any,
 ) error {
-	run, proj, waitErr := s.awaitMessage(cmd.Context(), a, cmd.ErrOrStderr(), threadID, messageID)
+	run, proj, waitErr := s.awaitMessage(cmd.Context(), a, cmd.ErrOrStderr(), threadID, messageID, opts)
 	if run.ID == "" {
 		return waitErr
 	}
@@ -55,6 +64,10 @@ func (s *rootState) finishAwaitedMessage(
 			payload["error"] = outcome.Error()
 		}
 		return cmp.Or(s.writeJSON(cmd, payload), outcome)
+	}
+	if opts.outputOnly || opts.quiet {
+		printAssistantRepliesOnly(cmd.OutOrStdout(), proj, runs)
+		return outcome
 	}
 	printRunResults(cmd.OutOrStdout(), proj, runs)
 	return outcome
@@ -91,6 +104,21 @@ func (s *rootState) firstFailure(proj domain.ThreadProjection, runs []domain.Run
 		}
 	}
 	return nil
+}
+
+func printAssistantRepliesOnly(out io.Writer, proj domain.ThreadProjection, runs []domain.Run) {
+	printed := false
+	for _, run := range runs {
+		reply := latestAssistantMessage(proj, &run.ID)
+		if reply == "" {
+			continue
+		}
+		if printed {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, reply)
+		printed = true
+	}
 }
 
 func printRunResults(out io.Writer, proj domain.ThreadProjection, runs []domain.Run) {

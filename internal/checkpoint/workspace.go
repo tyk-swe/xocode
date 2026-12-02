@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,10 +39,11 @@ type GitCommitSummary struct {
 }
 
 func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatus, error) {
-	_, repoRoot, isWorktree, err := resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
+	dirs, err := resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
 	if err != nil {
 		return WorkspaceGitStatus{}, err
 	}
+	repoRoot := dirs.repoRoot
 
 	porcelain, err := inspectPorcelainV2(ctx, repoRoot, defaultCommandTimeout)
 	if err != nil {
@@ -61,11 +63,11 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 		Upstream:     porcelain.upstream,
 		Ahead:        porcelain.ahead,
 		Behind:       porcelain.behind,
-		IsWorktree:   isWorktree,
+		IsWorktree:   dirs.isWorktree,
 	}
 
 	if porcelain.dirty {
-		diffRes, err := uncommittedDiffForRoot(ctx, repoRoot, porcelain.headOID, porcelain.headOID != "", resolveDiffConfig([]DiffOption{WithStatOnly(true)}))
+		diffRes, err := uncommittedDiffForRoot(ctx, repoRoot, dirs.commonDir, porcelain.headOID, porcelain.headOID != "", resolveDiffConfig([]DiffOption{WithStatOnly(true)}))
 		if err != nil {
 			return WorkspaceGitStatus{}, err
 		}
@@ -128,21 +130,22 @@ func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Durat
 }
 
 func UncommittedDiff(ctx context.Context, workdir string, opts ...DiffOption) (DiffResult, error) {
-	repoRoot, err := RepoRoot(ctx, workdir)
+	dirs, err := resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	headOID, headExists, err := resolveHeadCommit(ctx, repoRoot, defaultCommandTimeout)
+	headOID, headExists, err := resolveHeadCommit(ctx, dirs.repoRoot, defaultCommandTimeout)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	return uncommittedDiffForRoot(ctx, repoRoot, headOID, headExists, resolveDiffConfig(opts))
+	return uncommittedDiffForRoot(ctx, dirs.repoRoot, dirs.commonDir, headOID, headExists, resolveDiffConfig(opts))
 }
 
-func uncommittedDiffForRoot(ctx context.Context, repoRoot, headOID string, headExists bool, cfg diffConfig) (DiffResult, error) {
+func uncommittedDiffForRoot(ctx context.Context, repoRoot, commonDir, headOID string, headExists bool, cfg diffConfig) (DiffResult, error) {
 	indexEnv, cleanup, err := stageWorkspaceToTempIndex(
 		ctx, repoRoot, "uncommitted-diff", "xocode-diff-index-*",
-		headOID, headExists, cfg.excludePaths, []string{"--no-optional-locks"}, nil, defaultCommandTimeout,
+		headOID, headExists, cfg.excludePaths, []string{"--no-optional-locks"}, nil,
+		filepath.Join(commonDir, "objects"), defaultCommandTimeout,
 	)
 	if err != nil {
 		return DiffResult{}, err

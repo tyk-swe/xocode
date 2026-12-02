@@ -43,7 +43,7 @@ func (w *EffectWorker) forkNativeThread(
 ) (forkOutcome, error) {
 	capabilities := target.adapter.Capabilities()
 	portable := forkOutcome{
-		fallback: handoff.BuildHandoffThroughRun(&source, forkRunID, handoff.EffectiveBudget(w.engine.maxHandoffChars, capabilities)),
+		fallback: handoff.BuildHandoffAt(&source, forkRunID, handoff.EffectiveBudget(w.engine.maxHandoffChars, capabilities), w.engine.now()),
 	}
 
 	sourceThread := activeProviderThread(&source, target.adapter.InstanceID())

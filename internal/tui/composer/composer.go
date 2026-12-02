@@ -3,6 +3,7 @@ package composer
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -23,6 +24,7 @@ type Model struct {
 	input     textarea.Model
 	root      string
 	files     []string
+	scannedAt time.Time
 	popup     popup
 	dismissed string
 	pastes    []paste
@@ -78,6 +80,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 		m.files = scanned.files
+		m.scannedAt = time.Now()
 		return m.sync(), nil
 	}
 	switch msg := msg.(type) {
@@ -98,7 +101,13 @@ func (m Model) edit(msg tea.Msg) (Model, tea.Cmd) {
 	if m.input.Value() != before {
 		m.recall = -1
 	}
-	return m.sync(), cmd
+	m = m.sync()
+	if keyMsg, ok := msg.(tea.KeyPressMsg); ok && keyMsg.Text == "@" {
+		var refresh tea.Cmd
+		m, refresh = m.RefreshFiles()
+		return m, tea.Batch(cmd, refresh)
+	}
+	return m, cmd
 }
 
 func (m Model) Value() string {
@@ -151,6 +160,14 @@ func (m Model) SeedHistory(prompts []string) Model {
 func (m Model) Recall(delta int) (Model, bool) {
 	if len(m.history) == 0 || m.Completing() || !m.Empty() && m.recall < 0 {
 		return m, false
+	}
+	if m.recall >= 0 && m.input.LineCount() > 1 {
+		if delta < 0 && m.input.Line() > 0 {
+			return m, false
+		}
+		if delta > 0 && m.input.Line() < m.input.LineCount()-1 {
+			return m, false
+		}
 	}
 	if m.recall < 0 && delta >= 0 {
 		return m, false

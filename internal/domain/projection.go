@@ -248,8 +248,14 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 
 	var latestRun *Run
 	var latestFinishedRun *Run
+	hiddenRuns := make(map[RunID]struct{})
+	runOrdinalByID := make(map[RunID]int, len(p.Runs))
 	for i := range p.Runs {
 		r := &p.Runs[i]
+		runOrdinalByID[r.ID] = r.Ordinal
+		if r.Status == RunStatusRolledBack || (r.Status == RunStatusCancelled && r.StartedAt == nil) {
+			hiddenRuns[r.ID] = struct{}{}
+		}
 		if latestRun == nil || r.Ordinal > latestRun.Ordinal {
 			latestRun = r
 		}
@@ -303,6 +309,11 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 
 	for i := len(p.Messages) - 1; i >= 0; i-- {
 		m := p.Messages[i]
+		if m.RunID != nil {
+			if _, hidden := hiddenRuns[*m.RunID]; hidden {
+				continue
+			}
+		}
 		if m.Role == MessageRoleUser || m.Role == MessageRoleAssistant {
 			shell.LatestVisibleMessage = &LatestVisibleMessageSummary{
 				ID:        m.ID,
@@ -314,16 +325,33 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 	}
 
+	clearedByCompletion := latestFinishedRun != nil && latestFinishedRun.Status == RunStatusCompleted
 	for i := len(p.TurnItems) - 1; i >= 0; i-- {
 		item := p.TurnItems[i]
-		if item.Type == TurnItemError && item.Failure != nil {
-			shell.LastError = item.Failure.Message
-			shell.LastErrorClass = item.Failure.Class
-			break
+		if item.Type != TurnItemError || item.Failure == nil {
+			continue
 		}
+		if item.RunID != nil {
+			if _, hidden := hiddenRuns[*item.RunID]; hidden {
+				continue
+			}
+			if clearedByCompletion && runOrdinalByID[*item.RunID] <= latestFinishedRun.Ordinal {
+				continue
+			}
+		} else if clearedByCompletion && !item.UpdatedAt.After(runFinishedAt(latestFinishedRun, p.UpdatedAt)) {
+			continue
+		}
+		shell.LastError = item.Failure.Message
+		shell.LastErrorClass = item.Failure.Class
+		break
 	}
 
 	shell.HasActionablePlan = slices.ContainsFunc(p.Plans, func(plan PlanArtifact) bool {
+		if plan.RunID != nil {
+			if _, hidden := hiddenRuns[*plan.RunID]; hidden {
+				return false
+			}
+		}
 		return plan.Kind == PlanKindProposedPlan && (plan.Status == PlanStatusDraft || plan.Status == PlanStatusActive)
 	})
 

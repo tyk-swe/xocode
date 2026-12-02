@@ -36,6 +36,9 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
 		return MergeBackResult{}, err
 	} else if found {
+		if err := validateReceiptMatch(existing, domain.CmdThreadMergeBack, string(parentID)); err != nil {
+			return MergeBackResult{}, err
+		}
 		targetID := domain.ThreadID(existing.AggregateID)
 		proj, _, err := e.store.Projections().Get(ctx, targetID)
 		return MergeBackResult{Receipt: existing, TargetThreadID: targetID, Projection: proj}, err
@@ -73,9 +76,8 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 	if err != nil {
 		return MergeBackResult{}, err
 	}
-	history := handoff.BuildMergeBack(&fork, source.ID, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
-
 	now := e.now()
+	history := handoff.BuildMergeBackAt(&fork, source.ID, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()), now)
 	change := &threadChange{proj: &target, now: now}
 	for _, transfer := range pending {
 		if err := supersedeTransfer(change, transfer); err != nil {

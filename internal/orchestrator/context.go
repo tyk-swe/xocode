@@ -165,7 +165,7 @@ func (e *Engine) appendHistory(change *threadChange, instanceID domain.ProviderI
 	if err != nil {
 		return err
 	}
-	summary := handoff.BuildHandoff(&history, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+	summary := handoff.BuildHandoffAt(&history, nil, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()), change.now)
 	if len(summary.History.Messages) == 0 {
 		return nil
 	}

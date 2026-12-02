@@ -89,7 +89,7 @@ func WithSharedRead() Option {
 	return func(c *openConfig) { c.sharedRead = true }
 }
 
-const providerModelDiscoveryTimeout = 6 * time.Second
+const providerModelDiscoveryTimeout = 8 * time.Second
 
 type App struct {
 	cfg         config.Config
@@ -253,7 +253,9 @@ func (a *App) Close(ctx context.Context) error {
 			errs = append(errs, a.inbox.close(ctx, a.store))
 		}
 		if a.tools != nil {
-			errs = append(errs, a.tools.Close())
+			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)
+			errs = append(errs, a.tools.Shutdown(toolsCtx))
+			toolsCancel()
 		}
 		if a.engine != nil {
 			errs = append(errs, a.engine.Close(ctx))
@@ -445,10 +447,35 @@ func (a *App) DiscoverProviderModelsFor(ctx context.Context, id domain.ProviderI
 	return cloneProbeResult(res), source, nil
 }
 
+func (a *App) CachedProviderModels(ctx context.Context) []provider.ProbeResult {
+	adapters := a.registry.List()
+	a.probeCacheMu.RLock()
+	cached := make([]provider.ProbeResult, 0, len(adapters))
+	allCached := true
+	for _, adapter := range adapters {
+		res, ok := a.probeCache[adapter.InstanceID()]
+		if !ok {
+			allCached = false
+			break
+		}
+		cached = append(cached, cloneProbeResult(res))
+	}
+	a.probeCacheMu.RUnlock()
+	if allCached {
+		return cached
+	}
+	discovered := a.DiscoverAllProviderModels(ctx)
+	out := make([]provider.ProbeResult, len(discovered))
+	for i, entry := range discovered {
+		out[i] = entry.Probe
+	}
+	return out
+}
+
 func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.ProviderAdapter) (provider.ProbeResult, string) {
 	res := adapter.Probe(ctx)
 	pcfg, configured := a.cfg.Providers[adapter.InstanceID()]
-	if configured && !pcfg.IsEnabled() {
+	if (configured && !pcfg.IsEnabled()) || !res.Available {
 		return res, "fallback"
 	}
 	disc, ok := adapter.(provider.ModelDiscoverer)
@@ -508,7 +535,7 @@ func (a *App) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (dom
 }
 
 func (a *App) CancelQueuedRun(ctx context.Context, input CancelQueuedRunInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.CancelQueuedRun(ctx, domain.QueuedRunCancelCommand{
+	_, err := a.Submit(ctx, domain.QueuedRunCancelCommand{
 		BaseCommand: newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunCancel),
 		RunID:       input.RunID,
 	})
@@ -516,7 +543,7 @@ func (a *App) CancelQueuedRun(ctx context.Context, input CancelQueuedRunInput) (
 }
 
 func (a *App) EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
+	_, err := a.Submit(ctx, domain.QueuedRunEditCommand{
 		BaseCommand:    newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunEdit),
 		RunID:          input.RunID,
 		Text:           input.Text,
@@ -527,7 +554,7 @@ func (a *App) EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (doma
 }
 
 func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRunToSteerInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+	_, err := a.Submit(ctx, domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunPromoteToSteer),
 		QueuedRunID: input.QueuedRunID,
 		TargetRunID: input.TargetRunID,
@@ -536,23 +563,23 @@ func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRu
 }
 
 func (a *App) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	_, err := a.engine.ResumeQueue(ctx, domain.QueueResumeCommand{
-		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+	_, err := a.Submit(ctx, domain.QueueResumeCommand{
+		BaseCommand: newBaseCommand("", threadID, domain.CmdQueueResume),
 	})
 	return a.loadAfter(ctx, threadID, err)
 }
 
 func (a *App) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	_, err := a.engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{
-		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+	_, err := a.Submit(ctx, domain.QueuedRunStartCommand{
+		BaseCommand: newBaseCommand("", threadID, domain.CmdQueuedRunStart),
 		RunID:       runID,
 	})
 	return a.loadAfter(ctx, threadID, err)
 }
 
 func (a *App) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
-	_, err := a.engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{
-		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+	_, err := a.Submit(ctx, domain.QueuedRunReorderCommand{
+		BaseCommand: newBaseCommand("", threadID, domain.CmdQueuedRunReorder),
 		RunID:       runID,
 		BeforeRunID: before,
 	})
@@ -754,6 +781,10 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 		if !p.IsEnabled() {
 			continue
 		}
+		var env []string
+		if len(p.Env) > 0 {
+			env = provider.MergeEnv(nil, p.Env)
+		}
 		var adapter provider.ProviderAdapter
 		switch p.Driver {
 		case domain.DriverClaude:
@@ -762,7 +793,7 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 				DisplayName:  p.DisplayName,
 				Binary:       p.Command,
 				ExtraArgs:    slices.Clone(p.Args),
-				Env:          envMapToSlice(p.Env),
+				Env:          env,
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
@@ -772,7 +803,7 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 				DisplayName:  p.DisplayName,
 				Binary:       p.Command,
 				ExtraArgs:    slices.Clone(p.Args),
-				Env:          envMapToSlice(p.Env),
+				Env:          env,
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
@@ -792,17 +823,6 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 		}
 	}
 	return reg, nil
-}
-
-func envMapToSlice(m map[string]string) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for _, k := range slices.Sorted(maps.Keys(m)) {
-		out = append(out, k+"="+m[k])
-	}
-	return out
 }
 
 func canonicalizeWorkspacePath(ctx context.Context, raw string) (string, error) {

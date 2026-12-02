@@ -244,7 +244,7 @@ func validateStep(idx int, step StepSpec, seenIDs map[string]int) error {
 			return fmt.Errorf("step %q invalid timeout %q", step.ID, step.Timeout)
 		}
 	}
-	if err := validateTemplateSyntax(step.ID+".when", step.When); err != nil {
+	if err := validateWhenSyntax(step.ID+".when", step.When); err != nil {
 		return err
 	}
 
@@ -389,16 +389,28 @@ func coerceInputValue(name string, t InputType, val any) (any, error) {
 		case int:
 			return v, nil
 		case int64:
+			if v > math.MaxInt || v < math.MinInt {
+				return nil, fmt.Errorf("input %q value %d overflows int", name, v)
+			}
 			return int(v), nil
 		case int32:
 			return int(v), nil
 		case uint:
+			if v > uint(math.MaxInt) {
+				return nil, fmt.Errorf("input %q value %d overflows int", name, v)
+			}
 			return int(v), nil
 		case uint64:
+			if v > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("input %q value %d overflows int", name, v)
+			}
 			return int(v), nil
 		case float64:
 			if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
 				return nil, fmt.Errorf("input %q expects int, got non-integer number %v", name, v)
+			}
+			if v < float64(math.MinInt) || v >= float64(uint64(math.MaxInt)+1) {
+				return nil, fmt.Errorf("input %q value %v overflows int", name, v)
 			}
 			return int(v), nil
 		case json.Number:
@@ -632,21 +644,110 @@ func RenderTemplate(field, tmplText string, ctx TemplateContext) (string, error)
 	return buf.String(), nil
 }
 
+func validateWhenSyntax(field, expr string) error {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return nil
+	}
+	lhs, op, rhs, err := splitWhenExpression(expr)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if op != "" {
+		return validateTemplates(field+".lhs", unquoteToken(lhs), field+".rhs", unquoteToken(rhs))
+	}
+	return validateTemplateSyntax(field, expr)
+}
+
+func splitWhenExpression(expr string) (lhs, op, rhs string, err error) {
+	inAction := false
+	var quote byte
+	escaped := false
+	opIdx := -1
+
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if inAction {
+			if c == '"' || c == '\'' || c == '`' {
+				quote = c
+				continue
+			}
+			if c == '}' && i+1 < len(expr) && expr[i+1] == '}' {
+				inAction = false
+				i++
+			}
+			continue
+		}
+		if c == '{' && i+1 < len(expr) && expr[i+1] == '{' {
+			inAction = true
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if i+1 < len(expr) {
+			two := expr[i : i+2]
+			switch two {
+			case "&&", "||":
+				return "", "", "", fmt.Errorf("unsupported operator %q in when expression; use Go template and/or functions", two)
+			case "==", "!=":
+				if opIdx >= 0 {
+					return "", "", "", errors.New("when expression supports at most one comparison operator")
+				}
+				opIdx = i
+				op = two
+				i++
+			}
+		}
+	}
+	if opIdx < 0 {
+		return expr, "", "", nil
+	}
+	return strings.TrimSpace(expr[:opIdx]), op, strings.TrimSpace(expr[opIdx+2:]), nil
+}
+
 func EvalWhen(expr string, ctx TemplateContext) (bool, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return true, nil
 	}
-	rendered, err := RenderTemplate("when", expr, ctx)
+	lhs, op, rhs, err := splitWhenExpression(expr)
 	if err != nil {
 		return false, err
 	}
-	rendered = strings.TrimSpace(rendered)
-	if lhs, rhs, ok := strings.Cut(rendered, "=="); ok {
-		return unquoteToken(lhs) == unquoteToken(rhs), nil
+	if op != "" {
+		left, err := RenderTemplate("when.lhs", unquoteToken(lhs), ctx)
+		if err != nil {
+			return false, err
+		}
+		right, err := RenderTemplate("when.rhs", unquoteToken(rhs), ctx)
+		if err != nil {
+			return false, err
+		}
+		if op == "==" {
+			return strings.TrimSpace(left) == strings.TrimSpace(right), nil
+		}
+		return strings.TrimSpace(left) != strings.TrimSpace(right), nil
 	}
-	if lhs, rhs, ok := strings.Cut(rendered, "!="); ok {
-		return unquoteToken(lhs) != unquoteToken(rhs), nil
+	rendered, err := RenderTemplate("when", expr, ctx)
+	if err != nil {
+		return false, err
 	}
 	return isTruthy(rendered), nil
 }

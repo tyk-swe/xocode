@@ -95,6 +95,9 @@ func TestEffectClassificationDisjoint(t *testing.T) {
 			t.Fatalf("effect %s cannot be both replay-safe and process-bound", eff)
 		}
 	}
+	if !IsProcessBoundEffect(EffectProviderThreadRollback) || IsReplaySafeEffect(EffectProviderThreadRollback) {
+		t.Fatal("EffectProviderThreadRollback must be process-bound and never blindly replayed")
+	}
 }
 
 func TestBuildThreadShellAndProjectionRoundTrip(t *testing.T) {
@@ -321,5 +324,71 @@ func TestBuildThreadShellCountsSubagents(t *testing.T) {
 	}
 	if !proj.AwaitsDelegatedWork() {
 		t.Fatal("expected AwaitsDelegatedWork to report true when subagents are running")
+	}
+}
+
+func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
+	now := time.Now().UTC()
+	tid := NewThreadID()
+	run1 := NewRunID()
+	run2 := NewRunID()
+	run3 := NewRunID()
+	done1 := now.Add(time.Second)
+	fail2 := now.Add(2 * time.Second)
+	done3 := now.Add(3 * time.Second)
+
+	proj := ThreadProjection{
+		Thread: AppThread{
+			ID:              tid,
+			InteractionMode: InteractionModePlan,
+			Lineage:         ThreadLineage{RootThreadID: tid},
+		},
+		Runs: []Run{
+			{ID: run1, ThreadID: tid, Ordinal: 1, Status: RunStatusCompleted, RequestedAt: now, CompletedAt: &done1},
+			{ID: run2, ThreadID: tid, Ordinal: 2, Status: RunStatusRolledBack, RequestedAt: fail2, CompletedAt: &fail2},
+		},
+		Messages: []ConversationMessage{
+			{ID: NewMessageID(), ThreadID: tid, RunID: &run1, Role: MessageRoleAssistant, Text: "kept answer", UpdatedAt: done1},
+			{ID: NewMessageID(), ThreadID: tid, RunID: &run2, Role: MessageRoleAssistant, Text: "rolled back answer", UpdatedAt: fail2},
+		},
+		Plans: []PlanArtifact{
+			{ID: NewPlanID(), ThreadID: tid, RunID: &run2, Kind: PlanKindProposedPlan, Status: PlanStatusActive, Markdown: "# Rolled back plan"},
+		},
+		TurnItems: []TurnItem{
+			{
+				ID:        NewTurnItemID(),
+				Type:      TurnItemError,
+				ThreadID:  tid,
+				RunID:     &run2,
+				Failure:   &ProviderFailure{Class: FailureClassProviderError, Message: "rolled back error"},
+				UpdatedAt: fail2,
+			},
+		},
+		UpdatedAt: fail2,
+	}
+
+	shell := BuildThreadShell(proj)
+	if shell.LatestVisibleMessage == nil || shell.LatestVisibleMessage.Text != "kept answer" {
+		t.Fatalf("LatestVisibleMessage = %+v, want kept answer", shell.LatestVisibleMessage)
+	}
+	if shell.LastError != "" || shell.LastErrorClass != "" {
+		t.Fatalf("expected rolled-back error excluded, got %q (%s)", shell.LastError, shell.LastErrorClass)
+	}
+	if shell.HasActionablePlan {
+		t.Fatal("expected rolled-back plan excluded from HasActionablePlan")
+	}
+
+	proj.Runs[1].Status = RunStatusFailed
+	shell = BuildThreadShell(proj)
+	if shell.LastError != "rolled back error" || shell.LastErrorClass != FailureClassProviderError {
+		t.Fatalf("expected failed run error surfaced, got %q (%s)", shell.LastError, shell.LastErrorClass)
+	}
+
+	proj.Runs = append(proj.Runs, Run{
+		ID: run3, ThreadID: tid, Ordinal: 3, Status: RunStatusCompleted, RequestedAt: done3, CompletedAt: &done3,
+	})
+	shell = BuildThreadShell(proj)
+	if shell.LastError != "" || shell.LastErrorClass != "" {
+		t.Fatalf("expected subsequent completed run to clear LastError, got %q (%s)", shell.LastError, shell.LastErrorClass)
 	}
 }

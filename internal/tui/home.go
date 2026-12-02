@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"cmp"
 	"image/color"
 	"strings"
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -75,6 +77,83 @@ func (m Model) homeFooter(width int) string {
 func (m Model) draftTitle(width int) string {
 	line := ui.Fg(m.palette.Muted).Render("New thread ") + ui.Fg(m.palette.Text).Bold(true).Render(oneLine(m.draft.Title))
 	return ui.Truncate(line, width)
+}
+
+func (m Model) homeBanner(width int) string {
+	if width <= 0 {
+		return ""
+	}
+	warning := ui.Fg(m.palette.Warning)
+	if m.activeProjectID() == "" {
+		return ui.Truncate(warning.Render("△ No project registered · /project add or ctrl+o"), width)
+	}
+	if p := m.activeProvider(); p != nil && !p.Available {
+		msg := "△ " + providerName(*p) + " unavailable · run xocode doctor or xocode provider add-acp"
+		return ui.Truncate(warning.Render(msg), width)
+	}
+	return ""
+}
+
+func (m Model) homeRecentThreads(width int) string {
+	if width <= 0 {
+		return ""
+	}
+	muted := ui.Fg(m.palette.Muted)
+	text := ui.Fg(m.palette.Text)
+	recent := m.listedThreads(false)
+	if len(recent) == 0 {
+		return ui.Truncate(keyHint(m.palette, "ctrl+o", "open")+"  "+keyHint(m.palette, "?", "help"), width)
+	}
+	if !m.composer.Empty() {
+		return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads")+"  "+keyHint(m.palette, "?", "help"), width)
+	}
+	shown := recent[:min(len(recent), 2)]
+	names := make([]string, len(shown))
+	for i, th := range shown {
+		names[i] = ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
+	}
+	line := muted.Render("Recent: ") + text.Render(strings.Join(names, " · ")) +
+		muted.Render("  ("+keymap.LeaderKey+" l · ? help)")
+	return ui.Truncate(line, width)
+}
+
+func (m Model) threadHeader(width int) string {
+	title := "Loading thread…"
+	var branch string
+	var archived, worktree bool
+	if m.activeProj != nil {
+		title = cmp.Or(m.activeProj.Thread.Title, string(m.activeProj.Thread.ID))
+		branch = m.activeProj.Thread.Branch
+		archived = m.activeProj.Thread.ArchivedAt != nil
+		worktree = strings.TrimSpace(m.activeProj.Thread.WorktreePath) != ""
+	} else if shell, ok := m.findThread(m.activeThreadID); ok {
+		title = cmp.Or(shell.Title, string(shell.ID))
+		branch = shell.Branch
+		archived = shell.ArchivedAt != nil
+		worktree = shell.IsIsolatedWorktree()
+	}
+	if m.git.status != nil && m.git.status.Branch != "" {
+		branch = m.git.status.Branch
+	}
+	left := ui.Fg(m.palette.Text).Bold(true).Render(oneLine(title))
+	if archived {
+		left += " " + ui.Fg(m.palette.Warning).Render("[archived]")
+	}
+	var rightParts []string
+	if branch != "" {
+		tag := "⎇ " + oneLine(branch)
+		if worktree {
+			tag += " (wt)"
+		}
+		rightParts = append(rightParts, tag)
+	} else if worktree {
+		rightParts = append(rightParts, "worktree")
+	}
+	right := ""
+	if len(rightParts) > 0 {
+		right = ui.Fg(m.palette.Muted).Render(strings.Join(rightParts, " · "))
+	}
+	return alignLeftRight(left, right, width)
 }
 
 func (m Model) draftLocation(width int) string {

@@ -206,6 +206,9 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if delta, ok := wheelStep(msg, diffWheelLines); ok {
+		if cols := m.diff.view.ListColumns(); cols > 0 && msg.Mouse().X < cols {
+			return m.withDiffView(m.diff.view.ScrollList(delta)), nil
+		}
 		return m.withDiffView(m.diff.view.Scroll(delta)), nil
 	}
 	if isLeftClick(msg) {

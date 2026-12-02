@@ -1,0 +1,125 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+func matchUniquePrefix[ID ~string](kind, raw string, ids []ID, notFound error) (ID, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		if notFound != nil {
+			return "", fmt.Errorf("%w: %s", notFound, raw)
+		}
+		return "", fmt.Errorf("%s not found: %s", kind, raw)
+	}
+	for _, id := range ids {
+		if string(id) == q {
+			return id, nil
+		}
+	}
+	var matches []string
+	for _, id := range ids {
+		if strings.HasPrefix(string(id), q) {
+			matches = append(matches, string(id))
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return ID(matches[0]), nil
+	case 0:
+		if notFound != nil {
+			return "", fmt.Errorf("%w: %s", notFound, q)
+		}
+		return "", fmt.Errorf("%s not found: %s", kind, q)
+	default:
+		slices.Sort(matches)
+		return "", fmt.Errorf("ambiguous %s ID prefix %q matches %d %ss: %s",
+			kind, q, len(matches), kind, strings.Join(matches, ", "))
+	}
+}
+
+func resolveThreadID(ctx context.Context, a *app.App, raw string) (domain.ThreadID, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return "", fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, raw)
+	}
+	if _, found, err := a.Engine().GetThreadProjection(ctx, domain.ThreadID(q)); err != nil {
+		return "", err
+	} else if found {
+		return domain.ThreadID(q), nil
+	}
+	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{
+		IncludeArchived:  true,
+		IncludeSubagents: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	ids := make([]domain.ThreadID, len(shells))
+	for i, s := range shells {
+		ids[i] = s.ID
+	}
+	return matchUniquePrefix("thread", q, ids, orchestrator.ErrThreadNotFound)
+}
+
+func resolveThreadProjection(ctx context.Context, a *app.App, raw string) (domain.ThreadProjection, error) {
+	tid, err := resolveThreadID(ctx, a, raw)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return loadProjection(ctx, a, tid)
+}
+
+func resolveRunID(proj domain.ThreadProjection, raw string) (domain.RunID, error) {
+	ids := make([]domain.RunID, len(proj.Runs))
+	for i, r := range proj.Runs {
+		ids[i] = r.ID
+	}
+	return matchUniquePrefix("run", raw, ids, nil)
+}
+
+func resolveRuntimeRequestID(proj domain.ThreadProjection, raw string) (domain.RuntimeRequestID, error) {
+	ids := make([]domain.RuntimeRequestID, len(proj.RuntimeRequests))
+	for i, r := range proj.RuntimeRequests {
+		ids[i] = r.ID
+	}
+	return matchUniquePrefix("runtime request", raw, ids, nil)
+}
+
+func resolveWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.WorkflowRunID, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return "", fmt.Errorf("%w: %s", workflow.ErrRunNotFound, raw)
+	}
+	if _, found, err := a.Workflows().GetRun(ctx, domain.WorkflowRunID(q)); err != nil {
+		return "", err
+	} else if found {
+		return domain.WorkflowRunID(q), nil
+	}
+	runs, err := a.Workflows().ListRuns(ctx, store.WorkflowRunFilter{})
+	if err != nil {
+		return "", err
+	}
+	ids := make([]domain.WorkflowRunID, len(runs))
+	for i, r := range runs {
+		ids[i] = r.ID
+	}
+	return matchUniquePrefix("workflow run", q, ids, workflow.ErrRunNotFound)
+}
+
+func resolveWorkflowAskID(asks []domain.WorkflowAsk, raw string) (domain.WorkflowAskID, error) {
+	ids := make([]domain.WorkflowAskID, len(asks))
+	for i, ask := range asks {
+		ids[i] = ask.ID
+	}
+	return matchUniquePrefix("workflow ask", raw, ids, workflow.ErrAskNotFound)
+}

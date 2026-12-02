@@ -224,10 +224,15 @@ func (m Model) workflowSection(width int) sidebarSection {
 func (m Model) sidebarFooter(width int) []string {
 	muted, text := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text)
 	location := truncateStart(m.location(), width)
-	cut := strings.LastIndex(location, "/") + 1
+	pathPart, branchPart, hasBranch := strings.Cut(location, ":")
+	cut := strings.LastIndex(pathPart, "/") + 1
+	rendered := muted.Render(pathPart[:cut]) + text.Render(pathPart[cut:])
+	if hasBranch {
+		rendered += muted.Render(":") + text.Render(branchPart)
+	}
 	version := ui.Fg(m.palette.Success).Render("• ") + text.Bold(true).Render("xocode")
 	return []string{
-		muted.Render(location[:cut]) + text.Render(location[cut:]),
+		rendered,
 		version + muted.Render(strings.TrimRight(" "+m.version, " ")),
 	}
 }

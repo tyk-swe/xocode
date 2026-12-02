@@ -18,7 +18,7 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 	defer e.lockThread(ev.ThreadID)()
 
 	proj, ok, err := e.store.Projections().Get(ctx, ev.ThreadID)
-	if err != nil || !ok {
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
 
@@ -485,14 +485,28 @@ func (e *Engine) ingestSessionExited(change *threadChange, ev provider.ProviderE
 	}
 	if active := e.policy.ActiveRun(change.proj); active != nil && active.Status != domain.RunStatusWaiting &&
 		(runsOnSession(change.proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
-		failure := sessionExitFailure(ev)
-		if err := e.concludeRun(change, active.ID, runOutcome{
-			status:       domain.RunStatusFailed,
-			reason:       failure.Message,
-			recoveryNote: failure.Message,
-			failure:      &failure,
-		}); err != nil {
-			return err
+		if e.sessions.isShuttingDown() {
+			reason := cmp.Or(ev.Reason, recoveryReason)
+			if err := settleRun(change, active.ID, runOutcome{
+				status:       domain.RunStatusInterrupted,
+				reason:       reason,
+				recoveryNote: reason,
+			}); err != nil {
+				return err
+			}
+			if err := holdQueue(change); err != nil {
+				return err
+			}
+		} else {
+			failure := sessionExitFailure(ev)
+			if err := e.concludeRun(change, active.ID, runOutcome{
+				status:       domain.RunStatusFailed,
+				reason:       failure.Message,
+				recoveryNote: failure.Message,
+				failure:      &failure,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	onSession := func(sub domain.Subagent) bool {

@@ -149,19 +149,19 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 }
 
 func (s *runState) cancelIfRequested(step *domain.WorkflowStep) (bool, error) {
-	cancelled, reason := s.act.isCancelled()
-	if cancelled {
-		reason = cmp.Or(reason, "cancelled")
-	} else if err := s.runCtx.Err(); err != nil {
-		cancelled, reason = true, err.Error()
+	if cancelled, reason := s.act.isCancelled(); cancelled {
+		if err := s.markRunCancelled(step, cmp.Or(reason, "cancelled")); err != nil {
+			return true, err
+		}
+		return true, ErrRunCancelled
 	}
-	if !cancelled {
-		return false, nil
+	if ctxErr := s.runCtx.Err(); ctxErr != nil {
+		if err := s.markRunInterrupted(step); err != nil {
+			return true, err
+		}
+		return true, ctxErr
 	}
-	if err := s.markRunCancelled(step, reason); err != nil {
-		return true, err
-	}
-	return true, ErrRunCancelled
+	return false, nil
 }
 
 func (s *runState) resumeWaitingAsk(spec StepSpec, idx int, existing domain.WorkflowStep) (bool, int, bool, error) {
@@ -451,6 +451,32 @@ func (s *runState) pauseOnStepFailure(step domain.WorkflowStep, stepIdx int, ste
 	s.runner.emit(EventStepFailed, s.run, &step, nil)
 	s.runner.emit(EventRunPaused, s.run, &step, nil)
 	return s.run, fmt.Errorf("%w: step %q: %v", ErrStepFailed, step.Name, stepErr)
+}
+
+func (s *runState) markRunInterrupted(step *domain.WorkflowStep) error {
+	now := s.runner.now()
+	s.run.Status = domain.WorkflowRunPaused
+	s.run.Detail = interruptedDetail + ", resume the run to continue"
+	s.run.UpdatedAt = now
+
+	err := s.runner.store.WithTx(s.persistCtx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		if step != nil {
+			finishStep(step, domain.WorkflowStepFailed, interruptedDetail, now)
+			if err := ws.UpsertStep(s.persistCtx, *step); err != nil {
+				return err
+			}
+		}
+		return ws.UpsertRun(s.persistCtx, s.run)
+	})
+	if err != nil {
+		return err
+	}
+	if step != nil {
+		s.runner.emit(EventStepFailed, s.run, step, nil)
+	}
+	s.runner.emit(EventRunPaused, s.run, step, nil)
+	return nil
 }
 
 func (s *runState) markRunCancelled(step *domain.WorkflowStep, reason string) error {

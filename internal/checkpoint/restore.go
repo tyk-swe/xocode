@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,15 +37,16 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	}
 
 	timeout := s.commandTimeout()
-	workspaceDir, repoRoot, _, err := resolveRepoDirs(ctx, repoDir, timeout)
+	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
 	if err != nil {
 		return err
 	}
+	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
 
 	unlock := s.lockRepo(repoRoot)
 	defer unlock()
 
-	commitOID, ok, err := resolveCommitRef(ctx, workspaceDir, targetRef, timeout)
+	commitOID, ok, err := resolveCommitRef(ctx, repoRoot, targetRef, timeout)
 	if err != nil {
 		return err
 	}
@@ -59,7 +61,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	defer os.RemoveAll(tmpDir)
 
 	indexPath := filepath.Join(tmpDir, "index")
-	if err := copyRestoreIndex(ctx, workspaceDir, indexPath, timeout); err != nil {
+	if err := copyRestoreIndex(ctx, repoRoot, indexPath, timeout); err != nil {
 		return err
 	}
 
@@ -68,7 +70,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	run := func(op string, args ...string) (*gitExecResult, error) {
 		return runGit(ctx, gitExecOptions{
 			op:      op,
-			dir:     workspaceDir,
+			dir:     repoRoot,
 			args:    slices.Concat(scratchIndexConfigFlags, args, scope),
 			env:     env,
 			timeout: timeout,
@@ -86,15 +88,15 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	}
 
 	for range 4 {
-		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
-			return fmt.Errorf("checkpoint restore: recreate workspace dir: %w", err)
+		if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+			return fmt.Errorf("checkpoint restore: recreate repo root: %w", err)
 		}
 		result, err := run("restore.clean", "clean", "-fd", "--")
 		if err != nil {
 			return err
 		}
 		if !hasRemovingLine(string(result.stdout)) {
-			return nil
+			break
 		}
 	}
 	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
@@ -108,16 +110,29 @@ func copyRestoreIndex(ctx context.Context, workspaceDir, dest string, timeout ti
 	if err != nil {
 		return err
 	}
-	source := filepath.Join(strings.TrimSuffix(string(result.stdout), "\n"), "index")
-	data, err := os.ReadFile(source)
+	source := filepath.Join(strings.TrimRight(string(result.stdout), "\r\n"), "index")
+	f, err := os.Open(source)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("checkpoint restore: read Git index: %w", err)
 	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("checkpoint restore: stat Git index: %w", err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return fmt.Errorf("checkpoint restore: read Git index: %w", err)
+	}
 	if err := os.WriteFile(dest, data, 0o600); err != nil {
 		return fmt.Errorf("checkpoint restore: copy Git index: %w", err)
+	}
+	if err := os.Chtimes(dest, info.ModTime(), info.ModTime()); err != nil {
+		return fmt.Errorf("checkpoint restore: preserve Git index mtime: %w", err)
 	}
 	return nil
 }

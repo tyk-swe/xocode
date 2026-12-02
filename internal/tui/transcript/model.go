@@ -194,6 +194,26 @@ func (m Model) PageDown() Model {
 	return m
 }
 
+func (m Model) HalfPageUp() Model {
+	m.viewport.HalfPageUp()
+	return m
+}
+
+func (m Model) HalfPageDown() Model {
+	m.viewport.HalfPageDown()
+	return m
+}
+
+func (m Model) LineUp(n int) Model {
+	m.viewport.ScrollUp(n)
+	return m
+}
+
+func (m Model) LineDown(n int) Model {
+	m.viewport.ScrollDown(n)
+	return m
+}
+
 func (m Model) Top() Model {
 	m.viewport.GotoTop()
 	return m

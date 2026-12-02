@@ -153,6 +153,28 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	server := s.http
+	configDir := s.configDir
+	s.http, s.url, s.configDir = nil, "", ""
+	clear(s.callers)
+	s.mu.Unlock()
+	if configDir != "" {
+		_ = os.RemoveAll(configDir)
+	}
+	if server == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := server.Shutdown(ctx); err != nil {
+		return errors.Join(err, server.Close())
+	}
+	return nil
+}
+
 func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http

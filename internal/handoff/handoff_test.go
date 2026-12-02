@@ -272,4 +272,106 @@ func TestBuildHandoffContiguousTruncationFileItemsAndDedup(t *testing.T) {
 	if truncSingle.History == nil || truncSingle.History.Coverage != "truncated" {
 		t.Fatalf("expected single truncated entry to report coverage=truncated, got %+v", truncSingle.History)
 	}
+	if len(truncSingle.History.Messages) != 1 || len(truncSingle.History.Messages[0].Text) > 250 {
+		t.Fatalf("expected single truncated history message text bounded, got %d chars", len(truncSingle.History.Messages[0].Text))
+	}
+}
+
+func TestBuildHandoffFidelityPendingMergeBackMissingThroughRunAndAttachmentCaps(t *testing.T) {
+	t.Parallel()
+	fixedNow := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tid := domain.NewThreadID()
+	run1 := domain.NewRunID()
+	run2 := domain.NewRunID()
+	pendingHandoffID := domain.NewContextHandoffID()
+
+	msg1ID := domain.NewMessageID()
+	msg2ID := domain.NewMessageID()
+	proj := &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, Title: "Fidelity"},
+		Runs: []domain.Run{
+			{ID: run1, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: fixedNow},
+			{ID: run2, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusCompleted, RequestedAt: fixedNow},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, RunID: &run1, MessageID: &msg1ID, Text: strings.Repeat("old ", 80), Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, RunID: &run2, MessageID: &msg2ID, Text: "new", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemDynamicTool, ThreadID: tid, RunID: &run2, ToolName: "delegate_task", Output: "task spawned", Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemWebSearch, ThreadID: tid, RunID: &run2, Pattern: "golang sqlite wal", WebResults: []domain.WebSearchResult{{Title: "SQLite WAL Docs"}}, Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemTodoList, ThreadID: tid, RunID: &run2, Steps: []domain.PlanStep{{ID: "1", Text: "Add tests", Status: "completed"}}, Status: domain.TurnItemStatusCompleted},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemError, ThreadID: tid, RunID: &run2, Failure: &domain.ProviderFailure{Message: "rate limited"}, Status: domain.TurnItemStatusFailed},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: msg1ID, RunID: &run1, Role: domain.MessageRoleUser, Text: "old", Attachments: []domain.ChatAttachment{{ID: "atch_old", Kind: domain.AttachmentKindFile, Name: "old.txt"}}},
+			{ID: msg2ID, RunID: &run2, Role: domain.MessageRoleUser, Text: "new", Attachments: []domain.ChatAttachment{{ID: "atch_new", Kind: domain.AttachmentKindFile, Name: "new.txt"}}},
+		},
+		ContextHandoffs: []domain.ContextHandoff{
+			{
+				ID:          pendingHandoffID,
+				ThreadID:    tid,
+				Strategy:    domain.HandoffForkDeltaSummary,
+				Status:      domain.ContextHandoffReady,
+				SummaryText: "fork work",
+				History: &domain.ContextHandoffHistory{
+					Messages: []domain.HistoricalMessage{{Role: domain.MessageRoleAssistant, Text: "pending fork result", Kind: domain.TurnItemAssistantMessage}},
+				},
+			},
+		},
+		ContextTransfers: []domain.ContextTransfer{
+			{
+				ID:             domain.NewContextTransferID(),
+				Type:           domain.ContextTransferMergeBack,
+				SourceThreadID: domain.NewThreadID(),
+				TargetThreadID: tid,
+				Status:         domain.ContextTransferResolvedPortable,
+				Resolution:     &domain.ContextTransferResolution{Strategy: string(StrategyPortableContext), ContextHandoffID: &pendingHandoffID},
+			},
+		},
+	}
+
+	full := BuildHandoffAt(proj, nil, 8000, fixedNow)
+	if !full.CreatedAt.Equal(fixedNow) || !full.UpdatedAt.Equal(fixedNow) {
+		t.Fatalf("expected injected timestamp %v, got created=%v updated=%v", fixedNow, full.CreatedAt, full.UpdatedAt)
+	}
+	for _, want := range []string{
+		"Tool `delegate_task` -> task spawned",
+		"WebSearch `golang sqlite wal` -> SQLite WAL Docs",
+		"[completed] Add tests",
+		"[Error]: rate limited",
+		"pending fork result",
+	} {
+		if !strings.Contains(full.SummaryText, want) {
+			t.Fatalf("expected %q in handoff summary:\n%s", want, full.SummaryText)
+		}
+	}
+
+	missingRun := domain.RunID("run_does_not_exist")
+	empty := BuildHandoffAt(proj, &missingRun, 8000, fixedNow)
+	if strings.Contains(empty.SummaryText, "delegate_task") {
+		t.Fatalf("missing throughRunID should not include all runs:\n%s", empty.SummaryText)
+	}
+
+	tight := BuildHandoffAt(proj, nil, 420, fixedNow)
+	for _, att := range tight.Attachments {
+		if att.ID == "atch_old" {
+			t.Fatalf("expected attachment from omitted run to be excluded, got %+v", tight.Attachments)
+		}
+	}
+
+	manyAtts := make([]domain.ChatAttachment, domain.MaxAttachmentsPerMessage+15)
+	for i := range manyAtts {
+		manyAtts[i] = domain.ChatAttachment{ID: fmt.Sprintf("atch_%03d", i), Kind: domain.AttachmentKindFile, Name: fmt.Sprintf("f%d.txt", i)}
+	}
+	projMany := &domain.ThreadProjection{
+		Thread:   domain.AppThread{ID: tid, Title: "Many"},
+		Runs:     []domain.Run{{ID: run1, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: fixedNow}},
+		Messages: []domain.ConversationMessage{{ID: domain.NewMessageID(), RunID: &run1, Role: domain.MessageRoleUser, Text: "files", Attachments: manyAtts}},
+	}
+	capped := BuildHandoffAt(projMany, nil, 8000, fixedNow)
+	if len(capped.Attachments) != domain.MaxAttachmentsPerMessage {
+		t.Fatalf("expected carriedAttachments capped at %d, got %d", domain.MaxAttachmentsPerMessage, len(capped.Attachments))
+	}
+	if capped.Attachments[len(capped.Attachments)-1].ID != manyAtts[len(manyAtts)-1].ID {
+		t.Fatalf("expected newest attachments kept when capped")
+	}
 }
