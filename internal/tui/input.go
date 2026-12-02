@@ -301,7 +301,8 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 		return m, m.setToast(toastError, "That prompt is no longer queued")
 	}
 	m.editingQueuedRunID = id
-	return m.stashAndSetComposer(queued[i].text), m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
+	m = m.stashAndSetComposer(queued[i].text)
+	return m, m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
 }
 
 func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {

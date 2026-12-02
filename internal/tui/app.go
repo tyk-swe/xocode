@@ -310,7 +310,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
-			return m.recover(msg.lost), m.setToast(toastError, msg.err.Error())
+			m = m.recover(msg.lost)
+			return m, m.setToast(toastError, msg.err.Error())
 		}
 		var cmds []tea.Cmd
 		if msg.notice != "" {

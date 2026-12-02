@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
@@ -3802,5 +3803,53 @@ func TestFreeTextQuestionShowsBackHintWhileEditing(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_free"}) {
 		t.Fatalf("second esc should dismiss free-text question, got %+v", fb.dismissedRequests)
+	}
+}
+
+func TestMutationErrorAndEditQueuedPromptPreserveToast(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.Messages = append(p.Messages, domain.ConversationMessage{
+			ID:        "msg_q1",
+			Role:      domain.MessageRoleUser,
+			Text:      "queued follow-up",
+			CreatedAt: time.Now().UTC(),
+		})
+		p.Runs = append(p.Runs, domain.Run{
+			ID:            "run_q1",
+			ThreadID:      "thr_1",
+			Status:        domain.RunStatusQueued,
+			UserMessageID: "msg_q1",
+		})
+	})
+
+	editing, cmd := m.editQueuedRun("run_q1")
+	if cmd == nil {
+		t.Fatalf("expected toast dismiss command when editing queued prompt")
+	}
+	if !strings.Contains(editing.toastText, "Editing queued prompt") {
+		t.Fatalf("expected editing queued prompt toast on returned model, got %q", editing.toastText)
+	}
+	if editing.composer.Value() != "queued follow-up" {
+		t.Fatalf("expected queued prompt loaded into composer, got %q", editing.composer.Value())
+	}
+
+	nextAny, cmd := m.Update(threadMutatedMsg{
+		err:  errors.New("rename failed"),
+		lost: restore{draft: composer.Plain("recovered draft")},
+	})
+	if cmd == nil {
+		t.Fatalf("expected toast dismiss command on thread mutation error")
+	}
+	got := nextAny.(Model)
+	if got.toastText != "rename failed" {
+		t.Fatalf("expected error toast preserved on returned model, got %q", got.toastText)
+	}
+	if got.composer.Value() != "recovered draft" {
+		t.Fatalf("expected composer text recovered, got %q", got.composer.Value())
 	}
 }
