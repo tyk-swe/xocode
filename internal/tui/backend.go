@@ -174,6 +174,8 @@ type Backend interface {
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult
 	DefaultConfig() config.Config
+	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
+	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
 
 	// Durable workflows
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)

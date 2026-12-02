@@ -170,6 +170,17 @@ CREATE INDEX idx_relay_requests_status ON relay_requests (status, owner_epoch);
 CREATE INDEX IF NOT EXISTS idx_workflow_asks_status_asked_at ON workflow_asks (status, asked_at);
 `,
 	},
+	{
+		version: 4,
+		name:    "favorite_models",
+		sql: `
+CREATE TABLE favorite_models (
+	instance_id TEXT NOT NULL,
+	model_id TEXT NOT NULL COLLATE NOCASE,
+	PRIMARY KEY (instance_id, model_id)
+);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

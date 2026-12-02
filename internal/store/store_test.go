@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -735,5 +736,40 @@ func TestRelayTransitionRejectsEmptyFromAndWorkflowAnswerAskIsConditional(t *tes
 	answered, err := s.Workflows().AnswerAsk(ctx, askID, "yes", "", now)
 	if err != nil || answered {
 		t.Fatalf("expected cancelled ask not to be answerable, answered=%v err=%v", answered, err)
+	}
+}
+
+func TestFavoriteModelsPersistAcrossReopen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	quick := domain.ModelRef{InstanceID: "claude", Model: "sc-quick"}
+	nova := domain.ModelRef{InstanceID: "codex", Model: "cx-nova"}
+	for _, ref := range []domain.ModelRef{nova, quick, quick} {
+		if err := s.Favorites().Set(ctx, ref, true); err != nil {
+			t.Fatalf("Set %+v: %v", ref, err)
+		}
+	}
+	_ = s.Close()
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	got, err := reopened.Favorites().List(ctx)
+	if err != nil || !reflect.DeepEqual(got, []domain.ModelRef{quick, nova}) {
+		t.Fatalf("favorites after reopen = %+v, %v", got, err)
+	}
+	if err := reopened.Favorites().Set(ctx, domain.ModelRef{InstanceID: "claude", Model: "SC-Quick"}, false); err != nil {
+		t.Fatalf("unset: %v", err)
+	}
+	got, err = reopened.Favorites().List(ctx)
+	if err != nil || !reflect.DeepEqual(got, []domain.ModelRef{nova}) {
+		t.Fatalf("unstarring by another case should remove the favorite, got %+v, %v", got, err)
 	}
 }

@@ -150,6 +150,11 @@ type ModelSelection struct {
 	Options    map[string]any     `json:"options,omitempty"`
 }
 
+type ModelRef struct {
+	InstanceID ProviderInstanceID `json:"instanceId"`
+	Model      string             `json:"model"`
+}
+
 var validEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrathink"}
 
 func NormalizeEffort(raw string) (string, error) {

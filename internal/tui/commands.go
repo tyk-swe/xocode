@@ -245,7 +245,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
 	case keymap.StateRefresh:
 		m.discoveringModels = true
-		return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd(), m.discoverModelsCmd())
+		return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd())
 	case keymap.ThreadRename:
 		if m.activeThreadID == "" || m.activeProj == nil {
 			return m, m.setToast(toastError, "No active thread to rename")

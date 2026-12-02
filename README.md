@@ -242,7 +242,7 @@ xocode version
 | Where | Keys |
 | --- | --- |
 | Threads | `Ctrl+F` pin, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Ctrl+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
-| Models | `Ctrl+T` effort, `Ctrl+L` show legacy models, `Ctrl+R` refresh |
+| Models | `Tab` / `Shift+Tab` switch provider, `Ctrl+F` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
 | Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
 | Diff viewer | `J` / `K` scroll, `N` / `P` file, `]` / `[` hunk, `S` single file, `B` file list, `D` source, `R` roll back a turn, `Q` or `Esc` close |

@@ -78,7 +78,8 @@ type Model struct {
 	undo                *threadUndo
 	unread              map[domain.ThreadID]bool
 	showArchived        bool
-	showLegacyModels    bool
+	expandLegacyModels  bool
+	favoriteModels      []domain.ModelRef
 	groupThreads        bool
 	now                 func() time.Time
 
@@ -189,6 +190,7 @@ func (m Model) Init() tea.Cmd {
 		m.loadSnapshotCmd(),
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
+		m.loadFavoritesCmd(),
 		m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 			ch, unsub, err := b.Subscribe(ctx)
 			return subscribedMsg{ch: ch, unsub: unsub, err: err}
@@ -263,6 +265,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncDraftProviderDefaults()
 		m.recalculateLayout()
 		return m.syncTranscript(), nil
+
+	case favoritesLoadedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Favorite models: "+msg.err.Error())
+		}
+		m.favoriteModels = msg.favorites
+		return m, nil
 
 	case modelsDiscoveredMsg:
 		m.discoveringModels = false
