@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"fmt"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -84,12 +83,8 @@ func newVersionCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			info := currentBuildInfo()
-			if st.asJSON {
-				return st.writeJSON(cmd, info)
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "xocode %s (commit %s, built %s, %s %s/%s)\n",
+			return st.writeResult(cmd, info, "xocode %s (commit %s, built %s, %s %s/%s)\n",
 				info.Version, info.Commit, info.BuildDate, info.GoVersion, info.OS, info.Arch)
-			return nil
 		},
 	}
 }

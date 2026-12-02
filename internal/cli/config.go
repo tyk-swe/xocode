@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -52,7 +54,6 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				EffectiveSelection: cfg.DefaultModelSelection(),
 				Providers:          cfg.Providers,
 			}
-
 			if st.asJSON {
 				return st.writeJSON(cmd, outPayload)
 			}
@@ -73,12 +74,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
 
-			ids := make([]domain.ProviderInstanceID, 0, len(cfg.Providers))
-			for id := range cfg.Providers {
-				ids = append(ids, id)
-			}
-			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-
+			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
 			if len(ids) == 0 {
 				fmt.Fprintln(out, "  None configured.")
@@ -89,27 +85,11 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintln(tw, "ID\tDRIVER\tENABLED\tDEFAULT MODEL\tMODELS\tCOMMAND")
 			for _, id := range ids {
 				p := cfg.Providers[id]
-				modelsSummary := "-"
-				if len(p.Models) > 0 {
-					modelsSummary = strings.Join(p.Models, ",")
-				}
 				fmt.Fprintf(tw, "%s\t%s\t%t\t%s\t%s\t%s\n",
-					id,
-					p.Driver,
-					p.IsEnabled(),
-					valueOrDash(p.DefaultModel),
-					modelsSummary,
-					valueOrDash(p.Command),
-				)
+					id, p.Driver, p.IsEnabled(), valueOrDash(p.DefaultModel),
+					cmp.Or(strings.Join(p.Models, ","), "-"), valueOrDash(p.Command))
 			}
 			return tw.Flush()
 		},
 	}
-}
-
-func valueOrDash(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return "-"
-	}
-	return s
 }

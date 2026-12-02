@@ -1,15 +1,16 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -35,49 +36,24 @@ func newCheckpointListCmd(st *rootState) *cobra.Command {
 		Short: "List captured checkpoints for a thread",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
-
-			tid := domain.ThreadID(args[0])
-			proj, ok, err := a.Engine().GetThreadProjection(ctx, tid)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, tid)
-			}
-
-			cps := proj.Checkpoints
-			if cps == nil {
-				cps = []domain.Checkpoint{}
-			}
-			if st.asJSON {
-				return st.writeJSON(cmd, cps)
-			}
-			if len(cps) == 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "No checkpoints captured for thread %s.\n", tid)
-				return nil
-			}
-
-			tw := newTabWriter(cmd.OutOrStdout())
-			fmt.Fprintln(tw, "ORD\tID\tSTATUS\tCOMMIT\tFILES\tREF")
-			for _, cp := range cps {
-				sha := cp.CommitSHA
-				if len(sha) > 10 {
-					sha = sha[:10]
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				tid := domain.ThreadID(args[0])
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
+					return err
 				}
-				files := "-"
-				if cp.FilesTotal != nil {
-					files = fmt.Sprintf("%d (+%d/-%d)", cp.FilesTotal.Count, cp.FilesTotal.Additions, cp.FilesTotal.Deletions)
-				}
-				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
-					cp.OrdinalWithinScope, cp.ID, cp.Status, sha, files, cp.Ref)
-			}
-			return tw.Flush()
+				return writeList(st, cmd, proj.Checkpoints,
+					fmt.Sprintf("No checkpoints captured for thread %s.", tid),
+					"ORD\tID\tSTATUS\tCOMMIT\tFILES\tREF",
+					func(w io.Writer, cp domain.Checkpoint) {
+						files := "-"
+						if cp.FilesTotal != nil {
+							files = fmt.Sprintf("%d (+%d/-%d)", cp.FilesTotal.Count, cp.FilesTotal.Additions, cp.FilesTotal.Deletions)
+						}
+						fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n",
+							cp.OrdinalWithinScope, cp.ID, cp.Status, shortSHA(cp.CommitSHA), files, cp.Ref)
+					})
+			})
 		},
 	}
 }
@@ -94,73 +70,64 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 		Short: "Show unified diff or file stats for a checkpoint or full thread",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openReader(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
+			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				tid := domain.ThreadID(args[0])
+				var diffOpts []checkpoint.DiffOption
+				if statFlag {
+					diffOpts = append(diffOpts, checkpoint.WithStatOnly(true))
+				}
 
-			tid := domain.ThreadID(args[0])
-			var diffOpts []checkpoint.DiffOption
-			if statFlag {
-				diffOpts = append(diffOpts, checkpoint.WithStatOnly(true))
-			}
-
-			var res *checkpoint.DiffResult
-			if strings.TrimSpace(checkpointFlag) != "" {
-				proj, ok, err := a.Engine().GetThreadProjection(ctx, tid)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					return fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, tid)
-				}
-				cp, err := resolveCheckpoint(proj.Checkpoints, checkpointFlag)
-				if err != nil {
-					return err
-				}
-				res, err = a.Engine().DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
-				if err != nil {
-					return err
-				}
-			} else {
-				res, err = a.Engine().DiffThread(ctx, tid, diffOpts...)
-				if err != nil {
-					return err
-				}
-			}
-
-			if st.asJSON {
-				return st.writeJSON(cmd, res)
-			}
-
-			out := cmd.OutOrStdout()
-			if len(res.Files) == 0 {
-				fmt.Fprintln(out, "No changes.")
-				return nil
-			}
-			if statFlag || strings.TrimSpace(res.Patch) == "" {
-				tw := newTabWriter(out)
-				fmt.Fprintln(tw, "STATUS\tPATH\tCHANGES")
-				for _, f := range res.Files {
-					changes := fmt.Sprintf("+%d/-%d", f.Insertions, f.Deletions)
-					if f.Binary {
-						changes = "binary"
+				var (
+					res *checkpoint.DiffResult
+					err error
+				)
+				if strings.TrimSpace(checkpointFlag) != "" {
+					proj, perr := loadProjection(ctx, a, tid)
+					if perr != nil {
+						return perr
 					}
-					fmt.Fprintf(tw, "%s\t%s\t%s\n", f.Status, f.Path, changes)
+					cp, cerr := resolveCheckpoint(proj.Checkpoints, checkpointFlag)
+					if cerr != nil {
+						return cerr
+					}
+					res, err = a.Engine().DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
+				} else {
+					res, err = a.Engine().DiffThread(ctx, tid, diffOpts...)
 				}
-				_ = tw.Flush()
-				fmt.Fprintf(out, "\n%d file(s) changed, +%d insertions, -%d deletions\n",
-					len(res.Files), res.TotalInsertions, res.TotalDeletions)
-				return nil
-			}
+				if err != nil {
+					return err
+				}
+				if st.asJSON {
+					return st.writeJSON(cmd, res)
+				}
 
-			fmt.Fprint(out, res.Patch)
-			if !strings.HasSuffix(res.Patch, "\n") {
-				fmt.Fprintln(out)
-			}
-			return nil
+				out := cmd.OutOrStdout()
+				if len(res.Files) == 0 {
+					fmt.Fprintln(out, "No changes.")
+					return nil
+				}
+				if statFlag || strings.TrimSpace(res.Patch) == "" {
+					tw := newTabWriter(out)
+					fmt.Fprintln(tw, "STATUS\tPATH\tCHANGES")
+					for _, f := range res.Files {
+						changes := fmt.Sprintf("+%d/-%d", f.Insertions, f.Deletions)
+						if f.Binary {
+							changes = "binary"
+						}
+						fmt.Fprintf(tw, "%s\t%s\t%s\n", f.Status, f.Path, changes)
+					}
+					_ = tw.Flush()
+					fmt.Fprintf(out, "\n%d file(s) changed, +%d insertions, -%d deletions\n",
+						len(res.Files), res.TotalInsertions, res.TotalDeletions)
+					return nil
+				}
+
+				fmt.Fprint(out, res.Patch)
+				if !strings.HasSuffix(res.Patch, "\n") {
+					fmt.Fprintln(out)
+				}
+				return nil
+			})
 		},
 	}
 
@@ -181,68 +148,49 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 		Short: "Roll back provider conversation and workspace files to a checkpoint",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			a, err := st.openApp(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = a.Close(context.Background()) }()
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				tid := domain.ThreadID(args[0])
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
+					return err
+				}
+				targetCP, err := resolveCheckpoint(proj.Checkpoints, args[1])
+				if err != nil {
+					return err
+				}
 
-			tid := domain.ThreadID(args[0])
-			proj, ok, err := a.Engine().GetThreadProjection(ctx, tid)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, tid)
-			}
+				base := newBaseCommand(tid, domain.CmdCheckpointRollback)
+				receipt, err := a.Engine().RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+					BaseCommand:  base,
+					ScopeID:      targetCP.ScopeID,
+					CheckpointID: targetCP.ID,
+					RestoreFiles: !noFilesFlag,
+				}, orchestrator.WithForceRollback(forceFlag))
+				if err != nil {
+					return errors.Join(err, a.Drain(ctx))
+				}
 
-			targetCP, err := resolveCheckpoint(proj.Checkpoints, args[1])
-			if err != nil {
-				return err
-			}
+				drainErr := a.Drain(ctx)
+				finalProj, err := loadProjection(context.WithoutCancel(ctx), a, tid)
+				if err != nil {
+					return errors.Join(drainErr, err)
+				}
+				if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == base.CommandID {
+					return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message))
+				}
+				if drainErr != nil {
+					return drainErr
+				}
 
-			cmdID := domain.NewCommandID()
-			receipt, err := a.Engine().RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
-				BaseCommand: domain.BaseCommand{
-					CommandID: cmdID,
-					ThreadID:  tid,
-					Type:      domain.CmdCheckpointRollback,
-				},
-				ScopeID:      targetCP.ScopeID,
-				CheckpointID: targetCP.ID,
-				RestoreFiles: !noFilesFlag,
-			}, orchestrator.WithForceRollback(forceFlag))
-			if err != nil {
-				return errors.Join(err, st.drain(ctx, a))
-			}
-
-			drainErr := st.drain(ctx, a)
-			finalProj, found, err := a.Engine().GetThreadProjection(context.WithoutCancel(ctx), tid)
-			if err != nil || !found {
-				return errors.Join(drainErr, cmp.Or(err, orchestrator.ErrThreadNotFound))
-			}
-			if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == cmdID {
-				return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message))
-			}
-			if drainErr != nil {
-				return drainErr
-			}
-
-			if st.asJSON {
-				return st.writeJSON(cmd, map[string]any{
+				return st.writeResult(cmd, map[string]any{
 					"threadId":     tid,
 					"checkpointId": targetCP.ID,
 					"ordinal":      targetCP.OrdinalWithinScope,
 					"restoreFiles": !noFilesFlag,
 					"receipt":      receipt,
 					"projection":   finalProj,
-				})
-			}
-
-			fmt.Fprintf(cmd.OutOrStdout(), "Rolled back thread %s to checkpoint #%d (%s)\n",
-				tid, targetCP.OrdinalWithinScope, targetCP.ID)
-			return nil
+				}, "Rolled back thread %s to checkpoint #%d (%s)\n", tid, targetCP.OrdinalWithinScope, targetCP.ID)
+			})
 		},
 	}
 
