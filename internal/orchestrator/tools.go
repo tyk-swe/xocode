@@ -5,14 +5,24 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
+type ToolGrantRequest struct {
+	SessionID          domain.ProviderSessionID
+	ThreadID           domain.ThreadID
+	ProjectID          domain.ProjectID
+	ProviderInstanceID domain.ProviderInstanceID
+	Driver             domain.ProviderDriverKind
+	IsSubagent         bool
+	ToolOverrides      *domain.ThreadToolOverrides
+}
+
 type ToolGateway interface {
-	Grant(domain.ProviderSessionID, domain.ThreadID) (provider.ToolServer, bool)
+	Grant(ToolGrantRequest) (provider.ToolServer, bool)
 	Revoke(domain.ProviderSessionID)
 }
 
 func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.AppThread) *provider.ToolServer {
 	gateway := m.engine.tools
-	if gateway == nil || thread.Lineage.IsDelegatedTask() {
+	if gateway == nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -24,7 +34,15 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 	if granted, ok := ms.tools[thread.ID]; ok {
 		return &granted
 	}
-	granted, ok := gateway.Grant(handle.SessionID(), thread.ID)
+	granted, ok := gateway.Grant(ToolGrantRequest{
+		SessionID:          handle.SessionID(),
+		ThreadID:           thread.ID,
+		ProjectID:          thread.ProjectID,
+		ProviderInstanceID: thread.ProviderInstanceID,
+		Driver:             handle.Driver(),
+		IsSubagent:         thread.Lineage.IsDelegatedTask(),
+		ToolOverrides:      thread.ToolOverrides,
+	})
 	if !ok {
 		return nil
 	}

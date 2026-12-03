@@ -27,6 +27,9 @@ type ProviderInstanceID string
 type WorkflowRunID string
 type WorkflowStepID string
 type WorkflowAskID string
+type ScheduledTaskID string
+type SecretRef string
+type EnvironmentID string
 
 const (
 	DriverClaude ProviderDriverKind = "claude"
@@ -61,6 +64,9 @@ func NewEffectID() EffectID                   { return EffectID(newPrefixedID("e
 func NewWorkflowRunID() WorkflowRunID         { return WorkflowRunID(newPrefixedID("wfr")) }
 func NewWorkflowStepID() WorkflowStepID       { return WorkflowStepID(newPrefixedID("wfs")) }
 func NewWorkflowAskID() WorkflowAskID         { return WorkflowAskID(newPrefixedID("wfa")) }
+func NewScheduledTaskID() ScheduledTaskID     { return ScheduledTaskID(newPrefixedID("stsk")) }
+func NewSecretRef() SecretRef                 { return SecretRef(newPrefixedID("sec")) }
+func NewEnvironmentID() EnvironmentID         { return EnvironmentID(newPrefixedID("env")) }
 
 func AssistantMessageItemID(id MessageID) TurnItemID {
 	return TurnItemID("asst_" + string(id))
@@ -91,6 +97,9 @@ func (id ProviderInstanceID) String() string { return string(id) }
 func (id WorkflowRunID) String() string      { return string(id) }
 func (id WorkflowStepID) String() string     { return string(id) }
 func (id WorkflowAskID) String() string      { return string(id) }
+func (id ScheduledTaskID) String() string    { return string(id) }
+func (id SecretRef) String() string          { return string(id) }
+func (id EnvironmentID) String() string      { return string(id) }
 
 func DefaultInstanceIDForDriver(driver ProviderDriverKind) ProviderInstanceID {
 	return ProviderInstanceID(driver)

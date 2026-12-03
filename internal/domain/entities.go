@@ -7,15 +7,19 @@ import (
 )
 
 type Project struct {
-	ID                    ProjectID       `json:"id"`
-	Title                 string          `json:"title"`
-	WorkspaceRoot         string          `json:"workspaceRoot"`
-	DefaultModelSelection *ModelSelection `json:"defaultModelSelection,omitempty"`
-	DefaultUseWorktree    bool            `json:"defaultUseWorktree,omitempty"`
-	CreatedAt             time.Time       `json:"createdAt"`
-	UpdatedAt             time.Time       `json:"updatedAt"`
-	ArchivedAt            *time.Time      `json:"archivedAt,omitempty"`
-	DeletedAt             *time.Time      `json:"deletedAt,omitempty"`
+	ID                     ProjectID                           `json:"id"`
+	Title                  string                              `json:"title"`
+	WorkspaceRoot          string                              `json:"workspaceRoot"`
+	DefaultModelSelection  *ModelSelection                     `json:"defaultModelSelection,omitempty"`
+	DefaultUseWorktree     bool                                `json:"defaultUseWorktree,omitempty"`
+	DefaultStartFromOrigin *bool                               `json:"defaultStartFromOrigin,omitempty"`
+	Scripts                []ProjectScript                     `json:"scripts,omitempty"`
+	MCPServerOverrides     map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
+	DisabledSkillsOverride map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
+	CreatedAt              time.Time                           `json:"createdAt"`
+	UpdatedAt              time.Time                           `json:"updatedAt"`
+	ArchivedAt             *time.Time                          `json:"archivedAt,omitempty"`
+	DeletedAt              *time.Time                          `json:"deletedAt,omitempty"`
 }
 
 type ThreadRelationship string
@@ -72,30 +76,37 @@ type WorkspaceStrategy struct {
 }
 
 type AppThread struct {
-	ID                     ThreadID              `json:"id"`
-	ProjectID              ProjectID             `json:"projectId"`
-	Title                  string                `json:"title"`
-	ProviderInstanceID     ProviderInstanceID    `json:"providerInstanceId"`
-	ModelSelection         ModelSelection        `json:"modelSelection"`
-	RuntimeMode            RuntimeMode           `json:"runtimeMode"`
-	InteractionMode        InteractionMode       `json:"interactionMode"`
-	Branch                 string                `json:"branch,omitempty"`
-	WorktreePath           string                `json:"worktreePath,omitempty"`
-	ActiveProviderThreadID *ProviderThreadID     `json:"activeProviderThreadId,omitempty"`
-	Lineage                ThreadLineage         `json:"lineage"`
-	ForkedFrom             *ThreadForkOrigin     `json:"forkedFrom,omitempty"`
-	WorkflowOrigin         *ThreadWorkflowOrigin `json:"workflowOrigin,omitempty"`
-	CreatedBy              Actor                 `json:"createdBy"`
-	CreationSource         CreationSource        `json:"creationSource"`
-	RollbackRequestID      *CommandID            `json:"rollbackRequestId,omitempty"`
-	RollbackFailure        *RollbackFailure      `json:"rollbackFailure,omitempty"`
-	CreatedAt              time.Time             `json:"createdAt"`
-	UpdatedAt              time.Time             `json:"updatedAt"`
-	PinnedAt               *time.Time            `json:"pinnedAt,omitempty"`
-	SettledAt              *time.Time            `json:"settledAt,omitempty"`
-	LastReadAt             *time.Time            `json:"lastReadAt,omitempty"`
-	ArchivedAt             *time.Time            `json:"archivedAt,omitempty"`
-	DeletedAt              *time.Time            `json:"deletedAt,omitempty"`
+	ID                     ThreadID                  `json:"id"`
+	ProjectID              ProjectID                 `json:"projectId"`
+	Title                  string                    `json:"title"`
+	ProviderInstanceID     ProviderInstanceID        `json:"providerInstanceId"`
+	ModelSelection         ModelSelection            `json:"modelSelection"`
+	RuntimeMode            RuntimeMode               `json:"runtimeMode"`
+	InteractionMode        InteractionMode           `json:"interactionMode"`
+	Branch                 string                    `json:"branch,omitempty"`
+	WorktreePath           string                    `json:"worktreePath,omitempty"`
+	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
+	Lineage                ThreadLineage             `json:"lineage"`
+	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
+	WorkflowOrigin         *ThreadWorkflowOrigin     `json:"workflowOrigin,omitempty"`
+	CreatedBy              Actor                     `json:"createdBy"`
+	CreationSource         CreationSource            `json:"creationSource"`
+	RollbackRequestID      *CommandID                `json:"rollbackRequestId,omitempty"`
+	RollbackFailure        *RollbackFailure          `json:"rollbackFailure,omitempty"`
+	CreatedAt              time.Time                 `json:"createdAt"`
+	UpdatedAt              time.Time                 `json:"updatedAt"`
+	PinnedAt               *time.Time                `json:"pinnedAt,omitempty"`
+	SettledAt              *time.Time                `json:"settledAt,omitempty"`
+	PendingSettle          bool                      `json:"pendingSettle,omitempty"`
+	SnoozedUntil           *time.Time                `json:"snoozedUntil,omitempty"`
+	Tags                   []string                  `json:"tags,omitempty"`
+	ToolOverrides          *ThreadToolOverrides      `json:"toolOverrides,omitempty"`
+	BackgroundWaits        []BackgroundWaitTask      `json:"backgroundWaits,omitempty"`
+	LinkedPullRequests     []ThreadLinkedPullRequest `json:"linkedPullRequests,omitempty"`
+	LinkedIssues           []ThreadLinkedIssue       `json:"linkedIssues,omitempty"`
+	LastReadAt             *time.Time                `json:"lastReadAt,omitempty"`
+	ArchivedAt             *time.Time                `json:"archivedAt,omitempty"`
+	DeletedAt              *time.Time                `json:"deletedAt,omitempty"`
 }
 
 func (t AppThread) IsIsolatedWorktree() bool {
@@ -296,6 +307,8 @@ type Run struct {
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
+	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
+	ExecutedModel              string             `json:"executedModel,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
 	RecoveryNote               string             `json:"recoveryNote,omitempty"`
 	RequestedAt                time.Time          `json:"requestedAt"`
@@ -533,6 +546,7 @@ type RuntimeRequest struct {
 	Reason             string                           `json:"reason,omitempty"`
 	Options            []ApprovalOption                 `json:"options,omitempty"`
 	Questions          []UserInputQuestion              `json:"questions,omitempty"`
+	SecretRequest      *SecretRequestSpec               `json:"secretRequest,omitempty"`
 	ResponseCapability RuntimeRequestResponseCapability `json:"responseCapability"`
 	Decision           *ApprovalDecision                `json:"decision,omitempty"`
 	Feedback           string                           `json:"feedback,omitempty"`
@@ -685,28 +699,32 @@ const (
 )
 
 type Subagent struct {
-	ID                 NodeID             `json:"id"`
-	ThreadID           ThreadID           `json:"threadId"`
-	RunID              *RunID             `json:"runId,omitempty"`
-	ParentNodeID       NodeID             `json:"parentNodeId"`
-	StopRequested      bool               `json:"stopRequested,omitempty"`
-	Origin             SubagentOrigin     `json:"origin"`
-	CreatedBy          Actor              `json:"createdBy"`
-	Driver             ProviderDriverKind `json:"driver"`
-	ProviderInstanceID ProviderInstanceID `json:"providerInstanceId"`
-	ProviderThreadID   *ProviderThreadID  `json:"providerThreadId,omitempty"`
-	ChildThreadID      *ThreadID          `json:"childThreadId,omitempty"`
-	NativeTaskRef      *ProviderRef       `json:"nativeTaskRef,omitempty"`
-	Prompt             string             `json:"prompt"`
-	Title              string             `json:"title,omitempty"`
-	Model              string             `json:"model,omitempty"`
-	ModelSelection     *ModelSelection    `json:"modelSelection,omitempty"`
-	Status             SubagentStatus     `json:"status"`
-	Progress           string             `json:"progress,omitempty"`
-	Result             string             `json:"result,omitempty"`
-	StartedAt          *time.Time         `json:"startedAt,omitempty"`
-	CompletedAt        *time.Time         `json:"completedAt,omitempty"`
-	UpdatedAt          time.Time          `json:"updatedAt"`
+	ID                      NodeID                `json:"id"`
+	ThreadID                ThreadID              `json:"threadId"`
+	RunID                   *RunID                `json:"runId,omitempty"`
+	ParentNodeID            NodeID                `json:"parentNodeId"`
+	StopRequested           bool                  `json:"stopRequested,omitempty"`
+	Origin                  SubagentOrigin        `json:"origin"`
+	CreatedBy               Actor                 `json:"createdBy"`
+	Driver                  ProviderDriverKind    `json:"driver"`
+	ProviderInstanceID      ProviderInstanceID    `json:"providerInstanceId"`
+	ProviderThreadID        *ProviderThreadID     `json:"providerThreadId,omitempty"`
+	ChildThreadID           *ThreadID             `json:"childThreadId,omitempty"`
+	NativeTaskRef           *ProviderRef          `json:"nativeTaskRef,omitempty"`
+	Prompt                  string                `json:"prompt"`
+	Title                   string                `json:"title,omitempty"`
+	Model                   string                `json:"model,omitempty"`
+	ModelSelection          *ModelSelection       `json:"modelSelection,omitempty"`
+	Status                  SubagentStatus        `json:"status"`
+	DeliveryState           SubagentDeliveryState `json:"deliveryState,omitempty"`
+	WorkState               SubagentWorkState     `json:"workState,omitempty"`
+	ResultContextTransferID *ContextTransferID    `json:"resultContextTransferId,omitempty"`
+	Progress                string                `json:"progress,omitempty"`
+	Result                  string                `json:"result,omitempty"`
+	StartedAt               *time.Time            `json:"startedAt,omitempty"`
+	CompletedAt             *time.Time            `json:"completedAt,omitempty"`
+	DeliveredAt             *time.Time            `json:"deliveredAt,omitempty"`
+	UpdatedAt               time.Time             `json:"updatedAt"`
 }
 
 func (s Subagent) IsRunning() bool {
@@ -771,6 +789,7 @@ const (
 	TurnItemHandoff             TurnItemType = "handoff"
 	TurnItemFork                TurnItemType = "fork"
 	TurnItemSubagent            TurnItemType = "subagent"
+	TurnItemSendToUser          TurnItemType = "send_to_user"
 )
 
 type TurnItemStatus string

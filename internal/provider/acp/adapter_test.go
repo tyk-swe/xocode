@@ -1011,6 +1011,8 @@ func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
 		Env: []EnvVariable{
 			{Name: provider.ToolServerURLEnv, Value: tools.URL},
 			{Name: provider.ToolServerTokenEnv, Value: tools.Token},
+			{Name: provider.ToolExposureEnv, Value: "deferred-proxy"},
+			{Name: provider.ACPMCPBinEnv, Value: "/opt/xocode"},
 		},
 	}}
 	for _, resumed := range []bool{false, true} {

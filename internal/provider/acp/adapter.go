@@ -265,17 +265,19 @@ type Session struct {
 	threadID   domain.ThreadID
 	client     *Client
 
-	mu              sync.Mutex
-	initResp        *InitializeResponse
-	session         domain.ProviderSession
-	providerThread  *domain.ProviderThread
-	nativeSessionID string
-	activeTurn      *turnState
-	lastTurn        *turnState
-	turnsByID       map[domain.ProviderTurnID]*turnState
-	contextReport   *domain.TokenUsage
-	closed          bool
-	exitedEmitted   bool
+	mu               sync.Mutex
+	initResp         *InitializeResponse
+	session          domain.ProviderSession
+	providerThread   *domain.ProviderThread
+	nativeSessionID  string
+	tools            *provider.ToolServer
+	instructionState *provider.ACPInstructionState
+	activeTurn       *turnState
+	lastTurn         *turnState
+	turnsByID        map[domain.ProviderTurnID]*turnState
+	contextReport    *domain.TokenUsage
+	closed           bool
+	exitedEmitted    bool
 
 	permMu       sync.Mutex
 	pendingPerms map[domain.RuntimeRequestID]*pendingPermission
@@ -364,6 +366,12 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.cwd)
 	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
+	if input.Tools != nil {
+		cp := *input.Tools
+		s.mu.Lock()
+		s.tools = &cp
+		s.mu.Unlock()
+	}
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(err, true)
 	}
@@ -766,7 +774,27 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 
 	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
 	if input.Message.Text != "" {
-		textParts = append(textParts, input.Message.Text)
+		s.mu.Lock()
+		hasMCP := s.tools != nil
+		promptText := input.Message.Text
+		if hasMCP {
+			exposure := s.tools.ExposureMode
+			if exposure == "" {
+				exposure = "deferred-proxy"
+			}
+			curState := provider.ACPInstructionState{
+				InteractionMode: input.RuntimePolicy.InteractionMode,
+				HasMCP:          true,
+				ExposureMode:    exposure,
+				ForgeAvailable:  s.tools.ForgeAvailable,
+			}
+			promptText = provider.ACPPromptWithInstructions(input.Message.Text, curState, s.instructionState)
+			if !strings.HasPrefix(strings.TrimLeft(input.Message.Text, " \t\r\n"), "/") {
+				s.instructionState = &curState
+			}
+		}
+		s.mu.Unlock()
+		textParts = append(textParts, promptText)
 	}
 
 	blocks := make([]ContentBlock, 0, 1+len(images))

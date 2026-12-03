@@ -1,0 +1,281 @@
+package secrets
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+const tempFileTTL = 24 * time.Hour
+
+var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+type Store struct {
+	secretsDir string
+	tempDir    string
+}
+
+func New(homeDir string) (*Store, error) {
+	secretsDir := filepath.Join(homeDir, "secrets")
+	tempDir := filepath.Join(homeDir, "run", "secrets")
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secrets store: create %s: %w", secretsDir, err)
+	}
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secrets store: create %s: %w", tempDir, err)
+	}
+	s := &Store{secretsDir: secretsDir, tempDir: tempDir}
+	s.SweepExpired(tempFileTTL)
+	return s, nil
+}
+
+func (s *Store) secretPath(ref domain.SecretRef) (string, error) {
+	clean := strings.TrimSpace(string(ref))
+	if clean == "" || strings.ContainsAny(clean, `/\`) || strings.Contains(clean, "..") {
+		return "", fmt.Errorf("invalid secret ref %q", ref)
+	}
+	return filepath.Join(s.secretsDir, clean+".secret"), nil
+}
+
+func (s *Store) Put(value string) (domain.SecretRef, error) {
+	ref := domain.NewSecretRef()
+	path, err := s.secretPath(ref)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+		return "", fmt.Errorf("secrets store: write secret: %w", err)
+	}
+	return ref, nil
+}
+
+func (s *Store) Get(ref domain.SecretRef) (string, bool, error) {
+	path, err := s.secretPath(ref)
+	if err != nil {
+		return "", false, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("secrets store: read secret: %w", err)
+	}
+	return string(data), true, nil
+}
+
+func (s *Store) Delete(ref domain.SecretRef) error {
+	path, err := s.secretPath(ref)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("secrets store: delete secret: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) WriteTempFile(value string) (string, error) {
+	f, err := os.CreateTemp(s.tempDir, "secret-*")
+	if err != nil {
+		return "", fmt.Errorf("secrets store: create temp file: %w", err)
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("secrets store: chmod temp file: %w", err)
+	}
+	if _, err := f.WriteString(value); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("secrets store: write temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("secrets store: close temp file: %w", err)
+	}
+	return path, nil
+}
+
+func (s *Store) WriteTempFiles(values map[string]string) (map[string]string, error) {
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		path, err := s.WriteTempFile(v)
+		if err != nil {
+			for _, created := range out {
+				_ = os.Remove(created)
+			}
+			return nil, err
+		}
+		out[k] = path
+	}
+	return out, nil
+}
+
+func (s *Store) SweepExpired(maxAge time.Duration) {
+	entries, err := os.ReadDir(s.tempDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(s.tempDir, entry.Name()))
+		}
+	}
+}
+
+type ResolvedAgentTools struct {
+	Servers        []domain.ResolvedMCPServer
+	DisabledSkills []string
+	Fingerprint    string
+}
+
+func ResolveAgentTools(
+	cfg config.Config,
+	project *domain.Project,
+	overrides *domain.ThreadToolOverrides,
+	store *Store,
+) ResolvedAgentTools {
+	effectiveServers := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers))
+	for name, srv := range cfg.MCPServers {
+		effectiveServers[name] = srv
+	}
+	if project != nil {
+		for name, ov := range project.MCPServerOverrides {
+			base, exists := effectiveServers[name]
+			if ov.Transport != nil {
+				effectiveServers[name] = domain.MCPServerConfig{Enabled: ov.Enabled, Transport: *ov.Transport}
+			} else if exists {
+				base.Enabled = ov.Enabled
+				effectiveServers[name] = base
+			}
+		}
+	}
+	if overrides != nil {
+		for name, enabled := range overrides.MCPServers {
+			if srv, ok := effectiveServers[name]; ok {
+				srv.Enabled = enabled
+				effectiveServers[name] = srv
+			}
+		}
+	}
+
+	names := make([]string, 0, len(effectiveServers))
+	for name, srv := range effectiveServers {
+		if srv.Enabled {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+
+	resolved := make([]domain.ResolvedMCPServer, 0, len(names))
+	for _, name := range names {
+		srv := effectiveServers[name]
+		resolved = append(resolved, domain.ResolvedMCPServer{
+			Name:    name,
+			Type:    srv.Transport.Type,
+			Command: srv.Transport.Command,
+			Args:    slices.Clone(srv.Transport.Args),
+			Env:     materializeVars(srv.Transport.Env, store),
+			URL:     srv.Transport.URL,
+			Headers: materializeVars(srv.Transport.Headers, store),
+			OAuth:   srv.Transport.OAuth,
+		})
+	}
+
+	disabledMap := make(map[string]bool, len(cfg.DisabledSkills))
+	for _, skill := range cfg.DisabledSkills {
+		if trimmed := strings.TrimSpace(skill); trimmed != "" {
+			disabledMap[trimmed] = true
+		}
+	}
+	if project != nil {
+		for skill, disabled := range project.DisabledSkillsOverride {
+			if disabled {
+				disabledMap[skill] = true
+			} else {
+				delete(disabledMap, skill)
+			}
+		}
+	}
+	if overrides != nil {
+		for skill, enabled := range overrides.Skills {
+			if enabled {
+				delete(disabledMap, skill)
+			} else {
+				disabledMap[skill] = true
+			}
+		}
+	}
+	disabledSkills := make([]string, 0, len(disabledMap))
+	for skill := range disabledMap {
+		disabledSkills = append(disabledSkills, skill)
+	}
+	slices.Sort(disabledSkills)
+
+	fingerprint := ""
+	if len(resolved) > 0 || len(disabledSkills) > 0 {
+		raw, _ := json.Marshal(struct {
+			Servers        []domain.ResolvedMCPServer `json:"servers"`
+			DisabledSkills []string                   `json:"disabledSkills"`
+		}{Servers: resolved, DisabledSkills: disabledSkills})
+		sum := sha256.Sum256(raw)
+		fingerprint = hex.EncodeToString(sum[:16])
+	}
+
+	return ResolvedAgentTools{
+		Servers:        resolved,
+		DisabledSkills: disabledSkills,
+		Fingerprint:    fingerprint,
+	}
+}
+
+func materializeVars(vars []domain.MCPServerVariable, store *Store) map[string]string {
+	if len(vars) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(vars))
+	for _, v := range vars {
+		if v.SecretRef != "" && store != nil {
+			if val, ok, err := store.Get(v.SecretRef); err == nil && ok {
+				out[v.Name] = v.Prefix + val
+				continue
+			}
+		}
+		if v.ValueRedacted && v.Value == "" {
+			continue
+		}
+		expanded := envVarPattern.ReplaceAllStringFunc(v.Value, func(match string) string {
+			sub := envVarPattern.FindStringSubmatch(match)
+			if len(sub) < 2 {
+				return match
+			}
+			if envVal, ok := os.LookupEnv(sub[1]); ok {
+				return envVal
+			}
+			return match
+		})
+		out[v.Name] = expanded
+	}
+	return out
+}

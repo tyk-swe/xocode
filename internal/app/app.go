@@ -19,12 +19,15 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
 	"github.com/tyk-swe/xocode/internal/provider/claude"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
+	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -92,6 +95,11 @@ type App struct {
 	checkpoints *checkpoint.Store
 	registry    *provider.Registry
 	attachments attachment.Store
+	secrets     *secrets.Store
+	forgeClient forge.Client
+	prWatcher   *forge.Watcher
+	prGuides    *forge.GuideRunner
+	scheduler   *scheduler.Scheduler
 	tools       *mcpserver.Server
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
@@ -196,6 +204,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	if a.secrets, err = secrets.New(cfg.HomeDir); err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	a.forgeClient = forge.NewGitHubClient()
+	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	if a.tools, err = newToolServer(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
@@ -214,12 +227,16 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 
 	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
+	a.scheduler = scheduler.New(st, a.engine)
+	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
 
 	a.lock, a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, oc.sharedRead, a.serveTools)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	if a.lock != nil {
+		a.scheduler.Start(context.Background())
+		a.prWatcher.Start(context.Background())
 		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
 			return nil, fmt.Errorf("app: %w", errors.Join(err, a.Close(context.Background())))
 		}
@@ -239,6 +256,12 @@ func (a *App) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+		if a.prWatcher != nil {
+			a.prWatcher.Close()
+		}
+		if a.scheduler != nil {
+			a.scheduler.Close()
+		}
 		if a.inbox != nil {
 			errs = append(errs, a.inbox.close(ctx, a.store))
 		}

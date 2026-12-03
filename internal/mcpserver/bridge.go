@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,13 +13,17 @@ import (
 )
 
 type authorized struct {
-	header string
-	base   http.RoundTripper
+	header   string
+	exposure string
+	base     http.RoundTripper
 }
 
 func (a authorized) RoundTrip(request *http.Request) (*http.Response, error) {
 	signed := request.Clone(request.Context())
 	signed.Header.Set("Authorization", a.header)
+	if a.exposure != "" {
+		signed.Header.Set(provider.ToolExposureHeader, a.exposure)
+	}
 	return a.base.RoundTrip(signed)
 }
 
@@ -34,8 +39,12 @@ func loopbackTransport() http.RoundTripper {
 func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, out io.WriteCloser) error {
 	client := mcp.NewClient(implementation, nil)
 	upstream, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             server.URL,
-		HTTPClient:           &http.Client{Transport: authorized{header: server.Authorization(), base: loopbackTransport()}},
+		Endpoint: server.URL,
+		HTTPClient: &http.Client{Transport: authorized{
+			header:   server.Authorization(),
+			exposure: server.ExposureMode,
+			base:     loopbackTransport(),
+		}},
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
@@ -56,4 +65,40 @@ func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, o
 		})
 	}
 	return local.Run(ctx, &mcp.IOTransport{Reader: in, Writer: out})
+}
+
+func CallOnce(ctx context.Context, server provider.ToolServer, toolName, argsJSON string) (string, error) {
+	client := mcp.NewClient(implementation, nil)
+	upstream, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: server.URL,
+		HTTPClient: &http.Client{Transport: authorized{
+			header:   server.Authorization(),
+			exposure: server.ExposureMode,
+			base:     loopbackTransport(),
+		}},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		return "", fmt.Errorf("reach the xocode tool server: %w", err)
+	}
+	defer func() { _ = upstream.Close() }()
+
+	var args map[string]any
+	if argsJSON != "" && argsJSON != "{}" {
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return "", fmt.Errorf("invalid JSON arguments: %w", err)
+		}
+	}
+	res, err := upstream.CallTool(ctx, &mcp.CallToolParams{
+		Name:      toolName,
+		Arguments: args,
+	})
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }

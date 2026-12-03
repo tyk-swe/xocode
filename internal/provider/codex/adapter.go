@@ -189,7 +189,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		activeByAppID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread:   make(map[string]*activeTurnState),
 		ownThreads:        make(map[string]struct{}),
-		toolThreads:       make(map[string]struct{}),
+		toolThreads:       make(map[string]*provider.ToolServer),
 		threadServiceTier: make(map[string]string),
 		threadEffort:      make(map[string]string),
 		agents:            make(map[string]*nativeAgent),
@@ -374,7 +374,7 @@ type Session struct {
 	activeByAppID     map[domain.ProviderTurnID]*activeTurnState
 	pendingByThread   map[string]*activeTurnState
 	ownThreads        map[string]struct{}
-	toolThreads       map[string]struct{}
+	toolThreads       map[string]*provider.ToolServer
 	threadServiceTier map[string]string
 	threadEffort      map[string]string
 	agents            map[string]*nativeAgent
@@ -564,6 +564,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
 		Input:             userInput(input.Message, input.AppContext),
+		AdditionalContext: buildCodexAdditionalContext(model, effort, s.toolsForThread(nativeThreadID)),
 		Model:             model,
 		CWD:               provider.CanonicalizeCWD(input.RuntimePolicy.Cwd),
 		ApprovalPolicy:    approval,

@@ -42,7 +42,7 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &RPCError{Code: -32602, Message: err.Error()}
 	}
-	if p.ServerName == provider.ToolServerName && p.asksOnlyForConfirmation() && s.offersTools(p.ThreadID) {
+	if (p.ServerName == provider.ToolServerName || p.ServerName == provider.ToolDirectServerName) && p.asksOnlyForConfirmation() && s.offersTools(p.ThreadID) {
 		return elicitationAccepted, nil
 	}
 	turn, asking := s.findRequestTurn(p.ThreadID, p.TurnID)

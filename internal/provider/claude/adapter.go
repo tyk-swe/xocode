@@ -584,6 +584,18 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		}
 		opts.ToolConfig = path
 		opts.Env = provider.WithLocalNoProxy(opts.Env)
+		opts.AppendSystemPrompt = buildClaudeSystemPromptAppend(s.tools)
+		for _, skill := range s.tools.DisabledSkills {
+			opts.DisallowedTools = append(opts.DisallowedTools, "Skill("+skill+")")
+		}
+		if opts.Settings == nil {
+			opts.Settings = map[string]any{}
+		}
+		if envMap, ok := opts.Settings["env"].(map[string]any); ok {
+			envMap["ENABLE_TOOL_SEARCH"] = "true"
+		} else {
+			opts.Settings["env"] = map[string]any{"ENABLE_TOOL_SEARCH": "true"}
+		}
 	}
 
 	clientCtx, cancel := context.WithCancel(context.Background())

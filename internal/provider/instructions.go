@@ -1,0 +1,141 @@
+package provider
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+const CodexAdditionalContextValueMaxBytes = 4000
+
+const PullRequestLinkingInstructions = `<pull_request_linking>
+Link each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, not gh, to read, list, open, edit, review, reply on, close, or merge PRs, and ci_logs and ci_rerun for their checks. pull_request_create links for you.
+If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.
+</pull_request_linking>`
+
+const ClaudeBackgroundWaitInstructions = `
+### Background work you wait on
+
+To wait for a background command or Monitor you started (tests, a build), call ` + "`xo_background_wait`" + ` with ` + "`taskIds: [\"<id>\"]`" + ` before ending your turn. Do not mark work you leave running, or PRs. Load deferred tools with ToolSearch first.`
+
+const ClaudeSendToUserInstructions = `
+### Text the user must read mid-turn
+
+Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with ` + "`send_to_user`" + `. Put everything else in your final reply.`
+
+const acpDeferredProxyInstructions = "Deferred xocode tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any xocode tool not declared directly (such as `xo_thread_*`, `xo_project_*`, `xo_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it."
+
+const acpMCPFallbackInstructions = "ACP fallback: if the xocode tools are absent and `XOCODE_ACP_MCP_BIN` is present, call them through the terminal: `\"$XOCODE_ACP_MCP_BIN\" acp-mcp-call orchestrator_capabilities '{}'`."
+
+const acpDefaultModeInstructions = `## xocode interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until xocode supplies a different interaction-mode instruction.`
+
+const acpPlanModeInstructions = `## xocode interaction mode: Plan
+
+Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until xocode supplies a different interaction-mode instruction.`
+
+func OrchestrationSections(nativeSubagents bool) []string {
+	subagentRule := "Use `delegate_task` for subagents, including when the child uses your provider and model. Set `isolation:\"worktree\"` for a separate checkout."
+	if nativeSubagents {
+		subagentRule = "Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. Background agent: `delegate_task`, never a background `Agent`."
+	}
+	return []string{
+		fmt.Sprintf(`## xocode orchestration
+
+Ordinary coding tasks need no xocode tools.
+
+- %s Workflow only when asked.
+- Call `+"`orchestrator_capabilities`"+` once per thread, before the first `+"`delegate_task`"+`. Again only after an error or a user-named provider change. Settings go in `+"`target.options`"+`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `+"`task`"+`.
+- Every new delegate review or re-check is a new `+"`delegate_task`"+` (brief, findings, objections), never an `+"`xo_thread_send`"+`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `+"`task_cancel`"+` the extras. Start no replacement.
+- Follow a running delegate's `+"`next`"+`. Don't poll it (`+"`task_status`"+`, `+"`sleep`"+`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `+"`task_cancel`"+`, never `+"`xo_thread_interrupt`"+` on a `+"`childThreadId`"+`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.`, subagentRule),
+		`- ` + "`xo_thread_launch`" + ` and ` + "`create_threads`" + ` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set ` + "`workspaceStrategy`" + `. Honor a requested base. Otherwise independent work uses the default branch as ` + "`remote/branch`" + ` with ` + "`startFromOrigin:true`" + `; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No ` + "`workspaceStrategy`" + `: project root, not your worktree.
+- Given a thread id, ` + "`xo_thread_read`" + ` it before you answer about it. Asked to settle a thread, this one too: ` + "`xo_thread_organize`" + `.
+- A login, token, PIN, pairing code or sudo password only the user can give: call ` + "`request_secret`" + `, not a chat ask. Not for access you have. Sudo: if ` + "`sudo -n <cmd>`" + ` needs a password, use ` + "`delivery: \"file\"`" + ` and run ` + "`sudo -S -p '' <cmd> < \"$file\"`" + `. Asked only to schedule: ` + "`schedule_task`" + ` without running its prompt.
+- Adding or changing an MCP server for xocode's agents: ` + "`xo_mcp_server_update`" + `, never settings.json.
+- xocode tools may load late. Try the name once before you call it absent.`,
+	}
+}
+
+func OrchestrationInstructions(nativeSubagents bool) string {
+	return "\n\n" + strings.Join(OrchestrationSections(nativeSubagents), "\n\n") + "\n"
+}
+
+type RuntimeInstructionInfo struct {
+	Harness            string
+	Model              string
+	ModelName          string
+	ReasoningEffort    string
+	PullRequestLinking bool
+	CustomInstructions string
+}
+
+func BuildRuntimeInstructions(info RuntimeInstructionInfo) string {
+	harness := singleLine(info.Harness)
+	model := singleLine(info.Model)
+	modelName := singleLine(info.ModelName)
+	effort := singleLine(info.ReasoningEffort)
+
+	modelLabel := model
+	if modelName != "" && modelName != model {
+		modelLabel = fmt.Sprintf("%s (model slug: %s)", modelName, model)
+	}
+	modelInfo := ""
+	if model != "" && model != "auto" && model != "default" {
+		modelInfo = ", as " + modelLabel
+	}
+	effortInfo := ""
+	if effort != "" {
+		effortInfo = " with " + effort + " reasoning effort"
+	}
+	runtimeInfo := fmt.Sprintf("<runtime_info>In case you're asked: you are running in xocode through the %s harness%s%s. No need to mention this otherwise. Link files you cite or produce by their absolute path.</runtime_info>",
+		harness, modelInfo, effortInfo)
+
+	parts := []string{runtimeInfo}
+	if info.PullRequestLinking {
+		parts = append(parts, PullRequestLinkingInstructions)
+	}
+	if custom := strings.TrimSpace(info.CustomInstructions); custom != "" {
+		parts = append(parts, custom)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+type ACPInstructionState struct {
+	InteractionMode domain.InteractionMode
+	HasMCP          bool
+	ExposureMode    string
+	ForgeAvailable  bool
+}
+
+func ACPPromptWithInstructions(prompt string, state ACPInstructionState, prev *ACPInstructionState) string {
+	if strings.HasPrefix(strings.TrimLeft(prompt, " \t\r\n"), "/") {
+		return prompt
+	}
+	if prev != nil && *prev == state {
+		return prompt
+	}
+	modeBlock := acpDefaultModeInstructions
+	if state.InteractionMode == domain.InteractionModePlan {
+		modeBlock = acpPlanModeInstructions
+	}
+	parts := []string{modeBlock}
+	if state.HasMCP {
+		parts = append(parts, strings.TrimSpace(OrchestrationInstructions(false)))
+		if state.ForgeAvailable {
+			parts = append(parts, PullRequestLinkingInstructions)
+		}
+		if state.ExposureMode == "deferred-proxy" {
+			parts = append(parts, acpDeferredProxyInstructions)
+		}
+		parts = append(parts, acpMCPFallbackInstructions)
+	}
+	return fmt.Sprintf("<xocode_instructions>\n%s\n</xocode_instructions>\n\n<user_request>\n%s\n</user_request>",
+		strings.Join(parts, "\n\n"), prompt)
+}
+
+func singleLine(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}

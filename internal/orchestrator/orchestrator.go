@@ -134,6 +134,12 @@ type Engine struct {
 	locksMu     sync.Mutex
 	threadLocks map[domain.ThreadID]*sync.Mutex
 
+	handoffMu     sync.Mutex
+	handoffActive map[domain.ThreadID]bool
+
+	secretMu      sync.Mutex
+	secretWaiters map[domain.RuntimeRequestID]chan SecretResponse
+
 	lifecycleMu sync.RWMutex
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -180,6 +186,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		attachments:        cfg.Attachments,
 		tools:              cfg.Tools,
 		threadLocks:        make(map[domain.ThreadID]*sync.Mutex),
+		handoffActive:      make(map[domain.ThreadID]bool),
+		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),
 		ctx:                ctx,
 		cancel:             cancel,
 	}

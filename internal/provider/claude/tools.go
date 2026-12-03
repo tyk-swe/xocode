@@ -10,13 +10,38 @@ import (
 )
 
 func writeToolConfig(tools provider.ToolServer) (string, error) {
-	encoded, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
+	servers := map[string]any{
 		provider.ToolServerName: map[string]any{
 			"type":    "http",
 			"url":     tools.URL,
 			"headers": map[string]string{"Authorization": tools.Authorization()},
 		},
-	}})
+	}
+	for _, srv := range tools.UserServers {
+		if srv.Type == "stdio" {
+			entry := map[string]any{
+				"type":    "stdio",
+				"command": srv.Command,
+			}
+			if len(srv.Args) > 0 {
+				entry["args"] = srv.Args
+			}
+			if len(srv.Env) > 0 {
+				entry["env"] = srv.Env
+			}
+			servers[srv.Name] = entry
+		} else {
+			entry := map[string]any{
+				"type": "http",
+				"url":  srv.URL,
+			}
+			if len(srv.Headers) > 0 {
+				entry["headers"] = srv.Headers
+			}
+			servers[srv.Name] = entry
+		}
+	}
+	encoded, err := json.Marshal(map[string]any{"mcpServers": servers})
 	if err != nil {
 		return "", fmt.Errorf("encode Claude tool server config: %w", err)
 	}
@@ -36,4 +61,24 @@ func removeToolConfig(path string) {
 	if path != "" {
 		_ = os.Remove(path)
 	}
+}
+
+func buildClaudeSystemPromptAppend(tools *provider.ToolServer) string {
+	base := provider.BuildRuntimeInstructions(provider.RuntimeInstructionInfo{
+		Harness:            "Claude Code",
+		PullRequestLinking: tools != nil && tools.ForgeAvailable,
+		CustomInstructions: func() string {
+			if tools == nil {
+				return ""
+			}
+			return tools.CustomInstructions
+		}(),
+	})
+	if tools == nil {
+		return base
+	}
+	return base +
+		provider.OrchestrationInstructions(true) +
+		provider.ClaudeBackgroundWaitInstructions +
+		provider.ClaudeSendToUserInstructions
 }

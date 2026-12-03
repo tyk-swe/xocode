@@ -181,6 +181,112 @@ CREATE TABLE favorite_models (
 );
 `,
 	},
+	{
+		version: 5,
+		name:    "scheduled_tasks",
+		sql: `
+CREATE TABLE scheduled_tasks (
+	task_id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	bound_thread_id TEXT,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	next_run_at TEXT,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_scheduled_tasks_due ON scheduled_tasks (enabled, next_run_at);
+CREATE INDEX idx_scheduled_tasks_project ON scheduled_tasks (project_id, created_at);
+`,
+	},
+	{
+		version: 6,
+		name:    "workflow_kv_and_idempotency",
+		sql: `
+CREATE TABLE workflow_kv (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+ALTER TABLE workflow_runs ADD COLUMN idempotency_key TEXT;
+CREATE UNIQUE INDEX idx_workflow_runs_idempotency
+	ON workflow_runs (project_id, workflow_name, idempotency_key)
+	WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+
+CREATE TABLE workflow_signals (
+	signal_id TEXT PRIMARY KEY,
+	workflow_run_id TEXT NOT NULL,
+	wait_name TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX idx_workflow_signals_run ON workflow_signals (workflow_run_id, wait_name);
+`,
+	},
+	{
+		version: 7,
+		name:    "thread_links_and_pr_guides",
+		sql: `
+CREATE TABLE thread_pull_requests (
+	thread_id TEXT NOT NULL,
+	host TEXT NOT NULL,
+	repository TEXT NOT NULL,
+	number INTEGER NOT NULL,
+	url TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	watching INTEGER NOT NULL DEFAULT 0,
+	watch_until TEXT NOT NULL DEFAULT '',
+	watch_started_at TEXT,
+	state TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (thread_id, host, repository, number)
+);
+CREATE INDEX idx_thread_prs_watching ON thread_pull_requests (watching, state);
+
+CREATE TABLE pr_review_guides (
+	host TEXT NOT NULL,
+	repository TEXT NOT NULL,
+	number INTEGER NOT NULL,
+	head_sha TEXT NOT NULL DEFAULT '',
+	guide_json TEXT,
+	run_json TEXT,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (host, repository, number)
+);
+
+CREATE TABLE thread_issues (
+	thread_id TEXT NOT NULL,
+	host TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	issue_key TEXT NOT NULL,
+	url TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (thread_id, host, scope, issue_key)
+);
+CREATE INDEX idx_thread_issues_thread ON thread_issues (thread_id, updated_at);
+`,
+	},
+	{
+		version: 8,
+		name:    "thread_search_index",
+		sql: `
+CREATE TABLE thread_search_docs (
+	thread_id TEXT NOT NULL,
+	item_id TEXT NOT NULL,
+	project_id TEXT NOT NULL,
+	source TEXT NOT NULL,
+	text TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (thread_id, item_id)
+);
+CREATE INDEX idx_thread_search_project ON thread_search_docs (project_id, source, created_at DESC);
+CREATE INDEX idx_thread_search_thread ON thread_search_docs (thread_id);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -303,7 +303,7 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 			}
 		}
 		return user, true
-	case domain.TurnItemAssistantMessage:
+	case domain.TurnItemAssistantMessage, domain.TurnItemSendToUser:
 		text := ui.SanitizeText(item.Text)
 		return Reply{Text: text}, strings.TrimSpace(text) != ""
 	case domain.TurnItemReasoning:
