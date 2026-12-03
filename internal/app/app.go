@@ -90,6 +90,7 @@ func WithSharedRead() Option {
 const providerModelDiscoveryTimeout = 8 * time.Second
 
 type App struct {
+	cfgMu       sync.RWMutex
 	cfg         config.Config
 	store       *store.Store
 	checkpoints *checkpoint.Store

@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,6 +205,31 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	if err != nil {
 		return nil, err
 	}
+	cmdID := domain.NewCommandID()
+	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
+		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", b.scope.ThreadID, reqID))
+		if existing, found, err := b.backend.Engine.Store().Receipts().GetByCommandID(ctx, cmdID); err == nil && found && existing.AggregateID != "" {
+			if proj, ok, err := b.backend.Engine.GetThreadProjection(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
+				var runID *domain.RunID
+				var status *string
+				if len(proj.Runs) > 0 {
+					r := proj.Runs[len(proj.Runs)-1]
+					id := r.ID
+					st := string(r.Status)
+					runID = &id
+					status = &st
+				}
+				return map[string]any{
+					"threadId":       proj.Thread.ID,
+					"link":           formatThreadLink(proj.Thread.ID),
+					"projectId":      proj.Thread.ProjectID,
+					"modelSelection": proj.Thread.ModelSelection,
+					"runId":          runID,
+					"status":         status,
+				}, nil
+			}
+		}
+	}
 	pid := domain.ProjectID(input.ProjectID)
 	if input.Scratch {
 		dir, err := os.MkdirTemp("", "xocode-scratch-*")
@@ -231,7 +257,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		return nil, err
 	}
 	createIn := orchestrator.CreateThreadInput{
-		CommandID:       domain.NewCommandID(),
+		CommandID:       cmdID,
 		ProjectID:       pid,
 		Title:           cmp.Or(strings.TrimSpace(input.Title), "New thread"),
 		ModelSelection:  model,

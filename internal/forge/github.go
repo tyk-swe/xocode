@@ -81,6 +81,13 @@ func prRefArg(target PullRequestIdentity) string {
 	return ""
 }
 
+func appendGHHostArg(args []string, host string) []string {
+	if h := strings.TrimSpace(host); h != "" && !strings.EqualFold(h, "github.com") {
+		return append(args, "--hostname", h)
+	}
+	return args
+}
+
 func parseActionsRunJob(rawLink string) (runID, jobID string) {
 	parts := strings.Split(rawLink, "/")
 	for i := 0; i < len(parts)-1; i++ {
@@ -124,6 +131,9 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
 			DetailsURL string `json:"detailsUrl"`
+			Context    string `json:"context"`
+			State      string `json:"state"`
+			TargetURL  string `json:"targetUrl"`
 		} `json:"statusCheckRollup"`
 		Comments []struct {
 			ID        string                 `json:"id"`
@@ -162,21 +172,50 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		ReviewDecision:      raw.ReviewDecision,
 	}
 	for _, c := range raw.Checks {
-		conc := strings.ToUpper(c.Conclusion)
-		switch {
-		case conc == "SUCCESS" || conc == "NEUTRAL" || conc == "SKIPPED":
-			res.ChecksPassed++
-		case conc == "" || strings.ToUpper(c.Status) != "COMPLETED":
-			res.ChecksPending++
-		default:
-			res.ChecksFailed = append(res.ChecksFailed, c.Name)
+		name := c.Name
+		if name == "" {
+			name = c.Context
 		}
-		res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
-			Name:       c.Name,
-			Status:     strings.ToLower(c.Status),
-			Conclusion: strings.ToLower(c.Conclusion),
-			URL:        c.DetailsURL,
-		})
+		checkURL := c.DetailsURL
+		if checkURL == "" {
+			checkURL = c.TargetURL
+		}
+		if c.Status != "" || c.Conclusion != "" {
+			conc := strings.ToUpper(c.Conclusion)
+			switch {
+			case conc == "SUCCESS" || conc == "NEUTRAL" || conc == "SKIPPED":
+				res.ChecksPassed++
+			case conc == "" || strings.ToUpper(c.Status) != "COMPLETED":
+				res.ChecksPending++
+			default:
+				res.ChecksFailed = append(res.ChecksFailed, name)
+			}
+			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
+				Name:       name,
+				Status:     strings.ToLower(c.Status),
+				Conclusion: strings.ToLower(c.Conclusion),
+				URL:        checkURL,
+			})
+			continue
+		}
+		state := strings.ToUpper(c.State)
+		switch state {
+		case "SUCCESS", "NEUTRAL", "SKIPPED":
+			res.ChecksPassed++
+			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
+				Name: name, Status: "completed", Conclusion: strings.ToLower(state), URL: checkURL,
+			})
+		case "", "PENDING", "EXPECTED":
+			res.ChecksPending++
+			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
+				Name: name, Status: "pending", URL: checkURL,
+			})
+		default:
+			res.ChecksFailed = append(res.ChecksFailed, name)
+			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
+				Name: name, Status: "completed", Conclusion: strings.ToLower(state), URL: checkURL,
+			})
+		}
 	}
 	for _, inc := range include {
 		switch inc {
@@ -218,12 +257,14 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 						}
 					}
 				}`
-				if tOut, err := g.runGH(ctx, cwd, "api", "graphql",
+				threadArgs := appendGHHostArg([]string{"api", "graphql"}, id.Host)
+				threadArgs = append(threadArgs,
 					"-f", "query="+q,
 					"-f", "owner="+owner,
 					"-f", "repo="+repo,
 					"-F", fmt.Sprintf("number=%d", id.Number),
-				); err == nil {
+				)
+				if tOut, err := g.runGH(ctx, cwd, threadArgs...); err == nil {
 					var gq struct {
 						Data struct {
 							Repository struct {
@@ -449,7 +490,9 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 	if body != "" {
 		if reviewThreadID != "" {
 			const replyMut = "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}"
-			if _, err := g.runGH(ctx, cwd, "api", "graphql", "-f", "query="+replyMut, "-f", "id="+reviewThreadID, "-f", "body="+body); err != nil {
+			replyArgs := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+			replyArgs = append(replyArgs, "-f", "query="+replyMut, "-f", "id="+reviewThreadID, "-f", "body="+body)
+			if _, err := g.runGH(ctx, cwd, replyArgs...); err != nil {
 				return false, nil, err
 			}
 			replied = true
@@ -473,7 +516,9 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 		if !*resolved {
 			mutation = "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 		}
-		if _, err := g.runGH(ctx, cwd, "api", "graphql", "-f", "query="+mutation, "-f", "id="+reviewThreadID); err != nil {
+		resolveArgs := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+		resolveArgs = append(resolveArgs, "-f", "query="+mutation, "-f", "id="+reviewThreadID)
+		if _, err := g.runGH(ctx, cwd, resolveArgs...); err != nil {
 			return replied, nil, err
 		}
 	}
@@ -550,7 +595,9 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 			return PullRequestIdentity{}, err
 		}
 		endpoint := fmt.Sprintf("repos/%s/pulls/%d/reviews", target.Repository, target.Number)
-		if _, err := g.runGHWithInput(ctx, in.Cwd, rawBody, "api", "--method", "POST", endpoint, "--input", "-"); err != nil {
+		apiArgs := appendGHHostArg([]string{"api", "--method", "POST"}, target.Host)
+		apiArgs = append(apiArgs, endpoint, "--input", "-")
+		if _, err := g.runGHWithInput(ctx, in.Cwd, rawBody, apiArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
 		return target, nil

@@ -92,13 +92,25 @@ func (r *GuideRunner) StartGuide(ctx context.Context, cwd string, target PullReq
 }
 
 func (r *GuideRunner) ReadGuide(ctx context.Context, cwd string, target PullRequestIdentity) (store.PRGuideRecord, string, bool, error) {
-	rec, found, err := r.store.PRGuides().Get(ctx, target.Host, target.Repository, target.Number)
-	if err != nil {
-		return store.PRGuideRecord{}, "", false, err
-	}
 	currentHead := ""
 	if pr, err := r.client.ReadPR(ctx, cwd, target, nil); err == nil {
 		currentHead = pr.HeadSHA
+		if pr.Host != "" {
+			target.Host = pr.Host
+		}
+		if pr.Repository != "" {
+			target.Repository = pr.Repository
+		}
+		if pr.Number > 0 {
+			target.Number = pr.Number
+		}
+		if pr.URL != "" {
+			target.URL = pr.URL
+		}
+	}
+	rec, found, err := r.store.PRGuides().Get(ctx, target.Host, target.Repository, target.Number)
+	if err != nil {
+		return store.PRGuideRecord{}, "", false, err
 	}
 	if !found {
 		return store.PRGuideRecord{

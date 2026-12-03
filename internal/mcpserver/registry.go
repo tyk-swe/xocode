@@ -37,6 +37,7 @@ type Backend struct {
 	PRGuides       *forge.GuideRunner
 	Config         func() config.Config
 	SaveConfig     func(config.Config) error
+	UpdateConfig   func(func(*config.Config) error) (config.Config, error)
 	UploadBaseURL  func() string
 	RegisterUpload func(token string, pending pendingUpload)
 	ConsumeUpload  func(token string) (pendingUpload, bool)

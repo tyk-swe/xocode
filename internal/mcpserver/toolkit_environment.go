@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -63,21 +65,47 @@ type envPrefsUpdateInput struct {
 	CustomInstructions          *string `json:"customInstructions,omitempty"`
 }
 
+func (b *toolkitBuilder) updateConfig(fn func(*config.Config) error) (config.Config, error) {
+	if b.backend.UpdateConfig != nil {
+		return b.backend.UpdateConfig(fn)
+	}
+	if b.backend.Config == nil || b.backend.SaveConfig == nil {
+		return config.Config{}, fail(ErrCodeOrchestrationError, "config persistence is unavailable")
+	}
+	cfg := b.backend.Config()
+	if cfg.MCPServers != nil {
+		cloned := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers))
+		for k, v := range cfg.MCPServers {
+			cloned[k] = v
+		}
+		cfg.MCPServers = cloned
+	}
+	if cfg.DisabledSkills != nil {
+		cfg.DisabledSkills = slices.Clone(cfg.DisabledSkills)
+	}
+	if err := fn(&cfg); err != nil {
+		return config.Config{}, err
+	}
+	if err := b.backend.SaveConfig(cfg); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
 func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context, input envPrefsUpdateInput) (any, error) {
 	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_environment_preferences_update"); err != nil {
 		return nil, err
 	}
-	if b.backend.Config == nil || b.backend.SaveConfig == nil {
-		return nil, fail(ErrCodeOrchestrationError, "config persistence is unavailable")
-	}
-	cfg := b.backend.Config()
-	if input.NewWorktreesStartFromOrigin != nil {
-		cfg.NewWorktreesStartFromOrigin = *input.NewWorktreesStartFromOrigin
-	}
-	if input.CustomInstructions != nil {
-		cfg.CustomInstructions = *input.CustomInstructions
-	}
-	if err := b.backend.SaveConfig(cfg); err != nil {
+	cfg, err := b.updateConfig(func(cfg *config.Config) error {
+		if input.NewWorktreesStartFromOrigin != nil {
+			cfg.NewWorktreesStartFromOrigin = *input.NewWorktreesStartFromOrigin
+		}
+		if input.CustomInstructions != nil {
+			cfg.CustomInstructions = *input.CustomInstructions
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, fail(ErrCodeOrchestrationError, err.Error())
 	}
 	return map[string]any{
@@ -245,29 +273,30 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 		}
 		return map[string]any{"servers": redactMCPServers(converted)}, nil
 	}
-	if b.backend.Config == nil || b.backend.SaveConfig == nil {
-		return nil, fail(ErrCodeOrchestrationError, "config persistence is unavailable")
-	}
-	cfg := b.backend.Config()
-	if cfg.MCPServers == nil {
-		cfg.MCPServers = make(map[string]domain.MCPServerConfig)
-	}
-	if input.Server == nil {
-		delete(cfg.MCPServers, name)
-	} else {
-		enabled := input.Server.Enabled == nil || *input.Server.Enabled
-		tr := domain.MCPServerTransport{Type: "http", URL: strings.TrimSpace(input.Server.URL), Headers: parseMCPVars(input.Server.Headers)}
-		if strings.TrimSpace(input.Server.Command) != "" {
-			tr = domain.MCPServerTransport{
-				Type:    "stdio",
-				Command: strings.TrimSpace(input.Server.Command),
-				Args:    input.Server.Args,
-				Env:     parseMCPVars(input.Server.Env),
-			}
+	cfg, err := b.updateConfig(func(cfg *config.Config) error {
+		next := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers)+1)
+		for k, v := range cfg.MCPServers {
+			next[k] = v
 		}
-		cfg.MCPServers[name] = domain.MCPServerConfig{Enabled: enabled, Transport: tr}
-	}
-	if err := b.backend.SaveConfig(cfg); err != nil {
+		if input.Server == nil {
+			delete(next, name)
+		} else {
+			enabled := input.Server.Enabled == nil || *input.Server.Enabled
+			tr := domain.MCPServerTransport{Type: "http", URL: strings.TrimSpace(input.Server.URL), Headers: parseMCPVars(input.Server.Headers)}
+			if strings.TrimSpace(input.Server.Command) != "" {
+				tr = domain.MCPServerTransport{
+					Type:    "stdio",
+					Command: strings.TrimSpace(input.Server.Command),
+					Args:    input.Server.Args,
+					Env:     parseMCPVars(input.Server.Env),
+				}
+			}
+			next[name] = domain.MCPServerConfig{Enabled: enabled, Transport: tr}
+		}
+		cfg.MCPServers = next
+		return nil
+	})
+	if err != nil {
 		return nil, fail(ErrCodeOrchestrationError, err.Error())
 	}
 	return map[string]any{"servers": redactMCPServers(cfg.MCPServers)}, nil
