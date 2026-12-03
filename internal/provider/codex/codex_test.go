@@ -679,8 +679,8 @@ func TestHelperProcess(t *testing.T) {
 				report, _ := json.Marshal(map[string]any{
 					"offered": offered,
 					"answers": []string{
-						elicit("xocode", map[string]any{}),
-						elicit("xocode", map[string]any{"title": map[string]any{"type": "string"}}),
+						elicit(provider.ToolServerName, map[string]any{}),
+						elicit(provider.ToolServerName, map[string]any{"title": map[string]any{"type": "string"}}),
 						elicit("tickets", map[string]any{}),
 					},
 				})
@@ -2178,14 +2178,17 @@ func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *tes
 					}
 					continue
 				}
-				var config map[string]struct {
-					URL     string            `json:"url"`
-					Headers map[string]string `json:"http_headers"`
-				}
+				var config map[string]json.RawMessage
 				if err := json.Unmarshal([]byte(raw), &config); err != nil {
 					t.Fatalf("%s config %q: %v", method, raw, err)
 				}
-				server := config["mcp_servers.xocode"]
+				var server struct {
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"http_headers"`
+				}
+				if err := json.Unmarshal(config["mcp_servers."+provider.ToolServerName], &server); err != nil {
+					t.Fatalf("%s mcp_servers.%s: %v", method, provider.ToolServerName, err)
+				}
 				if server.URL != tools.URL || server.Headers["Authorization"] != tools.Authorization() {
 					t.Fatalf("%s should offer the tool server: %s", method, raw)
 				}

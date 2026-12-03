@@ -69,23 +69,26 @@ type WorkflowAskOption struct {
 }
 
 type WorkflowRun struct {
-	ID            WorkflowRunID     `json:"id"`
-	ProjectID     ProjectID         `json:"projectId"`
-	WorkflowName  string            `json:"workflowName"`
-	Version       int               `json:"version"`
-	Title         string            `json:"title"`
-	Status        WorkflowRunStatus `json:"status"`
-	CurrentStep   int               `json:"currentStep"`
-	SourcePath    string            `json:"sourcePath,omitempty"`
-	DefinitionRaw string            `json:"definitionRaw,omitempty"`
-	Inputs        map[string]any    `json:"inputs,omitempty"`
-	Detail        string            `json:"detail,omitempty"`
-	Result        any               `json:"result,omitempty"`
-	ParentRunID   *WorkflowRunID    `json:"parentRunId,omitempty"`
-	ParentStep    string            `json:"parentStep,omitempty"`
-	StartedAt     time.Time         `json:"startedAt"`
-	UpdatedAt     time.Time         `json:"updatedAt"`
-	EndedAt       *time.Time        `json:"endedAt,omitempty"`
+	ID             WorkflowRunID     `json:"id"`
+	ProjectID      ProjectID         `json:"projectId"`
+	WorkflowName   string            `json:"workflowName"`
+	IdempotencyKey string            `json:"idempotencyKey,omitempty"`
+	Tags           []string          `json:"tags,omitempty"`
+	Subject        string            `json:"subject,omitempty"`
+	Version        int               `json:"version"`
+	Title          string            `json:"title"`
+	Status         WorkflowRunStatus `json:"status"`
+	CurrentStep    int               `json:"currentStep"`
+	SourcePath     string            `json:"sourcePath,omitempty"`
+	DefinitionRaw  string            `json:"definitionRaw,omitempty"`
+	Inputs         map[string]any    `json:"inputs,omitempty"`
+	Detail         string            `json:"detail,omitempty"`
+	Result         any               `json:"result,omitempty"`
+	ParentRunID    *WorkflowRunID    `json:"parentRunId,omitempty"`
+	ParentStep     string            `json:"parentStep,omitempty"`
+	StartedAt      time.Time         `json:"startedAt"`
+	UpdatedAt      time.Time         `json:"updatedAt"`
+	EndedAt        *time.Time        `json:"endedAt,omitempty"`
 }
 
 type WorkflowStep struct {
@@ -111,6 +114,7 @@ type WorkflowAsk struct {
 	WorkflowRunID WorkflowRunID       `json:"workflowRunId"`
 	StepID        WorkflowStepID      `json:"stepId"`
 	StepName      string              `json:"stepName"`
+	Kind          string              `json:"kind,omitempty"`
 	Status        WorkflowAskStatus   `json:"status"`
 	Question      string              `json:"question"`
 	Choices       []WorkflowAskOption `json:"choices,omitempty"`

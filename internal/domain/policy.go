@@ -106,6 +106,7 @@ const (
 	RequestKindDynamicToolCall RequestKind = "dynamic_tool_call"
 	RequestKindUserInput       RequestKind = "user_input"
 	RequestKindAuthRefresh     RequestKind = "auth_refresh"
+	RequestKindSecret          RequestKind = "secret_request"
 )
 
 type ApprovalDecision string

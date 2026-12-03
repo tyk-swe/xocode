@@ -1,0 +1,308 @@
+package mcpserver
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/proc"
+)
+
+func (b *toolkitBuilder) registerProjectTools() {
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_list",
+		Description: "List registered projects.",
+		Annotations: readOnlyAnnotations(),
+	}, true, b.handleProjectList)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_read",
+		Description: "Read one project: workspace and saved scripts.",
+		Annotations: readOnlyAnnotations(),
+	}, true, b.handleProjectRead)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_create",
+		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo.",
+		Annotations: writeAnnotations(true),
+	}, true, b.handleProjectCreate)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_update",
+		Description: "Update one project's settings. Omitted fields are unchanged.",
+		Annotations: writeAnnotations(true),
+	}, true, b.handleProjectUpdate)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_delete",
+		Description: "Delete one project registration. Folder on disk stays.",
+		Annotations: writeAnnotations(true),
+	}, true, b.handleProjectDelete)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_project_clone",
+		Description: "Clone a git repository into a new or empty destinationPath.",
+		Annotations: openWorldAnnotations(false, true),
+	}, true, b.handleProjectClone)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "xo_thread_launch",
+		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema.",
+		Annotations: openWorldAnnotations(false, true),
+	}, true, b.handleThreadLaunch)
+}
+
+type projectListInput struct {
+	Cursor int `json:"cursor,omitempty"`
+	Limit  int `json:"limit,omitempty"`
+}
+
+func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectListInput) (any, error) {
+	projects, err := b.backend.Engine.Store().Projects().List(ctx, false)
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	limit := clampPositiveInt(input.Limit, 50, 100)
+	start := min(max(input.Cursor, 0), len(projects))
+	end := min(start+limit, len(projects))
+	var next *int
+	if end < len(projects) {
+		next = &end
+	}
+	return map[string]any{"projects": projects[start:end], "nextCursor": next}, nil
+}
+
+type projectIDInput struct {
+	ProjectID string `json:"projectId"`
+	Force     bool   `json:"force,omitempty"`
+}
+
+func (b *toolkitBuilder) handleProjectRead(ctx context.Context, input projectIDInput) (domain.Project, error) {
+	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	if err != nil {
+		return domain.Project{}, mapOrchestratorError(err)
+	}
+	if !ok {
+		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+	}
+	return p, nil
+}
+
+type projectCreateInput struct {
+	Title                        string `json:"title"`
+	WorkspaceRoot                string `json:"workspaceRoot,omitempty"`
+	CreateWorkspaceRootIfMissing bool   `json:"createWorkspaceRootIfMissing,omitempty"`
+}
+
+func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+	root := strings.TrimSpace(input.WorkspaceRoot)
+	if root == "" {
+		base, err := os.MkdirTemp("", "xocode-project-*")
+		if err != nil {
+			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+		}
+		root = base
+		cmd := exec.CommandContext(ctx, "git", "init")
+		cmd.Dir = root
+		proc.KillGroupOnCancel(cmd)
+		_ = cmd.Run()
+	} else if input.CreateWorkspaceRootIfMissing {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+		}
+	}
+	p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
+		WorkspaceRoot: root,
+	})
+	if err != nil {
+		return domain.Project{}, mapOrchestratorError(err)
+	}
+	return p, nil
+}
+
+type projectUpdateInput struct {
+	ProjectID              string                  `json:"projectId"`
+	Title                  *string                 `json:"title,omitempty"`
+	DefaultUseWorktree     *bool                   `json:"defaultUseWorktree,omitempty"`
+	DefaultStartFromOrigin *bool                   `json:"defaultStartFromOrigin,omitempty"`
+	Scripts                *[]domain.ProjectScript `json:"scripts,omitempty"`
+}
+
+func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectUpdateInput) (domain.Project, error) {
+	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	if err != nil {
+		return domain.Project{}, mapOrchestratorError(err)
+	}
+	if !ok {
+		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+	}
+	if input.Title != nil {
+		p.Title = strings.TrimSpace(*input.Title)
+	}
+	if input.DefaultUseWorktree != nil {
+		p.DefaultUseWorktree = *input.DefaultUseWorktree
+	}
+	if input.DefaultStartFromOrigin != nil {
+		p.DefaultStartFromOrigin = input.DefaultStartFromOrigin
+	}
+	if input.Scripts != nil {
+		p.Scripts = *input.Scripts
+	}
+	if err := b.backend.Engine.UpdateProject(ctx, p); err != nil {
+		return domain.Project{}, mapOrchestratorError(err)
+	}
+	return p, nil
+}
+
+func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectIDInput) (map[string]any, error) {
+	if err := b.backend.Engine.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	return map[string]any{"projectId": input.ProjectID, "deleted": true}, nil
+}
+
+type projectCloneInput struct {
+	URL             string `json:"url"`
+	DestinationPath string `json:"destinationPath"`
+}
+
+func (b *toolkitBuilder) handleProjectClone(ctx context.Context, input projectCloneInput) (map[string]any, error) {
+	if strings.TrimSpace(input.URL) == "" || strings.TrimSpace(input.DestinationPath) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "url and destinationPath are required")
+	}
+	cmd := exec.CommandContext(ctx, "git", "clone", input.URL, input.DestinationPath)
+	proc.KillGroupOnCancel(cmd)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, failf(ErrCodeOrchestrationError, "git clone failed: %s", strings.TrimSpace(string(out)))
+	}
+	return map[string]any{"destinationPath": input.DestinationPath, "cloned": true}, nil
+}
+
+type threadLaunchInput struct {
+	ProjectID         string                    `json:"projectId,omitempty"`
+	Scratch           bool                      `json:"scratch,omitempty"`
+	Title             string                    `json:"title"`
+	ModelSelection    *domain.ModelSelection    `json:"modelSelection,omitempty"`
+	RuntimeMode       string                    `json:"runtimeMode,omitempty"`
+	InteractionMode   string                    `json:"interactionMode,omitempty"`
+	WorkspaceStrategy *domain.WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
+	Message           string                    `json:"message,omitempty"`
+	OutputSchema      map[string]any            `json:"outputSchema,omitempty"`
+	ClientRequestID   string                    `json:"clientRequestId,omitempty"`
+}
+
+func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLaunchInput) (any, error) {
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	cmdID := domain.NewCommandID()
+	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
+		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", b.scope.ThreadID, reqID))
+		if existing, found, err := b.backend.Engine.Store().Receipts().GetByCommandID(ctx, cmdID); err == nil && found && existing.AggregateID != "" {
+			if proj, ok, err := b.backend.Engine.GetThreadProjection(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
+				var runID *domain.RunID
+				var status *string
+				if len(proj.Runs) > 0 {
+					r := proj.Runs[len(proj.Runs)-1]
+					id := r.ID
+					st := string(r.Status)
+					runID = &id
+					status = &st
+				}
+				return map[string]any{
+					"threadId":       proj.Thread.ID,
+					"link":           formatThreadLink(proj.Thread.ID),
+					"projectId":      proj.Thread.ProjectID,
+					"modelSelection": proj.Thread.ModelSelection,
+					"runId":          runID,
+					"status":         status,
+				}, nil
+			}
+		}
+	}
+	pid := domain.ProjectID(input.ProjectID)
+	if input.Scratch {
+		dir, err := os.MkdirTemp("", "xocode-scratch-*")
+		if err != nil {
+			return nil, fail(ErrCodeOrchestrationError, err.Error())
+		}
+		p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
+			Title:         cmp.Or(strings.TrimSpace(input.Title), "Scratch"),
+			WorkspaceRoot: dir,
+		})
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		pid = p.ID
+	} else if pid == "" {
+		pid = caller.Thread.ProjectID
+	}
+	model := caller.Thread.ModelSelection
+	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
+		model = *input.ModelSelection
+	}
+	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
+	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
+	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+		return nil, err
+	}
+	createIn := orchestrator.CreateThreadInput{
+		CommandID:       cmdID,
+		ProjectID:       pid,
+		Title:           cmp.Or(strings.TrimSpace(input.Title), "New thread"),
+		ModelSelection:  model,
+		RuntimeMode:     rm,
+		InteractionMode: im,
+		CreatedBy:       domain.ActorAgent,
+		CreationSource:  domain.CreationSourceProvider,
+	}
+	if input.WorkspaceStrategy != nil {
+		switch input.WorkspaceStrategy.Type {
+		case "worktree":
+			createIn.CreateWorktree = true
+			createIn.Branch = input.WorkspaceStrategy.Branch
+			createIn.BaseBranch = input.WorkspaceStrategy.BaseRef
+		case "existing_worktree":
+			createIn.WorktreePath = input.WorkspaceStrategy.WorktreePath
+			createIn.Branch = input.WorkspaceStrategy.Branch
+		}
+	}
+	if msg := strings.TrimSpace(input.Message); msg != "" {
+		createIn.InitialMessage = &domain.InitialMessageInput{
+			MessageID:    domain.NewMessageID(),
+			Text:         msg,
+			OutputSchema: input.OutputSchema,
+		}
+	}
+	proj, err := b.backend.Engine.CreateThread(ctx, createIn)
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	var runID *domain.RunID
+	var status *string
+	if len(proj.Runs) > 0 {
+		r := proj.Runs[len(proj.Runs)-1]
+		id := r.ID
+		st := string(r.Status)
+		runID = &id
+		status = &st
+	}
+	return map[string]any{
+		"threadId":       proj.Thread.ID,
+		"link":           formatThreadLink(proj.Thread.ID),
+		"projectId":      proj.Thread.ProjectID,
+		"modelSelection": proj.Thread.ModelSelection,
+		"runId":          runID,
+		"status":         status,
+	}, nil
+}

@@ -36,8 +36,8 @@ func serveHarness(t *testing.T, runDir string) (*testkit.ScenarioHarness, *mcpse
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	if err := server.Serve(mcpserver.Backend{
-		Orchestrator: h.Engine,
-		Instances:    []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Engine:    h.Engine,
+		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return []provider.ProbeResult{h.Mock.Probe(ctx)}
 		},
@@ -92,8 +92,11 @@ type taskReply struct {
 	Status        domain.SubagentStatus `json:"status"`
 	Summary       string                `json:"summary"`
 
-	PendingApproval bool `json:"pendingApproval"`
-	PendingQuestion bool `json:"pendingQuestion"`
+	PendingApproval *struct {
+		RequestID string `json:"requestId"`
+		Kind      string `json:"kind"`
+	} `json:"pendingApproval"`
+	PendingQuestion bool `json:"hasPendingQuestion"`
 }
 
 func call(t *testing.T, session *mcp.ClientSession, tool string, arguments map[string]any) (string, bool) {
@@ -140,17 +143,17 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 	session := agent(t, overHTTP(tools))
 
 	capabilities := reply[struct {
-		Thread struct {
-			ThreadID domain.ThreadID `json:"threadId"`
-		} `json:"thread"`
-		Providers []struct {
+		ParentThreadID domain.ThreadID `json:"parentThreadId"`
+		Providers      []struct {
 			ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId"`
-			Models             []string                  `json:"models"`
-			RuntimeModes       []domain.RuntimeMode      `json:"runtimeModes"`
+			Models             []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+			RuntimeModes []domain.RuntimeMode `json:"runtimeModes"`
 		} `json:"providers"`
 	}](t, session, "orchestrator_capabilities", map[string]any{"search": "model-2"})
-	if capabilities.Thread.ThreadID != parent || len(capabilities.Providers) != 1 ||
-		!slices.Equal(capabilities.Providers[0].Models, []string{"mock-model-2"}) ||
+	if capabilities.ParentThreadID != parent || len(capabilities.Providers) != 1 ||
+		len(capabilities.Providers[0].Models) != 1 || capabilities.Providers[0].Models[0].ID != "mock-model-2" ||
 		len(capabilities.Providers[0].RuntimeModes) == 0 {
 		t.Fatalf("capabilities = %+v", capabilities)
 	}
@@ -186,8 +189,8 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 	}) {
 		t.Fatalf("the parent was not told about %s: %+v", started.TaskID, parentProj.Messages)
 	}
-	if _, offered := h.Mock.ToolServer(started.ChildThreadID); offered {
-		t.Fatal("a delegated thread was offered tools to delegate further")
+	if childTools, offered := h.Mock.ToolServer(started.ChildThreadID); !offered || !childTools.IsSubagent {
+		t.Fatalf("delegated thread should receive scoped subagent tools, offered=%v isSubagent=%v", offered, childTools.IsSubagent)
 	}
 
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -208,7 +211,7 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 			return r.Status == domain.RuntimeRequestPending
 		})
 	})
-	if waiting := reply[taskReply](t, session, "task_status", map[string]any{"taskId": string(blocked.TaskID)}); !waiting.PendingApproval || waiting.PendingQuestion {
+	if waiting := reply[taskReply](t, session, "task_status", map[string]any{"taskId": string(blocked.TaskID)}); waiting.PendingApproval == nil || waiting.PendingQuestion {
 		t.Fatalf("task_status should say the task waits for an approval, got %+v", waiting)
 	}
 	reply[taskReply](t, session, "task_cancel", map[string]any{"taskId": string(blocked.TaskID)})
@@ -330,7 +333,7 @@ func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
 	go func() { done <- mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
 
 	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
-	if initRes := session.InitializeResult(); initRes == nil || !strings.Contains(initRes.Instructions, "delegate_task") {
+	if initRes := session.InitializeResult(); initRes == nil || !strings.Contains(initRes.Instructions, "orchestrator_capabilities") {
 		t.Fatalf("bridge must forward MCP server instructions, got %+v", initRes)
 	}
 	listed, err := session.ListTools(context.Background(), nil)
@@ -459,8 +462,8 @@ func TestShutdownDrainsInFlightToolHandler(t *testing.T) {
 	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	if err := server.Serve(mcpserver.Backend{
-		Orchestrator: h.Engine,
-		Instances:    []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Engine:    h.Engine,
+		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			close(entered)
 			<-release
@@ -499,5 +502,83 @@ func TestShutdownDrainsInFlightToolHandler(t *testing.T) {
 	}
 	if err := <-shutdownDone; err != nil {
 		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+type headerTransport struct {
+	auth     string
+	exposure string
+}
+
+func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	cloned := r.Clone(r.Context())
+	cloned.Header.Set("Authorization", h.auth)
+	if h.exposure != "" {
+		cloned.Header.Set(provider.ToolExposureHeader, h.exposure)
+	}
+	return http.DefaultTransport.RoundTrip(cloned)
+}
+
+func TestDeferredExposureSendToUserAndCallOnce(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Deferred")
+
+	proxySession := agent(t, &mcp.StreamableClientTransport{
+		Endpoint: tools.URL,
+		HTTPClient: &http.Client{Transport: headerTransport{
+			auth:     tools.Authorization(),
+			exposure: "deferred-proxy",
+		}},
+		DisableStandaloneSSE: true,
+	})
+	listed, err := proxySession.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	names := make([]string, 0, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		names = append(names, tool.Name)
+	}
+	if !slices.Contains(names, mcpserver.ToolSearchName) || !slices.Contains(names, mcpserver.ToolCallName) {
+		t.Fatalf("deferred-proxy must list tool_search and tool_call, got %v", names)
+	}
+	if slices.Contains(names, "xo_worktree_status") {
+		t.Fatalf("deferred-proxy should not eagerly list xo_worktree_status: %v", names)
+	}
+
+	searchRes := reply[struct {
+		Tools []mcpserver.ListedTool `json:"tools"`
+	}](t, proxySession, mcpserver.ToolSearchName, map[string]any{"query": "remind"})
+	if !slices.ContainsFunc(searchRes.Tools, func(item mcpserver.ListedTool) bool { return item.Name == "schedule_task" }) {
+		t.Fatalf("expected remind alias to find schedule_task, got %+v", searchRes.Tools)
+	}
+
+	wtText, failed := call(t, proxySession, mcpserver.ToolCallName, map[string]any{
+		"name":      "xo_worktree_status",
+		"arguments": map[string]any{},
+	})
+	if failed || !strings.Contains(wtText, "projectWorkspaceRoot") {
+		t.Fatalf("tool_call xo_worktree_status failed=%v text=%s", failed, wtText)
+	}
+
+	fullSession := agent(t, overHTTP(tools))
+	msgText, failed := call(t, fullSession, "send_to_user", map[string]any{"message": "Draft ready for review"})
+	if failed || !strings.Contains(msgText, "Draft ready for review") {
+		t.Fatalf("send_to_user failed=%v text=%s", failed, msgText)
+	}
+	proj, ok, err := h.Engine.GetThreadProjection(context.Background(), parent)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	if !slices.ContainsFunc(proj.TurnItems, func(it domain.TurnItem) bool {
+		return it.Type == domain.TurnItemSendToUser && it.Text == "Draft ready for review"
+	}) {
+		t.Fatalf("expected TurnItemSendToUser in projection")
+	}
+
+	onceOut, err := mcpserver.CallOnce(context.Background(), tools, "xo_worktree_status", "{}")
+	if err != nil || !strings.Contains(onceOut, "projectWorkspaceRoot") {
+		t.Fatalf("CallOnce: out=%q err=%v", onceOut, err)
 	}
 }

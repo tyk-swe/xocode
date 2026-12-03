@@ -291,6 +291,57 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 	return diffTreeRefs(ctx, repoRoot, emptyTree, commitOID, "", sha, "", commitOID, cfg, defaultCommandTimeout)
 }
 
+func ResolveOriginBaseBranch(ctx context.Context, repoRoot string) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "resolve-origin-base", defaultCommandTimeout,
+		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",
+		"refs/remotes/origin/HEAD",
+		"refs/remotes/origin/main",
+		"refs/remotes/origin/master",
+	)
+	if err != nil {
+		if isContextError(err) {
+			return "", err
+		}
+		return "", nil
+	}
+	present := make(map[string]bool)
+	var originHeadTarget string
+	for line := range strings.Lines(string(res.stdout)) {
+		parts := strings.SplitN(strings.TrimRight(line, "\r\n"), "\x00", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		refName, symref, objType := parts[0], parts[1], parts[2]
+		if refName == "refs/remotes/origin/HEAD" && symref != "" {
+			originHeadTarget = symref
+		}
+		if objType == "commit" || objType == "tag" {
+			present[refName] = true
+		}
+	}
+	if originHeadTarget != "" {
+		if present["refs/remotes/"+originHeadTarget] {
+			return originHeadTarget, nil
+		}
+		if _, ok, rerr := resolveCommitRef(ctx, repoRoot, originHeadTarget, defaultCommandTimeout); rerr != nil {
+			if isContextError(rerr) {
+				return "", rerr
+			}
+		} else if ok {
+			return originHeadTarget, nil
+		}
+	}
+	for _, c := range []struct{ ref, name string }{
+		{"refs/remotes/origin/main", "origin/main"},
+		{"refs/remotes/origin/master", "origin/master"},
+	} {
+		if present[c.ref] {
+			return c.name, nil
+		}
+	}
+	return "", nil
+}
+
 func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duration) (string, error) {
 	res, err := runGitArgs(ctx, repoRoot, "detect-base-branch", timeout,
 		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",

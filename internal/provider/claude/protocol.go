@@ -15,18 +15,20 @@ import (
 )
 
 type LaunchOptions struct {
-	Binary          string
-	ExtraArgs       []string
-	CWD             string
-	Env             []string
-	Model           string
-	Effort          string
-	Settings        map[string]any
-	PermissionMode  string
-	ResumeSessionID string
-	ForkSession     bool
-	IncludePartials bool
-	ToolConfig      string
+	Binary             string
+	ExtraArgs          []string
+	CWD                string
+	Env                []string
+	Model              string
+	Effort             string
+	Settings           map[string]any
+	PermissionMode     string
+	ResumeSessionID    string
+	ForkSession        bool
+	IncludePartials    bool
+	ToolConfig         string
+	AppendSystemPrompt string
+	DisallowedTools    []string
 }
 
 func IsValidCLIEffort(effort string) bool {
@@ -79,6 +81,12 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	}
 	if opts.ToolConfig != "" {
 		args = append(args, "--mcp-config", opts.ToolConfig, "--allowedTools", "mcp__"+provider.ToolServerName+"__*")
+	}
+	if opts.AppendSystemPrompt != "" {
+		args = append(args, "--append-system-prompt", opts.AppendSystemPrompt)
+	}
+	for _, disallowed := range opts.DisallowedTools {
+		args = append(args, "--disallowedTools", disallowed)
 	}
 	if mode := strings.TrimSpace(opts.PermissionMode); mode != "" {
 		args = append(args, "--permission-mode", mode)

@@ -287,18 +287,24 @@ type CollaborationMode struct {
 	Settings map[string]any `json:"settings,omitempty"`
 }
 
+type AdditionalContextEntry struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
 type TurnStartParams struct {
-	ThreadID          string             `json:"threadId"`
-	Input             []UserInputItem    `json:"input"`
-	Model             string             `json:"model,omitempty"`
-	CWD               string             `json:"cwd,omitempty"`
-	ApprovalPolicy    any                `json:"approvalPolicy,omitempty"`
-	ApprovalsReviewer string             `json:"approvalsReviewer,omitempty"`
-	SandboxPolicy     any                `json:"sandboxPolicy,omitempty"`
-	Effort            string             `json:"effort,omitempty"`
-	ServiceTier       string             `json:"serviceTier,omitempty"`
-	Summary           string             `json:"summary,omitempty"`
-	CollaborationMode *CollaborationMode `json:"collaborationMode,omitempty"`
+	ThreadID          string                            `json:"threadId"`
+	Input             []UserInputItem                   `json:"input"`
+	AdditionalContext map[string]AdditionalContextEntry `json:"additionalContext,omitempty"`
+	Model             string                            `json:"model,omitempty"`
+	CWD               string                            `json:"cwd,omitempty"`
+	ApprovalPolicy    any                               `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer string                            `json:"approvalsReviewer,omitempty"`
+	SandboxPolicy     any                               `json:"sandboxPolicy,omitempty"`
+	Effort            string                            `json:"effort,omitempty"`
+	ServiceTier       string                            `json:"serviceTier,omitempty"`
+	Summary           string                            `json:"summary,omitempty"`
+	CollaborationMode *CollaborationMode                `json:"collaborationMode,omitempty"`
 }
 
 type TurnErrorPayload struct {

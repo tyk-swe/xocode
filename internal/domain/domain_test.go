@@ -385,3 +385,41 @@ func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
 		t.Fatalf("expected subsequent completed run to clear LastError, got %q (%s)", shell.LastError, shell.LastErrorClass)
 	}
 }
+
+func TestBuildThreadShellReflectsBackgroundWaits(t *testing.T) {
+	now := time.Now().UTC()
+	tid := NewThreadID()
+	run1 := NewRunID()
+	proj := ThreadProjection{
+		Thread: AppThread{
+			ID:        tid,
+			ProjectID: NewProjectID(),
+			Title:     "Bg wait",
+			CreatedAt: now,
+			BackgroundWaits: []BackgroundWaitTask{
+				{TaskID: "bg_1", Kind: "command", Awaited: true},
+			},
+		},
+		Runs: []Run{
+			{ID: run1, ThreadID: tid, Ordinal: 1, Status: RunStatusCompleted, RequestedAt: now, CompletedAt: &now},
+		},
+		UpdatedAt: now,
+	}
+
+	shell := BuildThreadShell(proj)
+	if shell.ActiveBackgroundWaitCount != 1 {
+		t.Fatalf("ActiveBackgroundWaitCount = %d, want 1", shell.ActiveBackgroundWaitCount)
+	}
+	if shell.StatusPill() != StatusPillWorking {
+		t.Fatalf("StatusPill() = %q, want %q", shell.StatusPill(), StatusPillWorking)
+	}
+	if shell.HasUnseenCompletion {
+		t.Fatal("expected HasUnseenCompletion false while background wait is active")
+	}
+
+	proj.Thread.BackgroundWaits = nil
+	shell = BuildThreadShell(proj)
+	if shell.StatusPill() != StatusPillDone {
+		t.Fatalf("StatusPill() after clearing waits = %q, want %q", shell.StatusPill(), StatusPillDone)
+	}
+}

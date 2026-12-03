@@ -70,46 +70,48 @@ const (
 )
 
 type ThreadShell struct {
-	ID                     ThreadID                      `json:"id"`
-	ProjectID              ProjectID                     `json:"projectId"`
-	Title                  string                        `json:"title"`
-	ProviderInstanceID     ProviderInstanceID            `json:"providerInstanceId"`
-	ModelSelection         ModelSelection                `json:"modelSelection"`
-	RuntimeMode            RuntimeMode                   `json:"runtimeMode"`
-	InteractionMode        InteractionMode               `json:"interactionMode"`
-	Branch                 string                        `json:"branch,omitempty"`
-	WorktreePath           string                        `json:"worktreePath,omitempty"`
-	UsesIsolatedWorktree   bool                          `json:"usesIsolatedWorktree,omitempty"`
-	Lineage                ThreadLineage                 `json:"lineage"`
-	ForkedFrom             *ThreadForkOrigin             `json:"forkedFrom,omitempty"`
-	WorkflowOrigin         *ThreadWorkflowOrigin         `json:"workflowOrigin,omitempty"`
-	ActiveProviderThreadID *ProviderThreadID             `json:"activeProviderThreadId,omitempty"`
-	LatestRunID            *RunID                        `json:"latestRunId,omitempty"`
-	ActiveRunID            *RunID                        `json:"activeRunId,omitempty"`
-	QueuedRunCount         int                           `json:"queuedRunCount"`
-	HeldQueuedRunCount     int                           `json:"heldQueuedRunCount,omitempty"`
-	Status                 ShellThreadStatus             `json:"status"`
-	LastError              string                        `json:"lastError,omitempty"`
-	LastErrorClass         ProviderFailureClass          `json:"lastErrorClass,omitempty"`
-	PendingRuntimeRequest  *PendingRuntimeRequestSummary `json:"pendingRuntimeRequest,omitempty"`
-	LatestVisibleMessage   *LatestVisibleMessageSummary  `json:"latestVisibleMessage,omitempty"`
-	HasActionablePlan      bool                          `json:"hasActionablePlan"`
-	HasUnseenCompletion    bool                          `json:"hasUnseenCompletion,omitempty"`
-	HasUnseenFailure       bool                          `json:"hasUnseenFailure,omitempty"`
-	Pinned                 bool                          `json:"pinned,omitempty"`
-	PinnedAt               *time.Time                    `json:"pinnedAt,omitempty"`
-	Settled                bool                          `json:"settled,omitempty"`
-	SettledAt              *time.Time                    `json:"settledAt,omitempty"`
-	LastReadAt             *time.Time                    `json:"lastReadAt,omitempty"`
-	ItemCount              int                           `json:"itemCount"`
-	CheckpointCount        int                           `json:"checkpointCount"`
-	SubagentCount          int                           `json:"subagentCount"`
-	RunningTaskCount       int                           `json:"runningTaskCount,omitempty"`
-	RunningNativeCount     int                           `json:"runningNativeCount,omitempty"`
-	CreatedAt              time.Time                     `json:"createdAt"`
-	UpdatedAt              time.Time                     `json:"updatedAt"`
-	ArchivedAt             *time.Time                    `json:"archivedAt,omitempty"`
-	DeletedAt              *time.Time                    `json:"deletedAt,omitempty"`
+	ID                        ThreadID                      `json:"id"`
+	ProjectID                 ProjectID                     `json:"projectId"`
+	Title                     string                        `json:"title"`
+	ProviderInstanceID        ProviderInstanceID            `json:"providerInstanceId"`
+	ModelSelection            ModelSelection                `json:"modelSelection"`
+	RuntimeMode               RuntimeMode                   `json:"runtimeMode"`
+	InteractionMode           InteractionMode               `json:"interactionMode"`
+	Branch                    string                        `json:"branch,omitempty"`
+	WorktreePath              string                        `json:"worktreePath,omitempty"`
+	UsesIsolatedWorktree      bool                          `json:"usesIsolatedWorktree,omitempty"`
+	Lineage                   ThreadLineage                 `json:"lineage"`
+	ForkedFrom                *ThreadForkOrigin             `json:"forkedFrom,omitempty"`
+	WorkflowOrigin            *ThreadWorkflowOrigin         `json:"workflowOrigin,omitempty"`
+	ActiveProviderThreadID    *ProviderThreadID             `json:"activeProviderThreadId,omitempty"`
+	LatestRunID               *RunID                        `json:"latestRunId,omitempty"`
+	ActiveRunID               *RunID                        `json:"activeRunId,omitempty"`
+	QueuedRunCount            int                           `json:"queuedRunCount"`
+	HeldQueuedRunCount        int                           `json:"heldQueuedRunCount,omitempty"`
+	Status                    ShellThreadStatus             `json:"status"`
+	LastError                 string                        `json:"lastError,omitempty"`
+	LastErrorClass            ProviderFailureClass          `json:"lastErrorClass,omitempty"`
+	PendingRuntimeRequest     *PendingRuntimeRequestSummary `json:"pendingRuntimeRequest,omitempty"`
+	LatestVisibleMessage      *LatestVisibleMessageSummary  `json:"latestVisibleMessage,omitempty"`
+	HasActionablePlan         bool                          `json:"hasActionablePlan"`
+	HasUnseenCompletion       bool                          `json:"hasUnseenCompletion,omitempty"`
+	HasUnseenFailure          bool                          `json:"hasUnseenFailure,omitempty"`
+	Pinned                    bool                          `json:"pinned,omitempty"`
+	PinnedAt                  *time.Time                    `json:"pinnedAt,omitempty"`
+	Settled                   bool                          `json:"settled,omitempty"`
+	SettledAt                 *time.Time                    `json:"settledAt,omitempty"`
+	SnoozedUntil              *time.Time                    `json:"snoozedUntil,omitempty"`
+	LastReadAt                *time.Time                    `json:"lastReadAt,omitempty"`
+	ItemCount                 int                           `json:"itemCount"`
+	CheckpointCount           int                           `json:"checkpointCount"`
+	SubagentCount             int                           `json:"subagentCount"`
+	RunningTaskCount          int                           `json:"runningTaskCount,omitempty"`
+	RunningNativeCount        int                           `json:"runningNativeCount,omitempty"`
+	ActiveBackgroundWaitCount int                           `json:"activeBackgroundWaitCount,omitempty"`
+	CreatedAt                 time.Time                     `json:"createdAt"`
+	UpdatedAt                 time.Time                     `json:"updatedAt"`
+	ArchivedAt                *time.Time                    `json:"archivedAt,omitempty"`
+	DeletedAt                 *time.Time                    `json:"deletedAt,omitempty"`
 }
 
 func (s ThreadShell) IsIsolatedWorktree() bool {
@@ -123,7 +125,7 @@ func (s ThreadShell) StatusPill() ThreadStatusPill {
 		}
 		return StatusPillApproval
 	}
-	if s.ActiveRunID != nil || IsRunActive(RunStatus(s.Status)) {
+	if s.ActiveRunID != nil || s.ActiveBackgroundWaitCount > 0 || IsRunActive(RunStatus(s.Status)) {
 		return StatusPillWorking
 	}
 	if s.HasUnseenFailure {
@@ -214,36 +216,45 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 	}
 
+	activeWaits := 0
+	for _, w := range p.Thread.BackgroundWaits {
+		if w.Awaited {
+			activeWaits++
+		}
+	}
+
 	shell := ThreadShell{
-		ID:                     p.Thread.ID,
-		ProjectID:              p.Thread.ProjectID,
-		Title:                  p.Thread.Title,
-		ProviderInstanceID:     p.Thread.ProviderInstanceID,
-		ModelSelection:         p.Thread.ModelSelection,
-		RuntimeMode:            p.Thread.RuntimeMode,
-		InteractionMode:        p.Thread.InteractionMode,
-		Branch:                 p.Thread.Branch,
-		WorktreePath:           p.Thread.WorktreePath,
-		UsesIsolatedWorktree:   p.Thread.IsIsolatedWorktree(),
-		Lineage:                p.Thread.Lineage,
-		ForkedFrom:             p.Thread.ForkedFrom,
-		WorkflowOrigin:         p.Thread.WorkflowOrigin,
-		ActiveProviderThreadID: p.Thread.ActiveProviderThreadID,
-		Status:                 ShellStatusIdle,
-		Pinned:                 p.Thread.PinnedAt != nil,
-		PinnedAt:               p.Thread.PinnedAt,
-		Settled:                p.Thread.SettledAt != nil,
-		SettledAt:              p.Thread.SettledAt,
-		LastReadAt:             p.Thread.LastReadAt,
-		ItemCount:              len(p.TurnItems),
-		CheckpointCount:        len(p.Checkpoints),
-		SubagentCount:          len(p.Subagents),
-		RunningTaskCount:       runningTasks,
-		RunningNativeCount:     runningNative,
-		CreatedAt:              p.Thread.CreatedAt,
-		UpdatedAt:              p.UpdatedAt,
-		ArchivedAt:             p.Thread.ArchivedAt,
-		DeletedAt:              p.Thread.DeletedAt,
+		ID:                        p.Thread.ID,
+		ProjectID:                 p.Thread.ProjectID,
+		Title:                     p.Thread.Title,
+		ProviderInstanceID:        p.Thread.ProviderInstanceID,
+		ModelSelection:            p.Thread.ModelSelection,
+		RuntimeMode:               p.Thread.RuntimeMode,
+		InteractionMode:           p.Thread.InteractionMode,
+		Branch:                    p.Thread.Branch,
+		WorktreePath:              p.Thread.WorktreePath,
+		UsesIsolatedWorktree:      p.Thread.IsIsolatedWorktree(),
+		Lineage:                   p.Thread.Lineage,
+		ForkedFrom:                p.Thread.ForkedFrom,
+		WorkflowOrigin:            p.Thread.WorkflowOrigin,
+		ActiveProviderThreadID:    p.Thread.ActiveProviderThreadID,
+		Status:                    ShellStatusIdle,
+		Pinned:                    p.Thread.PinnedAt != nil,
+		PinnedAt:                  p.Thread.PinnedAt,
+		Settled:                   p.Thread.SettledAt != nil,
+		SettledAt:                 p.Thread.SettledAt,
+		SnoozedUntil:              p.Thread.SnoozedUntil,
+		LastReadAt:                p.Thread.LastReadAt,
+		ItemCount:                 len(p.TurnItems),
+		CheckpointCount:           len(p.Checkpoints),
+		SubagentCount:             len(p.Subagents),
+		RunningTaskCount:          runningTasks,
+		RunningNativeCount:        runningNative,
+		ActiveBackgroundWaitCount: activeWaits,
+		CreatedAt:                 p.Thread.CreatedAt,
+		UpdatedAt:                 p.UpdatedAt,
+		ArchivedAt:                p.Thread.ArchivedAt,
+		DeletedAt:                 p.Thread.DeletedAt,
 	}
 
 	var latestRun *Run
@@ -281,11 +292,14 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 			shell.Status = ShellThreadStatus(latestRun.Status)
 		}
 	}
+	if shell.ActiveRunID == nil && shell.ActiveBackgroundWaitCount > 0 {
+		shell.Status = ShellThreadStatus(RunStatusWaiting)
+	}
 	if latestFinishedRun != nil {
 		finishedAt := runFinishedAt(latestFinishedRun, p.UpdatedAt)
 		if p.Thread.LastReadAt == nil || finishedAt.After(*p.Thread.LastReadAt) {
 			shell.HasUnseenFailure = latestFinishedRun.Status == RunStatusFailed
-			shell.HasUnseenCompletion = latestFinishedRun.Status == RunStatusCompleted && shell.ActiveRunID == nil
+			shell.HasUnseenCompletion = latestFinishedRun.Status == RunStatusCompleted && shell.ActiveRunID == nil && shell.ActiveBackgroundWaitCount == 0
 		}
 	}
 

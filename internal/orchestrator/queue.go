@@ -129,6 +129,7 @@ type queuedMessage struct {
 	explicitQueue bool
 	freshContext  bool
 	hold          bool
+	outputSchema  map[string]any
 }
 
 func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
@@ -177,6 +178,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		QueueHeld:          held,
 		ExplicitQueue:      queued.explicitQueue,
 		FreshContext:       queued.freshContext,
+		OutputSchema:       queued.outputSchema,
 		RequestedAt:        now,
 	}
 

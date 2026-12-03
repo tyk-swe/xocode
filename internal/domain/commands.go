@@ -12,7 +12,21 @@ const (
 	CmdThreadMetadataUpdate     CommandType = "thread.metadata.update"
 	CmdThreadPinSet             CommandType = "thread.pin.set"
 	CmdThreadSettleSet          CommandType = "thread.settle.set"
+	CmdThreadPendingSettleSet   CommandType = "thread.pending-settle.set"
+	CmdThreadSnoozeSet          CommandType = "thread.snooze.set"
 	CmdThreadReadMark           CommandType = "thread.read.mark"
+	CmdThreadMarkUnread         CommandType = "thread.mark-unread"
+	CmdThreadTagsUpdate         CommandType = "thread.tags.update"
+	CmdThreadToolOverridesSet   CommandType = "thread.tool-overrides.set"
+	CmdThreadBackgroundWaitSet  CommandType = "thread.background-wait.set"
+	CmdThreadWorktreeAttach     CommandType = "thread.worktree.attach"
+	CmdThreadPullRequestLink    CommandType = "thread.pull-request.link"
+	CmdThreadPullRequestUnlink  CommandType = "thread.pull-request.unlink"
+	CmdThreadPullRequestWatch   CommandType = "thread.pull-request.watch"
+	CmdThreadIssueLink          CommandType = "thread.issue.link"
+	CmdThreadIssueUnlink        CommandType = "thread.issue.unlink"
+	CmdThreadSendToUser         CommandType = "thread.send-to-user"
+	CmdSubagentMarkDelivered    CommandType = "subagent.mark-delivered"
 	CmdThreadRuntimeModeSet     CommandType = "thread.runtime-mode.set"
 	CmdThreadInteractionModeSet CommandType = "thread.interaction-mode.set"
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
@@ -99,6 +113,7 @@ type InitialMessageInput struct {
 	Text              string             `json:"text"`
 	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
 	WorkspaceStrategy *WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
 }
 
 type ThreadArchiveCommand struct {
@@ -194,6 +209,7 @@ type MessageDispatchCommand struct {
 	DeliveryIntent string           `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
 	ExplicitQueue  bool             `json:"explicitQueue,omitempty"`
 	FreshContext   bool             `json:"freshContext,omitempty"`
+	OutputSchema   map[string]any   `json:"outputSchema,omitempty"`
 	CreatedBy      Actor            `json:"createdBy"`
 	CreationSource CreationSource   `json:"creationSource"`
 	SenderThreadID *ThreadID        `json:"senderThreadId,omitempty"`

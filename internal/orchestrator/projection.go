@@ -38,6 +38,34 @@ type ThreadReadMarkedPayload struct {
 	ReadAt time.Time `json:"readAt"`
 }
 
+type ThreadPendingSettleUpdatedPayload struct {
+	PendingSettle bool `json:"pendingSettle"`
+}
+
+type ThreadSnoozedUpdatedPayload struct {
+	SnoozedUntil *time.Time `json:"snoozedUntil,omitempty"`
+}
+
+type ThreadTagsUpdatedPayload struct {
+	Tags []string `json:"tags,omitempty"`
+}
+
+type ThreadToolOverridesUpdatedPayload struct {
+	ToolOverrides *domain.ThreadToolOverrides `json:"toolOverrides,omitempty"`
+}
+
+type ThreadBackgroundWaitsUpdatedPayload struct {
+	BackgroundWaits []domain.BackgroundWaitTask `json:"backgroundWaits,omitempty"`
+}
+
+type ThreadPullRequestsUpdatedPayload struct {
+	PullRequests []domain.ThreadLinkedPullRequest `json:"pullRequests,omitempty"`
+}
+
+type ThreadIssuesUpdatedPayload struct {
+	Issues []domain.ThreadLinkedIssue `json:"issues,omitempty"`
+}
+
 type ThreadRuntimeModeUpdatedPayload struct {
 	RuntimeMode domain.RuntimeMode `json:"runtimeMode"`
 }
@@ -215,6 +243,66 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		ts := resolveEventTime(p.ReadAt, ev.OccurredAt)
 		proj.Thread.LastReadAt = &ts
+
+	case domain.EventThreadUnreadMarked:
+		proj.Thread.LastReadAt = nil
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadPendingSettleUpdated:
+		p, err := decodePayload[ThreadPendingSettleUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.PendingSettle = p.PendingSettle
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadSnoozedUpdated:
+		p, err := decodePayload[ThreadSnoozedUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.SnoozedUntil = p.SnoozedUntil
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadTagsUpdated:
+		p, err := decodePayload[ThreadTagsUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.Tags = slices.Clone(p.Tags)
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadToolOverridesUpdated:
+		p, err := decodePayload[ThreadToolOverridesUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.ToolOverrides = p.ToolOverrides
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadBackgroundWaitsUpdated:
+		p, err := decodePayload[ThreadBackgroundWaitsUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.BackgroundWaits = slices.Clone(p.BackgroundWaits)
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadPullRequestsUpdated:
+		p, err := decodePayload[ThreadPullRequestsUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.LinkedPullRequests = slices.Clone(p.PullRequests)
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadIssuesUpdated:
+		p, err := decodePayload[ThreadIssuesUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.LinkedIssues = slices.Clone(p.Issues)
+		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadRuntimeModeUpdated:
 		p, err := decodePayload[ThreadRuntimeModeUpdatedPayload](ev)

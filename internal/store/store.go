@@ -155,22 +155,30 @@ func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
 	return fn(&Tx{tx: sqlTx})
 }
 
-func (s *Store) Events() *EventStore            { return &EventStore{exec: s.db} }
-func (s *Store) Projections() *ProjectionStore  { return &ProjectionStore{exec: s.db} }
-func (s *Store) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: s.db} }
-func (s *Store) Outbox() *OutboxStore           { return &OutboxStore{exec: s.db} }
-func (s *Store) Projects() *ProjectStore        { return &ProjectStore{exec: s.db} }
-func (s *Store) Workflows() *WorkflowStore      { return &WorkflowStore{exec: s.db} }
-func (s *Store) Relay() *RelayStore             { return &RelayStore{exec: s.db} }
-func (s *Store) Favorites() *FavoriteModelStore { return &FavoriteModelStore{exec: s.db} }
+func (s *Store) Events() *EventStore                 { return &EventStore{exec: s.db} }
+func (s *Store) Projections() *ProjectionStore       { return &ProjectionStore{exec: s.db} }
+func (s *Store) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: s.db} }
+func (s *Store) Outbox() *OutboxStore                { return &OutboxStore{exec: s.db} }
+func (s *Store) Projects() *ProjectStore             { return &ProjectStore{exec: s.db} }
+func (s *Store) Workflows() *WorkflowStore           { return &WorkflowStore{exec: s.db} }
+func (s *Store) Relay() *RelayStore                  { return &RelayStore{exec: s.db} }
+func (s *Store) Favorites() *FavoriteModelStore      { return &FavoriteModelStore{exec: s.db} }
+func (s *Store) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: s.db} }
+func (s *Store) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: s.db} }
+func (s *Store) ThreadLinks() *ThreadLinkStore       { return &ThreadLinkStore{exec: s.db} }
+func (s *Store) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore{exec: s.db} }
 
-func (t *Tx) Events() *EventStore            { return &EventStore{exec: t.tx} }
-func (t *Tx) Projections() *ProjectionStore  { return &ProjectionStore{exec: t.tx} }
-func (t *Tx) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: t.tx} }
-func (t *Tx) Outbox() *OutboxStore           { return &OutboxStore{exec: t.tx} }
-func (t *Tx) Projects() *ProjectStore        { return &ProjectStore{exec: t.tx} }
-func (t *Tx) Workflows() *WorkflowStore      { return &WorkflowStore{exec: t.tx} }
-func (t *Tx) Relay() *RelayStore             { return &RelayStore{exec: t.tx} }
+func (t *Tx) Events() *EventStore                 { return &EventStore{exec: t.tx} }
+func (t *Tx) Projections() *ProjectionStore       { return &ProjectionStore{exec: t.tx} }
+func (t *Tx) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: t.tx} }
+func (t *Tx) Outbox() *OutboxStore                { return &OutboxStore{exec: t.tx} }
+func (t *Tx) Projects() *ProjectStore             { return &ProjectStore{exec: t.tx} }
+func (t *Tx) Workflows() *WorkflowStore           { return &WorkflowStore{exec: t.tx} }
+func (t *Tx) Relay() *RelayStore                  { return &RelayStore{exec: t.tx} }
+func (t *Tx) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: t.tx} }
+func (t *Tx) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: t.tx} }
+func (t *Tx) ThreadLinks() *ThreadLinkStore       { return &ThreadLinkStore{exec: t.tx} }
+func (t *Tx) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore{exec: t.tx} }
 
 func (s *Store) IntegrityCheck(ctx context.Context) (string, error) {
 	var res string

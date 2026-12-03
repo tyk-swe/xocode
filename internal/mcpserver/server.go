@@ -1,11 +1,14 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -19,13 +22,17 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/secrets"
 )
 
 const (
 	endpointPath      = "/mcp"
+	uploadPathPrefix  = "/attachments/upload/"
 	readHeaderTimeout = 10 * time.Second
 	instanceDirPrefix = "mcp-pid-"
+	maxUploadBytes    = 50 << 20
 )
 
 type Config struct {
@@ -33,25 +40,29 @@ type Config struct {
 	Bridge []string
 }
 
-type caller struct {
-	session domain.ProviderSessionID
-	thread  domain.ThreadID
-}
-
 type callerKey struct{}
 
 type Server struct {
-	cfg Config
+	cfg      Config
+	exposure *exposureTracker
 
 	mu        sync.Mutex
+	baseURL   string
 	url       string
 	configDir string
 	http      *http.Server
-	callers   map[[sha256.Size]byte]caller
+	backend   Backend
+	callers   map[[sha256.Size]byte]InvocationScope
+	uploads   map[string]pendingUpload
 }
 
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, callers: map[[sha256.Size]byte]caller{}}
+	return &Server{
+		cfg:      cfg,
+		exposure: newExposureTracker(),
+		callers:  map[[sha256.Size]byte]InvocationScope{},
+		uploads:  map[string]pendingUpload{},
+	}
 }
 
 func (s *Server) Serve(backend Backend) error {
@@ -64,27 +75,120 @@ func (s *Server) Serve(backend Backend) error {
 		_ = os.RemoveAll(configDir)
 		return fmt.Errorf("agent tool server: listen: %w", err)
 	}
+	baseURL := "http://" + listener.Addr().String()
+	backend.UploadBaseURL = func() string { return baseURL }
+	backend.RegisterUpload = func(token string, up pendingUpload) {
+		s.mu.Lock()
+		s.uploads[token] = up
+		s.mu.Unlock()
+	}
+	backend.ConsumeUpload = func(token string) (pendingUpload, bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		up, ok := s.uploads[token]
+		if ok {
+			delete(s.uploads, token)
+		}
+		return up, ok
+	}
+	backend.DiscardUpload = func(token string) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		up, ok := s.uploads[token]
+		if ok {
+			delete(s.uploads, token)
+			if up.Path != "" {
+				_ = os.Remove(up.Path)
+			}
+		}
+		return ok
+	}
+
 	schemas := mcp.NewSchemaCache()
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		from, ok := r.Context().Value(callerKey{}).(caller)
+		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)
 		if !ok {
 			return nil
 		}
-		return newToolServer(backend, from.thread, schemas)
+		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
+			scope.ExposureMode = hdr
+		}
+		listingOnly := isToolsListRequest(r)
+		return newToolServer(backend, scope, s.exposure, schemas, listingOnly)
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	mux := http.NewServeMux()
 	mux.Handle(endpointPath, http.NewCrossOriginProtection().Handler(s.authenticated(tools)))
+	mux.Handle(uploadPathPrefix, http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.handleUpload)))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 
 	s.mu.Lock()
 	s.http = server
-	s.url = "http://" + listener.Addr().String() + endpointPath
+	s.baseURL = baseURL
+	s.url = baseURL + endpointPath
 	s.configDir = configDir
+	s.backend = backend
 	s.mu.Unlock()
 
 	go func() { _ = server.Serve(listener) }()
 	return nil
+}
+
+func isToolsListRequest(r *http.Request) bool {
+	if r.Body == nil || r.Method != http.MethodPost {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var rpc struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(body, &rpc); err != nil {
+		return false
+	}
+	return rpc.Method == "tools/list"
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	token := strings.TrimPrefix(r.URL.Path, uploadPathPrefix)
+	s.mu.Lock()
+	_, ok := s.uploads[token]
+	configDir := s.configDir
+	s.mu.Unlock()
+	if !ok || configDir == "" {
+		http.Error(w, "unknown upload token", http.StatusNotFound)
+		return
+	}
+	f, err := os.CreateTemp(configDir, "upload-*")
+	if err != nil {
+		http.Error(w, "failed to create upload file", http.StatusInternalServerError)
+		return
+	}
+	limited := io.LimitReader(r.Body, maxUploadBytes+1)
+	n, err := io.Copy(f, limited)
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || n > maxUploadBytes {
+		_ = os.Remove(f.Name())
+		http.Error(w, "upload failed or exceeded 50 MiB limit", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	if cur, still := s.uploads[token]; still {
+		cur.Path = f.Name()
+		s.uploads[token] = cur
+	} else {
+		_ = os.Remove(f.Name())
+	}
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"uploaded":true}`))
 }
 
 func prepareToolConfigDir(dir string) (string, error) {
@@ -122,21 +226,67 @@ func prepareToolConfigDir(dir string) (string, error) {
 	return instanceDir, nil
 }
 
-func (s *Server) Grant(session domain.ProviderSessionID, thread domain.ThreadID) (provider.ToolServer, bool) {
+func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.url == "" {
+	url := s.url
+	configDir := s.configDir
+	backend := s.backend
+	s.mu.Unlock()
+	if url == "" {
 		return provider.ToolServer{}, false
 	}
+
+	forgeAvailable := false
+	if backend.Forge != nil {
+		forgeAvailable = backend.Forge.Available(context.Background(), "")
+	}
+
+	var resolved secrets.ResolvedAgentTools
+	var customInstructions string
+	if backend.Config != nil {
+		cfg := backend.Config()
+		customInstructions = cfg.CustomInstructions
+		var projPtr *domain.Project
+		if backend.Engine != nil && req.ProjectID != "" {
+			if p, ok, err := backend.Engine.Store().Projects().Get(context.Background(), req.ProjectID, false); err == nil && ok {
+				projPtr = &p
+			}
+		}
+		resolved = secrets.ResolveAgentTools(cfg, projPtr, req.ToolOverrides, backend.Secrets)
+	}
+
 	token := rand.Text()
-	s.callers[sha256.Sum256([]byte(token))] = caller{session: session, thread: thread}
-	return provider.ToolServer{URL: s.url, Token: token, Bridge: s.cfg.Bridge, ConfigDir: s.configDir}, true
+	scope := InvocationScope{
+		SessionID:          req.SessionID,
+		ThreadID:           req.ThreadID,
+		ProjectID:          req.ProjectID,
+		ProviderInstanceID: req.ProviderInstanceID,
+		Driver:             req.Driver,
+		IsSubagent:         req.IsSubagent,
+		ForgeAvailable:     forgeAvailable,
+	}
+	s.mu.Lock()
+	s.callers[sha256.Sum256([]byte(token))] = scope
+	s.mu.Unlock()
+
+	return provider.ToolServer{
+		URL:                url,
+		Token:              token,
+		Bridge:             s.cfg.Bridge,
+		ConfigDir:          configDir,
+		UserServers:        resolved.Servers,
+		DisabledSkills:     resolved.DisabledSkills,
+		ToolsFingerprint:   resolved.Fingerprint,
+		ForgeAvailable:     forgeAvailable,
+		IsSubagent:         req.IsSubagent,
+		CustomInstructions: customInstructions,
+	}, true
 }
 
 func (s *Server) Revoke(session domain.ProviderSessionID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	maps.DeleteFunc(s.callers, func(_ [sha256.Size]byte, c caller) bool { return c.session == session })
+	maps.DeleteFunc(s.callers, func(_ [sha256.Size]byte, c InvocationScope) bool { return c.SessionID == session })
 }
 
 func (s *Server) authenticated(next http.Handler) http.Handler {
@@ -157,8 +307,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.configDir = nil, "", ""
+	s.http, s.url, s.baseURL, s.configDir = nil, "", "", ""
 	clear(s.callers)
+	clear(s.uploads)
 	s.mu.Unlock()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
@@ -179,8 +330,9 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.configDir = nil, "", ""
+	s.http, s.url, s.baseURL, s.configDir = nil, "", "", ""
 	clear(s.callers)
+	clear(s.uploads)
 	s.mu.Unlock()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)

@@ -2671,7 +2671,7 @@ func TestAgentToolsReachClaudeWithoutExposingTheToken(t *testing.T) {
 			_, launched, _ := strings.Cut(sent, " args=")
 			args := strings.Fields(launched)
 			flag := slices.Index(args, "--mcp-config")
-			if flag < 0 || flag+1 >= len(args) || !strings.Contains(launched, "--allowedTools mcp__xocode__*") || strings.Contains(launched, tools.Token) {
+			if flag < 0 || flag+1 >= len(args) || !strings.Contains(launched, "--allowedTools mcp__"+provider.ToolServerName+"__*") || strings.Contains(launched, tools.Token) {
 				t.Fatalf("Claude should get the tools from a config file and may call them unasked, args: %s", launched)
 			}
 			path := args[flag+1]

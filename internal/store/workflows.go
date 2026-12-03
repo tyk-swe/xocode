@@ -38,15 +38,16 @@ func (s *WorkflowStore) UpsertRun(ctx context.Context, run domain.WorkflowRun) e
 	_, err = s.exec.ExecContext(
 		ctx,
 		`INSERT INTO workflow_runs (
-			run_id, project_id, workflow_name, status, payload_json,
+			run_id, project_id, workflow_name, idempotency_key, status, payload_json,
 			started_at, updated_at, ended_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(run_id) DO UPDATE SET
 			status = excluded.status,
 			payload_json = excluded.payload_json,
 			updated_at = excluded.updated_at,
 			ended_at = excluded.ended_at`,
-		string(run.ID), string(run.ProjectID), run.WorkflowName, string(run.Status), string(raw),
+		string(run.ID), string(run.ProjectID), run.WorkflowName, nullString(run.IdempotencyKey),
+		string(run.Status), string(raw),
 		formatTime(run.StartedAt), formatTime(run.UpdatedAt), formatNullTime(run.EndedAt),
 	)
 	if err != nil {
@@ -215,4 +216,92 @@ func (s *WorkflowStore) AnswerAsk(
 		WHERE ask_id = ? AND status = 'pending'`,
 		string(ask.Status), string(raw), formatNullTime(ask.AnsweredAt), string(askID),
 	)
+}
+
+func (s *WorkflowStore) GetRunByIdempotencyKey(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	workflowName, key string,
+) (domain.WorkflowRun, bool, error) {
+	if key == "" {
+		return domain.WorkflowRun{}, false, nil
+	}
+	return queryOne(
+		ctx, s.exec, "workflow store get by idempotency key",
+		scanJSON(decodeWorkflowRun),
+		"SELECT payload_json FROM workflow_runs WHERE project_id = ? AND workflow_name = ? AND idempotency_key = ? LIMIT 1",
+		string(projectID), workflowName, key,
+	)
+}
+
+type WorkflowKVEntry struct {
+	Key   string `json:"key"`
+	Value any    `json:"value"`
+}
+
+func (s *WorkflowStore) ListKV(ctx context.Context, prefix string) ([]WorkflowKVEntry, error) {
+	var (
+		query string
+		args  []any
+	)
+	if prefix == "" {
+		query = "SELECT key, value_json FROM workflow_kv ORDER BY key ASC"
+	} else {
+		query = "SELECT key, value_json FROM workflow_kv WHERE key LIKE ? ORDER BY key ASC"
+		args = []any{prefix + "%"}
+	}
+	return queryRows(ctx, s.exec, "workflow store list kv", func(r rowScanner) (WorkflowKVEntry, error) {
+		var key, raw string
+		if err := r.Scan(&key, &raw); err != nil {
+			return WorkflowKVEntry{}, err
+		}
+		var val any
+		if err := json.Unmarshal([]byte(raw), &val); err != nil {
+			return WorkflowKVEntry{}, err
+		}
+		return WorkflowKVEntry{Key: key, Value: val}, nil
+	}, query, args...)
+}
+
+func (s *WorkflowStore) SetKV(ctx context.Context, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("workflow store marshal kv: %w", err)
+	}
+	_, err = s.exec.ExecContext(
+		ctx,
+		`INSERT INTO workflow_kv (key, value_json, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		key, string(raw), formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return fmt.Errorf("workflow store set kv (%s): %w", key, err)
+	}
+	return nil
+}
+
+func (s *WorkflowStore) DeleteKV(ctx context.Context, key string) (bool, error) {
+	return execAffectedOne(ctx, s.exec, fmt.Sprintf("workflow store delete kv (%s)", key),
+		"DELETE FROM workflow_kv WHERE key = ?", key)
+}
+
+func (s *WorkflowStore) RecordSignal(ctx context.Context, signalID string, runID domain.WorkflowRunID, waitName string, value any) (bool, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false, fmt.Errorf("workflow store marshal signal: %w", err)
+	}
+	res, err := s.exec.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO workflow_signals (signal_id, workflow_run_id, wait_name, payload_json, created_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		signalID, string(runID), waitName, string(raw), formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return false, fmt.Errorf("workflow store record signal (%s): %w", signalID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }

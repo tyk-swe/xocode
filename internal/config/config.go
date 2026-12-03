@@ -62,10 +62,16 @@ func (d DefaultsConfig) AutoCheckpointEnabled() bool {
 }
 
 type Config struct {
-	HomeDir   string                                               `toml:"-" json:"homeDir"`
-	DBPath    string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
-	Defaults  DefaultsConfig                                       `toml:"defaults" json:"defaults"`
-	Providers map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
+	HomeDir                     string                                               `toml:"-" json:"homeDir"`
+	DBPath                      string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
+	EnvironmentID               domain.EnvironmentID                                 `toml:"environment_id,omitempty" json:"environmentId,omitempty"`
+	EnvironmentLabel            string                                               `toml:"environment_label,omitempty" json:"environmentLabel,omitempty"`
+	CustomInstructions          string                                               `toml:"custom_instructions,omitempty" json:"customInstructions,omitempty"`
+	NewWorktreesStartFromOrigin bool                                                 `toml:"new_worktrees_start_from_origin,omitempty" json:"newWorktreesStartFromOrigin,omitempty"`
+	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
+	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
+	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
+	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
 }
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
@@ -113,9 +119,12 @@ func ConfigPath(homeDir string) string {
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
 // and codex-cli 0.172.0 app-server model/list.
 func DefaultConfig(homeDir string) Config {
+	hostname, _ := os.Hostname()
 	return Config{
-		HomeDir: homeDir,
-		DBPath:  filepath.Join(homeDir, DefaultDBFileName),
+		HomeDir:          homeDir,
+		DBPath:           filepath.Join(homeDir, DefaultDBFileName),
+		EnvironmentID:    domain.NewEnvironmentID(),
+		EnvironmentLabel: cmp.Or(strings.TrimSpace(hostname), "local"),
 		Defaults: DefaultsConfig{
 			Provider:         domain.DefaultInstanceIDForDriver(domain.DriverClaude),
 			Model:            "claude-opus-5-5",
@@ -170,6 +179,23 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 
 	cfg.DBPath = cmp.Or(parsed.DBPath, cfg.DBPath)
+	cfg.EnvironmentID = cmp.Or(parsed.EnvironmentID, cfg.EnvironmentID)
+	cfg.EnvironmentLabel = cmp.Or(strings.TrimSpace(parsed.EnvironmentLabel), cfg.EnvironmentLabel)
+	cfg.CustomInstructions = parsed.CustomInstructions
+	cfg.NewWorktreesStartFromOrigin = parsed.NewWorktreesStartFromOrigin
+	if len(parsed.MCPServers) > 0 {
+		cfg.MCPServers = make(map[string]domain.MCPServerConfig, len(parsed.MCPServers))
+		for rawName, server := range parsed.MCPServers {
+			name, err := domain.ValidateMCPServerName(rawName)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
+			}
+			cfg.MCPServers[name] = server
+		}
+	}
+	if len(parsed.DisabledSkills) > 0 {
+		cfg.DisabledSkills = slices.Clone(parsed.DisabledSkills)
+	}
 	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
 	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
 	cfg.Defaults.Model = cmp.Or(explicitDefaultModel, cfg.Defaults.Model)
@@ -332,6 +358,11 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("invalid defaults.provider %q: provider is disabled", cfg.Defaults.Provider)
 		}
 	}
+	for rawName := range cfg.MCPServers {
+		if _, err := domain.ValidateMCPServerName(rawName); err != nil {
+			return fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
+		}
+	}
 	return nil
 }
 
@@ -375,6 +406,11 @@ func Save(cfg Config) (retErr error) {
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("commit config %s: %w", path, err)
+	}
+	for rawName := range cfg.MCPServers {
+		if _, err := domain.ValidateMCPServerName(rawName); err != nil {
+			return fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
+		}
 	}
 	return nil
 }
