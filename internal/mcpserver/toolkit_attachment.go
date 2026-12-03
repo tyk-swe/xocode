@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -104,8 +106,25 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 			return nil, failf(ErrCodeInvalidRequest, "attachment %q has not been uploaded", id)
 		}
 		if b.backend.Attachments != nil {
-			att, err := b.backend.Attachments.Import([]string{up.Path})
-			_ = os.Remove(up.Path)
+			importPath := up.Path
+			var cleanupDir string
+			if cleanName := filepath.Base(strings.TrimSpace(up.Name)); cleanName != "" && cleanName != "." && cleanName != string(filepath.Separator) {
+				if tmpDir, err := os.MkdirTemp("", "xocode-att-*"); err == nil {
+					namedPath := filepath.Join(tmpDir, cleanName)
+					if err := os.Rename(up.Path, namedPath); err == nil {
+						importPath = namedPath
+						cleanupDir = tmpDir
+					} else {
+						_ = os.RemoveAll(tmpDir)
+					}
+				}
+			}
+			att, err := b.backend.Attachments.Import([]string{importPath})
+			if cleanupDir != "" {
+				_ = os.RemoveAll(cleanupDir)
+			} else {
+				_ = os.Remove(up.Path)
+			}
 			if err != nil {
 				return nil, fail(ErrCodeOrchestrationError, fmt.Sprintf("import attachment: %v", err))
 			}

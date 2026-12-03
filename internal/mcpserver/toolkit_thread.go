@@ -207,6 +207,19 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
 	case "edit":
+		if b.scope.ThreadID != "" && b.scope.ThreadID != tid {
+			caller, err := b.projection(ctx, b.scope.ThreadID)
+			if err != nil {
+				return nil, err
+			}
+			target, err := b.projection(ctx, tid)
+			if err != nil {
+				return nil, err
+			}
+			if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
+				return nil, err
+			}
+		}
 		rec, err := b.backend.Engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunEdit},
 			RunID:       domain.RunID(input.QueuedRunID),
@@ -232,6 +245,19 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "promote_to_steer":
+		if b.scope.ThreadID != "" && b.scope.ThreadID != tid {
+			caller, err := b.projection(ctx, b.scope.ThreadID)
+			if err != nil {
+				return nil, err
+			}
+			target, err := b.projection(ctx, tid)
+			if err != nil {
+				return nil, err
+			}
+			if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
+				return nil, err
+			}
+		}
 		rec, err := b.backend.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
 			QueuedRunID: domain.RunID(input.QueuedRunID),
@@ -307,11 +333,11 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 	if err != nil {
 		return nil, err
 	}
+	proj, err := b.projection(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
 	if input.ModelSelection == nil {
-		proj, err := b.projection(ctx, tid)
-		if err != nil {
-			return nil, err
-		}
 		return map[string]any{
 			"threadId":           proj.Thread.ID,
 			"providerInstanceId": proj.Thread.ProviderInstanceID,
@@ -319,6 +345,20 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 			"runtimeMode":        proj.Thread.RuntimeMode,
 			"interactionMode":    proj.Thread.InteractionMode,
 		}, nil
+	}
+	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
+		sw, err := b.backend.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: domain.NewCommandID(),
+				ThreadID:  tid,
+				Type:      domain.CmdProviderSwitch,
+			},
+			ModelSelection: *input.ModelSelection,
+		})
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		return map[string]any{"sequence": sw.Receipt.ResultSequence}, nil
 	}
 	rec, err := b.backend.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
 		CommandID:      domain.NewCommandID(),

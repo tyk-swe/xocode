@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -487,6 +489,23 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 	}
 	if !in.RunSetupScript {
 		res.SetupScriptStatus = "skipped"
+	} else {
+		for _, script := range project.Scripts {
+			if !script.Setup || strings.TrimSpace(script.Command) == "" {
+				continue
+			}
+			runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			cmd := exec.CommandContext(runCtx, "sh", "-c", script.Command)
+			cmd.Dir = ws.worktreePath
+			proc.KillGroupOnCancel(cmd)
+			err := cmd.Run()
+			cancel()
+			if err != nil {
+				res.SetupScriptStatus = "failed"
+				break
+			}
+			res.SetupScriptStatus = "succeeded"
+		}
 	}
 	prompt := strings.TrimSpace(in.ContinuationPrompt)
 	_, contErr := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
