@@ -288,7 +288,32 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 			return err
 		}
 	}
-	return e.promoteQueue(change)
+	if err := e.promoteQueue(change); err != nil {
+		return err
+	}
+	if !change.proj.Thread.PendingSettle {
+		return nil
+	}
+	if outcome.status != domain.RunStatusCompleted {
+		return change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
+			PendingSettle: false,
+		}, nil, nil)
+	}
+	for _, r := range change.proj.Runs {
+		if !domain.IsRunTerminal(r.Status) {
+			return nil
+		}
+	}
+	if err := change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
+		PendingSettle: false,
+	}, nil, nil); err != nil {
+		return err
+	}
+	now := change.now
+	return change.emit(domain.EventThreadSettledUpdated, ThreadSettledUpdatedPayload{
+		Settled:   true,
+		SettledAt: &now,
+	}, nil, nil)
 }
 
 func idleProviderThreads(change *threadChange, covers func(domain.ProviderThread) bool) error {

@@ -84,6 +84,16 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		if !ok {
 			return domain.ScheduledTask{}, failf(ErrCodeTaskNotFound, "scheduled task %q not found", input.ScheduledTaskID)
 		}
+		if err := assertModeCeiling(caller.Thread, existing.RuntimeMode, existing.InteractionMode); err != nil {
+			return domain.ScheduledTask{}, err
+		}
+		if existing.BoundThreadID != nil {
+			if bound, err := b.projection(ctx, *existing.BoundThreadID); err == nil {
+				if err := assertModeCeiling(caller.Thread, bound.Thread.RuntimeMode, bound.Thread.InteractionMode); err != nil {
+					return domain.ScheduledTask{}, err
+				}
+			}
+		}
 		task = existing
 	} else {
 		pid := cmp.Or(domain.ProjectID(input.ProjectID), caller.Thread.ProjectID)

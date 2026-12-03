@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/attachment"
@@ -75,11 +76,17 @@ func addTypedTool[In, Out any](
 	enabled bool,
 	fn func(ctx context.Context, input In) (Out, error),
 ) {
+	schema := tool.InputSchema
+	if schema == nil {
+		if inferred, err := jsonschema.For[In](nil); err == nil {
+			schema = inferred
+		}
+	}
 	b.tools = append(b.tools, registeredTool{
 		name:        tool.Name,
 		description: tool.Description,
 		enabled:     enabled,
-		inputSchema: tool.InputSchema,
+		inputSchema: schema,
 		register: func(s *mcp.Server) {
 			mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error) {
 				out, err := fn(ctx, input)

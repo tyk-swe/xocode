@@ -204,21 +204,22 @@ const (
 )
 
 type ThreadLinkedPullRequest struct {
-	Host           string                `json:"host"`
-	Repository     string                `json:"repository"`
-	Number         int                   `json:"number"`
-	URL            string                `json:"url"`
-	Source         string                `json:"source,omitempty"`
-	State          *PullRequestState     `json:"state,omitempty"`
-	Title          string                `json:"title,omitempty"`
-	HeadBranch     string                `json:"headBranch,omitempty"`
-	BaseBranch     string                `json:"baseBranch,omitempty"`
-	HeadSHA        string                `json:"headSha,omitempty"`
-	IsDraft        *bool                 `json:"isDraft,omitempty"`
-	Watching       bool                  `json:"watching"`
-	WatchUntil     PullRequestWatchUntil `json:"watchUntil,omitempty"`
-	WatchStartedAt *time.Time            `json:"watchStartedAt,omitempty"`
-	UpdatedAt      time.Time             `json:"updatedAt"`
+	Host           string                 `json:"host"`
+	Repository     string                 `json:"repository"`
+	Number         int                    `json:"number"`
+	URL            string                 `json:"url"`
+	Source         string                 `json:"source,omitempty"`
+	State          *PullRequestState      `json:"state,omitempty"`
+	Title          string                 `json:"title,omitempty"`
+	HeadBranch     string                 `json:"headBranch,omitempty"`
+	BaseBranch     string                 `json:"baseBranch,omitempty"`
+	HeadSHA        string                 `json:"headSha,omitempty"`
+	LastChecks     PullRequestChecksState `json:"lastChecks,omitempty"`
+	IsDraft        *bool                  `json:"isDraft,omitempty"`
+	Watching       bool                   `json:"watching"`
+	WatchUntil     PullRequestWatchUntil  `json:"watchUntil,omitempty"`
+	WatchStartedAt *time.Time             `json:"watchStartedAt,omitempty"`
+	UpdatedAt      time.Time              `json:"updatedAt"`
 }
 
 type PullRequestReviewGuideSection struct {

@@ -624,7 +624,13 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			return createThreadsOutput{}, err
 		}
 		if model.InstanceID == "" {
-			model = caller.Thread.ModelSelection
+			model.InstanceID = caller.Thread.ProviderInstanceID
+			if model.Model == "" {
+				model.Model = caller.Thread.ModelSelection.Model
+			}
+			if len(model.Options) == 0 && model.Model == caller.Thread.ModelSelection.Model {
+				model.Options = caller.Thread.ModelSelection.Options
+			}
 		}
 		rm := cmp.Or(domain.RuntimeMode(inheritedMode(item.RuntimeMode)), caller.Thread.RuntimeMode)
 		im := cmp.Or(domain.InteractionMode(inheritedMode(item.InteractionMode)), caller.Thread.InteractionMode)
@@ -744,12 +750,16 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 		if input.Snoozed != nil && *input.Snoozed != snoozed {
 			continue
 		}
+		status := cmp.Or(string(sh.Status), "idle")
+		if len(input.Statuses) > 0 && !slices.Contains(input.Statuses, status) {
+			continue
+		}
 		filtered = append(filtered, threadListItem{
 			ThreadID:           sh.ID,
 			ProjectID:          sh.ProjectID,
 			Title:              sh.Title,
 			Link:               formatThreadLink(sh.ID),
-			Status:             "idle",
+			Status:             status,
 			ProviderInstanceID: sh.ProviderInstanceID,
 			Model:              sh.ModelSelection.Model,
 			RuntimeMode:        sh.RuntimeMode,

@@ -87,14 +87,25 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 		if entry.PR.State != nil {
 			prevState = *entry.PR.State
 		}
-		changed := cur.State != prevState || (len(cur.ChecksFailed) > 0) || (cur.ChecksPending == 0 && cur.ChecksPassed > 0 && entry.PR.WatchUntil == domain.PullRequestWatchUntilChecks)
-		if !changed {
+		curChecks := domain.PullRequestChecksPending
+		if len(cur.ChecksFailed) > 0 {
+			curChecks = domain.PullRequestChecksFailed
+		} else if cur.ChecksPending == 0 && cur.ChecksPassed > 0 {
+			curChecks = domain.PullRequestChecksPassed
+		}
+		stateChanged := cur.State != prevState
+		checksChanged := curChecks != entry.PR.LastChecks || (cur.HeadSHA != "" && cur.HeadSHA != entry.PR.HeadSHA)
+		shouldNotify := stateChanged || (checksChanged && curChecks != domain.PullRequestChecksPending)
+		if !shouldNotify {
 			continue
 		}
 		state := cur.State
 		entry.PR.State = &state
 		entry.PR.HeadSHA = cur.HeadSHA
+		entry.PR.LastChecks = curChecks
 		if cur.State == domain.PullRequestStateMerged || cur.State == domain.PullRequestStateClosed {
+			entry.PR.Watching = false
+		} else if entry.PR.WatchUntil == domain.PullRequestWatchUntilChecks && curChecks != domain.PullRequestChecksPending {
 			entry.PR.Watching = false
 		}
 		_ = w.store.ThreadLinks().UpsertPullRequest(ctx, entry.ThreadID, entry.PR)

@@ -120,7 +120,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 				return map[string]any{"delivery": "delivered"}, nil
 			}
 		}
-		return map[string]any{"delivery": "buffered"}, nil
+		return nil, fail(ErrCodeInvalidRequest, "no open workflow question matches this signal")
 	case "withdraw":
 		asks, err := wfStore.ListPendingAsks(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {

@@ -74,6 +74,19 @@ func prRefArg(target PullRequestIdentity) string {
 	return ""
 }
 
+func parseActionsRunJob(rawLink string) (runID, jobID string) {
+	parts := strings.Split(rawLink, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "runs" {
+			runID = parts[i+1]
+		}
+		if parts[i] == "job" || parts[i] == "jobs" {
+			jobID = parts[i+1]
+		}
+	}
+	return runID, jobID
+}
+
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
 	args := []string{"pr", "view"}
 	if ref := prRefArg(target); ref != "" {
@@ -321,6 +334,15 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 		}
 		replied = true
 	}
+	if reviewThreadID != "" && resolved != nil {
+		mutation := "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+		if !*resolved {
+			mutation = "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+		}
+		if _, err := g.runGH(ctx, cwd, "api", "graphql", "-f", "query="+mutation, "-f", "id="+reviewThreadID); err != nil {
+			return replied, nil, err
+		}
+	}
 	return replied, resolved, nil
 }
 
@@ -368,6 +390,9 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 	args := []string{"pr", "merge"}
 	if ref := prRefArg(in.Target); ref != "" {
 		args = append(args, ref)
+	}
+	if in.ExpectedHeadSHA != "" {
+		args = append(args, "--match-head-commit", in.ExpectedHeadSHA)
 	}
 	switch in.Method {
 	case "squash":
@@ -419,10 +444,29 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 		}
 		urlCopy := c.Link
 		detail := c.State
+		var logPtr *string
+		truncated := false
+		if runID, jobID := parseActionsRunJob(c.Link); runID != "" {
+			logArgs := []string{"run", "view", runID, "--log-failed"}
+			if jobID != "" {
+				logArgs = []string{"run", "view", "--job", jobID, "--log"}
+			}
+			if rawLog, err := g.runGH(ctx, cwd, logArgs...); err == nil {
+				lines := strings.Split(strings.TrimRight(string(rawLog), "\n"), "\n")
+				if len(lines) > tailLines {
+					lines = lines[len(lines)-tailLines:]
+					truncated = true
+				}
+				joined := strings.Join(lines, "\n")
+				logPtr = &joined
+			}
+		}
 		entries = append(entries, CheckLogEntry{
-			Name:   c.Name,
-			URL:    &urlCopy,
-			Detail: &detail,
+			Name:      c.Name,
+			URL:       &urlCopy,
+			Log:       logPtr,
+			Truncated: truncated,
+			Detail:    &detail,
 		})
 	}
 	return entries, nil

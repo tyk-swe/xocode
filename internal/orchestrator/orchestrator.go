@@ -1768,7 +1768,8 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 
 func (e *Engine) RespondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
+	isSecret := false
+	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
 		}
@@ -1780,11 +1781,14 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRe
 			return fmt.Errorf("%w: runtime request %s is %s", ErrCommandRejected, cmd.RequestID, target.Status)
 		}
 
+		isSecret = target.Kind == domain.RequestKindSecret
 		updated := *target
 		updated.Status = domain.RuntimeRequestResolved
 		updated.Decision = cmd.Decision
 		updated.Feedback = cmd.Feedback
-		updated.Answers = cmd.Answers
+		if !isSecret {
+			updated.Answers = cmd.Answers
+		}
 		updated.ResolvedAt = &change.now
 		if err := change.emit(domain.EventRuntimeRequestUpdated, updated, updated.RunID, nil); err != nil {
 			return err
@@ -1795,12 +1799,18 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRe
 		}); i >= 0 {
 			updItem := change.proj.TurnItems[i]
 			updItem.Status = domain.TurnItemStatusCompleted
-			updItem.Answers = cmd.Answers
+			if !isSecret {
+				updItem.Answers = cmd.Answers
+			}
 			updItem.CompletedAt = &change.now
 			updItem.UpdatedAt = change.now
 			if err := change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: updItem}, nil, nil); err != nil {
 				return err
 			}
+		}
+
+		if isSecret {
+			return nil
 		}
 
 		reqID := cmd.RequestID
@@ -1813,6 +1823,34 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRe
 		})
 		return nil
 	})
+	if err == nil && isSecret {
+		e.RespondSecretRequest(cmd.RequestID, secretResponseFromCommand(cmd))
+	}
+	return receipt, err
+}
+
+func secretResponseFromCommand(cmd domain.RuntimeRequestRespondCommand) SecretResponse {
+	if cmd.Decision != nil {
+		switch strings.ToLower(strings.TrimSpace(string(*cmd.Decision))) {
+		case "decline", "declined", "deny", "denied":
+			return SecretResponse{Status: SecretStatusDeclined}
+		case "cancel", "cancelled", "canceled":
+			return SecretResponse{Status: SecretStatusCancelled}
+		}
+	}
+	if raw, ok := cmd.Answers["value"].(string); ok {
+		if v := strings.TrimSpace(raw); v != "" {
+			return SecretResponse{Status: SecretStatusSaved, Value: v}
+		}
+	}
+	for _, raw := range cmd.Answers {
+		if s, ok := raw.(string); ok {
+			if v := strings.TrimSpace(s); v != "" {
+				return SecretResponse{Status: SecretStatusSaved, Value: v}
+			}
+		}
+	}
+	return SecretResponse{Status: SecretStatusCancelled}
 }
 
 func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePolicyInput) (domain.CommandReceipt, error) {
