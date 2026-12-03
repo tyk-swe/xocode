@@ -164,17 +164,28 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
 	}
 	existing, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
-	already := slices.ContainsFunc(existing, func(p domain.ThreadLinkedPullRequest) bool {
-		return p.Host == id.Host && p.Repository == id.Repository && p.Number == id.Number
-	})
-	if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
-		Host:       id.Host,
-		Repository: id.Repository,
-		Number:     id.Number,
-		URL:        id.URL,
-		Source:     "agent",
-		UpdatedAt:  time.Now().UTC(),
-	}); err != nil {
+	var rec domain.ThreadLinkedPullRequest
+	already := false
+	for _, p := range existing {
+		if p.Host == id.Host && p.Repository == id.Repository && p.Number == id.Number {
+			rec = p
+			already = true
+			break
+		}
+	}
+	if !already {
+		rec = domain.ThreadLinkedPullRequest{
+			Host:       id.Host,
+			Repository: id.Repository,
+			Number:     id.Number,
+			Source:     "agent",
+		}
+	}
+	if id.URL != "" {
+		rec.URL = id.URL
+	}
+	rec.UpdatedAt = time.Now().UTC()
+	if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, rec); err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	res := map[string]any{
@@ -197,6 +208,7 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 	if err != nil {
 		return nil, err
 	}
+	existing, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
 	var invalid []string
 	linkedCount := 0
 	for _, raw := range input.URLs {
@@ -205,9 +217,23 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 			invalid = append(invalid, raw)
 			continue
 		}
-		if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
-			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
-		}); err == nil {
+		rec := domain.ThreadLinkedPullRequest{
+			Host:       id.Host,
+			Repository: id.Repository,
+			Number:     id.Number,
+			Source:     "agent",
+		}
+		for _, p := range existing {
+			if p.Host == id.Host && p.Repository == id.Repository && p.Number == id.Number {
+				rec = p
+				break
+			}
+		}
+		if id.URL != "" {
+			rec.URL = id.URL
+		}
+		rec.UpdatedAt = time.Now().UTC()
+		if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, rec); err == nil {
 			linkedCount++
 		}
 	}

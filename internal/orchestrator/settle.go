@@ -304,6 +304,11 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 			return nil
 		}
 	}
+	for _, w := range change.proj.Thread.BackgroundWaits {
+		if w.Awaited {
+			return nil
+		}
+	}
 	if err := change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
 		PendingSettle: false,
 	}, nil, nil); err != nil {

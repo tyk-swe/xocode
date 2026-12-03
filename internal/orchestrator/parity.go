@@ -444,6 +444,13 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 		return WorktreeHandoffResult{}, ErrProjectNotFound
 	}
 	baseRef := strings.TrimSpace(in.BaseRef)
+	startedFromOrigin := false
+	if baseRef == "" && in.StartFromOrigin {
+		if originBase, err := checkpoint.ResolveOriginBaseBranch(ctx, project.WorkspaceRoot); err == nil && originBase != "" {
+			baseRef = originBase
+			startedFromOrigin = true
+		}
+	}
 	if baseRef == "" {
 		if head, err := checkpoint.HeadCommit(ctx, project.WorkspaceRoot); err == nil {
 			baseRef = head
@@ -474,32 +481,59 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 		WorktreePath:      ws.worktreePath,
 		Branch:            ws.branch,
 		BaseRef:           baseRef,
-		StartedFromOrigin: in.StartFromOrigin,
+		StartedFromOrigin: startedFromOrigin,
 		SetupScriptStatus: "no-script",
 		Continuation:      "skipped",
 	}
 	if !in.RunSetupScript {
 		res.SetupScriptStatus = "skipped"
 	}
-	if prompt := strings.TrimSpace(in.ContinuationPrompt); prompt != "" {
-		sent, err := e.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  in.ThreadID,
-				Type:      domain.CmdMessageDispatch,
-			},
-			MessageID:      domain.NewMessageID(),
-			Text:           prompt,
-			DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-			CreatedBy:      domain.ActorAgent,
-			CreationSource: domain.CreationSourceSystem,
-		})
-		if err != nil {
-			res.Continuation = "failed"
-		} else {
-			res.Continuation = "scheduled"
-			res.Delivery = string(sent.DispatchMode.Type)
+	prompt := strings.TrimSpace(in.ContinuationPrompt)
+	_, contErr := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
+		if active := e.policy.ActiveRun(change.proj); active != nil {
+			if err := settleRun(change, active.ID, runOutcome{
+				status: domain.RunStatusInterrupted,
+				reason: "worktree handoff",
+			}); err != nil {
+				return err
+			}
 		}
+		if err := releaseQueue(change); err != nil {
+			return err
+		}
+		if prompt == "" {
+			return nil
+		}
+		qm := queuedMessage{
+			message: domain.ConversationMessage{
+				ID:             domain.NewMessageID(),
+				Text:           prompt,
+				CreatedBy:      domain.ActorAgent,
+				CreationSource: domain.CreationSourceSystem,
+			},
+			model:        change.proj.Thread.ModelSelection,
+			freshContext: true,
+		}
+		if e.policy.ActiveRun(change.proj) == nil && !e.policy.HasPendingCheckpoint(change.proj) {
+			if _, err := e.startRun(change, domain.NewCommandID(), qm); err != nil {
+				return err
+			}
+			res.Continuation = "scheduled"
+			res.Delivery = string(domain.DispatchStartImmediately)
+			return nil
+		}
+		if _, err := appendQueuedRun(change, qm, false); err != nil {
+			return err
+		}
+		if err := e.promoteQueue(change); err != nil {
+			return err
+		}
+		res.Continuation = "scheduled"
+		res.Delivery = string(domain.DispatchQueueAfterActive)
+		return nil
+	})
+	if prompt != "" && contErr != nil {
+		res.Continuation = "failed"
 	}
 	return res, nil
 }

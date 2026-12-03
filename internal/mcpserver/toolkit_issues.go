@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -70,8 +71,26 @@ type listIssuesInput struct {
 	Limit     int    `json:"limit,omitempty"`
 }
 
+func (b *toolkitBuilder) issueCwd(ctx context.Context, projectID string) (string, error) {
+	if pid := strings.TrimSpace(projectID); pid != "" {
+		proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(pid), false)
+		if err != nil {
+			return "", mapOrchestratorError(err)
+		}
+		if !ok {
+			return "", fail(ErrCodeInvalidRequest, "project not found: "+pid)
+		}
+		return proj.WorkspaceRoot, nil
+	}
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
+	return cwd, err
+}
+
 func (b *toolkitBuilder) handleListIssues(ctx context.Context, input listIssuesInput) (any, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.issueCwd(ctx, input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
 	items, err := b.backend.Forge.ListIssues(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
 	if err != nil {
 		return nil, fail(ErrCodeOrchestrationError, err.Error())
@@ -91,7 +110,10 @@ func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetI
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.issueCwd(ctx, input.ProjectID)
+	if err != nil {
+		return forge.IssueItem{}, err
+	}
 	item, err := b.backend.Forge.ReadIssue(ctx, cwd, ref)
 	if err != nil {
 		return forge.IssueItem{}, fail(ErrCodeOrchestrationError, err.Error())
@@ -108,7 +130,10 @@ type createIssueInput struct {
 }
 
 func (b *toolkitBuilder) handleCreateIssue(ctx context.Context, input createIssueInput) (forge.IssueItem, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.issueCwd(ctx, input.ProjectID)
+	if err != nil {
+		return forge.IssueItem{}, err
+	}
 	item, err := b.backend.Forge.CreateIssue(ctx, cwd, input.Title, input.Body, input.Labels, input.Assignees)
 	if err != nil {
 		return forge.IssueItem{}, fail(ErrCodeOrchestrationError, err.Error())
@@ -127,7 +152,10 @@ func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input comment
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.issueCwd(ctx, input.ProjectID)
+	if err != nil {
+		return forge.IssueItem{}, err
+	}
 	item, err := b.backend.Forge.CommentIssue(ctx, cwd, ref, input.Body)
 	if err != nil {
 		return forge.IssueItem{}, fail(ErrCodeOrchestrationError, err.Error())
@@ -145,7 +173,10 @@ func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssue
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.issueCwd(ctx, input.ProjectID)
+	if err != nil {
+		return forge.IssueItem{}, err
+	}
 	item, err := b.backend.Forge.SetIssueState(ctx, cwd, ref, input.State)
 	if err != nil {
 		return forge.IssueItem{}, fail(ErrCodeOrchestrationError, err.Error())

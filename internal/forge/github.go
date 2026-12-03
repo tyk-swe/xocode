@@ -25,6 +25,10 @@ func NewGitHubClient() *GitHubClient {
 }
 
 func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+	return g.runGHWithInput(ctx, cwd, nil, args...)
+}
+
+func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []byte, args ...string) ([]byte, error) {
 	bin := g.Binary
 	if bin == "" {
 		bin = "gh"
@@ -34,6 +38,9 @@ func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	if cwd != "" {
 		cmd.Dir = cwd
+	}
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	proc.KillGroupOnCancel(cmd)
 	var stdout, stderr bytes.Buffer
@@ -95,7 +102,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	if target.Repository != "" {
 		args = append(args, "--repo", target.Repository)
 	}
-	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments")
+	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return PullRequestReadResult{}, err
@@ -124,6 +131,11 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			Body      string                 `json:"body"`
 			CreatedAt string                 `json:"createdAt"`
 		} `json:"comments"`
+		Reviews []struct {
+			ID    string `json:"id"`
+			State string `json:"state"`
+		} `json:"reviews"`
+		ReviewDecision string `json:"reviewDecision"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return PullRequestReadResult{}, fmt.Errorf("parse gh pr view: %w", err)
@@ -145,6 +157,9 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		HeadSHA:             raw.HeadRefOid,
 		Mergeability:        strings.ToLower(raw.Mergeable),
 		ChecksFailed:        []string{},
+		CommentCount:        len(raw.Comments),
+		ReviewCount:         len(raw.Reviews),
+		ReviewDecision:      raw.ReviewDecision,
 	}
 	for _, c := range raw.Checks {
 		conc := strings.ToUpper(c.Conclusion)
@@ -347,18 +362,86 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 }
 
 func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequestIdentity, error) {
-	if in.ExpectedHeadSHA != "" {
-		cur, err := g.ReadPR(ctx, in.Cwd, in.Target, nil)
+	target := in.Target
+	if in.ExpectedHeadSHA != "" || (len(in.Comments) > 0 && (target.Repository == "" || target.Number == 0)) {
+		cur, err := g.ReadPR(ctx, in.Cwd, target, nil)
 		if err != nil {
 			return PullRequestIdentity{}, err
 		}
-		if cur.HeadSHA != "" && cur.HeadSHA != in.ExpectedHeadSHA {
+		if in.ExpectedHeadSHA != "" && cur.HeadSHA != "" && cur.HeadSHA != in.ExpectedHeadSHA {
 			return PullRequestIdentity{}, fmt.Errorf("PR head moved from %s to %s", in.ExpectedHeadSHA, cur.HeadSHA)
 		}
+		if target.Repository == "" {
+			target.Repository = cur.Repository
+		}
+		if target.Number == 0 {
+			target.Number = cur.Number
+		}
+		if target.URL == "" {
+			target.URL = cur.URL
+		}
+	}
+	if len(in.Comments) > 0 {
+		if target.Repository == "" || target.Number == 0 {
+			return PullRequestIdentity{}, fmt.Errorf("repository and pull request number are required for inline review comments")
+		}
+		event := "COMMENT"
+		switch in.Verdict {
+		case "approve":
+			event = "APPROVE"
+		case "request_changes":
+			event = "REQUEST_CHANGES"
+		}
+		type apiComment struct {
+			Path      string `json:"path"`
+			Line      int    `json:"line"`
+			Side      string `json:"side"`
+			StartLine int    `json:"start_line,omitempty"`
+			StartSide string `json:"start_side,omitempty"`
+			Body      string `json:"body"`
+		}
+		comments := make([]apiComment, 0, len(in.Comments))
+		for _, c := range in.Comments {
+			side := strings.ToUpper(strings.TrimSpace(c.Side))
+			if side == "" {
+				side = "RIGHT"
+			}
+			ac := apiComment{
+				Path: c.Path,
+				Line: c.Line,
+				Side: side,
+				Body: c.Body,
+			}
+			if c.StartLine > 0 {
+				ac.StartLine = c.StartLine
+				ac.StartSide = side
+			}
+			comments = append(comments, ac)
+		}
+		payload := map[string]any{
+			"event":    event,
+			"body":     in.Body,
+			"comments": comments,
+		}
+		if in.ExpectedHeadSHA != "" {
+			payload["commit_id"] = in.ExpectedHeadSHA
+		}
+		rawBody, err := json.Marshal(payload)
+		if err != nil {
+			return PullRequestIdentity{}, err
+		}
+		endpoint := fmt.Sprintf("repos/%s/pulls/%d/reviews", target.Repository, target.Number)
+		if _, err := g.runGHWithInput(ctx, in.Cwd, rawBody, "api", "--method", "POST", endpoint, "--input", "-"); err != nil {
+			return PullRequestIdentity{}, err
+		}
+		return target, nil
 	}
 	args := []string{"pr", "review"}
-	if ref := prRefArg(in.Target); ref != "" {
+	if ref := prRefArg(target); ref != "" {
 		args = append(args, ref)
+	}
+	if target.Repository != "" {
+		args = append(args, "--repo", target.Repository)
 	}
 	switch in.Verdict {
 	case "approve":
@@ -374,7 +457,7 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 	if _, err := g.runGH(ctx, in.Cwd, args...); err != nil {
 		return PullRequestIdentity{}, err
 	}
-	return in.Target, nil
+	return target, nil
 }
 
 func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error) {
@@ -473,16 +556,86 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
-	name := check
-	if name == "" {
-		name = "failed"
+	args := []string{"pr", "checks"}
+	if ref := prRefArg(target); ref != "" {
+		args = append(args, ref)
 	}
-	_, err := g.runGH(ctx, cwd, "run", "rerun", "--failed")
+	if target.Repository != "" {
+		args = append(args, "--repo", target.Repository)
+	}
+	args = append(args, "--json", "name,state,link")
+	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
-		msg := err.Error()
-		return []RerunCheckEntry{{Name: name, Rerun: false, Detail: &msg}}, nil
+		return nil, err
 	}
-	return []RerunCheckEntry{{Name: name, Rerun: true}}, nil
+	var checks []struct {
+		Name  string `json:"name"`
+		State string `json:"state"`
+		Link  string `json:"link"`
+	}
+	if err := json.Unmarshal(out, &checks); err != nil {
+		return nil, err
+	}
+	isFailedState := func(state string) bool {
+		switch strings.ToUpper(strings.TrimSpace(state)) {
+		case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "FAIL":
+			return true
+		default:
+			return false
+		}
+	}
+	seen := make(map[string]bool)
+	entries := make([]RerunCheckEntry, 0)
+	for _, c := range checks {
+		if check != "" {
+			if !strings.EqualFold(c.Name, check) {
+				continue
+			}
+		} else if !isFailedState(c.State) {
+			continue
+		}
+		runID, jobID := parseActionsRunJob(c.Link)
+		if check != "" && jobID != "" {
+			if seen["job:"+jobID] {
+				continue
+			}
+			seen["job:"+jobID] = true
+			rerunArgs := []string{"run", "rerun", "--job", jobID}
+			if target.Repository != "" {
+				rerunArgs = append(rerunArgs, "--repo", target.Repository)
+			}
+			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+				msg := err.Error()
+				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
+			} else {
+				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: true})
+			}
+			continue
+		}
+		if runID != "" {
+			if seen["run:"+runID] {
+				continue
+			}
+			seen["run:"+runID] = true
+			rerunArgs := []string{"run", "rerun", runID, "--failed"}
+			if target.Repository != "" {
+				rerunArgs = append(rerunArgs, "--repo", target.Repository)
+			}
+			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+				msg := err.Error()
+				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
+			} else {
+				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: true})
+			}
+			continue
+		}
+		msg := "check link does not reference a GitHub Actions run"
+		entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no matching check found to rerun")
+	}
+	return entries, nil
 }
 
 func (g *GitHubClient) ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error) {

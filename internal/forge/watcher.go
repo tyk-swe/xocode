@@ -94,24 +94,44 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 			curChecks = domain.PullRequestChecksPassed
 		}
 		stateChanged := cur.State != prevState
-		checksChanged := curChecks != entry.PR.LastChecks || (cur.HeadSHA != "" && cur.HeadSHA != entry.PR.HeadSHA)
-		shouldNotify := stateChanged || (checksChanged && curChecks != domain.PullRequestChecksPending)
-		if !shouldNotify {
-			continue
+		checksChanged := curChecks != entry.PR.LastChecks || (cur.HeadSHA != "" && entry.PR.HeadSHA != "" && cur.HeadSHA != entry.PR.HeadSHA)
+		var shouldNotify bool
+		if entry.PR.LastPolledAt == nil {
+			shouldNotify = stateChanged || curChecks != domain.PullRequestChecksPending || cur.Mergeability == "conflicting"
+		} else {
+			mergeabilityChanged := cur.Mergeability != "" && cur.Mergeability != entry.PR.LastMergeability
+			commentsChanged := cur.CommentCount != entry.PR.LastCommentCount
+			reviewsChanged := cur.ReviewCount != entry.PR.LastReviewCount
+			decisionChanged := cur.ReviewDecision != entry.PR.LastReviewDecision
+			shouldNotify = stateChanged ||
+				(checksChanged && curChecks != domain.PullRequestChecksPending) ||
+				mergeabilityChanged || commentsChanged || reviewsChanged || decisionChanged
 		}
+		now := time.Now().UTC()
 		state := cur.State
 		entry.PR.State = &state
 		entry.PR.HeadSHA = cur.HeadSHA
 		entry.PR.LastChecks = curChecks
+		entry.PR.LastMergeability = cur.Mergeability
+		entry.PR.LastCommentCount = cur.CommentCount
+		entry.PR.LastReviewCount = cur.ReviewCount
+		entry.PR.LastReviewDecision = cur.ReviewDecision
+		entry.PR.LastPolledAt = &now
 		if cur.State == domain.PullRequestStateMerged || cur.State == domain.PullRequestStateClosed {
 			entry.PR.Watching = false
 		} else if entry.PR.WatchUntil == domain.PullRequestWatchUntilChecks && curChecks != domain.PullRequestChecksPending {
 			entry.PR.Watching = false
 		}
 		_ = w.store.ThreadLinks().UpsertPullRequest(ctx, entry.ThreadID, entry.PR)
+		if !shouldNotify {
+			continue
+		}
 
-		notice := fmt.Sprintf("Watched PR %s updated: state=%s, checks passed=%d pending=%d failed=%d.",
-			cur.URL, cur.State, cur.ChecksPassed, cur.ChecksPending, len(cur.ChecksFailed))
+		notice := fmt.Sprintf(
+			"Watched PR %s updated: state=%s, checks passed=%d pending=%d failed=%d, mergeable=%s, comments=%d, reviews=%d, reviewDecision=%s.",
+			cur.URL, cur.State, cur.ChecksPassed, cur.ChecksPending, len(cur.ChecksFailed),
+			cur.Mergeability, cur.CommentCount, cur.ReviewCount, cur.ReviewDecision,
+		)
 		_, _ = w.engine.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.NewCommandID(),

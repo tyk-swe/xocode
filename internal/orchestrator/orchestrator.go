@@ -805,7 +805,8 @@ func (e *Engine) commitThreadCreation(
 				CreatedBy:      thread.CreatedBy,
 				CreationSource: thread.CreationSource,
 			},
-			model: thread.ModelSelection,
+			model:        thread.ModelSelection,
+			outputSchema: initial.OutputSchema,
 		}); err != nil {
 			return domain.ThreadProjection{}, false, err
 		}
@@ -1486,6 +1487,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		model:         modelSel,
 		explicitQueue: cmd.ExplicitQueue,
 		freshContext:  cmd.FreshContext,
+		outputSchema:  cmd.OutputSchema,
 	}
 
 	var runID *domain.RunID
@@ -1623,6 +1625,7 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 		ActiveAttemptID:    &attemptID,
 		Status:             domain.RunStatusStarting,
 		FreshContext:       input.freshContext,
+		OutputSchema:       input.outputSchema,
 		RequestedAt:        now,
 		StartedAt:          &now,
 	}, &runID, &rootNodeID); err != nil {

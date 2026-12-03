@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -95,6 +94,9 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		}
 		return map[string]any{}, nil
 	case "signal":
+		if b.backend.Workflows == nil {
+			return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+		}
 		runID := domain.WorkflowRunID(input.RunID)
 		var payload struct {
 			Choice string `json:"choice"`
@@ -105,17 +107,20 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 				_ = json.Unmarshal(raw, &payload)
 			}
 		}
-		if input.SignalID != "" {
-			_, _ = wfStore.RecordSignal(ctx, input.SignalID, runID, input.Wait, payload)
-		}
 		asks, err := wfStore.ListPendingAsks(ctx, runID)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
 		for _, ask := range asks {
 			if input.Wait == "" || ask.StepName == input.Wait || string(ask.ID) == input.Wait {
-				if _, err := wfStore.AnswerAsk(ctx, ask.ID, payload.Choice, payload.Reason, time.Now().UTC()); err != nil {
-					return nil, mapOrchestratorError(err)
+				if _, err := b.backend.Workflows.AnswerAsk(ctx, runID, ask.ID, workflow.AskAnswer{
+					Choice: payload.Choice,
+					Reason: payload.Reason,
+				}); err != nil {
+					return nil, fail(ErrCodeInvalidRequest, err.Error())
+				}
+				if input.SignalID != "" {
+					_, _ = wfStore.RecordSignal(ctx, input.SignalID, runID, input.Wait, payload)
 				}
 				return map[string]any{"delivery": "delivered"}, nil
 			}

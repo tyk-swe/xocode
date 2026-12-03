@@ -59,6 +59,9 @@ type PullRequestReadResult struct {
 	ChecksPending     int                       `json:"checksPending"`
 	ChecksFailed      []string                  `json:"checksFailed"`
 	UnresolvedThreads int                       `json:"unresolvedThreads"`
+	CommentCount      int                       `json:"commentCount,omitempty"`
+	ReviewCount       int                       `json:"reviewCount,omitempty"`
+	ReviewDecision    string                    `json:"reviewDecision,omitempty"`
 	Body              string                    `json:"body,omitempty"`
 	CheckRuns         []PullRequestCheck        `json:"checkRuns,omitempty"`
 	ReviewThreads     []PullRequestReviewThread `json:"reviewThreads,omitempty"`
