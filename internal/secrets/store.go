@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -24,6 +26,9 @@ var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 type Store struct {
 	secretsDir string
 	tempDir    string
+	mu         sync.Mutex
+	stopCh     chan struct{}
+	doneCh     chan struct{}
 }
 
 func New(homeDir string) (*Store, error) {
@@ -87,6 +92,7 @@ func (s *Store) Delete(ref domain.SecretRef) error {
 }
 
 func (s *Store) WriteTempFile(value string) (string, error) {
+	s.SweepExpired(tempFileTTL)
 	f, err := os.CreateTemp(s.tempDir, "secret-*")
 	if err != nil {
 		return "", fmt.Errorf("secrets store: create temp file: %w", err)
@@ -122,6 +128,53 @@ func (s *Store) WriteTempFiles(values map[string]string) (map[string]string, err
 		out[k] = path
 	}
 	return out, nil
+}
+
+func (s *Store) StartSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	s.mu.Lock()
+	if s.stopCh != nil {
+		s.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	s.stopCh = stopCh
+	s.doneCh = doneCh
+	s.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				s.SweepExpired(tempFileTTL)
+			}
+		}
+	}()
+}
+
+func (s *Store) Stop() {
+	s.mu.Lock()
+	stopCh := s.stopCh
+	doneCh := s.doneCh
+	s.stopCh = nil
+	s.doneCh = nil
+	s.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
 }
 
 func (s *Store) SweepExpired(maxAge time.Duration) {

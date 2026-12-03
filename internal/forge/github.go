@@ -344,6 +344,25 @@ func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, li
 }
 
 func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+	if head := strings.TrimSpace(in.Head); head != "" {
+		pushCtx, cancel := context.WithTimeout(ctx, ghTimeout)
+		cmd := exec.CommandContext(pushCtx, "git", "push", "-u", "origin", head)
+		if in.Cwd != "" {
+			cmd.Dir = in.Cwd
+		}
+		proc.KillGroupOnCancel(cmd)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			return PullRequestIdentity{}, false, fmt.Errorf("git push -u origin %s: %s", head, msg)
+		}
+	}
 	args := []string{"pr", "create", "--title", in.Title, "--body", in.Body}
 	if in.Head != "" {
 		args = append(args, "--head", in.Head)
@@ -428,15 +447,26 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error) {
 	replied := false
 	if body != "" {
-		args := []string{"pr", "comment"}
-		if ref := prRefArg(target); ref != "" {
-			args = append(args, ref)
+		if reviewThreadID != "" {
+			const replyMut = "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}"
+			if _, err := g.runGH(ctx, cwd, "api", "graphql", "-f", "query="+replyMut, "-f", "id="+reviewThreadID, "-f", "body="+body); err != nil {
+				return false, nil, err
+			}
+			replied = true
+		} else {
+			args := []string{"pr", "comment"}
+			if ref := prRefArg(target); ref != "" {
+				args = append(args, ref)
+			}
+			if target.Repository != "" {
+				args = append(args, "--repo", target.Repository)
+			}
+			args = append(args, "--body", body)
+			if _, err := g.runGH(ctx, cwd, args...); err != nil {
+				return false, nil, err
+			}
+			replied = true
 		}
-		args = append(args, "--body", body)
-		if _, err := g.runGH(ctx, cwd, args...); err != nil {
-			return false, nil, err
-		}
-		replied = true
 	}
 	if reviewThreadID != "" && resolved != nil {
 		mutation := "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"

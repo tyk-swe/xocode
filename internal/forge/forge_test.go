@@ -73,6 +73,12 @@ exit 0
 		t.Fatalf("unexpected CIRerun entries: %+v", entries)
 	}
 
+	resolved := true
+	replied, resPtr, err := client.RespondPR(context.Background(), "", target, "PRRT_123", "addressed", &resolved)
+	if err != nil || !replied || resPtr == nil || !*resPtr {
+		t.Fatalf("RespondPR: replied=%v resolved=%v err=%v", replied, resPtr, err)
+	}
+
 	rawLog, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatal(err)
@@ -83,5 +89,8 @@ exit 0
 	}
 	if !strings.Contains(logText, "ARGS:run rerun --job 67890 --repo tyk-swe/xocode") {
 		t.Fatalf("expected job rerun with resolved job ID in gh log, got:\n%s", logText)
+	}
+	if !strings.Contains(logText, "addPullRequestReviewThreadReply") || strings.Contains(logText, "ARGS:pr comment") {
+		t.Fatalf("expected review thread GraphQL reply instead of pr comment, got:\n%s", logText)
 	}
 }

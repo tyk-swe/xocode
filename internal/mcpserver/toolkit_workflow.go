@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"strings"
@@ -182,6 +183,9 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err != nil {
 			return nil, fail(ErrCodeInvalidRequest, err.Error())
 		}
+		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
+			return nil, err
+		}
 		run, err := b.backend.Workflows.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
@@ -194,6 +198,37 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	case "resume":
 		if b.backend.Workflows == nil {
 			return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+		}
+		if b.scope.ThreadID != "" {
+			existingRun, ok, err := wfStore.GetRun(ctx, domain.WorkflowRunID(input.RunID))
+			if err != nil {
+				return nil, mapOrchestratorError(err)
+			}
+			if !ok {
+				return nil, failf(ErrCodeInvalidRequest, "workflow run %q not found", input.RunID)
+			}
+			if existingRun.DefinitionRaw == "" {
+				caller, err := b.projection(ctx, b.scope.ThreadID)
+				if err != nil {
+					return nil, err
+				}
+				if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
+					return nil, err
+				}
+			} else {
+				def, err := workflow.Parse([]byte(existingRun.DefinitionRaw), existingRun.SourcePath)
+				if err != nil {
+					caller, cerr := b.projection(ctx, b.scope.ThreadID)
+					if cerr != nil {
+						return nil, cerr
+					}
+					if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
+						return nil, err
+					}
+				} else if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
+					return nil, err
+				}
+			}
 		}
 		run, err := b.backend.Workflows.Resume(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
@@ -212,4 +247,36 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
 	}
+}
+
+func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, def workflow.Definition) error {
+	if b.scope.ThreadID == "" {
+		return nil
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return err
+	}
+	var defaultRM domain.RuntimeMode
+	var defaultIM domain.InteractionMode
+	if b.backend.Config != nil {
+		cfg := b.backend.Config()
+		defaultRM = cfg.Defaults.RuntimeMode
+		defaultIM = cfg.Defaults.InteractionMode
+	}
+	for _, step := range def.Steps {
+		switch {
+		case step.Type == workflow.StepTypeShell || step.EffectiveCmd() != "":
+			if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
+				return err
+			}
+		case step.Type == workflow.StepTypeAgent:
+			rm := cmp.Or(step.RuntimeMode, defaultRM, domain.DefaultRuntimeMode)
+			im := cmp.Or(step.InteractionMode, defaultIM, domain.InteractionModeDefault)
+			if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

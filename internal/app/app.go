@@ -235,6 +235,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	if a.lock != nil {
+		a.secrets.StartSweeper(context.Background(), 0)
 		a.scheduler.Start(context.Background())
 		a.prWatcher.Start(context.Background())
 		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
@@ -261,6 +262,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.scheduler != nil {
 			a.scheduler.Close()
+		}
+		if a.secrets != nil {
+			a.secrets.Stop()
 		}
 		if a.inbox != nil {
 			errs = append(errs, a.inbox.close(ctx, a.store))

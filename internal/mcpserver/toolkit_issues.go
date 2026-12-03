@@ -152,6 +152,9 @@ func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input comment
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
+	if strings.EqualFold(strings.TrimSpace(input.Audience), string(domain.IssueAudienceInternal)) {
+		return forge.IssueItem{}, fail(ErrCodeCapabilityDenied, "GitHub issues do not support internal-only comments")
+	}
 	cwd, err := b.issueCwd(ctx, input.ProjectID)
 	if err != nil {
 		return forge.IssueItem{}, err
