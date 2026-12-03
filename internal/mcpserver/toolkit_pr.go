@@ -326,6 +326,17 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if err != nil || id.Number == 0 {
 		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
 	}
+	if id.Repository == "" && b.backend.Forge != nil {
+		cwd, _ := b.threadCwd(ctx, tid)
+		pr, rerr := b.backend.Forge.ReadPR(ctx, cwd, id, nil)
+		if rerr != nil {
+			return nil, fail(ErrCodeOrchestrationError, rerr.Error())
+		}
+		id = pr.PullRequestIdentity
+	}
+	if id.Repository == "" {
+		return nil, fail(ErrCodeInvalidRequest, "repository could not be resolved; pass url or repository+number")
+	}
 	now := time.Now().UTC()
 	until := cmp.Or(input.Until, domain.PullRequestWatchUntilChecks)
 	if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{

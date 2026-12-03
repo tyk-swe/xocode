@@ -100,6 +100,7 @@ type ThreadShell struct {
 	PinnedAt                  *time.Time                    `json:"pinnedAt,omitempty"`
 	Settled                   bool                          `json:"settled,omitempty"`
 	SettledAt                 *time.Time                    `json:"settledAt,omitempty"`
+	SnoozedUntil              *time.Time                    `json:"snoozedUntil,omitempty"`
 	LastReadAt                *time.Time                    `json:"lastReadAt,omitempty"`
 	ItemCount                 int                           `json:"itemCount"`
 	CheckpointCount           int                           `json:"checkpointCount"`
@@ -242,6 +243,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		PinnedAt:                  p.Thread.PinnedAt,
 		Settled:                   p.Thread.SettledAt != nil,
 		SettledAt:                 p.Thread.SettledAt,
+		SnoozedUntil:              p.Thread.SnoozedUntil,
 		LastReadAt:                p.Thread.LastReadAt,
 		ItemCount:                 len(p.TurnItems),
 		CheckpointCount:           len(p.Checkpoints),
