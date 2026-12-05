@@ -3236,14 +3236,54 @@ func TestScenario5_RollbackRefusesToRestoreFilesOfASiblingProject(t *testing.T) 
 	}
 }
 
+func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	h.WriteFile("app/README.md", "# app\n")
+	project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, "app")})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	inProject := func(in *orchestrator.CreateThreadInput) { in.ProjectID = project.ID }
+	target := h.CreateThread("Main checkout", inProject).Thread.ID
+	isolated := h.CreateThread("Own worktree", inProject, func(in *orchestrator.CreateThreadInput) { in.CreateWorktree = true }).Thread
+	mainRoot, _ := checkpoint.CanonicalizePath(h.RepoDir)
+	if root, err := checkpoint.RepoRoot(ctx, filepath.Dir(isolated.WorktreePath)); err != nil || root != mainRoot {
+		t.Fatalf("worktree %s is not inside the main checkout %s (root=%q err=%v)", isolated.WorktreePath, h.RepoDir, root, err)
+	}
+	draft := filepath.Join(isolated.WorktreePath, "draft.txt")
+	if err := os.WriteFile(draft, []byte("work in the other worktree\n"), 0o644); err != nil {
+		t.Fatalf("write draft: %v", err)
+	}
+	done := completeRun(h, target, "change the app")
+	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
+
+	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
+		CheckpointID: checkpointAfter(proj, done),
+		RestoreFiles: true,
+	}); err != nil {
+		t.Fatalf("restoring files next to a separate worktree returned %v, want it allowed", err)
+	}
+	settled := h.WaitFor(target, "rollback settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure != nil {
+		t.Fatalf("rollback failed: %+v", settled.Thread.RollbackFailure)
+	}
+	if _, err := os.Stat(draft); err != nil {
+		t.Fatalf("rollback touched the other worktree: %v", err)
+	}
+}
+
 func TestScenario5_AnUnfinishedRollbackDoesNotContinueTheRewoundConversation(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string
-		crash bool
+		stage string
 	}{
-		{"the files cannot be restored", false},
-		{"xocode stops during the provider rollback", true},
+		{"the files cannot be restored", "restore"},
+		{"the provider reports an error after it may have rewound", "provider"},
+		{"xocode stops during the provider rollback", "crash"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -3261,10 +3301,13 @@ func TestScenario5_AnUnfinishedRollbackDoesNotContinueTheRewoundConversation(t *
 
 			stopped := make(chan struct{})
 			rewind <- func(ctx context.Context) error {
-				if tc.crash {
+				switch tc.stage {
+				case "crash":
 					close(stopped)
 					<-ctx.Done()
 					return ctx.Err()
+				case "provider":
+					return context.DeadlineExceeded
 				}
 				return exec.Command("git", "-C", h.RepoDir, "update-ref", "-d", string(target.Ref)).Run()
 			}
@@ -3275,7 +3318,7 @@ func TestScenario5_AnUnfinishedRollbackDoesNotContinueTheRewoundConversation(t *
 			}, orchestrator.WithForceRollback(true)); err != nil {
 				t.Fatalf("RollbackToCheckpoint: %v", err)
 			}
-			if tc.crash {
+			if tc.stage == "crash" {
 				select {
 				case <-stopped:
 				case <-time.After(10 * time.Second):

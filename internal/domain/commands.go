@@ -278,11 +278,11 @@ type CheckpointCaptureCompleteCommand struct {
 
 type CheckpointRollbackCompleteCommand struct {
 	BaseCommand
-	RequestID         CommandID         `json:"requestId"`
-	ScopeID           CheckpointScopeID `json:"scopeId"`
-	CheckpointID      CheckpointID      `json:"checkpointId"`
-	RestoredRef       CheckpointRef     `json:"restoredRef,omitempty"`
-	ResetConversation bool              `json:"resetConversation,omitempty"`
+	RequestID               CommandID         `json:"requestId"`
+	ScopeID                 CheckpointScopeID `json:"scopeId"`
+	CheckpointID            CheckpointID      `json:"checkpointId"`
+	RestoredRef             CheckpointRef     `json:"restoredRef,omitempty"`
+	RewoundProviderThreadID *ProviderThreadID `json:"rewoundProviderThreadId,omitempty"`
 }
 
 type CheckpointRollbackFailCommand struct {

@@ -548,16 +548,28 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 		return cmp.Or(root, "."), nil
 	}
 
-	targetCwd, err := resolveShellCwd(*targetShell)
-	if err != nil {
-		return checkpoint.RestoreIsolationResult{}, err
-	}
-	restoredRoots, err := gitWorktreeRoots(ctx, targetCwd)
-	if err != nil {
-		return checkpoint.RestoreIsolationResult{}, err
+	repoRoots := make(map[string]string)
+	resolveRepoRoot := func(cwd string) (string, error) {
+		if root, cached := repoRoots[cwd]; cached {
+			return root, nil
+		}
+		root, err := gitWorktreeRoot(ctx, cwd)
+		if err != nil {
+			return "", err
+		}
+		repoRoots[cwd] = root
+		return root, nil
 	}
 
-	toWorkspace := func(s domain.ThreadShell, cwd string, extraDirs ...string) checkpoint.ThreadWorkspace {
+	toWorkspace := func(s domain.ThreadShell) (checkpoint.ThreadWorkspace, error) {
+		cwd, err := resolveShellCwd(s)
+		if err != nil {
+			return checkpoint.ThreadWorkspace{}, err
+		}
+		repoRoot, err := resolveRepoRoot(cwd)
+		if err != nil {
+			return checkpoint.ThreadWorkspace{}, err
+		}
 		active := s.ActiveRunID != nil
 		var parentID string
 		if s.Lineage.ParentThreadID != nil {
@@ -567,41 +579,44 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 			ThreadID:       string(s.ID),
 			WorkspaceDir:   cwd,
 			WorktreePath:   s.WorktreePath,
-			ExtraDirs:      extraDirs,
+			RepoRoot:       repoRoot,
 			Deleted:        s.DeletedAt != nil,
 			Active:         active,
 			Completed:      !active && (domain.IsRunTerminal(domain.RunStatus(s.Status)) || s.Status == domain.ShellStatusIdle),
 			IsSubagent:     s.Lineage.IsDelegatedTask(),
 			ParentThreadID: parentID,
-		}
+		}, nil
 	}
 
+	target, err := toWorkspace(*targetShell)
+	if err != nil {
+		return checkpoint.RestoreIsolationResult{}, err
+	}
 	others := make([]checkpoint.ThreadWorkspace, 0, len(allShells))
 	for _, s := range allShells {
 		if s.ID == threadID {
 			continue
 		}
-		if c, err := resolveShellCwd(s); err == nil {
-			others = append(others, toWorkspace(s, c))
+		other, err := toWorkspace(s)
+		if err != nil {
+			return checkpoint.RestoreIsolationResult{}, err
 		}
+		others = append(others, other)
 	}
 
 	return checkpoint.CheckRestoreIsolation(checkpoint.RestoreIsolationRequest{
-		Target:          toWorkspace(*targetShell, targetCwd, restoredRoots...),
+		Target:          target,
 		OtherThreads:    others,
 		RequireWorktree: len(requireWorktree) > 0 && requireWorktree[0],
 	})
 }
 
-func gitWorktreeRoots(ctx context.Context, dir string) ([]string, error) {
+func gitWorktreeRoot(ctx context.Context, dir string) (string, error) {
 	root, err := checkpoint.RepoRoot(ctx, dir)
-	switch {
-	case errors.Is(err, checkpoint.ErrNotGitRepo), errors.Is(err, os.ErrNotExist):
-		return nil, nil
-	case err != nil:
-		return nil, err
+	if errors.Is(err, checkpoint.ErrNotGitRepo) || errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	return []string{root}, nil
+	return root, err
 }
 
 func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.CommandReceipt, error) {
@@ -2194,16 +2209,12 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 		if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
 			return err
 		}
-		instanceID := change.proj.Thread.ProviderInstanceID
-		var rewound domain.ProviderThreadID
-		if conversation := activeProviderThread(change.proj, instanceID); conversation != nil && !cmd.ResetConversation {
-			rewound = conversation.ID
-		}
-		if err := retireConversationsHolding(change, rolledBackRuns, rewound); err != nil {
+		if err := retireConversationsHolding(change, rolledBackRuns, cmd.RewoundProviderThreadID); err != nil {
 			return err
 		}
+		instanceID := change.proj.Thread.ProviderInstanceID
 		switch {
-		case cmd.ResetConversation:
+		case cmd.RewoundProviderThreadID == nil:
 			if err := e.rebuildConversation(change, instanceID, *change.proj); err != nil {
 				return err
 			}

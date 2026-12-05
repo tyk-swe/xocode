@@ -1044,10 +1044,11 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	if proj.Thread.RollbackRequestID != nil {
 		reqID = *proj.Thread.RollbackRequestID
 	}
+	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
 	failRollback := func(msg string) error {
 		_, err := w.engine.Dispatch(ctx, domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID)),
+				CommandID: failID,
 				ThreadID:  eff.ThreadID,
 				Type:      domain.CmdCheckpointRollbackFail,
 			},
@@ -1111,55 +1112,57 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 
 	// Coordinate provider conversation rollback BEFORE touching workspace files.
 	pt := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
-	resetConversation := pt == nil ||
+	if pt == nil ||
 		(targetOrd == 0 && proj.Thread.ForkedFrom != nil) ||
-		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID)
-	if !resetConversation {
-		providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
-		defer cancelProvider()
-		var existingNative string
-		if pt.NativeThreadRef != nil {
-			existingNative = pt.NativeThreadRef.NativeID
-		}
-		handle, isNewSession, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
-			ThreadID:            proj.Thread.ID,
-			ModelSelection:      proj.Thread.ModelSelection,
-			InitialNativeThread: existingNative,
-			RuntimePolicy: provider.RuntimePolicy{
-				RuntimeMode:     proj.Thread.RuntimeMode,
-				InteractionMode: proj.Thread.InteractionMode,
-				Cwd:             cwd,
-			},
+		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID) {
+		return w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil)
+	}
+	providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelProvider()
+	var existingNative string
+	if pt.NativeThreadRef != nil {
+		existingNative = pt.NativeThreadRef.NativeID
+	}
+	handle, isNewSession, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		ThreadID:            proj.Thread.ID,
+		ModelSelection:      proj.Thread.ModelSelection,
+		InitialNativeThread: existingNative,
+		RuntimePolicy: provider.RuntimePolicy{
+			RuntimeMode:     proj.Thread.RuntimeMode,
+			InteractionMode: proj.Thread.InteractionMode,
+			Cwd:             cwd,
+		},
+	})
+	if err != nil {
+		return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
+	}
+	if isNewSession {
+		_ = w.engine.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession())
+	}
+	if _, rewindErr := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
+		ProviderThread: *pt,
+		Target: provider.RollbackTarget{
+			Type:          targetType,
+			CheckpointID:  targetCP.ID,
+			AppRunOrdinal: targetOrd,
+			ProviderTurn:  targetPTurn,
+		},
+		ProviderThreadTurns: heldTurns(&proj, pt.ID),
+		Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
+	}); rewindErr != nil {
+		_, err := w.engine.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+			return w.engine.abandonRollback(change, fmt.Sprintf("provider conversation rollback failed: %v", rewindErr))
 		})
-		if err != nil {
-			return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
-		}
-		if isNewSession {
-			_ = w.engine.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession())
-		}
-		if _, err := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
-			ProviderThread: *pt,
-			Target: provider.RollbackTarget{
-				Type:          targetType,
-				CheckpointID:  targetCP.ID,
-				AppRunOrdinal: targetOrd,
-				ProviderTurn:  targetPTurn,
-			},
-			ProviderThreadTurns: heldTurns(&proj, pt.ID),
-			Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
-		}); err != nil {
-			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))
-		}
+		return err
 	}
+	return w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, &pt.ID)
+}
 
-	var rewound *domain.ProviderThreadID
-	if !resetConversation {
-		rewound = &pt.ID
-	}
-	_, err = w.engine.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
-		change.addEffect(reqID, domain.OutboxEffectRequest{
+func (w *EffectWorker) queueRollbackFinish(ctx context.Context, eff domain.OutboxEffect, requestID domain.CommandID, checkpointID domain.CheckpointID, rewound *domain.ProviderThreadID) error {
+	_, err := w.engine.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
+		change.addEffect(requestID, domain.OutboxEffectRequest{
 			Type:             domain.EffectCheckpointRollbackFinish,
-			CheckpointID:     &targetCP.ID,
+			CheckpointID:     &checkpointID,
 			ScopeID:          eff.Request.ScopeID,
 			RestoreFiles:     eff.Request.RestoreFiles,
 			ProviderThreadID: rewound,
@@ -1211,11 +1214,11 @@ func (w *EffectWorker) handleCheckpointRollbackFinish(ctx context.Context, eff d
 				ThreadID:  eff.ThreadID,
 				Type:      domain.CmdCheckpointRollbackComplete,
 			},
-			RequestID:         *proj.Thread.RollbackRequestID,
-			ScopeID:           scopeID,
-			CheckpointID:      targetCP.ID,
-			RestoredRef:       restoredRef,
-			ResetConversation: eff.Request.ProviderThreadID == nil,
+			RequestID:               *proj.Thread.RollbackRequestID,
+			ScopeID:                 scopeID,
+			CheckpointID:            targetCP.ID,
+			RestoredRef:             restoredRef,
+			RewoundProviderThreadID: eff.Request.ProviderThreadID,
 		}); err != nil {
 			return err
 		}

@@ -71,13 +71,14 @@ func NewStore(privatePaths ...string) *Store {
 }
 
 func (s *Store) privateExcludes(repoRoot string) []string {
-	var excludes []string
-	for _, private := range s.privatePaths {
-		if rel, err := filepath.Rel(repoRoot, private); err == nil && rel != "." && pathContains(repoRoot, private) {
-			excludes = append(excludes, rel)
+	return slices.Collect(func(yield func(string) bool) {
+		for _, private := range s.privatePaths {
+			rel, err := filepath.Rel(repoRoot, private)
+			if err == nil && rel != "." && pathContains(repoRoot, private) && !yield(rel) {
+				return
+			}
 		}
-	}
-	return excludes
+	})
 }
 
 func (s *Store) lockRepo(key string) func() {

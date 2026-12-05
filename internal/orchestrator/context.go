@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
@@ -141,12 +142,17 @@ func retireConversation(change *threadChange, instanceID domain.ProviderInstance
 	if conversation == nil {
 		return nil
 	}
-	conversation.Status = domain.ProviderThreadClosed
-	conversation.UpdatedAt = change.now
-	return change.emit(domain.EventProviderThreadUpdated, *conversation, nil, nil)
+	return change.emit(domain.EventProviderThreadUpdated, closedConversation(*conversation, change.now), nil, nil)
 }
 
-func retireConversationsHolding(change *threadChange, runs []domain.RunID, rewound domain.ProviderThreadID) error {
+func closedConversation(conversation domain.ProviderThread, now time.Time) domain.ProviderThread {
+	closed := conversation
+	closed.Status = domain.ProviderThreadClosed
+	closed.UpdatedAt = now
+	return closed
+}
+
+func retireConversationsHolding(change *threadChange, runs []domain.RunID, rewound *domain.ProviderThreadID) error {
 	holds := func(conversation domain.ProviderThreadID) bool {
 		return slices.ContainsFunc(change.proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
 			return turn.ProviderThreadID == conversation && turn.RunAttemptID != nil &&
@@ -156,12 +162,10 @@ func retireConversationsHolding(change *threadChange, runs []domain.RunID, rewou
 		})
 	}
 	for _, conversation := range slices.Clone(change.proj.ProviderThreads) {
-		if conversation.ID == rewound || isRetired(conversation) || !holds(conversation.ID) {
+		if (rewound != nil && conversation.ID == *rewound) || isRetired(conversation) || !holds(conversation.ID) {
 			continue
 		}
-		conversation.Status = domain.ProviderThreadClosed
-		conversation.UpdatedAt = change.now
-		if err := change.emit(domain.EventProviderThreadUpdated, conversation, nil, nil); err != nil {
+		if err := change.emit(domain.EventProviderThreadUpdated, closedConversation(conversation, change.now), nil, nil); err != nil {
 			return err
 		}
 	}
