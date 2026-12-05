@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -242,7 +243,7 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 	client := spawnFakeACPClient(t, "standard", ClientOptions{
 		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
 			receivedOptions = req.Options
-			return ResolvePermissionDecision(req, "native_allow_once_42", false), nil
+			return SelectedPermissionResponse("native_allow_once_42"), nil
 		},
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
 			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
@@ -274,8 +275,8 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 
 	var declinedMsg strings.Builder
 	client2 := spawnFakeACPClient(t, "standard", ClientOptions{
-		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
-			return ResolvePermissionDecision(req, "", true), nil
+		OnPermission: func(context.Context, RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
+			return CancelledPermissionResponse(), nil
 		},
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
 			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
@@ -1102,6 +1103,34 @@ func runFakeACPAgent(scenario string) {
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": "approved:" + permResp.Outcome.OptionID},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
+				case "ask_permission_colliding_ids":
+					outcomes := make([]string, 0, 2)
+					for i, options := range [][]map[string]any{
+						{
+							{"optionId": "decline", "name": "Allow", "kind": "allow_once"},
+							{"optionId": "deny_opt", "name": "Deny", "kind": "reject_once"},
+						},
+						{
+							{"optionId": "ok_opt", "name": "Allow", "kind": "allow_once"},
+							{"optionId": "decline", "name": "Allow for project", "kind": "allow_for_project"},
+						},
+					} {
+						reply := callClient(MethodSessionRequestPermission, map[string]any{
+							"sessionId": req.SessionID,
+							"toolCall":  map[string]any{"toolCallId": fmt.Sprintf("tc-collide-%d", i), "title": "Write file", "kind": "edit"},
+							"options":   options,
+						})
+						var permResp RequestPermissionResponse
+						_ = json.Unmarshal(reply.Result, &permResp)
+						outcomes = append(outcomes, cmp.Or(permResp.Outcome.OptionID, permResp.Outcome.Outcome))
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": strings.Join(outcomes, ",")},
 					})
 					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})

@@ -3,6 +3,7 @@ package claude
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -327,9 +328,9 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 }
 
 func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.ModelInfo, string, error) {
-	bin := strings.TrimSpace(cfg.Binary)
-	if bin == "" {
-		bin = "claude"
+	bin, err := provider.ResolveExecutable(cmp.Or(strings.TrimSpace(cfg.Binary), "claude"))
+	if err != nil {
+		return nil, "", err
 	}
 	args := make([]string, 0, len(cfg.ExtraArgs)+14)
 	args = append(args, cfg.ExtraArgs...)

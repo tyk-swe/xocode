@@ -608,7 +608,7 @@ func ResetTimeFromEpochSeconds(resetsAt *float64) *time.Time {
 }
 
 func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitResetAt *time.Time, usageLimited bool) *FailureClassification {
-	if msg == nil {
+	if msg == nil || msg.Subtype == "success" && !msg.IsError {
 		return nil
 	}
 
@@ -637,10 +637,6 @@ func ClassifyResultFailure(msg *ResultMessage, receivedAt time.Time, rateLimitRe
 		provider.ContainsAny(textLower, "authentication_error", "invalid api key", "not logged in", "please run /login", "claude login", "unauthorized")
 	looksLikeUsageLimit := usageLimited || status == 429 ||
 		provider.ContainsAny(textLower, "rate limit", "rate_limit", "usage limit", "quota exceeded", "hit your limit")
-
-	if msg.Subtype == "success" && !msg.IsError && !looksLikeUsageLimit {
-		return nil
-	}
 
 	class := string(domain.FailureClassProviderError)
 	if looksLikeAuthError {

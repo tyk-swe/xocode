@@ -132,7 +132,11 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	if strings.TrimSpace(spec.Command) == "" {
 		return nil, errors.New("acp command must not be empty")
 	}
-	cmd := exec.Command(spec.Command, spec.Args...)
+	command, err := provider.ResolveExecutable(spec.Command)
+	if err != nil {
+		return nil, fmt.Errorf("spawn acp process: %w", err)
+	}
+	cmd := exec.Command(command, spec.Args...)
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
@@ -161,7 +165,7 @@ func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderrPipe.Close()
-		return nil, fmt.Errorf("spawn acp process %q: %w", spec.Command, err)
+		return nil, fmt.Errorf("spawn acp process %q: %w", command, err)
 	}
 
 	t := NewTransport(stdout, stdin)

@@ -639,6 +639,30 @@ func TestHelperProcess(t *testing.T) {
 			"result":           "You have hit your 5-hour usage limit.",
 		})
 
+	case "subagent_limited_success", "subagent_limited_failure":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_sub_limit"})
+		writeLine(map[string]any{
+			"type":               "assistant",
+			"session_id":         "sess_sub_limit",
+			"parent_tool_use_id": "toolu_task",
+			"error":              "rate_limit",
+			"message":            map[string]any{"id": "msg_child", "role": "assistant", "content": []any{}},
+		})
+		result := map[string]any{
+			"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_sub_limit",
+			"result": "Rate limits cap how many requests you can send. A quota exceeded error means you hit your limit.",
+		}
+		if mode == "subagent_limited_failure" {
+			result = map[string]any{
+				"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "sess_sub_limit",
+				"result": "The edit tool crashed.",
+			}
+		}
+		writeLine(result)
+
 	case "background_agent", "background_interrupt":
 		if readFrame() == nil {
 			return
@@ -1795,6 +1819,58 @@ func TestUsageLimitClassification(t *testing.T) {
 	}
 }
 
+func TestQuotaSignalsOnlyClassifyRealFailures(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		mode        string
+		wantStatus  domain.RunStatus
+		wantFailure domain.ProviderFailureClass
+	}{
+		{"subagent_limited_success", domain.RunStatusCompleted, ""},
+		{"subagent_limited_failure", domain.RunStatusFailed, domain.FailureClassProviderError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+			adapter := newFakeClaudeAdapter(t, tc.mode)
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+			sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "explain rate limits", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			timeout := time.After(5 * time.Second)
+			for {
+				select {
+				case ev, ok := <-sess.Events():
+					if !ok {
+						t.Fatal("events closed before terminal")
+					}
+					if ev.Type != provider.EventTurnTerminal {
+						continue
+					}
+					gotFailure := domain.ProviderFailureClass("")
+					if ev.Failure != nil {
+						gotFailure = ev.Failure.Class
+					}
+					if ev.TerminalStatus != tc.wantStatus || gotFailure != tc.wantFailure {
+						t.Fatalf("terminal = %s/%q, want %s/%q (%+v)", ev.TerminalStatus, gotFailure, tc.wantStatus, tc.wantFailure, ev.Failure)
+					}
+					return
+				case <-timeout:
+					t.Fatal("timed out waiting for terminal")
+				}
+			}
+		})
+	}
+}
+
 func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "echo_args")
@@ -1972,7 +2048,7 @@ func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
 		refused  []string
 	}{
 		{"for session", domain.InteractionModeDefault, domain.ApprovalAcceptForSession,
-			[]string{`"toolName":"Write"`, `"mode":"acceptEdits"`}, []string{"projectSettings", "bypassPermissions"}},
+			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
 		{"for session while planning", domain.InteractionModePlan, domain.ApprovalAcceptForSession,
 			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
 		{"once", domain.InteractionModeDefault, domain.ApprovalAccept,

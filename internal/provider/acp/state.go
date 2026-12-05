@@ -230,29 +230,3 @@ func FormatPermissionSummary(req RequestPermissionRequest) string {
 	}
 	return fmt.Sprintf("Allow tool call %s", req.ToolCall.ToolCallID)
 }
-
-func ResolvePermissionDecision(req RequestPermissionRequest, optionID string, declined bool) RequestPermissionResponse {
-	if !declined && optionID != "" {
-		for _, opt := range req.Options {
-			if opt.OptionID == optionID {
-				return SelectedPermissionResponse(opt.OptionID)
-			}
-		}
-		return CancelledPermissionResponse()
-	}
-	if declined {
-		if optionID != "" {
-			for _, opt := range req.Options {
-				if opt.OptionID == optionID && (opt.Kind == PermissionRejectOnce || opt.Kind == PermissionRejectAlways) {
-					return SelectedPermissionResponse(opt.OptionID)
-				}
-			}
-		}
-		for _, opt := range req.Options {
-			if opt.Kind == PermissionRejectOnce {
-				return SelectedPermissionResponse(opt.OptionID)
-			}
-		}
-	}
-	return CancelledPermissionResponse()
-}

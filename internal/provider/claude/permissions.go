@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"maps"
 
-	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -25,21 +24,14 @@ func (s *Session) ApplyRuntimePolicy(ctx context.Context, policy provider.Runtim
 	return nil
 }
 
-func (s *Session) isPlanning(turn *activeTurnState) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return turn.input.RuntimePolicy.InteractionMode == domain.InteractionModePlan ||
-		s.runtimePolicy.InteractionMode == domain.InteractionModePlan
-}
-
-func sessionScopedPermissions(suggestions json.RawMessage, planning bool) json.RawMessage {
+func sessionScopedPermissions(suggestions json.RawMessage) json.RawMessage {
 	var updates []map[string]json.RawMessage
 	if json.Unmarshal(suggestions, &updates) != nil {
 		return nil
 	}
 	scoped := make([]map[string]json.RawMessage, 0, len(updates))
 	for _, update := range updates {
-		if jsonString(update["type"]) == "setMode" && (planning || jsonString(update["mode"]) == "bypassPermissions") {
+		if jsonString(update["type"]) == "setMode" {
 			continue
 		}
 		sessionOnly := maps.Clone(update)

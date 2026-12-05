@@ -1179,6 +1179,10 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 	}
 	turn.markStarted()
 
+	if msg.ParentToolUseID != nil {
+		return
+	}
+
 	if msg.Error == "rate_limit" {
 		s.mu.Lock()
 		turn.usageLimited = true
@@ -1188,10 +1192,6 @@ func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
 			}
 		}
 		s.mu.Unlock()
-	}
-
-	if msg.ParentToolUseID != nil {
-		return
 	}
 
 	s.mu.Lock()
@@ -1615,7 +1615,7 @@ func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req 
 		if decision == domain.ApprovalAcceptAlways {
 			permRes.UpdatedPermissions = req.Request.PermissionSuggestions
 		} else if decision == domain.ApprovalAcceptForSession {
-			permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions, s.isPlanning(turn))
+			permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions)
 		}
 		_ = client.RespondControlSuccess(req.RequestID, permRes)
 		return

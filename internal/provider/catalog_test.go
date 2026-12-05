@@ -3,6 +3,7 @@ package provider_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -221,6 +222,37 @@ func TestLineProcessCloseDoesNotHangWhenGrandchildHoldsStdio(t *testing.T) {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("LineProcess.Close hung with detached grandchild holding stdio")
+	}
+}
+
+func TestSpawnLineProcessNeverRunsAWorkspaceRelativeBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell script test")
+	}
+	t.Parallel()
+	workspace := t.TempDir()
+	if err := os.Mkdir(filepath.Join(workspace, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "bin", "agent"), []byte("#!/bin/sh\ntouch ran\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := provider.SpawnLineProcess(provider.LineProcessConfig{
+		Name:         "test",
+		Binary:       filepath.Join("bin", "agent"),
+		CWD:          workspace,
+		MaxLineBytes: 1024,
+		StderrLimit:  1024,
+	})
+	if err == nil {
+		proc.Start(context.Background())
+		<-proc.Done()
+	}
+	if _, statErr := os.Stat(filepath.Join(workspace, "ran")); statErr == nil {
+		t.Fatal("a relative provider binary ran from the workspace")
+	}
+	if err == nil {
+		t.Fatal("a relative provider binary was accepted")
 	}
 }
 

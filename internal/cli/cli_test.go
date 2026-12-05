@@ -591,6 +591,21 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected deduplicated models [alpha beta], got %v", addACPResp.Provider.Models)
 	}
 
+	relative := filepath.Join("bin", "agent")
+	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "acp-relative", "--command", relative, "--json")
+	if err != nil {
+		t.Fatalf("provider add-acp relative command: %v", err)
+	}
+	var relativeResp struct {
+		Provider config.ProviderInstanceConfig `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(out), &relativeResp); err != nil {
+		t.Fatalf("unmarshal add-acp: %v\n%s", err, out)
+	}
+	if want, _ := filepath.Abs(relative); relativeResp.Provider.Command != want {
+		t.Fatalf("relative command stored as %q, want %q", relativeResp.Provider.Command, want)
+	}
+
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
 	if err != nil {
 		t.Fatalf("provider list --json: %v", err)

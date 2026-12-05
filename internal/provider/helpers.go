@@ -30,6 +30,14 @@ func ContainsAny(s string, needles ...string) bool {
 	return slices.ContainsFunc(needles, func(needle string) bool { return strings.Contains(s, needle) })
 }
 
+func ResolveExecutable(command string) (string, error) {
+	name := strings.TrimSpace(command)
+	if !filepath.IsAbs(name) && strings.ContainsAny(name, "/"+string(filepath.Separator)) {
+		return "", fmt.Errorf("executable %q must be an absolute path or a command name on PATH", name)
+	}
+	return exec.LookPath(name)
+}
+
 func CanonicalizeCWD(cwd string) string {
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
@@ -236,7 +244,7 @@ func ProbeCLI(ctx context.Context, spec ProbeCLISpec) ProbeResult {
 		Capabilities: spec.Capabilities,
 	}
 
-	execPath, err := exec.LookPath(spec.Binary)
+	execPath, err := ResolveExecutable(spec.Binary)
 	if err != nil {
 		res.Detail = fmt.Sprintf("%s CLI (%s) not found on PATH", spec.CLIName, spec.Binary)
 		res.Error = err.Error()

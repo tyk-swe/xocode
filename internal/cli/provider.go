@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -329,6 +330,10 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 			if strings.TrimSpace(commandFlag) == "" {
 				return fmt.Errorf("--command is required")
 			}
+			command, err := commandPath(commandFlag)
+			if err != nil {
+				return err
+			}
 
 			envMap, err := parseKeyValuePairs(envFlag, "--env")
 			if err != nil {
@@ -356,7 +361,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				Driver:       domain.DriverACP,
 				DisplayName:  cmp.Or(strings.TrimSpace(displayNameFlag), string(id)),
 				Enabled:      &enabled,
-				Command:      strings.TrimSpace(commandFlag),
+				Command:      command,
 				Args:         slices.Clone(argsFlag),
 				Env:          envMap,
 				DefaultModel: strings.TrimSpace(defaultModelFlag),
@@ -511,4 +516,12 @@ func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {
 		flags = append(flags, "subagents")
 	}
 	return cmp.Or(strings.Join(flags, ","), "basic")
+}
+
+func commandPath(raw string) (string, error) {
+	command := strings.TrimSpace(raw)
+	if filepath.Base(command) == command {
+		return command, nil
+	}
+	return filepath.Abs(command)
 }
