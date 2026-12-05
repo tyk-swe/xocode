@@ -94,7 +94,7 @@ func (p CommandPolicy) ResolveMessageDispatch(
 	active := p.ActiveRun(proj)
 	pendingCheckpoint := p.HasPendingCheckpoint(proj)
 	mustWait := slices.ContainsFunc(proj.Runs, isQueued) ||
-		cmd.CreatedBy != domain.ActorUser && queueIsHeld(proj)
+		cmd.CreatedBy != domain.ActorUser && !cmd.ResumesUsageLimit && queueIsHeld(proj)
 	if active == nil && !pendingCheckpoint && (!mustWait || !caps.Turns.SupportsQueuedMessages) {
 		if cmd.DispatchMode.Type == domain.DispatchDeferStart {
 			return domain.DispatchMode{Type: domain.DispatchDeferStart}, nil

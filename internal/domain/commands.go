@@ -214,6 +214,7 @@ type MessageDispatchCommand struct {
 	CreationSource    CreationSource     `json:"creationSource"`
 	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
 	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
+	ResumesUsageLimit bool               `json:"resumesUsageLimit,omitempty"`
 }
 
 type MessageDelivery struct {

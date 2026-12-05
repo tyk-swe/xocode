@@ -61,10 +61,15 @@ type DefaultsConfig struct {
 	InteractionMode  domain.InteractionMode    `toml:"interaction_mode" json:"interactionMode"`
 	UseWorktree      bool                      `toml:"use_worktree" json:"useWorktree"`
 	AutoCheckpoint   *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
+	UsageLimitRetry  *bool                     `toml:"usage_limit_retry,omitempty" json:"usageLimitRetry,omitempty"`
 }
 
 func (d DefaultsConfig) AutoCheckpointEnabled() bool {
 	return d.AutoCheckpoint == nil || *d.AutoCheckpoint
+}
+
+func (d DefaultsConfig) UsageLimitRetryEnabled() bool {
+	return d.UsageLimitRetry == nil || *d.UsageLimitRetry
 }
 
 type Config struct {
@@ -139,6 +144,7 @@ func DefaultConfig(homeDir string) Config {
 			InteractionMode:  domain.InteractionModeDefault,
 			UseWorktree:      false,
 			AutoCheckpoint:   new(true),
+			UsageLimitRetry:  new(true),
 		},
 		Providers: map[domain.ProviderInstanceID]ProviderInstanceConfig{
 			domain.DefaultInstanceIDForDriver(domain.DriverClaude): {
@@ -232,6 +238,7 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 	cfg.Defaults.UseWorktree = parsed.Defaults.UseWorktree
 	cfg.Defaults.AutoCheckpoint = cmp.Or(parsed.Defaults.AutoCheckpoint, cfg.Defaults.AutoCheckpoint)
+	cfg.Defaults.UsageLimitRetry = cmp.Or(parsed.Defaults.UsageLimitRetry, cfg.Defaults.UsageLimitRetry)
 
 	for id, inst := range parsed.Providers {
 		if existing, ok := cfg.Providers[id]; ok {

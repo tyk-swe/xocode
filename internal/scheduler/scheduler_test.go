@@ -350,3 +350,108 @@ func TestAUserCanSteerAScheduledRunAfterGivingTheThreadMorePermissions(t *testin
 		t.Fatalf("the user's message never reached the provider: %+v", adapter.StartCalls())
 	}
 }
+
+func usageLimitedThread(t *testing.T, scripts ...mock.TurnScript) (*testkit.ScenarioHarness, domain.ThreadID) {
+	t.Helper()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	threadID := h.CreateThread("Usage limited").Thread.ID
+	h.Mock.EnqueueScript(scripts...)
+	sent := h.Send(threadID, "work through the limit", func(cmd *domain.MessageDispatchCommand) {
+		cmd.PermissionCeiling = &usageLimitedCeiling
+	})
+	if run := h.WaitForRun(threadID, *sent.RunID); run.Status != domain.RunStatusFailed {
+		t.Fatalf("initial run status = %s, want failed", run.Status)
+	}
+	return h, threadID
+}
+
+var usageLimitedCeiling = domain.PermissionCeiling{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault}
+
+func usageLimitFailure(resetAt time.Time) *domain.ProviderFailure {
+	return &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, Message: "usage limit reached", ResetAt: &resetAt}
+}
+
+func runCount(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID) int {
+	t.Helper()
+	proj, _, err := h.Store.Projections().Get(t.Context(), threadID)
+	if err != nil {
+		t.Fatalf("read projection: %v", err)
+	}
+	return len(proj.Runs)
+}
+
+func schedulerAt(h *testkit.ScenarioHarness, at time.Time, opts ...Option) *Scheduler {
+	s := New(h.Store, h.Engine, opts...)
+	s.clock = func() time.Time { return at }
+	return s
+}
+
+func TestAUsageLimitedRunResumesAfterTheResetEvenAcrossARestart(t *testing.T) {
+	t.Parallel()
+	resetAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := usageLimitedThread(t, mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+
+	schedulerAt(h, resetAt.Add(-time.Minute), WithUsageLimitRetry(true)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("retried before the reset: %d runs", runs)
+	}
+
+	h.Restart()
+	after := schedulerAt(h, resetAt.Add(time.Second), WithUsageLimitRetry(true))
+	after.tick(t.Context())
+	proj := h.WaitFor(threadID, "usage-limit continuation completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	if ceiling := proj.Runs[1].PermissionCeiling; ceiling == nil || *ceiling != usageLimitedCeiling {
+		t.Fatalf("continuation permission ceiling = %+v, want the failed run's %+v", ceiling, usageLimitedCeiling)
+	}
+	after.tick(t.Context())
+
+	starts := h.Mock.StartCalls()
+	if len(starts) != 1 || starts[0].Message.Text != usageLimitContinuationPrompt {
+		t.Fatalf("provider starts after restart = %+v", starts)
+	}
+	if runs := runCount(t, h, threadID); runs != 2 {
+		t.Fatalf("a second tick dispatched again: %d runs", runs)
+	}
+}
+
+func TestAUsageLimitRetryDoesNotLoopWhenTheResetHasAlreadyPassed(t *testing.T) {
+	t.Parallel()
+	resetAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := usageLimitedThread(t,
+		mock.TurnScript{FailWith: usageLimitFailure(resetAt)},
+		mock.TurnScript{FailWith: usageLimitFailure(time.Now().UTC().Add(-time.Minute))},
+	)
+	s := schedulerAt(h, resetAt.Add(time.Second), WithUsageLimitRetry(true))
+	s.tick(t.Context())
+	h.WaitFor(threadID, "second usage-limit failure", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusFailed
+	})
+	for range 3 {
+		s.tick(t.Context())
+	}
+	if runs := runCount(t, h, threadID); runs != 2 {
+		t.Fatalf("a reset time that already passed looped: %d runs", runs)
+	}
+}
+
+func TestUsageLimitRetryCanBeTurnedOff(t *testing.T) {
+	t.Parallel()
+	resetAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := usageLimitedThread(t, mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+	schedulerAt(h, resetAt.Add(time.Second), WithUsageLimitRetry(false)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("retried with usage-limit retry off: %d runs", runs)
+	}
+}
+
+func TestAUsageLimitFailureMoreThanADayOverdueIsNotRevived(t *testing.T) {
+	t.Parallel()
+	resetAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := usageLimitedThread(t, mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+	schedulerAt(h, resetAt.Add(25*time.Hour), WithUsageLimitRetry(true)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("revived a failure more than a day overdue: %d runs", runs)
+	}
+}
