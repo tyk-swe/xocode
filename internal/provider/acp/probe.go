@@ -2,11 +2,9 @@ package acp
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type ProbeResult struct {
@@ -27,27 +25,9 @@ func ProbeBinary(ctx context.Context, command string) ProbeResult {
 		return ProbeResult{Available: false, Reason: "no ACP command configured"}
 	}
 
-	if strings.ContainsRune(cmd, filepath.Separator) || strings.ContainsRune(cmd, '/') {
-		info, err := os.Stat(cmd)
-		if err != nil {
-			return ProbeResult{Available: false, Reason: fmt.Sprintf("command %q not found: %v", cmd, err)}
-		}
-		if info.IsDir() {
-			return ProbeResult{Available: false, Reason: fmt.Sprintf("command %q is a directory", cmd)}
-		}
-		if info.Mode()&0o111 == 0 {
-			return ProbeResult{Available: false, Reason: fmt.Sprintf("command %q is not executable", cmd)}
-		}
-		abs, err := filepath.Abs(cmd)
-		if err != nil {
-			abs = cmd
-		}
-		return ProbeResult{Available: true, ResolvedPath: abs}
-	}
-
-	resolved, err := exec.LookPath(cmd)
+	resolved, err := provider.ResolveExecutable(cmd)
 	if err != nil {
-		return ProbeResult{Available: false, Reason: fmt.Sprintf("command %q not found on PATH", cmd)}
+		return ProbeResult{Available: false, Reason: err.Error()}
 	}
 	return ProbeResult{Available: true, ResolvedPath: resolved}
 }

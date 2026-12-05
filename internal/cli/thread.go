@@ -1344,31 +1344,35 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 }
 
 func parseApprovalDecision(raw string, req *domain.RuntimeRequest) (domain.ApprovalDecision, error) {
-	if req != nil && len(req.Options) > 0 {
-		if idx, err := strconv.Atoi(raw); err == nil && idx >= 1 && idx <= len(req.Options) {
-			return req.Options[idx-1].Decision, nil
+	options := []domain.ApprovalOption{}
+	if req != nil {
+		options = req.Options
+	}
+	if idx, err := strconv.Atoi(raw); err == nil && idx >= 1 && idx <= len(options) {
+		return options[idx-1].Decision, nil
+	}
+	if decision, ok := approvalKeywords[strings.ToLower(strings.TrimSpace(raw))]; ok {
+		offered := len(options) == 0 || decision == domain.ApprovalCancel ||
+			slices.ContainsFunc(options, func(opt domain.ApprovalOption) bool { return opt.Decision == decision })
+		if !offered {
+			return "", fmt.Errorf("approval decision %q is not one of the options this request offers", raw)
 		}
-		for _, opt := range req.Options {
-			if strings.EqualFold(opt.Label, raw) || strings.EqualFold(string(opt.Decision), raw) {
-				return opt.Decision, nil
-			}
+		return decision, nil
+	}
+	for _, opt := range options {
+		if strings.EqualFold(opt.Label, raw) || strings.EqualFold(string(opt.Decision), raw) {
+			return opt.Decision, nil
 		}
 	}
+	return "", fmt.Errorf("invalid approval decision %q (expected accept, acceptForSession, acceptAlways, decline, or cancel)", raw)
+}
 
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "accept", "allow", "once", "yes", "y":
-		return domain.ApprovalAccept, nil
-	case "acceptforsession", "accept-for-session", "session":
-		return domain.ApprovalAcceptForSession, nil
-	case "acceptalways", "accept-always", "always":
-		return domain.ApprovalAcceptAlways, nil
-	case "decline", "deny", "no", "n", "reject":
-		return domain.ApprovalDecline, nil
-	case "cancel", "dismiss":
-		return domain.ApprovalCancel, nil
-	default:
-		return "", fmt.Errorf("invalid approval decision %q (expected accept, acceptForSession, acceptAlways, decline, or cancel)", raw)
-	}
+var approvalKeywords = map[string]domain.ApprovalDecision{
+	"accept": domain.ApprovalAccept, "allow": domain.ApprovalAccept, "once": domain.ApprovalAccept, "yes": domain.ApprovalAccept, "y": domain.ApprovalAccept,
+	"acceptforsession": domain.ApprovalAcceptForSession, "accept-for-session": domain.ApprovalAcceptForSession, "session": domain.ApprovalAcceptForSession,
+	"acceptalways": domain.ApprovalAcceptAlways, "accept-always": domain.ApprovalAcceptAlways, "always": domain.ApprovalAcceptAlways,
+	"decline": domain.ApprovalDecline, "deny": domain.ApprovalDecline, "no": domain.ApprovalDecline, "n": domain.ApprovalDecline, "reject": domain.ApprovalDecline,
+	"cancel": domain.ApprovalCancel, "dismiss": domain.ApprovalCancel,
 }
 
 func latestAssistantMessage(proj domain.ThreadProjection, runID *domain.RunID) string {

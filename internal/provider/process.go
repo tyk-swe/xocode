@@ -100,7 +100,11 @@ type LineProcess struct {
 }
 
 func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
-	cmd := exec.Command(cfg.Binary, cfg.Args...)
+	binary, err := ResolveExecutable(cfg.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("spawn %s: %w", cfg.Name, err)
+	}
+	cmd := exec.Command(binary, cfg.Args...)
 	if cwd := CanonicalizeCWD(cfg.CWD); cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -127,7 +131,7 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 
 	wait, err := StartTerminatedWithParent(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, cfg.Binary, err)
+		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, binary, err)
 	}
 
 	p := &LineProcess{
