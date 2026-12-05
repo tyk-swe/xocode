@@ -202,7 +202,7 @@ func (e *Engine) taskWorkspace(
 	strategy *domain.WorkspaceStrategy,
 ) (threadWorkspace, error) {
 	if strategy == nil || strategy.Type == "" {
-		return threadWorkspace{branch: parent.Thread.Branch, worktreePath: parent.Thread.WorktreePath}, nil
+		return threadWorkspace{branch: parent.Thread.Branch, worktreePath: parent.Thread.WorktreePath, owned: parent.Thread.WorktreeOwned}, nil
 	}
 	if strategy.Type != domain.WorkspaceStrategyWorktree {
 		return threadWorkspace{}, fmt.Errorf("%w: a delegated task cannot use workspace %q", ErrCommandRejected, strategy.Type)
@@ -265,6 +265,7 @@ func (e *Engine) commitDelegation(
 		InteractionMode:    d.settings.interaction,
 		Branch:             d.workspace.branch,
 		WorktreePath:       d.workspace.worktreePath,
+		WorktreeOwned:      d.workspace.owned,
 		Lineage: domain.ThreadLineage{
 			ParentThreadID:       &parentID,
 			RelationshipToParent: &relationship,

@@ -175,7 +175,7 @@ type toolCallInput struct {
 	Arguments any    `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, schemas *mcp.SchemaCache, listingOnly bool) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
 	server := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemas,
@@ -228,7 +228,10 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		if !t.enabled {
 			continue
 		}
-		if listingOnly && !exposure.isListed(sessionKey, t.name, mode) {
+		if request.listing() && !exposure.isListed(sessionKey, t.name, mode) {
+			continue
+		}
+		if called := request.calledTool(); called != "" && called != t.name {
 			continue
 		}
 		t.register(server)
@@ -251,11 +254,24 @@ func (b *toolkitBuilder) projection(ctx context.Context, threadID domain.ThreadI
 }
 
 func (b *toolkitBuilder) targetThreadID(requested string) (domain.ThreadID, error) {
+	if b.scope.IsSubagent {
+		return b.ownThreadID(requested, "delegated child tasks")
+	}
 	if requested != "" {
 		return domain.ThreadID(requested), nil
 	}
 	if b.scope.ThreadID == "" {
 		return "", fail(ErrCodeThreadCredentialRequired, "threadId is required outside a thread")
+	}
+	return b.scope.ThreadID, nil
+}
+
+func (b *toolkitBuilder) ownThreadID(requested, actor string) (domain.ThreadID, error) {
+	if err := requireThreadScope(b.scope, actor); err != nil {
+		return "", err
+	}
+	if requested != "" && domain.ThreadID(requested) != b.scope.ThreadID {
+		return "", failf(ErrCodeCapabilityDenied, "%s can only act on the calling thread", actor)
 	}
 	return b.scope.ThreadID, nil
 }

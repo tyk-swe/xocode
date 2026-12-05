@@ -224,7 +224,7 @@ func (s *rootState) runQueued(
 			return nil
 		}
 
-		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(threadID))
+		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr())
 		after, err := loadProjection(context.WithoutCancel(ctx), a, threadID)
 		if err != nil {
 			return errors.Join(drainErr, err)

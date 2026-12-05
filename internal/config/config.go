@@ -21,6 +21,12 @@ const (
 	DefaultDBFileName = "state.db"
 	WorkflowsDirName  = "workflows"
 
+	SecretsDirName     = "secrets"
+	RunDirName         = "run"
+	AttachmentsDirName = "attachments"
+	DBGateSuffix       = ".gate"
+	DBLockSuffix       = ".lock"
+
 	FollowUpBehaviorSteer = "steer"
 	FollowUpBehaviorQueue = "queue"
 )
@@ -35,7 +41,7 @@ type ProviderInstanceConfig struct {
 	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
 	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
 	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
-	Env          map[string]string         `toml:"env,omitempty" json:"env,omitempty"`
+	Env          map[string]string         `toml:"env,omitempty" json:"-"`
 	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
 	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
@@ -420,6 +426,18 @@ func (c Config) EffectiveDBPath() string {
 		return c.DBPath
 	}
 	return filepath.Join(c.HomeDir, DefaultDBFileName)
+}
+
+func (c Config) PrivatePaths() []string {
+	db := c.EffectiveDBPath()
+	return []string{
+		c.HomeDir,
+		ConfigPath(c.HomeDir),
+		filepath.Join(c.HomeDir, SecretsDirName),
+		filepath.Join(c.HomeDir, RunDirName),
+		filepath.Join(c.HomeDir, AttachmentsDirName),
+		db, db + "-wal", db + "-shm", db + DBGateSuffix, db + DBLockSuffix,
+	}
 }
 
 func (c Config) DefaultModelSelection() domain.ModelSelection {

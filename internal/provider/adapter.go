@@ -74,6 +74,8 @@ const (
 	ModelOptionBoolean ModelOptionKind = "boolean"
 )
 
+const ModelOptionRoleMode = "mode"
+
 type ModelOptionChoice struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`

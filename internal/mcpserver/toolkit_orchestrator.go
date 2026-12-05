@@ -52,13 +52,13 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 		Name:        "create_threads",
 		Description: "Create 1 to 20 new top-level threads in this project.",
 		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleCreateThreads)
+	}, !b.scope.IsSubagent, b.handleCreateThreads)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_list",
 		Description: "List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.",
 		Annotations: readOnlyAnnotations(),
-	}, true, b.handleThreadList)
+	}, !b.scope.IsSubagent, b.handleThreadList)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_read",
@@ -98,7 +98,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_workflow_stop",
-		Description: "Stop a running subagent/workflow coordinator in a thread without stopping the thread.",
+		Description: "Stop a running subagent/workflow coordinator in this thread without stopping the thread.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleWorkflowStop)
 }
@@ -185,10 +185,10 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 			AppOwnedSubagents:     !b.scope.IsSubagent,
 			AsyncPolling:          true,
 			Cancellation:          true,
-			BatchThreadCreation:   true,
+			BatchThreadCreation:   !b.scope.IsSubagent,
 			ThreadManagement:      true,
 			IncrementalThreadRead: true,
-			ScheduledTasks:        b.backend.Scheduler != nil,
+			ScheduledTasks:        b.backend.Scheduler != nil && !b.scope.IsSubagent,
 			MaxBatchThreads:       20,
 		},
 	}, nil
@@ -343,7 +343,7 @@ func parseTargetOptions(rawAny any) (map[string]any, error) {
 	return nil, fail(ErrCodeInvalidRequest, "target.options must be an object or array of {id, value}")
 }
 
-func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domain.AppThread) (domain.ModelSelection, error) {
+func (b *toolkitBuilder) resolveTargetModel(ctx context.Context, target *delegateTarget, parent domain.AppThread) (domain.ModelSelection, error) {
 	if target == nil {
 		return domain.ModelSelection{}, nil
 	}
@@ -351,14 +351,19 @@ func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domai
 	if err != nil {
 		return domain.ModelSelection{}, err
 	}
-	sel := domain.ModelSelection{
-		InstanceID: domain.ProviderInstanceID(target.ProviderInstanceID),
-		Model:      target.Model,
-		Options:    opts,
+	instance, err := b.targetInstance(domain.ProviderInstanceID(target.ProviderInstanceID), domain.ProviderDriverKind(target.DriverKind), parent)
+	if err != nil {
+		return domain.ModelSelection{}, err
 	}
-	driver := domain.ProviderDriverKind(target.DriverKind)
-	if sel.InstanceID != "" || driver == "" {
-		return sel, nil
+	if err := b.assertNoModeOptions(ctx, parent, cmp.Or(instance, parent.ProviderInstanceID), opts); err != nil {
+		return domain.ModelSelection{}, err
+	}
+	return domain.ModelSelection{InstanceID: instance, Model: target.Model, Options: opts}, nil
+}
+
+func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driver domain.ProviderDriverKind, parent domain.AppThread) (domain.ProviderInstanceID, error) {
+	if instance != "" || driver == "" {
+		return instance, nil
 	}
 	var candidates []domain.ProviderInstanceID
 	for _, inst := range b.backend.Instances {
@@ -367,13 +372,12 @@ func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domai
 		}
 	}
 	if len(candidates) == 0 {
-		return domain.ModelSelection{}, failf(ErrCodeProviderUnavailable, "no provider uses the %q driver", driver)
+		return "", failf(ErrCodeProviderUnavailable, "no provider uses the %q driver", driver)
 	}
-	sel.InstanceID = slices.Min(candidates)
 	if slices.Contains(candidates, parent.ProviderInstanceID) {
-		sel.InstanceID = parent.ProviderInstanceID
+		return parent.ProviderInstanceID, nil
 	}
-	return sel, nil
+	return slices.Min(candidates), nil
 }
 
 func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
@@ -421,7 +425,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
-	model, err := b.resolveTargetModel(target, parent.Thread)
+	model, err := b.resolveTargetModel(ctx, target, parent.Thread)
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
@@ -619,7 +623,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
-		model, err := b.resolveTargetModel(target, caller.Thread)
+		model, err := b.resolveTargetModel(ctx, target, caller.Thread)
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
@@ -982,27 +986,14 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 	if strings.TrimSpace(input.Message) == "" {
 		return threadSendOutput{}, fail(ErrCodeInvalidRequest, "message must not be empty")
 	}
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return threadSendOutput{}, err
-		}
-		target, err := b.projection(ctx, tid)
-		if err != nil {
-			return threadSendOutput{}, err
-		}
-		if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
-			return threadSendOutput{}, err
-		}
+	mode, err := sendMode(input.Mode)
+	if err != nil {
+		return threadSendOutput{}, err
 	}
-	mode := domain.DispatchMode{Type: domain.DispatchQueueAfterActive}
-	switch input.Mode {
-	case "steer":
-		mode.Type = domain.DispatchSteerActive
-	case "restart":
-		mode.Type = domain.DispatchRestartActive
-	case "queue":
-		mode.Type = domain.DispatchQueueAfterActive
+	delivery := domain.DeliveryFor(mode)
+	ceiling, err := b.callerCeiling(ctx, tid)
+	if err != nil {
+		return threadSendOutput{}, err
 	}
 	cmdID := domain.NewCommandID()
 	if input.ClientRequestID != "" {
@@ -1020,34 +1011,71 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 			ThreadID:  tid,
 			Type:      domain.CmdMessageDispatch,
 		},
-		MessageID:      domain.NewMessageID(),
-		Text:           input.Message,
-		DispatchMode:   mode,
-		FreshContext:   input.FreshContext,
-		OutputSchema:   input.OutputSchema,
-		CreatedBy:      domain.ActorAgent,
-		CreationSource: domain.CreationSourceProvider,
-		SenderThreadID: senderPtr,
+		MessageID:         domain.NewMessageID(),
+		Text:              input.Message,
+		DispatchMode:      delivery.DispatchMode,
+		DeliveryIntent:    delivery.DeliveryIntent,
+		ExplicitQueue:     delivery.ExplicitQueue,
+		FreshContext:      input.FreshContext,
+		OutputSchema:      input.OutputSchema,
+		CreatedBy:         domain.ActorAgent,
+		CreationSource:    domain.CreationSourceProvider,
+		SenderThreadID:    senderPtr,
+		PermissionCeiling: ceiling,
 	})
 	if err != nil {
 		return threadSendOutput{}, mapOrchestratorError(err)
-	}
-	delivery := "started"
-	if res.DispatchMode.Type == domain.DispatchQueueAfterActive {
-		delivery = "queued"
-	} else if res.DispatchMode.Type == domain.DispatchSteerActive {
-		delivery = "steered"
-	} else if res.DispatchMode.Type == domain.DispatchRestartActive {
-		delivery = "restarted"
 	}
 	return threadSendOutput{
 		ThreadID:  tid,
 		Link:      formatThreadLink(tid),
 		MessageID: res.MessageID,
 		RunID:     res.RunID,
-		Status:    "running",
-		Delivery:  delivery,
+		Status:    b.runStatus(ctx, tid, res.RunID),
+		Delivery:  sendOutcome(res.DispatchMode.Type),
 	}, nil
+}
+
+func sendOutcome(mode domain.DispatchModeType) string {
+	switch mode {
+	case domain.DispatchQueueAfterActive:
+		return "queued"
+	case domain.DispatchSteerActive:
+		return "steered"
+	case domain.DispatchRestartActive:
+		return "restarted"
+	default:
+		return "started"
+	}
+}
+
+func sendMode(mode string) (domain.DispatchModeType, error) {
+	switch mode {
+	case "", "auto":
+		return domain.DispatchStartImmediately, nil
+	case "queue":
+		return domain.DispatchQueueAfterActive, nil
+	case "steer":
+		return domain.DispatchSteerActive, nil
+	case "restart":
+		return domain.DispatchRestartActive, nil
+	}
+	return "", failf(ErrCodeInvalidRequest, "unknown mode %q, use auto, queue, steer, or restart", mode)
+}
+
+func (b *toolkitBuilder) runStatus(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID) string {
+	if runID == nil {
+		return ""
+	}
+	proj, err := b.projection(ctx, threadID)
+	if err != nil {
+		return ""
+	}
+	idx := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *runID })
+	if idx < 0 {
+		return ""
+	}
+	return string(proj.Runs[idx].Status)
 }
 
 type threadWaitInput struct {
@@ -1196,7 +1224,7 @@ type workflowStopOutput struct {
 }
 
 func (b *toolkitBuilder) handleWorkflowStop(ctx context.Context, input workflowStopInput) (workflowStopOutput, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ownThreadID(input.ThreadID, "xo_workflow_stop")
 	if err != nil {
 		return workflowStopOutput{}, err
 	}

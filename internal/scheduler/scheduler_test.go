@@ -2,11 +2,18 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit"
 )
 
 func TestComputeNextRun(t *testing.T) {
@@ -64,5 +71,282 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	deleted, err := sched.DeleteTask(ctx, saved.ID)
 	if err != nil || !deleted {
 		t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
+	}
+}
+
+func dueTaskHarness(t *testing.T, task domain.ScheduledTask) (*testkit.ScenarioHarness, *Scheduler, domain.ScheduledTask, time.Time) {
+	t.Helper()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	sched := New(h.Store, h.Engine)
+	savedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return savedAt }
+	task.ProjectID = h.Project.ID
+	task.Enabled = true
+	saved, err := sched.SaveTask(t.Context(), task)
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	due := savedAt.Add(time.Hour)
+	sched.clock = func() time.Time { return due }
+	return h, sched, saved, due
+}
+
+func allowAny(domain.ScheduledTask) error { return nil }
+
+func liveThreads(t *testing.T, h *testkit.ScenarioHarness) []domain.ThreadID {
+	t.Helper()
+	ids, err := h.Store.Projections().ListLiveThreadIDs(t.Context())
+	if err != nil {
+		t.Fatalf("ListLiveThreadIDs: %v", err)
+	}
+	return ids
+}
+
+func TestAScheduledRunIsNotRepeatedWhenItsResultCannotBeSaved(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+		Prompt:   "Say hello once",
+		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+	})
+	if _, err := h.Store.DB().ExecContext(ctx, `CREATE TRIGGER reject_run_results BEFORE UPDATE ON scheduled_tasks
+		WHEN json_extract(NEW.payload_json, '$.lastRunStatus') <> 'running'
+		BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sched.RunNow(ctx, task.ID, allowAny); err == nil {
+		t.Error("RunNow reported success although the run result was never saved")
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, `DROP TRIGGER reject_run_results`); err != nil {
+		t.Fatal(err)
+	}
+	sched.tick(ctx)
+	if threads := liveThreads(t, h); len(threads) != 1 {
+		t.Fatalf("a one-time task started %d threads, want 1", len(threads))
+	}
+}
+
+type afterThreadCreated struct {
+	Engine
+	hook func()
+}
+
+func (e afterThreadCreated) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+	proj, err := e.Engine.CreateThread(ctx, input)
+	e.hook()
+	return proj, err
+}
+
+func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
+	t.Parallel()
+	whileDispatching := func(t *testing.T, act func(*Scheduler, domain.ScheduledTask)) (*testkit.ScenarioHarness, domain.ScheduledTask) {
+		t.Helper()
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:   "Check the build",
+			Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		var acted atomic.Bool
+		sched.engine = afterThreadCreated{Engine: sched.engine, hook: func() {
+			if acted.CompareAndSwap(false, true) {
+				act(sched, task)
+			}
+		}}
+		sched.tick(t.Context())
+		if !acted.Load() {
+			t.Fatal("the scheduler never dispatched the due task")
+		}
+		return h, task
+	}
+
+	t.Run("deleted", func(t *testing.T) {
+		t.Parallel()
+		h, task := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			if deleted, err := sched.DeleteTask(t.Context(), task.ID); err != nil || !deleted {
+				t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
+			}
+		})
+		if stored, found, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID); err != nil || found {
+			t.Fatalf("a task deleted during its run came back: %+v err=%v", stored, err)
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		h, task := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			current, _, err := sched.store.ScheduledTasks().Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current.Enabled = false
+			if _, err := sched.SaveTask(t.Context(), current); err != nil {
+				t.Fatalf("SaveTask: %v", err)
+			}
+		})
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Enabled || stored.NextRunAt != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
+			t.Fatalf("after disabling a running task: enabled=%v nextRunAt=%v lastRunStatus=%s", stored.Enabled, stored.NextRunAt, stored.LastRunStatus)
+		}
+	})
+
+	t.Run("run again", func(t *testing.T) {
+		t.Parallel()
+		var runNowErr error
+		h, _ := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			_, runNowErr = sched.RunNow(t.Context(), task.ID, allowAny)
+		})
+		if threads := liveThreads(t, h); len(threads) != 1 || !errors.Is(runNowErr, errTaskRunning) {
+			t.Fatalf("RunNow during a dispatch of the same task: threads=%d err=%v", len(threads), runNowErr)
+		}
+	})
+}
+
+func TestARunThatStartedIsSavedAfterTheCallerStopsWaiting(t *testing.T) {
+	t.Parallel()
+	runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+		Prompt:   "Say hello once",
+		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+	})
+	ctx, stopWaiting := context.WithCancel(t.Context())
+	sched.engine = afterThreadCreated{Engine: sched.engine, hook: stopWaiting}
+	_, _ = sched.RunNow(ctx, task.ID, allowAny)
+
+	stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threads := liveThreads(t, h)
+	if stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded || stored.ThreadID == nil || len(threads) != 1 || *stored.ThreadID != threads[0] {
+		t.Fatalf("a run that started its thread was saved as %s in thread %v, with %d live threads", stored.LastRunStatus, stored.ThreadID, len(threads))
+	}
+}
+
+func dueBoundTask(t *testing.T, h *testkit.ScenarioHarness, sched *Scheduler, thread domain.AppThread) domain.ScheduledTask {
+	t.Helper()
+	task, err := sched.SaveTask(t.Context(), domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		BoundThreadID:   &thread.ID,
+		Prompt:          "Run the nightly checks",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  thread.ModelSelection,
+		RuntimeMode:     thread.RuntimeMode,
+		InteractionMode: thread.InteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	sched.clock = func() time.Time { return task.NextRunAt.Add(time.Second) }
+	return task
+}
+
+func grantFullAccess(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID) {
+	t.Helper()
+	fullAccess := domain.RuntimeModeFullAccess
+	if _, err := h.Engine.UpdateRuntimePolicy(t.Context(), orchestrator.UpdateRuntimePolicyInput{ThreadID: threadID, RuntimeMode: &fullAccess}); err != nil {
+		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	}
+}
+
+func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks").Thread
+	sched := New(h.Store, h.Engine)
+	task := dueBoundTask(t, h, sched, thread)
+	grantFullAccess(t, h, thread.ID)
+	sched.tick(ctx)
+
+	proj, _, err := h.Engine.GetThreadProjection(ctx, thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj.Runs) != 0 || stored.LastRunStatus != domain.ScheduledTaskStatusFailed || stored.LastRunError == "" {
+		t.Fatalf("a task scheduled as %s ran in a thread now at full access: runs=%d lastRunStatus=%s lastRunError=%q",
+			task.RuntimeMode, len(proj.Runs), stored.LastRunStatus, stored.LastRunError)
+	}
+}
+
+func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Allow command?"}})
+	busy := *h.Send(thread.ID, "Fix the build").RunID
+	asking := h.WaitFor(thread.ID, "an approval prompt", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+
+	sched := New(h.Store, h.Engine)
+	task := dueBoundTask(t, h, sched, thread)
+	sched.tick(ctx)
+	waiting := h.WaitFor(thread.ID, "the scheduled prompt waits in the queue", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })
+	})
+	grantFullAccess(t, h, thread.ID)
+	queued := waiting.Runs[slices.IndexFunc(waiting.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })]
+	if _, err := h.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdQueuedRunPromoteToSteer},
+		QueuedRunID: queued.ID,
+		TargetRunID: busy,
+	}); err == nil {
+		t.Fatalf("a prompt scheduled as %s was moved into a turn running with full access", task.RuntimeMode)
+	}
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   asking.RuntimeRequests[0].ID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+	h.WaitForRun(thread.ID, busy)
+	h.WaitFor(thread.ID, "the scheduled prompt settles", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return !domain.IsRunTerminal(r.Status) })
+	})
+
+	for _, start := range h.Mock.StartCalls() {
+		if start.Message.Text == task.Prompt && domain.IsRuntimeModeAbove(start.RuntimePolicy.RuntimeMode, task.RuntimeMode) {
+			t.Fatalf("a prompt scheduled as %s started as %s", task.RuntimeMode, start.RuntimePolicy.RuntimeMode)
+		}
+	}
+}
+
+func TestAUserCanSteerAScheduledRunAfterGivingTheThreadMorePermissions(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Turns.SupportsActiveSteering = false
+	caps.Turns.SupportsSteeringByInterruptRestart = true
+	adapter := mock.New(mock.WithInstanceID("restarting"), mock.WithCapabilities(caps), mock.WithScripts(
+		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Run the checks?"}, WaitForInterrupt: true},
+		mock.TurnScript{TextDeltas: []string{"Updated the changelog too"}},
+	))
+	h := testkit.NewScenarioHarness(t, testkit.WithAdapters(adapter), testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"}
+	}).Thread
+	sched := New(h.Store, h.Engine)
+	dueBoundTask(t, h, sched, thread)
+	sched.tick(t.Context())
+	h.WaitFor(thread.ID, "the scheduled run asks for approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+	grantFullAccess(t, h, thread.ID)
+
+	const steer = "also update the changelog"
+	run := *h.Send(thread.ID, steer, func(c *domain.MessageDispatchCommand) {
+		c.DispatchMode = domain.DispatchMode{Type: domain.DispatchSteerActive}
+	}).RunID
+	if finished := h.WaitForRun(thread.ID, run); finished.Status != domain.RunStatusCompleted {
+		t.Fatalf("the scheduled run the user steered ended %s", finished.Status)
+	}
+	if !slices.ContainsFunc(adapter.StartCalls(), func(start provider.StartTurnInput) bool { return start.Message.Text == steer }) {
+		t.Fatalf("the user's message never reached the provider: %+v", adapter.StartCalls())
 	}
 }

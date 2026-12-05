@@ -14,6 +14,23 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
+type workflowDefinitions struct {
+	project domain.ProjectID
+	defs    []WorkflowDefinition
+}
+
+func (m Model) projectWorkflows() []WorkflowOverview {
+	project := m.activeProjectID()
+	return slices.DeleteFunc(slices.Clone(m.workflows), func(w WorkflowOverview) bool { return w.Run.ProjectID != project })
+}
+
+func (m Model) projectWorkflowDefs() []WorkflowDefinition {
+	if m.workflowDefs.project != m.activeProjectID() {
+		return nil
+	}
+	return m.workflowDefs.defs
+}
+
 func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 || !strings.EqualFold(args[0], "resume") {
 		return m.openWorkflows()
@@ -21,11 +38,12 @@ func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
 	if len(args) > 1 {
 		return m, m.resumeWorkflowCmd(domain.WorkflowRunID(args[1]))
 	}
-	i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return domain.CanResumeWorkflowRun(w.Run.Status) })
+	workflows := m.projectWorkflows()
+	i := slices.IndexFunc(workflows, func(w WorkflowOverview) bool { return domain.CanResumeWorkflowRun(w.Run.Status) })
 	if i < 0 {
 		return m, m.setToast(toastError, "No workflow run can be resumed")
 	}
-	return m, m.resumeWorkflowCmd(m.workflows[i].Run.ID)
+	return m, m.resumeWorkflowCmd(workflows[i].Run.ID)
 }
 
 func (m Model) openWorkflows() (Model, tea.Cmd) {
@@ -51,8 +69,9 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 }
 
 func (m Model) workflowItems() []dialog.Item[intent] {
-	items := make([]dialog.Item[intent], 0, len(m.workflows)+len(m.workflowDefs))
-	for _, workflow := range m.workflows {
+	workflows, defs := m.projectWorkflows(), m.projectWorkflowDefs()
+	items := make([]dialog.Item[intent], 0, len(workflows)+len(defs))
+	for _, workflow := range workflows {
 		id := workflow.Run.ID
 		item := dialog.Item[intent]{
 			Key:      string(id),
@@ -70,8 +89,8 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 		}
 		items = append(items, item)
 	}
-	for _, def := range m.workflowDefs {
-		definition := def
+	project := m.workflowDefs.project
+	for _, def := range defs {
 		items = append(items, dialog.Item[intent]{
 			Key:         "def:" + def.Name,
 			Category:    "Start workflow",
@@ -79,18 +98,14 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			Description: oneLine(def.Description),
 			Hint:        fmt.Sprintf("%d steps · run", def.StepCount),
 			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.openStartWorkflow(definition)
+				return m.openStartWorkflow(project, def)
 			},
 		})
 	}
 	return items
 }
 
-func (m Model) openStartWorkflow(def WorkflowDefinition) (Model, tea.Cmd) {
-	projectID := m.activeProjectID()
-	if projectID == "" {
-		return m, m.setToast(toastError, "No active project for workflow")
-	}
+func (m Model) openStartWorkflow(projectID domain.ProjectID, def WorkflowDefinition) (Model, tea.Cmd) {
 	if len(def.Inputs) == 0 {
 		return m, tea.Batch(m.setToast(toastInfo, "Starting workflow "+def.Name+"…"), m.startWorkflowCmd(projectID, def.Name, nil))
 	}
@@ -111,7 +126,7 @@ func (m Model) openStartWorkflow(def WorkflowDefinition) (Model, tea.Cmd) {
 			inputs := make(map[string]any, len(def.Inputs))
 			for i, spec := range def.Inputs {
 				if values[i] == "" && spec.Required {
-					next, focusCmd := m.openStartWorkflow(def)
+					next, focusCmd := m.openStartWorkflow(projectID, def)
 					return next, tea.Batch(focusCmd, next.setToast(toastError, "Input "+spec.Name+" is required"))
 				}
 				if values[i] != "" {
@@ -276,12 +291,18 @@ func (m Model) openSubagents() (Model, tea.Cmd) {
 	return m.openList("Subagents", dialog.Large, listSource{items: Model.subagentItems})
 }
 
-func (m Model) subagentItems() []dialog.Item[intent] {
+func (m Model) visibleSubagents() []domain.Subagent {
 	if m.activeProj == nil {
 		return nil
 	}
-	items := make([]dialog.Item[intent], len(m.activeProj.Subagents))
-	for i, agent := range m.activeProj.Subagents {
+	hidden := domain.HiddenRuns(m.activeProj.Runs)
+	return slices.DeleteFunc(slices.Clone(m.activeProj.Subagents), func(agent domain.Subagent) bool { return hidden(agent.RunID) })
+}
+
+func (m Model) subagentItems() []dialog.Item[intent] {
+	agents := m.visibleSubagents()
+	items := make([]dialog.Item[intent], len(agents))
+	for i, agent := range agents {
 		id, name := agent.ID, oneLine(subagentName(agent))
 		var child domain.ThreadID
 		if agent.Origin == domain.SubagentOriginAppOwned && agent.ChildThreadID != nil {

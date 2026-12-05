@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -501,6 +499,7 @@ type CommandExecutionRequestApprovalParams struct {
 	CWD                    string                  `json:"cwd,omitempty"`
 	Reason                 string                  `json:"reason,omitempty"`
 	NetworkApprovalContext *NetworkApprovalContext `json:"networkApprovalContext,omitempty"`
+	AdditionalPermissions  json.RawMessage         `json:"additionalPermissions,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {
@@ -575,17 +574,16 @@ type PermissionProfile struct {
 }
 
 type PermissionsRequestApprovalParams struct {
-	ThreadID    string            `json:"threadId"`
-	TurnID      string            `json:"turnId"`
-	ItemID      string            `json:"itemId"`
-	Reason      string            `json:"reason,omitempty"`
-	Permissions json.RawMessage   `json:"permissions"`
-	ParsedPerms PermissionProfile `json:"-"`
+	ThreadID    string          `json:"threadId"`
+	TurnID      string          `json:"turnId"`
+	ItemID      string          `json:"itemId"`
+	Reason      string          `json:"reason,omitempty"`
+	Permissions json.RawMessage `json:"permissions"`
 }
 
 type PermissionsRequestApprovalResponse struct {
-	Permissions any    `json:"permissions"`
-	Scope       string `json:"scope"`
+	Permissions PermissionProfile `json:"permissions"`
+	Scope       string            `json:"scope"`
 }
 
 type UserInputQuestionOption struct {
@@ -634,33 +632,36 @@ type LegacyApplyPatchApprovalParams struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext) string {
+func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext, extra PermissionProfile) string {
 	var lines []string
+	if netCtx != nil {
+		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
+	}
+	if granted := FormatPermissionsApprovalPrompt(extra); granted != "" {
+		for _, grant := range strings.Split(granted, "\n") {
+			lines = append(lines, "also grants "+grant)
+		}
+	}
 	if c := strings.TrimSpace(command); c != "" {
 		lines = append(lines, c)
 	}
 	if d := strings.TrimSpace(cwd); d != "" {
 		lines = append(lines, "cwd "+d)
 	}
-	if netCtx != nil {
-		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
-	}
 	return strings.Join(lines, "\n")
 }
 
-func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchChangeKind) string {
-	paths := slices.Sorted(maps.Keys(changes))
-	lines := make([]string, 0, len(paths)+1)
-	for _, p := range paths {
-		ch := changes[p]
-		if ch.Type == "update" && ch.MovePath != "" {
-			lines = append(lines, fmt.Sprintf("%s %s -> %s", ch.Type, p, ch.MovePath))
-		} else {
-			lines = append(lines, fmt.Sprintf("%s %s", ch.Type, p))
-		}
-	}
+func FormatFileChangeApprovalPrompt(grantRoot string, changes []FileUpdateChange) string {
+	lines := make([]string, 0, len(changes)+1)
 	if r := strings.TrimSpace(grantRoot); r != "" {
 		lines = append(lines, "write "+r)
+	}
+	for _, ch := range changes {
+		if ch.Kind.Type == "update" && ch.Kind.MovePath != "" {
+			lines = append(lines, fmt.Sprintf("%s %s -> %s", ch.Kind.Type, ch.Path, ch.Kind.MovePath))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s %s", ch.Kind.Type, ch.Path))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

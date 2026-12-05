@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -290,21 +292,24 @@ func (e *Engine) WaitForCondition(
 	sub := e.Subscribe(threadID)
 	defer sub.Close()
 
-	if proj, ok, err := e.GetThreadProjection(ctx, threadID); err != nil {
-		return domain.ThreadProjection{}, err
-	} else if ok && pred(proj) {
-		return proj, nil
+	checkPersisted := func() (domain.ThreadProjection, bool, error) {
+		proj, found, err := e.GetThreadProjection(ctx, threadID)
+		switch {
+		case err != nil || !found:
+			return domain.ThreadProjection{}, false, err
+		case pred(proj):
+			return proj, true, nil
+		case proj.Thread.DeletedAt != nil:
+			return proj, true, ErrThreadDeleted
+		}
+		return domain.ThreadProjection{}, false, nil
+	}
+	if proj, done, err := checkPersisted(); done || err != nil {
+		return proj, err
 	}
 
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-
-	checkPersisted := func() (domain.ThreadProjection, bool) {
-		if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found && pred(proj) {
-			return proj, true
-		}
-		return domain.ThreadProjection{}, false
-	}
 
 	for {
 		select {
@@ -322,12 +327,12 @@ func (e *Engine) WaitForCondition(
 				}
 				continue
 			}
-			if proj, done := checkPersisted(); done {
-				return proj, nil
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
 			}
 		case <-ticker.C:
-			if proj, done := checkPersisted(); done {
-				return proj, nil
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
 			}
 		}
 	}
@@ -547,12 +552,28 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 		return cmp.Or(root, "."), nil
 	}
 
-	targetCwd, err := resolveShellCwd(*targetShell)
-	if err != nil {
-		return checkpoint.RestoreIsolationResult{}, err
+	repoRoots := make(map[string]string)
+	resolveRepoRoot := func(cwd string) (string, error) {
+		if root, cached := repoRoots[cwd]; cached {
+			return root, nil
+		}
+		root, err := gitWorktreeRoot(ctx, cwd)
+		if err != nil {
+			return "", err
+		}
+		repoRoots[cwd] = root
+		return root, nil
 	}
 
-	toWorkspace := func(s domain.ThreadShell, cwd string) checkpoint.ThreadWorkspace {
+	toWorkspace := func(s domain.ThreadShell, repoRootOf func(string) (string, error)) (checkpoint.ThreadWorkspace, error) {
+		cwd, err := resolveShellCwd(s)
+		if err != nil {
+			return checkpoint.ThreadWorkspace{}, err
+		}
+		repoRoot, err := repoRootOf(cwd)
+		if err != nil {
+			return checkpoint.ThreadWorkspace{}, err
+		}
 		active := s.ActiveRunID != nil
 		var parentID string
 		if s.Lineage.ParentThreadID != nil {
@@ -562,29 +583,51 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 			ThreadID:       string(s.ID),
 			WorkspaceDir:   cwd,
 			WorktreePath:   s.WorktreePath,
+			RepoRoot:       repoRoot,
 			Deleted:        s.DeletedAt != nil,
 			Active:         active,
 			Completed:      !active && (domain.IsRunTerminal(domain.RunStatus(s.Status)) || s.Status == domain.ShellStatusIdle),
 			IsSubagent:     s.Lineage.IsDelegatedTask(),
 			ParentThreadID: parentID,
-		}
+		}, nil
 	}
 
+	target, err := toWorkspace(*targetShell, resolveRepoRoot)
+	if err != nil {
+		return checkpoint.RestoreIsolationResult{}, err
+	}
+	sharedRepoRoot := func(cwd string) (string, error) {
+		canonical, err := checkpoint.CanonicalizePath(cwd)
+		if target.RepoRoot == "" || err == nil && !checkpoint.PathContains(target.RepoRoot, canonical) {
+			return "", nil
+		}
+		return resolveRepoRoot(cwd)
+	}
 	others := make([]checkpoint.ThreadWorkspace, 0, len(allShells))
 	for _, s := range allShells {
 		if s.ID == threadID {
 			continue
 		}
-		if c, err := resolveShellCwd(s); err == nil {
-			others = append(others, toWorkspace(s, c))
+		other, err := toWorkspace(s, sharedRepoRoot)
+		if err != nil {
+			return checkpoint.RestoreIsolationResult{}, err
 		}
+		others = append(others, other)
 	}
 
 	return checkpoint.CheckRestoreIsolation(checkpoint.RestoreIsolationRequest{
-		Target:          toWorkspace(*targetShell, targetCwd),
+		Target:          target,
 		OtherThreads:    others,
 		RequireWorktree: len(requireWorktree) > 0 && requireWorktree[0],
 	})
+}
+
+func gitWorktreeRoot(ctx context.Context, dir string) (string, error) {
+	root, err := checkpoint.RepoRoot(ctx, dir)
+	if errors.Is(err, checkpoint.ErrNotGitRepo) || errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return root, err
 }
 
 func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.CommandReceipt, error) {
@@ -753,6 +796,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		InteractionMode:    interactionMode,
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -913,7 +957,7 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})
-		if strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
+		if change.proj.Thread.WorktreeOwned && strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
 			change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
 				Type:         domain.EffectWorktreeCleanup,
 				WorktreePath: change.proj.Thread.WorktreePath,
@@ -1040,6 +1084,7 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		InteractionMode:    interactionMode,
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
 		Lineage: domain.ThreadLineage{
 			ParentThreadID:       &srcID,
 			RelationshipToParent: &rel,
@@ -1130,7 +1175,7 @@ func (e *Engine) resolveForkWorkspace(
 			wtPath = cmp.Or(strings.TrimSpace(strategy.WorktreePath), wtPath)
 			branch = cmp.Or(strings.TrimSpace(strategy.Branch), branch)
 		}
-		return threadWorkspace{branch: branch, worktreePath: wtPath}, nil
+		return threadWorkspace{branch: branch, worktreePath: wtPath, owned: srcProj.Thread.WorktreeOwned && wtPath == srcProj.Thread.WorktreePath}, nil
 	}
 	switch strategy.Type {
 	case "root":
@@ -1444,6 +1489,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 	if err := queueableThread(proj); err != nil {
 		return SendMessageResult{}, err
 	}
+	if err := withinPermissionCeiling(proj.Thread, cmd.PermissionCeiling); err != nil {
+		return SendMessageResult{}, err
+	}
 
 	modelSel := proj.Thread.ModelSelection
 	if cmd.ModelSelection != nil {
@@ -1488,6 +1536,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		explicitQueue: cmd.ExplicitQueue,
 		freshContext:  cmd.FreshContext,
 		outputSchema:  cmd.OutputSchema,
+		ceiling:       cmd.PermissionCeiling,
 	}
 
 	var runID *domain.RunID
@@ -1626,6 +1675,7 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 		Status:             domain.RunStatusStarting,
 		FreshContext:       input.freshContext,
 		OutputSchema:       input.outputSchema,
+		PermissionCeiling:  input.ceiling,
 		RequestedAt:        now,
 		StartedAt:          &now,
 	}, &runID, &rootNodeID); err != nil {
@@ -1841,19 +1891,21 @@ func secretResponseFromCommand(cmd domain.RuntimeRequestRespondCommand) SecretRe
 			return SecretResponse{Status: SecretStatusCancelled}
 		}
 	}
-	if raw, ok := cmd.Answers["value"].(string); ok {
-		if v := strings.TrimSpace(raw); v != "" {
-			return SecretResponse{Status: SecretStatusSaved, Value: v}
-		}
-	}
-	for _, raw := range cmd.Answers {
-		if s, ok := raw.(string); ok {
-			if v := strings.TrimSpace(s); v != "" {
-				return SecretResponse{Status: SecretStatusSaved, Value: v}
+	values := maps.Collect(func(yield func(string, string) bool) {
+		for name, raw := range cmd.Answers {
+			text, ok := raw.(string)
+			if v := strings.TrimSpace(text); ok && v != "" && !yield(name, v) {
+				return
 			}
 		}
+	})
+	if len(values) == 0 {
+		return SecretResponse{Status: SecretStatusCancelled}
 	}
-	return SecretResponse{Status: SecretStatusCancelled}
+	if value, ok := values["value"]; ok && len(values) == 1 {
+		return SecretResponse{Status: SecretStatusSaved, Value: value}
+	}
+	return SecretResponse{Status: SecretStatusSaved, Values: values}
 }
 
 func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePolicyInput) (domain.CommandReceipt, error) {
@@ -2177,9 +2229,12 @@ func (e *Engine) handleCheckpointRollbackComplete(ctx context.Context, cmd domai
 		if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
 			return err
 		}
+		if err := retireConversationsHolding(change, rolledBackRuns, cmd.RewoundProviderThreadID); err != nil {
+			return err
+		}
 		instanceID := change.proj.Thread.ProviderInstanceID
 		switch {
-		case cmd.ResetConversation:
+		case cmd.RewoundProviderThreadID == nil:
 			if err := e.rebuildConversation(change, instanceID, *change.proj); err != nil {
 				return err
 			}
@@ -2202,6 +2257,27 @@ func (e *Engine) handleCheckpointRollbackFail(ctx context.Context, cmd domain.Ch
 		}
 		return holdQueue(change)
 	})
+}
+
+func (e *Engine) abandonRollback(change *threadChange, message string) error {
+	requestID := change.proj.Thread.RollbackRequestID
+	if requestID == nil {
+		return nil
+	}
+	if err := change.emit(domain.EventCheckpointRollbackFailed, CheckpointRollbackFailedPayload{
+		RequestID: *requestID,
+		Message:   message,
+	}, nil, nil); err != nil {
+		return err
+	}
+	if err := holdQueue(change); err != nil {
+		return err
+	}
+	instanceID := change.proj.Thread.ProviderInstanceID
+	if _, err := e.registry.MustGet(instanceID); err != nil {
+		return retireConversation(change, instanceID)
+	}
+	return e.rebuildConversation(change, instanceID, *change.proj)
 }
 
 func (e *Engine) handleProviderSessionDetachCmd(ctx context.Context, cmd domain.ProviderSessionDetachCommand) (domain.CommandReceipt, error) {

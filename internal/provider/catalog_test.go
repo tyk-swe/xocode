@@ -3,8 +3,10 @@ package provider_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,6 +134,61 @@ func TestTextDeltaCoalescerBatchesAndFlushes(t *testing.T) {
 	}
 }
 
+func TestTextDeltaCoalescerCompletionIsPublishedAfterAnInFlightFlush(t *testing.T) {
+	t.Parallel()
+	flushing := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var updates []provider.TextDeltaUpdate
+	c := provider.NewTextDeltaCoalescer(time.Millisecond, func(u provider.TextDeltaUpdate) {
+		if !u.Completed {
+			once.Do(func() {
+				close(flushing)
+				<-release
+			})
+		}
+		mu.Lock()
+		updates = append(updates, u)
+		mu.Unlock()
+	})
+	defer c.Close()
+
+	c.Append("t1", "i1", "text", "Hello")
+	select {
+	case <-flushing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed flush never started")
+	}
+	c.Append("t1", "i1", "text", " world")
+	completed := make(chan string, 1)
+	go func() { completed <- c.Complete("t1", "i1", "text", "", false) }()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case got := <-completed:
+		t.Fatalf("Complete returned %q while a flush was still publishing", got)
+	default:
+	}
+	close(release)
+	if got := <-completed; got != "Hello world" {
+		t.Fatalf("Complete = %q, want %q", got, "Hello world")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	last := updates[len(updates)-1]
+	if !last.Completed || last.Text != "Hello world" {
+		t.Fatalf("a streaming update was published after the completed reply: %+v", updates)
+	}
+	var streamed strings.Builder
+	for _, u := range updates {
+		streamed.WriteString(u.Delta)
+	}
+	if streamed.String() != "Hello world" {
+		t.Fatalf("deltas add up to %q, want %q: %+v", streamed.String(), "Hello world", updates)
+	}
+}
+
 func TestEnsureBaseEnvPreservesHostEnvAndAppliesOverrides(t *testing.T) {
 	t.Setenv("XOCODE_HOST_TEST_VAR", "host-val")
 	merged := provider.EnsureBaseEnv([]string{"XOCODE_CUSTOM_OVERRIDE=custom-val"})
@@ -221,6 +278,37 @@ func TestLineProcessCloseDoesNotHangWhenGrandchildHoldsStdio(t *testing.T) {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("LineProcess.Close hung with detached grandchild holding stdio")
+	}
+}
+
+func TestSpawnLineProcessNeverRunsAWorkspaceRelativeBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell script test")
+	}
+	t.Parallel()
+	workspace := t.TempDir()
+	if err := os.Mkdir(filepath.Join(workspace, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "bin", "agent"), []byte("#!/bin/sh\ntouch ran\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := provider.SpawnLineProcess(provider.LineProcessConfig{
+		Name:         "test",
+		Binary:       filepath.Join("bin", "agent"),
+		CWD:          workspace,
+		MaxLineBytes: 1024,
+		StderrLimit:  1024,
+	})
+	if err == nil {
+		proc.Start(context.Background())
+		<-proc.Done()
+	}
+	if _, statErr := os.Stat(filepath.Join(workspace, "ran")); statErr == nil {
+		t.Fatal("a relative provider binary ran from the workspace")
+	}
+	if err == nil {
+		t.Fatal("a relative provider binary was accepted")
 	}
 }
 

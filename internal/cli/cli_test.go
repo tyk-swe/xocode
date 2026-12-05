@@ -591,6 +591,27 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected deduplicated models [alpha beta], got %v", addACPResp.Provider.Models)
 	}
 
+	relative := filepath.Join("bin", "agent")
+	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "acp-relative", "--command", relative, "--json")
+	if err != nil {
+		t.Fatalf("provider add-acp relative command: %v", err)
+	}
+	var relativeResp struct {
+		Provider config.ProviderInstanceConfig `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(out), &relativeResp); err != nil {
+		t.Fatalf("unmarshal add-acp: %v\n%s", err, out)
+	}
+	if want, _ := filepath.Abs(relative); relativeResp.Provider.Command != want {
+		t.Fatalf("relative command stored as %q, want %q", relativeResp.Provider.Command, want)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.acp-relative.command", relative); err != nil {
+		t.Fatalf("config set relative command: %v", err)
+	}
+	if saved, _ := config.LoadFromDir(homeDir); !filepath.IsAbs(saved.Providers["acp-relative"].Command) {
+		t.Fatalf("config set stored the relative command %q", saved.Providers["acp-relative"].Command)
+	}
+
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
 	if err != nil {
 		t.Fatalf("provider list --json: %v", err)
@@ -717,6 +738,33 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	gotSel := sendResp.Projection.Thread.ModelSelection
 	if gotSel.Model != "mock-model-2" || gotSel.Options["effort"] != "xhigh" || gotSel.Options["fastMode"] != false {
 		t.Fatalf("expected updated model/options on thread projection, got %+v", gotSel)
+	}
+}
+
+func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	const token = "tok-env-51d7"
+	for _, args := range [][]string{
+		{"provider", "add-acp", "vault-acp", "--command", "echo", "--env", "API_TOKEN=" + token, "--json"},
+		{"provider", "disable", "vault-acp", "--json"},
+		{"provider", "enable", "vault-acp", "--json"},
+		{"config", "show", "--json"},
+	} {
+		out, _, err := runCLI(t, homeDir, nil, args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if strings.Contains(out, token) {
+			t.Fatalf("%v printed the provider's environment value: %s", args, out)
+		}
+	}
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if got := cfg.Providers["vault-acp"].Env["API_TOKEN"]; got != token {
+		t.Fatalf("the provider should still launch with its environment, got %q", got)
 	}
 }
 
@@ -1092,6 +1140,70 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	}
 }
 
+func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithWorkerPollInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("open owner: %v", err)
+	}
+	defer func() { _ = owner.Close(context.Background()) }()
+	repoDir := filepath.Join(t.TempDir(), "deploy")
+	initCLITestRepo(t, repoDir)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Deploy",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	threadID := created.Thread.ID
+	const secret = "tok-relayed-8c1f"
+	answered := make(chan orchestrator.SecretResponse, 1)
+	go func() {
+		_, response, _ := owner.Engine().RequestSecret(ctx, threadID, domain.SecretRequestSpec{Label: "Deploy token", Reason: "publish"}, time.Minute)
+		answered <- response
+	}()
+	pending, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	if err != nil {
+		t.Fatalf("wait for the secret request: %v", err)
+	}
+
+	out, _, err := runCLI(t, homeDir, adapters, "thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID), "--answer", "value="+secret, "--json")
+	if err != nil {
+		t.Fatalf("answer from a second terminal: %v", err)
+	}
+	if response := <-answered; response.Status != orchestrator.SecretStatusSaved || response.Value != secret {
+		t.Fatalf("the running process should receive the secret, got %+v", response)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("the answer command must not print the secret, got %s", out)
+	}
+	if err := filepath.WalkDir(homeDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(data, []byte(secret)) {
+			return fmt.Errorf("%s holds the secret", path)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("the secret must not be stored in the home: %v", err)
+	}
+}
+
 func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", t.TempDir())
@@ -1115,6 +1227,12 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	if printed[1] != "--home" || printed[2] != homeDir {
 		t.Fatalf("the printed command must name the home in use, got %v", printed)
 	}
+	for _, blank := range []string{"--decision= ", "--option="} {
+		args := slices.Concat(printed[3:len(printed)-2], []string{blank})
+		if _, _, err := runCLI(t, printed[2], adapters, args...); err == nil {
+			t.Fatalf("a blank %q must be rejected instead of approving", blank)
+		}
+	}
 	if _, _, err := runCLI(t, printed[2], adapters, printed[3:]...); err != nil {
 		t.Fatalf("run the printed command %v: %v", printed, err)
 	}
@@ -1123,6 +1241,112 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Tests passed.") {
 		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
+	}
+}
+
+func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "offered")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		Approval: &mock.ApprovalScript{Kind: domain.RequestKindFileChange, Prompt: "write notes.txt", Options: []domain.ApprovalOption{
+			{Decision: domain.ApprovalAccept, Label: "deny"},
+			{Decision: domain.ApprovalDecline, Label: "Reject"},
+		}},
+		TextDeltas: []string{"Done."},
+	}))}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "write notes", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--wait")
+	}()
+	printed := printedCommand(t, ctx, &stderr, done, "--decision accept")
+	threadID, requestID := printed[5], printed[6]
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "always"); err == nil {
+		t.Fatal("approving with a decision the request never offered must fail")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "deny"); err != nil {
+		t.Fatalf("deny: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	request := showThread(t, homeDir, adapters, threadID).RuntimeRequests[0]
+	if request.Decision == nil || *request.Decision != domain.ApprovalDecline {
+		t.Fatalf("--decision deny must decline the request, got %+v", request)
+	}
+}
+
+func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "shared")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--title", "other", "--json")
+	if err != nil {
+		t.Fatalf("create the other thread: %v", err)
+	}
+	var other struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &other); err != nil {
+		t.Fatalf("decode the other thread: %v\n%s", err, out)
+	}
+	mockAdapter.EnqueueScript(
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Mine is done."}},
+		mock.TurnScript{
+			Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "rm -rf build"},
+			TextDeltas: []string{"Other is done."},
+		},
+	)
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "mine", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--wait")
+	}()
+	for !strings.Contains(stdout.String(), " started\n") {
+		select {
+		case err := <-done:
+			t.Fatalf("the waiting command ended early: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("the run was never announced: %q", stdout.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	mine := strings.Fields(stdout.String())[1]
+	waitForThread(t, homeDir, adapters, mine, "the running turn", providerTurnRunning(0))
+
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", string(other.Thread.ID), "clean", "--queue", "--wait=false"); err != nil {
+		t.Fatalf("send to the other thread from a second terminal: %v", err)
+	}
+	pending := waitForThread(t, homeDir, adapters, string(other.Thread.ID), "the other approval", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	printed := printedCommand(t, ctx, &stderr, done, string(pending.RuntimeRequests[0].ID)+" --decision accept")
+	if _, _, err := runCLI(t, homeDir, adapters, printed[3:]...); err != nil {
+		t.Fatalf("run the printed command %v: %v", printed, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false"); err != nil {
+		t.Fatalf("steer the waited run: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Mine is done.") {
+		t.Fatalf("the waiting command should print its own reply, got %q", stdout.String())
 	}
 }
 
@@ -1473,6 +1697,9 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 	run("thread", "delete", threadID)
 	if left := stored(); len(left) != 0 {
 		t.Fatalf("deleting the thread left its attachments behind: %v", left)
+	}
+	if out, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID, "--json"); err == nil {
+		t.Fatalf("a deleted thread should not be shown:\n%s", out)
 	}
 	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "look", "--attach", evidence); err == nil {
 		t.Fatal("a deleted thread should reject the message")

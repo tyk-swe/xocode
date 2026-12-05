@@ -83,18 +83,9 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 	if len(input.AttachmentIDs) == 0 {
 		return nil, fail(ErrCodeInvalidRequest, "attachmentIds must not be empty")
 	}
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return nil, err
-		}
-		target, err := b.projection(ctx, tid)
-		if err != nil {
-			return nil, err
-		}
-		if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
-			return nil, err
-		}
+	ceiling, err := b.callerCeiling(ctx, tid)
+	if err != nil {
+		return nil, err
 	}
 	var attachments []domain.ChatAttachment
 	for _, id := range input.AttachmentIDs {
@@ -137,12 +128,13 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 			ThreadID:  tid,
 			Type:      domain.CmdMessageDispatch,
 		},
-		MessageID:      domain.NewMessageID(),
-		Text:           input.Message,
-		Attachments:    attachments,
-		DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-		CreatedBy:      domain.ActorAgent,
-		CreationSource: domain.CreationSourceProvider,
+		MessageID:         domain.NewMessageID(),
+		Text:              input.Message,
+		Attachments:       attachments,
+		DispatchMode:      domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+		CreatedBy:         domain.ActorAgent,
+		CreationSource:    domain.CreationSourceProvider,
+		PermissionCeiling: ceiling,
 	})
 	if err != nil {
 		return nil, mapOrchestratorError(err)

@@ -1,6 +1,7 @@
 package composer
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,9 +20,22 @@ const (
 )
 
 type paste struct {
+	at    int
 	label string
 	text  string
 	file  string
+}
+
+func (p paste) moved(delta int) paste {
+	p.at += delta
+	return p
+}
+
+func (p paste) expanded() string {
+	if p.file != "" {
+		return p.label
+	}
+	return p.text
 }
 
 type Draft struct {
@@ -38,21 +52,34 @@ func (d Draft) Value() string {
 }
 
 func (d Draft) Text() string {
-	pairs := make([]string, 0, 2*len(d.pastes))
+	var text strings.Builder
+	end := 0
 	for _, p := range d.pastes {
-		pairs = append(pairs, p.label, p.text)
+		text.WriteString(d.value[end:p.at])
+		text.WriteString(p.expanded())
+		end = p.at + len(p.label)
 	}
-	return strings.NewReplacer(pairs...).Replace(d.value)
+	text.WriteString(d.value[end:])
+	return text.String()
 }
 
 func (d Draft) Files() []string {
 	var files []string
 	for _, p := range d.pastes {
-		if p.file != "" && strings.Contains(d.value, p.label) {
+		if p.file != "" {
 			files = append(files, p.file)
 		}
 	}
 	return files
+}
+
+func (d Draft) trimmed() Draft {
+	lead := len(d.value) - len(strings.TrimLeftFunc(d.value, unicode.IsSpace))
+	pastes := make([]paste, len(d.pastes))
+	for i, p := range d.pastes {
+		pastes[i] = p.moved(-lead)
+	}
+	return Draft{value: strings.TrimSpace(d.value), pastes: pastes}
 }
 
 func (d Draft) Empty() bool {
@@ -60,7 +87,8 @@ func (d Draft) Empty() bool {
 }
 
 func (m Model) Draft() Draft {
-	return Draft{value: m.input.Value(), pastes: m.pastes}
+	ordered := slices.SortedFunc(slices.Values(m.pastes), func(a, b paste) int { return cmp.Compare(a.at, b.at) })
+	return Draft{value: m.input.Value(), pastes: ordered}
 }
 
 func (m Model) Restore(draft Draft) Model {
@@ -85,12 +113,11 @@ func (m Model) AttachFile(rawPath string) (Model, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		taken := m.presentPastes()
-		label := uniqueLabel("[Attached "+filepath.Base(resolved), taken)
+		label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
 		if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
 			m.input.InsertString(" ")
 		}
-		m = m.insertPaste(taken, paste{label: label, text: label, file: resolved})
+		m = m.insertPaste(paste{label: label, file: resolved})
 		m.input.InsertString(" ")
 		return m.sync(), nil
 	}
@@ -100,26 +127,60 @@ func (m Model) AttachFile(rawPath string) (Model, error) {
 func (m Model) paste(content string) (Model, tea.Cmd) {
 	content = cleanPaste(content)
 	if file, ok := attachableFile(content, m.root); ok {
-		taken := m.presentPastes()
-		label := uniqueLabel("[Attached "+filepath.Base(file), taken)
-		return m.insertPaste(taken, paste{label: label, text: label, file: file}), nil
+		label := uniqueLabel("[Attached "+filepath.Base(file), m.pastes)
+		return m.insertPaste(paste{label: label, file: file}), nil
 	}
 	if strings.Count(content, "\n")+1 < pasteSummaryLines && utf8.RuneCountInString(content) <= pasteSummaryRunes {
 		return m.edit(tea.PasteMsg{Content: content})
 	}
-	taken := m.presentPastes()
-	return m.insertPaste(taken, paste{label: pasteLabel(content, taken), text: content}), nil
+	return m.insertPaste(paste{label: pasteLabel(content, m.pastes), text: content}), nil
 }
 
-func (m Model) presentPastes() []paste {
-	return slices.DeleteFunc(slices.Clone(m.pastes), func(p paste) bool { return !strings.Contains(m.input.Value(), p.label) })
-}
-
-func (m Model) insertPaste(taken []paste, added paste) Model {
-	m.pastes = append(taken, added)
+func (m Model) insertPaste(added paste) Model {
+	at := m.cursorOffset()
 	m.input.InsertString(added.label)
 	m.recall = -1
-	return m.sync()
+	m = m.sync()
+	inserted := m.input.Value()[at:m.cursorOffset()]
+	if inserted == "" {
+		return m
+	}
+	m.pastes = append(slices.Clip(m.pastes), paste{at: at, label: inserted, text: added.text, file: added.file})
+	return m
+}
+
+func trackPastes(pastes []paste, old, value string, anchor int) []paste {
+	if old == value {
+		return pastes
+	}
+	start := min(anchor, commonPrefix(old, value))
+	end := len(old) - commonSuffix(old[start:], value[start:])
+	var kept []paste
+	for _, p := range pastes {
+		switch {
+		case p.at+len(p.label) <= start:
+			kept = append(kept, p)
+		case p.at >= end:
+			kept = append(kept, p.moved(len(value)-len(old)))
+		}
+	}
+	return kept
+}
+
+func commonPrefix(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
+func commonSuffix(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[len(a)-1-n] == b[len(b)-1-n] {
+		n++
+	}
+	return n
 }
 
 func cleanPaste(content string) string {
@@ -163,9 +224,9 @@ func (m Model) erasePaste(msg tea.KeyPressMsg) (Model, bool) {
 	}
 	for _, p := range m.pastes {
 		switch {
-		case key.Matches(msg, keys.DeleteCharacterBackward, keys.DeleteWordBackward) && strings.HasSuffix(head, p.label):
+		case key.Matches(msg, keys.DeleteCharacterBackward, keys.DeleteWordBackward) && p.at+len(p.label) == len(head):
 			return m.erase(tea.KeyBackspace, utf8.RuneCountInString(p.label+before[len(head):])), true
-		case key.Matches(msg, keys.DeleteCharacterForward, keys.DeleteWordForward) && strings.HasPrefix(tail, p.label):
+		case key.Matches(msg, keys.DeleteCharacterForward, keys.DeleteWordForward) && p.at == len(value)-len(tail):
 			return m.erase(tea.KeyDelete, utf8.RuneCountInString(after[:len(after)-len(tail)]+p.label)), true
 		}
 	}

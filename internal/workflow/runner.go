@@ -320,17 +320,18 @@ func (r *Runner) prepareStart(
 			return regErr
 		}
 		run = domain.WorkflowRun{
-			ID:            runID,
-			ProjectID:     projectID,
-			WorkflowName:  def.Name,
-			Version:       def.Version,
-			Title:         title,
-			Status:        domain.WorkflowRunRunning,
-			SourcePath:    def.SourcePath,
-			DefinitionRaw: metaRaw,
-			Inputs:        resolvedInputs,
-			StartedAt:     now,
-			UpdatedAt:     now,
+			ID:             runID,
+			ProjectID:      projectID,
+			WorkflowName:   def.Name,
+			Version:        def.Version,
+			Title:          title,
+			Status:         domain.WorkflowRunRunning,
+			SourcePath:     def.SourcePath,
+			DefinitionRaw:  metaRaw,
+			IdempotencyKey: dedupeKey,
+			Inputs:         resolvedInputs,
+			StartedAt:      now,
+			UpdatedAt:      now,
 		}
 		return ws.UpsertRun(ctx, run)
 	})

@@ -107,6 +107,7 @@ const (
 	EffectRuntimeRequestRespond       OutboxEffectType = "runtime-request.respond"
 	EffectProviderThreadRollback      OutboxEffectType = "provider-thread.rollback"
 	EffectCheckpointCapture           OutboxEffectType = "checkpoint.capture"
+	EffectCheckpointRollbackFinish    OutboxEffectType = "checkpoint.rollback-finish"
 	EffectDelegatedTasksStop          OutboxEffectType = "delegated-tasks.stop"
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
@@ -130,6 +131,7 @@ var ProcessBoundEffectTypes = []OutboxEffectType{
 var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectProviderSessionDetach,
 	EffectCheckpointCapture,
+	EffectCheckpointRollbackFinish,
 	EffectDelegatedTasksStop,
 	EffectDelegatedTasksTighten,
 	EffectSubagentDeliver,

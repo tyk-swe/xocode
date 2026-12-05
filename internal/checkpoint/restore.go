@@ -65,7 +65,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 		return err
 	}
 
-	scope := append([]string{"."}, normalizeExcludePathspecs(cfg.excludePaths)...)
+	scope := append([]string{"."}, normalizeExcludePathspecs(slices.Concat(cfg.excludePaths, s.privateExcludes(repoRoot)))...)
 	env := map[string]string{"GIT_INDEX_FILE": indexPath, "LC_ALL": "C"}
 	run := func(op string, args ...string) (*gitExecResult, error) {
 		return runGit(ctx, gitExecOptions{

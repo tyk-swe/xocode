@@ -42,10 +42,13 @@ type (
 	threadLoadedMsg struct {
 		threadID   domain.ThreadID
 		projection domain.ThreadProjection
+		revision   uint64
 		err        error
 	}
 	threadCreatedMsg struct {
 		projection domain.ThreadProjection
+		revision   uint64
+		origin     viewOrigin
 		err        error
 		lost       restore
 	}
@@ -56,14 +59,18 @@ type (
 	threadForkedMsg struct {
 		prompt     string
 		projection domain.ThreadProjection
+		revision   uint64
+		origin     viewOrigin
 		err        error
 	}
 	threadMergedMsg struct {
 		parent domain.ThreadProjection
+		origin viewOrigin
 		err    error
 	}
 	threadMutatedMsg struct {
 		projection domain.ThreadProjection
+		revision   uint64
 		notice     string
 		err        error
 		lost       restore
@@ -116,9 +123,10 @@ type (
 		lost   restore
 	}
 	subscribedMsg struct {
-		ch    <-chan Event
-		unsub func()
-		err   error
+		ch       <-chan Event
+		unsub    func()
+		err      error
+		snapshot snapshotLoadedMsg
 	}
 	backendEventMsg struct {
 		event Event
@@ -126,15 +134,23 @@ type (
 	}
 )
 
+type viewOrigin struct {
+	thread domain.ThreadID
+	draft  int
+}
+
+func (m Model) origin() viewOrigin { return viewOrigin{thread: m.activeThreadID, draft: m.drafts} }
+
 func (m Model) backendCmd(fn func(context.Context, Backend) tea.Msg) tea.Cmd {
 	backend, ctx := m.backend, m.ctx
 	return func() tea.Msg { return fn(ctx, backend) }
 }
 
 func (m Model) mutateCmd(notice string, fn func(context.Context, Backend) (domain.ThreadProjection, error)) tea.Cmd {
+	revision := m.nextRevision()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := fn(ctx, b)
-		return threadMutatedMsg{projection: proj, notice: notice, err: err}
+		return threadMutatedMsg{projection: proj, revision: revision, notice: notice, err: err}
 	})
 }
 
@@ -186,23 +202,26 @@ func (m Model) discoverModelsCmd() tea.Cmd {
 }
 
 func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {
+	revision := m.nextRevision()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.GetThread(ctx, threadID)
-		return threadLoadedMsg{threadID: threadID, projection: proj, err: err}
+		return threadLoadedMsg{threadID: threadID, projection: proj, revision: revision, err: err}
 	})
 }
 
 func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
+	revision, origin := m.nextRevision(), m.origin()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, err: err, lost: lost}
+		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, err: err, lost: lost}
 	})
 }
 
 func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
+	revision, origin := m.nextRevision(), m.origin()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.ForkThread(ctx, input)
-		return threadForkedMsg{projection: proj, prompt: prompt, err: err}
+		return threadForkedMsg{projection: proj, prompt: prompt, revision: revision, origin: origin, err: err}
 	})
 }
 
@@ -291,9 +310,9 @@ func (m Model) loadWorkflowDefsCmd(projectID domain.ProjectID) tea.Cmd {
 	})
 }
 
-func (m Model) startWorkflowCmd(projectID domain.ProjectID, nameOrPath string, inputs map[string]any) tea.Cmd {
+func (m Model) startWorkflowCmd(projectID domain.ProjectID, name string, inputs map[string]any) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		overview, err := b.StartWorkflow(ctx, projectID, nameOrPath, inputs)
+		overview, err := b.StartWorkflow(ctx, projectID, name, inputs)
 		return workflowStartedMsg{projectID: projectID, workflow: overview, err: err}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,13 +32,13 @@ func (b *toolkitBuilder) registerProjectTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_project_create",
-		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo.",
+		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. workspaceRoot needs a full-access caller outside plan mode.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectCreate)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_project_update",
-		Description: "Update one project's settings. Omitted fields are unchanged.",
+		Description: "Update one project's settings. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectUpdate)
 
@@ -47,7 +48,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectDelete)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "xo_project_clone",
 		Description: "Clone a git repository into a new or empty destinationPath.",
 		Annotations: openWorldAnnotations(false, true),
@@ -55,9 +56,9 @@ func (b *toolkitBuilder) registerProjectTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_launch",
-		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema.",
+		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode.",
 		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleThreadLaunch)
+	}, !b.scope.IsSubagent, b.handleThreadLaunch)
 }
 
 type projectListInput struct {
@@ -102,22 +103,34 @@ type projectCreateInput struct {
 	CreateWorkspaceRootIfMissing bool   `json:"createWorkspaceRootIfMissing,omitempty"`
 }
 
-func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+func (b *toolkitBuilder) projectWorkspaceRoot(ctx context.Context, input projectCreateInput) (string, error) {
 	root := strings.TrimSpace(input.WorkspaceRoot)
 	if root == "" {
 		base, err := os.MkdirTemp("", "xocode-project-*")
 		if err != nil {
-			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+			return "", fail(ErrCodeOrchestrationError, err.Error())
 		}
-		root = base
 		cmd := exec.CommandContext(ctx, "git", "init")
-		cmd.Dir = root
+		cmd.Dir = base
 		proc.KillGroupOnCancel(cmd)
 		_ = cmd.Run()
-	} else if input.CreateWorkspaceRootIfMissing {
+		return base, nil
+	}
+	if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_create with a workspaceRoot"); err != nil {
+		return "", err
+	}
+	if input.CreateWorkspaceRootIfMissing {
 		if err := os.MkdirAll(root, 0o755); err != nil {
-			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+			return "", fail(ErrCodeOrchestrationError, err.Error())
 		}
+	}
+	return root, nil
+}
+
+func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+	root, err := b.projectWorkspaceRoot(ctx, input)
+	if err != nil {
+		return domain.Project{}, err
 	}
 	p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
 		Title:         cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
@@ -144,6 +157,11 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	}
 	if !ok {
 		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+	}
+	if input.Scripts != nil && !slices.Equal(*input.Scripts, p.Scripts) {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_update with new scripts"); err != nil {
+			return domain.Project{}, err
+		}
 	}
 	if input.Title != nil {
 		p.Title = strings.TrimSpace(*input.Title)
@@ -179,7 +197,7 @@ func (b *toolkitBuilder) handleProjectClone(ctx context.Context, input projectCl
 	if strings.TrimSpace(input.URL) == "" || strings.TrimSpace(input.DestinationPath) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "url and destinationPath are required")
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", input.URL, input.DestinationPath)
+	cmd := exec.CommandContext(ctx, "git", "clone", "--", input.URL, input.DestinationPath)
 	proc.KillGroupOnCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, failf(ErrCodeOrchestrationError, "git clone failed: %s", strings.TrimSpace(string(out)))
@@ -230,6 +248,16 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			}
 		}
 	}
+	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
+	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
+	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+		return nil, err
+	}
+	if input.WorkspaceStrategy != nil && input.WorkspaceStrategy.Type == "existing_worktree" {
+		if err := assertHostAccess(caller.Thread, "xo_thread_launch into an existing_worktree"); err != nil {
+			return nil, err
+		}
+	}
 	pid := domain.ProjectID(input.ProjectID)
 	if input.Scratch {
 		dir, err := os.MkdirTemp("", "xocode-scratch-*")
@@ -249,12 +277,10 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	}
 	model := caller.Thread.ModelSelection
 	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
+		if err := b.assertNoModeOptions(ctx, caller.Thread, input.ModelSelection.InstanceID, input.ModelSelection.Options); err != nil {
+			return nil, err
+		}
 		model = *input.ModelSelection
-	}
-	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
-	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
-	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
-		return nil, err
 	}
 	createIn := orchestrator.CreateThreadInput{
 		CommandID:       cmdID,

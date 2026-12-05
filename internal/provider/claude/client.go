@@ -116,12 +116,12 @@ func (c *Client) failPending(exitErr error) {
 	}
 }
 
-func (c *Client) WriteFrame(v any) error {
-	return c.proc.WriteJSON(v)
+func (c *Client) WriteFrame(ctx context.Context, v any) error {
+	return c.proc.WriteJSON(ctx, v)
 }
 
-func (c *Client) SendUserMessage(sessionID, commandID string, body OutgoingMessageBody) error {
-	return c.WriteFrame(NewUserPromptFrame(sessionID, commandID, body))
+func (c *Client) SendUserMessage(ctx context.Context, sessionID, commandID string, body OutgoingMessageBody) error {
+	return c.WriteFrame(ctx, NewUserPromptFrame(sessionID, commandID, body))
 }
 
 func (c *Client) CancelQueuedMessage(ctx context.Context, commandID string) error {
@@ -149,7 +149,7 @@ func (c *Client) SendControlRequest(ctx context.Context, body ControlRequestBody
 		c.pendingMu.Unlock()
 	}
 
-	if err := c.WriteFrame(NewControlRequestFrame(reqID, body)); err != nil {
+	if err := c.WriteFrame(ctx, NewControlRequestFrame(reqID, body)); err != nil {
 		cleanup()
 		return ControlResponseBody{}, err
 	}
@@ -207,9 +207,9 @@ func (c *Client) RespondControlSuccess(requestID string, payload any) error {
 	if err != nil {
 		return err
 	}
-	return c.WriteFrame(msg)
+	return c.WriteFrame(context.Background(), msg)
 }
 
 func (c *Client) RespondControlError(requestID, errMsg string) error {
-	return c.WriteFrame(NewControlErrorResponse(requestID, errMsg))
+	return c.WriteFrame(context.Background(), NewControlErrorResponse(requestID, errMsg))
 }

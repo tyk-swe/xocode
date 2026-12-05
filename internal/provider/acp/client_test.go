@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -242,7 +243,7 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 	client := spawnFakeACPClient(t, "standard", ClientOptions{
 		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
 			receivedOptions = req.Options
-			return ResolvePermissionDecision(req, "native_allow_once_42", false), nil
+			return SelectedPermissionResponse("native_allow_once_42"), nil
 		},
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
 			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
@@ -274,8 +275,8 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 
 	var declinedMsg strings.Builder
 	client2 := spawnFakeACPClient(t, "standard", ClientOptions{
-		OnPermission: func(_ context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
-			return ResolvePermissionDecision(req, "", true), nil
+		OnPermission: func(context.Context, RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
+			return CancelledPermissionResponse(), nil
 		},
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {
 			if u.SessionUpdate == "agent_message_chunk" && u.Content != nil {
@@ -1106,6 +1107,38 @@ func runFakeACPAgent(scenario string) {
 					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
+				case "ask_permission_colliding_ids":
+					outcomes := make([]string, 0, 3)
+					for i, options := range [][]map[string]any{
+						{
+							{"optionId": "decline", "name": "Allow", "kind": "allow_once"},
+							{"optionId": "deny_opt", "name": "Deny", "kind": "reject_once"},
+						},
+						{
+							{"optionId": "ok_opt", "name": "Allow", "kind": "allow_once"},
+							{"optionId": "decline", "name": "Allow for project", "kind": "allow_for_project"},
+						},
+						{
+							{"optionId": "never_opt", "name": "Always reject", "kind": "reject_always"},
+							{"optionId": "reject_once_opt", "name": "Reject once", "kind": "reject_once"},
+						},
+					} {
+						reply := callClient(MethodSessionRequestPermission, map[string]any{
+							"sessionId": req.SessionID,
+							"toolCall":  map[string]any{"toolCallId": fmt.Sprintf("tc-collide-%d", i), "title": "Write file", "kind": "edit"},
+							"options":   options,
+						})
+						var permResp RequestPermissionResponse
+						_ = json.Unmarshal(reply.Result, &permResp)
+						outcomes = append(outcomes, cmp.Or(permResp.Outcome.OptionID, permResp.Outcome.Outcome))
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": strings.Join(outcomes, ",")},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+
 				case "slow_wait_cancel":
 					ch := make(chan struct{})
 					cancelMu.Lock()
@@ -1311,5 +1344,53 @@ func TestACPTransportCloseUnblocksBlockedWriter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked write did not unblock after Close")
+	}
+}
+
+func TestACPTransportDeadlinesApplyWhileTheAgentStopsReading(t *testing.T) {
+	t.Parallel()
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+	outR, outW := io.Pipe()
+	defer func() { _ = outR.Close() }()
+
+	writing := make(chan struct{})
+	tr := NewTransport(inR, &signalingPipeWriter{w: outW, started: writing})
+	defer func() { _ = tr.Close() }()
+
+	promptCtx, cancelPrompt := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancelPrompt()
+	promptDone := make(chan error, 1)
+	go func() {
+		promptDone <- tr.Call(promptCtx, MethodSessionPrompt, map[string]string{"sessionId": "s1"}, nil)
+	}()
+	select {
+	case <-writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt never reached the agent's input")
+	}
+
+	cancelCtx, cancelCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelCancel()
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- tr.Notify(cancelCtx, MethodSessionCancel, map[string]string{"sessionId": "s1"}) }()
+
+	for _, op := range []struct {
+		name string
+		ctx  context.Context
+		done <-chan error
+	}{
+		{"session/cancel queued behind the prompt", cancelCtx, cancelDone},
+		{"session/prompt the agent never read", promptCtx, promptDone},
+	} {
+		<-op.ctx.Done()
+		select {
+		case err := <-op.done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s returned %v, want its deadline", op.name, err)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s was still blocked a second after its deadline", op.name)
+		}
 	}
 }

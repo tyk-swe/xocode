@@ -85,6 +85,7 @@ type AppThread struct {
 	InteractionMode        InteractionMode           `json:"interactionMode"`
 	Branch                 string                    `json:"branch,omitempty"`
 	WorktreePath           string                    `json:"worktreePath,omitempty"`
+	WorktreeOwned          bool                      `json:"worktreeOwned,omitempty"`
 	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
 	Lineage                ThreadLineage             `json:"lineage"`
 	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
@@ -308,12 +309,25 @@ type Run struct {
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
 	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
+	PermissionCeiling          *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	ExecutedModel              string             `json:"executedModel,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
 	RecoveryNote               string             `json:"recoveryNote,omitempty"`
 	RequestedAt                time.Time          `json:"requestedAt"`
 	StartedAt                  *time.Time         `json:"startedAt,omitempty"`
 	CompletedAt                *time.Time         `json:"completedAt,omitempty"`
+}
+
+func (r Run) Hidden() bool {
+	return r.Status == RunStatusRolledBack || r.Status == RunStatusCancelled && r.StartedAt == nil
+}
+
+func HiddenRuns(runs []Run) func(*RunID) bool {
+	hidden := make(map[RunID]bool, len(runs))
+	for _, r := range runs {
+		hidden[r.ID] = r.Hidden()
+	}
+	return func(id *RunID) bool { return id != nil && hidden[*id] }
 }
 
 type RunAttemptReason string
@@ -733,6 +747,11 @@ func (s Subagent) IsRunning() bool {
 
 func (r Run) IsContinuation() bool {
 	return r.ContinuesSessionID != nil
+}
+
+func (r Run) Started() bool {
+	return r.Status != RunStatusQueued && r.Status != RunStatusRolledBack &&
+		(r.Status != RunStatusCancelled || r.StartedAt != nil)
 }
 
 func (s Subagent) IsRunningTask() bool {

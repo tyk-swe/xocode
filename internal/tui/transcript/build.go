@@ -34,14 +34,11 @@ func Items(p domain.ThreadProjection) []domain.TurnItem {
 			mirrored[*item.MessageID] = true
 		}
 	}
-	rolledBack := make(map[domain.RunID]bool, len(p.Runs))
-	for _, run := range p.Runs {
-		rolledBack[run.ID] = run.Status == domain.RunStatusRolledBack
-	}
+	hidden := domain.HiddenRuns(p.Runs)
 	return slices.DeleteFunc(items, func(item domain.TurnItem) bool {
 		duplicate := item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil &&
 			mirrored[*item.MessageID] && item.ID == domain.AssistantMessageItemID(*item.MessageID)
-		return duplicate || item.RunID != nil && rolledBack[*item.RunID]
+		return duplicate || hidden(item.RunID)
 	})
 }
 
@@ -63,17 +60,18 @@ type builder struct {
 	source  Source
 	runs    map[domain.RunID]domain.Run
 	claimed map[string]bool
+	hidden  func(*domain.RunID) bool
 }
 
 func Build(source Source) []Entry {
 	p := source.Projection
-	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool)}
+	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool), hidden: domain.HiddenRuns(p.Runs)}
 	for _, run := range p.Runs {
 		b.runs[run.ID] = run
 	}
 	items := Items(p)
-	if len(items) == 0 {
-		items = messageItems(p.Messages)
+	if len(p.TurnItems) == 0 {
+		items = messageItems(p.Messages, b.hidden)
 	}
 	lastOfRun := make(map[domain.RunID]int)
 	lastTodos := -1
@@ -128,9 +126,12 @@ func Build(source Source) []Entry {
 	return entries
 }
 
-func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
-	items := make([]domain.TurnItem, len(messages))
-	for i, message := range messages {
+func messageItems(messages []domain.ConversationMessage, hidden func(*domain.RunID) bool) []domain.TurnItem {
+	items := make([]domain.TurnItem, 0, len(messages))
+	for _, message := range messages {
+		if hidden(message.RunID) {
+			continue
+		}
 		kind := domain.TurnItemSystemNotice
 		switch message.Role {
 		case domain.MessageRoleUser:
@@ -138,7 +139,7 @@ func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
 		case domain.MessageRoleAssistant:
 			kind = domain.TurnItemAssistantMessage
 		}
-		items[i] = domain.TurnItem{ID: domain.TurnItemID(message.ID), Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted}
+		items = append(items, domain.TurnItem{ID: domain.TurnItemID(message.ID), Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted})
 	}
 	return items
 }
@@ -394,11 +395,6 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 	if item.RequestID != nil && !b.claim("request\x00"+string(*item.RequestID)) {
 		return nil, false
 	}
-	asked := ""
-	if len(item.Questions) > 0 {
-		asked = item.Questions[0].Question
-	}
-	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(item.Prompt, item.Title, asked)), "\n")
 	var request domain.RuntimeRequest
 	if item.RequestID != nil {
 		for _, c := range b.source.Projection.RuntimeRequests {
@@ -407,6 +403,11 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 			}
 		}
 	}
+	asked := ""
+	if len(item.Questions) > 0 {
+		asked = item.Questions[0].Question
+	}
+	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(b.toolSubject(request.ToolItemID), item.Prompt, item.Title, asked)), "\n")
 	if item.Type == domain.TurnItemUserInputRequest {
 		if item.Status == domain.TurnItemStatusCancelled || cmp.Or(len(request.Answers), len(item.Answers)) == 0 {
 			return Notice{Text: ui.Sanitize("Question dismissed: " + subject)}, true
@@ -423,6 +424,19 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 		}
 	}
 	return Notice{Text: ui.Sanitize(verb + ": " + ui.RelativeText(b.source.Root, subject))}, true
+}
+
+func (b builder) toolSubject(id *domain.TurnItemID) string {
+	items := b.source.Projection.TurnItems
+	i := slices.IndexFunc(items, func(item domain.TurnItem) bool { return id != nil && item.ID == *id })
+	if i < 0 {
+		return ""
+	}
+	tool := items[i]
+	if tool.Command == "" && len(tool.FileChanges) > 0 {
+		return tool.FileChanges[0].Path
+	}
+	return tool.Command
 }
 
 func answerSummary(item domain.TurnItem, request domain.RuntimeRequest) string {
@@ -473,7 +487,7 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 	var entries []Entry
 	var todos *Entry
 	for _, plan := range p.Plans {
-		if slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID }) {
+		if b.hidden(plan.RunID) || slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID }) {
 			continue
 		}
 		if plan.Kind != domain.PlanKindProposedPlan {
@@ -491,7 +505,7 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 		entries = append(entries, *todos)
 	}
 	for _, agent := range p.Subagents {
-		if slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.SubagentID != nil && *item.SubagentID == agent.ID }) {
+		if b.hidden(agent.RunID) || slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.SubagentID != nil && *item.SubagentID == agent.ID }) {
 			continue
 		}
 		state := Pending

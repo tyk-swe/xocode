@@ -171,6 +171,9 @@ func keepBackground(line string, style lipgloss.Style) string {
 }
 
 func wrapped(content string, width int, style lipgloss.Style) []string {
+	if content == "" {
+		return nil
+	}
 	var rows []string
 	for line := range strings.SplitSeq(strings.TrimRight(content, "\n"), "\n") {
 		for part := range strings.SplitSeq(ansi.Wrap(ui.Sanitize(line), width, ""), "\n") {

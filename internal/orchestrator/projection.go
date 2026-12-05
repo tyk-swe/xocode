@@ -19,9 +19,10 @@ type ThreadDeletedPayload struct {
 }
 
 type ThreadMetadataUpdatedPayload struct {
-	Title        *string `json:"title,omitempty"`
-	Branch       *string `json:"branch,omitempty"`
-	WorktreePath *string `json:"worktreePath,omitempty"`
+	Title         *string `json:"title,omitempty"`
+	Branch        *string `json:"branch,omitempty"`
+	WorktreePath  *string `json:"worktreePath,omitempty"`
+	WorktreeOwned bool    `json:"worktreeOwned,omitempty"`
 }
 
 type ThreadPinnedUpdatedPayload struct {
@@ -217,6 +218,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		if p.WorktreePath != nil {
 			proj.Thread.WorktreePath = *p.WorktreePath
+			proj.Thread.WorktreeOwned = p.WorktreeOwned
 		}
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
@@ -611,19 +613,12 @@ func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
 	if proj == nil {
 		return
 	}
-	hiddenRuns := make(map[domain.RunID]struct{})
-	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusRolledBack || (r.Status == domain.RunStatusCancelled && r.StartedAt == nil) {
-			hiddenRuns[r.ID] = struct{}{}
-		}
-	}
+	hidden := domain.HiddenRuns(proj.Runs)
 
 	visible := make([]domain.ProjectedTurnItem, 0, len(proj.TurnItems))
 	for _, item := range proj.TurnItems {
-		if item.RunID != nil {
-			if _, hidden := hiddenRuns[*item.RunID]; hidden {
-				continue
-			}
+		if hidden(item.RunID) {
+			continue
 		}
 		visible = append(visible, domain.ProjectedTurnItem{
 			Position:       len(visible),
@@ -763,6 +758,7 @@ func cloneRun(r domain.Run) domain.Run {
 	r.DelegatedTaskID = clonePtr(r.DelegatedTaskID)
 	r.ContinuesSessionID = clonePtr(r.ContinuesSessionID)
 	r.WorkspacePreparation = clonePtr(r.WorkspacePreparation)
+	r.PermissionCeiling = clonePtr(r.PermissionCeiling)
 	r.Output = clonePtrWith(r.Output, func(out domain.RunOutput) domain.RunOutput {
 		out.Value = cloneAny(out.Value)
 		return out

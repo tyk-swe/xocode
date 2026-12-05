@@ -201,18 +201,44 @@ type ProviderSwitchCommand struct {
 
 type MessageDispatchCommand struct {
 	BaseCommand
-	MessageID      MessageID        `json:"messageId"`
-	Text           string           `json:"text"`
-	Attachments    []ChatAttachment `json:"attachments,omitempty"`
-	ModelSelection *ModelSelection  `json:"modelSelection,omitempty"`
-	DispatchMode   DispatchMode     `json:"dispatchMode"`
-	DeliveryIntent string           `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
-	ExplicitQueue  bool             `json:"explicitQueue,omitempty"`
-	FreshContext   bool             `json:"freshContext,omitempty"`
-	OutputSchema   map[string]any   `json:"outputSchema,omitempty"`
-	CreatedBy      Actor            `json:"createdBy"`
-	CreationSource CreationSource   `json:"creationSource"`
-	SenderThreadID *ThreadID        `json:"senderThreadId,omitempty"`
+	MessageID         MessageID          `json:"messageId"`
+	Text              string             `json:"text"`
+	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
+	ModelSelection    *ModelSelection    `json:"modelSelection,omitempty"`
+	DispatchMode      DispatchMode       `json:"dispatchMode"`
+	DeliveryIntent    string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
+	ExplicitQueue     bool               `json:"explicitQueue,omitempty"`
+	FreshContext      bool               `json:"freshContext,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	CreatedBy         Actor              `json:"createdBy"`
+	CreationSource    CreationSource     `json:"creationSource"`
+	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
+	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
+}
+
+type MessageDelivery struct {
+	DispatchMode   DispatchMode
+	DeliveryIntent string
+	ExplicitQueue  bool
+}
+
+func DeliveryFor(mode DispatchModeType) MessageDelivery {
+	return MessageDelivery{
+		DispatchMode:   DispatchMode{Type: mode},
+		DeliveryIntent: deliveryIntent(mode),
+		ExplicitQueue:  mode == DispatchQueueAfterActive,
+	}
+}
+
+func deliveryIntent(mode DispatchModeType) string {
+	switch mode {
+	case DispatchSteerActive:
+		return "steer"
+	case DispatchRestartActive:
+		return "restart"
+	default:
+		return "auto"
+	}
 }
 
 type RunInterruptCommand struct {
@@ -257,10 +283,11 @@ type QueuedRunEditCommand struct {
 
 type RuntimeRequestRespondCommand struct {
 	BaseCommand
-	RequestID RuntimeRequestID  `json:"requestId"`
-	Decision  *ApprovalDecision `json:"decision,omitempty"`
-	Feedback  string            `json:"feedback,omitempty"`
-	Answers   UserInputAnswers  `json:"answers,omitempty"`
+	RequestID  RuntimeRequestID  `json:"requestId"`
+	Decision   *ApprovalDecision `json:"decision,omitempty"`
+	Feedback   string            `json:"feedback,omitempty"`
+	Answers    UserInputAnswers  `json:"answers,omitempty"`
+	AnswersRef SecretRef         `json:"answersRef,omitempty"`
 }
 
 type CheckpointRollbackCommand struct {
@@ -278,11 +305,11 @@ type CheckpointCaptureCompleteCommand struct {
 
 type CheckpointRollbackCompleteCommand struct {
 	BaseCommand
-	RequestID         CommandID         `json:"requestId"`
-	ScopeID           CheckpointScopeID `json:"scopeId"`
-	CheckpointID      CheckpointID      `json:"checkpointId"`
-	RestoredRef       CheckpointRef     `json:"restoredRef,omitempty"`
-	ResetConversation bool              `json:"resetConversation,omitempty"`
+	RequestID               CommandID         `json:"requestId"`
+	ScopeID                 CheckpointScopeID `json:"scopeId"`
+	CheckpointID            CheckpointID      `json:"checkpointId"`
+	RestoredRef             CheckpointRef     `json:"restoredRef,omitempty"`
+	RewoundProviderThreadID *ProviderThreadID `json:"rewoundProviderThreadId,omitempty"`
 }
 
 type CheckpointRollbackFailCommand struct {

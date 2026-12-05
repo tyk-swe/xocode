@@ -45,7 +45,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.SidebarToggle:
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SubagentsOpen:
-		return m.activeProj != nil && len(m.activeProj.Subagents) > 0
+		return len(m.visibleSubagents()) > 0
 	case keymap.WorkflowsOpen:
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
@@ -278,10 +278,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to merge back")
 		}
-		forkID := m.activeThreadID
+		forkID, origin := m.activeThreadID, m.origin()
 		return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 			parent, err := b.MergeBackThread(ctx, forkID)
-			return threadMergedMsg{parent: parent, err: err}
+			return threadMergedMsg{parent: parent, origin: origin, err: err}
 		})
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {

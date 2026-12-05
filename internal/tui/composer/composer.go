@@ -20,17 +20,19 @@ const (
 )
 
 type Model struct {
-	palette   ui.Palette
-	input     textarea.Model
-	root      string
-	files     []string
-	scannedAt time.Time
-	popup     popup
-	dismissed string
-	pastes    []paste
-	history   []Draft
-	recall    int
-	stashes   []Draft
+	palette      ui.Palette
+	input        textarea.Model
+	root         string
+	files        []string
+	scannedAt    time.Time
+	popup        popup
+	dismissed    string
+	pastes       []paste
+	synced       string
+	syncedCursor int
+	history      []Draft
+	recall       int
+	stashes      []Draft
 }
 
 func New(palette ui.Palette) Model {
@@ -127,9 +129,9 @@ func (m Model) Reset() Model {
 }
 
 func (m Model) replace(draft Draft) Model {
-	m.pastes = draft.pastes
 	m.input.SetValue(draft.value)
 	m.input.MoveToEnd()
+	m.pastes, m.synced, m.syncedCursor = draft.pastes, draft.value, len(draft.value)
 	return m.sync()
 }
 
@@ -140,7 +142,7 @@ func (m Model) Newline() Model {
 }
 
 func (m Model) Record(draft Draft) Model {
-	clean := Draft{value: strings.TrimSpace(draft.value), pastes: draft.pastes}
+	clean := draft.trimmed()
 	m.recall = -1
 	if clean.Empty() || strings.HasPrefix(clean.value, "/") || len(m.history) > 0 && m.history[len(m.history)-1].Text() == clean.Text() {
 		return m

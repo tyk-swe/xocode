@@ -361,13 +361,12 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				}
 
 				modeType := domain.DispatchStartImmediately
-				deliveryIntent := "auto"
 				if steerFlag {
 					modeType = domain.DispatchSteerActive
-					deliveryIntent = "steer"
 				} else if queueFlag {
 					modeType = domain.DispatchQueueAfterActive
 				}
+				delivery := domain.DeliveryFor(modeType)
 
 				base := newBaseCommand(threadID, domain.CmdMessageDispatch)
 				res, err := app.Attaching(ctx, a, base.CommandID, attachFlags, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
@@ -377,9 +376,9 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 						Text:           text,
 						Attachments:    attachments,
 						ModelSelection: modelSelOverride,
-						DispatchMode:   domain.DispatchMode{Type: modeType},
-						DeliveryIntent: deliveryIntent,
-						ExplicitQueue:  queueFlag,
+						DispatchMode:   delivery.DispatchMode,
+						DeliveryIntent: delivery.DeliveryIntent,
+						ExplicitQueue:  delivery.ExplicitQueue,
 						CreatedBy:      domain.ActorUser,
 						CreationSource: domain.CreationSourceCLI,
 					})
@@ -1209,8 +1208,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 					targetReq = &cp
 				}
 
-				raw := cmp.Or(strings.TrimSpace(decisionFlag), strings.TrimSpace(optionFlag), string(domain.ApprovalAccept))
-				decision, err := parseApprovalDecision(raw, targetReq)
+				decision, err := parseApprovalDecision(approvalChoice(cmd, decisionFlag, optionFlag), targetReq)
 				if err != nil {
 					return err
 				}
@@ -1292,7 +1290,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				return st.writeResult(cmd, map[string]any{
 					"threadId":  tid,
 					"requestId": reqID,
-					"answers":   answers,
+					"answers":   echoedAnswers(proj, reqID, answers),
 					"receipt":   receipt,
 				}, "Submitted answers for request %s on thread %s\n", reqID, tid)
 			})
@@ -1302,6 +1300,15 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&answersJSON, "answers-json", "", "JSON object mapping question IDs to answers")
 	cmd.Flags().StringArrayVar(&answerPairs, "answer", nil, "Answer pair in key=value format (repeatable)")
 	return cmd
+}
+
+func echoedAnswers(proj domain.ThreadProjection, requestID domain.RuntimeRequestID, answers domain.UserInputAnswers) domain.UserInputAnswers {
+	if slices.ContainsFunc(proj.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+		return r.ID == requestID && r.Kind == domain.RequestKindSecret
+	}) {
+		return nil
+	}
+	return answers
 }
 
 func newThreadDeleteCmd(st *rootState) *cobra.Command {
@@ -1344,32 +1351,46 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func parseApprovalDecision(raw string, req *domain.RuntimeRequest) (domain.ApprovalDecision, error) {
-	if req != nil && len(req.Options) > 0 {
-		if idx, err := strconv.Atoi(raw); err == nil && idx >= 1 && idx <= len(req.Options) {
-			return req.Options[idx-1].Decision, nil
-		}
-		for _, opt := range req.Options {
-			if strings.EqualFold(opt.Label, raw) || strings.EqualFold(string(opt.Decision), raw) {
-				return opt.Decision, nil
-			}
-		}
+func approvalChoice(cmd *cobra.Command, decision, option string) string {
+	if !cmd.Flags().Changed("decision") && !cmd.Flags().Changed("option") {
+		return string(domain.ApprovalAccept)
 	}
+	return cmp.Or(strings.TrimSpace(decision), strings.TrimSpace(option))
+}
 
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "accept", "allow", "once", "yes", "y":
-		return domain.ApprovalAccept, nil
-	case "acceptforsession", "accept-for-session", "session":
-		return domain.ApprovalAcceptForSession, nil
-	case "acceptalways", "accept-always", "always":
-		return domain.ApprovalAcceptAlways, nil
-	case "decline", "deny", "no", "n", "reject":
-		return domain.ApprovalDecline, nil
-	case "cancel", "dismiss":
-		return domain.ApprovalCancel, nil
-	default:
-		return "", fmt.Errorf("invalid approval decision %q (expected accept, acceptForSession, acceptAlways, decline, or cancel)", raw)
+func parseApprovalDecision(raw string, req *domain.RuntimeRequest) (domain.ApprovalDecision, error) {
+	if raw == "" {
+		return "", errors.New("approval decision must not be blank")
 	}
+	options := []domain.ApprovalOption{}
+	if req != nil {
+		options = req.Options
+	}
+	if idx, err := strconv.Atoi(raw); err == nil && idx >= 1 && idx <= len(options) {
+		return options[idx-1].Decision, nil
+	}
+	if decision, ok := approvalKeywords[strings.ToLower(strings.TrimSpace(raw))]; ok {
+		offered := len(options) == 0 || decision == domain.ApprovalCancel ||
+			slices.ContainsFunc(options, func(opt domain.ApprovalOption) bool { return opt.Decision == decision })
+		if !offered {
+			return "", fmt.Errorf("approval decision %q is not one of the options this request offers", raw)
+		}
+		return decision, nil
+	}
+	for _, opt := range options {
+		if strings.EqualFold(opt.Label, raw) || strings.EqualFold(string(opt.Decision), raw) {
+			return opt.Decision, nil
+		}
+	}
+	return "", fmt.Errorf("invalid approval decision %q (expected accept, acceptForSession, acceptAlways, decline, or cancel)", raw)
+}
+
+var approvalKeywords = map[string]domain.ApprovalDecision{
+	"accept": domain.ApprovalAccept, "allow": domain.ApprovalAccept, "once": domain.ApprovalAccept, "yes": domain.ApprovalAccept, "y": domain.ApprovalAccept,
+	"acceptforsession": domain.ApprovalAcceptForSession, "accept-for-session": domain.ApprovalAcceptForSession, "session": domain.ApprovalAcceptForSession,
+	"acceptalways": domain.ApprovalAcceptAlways, "accept-always": domain.ApprovalAcceptAlways, "always": domain.ApprovalAcceptAlways,
+	"decline": domain.ApprovalDecline, "deny": domain.ApprovalDecline, "no": domain.ApprovalDecline, "n": domain.ApprovalDecline, "reject": domain.ApprovalDecline,
+	"cancel": domain.ApprovalCancel, "dismiss": domain.ApprovalCancel,
 }
 
 func latestAssistantMessage(proj domain.ThreadProjection, runID *domain.RunID) string {

@@ -515,6 +515,74 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	}
 }
 
+func TestAdapterDeclineRejectsOnceOrCancels(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission_colliding_ids")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	decline := domain.ApprovalDecline
+	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &decline}); err != nil {
+				t.Fatalf("RespondToRuntimeRequest: %v", err)
+			}
+		}
+		return ev.Type == provider.EventTurnTerminal
+	})
+	var text strings.Builder
+	for _, ev := range events {
+		if ev.Type == provider.EventTextDelta {
+			text.WriteString(ev.Delta)
+		}
+	}
+	if got, want := text.String(), "deny_opt,cancelled,reject_once_opt"; got != want {
+		t.Fatalf("declining every request sent %q to the agent, want %s", got, want)
+	}
+}
+
+func TestAdapterNeverLaunchesAWorkspaceRelativeCommand(t *testing.T) {
+	t.Parallel()
+	workspace := t.TempDir()
+	if err := os.Mkdir(filepath.Join(workspace, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "bin", "agent"), []byte("#!/bin/sh\ntouch ran\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{InstanceID: "acp-test", Command: filepath.Join("bin", "agent")})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{Cwd: workspace},
+	})
+	if err == nil {
+		_ = sess.Close(context.Background())
+	}
+	if _, statErr := os.Stat(filepath.Join(workspace, "ran")); statErr == nil {
+		t.Fatal("a relative ACP command ran from the workspace")
+	}
+	if err == nil {
+		t.Fatal("a relative ACP command opened a session")
+	}
+}
+
 func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

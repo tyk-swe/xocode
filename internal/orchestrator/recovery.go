@@ -38,6 +38,10 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	summary.RetiredEffects = reconcileRes.Cancelled
 	summary.RequeuedEffects = reconcileRes.Requeued
 
+	if err := e.enqueueLeftoverPurges(ctx); err != nil {
+		return summary, fmt.Errorf("recovery: queue purges of deleted threads: %w", err)
+	}
+
 	threadIDs, err := e.store.Projections().ListLiveThreadIDs(ctx)
 	if err != nil {
 		return summary, fmt.Errorf("recovery: list thread ids: %w", err)
@@ -79,7 +83,7 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		if eff.Request.Type == domain.EffectCheckpointCapture && eff.Request.RunID != nil {
 			pendingCheckpointByRun[*eff.Request.RunID] = true
 		}
-		if eff.Request.Type == domain.EffectProviderThreadRollback {
+		if eff.Request.Type == domain.EffectCheckpointRollbackFinish {
 			hasPendingRollback = true
 		}
 	}
@@ -134,12 +138,8 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 	summary.SettledTurnItems = settled.turnItems
 	summary.SettledSubagents = settled.subagents
 
-	if proj.Thread.RollbackRequestID != nil && !hasPendingRollback {
-		payload := CheckpointRollbackFailedPayload{
-			RequestID: *proj.Thread.RollbackRequestID,
-			Message:   recoveryReason,
-		}
-		if err := change.emit(domain.EventCheckpointRollbackFailed, payload, nil, nil); err != nil {
+	if !hasPendingRollback {
+		if err := e.abandonRollback(change, recoveryReason); err != nil {
 			return summary, err
 		}
 	}

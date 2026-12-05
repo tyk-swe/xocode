@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,9 +19,12 @@ import (
 )
 
 const (
-	busyTimeout          = 5 * time.Second
-	connectRetryInterval = 10 * time.Millisecond
+	busyTimeout            = 5 * time.Second
+	walTruncateBusyTimeout = 250 * time.Millisecond
+	connectRetryInterval   = 10 * time.Millisecond
 )
+
+var ErrWALInUse = errors.New("store: another connection still reads the write-ahead log, so it was not truncated")
 
 type dbExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -42,13 +46,20 @@ type Tx struct {
 }
 
 func Open(ctx context.Context, dbPath string) (*Store, error) {
+	return open(ctx, dbPath, (*Store).migrate)
+}
+
+func OpenCurrent(ctx context.Context, dbPath string) (*Store, error) {
+	return open(ctx, dbPath, (*Store).requireCurrentSchema)
+}
+
+func open(ctx context.Context, dbPath string, prepareSchema func(*Store, context.Context) error) (*Store, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("store: dbPath must not be empty")
 	}
 	if dbPath != ":memory:" {
-		dir := filepath.Dir(dbPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("store: create db dir %s: %w", dir, err)
+		if err := createPrivateDatabase(dbPath); err != nil {
+			return nil, err
 		}
 	}
 
@@ -72,11 +83,48 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	s := &Store{db: db, path: dbPath}
-	if err := s.migrate(ctx); err != nil {
+	if err := prepareSchema(s, ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+func createPrivateDatabase(dbPath string) error {
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("store: create db dir %s: %w", dir, err)
+	}
+	file, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("store: create db %s: %w", dbPath, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("store: create db %s: %w", dbPath, err)
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := KeepPrivate(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func KeepPrivate(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: stat %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(path, info.Mode().Perm()&0o700); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return fmt.Errorf("store: make %s private: %w", path, err)
+	}
+	return nil
 }
 
 func connectRetryingBusy(ctx context.Context, db *sql.DB) error {
@@ -100,7 +148,7 @@ func dataSourceName(dbPath string) (string, error) {
 		"_busy_timeout": {strconv.FormatInt(busyTimeout.Milliseconds(), 10)},
 		"_foreign_keys": {"1"},
 		"_journal_mode": {"WAL"},
-		"_pragma":       {"temp_store(MEMORY)"},
+		"_pragma":       {"secure_delete(ON)", "temp_store(MEMORY)"},
 		"_synchronous":  {"NORMAL"},
 		"_txlock":       {"immediate"},
 	}.Encode()
@@ -124,6 +172,28 @@ func (s *Store) Close() error {
 
 func (s *Store) Path() string { return s.path }
 func (s *Store) DB() *sql.DB  { return s.db }
+
+func (s *Store) TruncateWAL(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", walTruncateBusyTimeout.Milliseconds())); err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()))
+	}()
+	var busy, logFrames, checkpointed int
+	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	if busy != 0 {
+		return ErrWALInUse
+	}
+	return nil
+}
 
 func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	sqlTx, err := s.db.BeginTx(ctx, nil)

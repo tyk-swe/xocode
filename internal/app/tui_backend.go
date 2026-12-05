@@ -248,11 +248,7 @@ func (b *TUIBackend) SetInteractionMode(ctx context.Context, threadID domain.Thr
 }
 
 func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput) error {
-	modeType := cmp.Or(input.DispatchMode, domain.DispatchStartImmediately)
-	deliveryIntent := "auto"
-	if modeType == domain.DispatchSteerActive {
-		deliveryIntent = "steer"
-	}
+	delivery := domain.DeliveryFor(cmp.Or(input.DispatchMode, domain.DispatchStartImmediately))
 	commandID := domain.NewCommandID()
 	_, err := Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 		return b.app.engine.SendMessage(ctx, domain.MessageDispatchCommand{
@@ -260,9 +256,9 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 			MessageID:      domain.NewMessageID(),
 			Text:           input.Text,
 			Attachments:    attachments,
-			DispatchMode:   domain.DispatchMode{Type: modeType},
-			DeliveryIntent: deliveryIntent,
-			ExplicitQueue:  modeType == domain.DispatchQueueAfterActive,
+			DispatchMode:   delivery.DispatchMode,
+			DeliveryIntent: delivery.DeliveryIntent,
+			ExplicitQueue:  delivery.ExplicitQueue,
 			CreatedBy:      domain.ActorUser,
 			CreationSource: domain.CreationSourceTUI,
 		})
@@ -494,7 +490,7 @@ func (b *TUIBackend) ListWorkflowDefs(ctx context.Context, projectID domain.Proj
 	return out, nil
 }
 
-func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.ProjectID, nameOrPath string, inputs map[string]any) (tui.WorkflowOverview, error) {
+func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any) (tui.WorkflowOverview, error) {
 	proj, ok, err := b.app.engine.GetProject(ctx, projectID)
 	if err != nil {
 		return tui.WorkflowOverview{}, err
@@ -502,12 +498,12 @@ func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.Project
 	if !ok {
 		return tui.WorkflowOverview{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, projectID)
 	}
-	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, nameOrPath)
+	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, name)
 	if err != nil {
 		return tui.WorkflowOverview{}, err
 	}
 	if !found {
-		return tui.WorkflowOverview{}, fmt.Errorf("workflow definition %q not found", nameOrPath)
+		return tui.WorkflowOverview{}, fmt.Errorf("workflow definition %q not found", name)
 	}
 	run, err := b.app.workflows.Start(ctx, def, proj.ID, proj.WorkspaceRoot, inputs, "")
 	overview := tui.WorkflowOverview{Run: run}

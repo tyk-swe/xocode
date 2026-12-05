@@ -22,7 +22,7 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_environment_preferences_update",
-		Description: "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; customInstructions: '' clears it.",
+		Description: "Update environment-wide preferences. Caller outside plan mode only, and changing customInstructions, which every agent gets, needs a full-access caller. Omitted fields are unchanged; customInstructions: '' clears it.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleEnvironmentPreferencesUpdate)
 
@@ -32,9 +32,9 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 		Annotations: readOnlyAnnotations(),
 	}, true, b.handleMCPServersRead)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "xo_mcp_server_update",
-		Description: "Add, replace, or remove (server: null) an MCP server this environment gives agents. Live full-access or default caller only.",
+		Description: "Add, replace, or remove (server: null) an MCP server this environment gives agents.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleMCPServerUpdate)
 }
@@ -93,20 +93,24 @@ func (b *toolkitBuilder) updateConfig(fn func(*config.Config) error) (config.Con
 }
 
 func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context, input envPrefsUpdateInput) (any, error) {
-	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_environment_preferences_update"); err != nil {
+	caller, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_environment_preferences_update")
+	if err != nil {
 		return nil, err
 	}
 	cfg, err := b.updateConfig(func(cfg *config.Config) error {
+		if input.CustomInstructions != nil && *input.CustomInstructions != cfg.CustomInstructions {
+			if err := assertHostAccess(caller.Thread, "xo_environment_preferences_update with new customInstructions"); err != nil {
+				return err
+			}
+			cfg.CustomInstructions = *input.CustomInstructions
+		}
 		if input.NewWorktreesStartFromOrigin != nil {
 			cfg.NewWorktreesStartFromOrigin = *input.NewWorktreesStartFromOrigin
-		}
-		if input.CustomInstructions != nil {
-			cfg.CustomInstructions = *input.CustomInstructions
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, mapOrchestratorError(err)
 	}
 	return map[string]any{
 		"newWorktreesStartFromOrigin": cfg.NewWorktreesStartFromOrigin,
@@ -219,9 +223,6 @@ func parseMCPVars(raw map[string]any) []domain.MCPServerVariable {
 }
 
 func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpServerUpdateInput) (any, error) {
-	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_mcp_server_update"); err != nil {
-		return nil, err
-	}
 	name, err := domain.ValidateMCPServerName(input.Name)
 	if err != nil {
 		return nil, fail(ErrCodeInvalidRequest, err.Error())

@@ -25,7 +25,7 @@ func newToolServer(homeDir string) (*mcpserver.Server, error) {
 		return nil, fmt.Errorf("locate the xocode executable: %w", err)
 	}
 	return mcpserver.New(mcpserver.Config{
-		RunDir: filepath.Join(homeDir, "run"),
+		RunDir: filepath.Join(homeDir, config.RunDirName),
 		Bridge: []string{executable, MCPBridgeCommand},
 	}), nil
 }

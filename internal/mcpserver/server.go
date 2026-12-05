@@ -113,8 +113,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		listingOnly := isToolsListRequest(r)
-		return newToolServer(backend, scope, s.exposure, schemas, listingOnly)
+		return newToolServer(backend, scope, s.exposure, schemas, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	mux := http.NewServeMux()
@@ -134,22 +133,36 @@ func (s *Server) Serve(backend Backend) error {
 	return nil
 }
 
-func isToolsListRequest(r *http.Request) bool {
+type rpcTarget struct {
+	Method string `json:"method"`
+	Params struct {
+		Name string `json:"name"`
+	} `json:"params"`
+}
+
+func (t rpcTarget) listing() bool { return t.Method == "tools/list" }
+
+func (t rpcTarget) calledTool() string {
+	if t.Method != "tools/call" {
+		return ""
+	}
+	return t.Params.Name
+}
+
+func readRPCTarget(r *http.Request) rpcTarget {
 	if r.Body == nil || r.Method != http.MethodPost {
-		return false
+		return rpcTarget{}
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
-		return false
+		return rpcTarget{}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	var rpc struct {
-		Method string `json:"method"`
+	var target rpcTarget
+	if err := json.Unmarshal(body, &target); err != nil {
+		return rpcTarget{}
 	}
-	if err := json.Unmarshal(body, &rpc); err != nil {
-		return false
-	}
-	return rpc.Method == "tools/list"
+	return target
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {

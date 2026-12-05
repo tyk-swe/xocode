@@ -639,6 +639,30 @@ func TestHelperProcess(t *testing.T) {
 			"result":           "You have hit your 5-hour usage limit.",
 		})
 
+	case "subagent_limited_success", "subagent_limited_failure":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_sub_limit"})
+		writeLine(map[string]any{
+			"type":               "assistant",
+			"session_id":         "sess_sub_limit",
+			"parent_tool_use_id": "toolu_task",
+			"error":              "rate_limit",
+			"message":            map[string]any{"id": "msg_child", "role": "assistant", "content": []any{}},
+		})
+		result := map[string]any{
+			"type": "result", "subtype": "success", "is_error": false, "session_id": "sess_sub_limit",
+			"result": "Rate limits cap how many requests you can send. A quota exceeded error means you hit your limit.",
+		}
+		if mode == "subagent_limited_failure" {
+			result = map[string]any{
+				"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "sess_sub_limit",
+				"result": "The edit tool crashed.",
+			}
+		}
+		writeLine(result)
+
 	case "background_agent", "background_interrupt":
 		if readFrame() == nil {
 			return
@@ -713,6 +737,11 @@ func TestHelperProcess(t *testing.T) {
 		}
 		for readFrame() != nil {
 		}
+
+	case "stalled_input":
+		_, _ = os.Stdin.Read(make([]byte, 1))
+		_ = os.WriteFile(os.Getenv("XOCODE_FAKE_GATE"), nil, 0o600)
+		time.Sleep(time.Minute)
 
 	case "lingering":
 		if readFrame() == nil {
@@ -1795,6 +1824,58 @@ func TestUsageLimitClassification(t *testing.T) {
 	}
 }
 
+func TestQuotaSignalsOnlyClassifyRealFailures(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		mode        string
+		wantStatus  domain.RunStatus
+		wantFailure domain.ProviderFailureClass
+	}{
+		{"subagent_limited_success", domain.RunStatusCompleted, ""},
+		{"subagent_limited_failure", domain.RunStatusFailed, domain.FailureClassProviderError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+			adapter := newFakeClaudeAdapter(t, tc.mode)
+			ctx := context.Background()
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+			sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer sess.Close(ctx)
+			pt, _ := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+			if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "explain rate limits", policy, "")); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			timeout := time.After(5 * time.Second)
+			for {
+				select {
+				case ev, ok := <-sess.Events():
+					if !ok {
+						t.Fatal("events closed before terminal")
+					}
+					if ev.Type != provider.EventTurnTerminal {
+						continue
+					}
+					gotFailure := domain.ProviderFailureClass("")
+					if ev.Failure != nil {
+						gotFailure = ev.Failure.Class
+					}
+					if ev.TerminalStatus != tc.wantStatus || gotFailure != tc.wantFailure {
+						t.Fatalf("terminal = %s/%q, want %s/%q (%+v)", ev.TerminalStatus, gotFailure, tc.wantStatus, tc.wantFailure, ev.Failure)
+					}
+					return
+				case <-timeout:
+					t.Fatal("timed out waiting for terminal")
+				}
+			}
+		})
+	}
+}
+
 func TestForkSessionPassesResumeAndForkFlags(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeClaudeAdapter(t, "echo_args")
@@ -1972,13 +2053,13 @@ func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
 		refused  []string
 	}{
 		{"for session", domain.InteractionModeDefault, domain.ApprovalAcceptForSession,
-			[]string{`"toolName":"Write"`, `"mode":"acceptEdits"`}, []string{"projectSettings", "bypassPermissions"}},
+			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
 		{"for session while planning", domain.InteractionModePlan, domain.ApprovalAcceptForSession,
 			[]string{`"toolName":"Write"`}, []string{"projectSettings", "setMode"}},
 		{"once", domain.InteractionModeDefault, domain.ApprovalAccept,
 			[]string{"null"}, []string{"toolName", "setMode"}},
 		{"always", domain.InteractionModeDefault, domain.ApprovalAcceptAlways,
-			[]string{"projectSettings"}, nil},
+			[]string{"projectSettings"}, []string{"setMode"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3036,6 +3117,73 @@ func TestClosingASessionLetsClaudeStopItsBackgroundCommands(t *testing.T) {
 	if _, err := os.Stat(stopped); err != nil {
 		t.Fatalf("Claude was killed before it could stop its commands: %v", err)
 	}
+}
+
+func TestClosingASessionDoesNotWaitForClaudeToReadAPrompt(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	reading, pidFile := filepath.Join(dir, "reading"), filepath.Join(dir, "pid")
+	adapter := newFakeClaudeAdapter(t, "stalled_input", "XOCODE_FAKE_GATE="+reading, "XOCODE_FAKE_PID_FILE="+pidFile)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	started := make(chan error, 1)
+	go func() {
+		started <- sess.StartTurn(ctx, makeTurnInput(threadID, pt, strings.Repeat("x", 4<<20), policy, ""))
+	}()
+	claude := awaitStalledFake(t, reading, pidFile)
+	closed := make(chan error, 1)
+	go func() { closed <- sess.Close(ctx) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		_ = claude.Kill()
+		t.Fatal("Close waited for Claude to read a prompt it had stopped reading")
+	}
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Fatal("StartTurn reported a prompt Claude never read as sent")
+		}
+	case <-time.After(5 * time.Second):
+		_ = claude.Kill()
+		t.Fatal("StartTurn stayed blocked after the session closed")
+	}
+}
+
+func awaitStalledFake(t *testing.T, gate, pidFile string) *os.Process {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake Claude never started reading its input")
+		}
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read fake Claude pid: %v", err)
+	}
+	pid, err := strconv.Atoi(string(data))
+	if err != nil {
+		t.Fatalf("parse fake Claude pid: %v", err)
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatalf("find fake Claude: %v", err)
+	}
+	return proc
 }
 
 func TestClaudeIsToldToStopWhenXocodeIsKilled(t *testing.T) {

@@ -120,11 +120,22 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 	if err != nil || !ok || len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{}, false, err
 	}
-	last := proj.Runs[len(proj.Runs)-1]
-	if last.Status != domain.RunStatusCompleted {
+	initial := slices.MinFunc(proj.Runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+	outcome := stepOutcomeRun(proj, initial)
+	if outcome.Status != domain.RunStatusCompleted {
 		return workflow.AgentStepResult{}, false, nil
 	}
-	return agentStepResult(&proj, last), true, nil
+	return agentStepResult(&proj, outcome), true, nil
+}
+
+func stepOutcomeRun(proj domain.ThreadProjection, attempt domain.Run) domain.Run {
+	settled := slices.DeleteFunc(proj.FollowUpRuns(attempt), func(run domain.Run) bool {
+		return !run.Started() || !domain.IsRunTerminal(run.Status)
+	})
+	if len(settled) == 0 {
+		return attempt
+	}
+	return settled[len(settled)-1]
 }
 
 func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID domain.ThreadID) error {
@@ -156,14 +167,14 @@ func (r *OrchestratorAgentRunner) finishStep(
 	if err != nil || !ok {
 		return created, fmt.Errorf("workflow agent step %q: read result: %w", stepID, cmp.Or(err, orchestrator.ErrThreadNotFound))
 	}
+	if proj.Thread.DeletedAt != nil {
+		return created, fmt.Errorf("workflow agent step %q: %w", stepID, orchestrator.ErrThreadDeleted)
+	}
 	index := slices.IndexFunc(proj.Runs, func(run domain.Run) bool { return run.ID == runID })
 	if index < 0 {
 		return created, fmt.Errorf("workflow agent step %q: initial run disappeared", stepID)
 	}
-	run := proj.Runs[index]
-	if latest, started := proj.LatestStartedRun(); started && latest.Ordinal > run.Ordinal {
-		run = latest
-	}
+	run := stepOutcomeRun(proj, proj.Runs[index])
 	res := agentStepResult(&proj, run)
 	if run.Status == domain.RunStatusCompleted {
 		return res, nil

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,25 +17,25 @@ func (b *toolkitBuilder) registerScheduleTools() {
 		Name:        "schedule_task",
 		Description: "Create or update scheduled work that runs while xocode is running, from prompt and schedule ({type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}).",
 		Annotations: writeAnnotations(true),
-	}, true, b.handleScheduleTask)
+	}, !b.scope.IsSubagent, b.handleScheduleTask)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "list_scheduled_tasks",
 		Description: "List scheduled tasks. Omit projectId for this thread's project.",
 		Annotations: readOnlyAnnotations(),
-	}, true, b.handleListScheduledTasks)
+	}, !b.scope.IsSubagent, b.handleListScheduledTasks)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "delete_scheduled_task",
-		Description: "Delete one scheduled task by scheduledTaskId. It stops at once.",
+		Description: "Delete one scheduled task by scheduledTaskId. It stops at once. Needs a caller with at least the task's permissions.",
 		Annotations: writeAnnotations(true),
-	}, true, b.handleDeleteScheduledTask)
+	}, !b.scope.IsSubagent, b.handleDeleteScheduledTask)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "run_scheduled_task_now",
-		Description: "Run one scheduled task now. Needs a full-access or default caller.",
+		Description: "Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.",
 		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleRunScheduledTaskNow)
+	}, !b.scope.IsSubagent, b.handleRunScheduledTaskNow)
 }
 
 type scheduleTaskInput struct {
@@ -84,15 +85,8 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		if !ok {
 			return domain.ScheduledTask{}, failf(ErrCodeTaskNotFound, "scheduled task %q not found", input.ScheduledTaskID)
 		}
-		if err := assertModeCeiling(caller.Thread, existing.RuntimeMode, existing.InteractionMode); err != nil {
+		if err := b.assertCanManageTask(ctx, caller.Thread, existing); err != nil {
 			return domain.ScheduledTask{}, err
-		}
-		if existing.BoundThreadID != nil {
-			if bound, err := b.projection(ctx, *existing.BoundThreadID); err == nil {
-				if err := assertModeCeiling(caller.Thread, bound.Thread.RuntimeMode, bound.Thread.InteractionMode); err != nil {
-					return domain.ScheduledTask{}, err
-				}
-			}
 		}
 		task = existing
 	} else {
@@ -145,6 +139,24 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 	return saved, nil
 }
 
+func (b *toolkitBuilder) assertCanManageTask(ctx context.Context, caller domain.AppThread, task domain.ScheduledTask) error {
+	if err := assertModeCeiling(caller, task.RuntimeMode, task.InteractionMode); err != nil {
+		return err
+	}
+	if task.BoundThreadID == nil {
+		return nil
+	}
+	bound, err := b.projection(ctx, *task.BoundThreadID)
+	var failure Failure
+	if errors.As(err, &failure) && failure.Code == ErrCodeThreadNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return assertModeCeiling(caller, bound.Thread.RuntimeMode, bound.Thread.InteractionMode)
+}
+
 type listScheduledTasksInput struct {
 	ProjectID       string `json:"projectId,omitempty"`
 	ScheduledTaskID string `json:"scheduledTaskId,omitempty"`
@@ -173,7 +185,21 @@ func (b *toolkitBuilder) handleDeleteScheduledTask(ctx context.Context, input de
 	if b.backend.Scheduler == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "scheduler is unavailable")
 	}
-	deleted, err := b.backend.Scheduler.DeleteTask(ctx, domain.ScheduledTaskID(input.ScheduledTaskID))
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	id := domain.ScheduledTaskID(input.ScheduledTaskID)
+	task, found, err := b.backend.Engine.Store().ScheduledTasks().Get(ctx, id)
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	if found {
+		if err := b.assertCanManageTask(ctx, caller.Thread, task); err != nil {
+			return nil, err
+		}
+	}
+	deleted, err := b.backend.Scheduler.DeleteTask(ctx, id)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -185,15 +211,18 @@ type runScheduledTaskNowInput struct {
 }
 
 func (b *toolkitBuilder) handleRunScheduledTaskNow(ctx context.Context, input runScheduledTaskNowInput) (any, error) {
-	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "run_scheduled_task_now"); err != nil {
+	caller, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "run_scheduled_task_now")
+	if err != nil {
 		return nil, err
 	}
 	if b.backend.Scheduler == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "scheduler is unavailable")
 	}
-	task, err := b.backend.Scheduler.RunNow(ctx, domain.ScheduledTaskID(input.TaskID))
+	task, err := b.backend.Scheduler.RunNow(ctx, domain.ScheduledTaskID(input.TaskID), func(task domain.ScheduledTask) error {
+		return assertModeCeiling(caller.Thread, task.RuntimeMode, task.InteractionMode)
+	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, mapOrchestratorError(err)
 	}
 	var link string
 	if task.ThreadID != nil {

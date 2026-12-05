@@ -130,6 +130,7 @@ type queuedMessage struct {
 	freshContext  bool
 	hold          bool
 	outputSchema  map[string]any
+	ceiling       *domain.PermissionCeiling
 }
 
 func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
@@ -179,6 +180,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		ExplicitQueue:      queued.explicitQueue,
 		FreshContext:       queued.freshContext,
 		OutputSchema:       queued.outputSchema,
+		PermissionCeiling:  queued.ceiling,
 		RequestedAt:        now,
 	}
 

@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/codex"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
@@ -87,6 +88,7 @@ type fakeBackend struct {
 	failSend            error
 	failCreate          error
 	mutationOrder       []string
+	afterSnapshot       func()
 
 	subs []chan Event
 }
@@ -483,6 +485,14 @@ func (f *fakeBackend) pushEvent(ev Event) {
 }
 
 func (f *fakeBackend) LoadSnapshot(context.Context) (domain.ShellSnapshot, error) {
+	snapshot := f.readSnapshot()
+	if f.afterSnapshot != nil {
+		f.afterSnapshot()
+	}
+	return snapshot, nil
+}
+
+func (f *fakeBackend) readSnapshot() domain.ShellSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var active, archived []domain.ThreadShell
@@ -502,7 +512,7 @@ func (f *fakeBackend) LoadSnapshot(context.Context) (domain.ShellSnapshot, error
 		Projects:         append([]domain.Project(nil), f.projects...),
 		Threads:          active,
 		ArchivedThreads:  archived,
-	}, nil
+	}
 }
 
 func (f *fakeBackend) AddProject(_ context.Context, path string) (domain.Project, error) {
@@ -1076,16 +1086,16 @@ func (f *fakeBackend) ListWorkflowDefs(_ context.Context, projectID domain.Proje
 	return append([]WorkflowDefinition(nil), f.workflowDefs[projectID]...), nil
 }
 
-func (f *fakeBackend) StartWorkflow(_ context.Context, projectID domain.ProjectID, nameOrPath string, _ map[string]any) (WorkflowOverview, error) {
+func (f *fakeBackend) StartWorkflow(_ context.Context, projectID domain.ProjectID, name string, _ map[string]any) (WorkflowOverview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.startedWorkflows = append(f.startedWorkflows, nameOrPath)
+	f.startedWorkflows = append(f.startedWorkflows, name)
 	overview := WorkflowOverview{
 		Run: domain.WorkflowRun{
 			ID:           domain.WorkflowRunID(fmt.Sprintf("wfr_started_%d", len(f.startedWorkflows))),
 			ProjectID:    projectID,
-			WorkflowName: nameOrPath,
-			Title:        nameOrPath,
+			WorkflowName: name,
+			Title:        name,
 			Status:       domain.WorkflowRunCompleted,
 		},
 	}
@@ -1204,10 +1214,6 @@ func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
 			m = runCmd(t, m, subCmd)
 		}
 		return m
-	}
-	if _, isSub := msg.(subscribedMsg); isSub {
-		next, _ := m.Update(msg)
-		return next.(Model)
 	}
 	next, cmd := m.Update(msg)
 	m = next.(Model)
@@ -1341,6 +1347,47 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	}
 }
 
+func drainQueuedEvents(t *testing.T, m Model) Model {
+	t.Helper()
+	for {
+		select {
+		case ev, ok := <-m.sub.channel():
+			m = drainMsg(t, m, backendEventMsg{event: ev, ok: ok})
+			if !ok {
+				return m
+			}
+		default:
+			return m
+		}
+	}
+}
+
+func TestStartupKeepsUpdatesCommittedWhileLoadingState(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+		ID: "req_startup", ThreadID: "thr_2", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, Prompt: "Continue?",
+	}}
+	var once sync.Once
+	fb.afterSnapshot = func() {
+		once.Do(func() {
+			fb.mu.Lock()
+			fb.threads["thr_2"].RuntimeRequests[0].Status = domain.RuntimeRequestResolved
+			resolved := *fb.threads["thr_2"]
+			fb.mu.Unlock()
+			fb.pushEvent(Event{Type: EventThreadUpdated, ThreadID: "thr_2", Projection: &resolved})
+		})
+	}
+	m := bootWithOptions(t, fb, 160, 45)
+	defer m.Close()
+	m = drainQueuedEvents(t, m)
+
+	m = leader(t, m, 'l')
+	if line := screenLine(m, "Fix SQLite WAL lock"); strings.Contains(line, "Approval") {
+		t.Fatalf("the approval was answered during startup but the thread list still shows %q", strings.TrimSpace(line))
+	}
+}
+
 func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -1386,6 +1433,30 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	if !strings.Contains(view, "esc interrupt") {
 		t.Errorf("expected the live run to offer an interrupt:\n%s", view)
 	}
+}
+
+func TestDelayedThreadReadKeepsNewerLiveUpdate(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{ID: "run_live", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning})
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	delayed := m.loadThreadCmd("thr_1")()
+	fb.mu.Lock()
+	live := fb.threads["thr_1"]
+	live.Runs[len(live.Runs)-1].Status = domain.RunStatusCompleted
+	live.TurnItems = append(live.TurnItems, domain.TurnItem{
+		ID: "itm_live_final", Type: domain.TurnItemAssistantMessage, ThreadID: "thr_1", Ordinal: 99,
+		Status: domain.TurnItemStatusCompleted, Text: "live final reply",
+	})
+	completed := *live
+	fb.mu.Unlock()
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_1", Projection: &completed}})
+	assertScreen(t, m, []string{"live final reply"}, []string{"esc interrupt"})
+
+	m = drainMsg(t, m, delayed)
+	assertScreen(t, m, []string{"live final reply"}, []string{"esc interrupt"})
 }
 
 func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
@@ -1595,7 +1666,7 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: commandID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: command}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &commandID, Prompt: command + "\ncwd " + m.activeWorkspaceDir() + "\nnetwork https example.com",
+			ToolItemID: &commandID, Prompt: codex.FormatCommandApprovalPrompt(command, m.activeWorkspaceDir(), &codex.NetworkApprovalContext{Protocol: "https", Host: "example.com"}, codex.PermissionProfile{}),
 		}}
 	})
 	_, prompt, _ := strings.Cut(screen(m), "Permission required")
@@ -1603,6 +1674,245 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		t.Fatalf("expected the command to be shown once in the prompt, got %d:\n%s", got, prompt)
 	}
 	assertScreen(t, m, []string{"network https example.com"}, []string{"cwd "})
+
+	grantID := domain.TurnItemID("itm_grant")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: grantID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "docker network ls /outside/x write"}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_grant", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &grantID, Prompt: codex.FormatCommandApprovalPrompt("docker network ls /outside/x write", m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/outside/x"}}, Network: &codex.NetworkPermissions{Enabled: true},
+			}),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "network"); got != 2 {
+		t.Fatalf("expected the network grant to be shown next to the command that mentions network, got %d:\n%s", got, prompt)
+	}
+	assertScreen(t, m, []string{"write /outside/x"}, []string{"cwd "})
+
+	heredocID := domain.TurnItemID("itm_heredoc")
+	heredoc := "cat <<EOF\nhello from line two\nEOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: heredocID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: heredoc}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_heredoc", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &heredocID, Prompt: codex.FormatCommandApprovalPrompt(heredoc, m.activeWorkspaceDir(), nil, codex.PermissionProfile{}),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "hello from line two"); got != 1 {
+		t.Fatalf("expected every line of a multi-line command to be shown once, got %d:\n%s", got, prompt)
+	}
+
+	spoofID := domain.TurnItemID("itm_spoof")
+	spoof := "cat <<EOF\nx\nalso grants write /etc\nEOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: spoofID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: spoof}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_spoof", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &spoofID, Prompt: codex.FormatCommandApprovalPrompt(spoof, m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}}, Network: &codex.NetworkPermissions{Enabled: true},
+			}),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "also grants write /etc"); got != 2 {
+		t.Fatalf("expected the write grant to be listed apart from the command that quotes it, got %d:\n%s", got, prompt)
+	}
+	assertScreen(t, m, []string{"also grants network"}, []string{"cwd "})
+
+	paddedID := domain.TurnItemID("itm_padded")
+	padded := "cat <<EOF\n" + strings.Repeat("padding line\n", 22) + "EOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: paddedID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: padded}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_padded", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &paddedID, Prompt: codex.FormatCommandApprovalPrompt(padded, m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}},
+			}),
+		}}
+	})
+	if _, prompt, _ = strings.Cut(screen(m), "Permission required"); !strings.Contains(prompt, "also grants write /etc") {
+		t.Fatalf("expected the write grant on the first screen however long the command is:\n%s", prompt)
+	}
+
+	changesID := domain.TurnItemID("itm_changes")
+	workspace := m.activeWorkspaceDir()
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{
+			ID: changesID, Type: domain.TurnItemFileChange, Status: domain.TurnItemStatusRunning,
+			FileChanges: []domain.FileChangeDetail{{Operation: "update", Path: workspace + "/a.go"}, {Operation: "update", Path: workspace + "/b.go"}},
+		}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_changes", ThreadID: "thr_1", Kind: domain.RequestKindFileChange, Status: domain.RuntimeRequestPending,
+			ToolItemID: &changesID, Prompt: "update " + workspace + "/a.go\nupdate " + workspace + "/b.go\nwrite /w",
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "update b.go"); got != 1 || !strings.Contains(prompt, "write /w") {
+		t.Fatalf("expected each changed file once next to the write grant, got %d:\n%s", got, prompt)
+	}
+
+	patchID := domain.TurnItemID("itm_patch")
+	patch := []codex.FileUpdateChange{
+		{Path: workspace + "/b.go", Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-before b\n+after b\n"},
+		{Path: workspace + "/a.go", Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-before a\n+after a\n"},
+	}
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{codexFileChangeItem(patchID, patch)}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_patch", ThreadID: "thr_1", Kind: domain.RequestKindFileChange, Status: domain.RuntimeRequestPending,
+			ToolItemID: &patchID, Prompt: codex.FormatFileChangeApprovalPrompt("/w", patch),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "b.go"); got != 1 || !strings.Contains(prompt, "after b") || !strings.Contains(prompt, "write /w") {
+		t.Fatalf("expected each file Codex changes once next to its diff and the write grant, got %d:\n%s", got, prompt)
+	}
+}
+
+func TestPermissionPromptShowsTheGrantsAndWhatTheyAreForOnTheFirstScreen(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	workspace := m.activeWorkspaceDir()
+	padded := "cat <<EOF\n" + strings.Repeat("padding line\n", 22) + "EOF"
+	manyFiles := make([]codex.FileUpdateChange, 20)
+	for i := range manyFiles {
+		manyFiles[i] = codex.FileUpdateChange{Path: fmt.Sprintf("%s/pkg/file%02d.go", workspace, i), Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-x\n+y\n"}
+	}
+	manyGrants := make([]string, 20)
+	grantLines := make([]string, len(manyGrants))
+	for i := range manyGrants {
+		manyGrants[i] = fmt.Sprintf("/grants/dir%02d", i)
+		grantLines[i] = "also grants write " + manyGrants[i]
+	}
+	itemID := domain.TurnItemID("itm_asked")
+	for _, tc := range []struct {
+		name    string
+		item    *domain.TurnItem
+		request domain.RuntimeRequest
+		first   []string
+		ordered []string
+	}{{
+		name: "subagent command",
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, Prompt: `Subagent "worker": ` + codex.FormatCommandApprovalPrompt(padded, workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}},
+		})},
+		first: []string{"also grants write /etc", "cat <<EOF"},
+	}, {
+		name: "long read grant",
+		item: &domain.TurnItem{ID: itemID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: padded},
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, ToolItemID: &itemID, Prompt: codex.FormatCommandApprovalPrompt(padded, workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Read: []string{"/" + strings.Repeat("very-long-directory/", 40)}, Write: []string{"/etc"}},
+		})},
+		first: []string{"also grants write /etc", "$ cat <<EOF"},
+	}, {
+		name:    "many changed files",
+		item:    new(codexFileChangeItem(itemID, manyFiles)),
+		request: domain.RuntimeRequest{Kind: domain.RequestKindFileChange, ToolItemID: &itemID, Prompt: codex.FormatFileChangeApprovalPrompt("/outside", manyFiles)},
+		first:   []string{"write /outside", "pkg/file00.go"},
+	}, {
+		name: "many grants",
+		item: &domain.TurnItem{ID: itemID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "make deploy"},
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, ToolItemID: &itemID, Prompt: codex.FormatCommandApprovalPrompt("make deploy", workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Write: manyGrants},
+		})},
+		first:   []string{grantLines[0], "↑↓ scroll"},
+		ordered: slices.Concat(grantLines, []string{"$ make deploy"}),
+	}} {
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.TurnItems = nil
+			if tc.item != nil {
+				p.TurnItems = []domain.TurnItem{*tc.item}
+			}
+			request := tc.request
+			request.ID, request.ThreadID, request.Status = domain.RuntimeRequestID("req_"+strings.ReplaceAll(tc.name, " ", "_")), "thr_1", domain.RuntimeRequestPending
+			p.RuntimeRequests = []domain.RuntimeRequest{request}
+		})
+		_, prompt, _ := strings.Cut(screen(m), "Permission required")
+		for _, want := range tc.first {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("%s: expected %q before any scrolling:\n%s", tc.name, want, prompt)
+			}
+		}
+		if len(tc.ordered) == 0 {
+			continue
+		}
+		var seen []string
+		for range 40 {
+			_, shown, _ := strings.Cut(screen(m), "Permission required")
+			for line := range strings.SplitSeq(shown, "\n") {
+				if !slices.Contains(seen, line) {
+					seen = append(seen, line)
+				}
+			}
+			m = sendKey(t, m, press(tea.KeyDown))
+		}
+		positions := make([]int, len(tc.ordered))
+		for i, want := range tc.ordered {
+			positions[i] = slices.IndexFunc(seen, func(line string) bool { return strings.Contains(line, want) })
+		}
+		if slices.Contains(positions, -1) || !slices.IsSorted(positions) {
+			t.Errorf("%s: expected %q in that order while scrolling down:\n%s", tc.name, tc.ordered, strings.Join(seen, "\n"))
+		}
+	}
+}
+
+func codexFileChangeItem(id domain.TurnItemID, changes []codex.FileUpdateChange) domain.TurnItem {
+	details := make([]domain.FileChangeDetail, len(changes))
+	for i, change := range changes {
+		details[i] = domain.FileChangeDetail{Operation: change.Kind.Type, Path: change.Path}
+	}
+	return domain.TurnItem{
+		ID: id, Type: domain.TurnItemFileChange, Status: domain.TurnItemStatusRunning, ToolName: "fileChange",
+		DiffStr: codex.FormatMultiFilePatch(changes), FileChanges: details,
+	}
+}
+
+func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		width, height int
+		fullscreen    bool
+	}{{44, 12, true}, {60, 14, true}, {120, 60, false}} {
+		t.Run(fmt.Sprintf("%dx%d fullscreen=%v", tc.width, tc.height, tc.fullscreen), func(t *testing.T) {
+			t.Parallel()
+			fb := newFakeBackend()
+			m := bootModel(t, fb, tc.width, tc.height)
+			defer m.Close()
+			commandID := domain.TurnItemID("itm_cmd")
+			m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+				p.TurnItems = []domain.TurnItem{{ID: commandID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "go test ./internal/parser"}}
+				p.RuntimeRequests = []domain.RuntimeRequest{{
+					ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, ToolItemID: &commandID,
+					Prompt: "Allow this command?",
+					Reason: strings.Repeat("The parser tests need network access to refresh golden fixtures.\n", 16) + "Zanzibar.",
+				}}
+			})
+			if tc.fullscreen {
+				m = sendKey(t, m, press('f', tea.ModCtrl))
+			}
+			view := screen(m)
+			if _, dock, _ := strings.Cut(view, "Permission required"); !strings.Contains(dock, "$ go test ./internal/parser") {
+				t.Fatalf("the approval dock must show the command before any scrolling:\n%s", view)
+			}
+			reasonSeen := false
+			for range 40 {
+				view := screen(m)
+				reasonSeen = reasonSeen || strings.Contains(view, "Zanzibar.")
+				if !strings.Contains(view, "Allow once") {
+					t.Fatalf("the decision buttons must stay on screen while scrolling:\n%s", view)
+				}
+				m = sendKey(t, m, press(tea.KeyDown))
+			}
+			if !reasonSeen {
+				t.Fatalf("the whole reason must be reachable by scrolling:\n%s", screen(m))
+			}
+		})
+	}
 }
 
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
@@ -1653,6 +1963,61 @@ func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if len(fb.requestResponses) != 1 || !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_required"}) {
 		t.Fatalf("expected esc to dismiss the unanswered question, got responses=%+v dismissed=%+v", fb.requestResponses, fb.dismissedRequests)
+	}
+}
+
+func TestSecretPromptMasksWhatIsTypedAndSendsItAsTheAnswer(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+	visible := false
+	askSecret := func(id domain.RuntimeRequestID, spec domain.SecretRequestSpec) {
+		t.Helper()
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID: id, ThreadID: "thr_1", Kind: domain.RequestKindSecret, Status: domain.RuntimeRequestPending,
+				Prompt: spec.Label, Reason: spec.Reason, SecretRequest: &spec,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+			}}
+		})
+		tick()
+	}
+
+	askSecret("req_token", domain.SecretRequestSpec{Label: "Deploy token", Reason: "Needed to publish the release"})
+	m = typeText(t, m, "tok-9f2c")
+	assertScreen(t, m, []string{"Deploy token", "Needed to publish the release"}, []string{"tok-9f2c", "Allow once"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 1 {
+		t.Fatalf("expected the secret to be sent once, got %+v", fb.requestResponses)
+	}
+	if got := fb.requestResponses[0]; got.RequestID != "req_token" || got.Decision != nil || !reflect.DeepEqual(got.Answers, domain.UserInputAnswers{"value": "tok-9f2c"}) {
+		t.Fatalf("unexpected secret response: %+v", got)
+	}
+
+	askSecret("req_login", domain.SecretRequestSpec{Label: "Registry login", Reason: "Push the image", Fields: []domain.SecretRequestField{
+		{Name: "user", Label: "Username", Secret: &visible},
+		{Name: "password", Label: "Password"},
+	}})
+	m = typeText(t, m, "builder")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "hunter2-pass")
+	assertScreen(t, m, []string{"Username", "Password", "builder"}, []string{"hunter2-pass"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 2 {
+		t.Fatalf("expected both fields to be sent together, got %+v", fb.requestResponses)
+	}
+	if got := fb.requestResponses[1]; got.RequestID != "req_login" || !reflect.DeepEqual(got.Answers, domain.UserInputAnswers{"user": "builder", "password": "hunter2-pass"}) {
+		t.Fatalf("unexpected multi-field response: %+v", got)
+	}
+
+	askSecret("req_skip", domain.SecretRequestSpec{Label: "Backup key", Reason: "Restore the archive"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Backup key"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.requestResponses) != 2 || !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_skip"}) {
+		t.Fatalf("expected an empty secret to stay open and esc to cancel it, got responses=%+v dismissed=%+v", fb.requestResponses, fb.dismissedRequests)
 	}
 }
 
@@ -1999,6 +2364,38 @@ func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
 	}
 }
 
+func TestSidebarAndSubagentsDialogHideRolledBackRuns(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	thread := fb.threads["thr_1"]
+	gone := domain.RunID("run_gone")
+	thread.Runs = append(thread.Runs, domain.Run{ID: gone, ThreadID: "thr_1", Ordinal: 99, Status: domain.RunStatusRolledBack})
+	thread.Plans = []domain.PlanArtifact{
+		{ID: "plan_kept", Kind: domain.PlanKindTodoList, Steps: []domain.PlanStep{{ID: "t1", Text: "Kept step", Status: "pending"}}},
+		{ID: "plan_gone", RunID: &gone, Kind: domain.PlanKindTodoList, Steps: []domain.PlanStep{{ID: "t2", Text: "Discarded step", Status: "pending"}}},
+	}
+	thread.Subagents = append(thread.Subagents, domain.Subagent{ID: "nod_gone", ThreadID: "thr_1", RunID: &gone, Title: "Discarded Agent", Status: domain.SubagentStatusRunning})
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	sidebar := sidebarScreen(m)
+	for _, want := range []string{"[ ] Kept step", "Verifier Agent"} {
+		if !strings.Contains(sidebar, want) {
+			t.Errorf("expected %q in the sidebar:\n%s", want, sidebar)
+		}
+	}
+	for _, unwanted := range []string{"Discarded step", "Discarded Agent"} {
+		if strings.Contains(sidebar, unwanted) {
+			t.Errorf("expected %q from the rolled-back run to be hidden:\n%s", unwanted, sidebar)
+		}
+	}
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "subagents")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Verifier Agent"}, []string{"Discarded Agent"})
+}
+
 func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -2063,6 +2460,39 @@ func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
 	}
 
 	assertScreen(t, m, []string{"Nightly sweep", "Release Verification"}, []string{"Elsewhere"})
+}
+
+func TestWorkflowPickerOnlyStartsTheActiveProjectsDefinitions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	fb.threads["thr_2"].Thread.ProjectID = "prj_2"
+	fb.workflows = nil
+	fb.workflowDefs = map[domain.ProjectID][]WorkflowDefinition{
+		"prj_1": {{Name: "check", Description: "Read-only lint", StepCount: 1}},
+		"prj_2": {{Name: "check", Description: "Regenerates workspace output", StepCount: 1}},
+	}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Read-only lint"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m, open := m.selectThread("thr_2")
+	m = runCmd(t, m, open)
+
+	m = typeText(t, m, "/workflows")
+	next, reload := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	assertScreen(t, m, nil, []string{"Read-only lint"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.startedWorkflows) != 0 {
+		t.Fatalf("started %q in prj_2 from a row loaded for prj_1", fb.startedWorkflows)
+	}
+
+	m = runCmd(t, m, reload)
+	assertScreen(t, m, []string{"Regenerates workspace output"}, nil)
 }
 
 func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
@@ -2315,6 +2745,39 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	m = leader(t, m, 'n')
 	if !m.IsDraftMode() {
 		t.Fatalf("expected ctrl+x n to open a new draft")
+	}
+}
+
+func TestLateThreadOpenLeavesTheNewerEditorAlone(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, draftCmd := m.startDraft("prj_1")
+	m = runCmd(t, m, draftCmd)
+	m = typeText(t, m, "first project initial prompt")
+	next, create := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m, draftCmd = m.startDraft("prj_2")
+	m = runCmd(t, m, draftCmd)
+	m = typeText(t, m, "second project initial prompt")
+	m = runCmd(t, m, create)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 0 || len(fb.createdInputs) != 2 || fb.createdInputs[1].ProjectID != "prj_2" {
+		t.Fatalf("the second draft was not submitted to prj_2, sent=%+v created=%+v", fb.sentMessages, fb.createdInputs)
+	}
+
+	m, open := m.selectThread("thr_1")
+	m = runCmd(t, m, open)
+	m = typeText(t, m, "/fork")
+	next, fork := m.Update(press(tea.KeyEnter))
+	m, open = next.(Model).selectThread("thr_2")
+	m = runCmd(t, m, open)
+	m = runCmd(t, m, fork)
+	if len(fb.forkInputs) != 1 || m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("a late fork moved the view from thr_2 to %q, forks=%+v", m.ActiveThreadID(), fb.forkInputs)
 	}
 }
 
@@ -4274,6 +4737,36 @@ func TestCtrlCStashesDraftAndDoubleCtrlCGuardsBusyBackgroundThreads(t *testing.T
 	}
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("expected tea.QuitMsg on second ctrl+c")
+	}
+}
+
+func TestRelativeAttachmentUsesTheSelectedThreadsWorkspaceBeforeItLoads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	root := t.TempDir()
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	for _, dir := range []string{first, second} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte(filepath.Base(dir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb.threads["thr_1"].Thread.WorktreePath = first
+	fb.threads["thr_2"].Thread.WorktreePath = second
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, load := m.selectThread("thr_2")
+	m = typeText(t, m, "/attach notes.txt")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = runCmd(t, m, load)
+	m = typeText(t, m, "look at notes")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{filepath.Join(second, "notes.txt")}) {
+		t.Fatalf("expected thr_2 to receive its own notes.txt, got %+v", fb.sentMessages)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -53,6 +54,7 @@ type Model struct {
 	ctx            context.Context
 	palette        ui.Palette
 	sub            *subState
+	revisions      *atomic.Uint64
 	defaultConfig  config.Config
 	initialProject domain.ProjectID
 
@@ -98,8 +100,9 @@ type Model struct {
 	providers       []provider.ProbeResult
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
+	activeRevision  uint64
 	workflows       []WorkflowOverview
-	workflowDefs    []WorkflowDefinition
+	workflowDefs    workflowDefinitions
 	git             gitState
 	modified        modifiedFiles
 	version         string
@@ -135,6 +138,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		ctx:               cfg.ctx,
 		palette:           palette,
 		sub:               &subState{},
+		revisions:         new(atomic.Uint64),
 		defaultConfig:     defCfg,
 		initialProject:    cfg.initialProject,
 		activeThreadID:    cfg.initialThread,
@@ -187,13 +191,13 @@ func (m Model) Init() tea.Cmd {
 		return nil
 	}
 	return tea.Batch(
-		m.loadSnapshotCmd(),
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
 		m.loadFavoritesCmd(),
 		m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 			ch, unsub, err := b.Subscribe(ctx)
-			return subscribedMsg{ch: ch, unsub: unsub, err: err}
+			snap, snapErr := b.LoadSnapshot(ctx)
+			return subscribedMsg{ch: ch, unsub: unsub, err: err, snapshot: snapshotLoadedMsg{snapshot: snap, err: snapErr}}
 		}),
 	)
 }
@@ -236,26 +240,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case snapshotLoadedMsg:
-		if msg.err != nil {
-			return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
-		}
-		m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
-		var cmds []tea.Cmd
-		if m.activeThreadID != "" {
-			m.markSeen(m.activeThreadID)
-			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
-		} else if !m.draftMode {
-			m.draftMode = true
-			m.resetDraftState()
-			m.recalculateLayout()
-		}
-		if pid := m.activeProjectID(); pid != "" {
-			cmds = append(cmds, m.loadWorkflowsCmd(pid))
-		}
-		if wd := m.activeWorkspaceDir(); wd != "" {
-			cmds = append(cmds, m.syncWorkspaceRoot(), m.loadGitStatusCmd(wd))
-		}
-		return m, tea.Batch(cmds...)
+		return m.applySnapshot(msg)
 
 	case providersLoadedMsg:
 		if msg.err != nil {
@@ -289,23 +274,31 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
 		}
-		return m.applyThreadProjection(msg.projection)
+		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadCreatedMsg:
 		if msg.err != nil {
 			m = m.recover(msg.lost)
 			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
+		if msg.origin != m.origin() {
+			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
+			return m, m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
+		}
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
-		return m.applyThreadProjection(msg.projection)
+		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadForkedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Fork failed: "+msg.err.Error())
 		}
 		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
+		if msg.origin != m.origin() {
+			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
+			return m, toastCmd
+		}
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
-		m, projCmd := m.applyThreadProjection(msg.projection)
+		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
 		}
@@ -314,6 +307,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case threadMergedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, "Merge back failed: "+msg.err.Error())
+		}
+		if msg.origin != m.origin() {
+			return m, m.setToast(toastSuccess, "Merged back into "+msg.parent.Thread.Title)
 		}
 		toastCmd := m.setToast(toastSuccess, "Merged back. Your next message here carries the fork's work")
 		m, openCmd := m.selectThread(msg.parent.Thread.ID)
@@ -328,13 +324,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.notice != "" {
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
-		if msg.projection.Thread.ID != "" {
+		switch id := msg.projection.Thread.ID; {
+		case id != "" && id == m.activeThreadID:
+			var projCmd tea.Cmd
+			m, projCmd = m.applyThreadProjection(msg.projection, msg.revision)
+			cmds = append(cmds, projCmd)
+		case id != "":
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
-			if msg.projection.Thread.ID == m.activeThreadID {
-				var projCmd tea.Cmd
-				m, projCmd = m.applyThreadProjection(msg.projection)
-				cmds = append(cmds, projCmd)
-			}
 		}
 		return m, tea.Batch(cmds...)
 
@@ -361,7 +357,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, "Failed to load workflow definitions: "+msg.err.Error())
 		}
 		if msg.projectID == m.activeProjectID() {
-			m.workflowDefs = msg.defs
+			m.workflowDefs = workflowDefinitions{project: msg.projectID, defs: msg.defs}
 		}
 		return m, nil
 
@@ -437,11 +433,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case subscribedMsg:
-		if msg.err != nil {
-			return m, m.setToast(toastError, "Event stream unavailable: "+msg.err.Error())
+		if msg.err == nil {
+			m.sub.set(msg.ch, msg.unsub)
 		}
-		m.sub.set(msg.ch, msg.unsub)
-		return m, waitForEventCmd(msg.ch)
+		next, snapCmd := m.applySnapshot(msg.snapshot)
+		if msg.err != nil {
+			return next, tea.Batch(snapCmd, next.setToast(toastError, "Event stream unavailable: "+msg.err.Error()))
+		}
+		return next, tea.Batch(snapCmd, waitForEventCmd(msg.ch))
 
 	case backendEventMsg:
 		if !msg.ok {
@@ -468,6 +467,29 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
+	}
+	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
+	var cmds []tea.Cmd
+	if m.activeThreadID != "" {
+		m.markSeen(m.activeThreadID)
+		cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+	} else if !m.draftMode {
+		m.draftMode = true
+		m.resetDraftState()
+		m.recalculateLayout()
+	}
+	if pid := m.activeProjectID(); pid != "" {
+		cmds = append(cmds, m.loadWorkflowsCmd(pid))
+	}
+	if wd := m.activeWorkspaceDir(); wd != "" {
+		cmds = append(cmds, m.syncWorkspaceRoot(), m.loadGitStatusCmd(wd))
+	}
+	return m, tea.Batch(cmds...)
+}
+
 func (m *Model) resetThreadViewState() {
 	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 	m.git, m.modified = gitState{}, modifiedFiles{}
@@ -477,8 +499,14 @@ func (m Model) stashAndSetComposer(text string) Model {
 	return m.withComposer(m.composer.StashDraft().SetValue(text))
 }
 
-func (m Model) applyThreadProjection(proj domain.ThreadProjection) (Model, tea.Cmd) {
+func (m Model) nextRevision() uint64 { return m.revisions.Add(1) }
+
+func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint64) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
+	if !threadChanged && revision < m.activeRevision {
+		return m, nil
+	}
+	m.activeRevision = revision
 	prevProjectID := m.activeProjectID()
 	pCopy := proj
 	var failedRevert tea.Cmd
@@ -523,7 +551,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.Projection != nil {
 			m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
 			if ev.Projection.Thread.ID == m.activeThreadID {
-				return m.applyThreadProjection(*ev.Projection)
+				return m.applyThreadProjection(*ev.Projection, m.nextRevision())
 			}
 			return m, nil
 		}
@@ -699,9 +727,10 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 				AttachmentPaths: draft.Files(),
 			}
 			m.editingQueuedRunID = ""
+			revision := m.nextRevision()
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 				proj, err := b.EditQueuedRun(ctx, input)
-				return threadMutatedMsg{projection: proj, notice: "Updated queued message", err: err, lost: restore{draft: draft}}
+				return threadMutatedMsg{projection: proj, revision: revision, notice: "Updated queued message", err: err, lost: restore{draft: draft}}
 			})
 		}
 		m.composer = m.composer.Record(draft)
@@ -740,7 +769,8 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.draftMode, m.activeThreadID = false, id
 	m.recalculateLayout()
 	m.markSeen(id)
-	return m, tea.Batch(m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+	scan := m.syncWorkspaceRoot()
+	return m, tea.Batch(scan, m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
 		return b.MarkThreadRead(ctx, id)
 	}))
 }
@@ -887,9 +917,24 @@ func (m Model) activeShell() *domain.ThreadShell {
 	return nil
 }
 
+func (m Model) activeThreadPlace() (domain.ProjectID, string) {
+	if m.activeProj != nil {
+		return m.activeProj.Thread.ProjectID, m.activeProj.Thread.WorktreePath
+	}
+	if m.activeThreadID == "" {
+		return "", ""
+	}
+	for _, shells := range [][]domain.ThreadShell{m.threads, m.archivedThreads} {
+		if i := slices.IndexFunc(shells, func(s domain.ThreadShell) bool { return s.ID == m.activeThreadID }); i >= 0 {
+			return shells[i].ProjectID, shells[i].WorktreePath
+		}
+	}
+	return "", ""
+}
+
 func (m Model) activeProjectID() domain.ProjectID {
-	if m.activeProj != nil && m.activeProj.Thread.ProjectID != "" {
-		return m.activeProj.Thread.ProjectID
+	if projectID, _ := m.activeThreadPlace(); projectID != "" {
+		return projectID
 	}
 	if m.draftMode && m.draft.ProjectID != "" {
 		return m.draft.ProjectID
@@ -912,8 +957,8 @@ func (m Model) findProject(id domain.ProjectID) *domain.Project {
 }
 
 func (m Model) activeWorkspaceDir() string {
-	if m.activeProj != nil && strings.TrimSpace(m.activeProj.Thread.WorktreePath) != "" {
-		return m.activeProj.Thread.WorktreePath
+	if _, worktree := m.activeThreadPlace(); strings.TrimSpace(worktree) != "" {
+		return worktree
 	}
 	if p := m.findProject(m.activeProjectID()); p != nil {
 		return p.WorkspaceRoot

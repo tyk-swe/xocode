@@ -202,36 +202,72 @@ func (p Permission) newSheet(width int) sheet {
 }
 
 func (p Permission) overflow(size Size) int {
-	headRows := len(p.head(size.Width).rows)
-	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
-	return max(len(p.body(p.newSheet(size.Width).inner()))-p.visibleRowsFor(size, headRows, tailRows), 0)
+	head := p.head(size.Width)
+	details := len(p.details(head.inner()))
+	return details - p.visibleRowsFor(size, len(head.rows), len(p.tail(p.newSheet(size.Width)).rows), details)
 }
 
-func (p Permission) visibleRowsFor(size Size, headRows, tailRows int) int {
-	available := max(size.Height-headRows-tailRows-1, 0)
-	if p.full {
-		return available
+func (p Permission) visibleRowsFor(size Size, headRows, tailRows, detailRows int) int {
+	available := size.Height - headRows - tailRows
+	if !p.full {
+		available = min(available, bodyRows)
 	}
-	return min(available, bodyRows)
+	if detailRows <= available {
+		return detailRows
+	}
+	return min(max(available-1, 1), detailRows)
 }
 
 func (p Permission) head(width int) sheet {
 	s := p.newSheet(width).add("")
 	sign, label, _ := strings.Cut(permissionRequired, " ")
-	s = s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
-	return s.text(p.promptText, p.palette.Text).text(p.reasonText, p.palette.Muted)
+	return s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
 }
 
 func unshownText(root, subject, text string) string {
-	shown := strings.Fields(subject)
-	missing := func(word string) bool {
-		return !slices.Contains(shown, strings.TrimSuffix(word, ":")) && !slices.Contains(shown, word)
-	}
-	repeated := func(line string) bool {
-		return line == "cwd "+strings.TrimSuffix(root, "/") || !slices.ContainsFunc(strings.Fields(line), missing)
-	}
 	lines := strings.Split(ui.RelativeText(root, text), "\n")
-	return strings.Join(slices.DeleteFunc(lines, repeated), "\n")
+	start, end := shownBlock(root, subject, lines)
+	unshown := slices.DeleteFunc(slices.Concat(lines[:start], lines[end:]), func(line string) bool {
+		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/")
+	})
+	return strings.Join(unshown, "\n")
+}
+
+func shownBlock(root, subject string, lines []string) (int, int) {
+	shown := strings.Split(strings.TrimSpace(ui.RelativeText(root, subject)), "\n")
+	repeats := func(shownLine, line string) bool {
+		return phrase(line) == phrase(shownLine) || phrase(line) == phrase(unmarked(shownLine))
+	}
+	for start := range len(lines) - len(shown) + 1 {
+		if slices.EqualFunc(shown, lines[start:start+len(shown)], repeats) {
+			return start, start + len(shown)
+		}
+	}
+	return 0, 0
+}
+
+const (
+	commandMarker = "$ "
+	editMarker    = "← "
+	readMarker    = "→ "
+	toolMarker    = "⚙ "
+)
+
+func unmarked(line string) string {
+	for _, marker := range []string{commandMarker, editMarker, readMarker, toolMarker} {
+		if rest, ok := strings.CutPrefix(line, marker); ok {
+			return rest
+		}
+	}
+	return line
+}
+
+func phrase(line string) string {
+	words := strings.Fields(line)
+	for i, word := range words {
+		words[i] = strings.TrimSuffix(word, ":")
+	}
+	return strings.Join(words, " ")
 }
 
 func computeSubject(item *domain.TurnItem, files []diffview.File, root string) string {
@@ -239,31 +275,58 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 		return ""
 	}
 	if item.Command != "" {
-		return "$ " + item.Command
+		return commandMarker + item.Command
 	}
-	verb := "Edit"
-	if path.Base(item.ToolName) == "Write" {
-		verb = "Write"
-	}
-	var lines []string
-	for _, file := range files {
-		lines = append(lines, "← "+verb+" "+ui.RelativePath(root, file.Path))
-	}
-	if len(lines) == 0 {
-		for _, change := range item.FileChanges {
-			lines = append(lines, "← "+change.Operation+" "+ui.RelativePath(root, change.Path))
-		}
-	}
+	lines := changeLines(*item, files, root)
 	switch {
 	case len(lines) > 0:
 		return strings.Join(lines, "\n")
 	case item.Type == domain.TurnItemFileRead && item.FileName != "":
-		return "→ Read " + ui.RelativePath(root, item.FileName)
+		return readMarker + "Read " + ui.RelativePath(root, item.FileName)
 	case item.ToolName != "":
-		return strings.TrimSpace("⚙ " + item.ToolName + " " + compactInput(item.Input))
+		return strings.TrimSpace(toolMarker + item.ToolName + " " + compactInput(item.Input))
 	default:
 		return ""
 	}
+}
+
+func changeLines(item domain.TurnItem, files []diffview.File, root string) []string {
+	if len(files) == 0 {
+		lines := make([]string, len(item.FileChanges))
+		for i, change := range item.FileChanges {
+			lines[i] = changeLine(change, root)
+		}
+		return lines
+	}
+	lines := make([]string, len(files))
+	for i, file := range files {
+		lines[i] = fileLine(item, file, root)
+	}
+	return lines
+}
+
+func fileLine(item domain.TurnItem, file diffview.File, root string) string {
+	if i := slices.IndexFunc(item.FileChanges, func(change domain.FileChangeDetail) bool {
+		return equalIgnoringLeadingSlash(change.Path, file.Path)
+	}); i >= 0 {
+		return changeLine(item.FileChanges[i], root)
+	}
+	if path.Base(item.ToolName) == "Write" {
+		return editMarker + "Write " + ui.RelativePath(root, file.Path)
+	}
+	return editMarker + "Edit " + ui.RelativePath(root, file.Path)
+}
+
+func changeLine(change domain.FileChangeDetail, root string) string {
+	operation := editMarker + ui.Sanitize(change.Operation) + " "
+	if change.OldPath == "" {
+		return operation + ui.RelativePath(root, change.Path)
+	}
+	return operation + ui.RelativePath(root, change.OldPath) + " -> " + ui.RelativePath(root, change.Path)
+}
+
+func equalIgnoringLeadingSlash(a, b string) bool {
+	return strings.TrimLeft(a, "/") == strings.TrimLeft(b, "/")
 }
 
 func (p Permission) tail(s sheet) sheet {
@@ -291,15 +354,12 @@ func (p Permission) tail(s sheet) sheet {
 func (p Permission) layout(size Size) sheet {
 	s := p.head(size.Width)
 	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
-	body := p.body(s.inner())
-	visible := p.visibleRowsFor(size, len(s.rows), tailRows)
-	if len(body) > 0 && visible > 0 {
-		offset := min(p.scroll, max(len(body)-visible, 0))
-		shown := body[offset:min(offset+visible, len(body))]
-		s = s.add("").add(shown...)
-		if hidden := len(body) - len(shown); hidden > 0 {
-			s = s.text(fmt.Sprintf("↑↓ scroll · %d more lines", hidden), p.palette.Muted)
-		}
+	details := p.details(s.inner())
+	visible := p.visibleRowsFor(size, len(s.rows), tailRows, len(details))
+	offset := min(p.scroll, len(details)-visible)
+	s = s.add(details[offset : offset+visible]...)
+	if hidden := len(details) - visible; hidden > 0 {
+		s = s.add(ui.Fg(p.palette.Muted).Render(fmt.Sprintf("↑↓ scroll · %d more lines", hidden)))
 	}
 	if p.full {
 		for len(s.rows) < size.Height-tailRows {
@@ -309,10 +369,7 @@ func (p Permission) layout(size Size) sheet {
 	return p.tail(s)
 }
 
-func (p Permission) body(width int) []string {
-	if p.subject == "" {
-		return nil
-	}
+func (p Permission) details(width int) []string {
 	if p.bodyCache != nil {
 		p.bodyCache.mu.Lock()
 		cachedWidth, cachedRows := p.bodyCache.width, p.bodyCache.rows
@@ -321,13 +378,29 @@ func (p Permission) body(width int) []string {
 			return cachedRows
 		}
 	}
-	rows := p.renderBody(width)
+	rows := p.renderDetails(width)
 	if p.bodyCache != nil {
 		p.bodyCache.mu.Lock()
 		p.bodyCache.width, p.bodyCache.rows = width, rows
 		p.bodyCache.mu.Unlock()
 	}
 	return rows
+}
+
+func (p Permission) renderDetails(width int) []string {
+	prompt := wrapped(p.promptText, width, ui.Fg(p.palette.Text))
+	reason := wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))
+	if p.subject == "" {
+		return slices.Concat(prompt, reason)
+	}
+	return slices.Concat(prompt, spacer(prompt), p.renderBody(width), spacer(reason), reason)
+}
+
+func spacer(rows []string) []string {
+	if len(rows) == 0 {
+		return nil
+	}
+	return []string{""}
 }
 
 func (p Permission) renderBody(width int) []string {
@@ -342,7 +415,7 @@ func (p Permission) renderBody(width int) []string {
 			}
 			return rows
 		}
-		if strings.HasPrefix(p.subject, "← ") {
+		if strings.HasPrefix(p.subject, editMarker) {
 			return wrapped(p.subject, width, muted)
 		}
 	}
