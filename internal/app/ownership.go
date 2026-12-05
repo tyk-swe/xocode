@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofrs/flock"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -19,11 +20,11 @@ var ErrHomeInUse = errors.New("another xocode process is using this home")
 const gateRetryDelay = time.Millisecond
 
 func databaseGate(dbPath string) *flock.Flock {
-	return flock.New(dbPath + ".gate")
+	return flock.New(dbPath + config.DBGateSuffix)
 }
 
 func lockDatabase(dbPath string) (*flock.Flock, error) {
-	lock := flock.New(dbPath + ".lock")
+	lock := flock.New(dbPath + config.DBLockSuffix)
 	held, err := lock.TryLock()
 	if err != nil {
 		return nil, fmt.Errorf("lock %s: %w", lock.Path(), err)

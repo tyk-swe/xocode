@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -26,7 +27,7 @@ type Store struct {
 }
 
 func New(homeDir string) (Store, error) {
-	root, err := filepath.Abs(filepath.Join(homeDir, "attachments"))
+	root, err := filepath.Abs(filepath.Join(homeDir, config.AttachmentsDirName))
 	if err != nil {
 		return Store{}, fmt.Errorf("resolve attachment directory: %w", err)
 	}

@@ -718,6 +718,9 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		}
 	}
 
+	if err := env.engine.WaitThreadSettled(ctx, tid); err != nil {
+		t.Fatalf("wait for rollback cleanup: %v", err)
+	}
 	refs, err := env.engine.checkpoints.ListRefs(ctx, env.repoDir, string(tid))
 	if err != nil {
 		t.Fatalf("ListRefs after conversation-only rollback: %v", err)

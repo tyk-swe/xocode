@@ -346,6 +346,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleCheckpointCapture(ctx, eff)
 	case domain.EffectProviderThreadRollback:
 		return w.handleProviderThreadRollback(ctx, eff)
+	case domain.EffectCheckpointRollbackFinish:
+		return w.handleCheckpointRollbackFinish(ctx, eff)
 	case domain.EffectDelegatedTasksStop:
 		return w.handleDelegatedTasksStop(ctx, eff)
 	case domain.EffectDelegatedTasksTighten:
@@ -919,10 +921,11 @@ func (w *EffectWorker) handleCheckpointCapture(ctx context.Context, eff domain.O
 			parentRef = ref
 		}
 		captured, err = w.engine.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
-			RepoDir:   cwd,
-			ThreadID:  string(proj.Thread.ID),
-			Ordinal:   ordinal,
-			ParentRef: parentRef,
+			RepoDir:      cwd,
+			ThreadID:     string(proj.Thread.ID),
+			Ordinal:      ordinal,
+			ParentRef:    parentRef,
+			SkipIfExists: true,
 		})
 	}
 	if err != nil {
@@ -1044,10 +1047,11 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	if proj.Thread.RollbackRequestID != nil {
 		reqID = *proj.Thread.RollbackRequestID
 	}
+	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
 	failRollback := func(msg string) error {
 		_, err := w.engine.Dispatch(ctx, domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID)),
+				CommandID: failID,
 				ThreadID:  eff.ThreadID,
 				Type:      domain.CmdCheckpointRollbackFail,
 			},
@@ -1111,77 +1115,121 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 
 	// Coordinate provider conversation rollback BEFORE touching workspace files.
 	pt := activeProviderThread(&proj, proj.Thread.ProviderInstanceID)
-	resetConversation := pt == nil ||
+	if pt == nil ||
 		(targetOrd == 0 && proj.Thread.ForkedFrom != nil) ||
-		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID)
-	if !resetConversation {
-		providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
-		defer cancelProvider()
-		var existingNative string
-		if pt.NativeThreadRef != nil {
-			existingNative = pt.NativeThreadRef.NativeID
-		}
-		handle, isNewSession, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
-			ThreadID:            proj.Thread.ID,
-			ModelSelection:      proj.Thread.ModelSelection,
-			InitialNativeThread: existingNative,
-			RuntimePolicy: provider.RuntimePolicy{
-				RuntimeMode:     proj.Thread.RuntimeMode,
-				InteractionMode: proj.Thread.InteractionMode,
-				Cwd:             cwd,
-			},
-		})
-		if err != nil {
-			return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
-		}
-		if isNewSession {
-			_ = w.engine.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession())
-		}
-		if _, err := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
-			ProviderThread: *pt,
-			Target: provider.RollbackTarget{
-				Type:          targetType,
-				CheckpointID:  targetCP.ID,
-				AppRunOrdinal: targetOrd,
-				ProviderTurn:  targetPTurn,
-			},
-			ProviderThreadTurns: heldTurns(&proj, pt.ID),
-			Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
-		}); err != nil {
-			return failRollback(fmt.Sprintf("provider conversation rollback failed: %v", err))
-		}
+		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID) {
+		return w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil)
 	}
-
-	if w.engine.checkpoints != nil && targetCP.Ref != "" {
-		if eff.Request.RestoreFiles {
-			if err := w.engine.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
-				return failRollback(fmt.Sprintf("workspace restore failed after provider rollback: %v", err))
-			}
-		}
-		_, _ = w.engine.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+	providerCtx, cancelProvider := context.WithTimeout(ctx, w.engine.setupTimeout)
+	defer cancelProvider()
+	var existingNative string
+	if pt.NativeThreadRef != nil {
+		existingNative = pt.NativeThreadRef.NativeID
 	}
-
-	scopeID := targetCP.ScopeID
-	if eff.Request.ScopeID != nil && *eff.Request.ScopeID != "" {
-		scopeID = *eff.Request.ScopeID
-	}
-	var restoredRef domain.CheckpointRef
-	if eff.Request.RestoreFiles {
-		restoredRef = targetCP.Ref
-	}
-	_, err = w.engine.Dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackCompleteCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.CommandID(fmt.Sprintf("cmd_rb_done_%s", eff.ID)),
-			ThreadID:  eff.ThreadID,
-			Type:      domain.CmdCheckpointRollbackComplete,
+	handle, isNewSession, err := w.engine.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		ThreadID:            proj.Thread.ID,
+		ModelSelection:      proj.Thread.ModelSelection,
+		InitialNativeThread: existingNative,
+		RuntimePolicy: provider.RuntimePolicy{
+			RuntimeMode:     proj.Thread.RuntimeMode,
+			InteractionMode: proj.Thread.InteractionMode,
+			Cwd:             cwd,
 		},
-		RequestID:         reqID,
-		ScopeID:           scopeID,
-		CheckpointID:      targetCP.ID,
-		RestoredRef:       restoredRef,
-		ResetConversation: resetConversation,
+	})
+	if err != nil {
+		return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
+	}
+	if isNewSession {
+		_ = w.engine.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession())
+	}
+	if _, rewindErr := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
+		ProviderThread: *pt,
+		Target: provider.RollbackTarget{
+			Type:          targetType,
+			CheckpointID:  targetCP.ID,
+			AppRunOrdinal: targetOrd,
+			ProviderTurn:  targetPTurn,
+		},
+		ProviderThreadTurns: heldTurns(&proj, pt.ID),
+		Tools:               w.engine.sessions.ToolsFor(handle, proj.Thread),
+	}); rewindErr != nil {
+		_, err := w.engine.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+			return w.engine.abandonRollback(change, fmt.Sprintf("provider conversation rollback failed: %v", rewindErr))
+		})
+		return err
+	}
+	return w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, &pt.ID)
+}
+
+func (w *EffectWorker) queueRollbackFinish(ctx context.Context, eff domain.OutboxEffect, requestID domain.CommandID, checkpointID domain.CheckpointID, rewound *domain.ProviderThreadID) error {
+	_, err := w.engine.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
+		change.addEffect(requestID, domain.OutboxEffectRequest{
+			Type:             domain.EffectCheckpointRollbackFinish,
+			CheckpointID:     &checkpointID,
+			ScopeID:          eff.Request.ScopeID,
+			RestoreFiles:     eff.Request.RestoreFiles,
+			ProviderThreadID: rewound,
+		})
+		return nil
 	})
 	return err
+}
+
+func (w *EffectWorker) handleCheckpointRollbackFinish(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil || eff.Request.CheckpointID == nil {
+		return err
+	}
+	targetCP := findCheckpoint(&proj, *eff.Request.CheckpointID)
+	if targetCP == nil {
+		return fmt.Errorf("checkpoint %s not found", *eff.Request.CheckpointID)
+	}
+	cwd, err := w.resolveThreadCwd(ctx, proj)
+	if err != nil {
+		return err
+	}
+	snapshot := w.engine.checkpoints != nil && targetCP.Ref != ""
+	completeID := domain.CommandID(fmt.Sprintf("cmd_rb_done_%s", eff.ID))
+	_, completed, err := w.engine.store.Receipts().GetByCommandID(ctx, completeID)
+	if err != nil {
+		return err
+	}
+	if !completed {
+		if proj.Thread.RollbackRequestID == nil {
+			return nil
+		}
+		if snapshot && eff.Request.RestoreFiles {
+			if err := w.engine.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
+				return fmt.Errorf("workspace restore failed after provider rollback: %w", err)
+			}
+		}
+		scopeID := targetCP.ScopeID
+		if eff.Request.ScopeID != nil && *eff.Request.ScopeID != "" {
+			scopeID = *eff.Request.ScopeID
+		}
+		var restoredRef domain.CheckpointRef
+		if eff.Request.RestoreFiles {
+			restoredRef = targetCP.Ref
+		}
+		if _, err := w.engine.Dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackCompleteCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: completeID,
+				ThreadID:  eff.ThreadID,
+				Type:      domain.CmdCheckpointRollbackComplete,
+			},
+			RequestID:               *proj.Thread.RollbackRequestID,
+			ScopeID:                 scopeID,
+			CheckpointID:            targetCP.ID,
+			RestoredRef:             restoredRef,
+			RewoundProviderThreadID: eff.Request.ProviderThreadID,
+		}); err != nil {
+			return err
+		}
+	}
+	if snapshot {
+		_, _ = w.engine.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+	}
+	return nil
 }
 
 func (w *EffectWorker) settleCancelledStart(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) {

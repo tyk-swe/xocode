@@ -188,7 +188,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a := &App{
 		cfg:               cfg,
 		store:             st,
-		checkpoints:       checkpoint.NewStore(),
+		checkpoints:       checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
 	}

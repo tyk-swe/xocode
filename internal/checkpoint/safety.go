@@ -24,7 +24,7 @@ type ThreadWorkspace struct {
 	ThreadID              string
 	WorkspaceDir          string
 	WorktreePath          string
-	ExtraDirs             []string
+	RepoRoot              string
 	Deleted               bool
 	Active                bool
 	Completed             bool
@@ -84,8 +84,6 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		}
 	}
 
-	restoredDirs := append([]string{targetDir}, canonicalizePaths(req.Target.ExtraDirs)...)
-
 	byID := make(map[string]ThreadWorkspace, len(req.OtherThreads)+1)
 	byID[req.Target.ThreadID] = req.Target
 	for _, other := range req.OtherThreads {
@@ -97,7 +95,7 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		if (req.Target.ThreadID != "" && other.ThreadID == req.Target.ThreadID) || other.Deleted {
 			continue
 		}
-		otherPaths := canonicalizePaths(append([]string{other.WorktreePath, other.WorkspaceDir}, other.ExtraDirs...))
+		otherPaths := canonicalizePaths([]string{other.WorktreePath, other.WorkspaceDir})
 		if len(otherPaths) == 0 {
 			continue
 		}
@@ -107,7 +105,7 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		if other.Completed && !other.Active && isDescendantSubagent(req.Target.ThreadID, other, byID) && sameWorkspace(targetDir, targetWorktree, other) {
 			continue
 		}
-		if anyPathOverlaps(restoredDirs, otherPaths) {
+		if anyPathOverlaps([]string{targetDir}, otherPaths) || sameRepoRoot(req.Target.RepoRoot, other.RepoRoot) {
 			conflictSet[other.ThreadID] = struct{}{}
 		}
 	}
@@ -189,6 +187,12 @@ func sameWorkspace(canonicalTargetDir, canonicalTargetWorktree string, other Thr
 	}
 	otherCanon, err := CanonicalizePath(other.WorkspaceDir)
 	return err == nil && canonicalTargetDir == otherCanon
+}
+
+func sameRepoRoot(targetRaw, otherRaw string) bool {
+	target, targetErr := CanonicalizePath(targetRaw)
+	other, otherErr := CanonicalizePath(otherRaw)
+	return targetErr == nil && otherErr == nil && target == other
 }
 
 func sameWorktreePath(canonicalTargetWorktree, otherWorktreeRaw string) bool {

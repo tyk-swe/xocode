@@ -32,8 +32,8 @@ type Store struct {
 }
 
 func New(homeDir string) (*Store, error) {
-	secretsDir := filepath.Join(homeDir, "secrets")
-	tempDir := filepath.Join(homeDir, "run", "secrets")
+	secretsDir := filepath.Join(homeDir, config.SecretsDirName)
+	tempDir := filepath.Join(homeDir, config.RunDirName, config.SecretsDirName)
 	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
 		return nil, fmt.Errorf("secrets store: create %s: %w", secretsDir, err)
 	}

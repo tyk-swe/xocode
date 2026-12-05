@@ -21,6 +21,12 @@ const (
 	DefaultDBFileName = "state.db"
 	WorkflowsDirName  = "workflows"
 
+	SecretsDirName     = "secrets"
+	RunDirName         = "run"
+	AttachmentsDirName = "attachments"
+	DBGateSuffix       = ".gate"
+	DBLockSuffix       = ".lock"
+
 	FollowUpBehaviorSteer = "steer"
 	FollowUpBehaviorQueue = "queue"
 )
@@ -420,6 +426,17 @@ func (c Config) EffectiveDBPath() string {
 		return c.DBPath
 	}
 	return filepath.Join(c.HomeDir, DefaultDBFileName)
+}
+
+func (c Config) PrivatePaths() []string {
+	db := c.EffectiveDBPath()
+	return []string{
+		c.HomeDir,
+		filepath.Join(c.HomeDir, SecretsDirName),
+		filepath.Join(c.HomeDir, RunDirName),
+		filepath.Join(c.HomeDir, AttachmentsDirName),
+		db, db + "-wal", db + "-shm", db + DBGateSuffix, db + DBLockSuffix,
+	}
 }
 
 func (c Config) DefaultModelSelection() domain.ModelSelection {

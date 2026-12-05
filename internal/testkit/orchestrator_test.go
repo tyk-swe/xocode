@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -556,6 +557,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	if h.FileExists("extra.txt") {
 		t.Fatalf("expected extra.txt removed on rollback to checkpoint 1")
 	}
+	waitForSettledEffects(t, h, tid)
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
 	if err != nil {
 		t.Fatalf("ListRefs after rollback: %v", err)
@@ -1796,7 +1798,47 @@ func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T
 	}); err != nil {
 		t.Fatalf("RollbackToCheckpoint: %v", err)
 	}
-	h.WaitFor(tid, "rollback request settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	settled := h.WaitFor(tid, "rollback request settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	for _, cp := range settled.Checkpoints {
+		if cp.Status != domain.CheckpointStatusReady {
+			continue
+		}
+		if exists, err := h.Checkpoints.HasRef(context.Background(), h.RepoDir, string(cp.Ref)); err != nil || !exists {
+			t.Fatalf("checkpoint %d is still offered after the unfinished rollback, but its snapshot is gone (err=%v)", cp.OrdinalWithinScope, err)
+		}
+	}
+}
+
+func TestScenario8_ARecoveredCheckpointCaptureKeepsTheSnapshotItRecorded(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	tid := h.CreateThread("Replayed capture").Thread.ID
+	h.WriteFile("app.txt", "end of the turn\n")
+	run := h.WaitForRun(tid, *h.Send(tid, "change the file").RunID)
+	if run.CheckpointID == nil {
+		t.Fatalf("run finished without a checkpoint: %+v", run)
+	}
+	waitForSettledEffects(t, h, tid)
+	if _, err := h.Store.DB().ExecContext(ctx,
+		`UPDATE outbox_effects SET status = 'running', lease_owner = 'crashed-worker', completed_at = NULL
+		WHERE thread_id = ? AND effect_type = ?`,
+		string(tid), string(domain.EffectCheckpointCapture),
+	); err != nil {
+		t.Fatalf("leave the capture running as a crash would: %v", err)
+	}
+	h.WriteFile("app.txt", "edited while xocode was down\n")
+	h.Restart()
+	waitForSettledEffects(t, h, tid)
+
+	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	cp := findCheckpointByID(proj, *run.CheckpointID)
+	if cp == nil {
+		t.Fatalf("checkpoint %s is gone after the restart", *run.CheckpointID)
+	}
+	if got, err := h.Checkpoints.ResolveRef(ctx, h.RepoDir, string(cp.Ref)); err != nil || got != cp.CommitSHA {
+		t.Fatalf("checkpoint ref points at %s (err=%v), want the recorded snapshot %s", got, err, cp.CommitSHA)
+	}
 }
 
 func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T) {
@@ -3120,9 +3162,16 @@ func TestScenario5_RollbackBeyondTheProviderConversationRebuildsIt(t *testing.T)
 	unused := h.CreateThread("Rolled back before the new provider ran").Thread.ID
 	kept = run(unused, "early question")
 	run(unused, "late question")
+	reverted := h.Mock.StartCalls()[len(h.Mock.StartCalls())-1]
 	switchTo(h, unused, other)
 	rollbackTo(h, unused, kept)
 	rebuilt(unused, provider.StartTurnInput{}, "early question", "late question")
+	switchTo(h, unused, h.Mock)
+	run(unused, "back on the first provider")
+	back := h.Mock.StartCalls()[len(h.Mock.StartCalls())-1]
+	if nativeID(back) == nativeID(reverted) {
+		t.Fatalf("switching back resumed conversation %s, which still holds the rolled back run", nativeID(back))
+	}
 	deleteThreadAndSettle(t, h, unused)
 
 	returned := h.CreateThread("Switched away and back before rolling back").Thread.ID
@@ -3178,6 +3227,206 @@ func TestScenario5_RollbackWithoutTheTargetTurnLeavesTheWorkspaceAlone(t *testin
 		t.Fatalf("failure=%+v provider calls=%d file kept=%v, want a failure that changes nothing",
 			settled.Thread.RollbackFailure, len(h.Mock.RollbackCalls()), h.FileExists("notes.txt"))
 	}
+}
+
+func TestScenario5_RollbackRefusesToRestoreFilesOfASiblingProject(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	threadIn := func(dir string) domain.ThreadID {
+		t.Helper()
+		h.WriteFile(filepath.Join(dir, "README.md"), "# "+dir+"\n")
+		project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, dir)})
+		if err != nil {
+			t.Fatalf("AddProject(%s): %v", dir, err)
+		}
+		return h.CreateThread(dir, func(in *orchestrator.CreateThreadInput) { in.ProjectID = project.ID }).Thread.ID
+	}
+	target := threadIn("first")
+	threadIn("second")
+	done := completeRun(h, target, "change the first project")
+	h.WriteFile("second/draft.txt", "unsaved sibling work\n")
+	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
+
+	_, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
+		CheckpointID: checkpointAfter(proj, done),
+		RestoreFiles: true,
+	})
+	if !errors.Is(err, checkpoint.ErrSharedWorkspace) {
+		t.Fatalf("restoring files a sibling project shares returned %v, want ErrSharedWorkspace", err)
+	}
+	if !h.FileExists("second/draft.txt") {
+		t.Fatal("rollback removed the sibling project's draft")
+	}
+}
+
+func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	h.WriteFile("app/README.md", "# app\n")
+	project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, "app")})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	inProject := func(in *orchestrator.CreateThreadInput) { in.ProjectID = project.ID }
+	target := h.CreateThread("Main checkout", inProject).Thread.ID
+	isolated := h.CreateThread("Own worktree", inProject, func(in *orchestrator.CreateThreadInput) { in.CreateWorktree = true }).Thread
+	mainRoot, _ := checkpoint.CanonicalizePath(h.RepoDir)
+	if root, err := checkpoint.RepoRoot(ctx, filepath.Dir(isolated.WorktreePath)); err != nil || root != mainRoot {
+		t.Fatalf("worktree %s is not inside the main checkout %s (root=%q err=%v)", isolated.WorktreePath, h.RepoDir, root, err)
+	}
+	draft := filepath.Join(isolated.WorktreePath, "draft.txt")
+	if err := os.WriteFile(draft, []byte("work in the other worktree\n"), 0o644); err != nil {
+		t.Fatalf("write draft: %v", err)
+	}
+	done := completeRun(h, target, "change the app")
+	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
+
+	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
+		CheckpointID: checkpointAfter(proj, done),
+		RestoreFiles: true,
+	}); err != nil {
+		t.Fatalf("restoring files next to a separate worktree returned %v, want it allowed", err)
+	}
+	settled := h.WaitFor(target, "rollback settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure != nil {
+		t.Fatalf("rollback failed: %+v", settled.Thread.RollbackFailure)
+	}
+	if _, err := os.Stat(draft); err != nil {
+		t.Fatalf("rollback touched the other worktree: %v", err)
+	}
+}
+
+func TestScenario5_AnUnfinishedRollbackDoesNotContinueTheRewoundConversation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		stage string
+	}{
+		{"the files cannot be restored", "restore"},
+		{"the provider reports an error after it may have rewound", "provider"},
+		{"xocode stops during the provider rollback", "crash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rewind := make(chan func(context.Context) error, 1)
+			gated := mock.New(mock.WithInstanceID("gated"), mock.WithRollbackHook(func(ctx context.Context) error {
+				return (<-rewind)(ctx)
+			}))
+			h := NewScenarioHarness(t, WithAdapters(gated))
+			tid := h.CreateThread("Unfinished rollback", onInstance(gated)).Thread.ID
+			first := completeRun(h, tid, "first question")
+			completeRun(h, tid, "second question")
+			rewound := gated.StartCalls()[1]
+			proj := h.WaitFor(tid, "checkpoint of the first run", func(p domain.ThreadProjection) bool { return checkpointAfter(p, first) != "" })
+			target := *findCheckpointByID(proj, checkpointAfter(proj, first))
+
+			stopped := make(chan struct{})
+			rewind <- func(ctx context.Context) error {
+				switch tc.stage {
+				case "crash":
+					close(stopped)
+					<-ctx.Done()
+					return ctx.Err()
+				case "provider":
+					return context.DeadlineExceeded
+				}
+				return exec.Command("git", "-C", h.RepoDir, "update-ref", "-d", string(target.Ref)).Run()
+			}
+			if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+				CheckpointID: target.ID,
+				RestoreFiles: true,
+			}, orchestrator.WithForceRollback(true)); err != nil {
+				t.Fatalf("RollbackToCheckpoint: %v", err)
+			}
+			if tc.stage == "crash" {
+				select {
+				case <-stopped:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the provider rollback never started")
+				}
+				h.Restart(gated)
+			}
+			settled := h.WaitFor(tid, "rollback settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+			if settled.Thread.RollbackFailure == nil {
+				t.Fatal("the unfinished rollback was reported as done")
+			}
+
+			completeRun(h, tid, "after the rollback")
+			next := gated.StartCalls()[len(gated.StartCalls())-1]
+			if nativeID(next) == nativeID(rewound) || !strings.Contains(contextOf(next), "second question") {
+				t.Fatalf("next turn continued conversation %s with context %q, want a new conversation that carries the kept history",
+					nativeID(next), contextOf(next))
+			}
+		})
+	}
+}
+
+func TestScenario5_ARollbackStoppedWhileRestoringFilesFinishesAfterARestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stands in for git with a POSIX shell script")
+	}
+	h := NewScenarioHarness(t)
+	tid := h.CreateThread("Rollback stopped mid-restore").Thread.ID
+	first := completeRun(h, tid, "first change")
+	h.WriteFile("app.txt", "second turn\n")
+	second := completeRun(h, tid, "second change")
+	proj := h.WaitFor(tid, "checkpoint of the first run", func(p domain.ThreadProjection) bool { return checkpointAfter(p, first) != "" })
+	target := checkpointAfter(proj, first)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("find git: %v", err)
+	}
+	bin := t.TempDir()
+	restoring := filepath.Join(bin, "restoring")
+	shim := "#!/bin/sh\nfor arg in \"$@\"; do\n" +
+		"\tif [ \"$arg\" = restore ] && [ ! -e \"$XOCODE_TEST_RESTORING\" ]; then : > \"$XOCODE_TEST_RESTORING\"; exec sleep 30; fi\n" +
+		"done\nexec \"$XOCODE_TEST_GIT\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0o755); err != nil {
+		t.Fatalf("write git stand-in: %v", err)
+	}
+	t.Setenv("XOCODE_TEST_GIT", realGit)
+	t.Setenv("XOCODE_TEST_RESTORING", restoring)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+		CheckpointID: target,
+		RestoreFiles: true,
+	}); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(restoring); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("rollback never started restoring files")
+		}
+	}
+	h.Restart()
+
+	settled := h.WaitFor(tid, "rollback settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure != nil || runByID(settled, second).Status != domain.RunStatusRolledBack {
+		t.Fatalf("rollback after restart: failure=%+v second run=%s, want it finished", settled.Thread.RollbackFailure, runByID(settled, second).Status)
+	}
+	if got := h.ReadFile("app.txt"); got != "version 0\n" {
+		t.Fatalf("app.txt = %q after the rollback finished, want the first checkpoint's content", got)
+	}
+}
+
+func findCheckpointByID(proj domain.ThreadProjection, id domain.CheckpointID) *domain.Checkpoint {
+	for _, cp := range proj.Checkpoints {
+		if cp.ID == id {
+			return &cp
+		}
+	}
+	return nil
 }
 
 func switchTo(h *ScenarioHarness, threadID domain.ThreadID, adapter *mock.Adapter) {

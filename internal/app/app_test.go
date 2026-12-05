@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -1177,6 +1178,114 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 		if _, names := queuedPrompt(); !slices.Equal(names, []string{"second.txt", "third.txt"}) {
 			t.Fatalf("after %q the queued prompt has %v", edit.text, names)
 		}
+	}
+}
+
+func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		layout func(repoDir, outside string) config.Config
+	}{
+		{"the home is a folder in the workspace", func(repoDir, _ string) config.Config {
+			return config.DefaultConfig(filepath.Join(repoDir, ".xocode"))
+		}},
+		{"the home is the workspace root", func(repoDir, _ string) config.Config {
+			return config.DefaultConfig(repoDir)
+		}},
+		{"only the database is in the workspace", func(repoDir, outside string) config.Config {
+			cfg := config.DefaultConfig(outside)
+			cfg.DBPath = filepath.Join(repoDir, "xocode.db")
+			return cfg
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			repoDir := filepath.Join(t.TempDir(), "dotfiles")
+			initTestGitRepo(t, repoDir)
+			cfg := tc.layout(repoDir, t.TempDir())
+			a, err := app.Open(ctx,
+				app.WithConfig(cfg),
+				app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+				app.WithWorkerPollInterval(10*time.Millisecond),
+			)
+			if err != nil {
+				t.Fatalf("app.Open: %v", err)
+			}
+			defer func() { _ = a.Close(context.Background()) }()
+			vault, err := secrets.New(cfg.HomeDir)
+			if err != nil {
+				t.Fatalf("secrets.New: %v", err)
+			}
+			if _, err := vault.Put("captured-api-key"); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			project, _, err := a.EnsureProject(ctx, repoDir)
+			if err != nil {
+				t.Fatalf("EnsureProject: %v", err)
+			}
+			engine := a.Engine()
+			thread, err := engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+				ProjectID:       project.ID,
+				ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
+				RuntimeMode:     domain.RuntimeModeApprovalRequired,
+				InteractionMode: domain.InteractionModeDefault,
+			})
+			if err != nil {
+				t.Fatalf("CreateThread: %v", err)
+			}
+			tid := thread.Thread.ID
+			sent, err := engine.SendMessage(ctx, domain.MessageDispatchCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+				Text:        "hello",
+			})
+			if err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+			if _, err := engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
+				t.Fatalf("WaitForRun: %v", err)
+			}
+			proj, _, err := engine.GetThreadProjection(ctx, tid)
+			if err != nil {
+				t.Fatalf("GetThreadProjection: %v", err)
+			}
+			database := filepath.Base(cfg.EffectiveDBPath())
+			var baseline domain.Checkpoint
+			for _, cp := range proj.Checkpoints {
+				if cp.OrdinalWithinScope == 0 {
+					baseline = cp
+				}
+				if err := exec.Command("git", "-C", repoDir, "grep", "-q", "-F", "captured-api-key", string(cp.Ref)).Run(); err == nil {
+					t.Fatalf("checkpoint %d copied a saved secret into Git", cp.OrdinalWithinScope)
+				}
+				for _, path := range strings.Fields(runGit(t, repoDir, "ls-tree", "-r", "--name-only", string(cp.Ref))) {
+					if strings.HasPrefix(filepath.Base(path), database) {
+						t.Fatalf("checkpoint %d copied xocode's database file %s into Git", cp.OrdinalWithinScope, path)
+					}
+				}
+			}
+
+			later, err := vault.Put("saved-after-the-snapshot")
+			if err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			if _, err := engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+				CheckpointID: baseline.ID,
+				RestoreFiles: true,
+			}, orchestrator.WithForceRollback(true)); err != nil {
+				t.Fatalf("RollbackToCheckpoint: %v", err)
+			}
+			settled, err := engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+			if err != nil || settled.Thread.RollbackFailure != nil {
+				t.Fatalf("rollback: failure=%+v err=%v", settled.Thread.RollbackFailure, err)
+			}
+			if value, ok, err := vault.Get(later); err != nil || !ok || value != "saved-after-the-snapshot" {
+				t.Fatalf("rollback removed a secret xocode saved: value=%q ok=%v err=%v", value, ok, err)
+			}
+		})
 	}
 }
 
