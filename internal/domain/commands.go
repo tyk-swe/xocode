@@ -201,18 +201,19 @@ type ProviderSwitchCommand struct {
 
 type MessageDispatchCommand struct {
 	BaseCommand
-	MessageID      MessageID        `json:"messageId"`
-	Text           string           `json:"text"`
-	Attachments    []ChatAttachment `json:"attachments,omitempty"`
-	ModelSelection *ModelSelection  `json:"modelSelection,omitempty"`
-	DispatchMode   DispatchMode     `json:"dispatchMode"`
-	DeliveryIntent string           `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
-	ExplicitQueue  bool             `json:"explicitQueue,omitempty"`
-	FreshContext   bool             `json:"freshContext,omitempty"`
-	OutputSchema   map[string]any   `json:"outputSchema,omitempty"`
-	CreatedBy      Actor            `json:"createdBy"`
-	CreationSource CreationSource   `json:"creationSource"`
-	SenderThreadID *ThreadID        `json:"senderThreadId,omitempty"`
+	MessageID         MessageID          `json:"messageId"`
+	Text              string             `json:"text"`
+	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
+	ModelSelection    *ModelSelection    `json:"modelSelection,omitempty"`
+	DispatchMode      DispatchMode       `json:"dispatchMode"`
+	DeliveryIntent    string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
+	ExplicitQueue     bool               `json:"explicitQueue,omitempty"`
+	FreshContext      bool               `json:"freshContext,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	CreatedBy         Actor              `json:"createdBy"`
+	CreationSource    CreationSource     `json:"creationSource"`
+	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
+	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
 }
 
 type RunInterruptCommand struct {

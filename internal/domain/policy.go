@@ -65,6 +65,11 @@ func TightensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, to
 		(fromInteraction != InteractionModePlan && toInteraction == InteractionModePlan)
 }
 
+type PermissionCeiling struct {
+	RuntimeMode     RuntimeMode     `json:"runtimeMode"`
+	InteractionMode InteractionMode `json:"interactionMode"`
+}
+
 type InteractionMode string
 
 const (

@@ -1444,6 +1444,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 	if err := queueableThread(proj); err != nil {
 		return SendMessageResult{}, err
 	}
+	if err := withinPermissionCeiling(proj.Thread, cmd.PermissionCeiling); err != nil {
+		return SendMessageResult{}, err
+	}
 
 	modelSel := proj.Thread.ModelSelection
 	if cmd.ModelSelection != nil {
@@ -1488,6 +1491,7 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		explicitQueue: cmd.ExplicitQueue,
 		freshContext:  cmd.FreshContext,
 		outputSchema:  cmd.OutputSchema,
+		ceiling:       cmd.PermissionCeiling,
 	}
 
 	var runID *domain.RunID
@@ -1626,6 +1630,7 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 		Status:             domain.RunStatusStarting,
 		FreshContext:       input.freshContext,
 		OutputSchema:       input.outputSchema,
+		PermissionCeiling:  input.ceiling,
 		RequestedAt:        now,
 		StartedAt:          &now,
 	}, &runID, &rootNodeID); err != nil {

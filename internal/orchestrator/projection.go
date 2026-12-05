@@ -763,6 +763,7 @@ func cloneRun(r domain.Run) domain.Run {
 	r.DelegatedTaskID = clonePtr(r.DelegatedTaskID)
 	r.ContinuesSessionID = clonePtr(r.ContinuesSessionID)
 	r.WorkspacePreparation = clonePtr(r.WorkspacePreparation)
+	r.PermissionCeiling = clonePtr(r.PermissionCeiling)
 	r.Output = clonePtrWith(r.Output, func(out domain.RunOutput) domain.RunOutput {
 		out.Value = cloneAny(out.Value)
 		return out

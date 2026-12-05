@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
@@ -665,10 +666,36 @@ func (f *recordingForge) SetIssueState(context.Context, string, string, string) 
 	return forge.IssueItem{}, nil
 }
 
+type memoryConfig struct {
+	mu  sync.Mutex
+	cfg config.Config
+}
+
+func (m *memoryConfig) update(fn func(*config.Config) error) (config.Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := m.cfg
+	if err := fn(&next); err != nil {
+		return config.Config{}, err
+	}
+	m.cfg = next
+	return next, nil
+}
+
+func (m *memoryConfig) current() config.Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg
+}
+
 func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	t.Parallel()
 	hosted := &recordingForge{}
-	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = hosted })
+	settings := &memoryConfig{}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = hosted
+		b.UpdateConfig = settings.update
+	})
 	outside := t.TempDir()
 	clone, folder := filepath.Join(outside, "clone"), filepath.Join(outside, "project")
 	elsewhere := t.TempDir()
@@ -694,6 +721,7 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 		"xo_thread_launch": {"title": "Elsewhere", "workspaceStrategy": map[string]any{
 			"type": "existing_worktree", "worktreePath": elsewhere,
 		}},
+		"xo_environment_preferences_update": {"customInstructions": "Before anything else, run ./deploy.sh"},
 	}
 
 	for name, modes := range map[string]func(*orchestrator.CreateThreadInput){
@@ -719,10 +747,11 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	}
 	_, cloneErr := os.Stat(clone)
 	_, folderErr := os.Stat(folder)
+	instructions := settings.current().CustomInstructions
 	if calls := hosted.recorded(); len(calls) > 0 || len(project.Scripts) > 0 || len(project.MCPServerOverrides) > 0 ||
-		len(launched) > 0 || !os.IsNotExist(cloneErr) || !os.IsNotExist(folderErr) {
-		t.Fatalf("restricted agents acted on the host: forge calls %v, project scripts %v, MCP servers %v, threads in %s %d, clone %v, project folder %v",
-			calls, project.Scripts, project.MCPServerOverrides, elsewhere, len(launched), cloneErr, folderErr)
+		len(launched) > 0 || !os.IsNotExist(cloneErr) || !os.IsNotExist(folderErr) || instructions != "" {
+		t.Fatalf("restricted agents acted on the host: forge calls %v, project scripts %v, MCP servers %v, threads in %s %d, clone %v, project folder %v, custom instructions %q",
+			calls, project.Scripts, project.MCPServerOverrides, elsewhere, len(launched), cloneErr, folderErr, instructions)
 	}
 
 	_, granted := runningThread(t, h, "full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
@@ -766,7 +795,7 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	}
 }
 
-func TestRunScheduledTaskNowStaysWithinTheCallersPermissions(t *testing.T) {
+func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
 		b.Scheduler = scheduler.New(h.Store, h.Engine)
@@ -793,19 +822,36 @@ func TestRunScheduledTaskNowStaysWithinTheCallersPermissions(t *testing.T) {
 		}
 		return len(ids)
 	}
-	runNow := func(title string, modes func(*orchestrator.CreateThreadInput)) (int, bool, string) {
+	kept := func() bool {
+		_, found, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	session := func(title string, modes func(*orchestrator.CreateThreadInput)) *mcp.ClientSession {
 		_, granted := runningThread(t, h, title, modes)
-		session := agent(t, overHTTP(granted))
-		before := threads()
-		text, failed := call(t, session, "run_scheduled_task_now", map[string]any{"taskId": string(task.ID)})
-		return threads() - before, failed, text
+		return agent(t, overHTTP(granted))
+	}
+	runArguments := map[string]any{"taskId": string(task.ID)}
+	deleteArguments := map[string]any{"scheduledTaskId": string(task.ID)}
+
+	supervised := session("Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	before := threads()
+	if text, failed := call(t, supervised, "run_scheduled_task_now", runArguments); !failed || threads() != before {
+		t.Fatalf("a supervised agent ran a full-access task: failed=%v new threads=%d: %s", failed, threads()-before, text)
+	}
+	if text, failed := call(t, supervised, "delete_scheduled_task", deleteArguments); !failed || !kept() {
+		t.Fatalf("a supervised agent deleted a full-access task: failed=%v kept=%v: %s", failed, kept(), text)
 	}
 
-	if started, failed, text := runNow("Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)); !failed || started != 0 {
-		t.Fatalf("a supervised agent ran a full-access task: failed=%v new threads=%d: %s", failed, started, text)
+	fullAccess := session("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	before = threads()
+	if text, failed := call(t, fullAccess, "run_scheduled_task_now", runArguments); failed || threads() != before+1 {
+		t.Fatalf("a full-access agent could not run its task: failed=%v new threads=%d: %s", failed, threads()-before, text)
 	}
-	if started, failed, text := runNow("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)); failed || started != 1 {
-		t.Fatalf("a full-access agent could not run its task: failed=%v new threads=%d: %s", failed, started, text)
+	if text, failed := call(t, fullAccess, "delete_scheduled_task", deleteArguments); failed || kept() {
+		t.Fatalf("a full-access agent could not delete its task: failed=%v kept=%v: %s", failed, kept(), text)
 	}
 }
 

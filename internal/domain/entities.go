@@ -308,6 +308,7 @@ type Run struct {
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
 	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
+	PermissionCeiling          *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	ExecutedModel              string             `json:"executedModel,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
 	RecoveryNote               string             `json:"recoveryNote,omitempty"`

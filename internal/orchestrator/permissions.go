@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -62,6 +63,14 @@ func (m *SessionManager) TightenPermissions(
 		ms.policy.InteractionMode = domain.InteractionModePlan
 	}
 	return permissionApplied
+}
+
+func withinPermissionCeiling(thread domain.AppThread, ceiling *domain.PermissionCeiling) error {
+	if ceiling == nil || !domain.TightensPermissions(thread.RuntimeMode, ceiling.RuntimeMode, thread.InteractionMode, ceiling.InteractionMode) {
+		return nil
+	}
+	return fmt.Errorf("%w: thread %s now runs as %s in %s mode, above the %s in %s mode this message was sent with",
+		ErrCommandRejected, thread.ID, thread.RuntimeMode, thread.InteractionMode, ceiling.RuntimeMode, ceiling.InteractionMode)
 }
 
 func (e *Engine) tighteningEffects(

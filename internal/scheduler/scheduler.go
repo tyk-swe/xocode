@@ -28,7 +28,6 @@ var (
 type Engine interface {
 	CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
 	SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (orchestrator.SendMessageResult, error)
-	GetThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error)
 }
 
 type Scheduler struct {
@@ -282,9 +281,6 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		}
 		return &proj.Thread.ID, nil
 	}
-	if err := s.assertWithinTaskModes(ctx, task, *target); err != nil {
-		return nil, err
-	}
 	if _, err := s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
@@ -297,23 +293,14 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		FreshContext:   task.FreshSession,
 		CreatedBy:      domain.ActorSystem,
 		CreationSource: domain.CreationSourceSystem,
+		PermissionCeiling: &domain.PermissionCeiling{
+			RuntimeMode:     task.RuntimeMode,
+			InteractionMode: task.InteractionMode,
+		},
 	}); err != nil {
 		return nil, err
 	}
 	return target, nil
-}
-
-func (s *Scheduler) assertWithinTaskModes(ctx context.Context, task domain.ScheduledTask, threadID domain.ThreadID) error {
-	proj, found, err := s.engine.GetThreadProjection(ctx, threadID)
-	if err != nil || !found {
-		return err
-	}
-	thread := proj.Thread
-	if domain.TightensPermissions(thread.RuntimeMode, task.RuntimeMode, thread.InteractionMode, task.InteractionMode) {
-		return fmt.Errorf("thread %s now runs as %s in %s mode, above the %s in %s mode this task was scheduled with",
-			threadID, thread.RuntimeMode, thread.InteractionMode, task.RuntimeMode, task.InteractionMode)
-	}
-	return nil
 }
 
 func (s *Scheduler) settle(ctx context.Context, claimed domain.ScheduledTask, threadID *domain.ThreadID, runErr error) (domain.ScheduledTask, error) {

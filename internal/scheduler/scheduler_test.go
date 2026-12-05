@@ -3,12 +3,14 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit"
 )
@@ -201,13 +203,9 @@ func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 	})
 }
 
-func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
-	thread := h.CreateThread("Nightly checks").Thread
-	sched := New(h.Store, h.Engine)
-	task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+func dueBoundTask(t *testing.T, h *testkit.ScenarioHarness, sched *Scheduler, thread domain.AppThread) domain.ScheduledTask {
+	t.Helper()
+	task, err := sched.SaveTask(t.Context(), domain.ScheduledTask{
 		ProjectID:       h.Project.ID,
 		BoundThreadID:   &thread.ID,
 		Prompt:          "Run the nightly checks",
@@ -220,11 +218,26 @@ func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testin
 	if err != nil {
 		t.Fatalf("SaveTask: %v", err)
 	}
+	sched.clock = func() time.Time { return task.NextRunAt.Add(time.Second) }
+	return task
+}
+
+func grantFullAccess(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID) {
+	t.Helper()
 	fullAccess := domain.RuntimeModeFullAccess
-	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: thread.ID, RuntimeMode: &fullAccess}); err != nil {
+	if _, err := h.Engine.UpdateRuntimePolicy(t.Context(), orchestrator.UpdateRuntimePolicyInput{ThreadID: threadID, RuntimeMode: &fullAccess}); err != nil {
 		t.Fatalf("UpdateRuntimePolicy: %v", err)
 	}
-	sched.clock = func() time.Time { return task.NextRunAt.Add(time.Second) }
+}
+
+func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks").Thread
+	sched := New(h.Store, h.Engine)
+	task := dueBoundTask(t, h, sched, thread)
+	grantFullAccess(t, h, thread.ID)
 	sched.tick(ctx)
 
 	proj, _, err := h.Engine.GetThreadProjection(ctx, thread.ID)
@@ -236,7 +249,43 @@ func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testin
 		t.Fatal(err)
 	}
 	if len(proj.Runs) != 0 || stored.LastRunStatus != domain.ScheduledTaskStatusFailed || stored.LastRunError == "" {
-		t.Fatalf("a task scheduled as %s ran in a thread now at %s: runs=%d lastRunStatus=%s lastRunError=%q",
-			task.RuntimeMode, fullAccess, len(proj.Runs), stored.LastRunStatus, stored.LastRunError)
+		t.Fatalf("a task scheduled as %s ran in a thread now at full access: runs=%d lastRunStatus=%s lastRunError=%q",
+			task.RuntimeMode, len(proj.Runs), stored.LastRunStatus, stored.LastRunError)
+	}
+}
+
+func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Allow command?"}})
+	busy := *h.Send(thread.ID, "Fix the build").RunID
+	asking := h.WaitFor(thread.ID, "an approval prompt", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+
+	sched := New(h.Store, h.Engine)
+	task := dueBoundTask(t, h, sched, thread)
+	sched.tick(ctx)
+	h.WaitFor(thread.ID, "the scheduled prompt waits in the queue", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })
+	})
+	grantFullAccess(t, h, thread.ID)
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   asking.RuntimeRequests[0].ID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+	h.WaitForRun(thread.ID, busy)
+	h.WaitFor(thread.ID, "the scheduled prompt settles", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return !domain.IsRunTerminal(r.Status) })
+	})
+
+	for _, start := range h.Mock.StartCalls() {
+		if start.Message.Text == task.Prompt && domain.IsRuntimeModeAbove(start.RuntimePolicy.RuntimeMode, task.RuntimeMode) {
+			t.Fatalf("a prompt scheduled as %s started as %s", task.RuntimeMode, start.RuntimePolicy.RuntimeMode)
+		}
 	}
 }
