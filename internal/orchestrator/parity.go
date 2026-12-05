@@ -495,7 +495,7 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 			if !script.Setup || strings.TrimSpace(script.Command) == "" {
 				continue
 			}
-			runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			runCtx, cancel := context.WithTimeout(ctx, projectScriptTimeout)
 			cmd := exec.CommandContext(runCtx, "sh", "-c", script.Command)
 			cmd.Dir = ws.worktreePath
 			proc.KillGroupOnCancel(cmd)

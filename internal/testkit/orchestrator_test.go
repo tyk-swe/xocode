@@ -4628,6 +4628,162 @@ func TestScenario4_UpdateRuntimePolicyRecordsExactReceiptType(t *testing.T) {
 	}
 }
 
+func TestSettleScriptsRunInThreadFolderAndRecordResults(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	pwdFile := filepath.Join(h.TempDir, "settle-pwd")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{
+		{Name: "setup only", Command: "exit 99", Setup: true},
+		{Name: "cleanup", Command: fmt.Sprintf("printf cleanup-ok; pwd > %q", pwdFile), Settle: true},
+		{Name: "broken cleanup", Command: "printf broken-output; exit 7", Settle: true},
+		{Name: "ordinary", Command: "exit 99"},
+	}
+	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+
+	thread := h.CreateThread("Settle scripts", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	tid := thread.Thread.ID
+	if _, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
+		t.Fatalf("SetThreadSettled: %v", err)
+	}
+
+	proj := h.WaitFor(tid, "settle script results", func(p domain.ThreadProjection) bool {
+		count := 0
+		for _, item := range p.TurnItems {
+			if item.Type == domain.TurnItemCommandExecution && (item.Command == project.Scripts[1].Command || item.Command == project.Scripts[2].Command) {
+				count++
+			}
+		}
+		return count == 2
+	})
+
+	byCommand := make(map[string]domain.TurnItem)
+	for _, item := range proj.TurnItems {
+		byCommand[item.Command] = item
+	}
+	cleanup := byCommand[project.Scripts[1].Command]
+	if cleanup.Status != domain.TurnItemStatusCompleted || cleanup.Output != "cleanup-ok" || cleanup.ExitCode == nil || *cleanup.ExitCode != 0 {
+		t.Fatalf("unexpected successful settle script result: %+v", cleanup)
+	}
+	broken := byCommand[project.Scripts[2].Command]
+	if broken.Status != domain.TurnItemStatusFailed || broken.Output != "broken-output" || broken.ExitCode == nil || *broken.ExitCode != 7 {
+		t.Fatalf("unexpected failing settle script result: %+v", broken)
+	}
+	if _, ok := byCommand[project.Scripts[0].Command]; ok {
+		t.Fatalf("setup-only script ran at settle time")
+	}
+	if _, ok := byCommand[project.Scripts[3].Command]; ok {
+		t.Fatalf("script without settle=true ran at settle time")
+	}
+
+	pwd, err := os.ReadFile(pwdFile)
+	if err != nil {
+		t.Fatalf("read settle script pwd: %v", err)
+	}
+	if got := strings.TrimSpace(string(pwd)); got != thread.Thread.WorktreePath {
+		t.Fatalf("settle script ran in %q, want thread worktree %q", got, thread.Thread.WorktreePath)
+	}
+}
+
+func TestSettleScriptRunsWhenRunCompletionSettlesThread(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	command := "printf auto-settle"
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: command, Settle: true}}
+	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+
+	thread := h.CreateThread("Pending settle", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	tid := thread.Thread.ID
+	if _, err := h.Engine.SetThreadPendingSettle(ctx, tid, true); err != nil {
+		t.Fatalf("SetThreadPendingSettle: %v", err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	res := h.Send(tid, "finish and settle")
+	h.WaitForRun(tid, *res.RunID)
+
+	proj := h.WaitFor(tid, "automatic settle script result", func(p domain.ThreadProjection) bool {
+		if p.Thread.SettledAt == nil || p.Thread.PendingSettle {
+			return false
+		}
+		for _, item := range p.TurnItems {
+			if item.Type == domain.TurnItemCommandExecution && item.Command == command && item.Status == domain.TurnItemStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	for _, item := range proj.TurnItems {
+		if item.Command == command && item.Output != "auto-settle" {
+			t.Fatalf("unexpected automatic settle script output: %+v", item)
+		}
+	}
+}
+
+func TestSettleScriptRunsAgainAfterRestart(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	countFile := filepath.Join(h.TempDir, "settle-count")
+	command := fmt.Sprintf(`count=$(cat %q 2>/dev/null || printf 0); count=$((count + 1)); printf %%s "$count" > %q; if [ "$count" -lt 2 ]; then while :; do sleep 1; done; fi`, countFile, countFile)
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "restartable cleanup", Command: command, Settle: true}}
+	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+
+	thread := h.CreateThread("Restart settle script", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	tid := thread.Thread.ID
+	if _, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
+		t.Fatalf("SetThreadSettled: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(countFile)
+		if err == nil && string(data) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settle script did not start before restart")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.Restart()
+	proj := h.WaitFor(tid, "rerun settle script result", func(p domain.ThreadProjection) bool {
+		for _, item := range p.TurnItems {
+			if item.Type == domain.TurnItemCommandExecution && item.Command == command && item.Status == domain.TurnItemStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	if data, err := os.ReadFile(countFile); err != nil || string(data) != "2" {
+		t.Fatalf("settle script run count = %q, err=%v, want 2", string(data), err)
+	}
+	for _, item := range proj.TurnItems {
+		if item.Command == command && (item.ExitCode == nil || *item.ExitCode != 0 || item.Output != "") {
+			t.Fatalf("unexpected rerun settle script result: %+v", item)
+		}
+	}
+}
+
 func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T) {
 	t.Parallel()
 	otherAdapter := mock.New(mock.WithInstanceID("other-provider"), mock.WithDriver(domain.DriverCodex))
@@ -4671,5 +4827,43 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 		if hnd.History != nil && len(hnd.History.Messages) > 0 {
 			t.Fatalf("baseline checkpoint fork leaked history messages: %+v", hnd.History.Messages)
 		}
+	}
+}
+
+func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	marker := filepath.Join(h.TempDir, "settle-script-ran")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: fmt.Sprintf("touch %q", marker), Settle: true}}
+	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"done"}})
+	threadID := h.CreateThread("native subagents", onInstance(h.Mock), func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	}).Thread.ID
+	runID := startTurn(h, threadID, "explore the code")
+	n := nativeSubagentRun{h: h, threadID: threadID, runID: runID, attempt: activeAttempt(waitForRunningRun(h, threadID, runID), runID)}
+	if _, err := h.Engine.SetThreadPendingSettle(ctx, threadID, true); err != nil {
+		t.Fatalf("SetThreadPendingSettle: %v", err)
+	}
+	sub := n.start("explore")
+	n.finishTurn()
+	if n.projection().Thread.SettledAt == nil {
+		t.Fatal("expected the pending settle to settle the thread at the end of its turn")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle scripts ran while a native subagent was still working in the worktree: %v", err)
+	}
+
+	ended := sub
+	ended.Status = domain.SubagentStatusCompleted
+	n.report(ended)
+	waitForSettledEffects(t, h, threadID)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle scripts ran later for a settle that skipped them: %v", err)
 	}
 }

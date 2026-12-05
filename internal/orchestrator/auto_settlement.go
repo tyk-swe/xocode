@@ -113,5 +113,6 @@ func (CommandPolicy) DecideThreadAutoSettle(
 	if err := b.emit("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
+	b.addEffect("settle.scripts", domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	return b.result(), nil
 }

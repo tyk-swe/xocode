@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -658,8 +657,8 @@ func (r *Runner) runShellStep(
 	}
 	cmd.Env = env
 
-	stdoutBuf := &cappedBuffer{limit: maxShellOutputBytes}
-	stderrBuf := &cappedBuffer{limit: maxShellOutputBytes}
+	stdoutBuf := &proc.CappedBuffer{Limit: maxShellOutputBytes}
+	stderrBuf := &proc.CappedBuffer{Limit: maxShellOutputBytes}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
@@ -848,21 +847,3 @@ func stepToTemplateData(st domain.WorkflowStep) StepTemplateData {
 	}
 	return d
 }
-
-type cappedBuffer struct {
-	buf   bytes.Buffer
-	limit int
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	origLen := len(p)
-	if c.limit <= 0 {
-		return origLen, nil
-	}
-	if remaining := c.limit - c.buf.Len(); remaining > 0 {
-		_, _ = c.buf.Write(p[:min(len(p), remaining)])
-	}
-	return origLen, nil
-}
-
-func (c *cappedBuffer) String() string { return c.buf.String() }

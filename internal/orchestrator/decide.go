@@ -410,9 +410,13 @@ func (CommandPolicy) DecideThreadSettleSet(
 		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+busy)
 	}
 	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	wasSettled := proj.Thread.SettledAt != nil
 	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, nil, now)}
 	if err := b.emit("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
+	}
+	if cmd.Settled && !wasSettled {
+		b.addEffect("settle.scripts", domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	}
 	return b.result(), nil
 }

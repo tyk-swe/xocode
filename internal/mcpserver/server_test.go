@@ -1246,6 +1246,36 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	}
 }
 
+func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "true", Settle: true}}
+	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	settled := func(thread domain.ThreadID) bool {
+		proj, ok, err := h.Engine.GetThreadProjection(context.Background(), thread)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		return proj.Thread.SettledAt != nil || proj.Thread.PendingSettle
+	}
+	supervisedThread, supervised := runningThread(t, h, "Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	idle := h.CreateThread("Idle").Thread.ID
+
+	for _, target := range []domain.ThreadID{idle, supervisedThread} {
+		if text, failed := call(t, agent(t, overHTTP(supervised)), "xo_thread_organize", map[string]any{"threadId": string(target), "action": "settle"}); !failed || settled(target) {
+			t.Fatalf("a supervised agent settled %s, which would run project settle scripts: failed=%v: %s", target, failed, text)
+		}
+	}
+
+	_, fullAccess := runningThread(t, h, "Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(fullAccess)), "xo_thread_organize", map[string]any{"threadId": string(idle), "action": "settle"}); failed || !settled(idle) {
+		t.Fatalf("a full-access agent could not settle a thread with settle scripts: failed=%v: %s", failed, text)
+	}
+}
+
 func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
