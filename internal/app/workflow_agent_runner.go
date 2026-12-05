@@ -156,6 +156,9 @@ func (r *OrchestratorAgentRunner) finishStep(
 	if err != nil || !ok {
 		return created, fmt.Errorf("workflow agent step %q: read result: %w", stepID, cmp.Or(err, orchestrator.ErrThreadNotFound))
 	}
+	if proj.Thread.DeletedAt != nil {
+		return created, fmt.Errorf("workflow agent step %q: %w", stepID, orchestrator.ErrThreadDeleted)
+	}
 	index := slices.IndexFunc(proj.Runs, func(run domain.Run) bool { return run.ID == runID })
 	if index < 0 {
 		return created, fmt.Errorf("workflow agent step %q: initial run disappeared", stepID)

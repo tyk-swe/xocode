@@ -128,6 +128,23 @@ func (s *ProjectionStore) ListLiveThreadIDs(ctx context.Context) ([]domain.Threa
 	)
 }
 
+func (s *ProjectionStore) ListDeletedThreadIDsWithEventsBesides(ctx context.Context, keep ...domain.EventType) ([]domain.ThreadID, error) {
+	args := make([]any, len(keep))
+	for i, eventType := range keep {
+		args[i] = string(eventType)
+	}
+	return queryRows(
+		ctx, s.exec, "projection store list deleted thread ids with history",
+		scanStringID[domain.ThreadID],
+		`SELECT p.thread_id FROM thread_projections p
+		WHERE p.deleted_at IS NOT NULL AND EXISTS (
+			SELECT 1 FROM events e WHERE e.thread_id = p.thread_id AND e.event_type NOT IN (`+placeholders(len(keep))+`)
+		)
+		ORDER BY p.thread_id`,
+		args...,
+	)
+}
+
 func (s *ProjectionStore) ListShells(
 	ctx context.Context,
 	filter ThreadListFilter,

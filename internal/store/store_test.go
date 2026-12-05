@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -541,6 +543,100 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 	if err == nil {
 		_ = reopened.Close()
 		t.Fatalf("expected Open to reject schema version %d > %d", futureVersion, len(migrations))
+	}
+}
+
+func TestOpenKeepsTheDatabaseAndItsDirectoryPrivate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assertPrivate := func(t *testing.T, paths ...string) {
+		t.Helper()
+		for _, path := range paths {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("stat %s: %v", path, err)
+			}
+			if mode := info.Mode().Perm(); mode&0o077 != 0 {
+				t.Errorf("%s has mode %#o, other local users can read it", path, mode)
+			}
+		}
+	}
+	openAndWrite := func(t *testing.T, dbPath string) *Store {
+		t.Helper()
+		s, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		if err := s.Projects().Upsert(ctx, domain.Project{ID: "proj_private", Title: "private", WorkspaceRoot: dbPath}); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return s
+	}
+
+	t.Run("fresh home", func(t *testing.T) {
+		t.Parallel()
+		probe := filepath.Join(t.TempDir(), "probe")
+		if err := os.WriteFile(probe, nil, 0o644); err != nil {
+			t.Fatalf("probe umask: %v", err)
+		}
+		if info, err := os.Stat(probe); err != nil || info.Mode().Perm()&0o044 == 0 {
+			t.Skipf("the umask already hides new files from other users, so it would mask a shared default (probe %v)", err)
+		}
+		home := filepath.Join(t.TempDir(), "fresh")
+		dbPath := filepath.Join(home, "state.db")
+		openAndWrite(t, dbPath)
+		assertPrivate(t, home, dbPath, dbPath+"-wal", dbPath+"-shm")
+	})
+
+	t.Run("database left shared by an older version", func(t *testing.T) {
+		t.Parallel()
+		dbPath := filepath.Join(t.TempDir(), "state.db")
+		if err := openAndWrite(t, dbPath).Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if err := os.WriteFile(path, nil, 0o644); err != nil && !errors.Is(err, os.ErrExist) {
+				t.Fatalf("leave %s behind: %v", path, err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatalf("chmod %s: %v", path, err)
+			}
+		}
+		openAndWrite(t, dbPath)
+		assertPrivate(t, dbPath, dbPath+"-wal", dbPath+"-shm")
+	})
+}
+
+func TestDeletedRowsDoNotLingerInTheDatabaseFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	const secret = "lingering-secret-transcript"
+	threadID := domain.ThreadID("thr_secure_delete")
+	if _, err := s.Events().Append(ctx, nil, []domain.DomainEvent{{
+		ID:         domain.NewEventID(),
+		ThreadID:   threadID,
+		Type:       domain.EventMessageUpdated,
+		Payload:    []byte(`{"text":"` + secret + `"}`),
+		OccurredAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := s.Events().DeleteThreadEventsExcept(ctx, threadID, domain.EventThreadCreated); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := s.TruncateWAL(ctx); err != nil {
+		t.Fatalf("truncate wal: %v", err)
+	}
+	for _, path := range []string{s.Path(), s.Path() + "-wal"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("%s still holds the deleted row's bytes", path)
+		}
 	}
 }
 

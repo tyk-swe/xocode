@@ -52,9 +52,9 @@ func resolveThreadID(ctx context.Context, a *app.App, raw string) (domain.Thread
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, raw)
 	}
-	if _, found, err := a.Engine().GetThreadProjection(ctx, domain.ThreadID(q)); err != nil {
+	if proj, found, err := a.Engine().GetThreadProjection(ctx, domain.ThreadID(q)); err != nil {
 		return "", err
-	} else if found {
+	} else if found && proj.Thread.DeletedAt == nil {
 		return domain.ThreadID(q), nil
 	}
 	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{

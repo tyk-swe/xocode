@@ -13,8 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
-
 	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -105,7 +103,7 @@ type App struct {
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
-	lock        *flock.Flock
+	home        homeAccess
 
 	inbox             *relayServer
 	relayClaimTimeout time.Duration
@@ -181,13 +179,14 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	st, err := store.Open(ctx, cfg.EffectiveDBPath())
+	st, access, err := openHome(ctx, cfg, oc.sharedRead)
 	if err != nil {
-		return nil, fmt.Errorf("app: open store: %w", err)
+		return nil, fmt.Errorf("app: %w", err)
 	}
 	a := &App{
 		cfg:               cfg,
 		store:             st,
+		home:              access,
 		checkpoints:       checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
@@ -231,11 +230,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.scheduler = scheduler.New(st, a.engine)
 	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
 
-	a.lock, a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, oc.sharedRead, a.serveTools)
+	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.lock != nil {
+	if !a.IsReader() {
 		a.secrets.StartSweeper(context.Background(), 0)
 		a.scheduler.Start(context.Background())
 		a.prWatcher.Start(context.Background())
@@ -281,8 +280,8 @@ func (a *App) Close(ctx context.Context) error {
 		if a.store != nil {
 			errs = append(errs, a.store.Close())
 		}
-		if a.lock != nil {
-			errs = append(errs, a.lock.Unlock())
+		if a.home.release != nil {
+			errs = append(errs, a.home.release())
 		}
 		a.closeErr = errors.Join(errs...)
 	})

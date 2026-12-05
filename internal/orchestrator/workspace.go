@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -55,11 +56,7 @@ type AttachmentRemover interface {
 func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
 	var ids []string
 	addAttachments := func(list []domain.ChatAttachment) {
-		for _, a := range list {
-			if domain.IsAttachmentID(a.ID) {
-				ids = append(ids, a.ID)
-			}
-		}
+		ids = append(ids, domain.AttachmentIDsOf(list)...)
 	}
 	for _, m := range proj.Messages {
 		addAttachments(m.Attachments)
@@ -74,19 +71,22 @@ func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
 	return slices.Compact(ids)
 }
 
-func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
-	if w.engine.attachments == nil {
+func (e *Engine) RemoveUnreferencedAttachments(ctx context.Context, ids ...string) error {
+	if e.attachments == nil {
 		return nil
 	}
-	for _, id := range collectProjectionAttachmentIDs(proj) {
-		referenced, err := w.engine.store.Projections().ReferencedByLiveThread(ctx, id)
+	for _, id := range ids {
+		if !domain.IsAttachmentID(id) {
+			continue
+		}
+		referenced, err := e.store.Projections().ReferencedByLiveThread(ctx, id)
 		if err != nil {
 			return err
 		}
 		if referenced {
 			continue
 		}
-		if err := w.engine.attachments.Remove(id); err != nil {
+		if err := e.attachments.Remove(id); err != nil {
 			return err
 		}
 	}
@@ -94,15 +94,18 @@ func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj d
 }
 
 func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
+	if err := w.engine.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
 		return err
 	}
-	if err := w.removeUnreferencedAttachments(ctx, proj); err != nil {
+	if err := w.engine.store.TruncateWAL(ctx); err != nil {
 		return err
 	}
 	if w.engine.checkpoints == nil {
 		return nil
+	}
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
 	}
 	project, _, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
@@ -117,6 +120,69 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 		}
 		if _, err := w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(eff.ThreadID)); err == nil {
 			break
+		}
+	}
+	return nil
+}
+
+func (e *Engine) purgeDeletedThread(ctx context.Context, threadID domain.ThreadID) error {
+	unlock := e.lockThread(threadID)
+	defer unlock()
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
+	if err != nil || !ok || proj.Thread.DeletedAt == nil {
+		return err
+	}
+	if err := e.RemoveUnreferencedAttachments(ctx, collectProjectionAttachmentIDs(proj)...); err != nil {
+		return err
+	}
+	thread := domain.AppThread{
+		ID:           proj.Thread.ID,
+		ProjectID:    proj.Thread.ProjectID,
+		WorktreePath: proj.Thread.WorktreePath,
+		Lineage:      proj.Thread.Lineage,
+		CreatedAt:    proj.Thread.CreatedAt,
+		UpdatedAt:    proj.Thread.UpdatedAt,
+		DeletedAt:    proj.Thread.DeletedAt,
+	}
+	created, err := json.Marshal(thread)
+	if err != nil {
+		return fmt.Errorf("encode tombstone of %s: %w", threadID, err)
+	}
+	return e.store.WithTx(ctx, func(tx *store.Tx) error {
+		if err := tx.Events().DeleteThreadEventsExcept(ctx, threadID, tombstoneEvents...); err != nil {
+			return err
+		}
+		if err := tx.Events().ReplaceThreadEventPayloads(ctx, threadID, domain.EventThreadCreated, created); err != nil {
+			return err
+		}
+		if err := tx.Outbox().DeleteSettledForThread(ctx, threadID); err != nil {
+			return err
+		}
+		return tx.Projections().Upsert(ctx, domain.ThreadProjection{Thread: thread, UpdatedAt: proj.UpdatedAt}, 0)
+	})
+}
+
+var tombstoneEvents = []domain.EventType{domain.EventThreadCreated, domain.EventThreadDeleted}
+
+func (e *Engine) enqueueLeftoverPurges(ctx context.Context) error {
+	threadIDs, err := e.store.Projections().ListDeletedThreadIDsWithEventsBesides(ctx, tombstoneEvents...)
+	if err != nil {
+		return err
+	}
+	for _, threadID := range threadIDs {
+		pending, err := e.store.Outbox().HasUnsettled(ctx, &threadID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			continue
+		}
+		if err := e.store.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  threadID,
+			Request:   domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge},
+		}}); err != nil {
+			return err
 		}
 	}
 	return nil

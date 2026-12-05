@@ -38,6 +38,10 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	summary.RetiredEffects = reconcileRes.Cancelled
 	summary.RequeuedEffects = reconcileRes.Requeued
 
+	if err := e.enqueueLeftoverPurges(ctx); err != nil {
+		return summary, fmt.Errorf("recovery: queue purges of deleted threads: %w", err)
+	}
+
 	threadIDs, err := e.store.Projections().ListLiveThreadIDs(ctx)
 	if err != nil {
 		return summary, fmt.Errorf("recovery: list thread ids: %w", err)

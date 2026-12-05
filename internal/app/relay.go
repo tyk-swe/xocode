@@ -141,8 +141,11 @@ func (a *App) applyRelayed(ctx context.Context, command domain.Command) error {
 	if err != nil {
 		return err
 	}
-	_, dispatchErr := a.engine.Dispatch(ctx, unsealed)
-	return dispatchErr
+	_, err = a.engine.Dispatch(ctx, unsealed)
+	if err == nil {
+		return nil
+	}
+	return errors.Join(err, a.discardUnappliedAttachments(ctx, command))
 }
 
 func (a *App) sealAnswers(command domain.Command) (domain.Command, func(), error) {
@@ -193,7 +196,7 @@ func (a *App) unsealAnswers(command domain.Command) (domain.Command, error) {
 	}, nil
 }
 
-func (a *App) IsReader() bool { return a.lock == nil }
+func (a *App) IsReader() bool { return a.home.role != homeOwned }
 
 func (a *App) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
 	if !a.IsReader() {
@@ -405,6 +408,9 @@ func (a *App) waitForRelayedMessage(
 			(domain.IsRunTerminal(run.Status) && !proj.AwaitsDelegatedWork() ||
 				run.Status == domain.RunStatusQueued && run.QueueHeld) {
 			return run, proj, nil
+		}
+		if proj.Thread.DeletedAt != nil {
+			return domain.Run{}, proj, fmt.Errorf("%w: %s", orchestrator.ErrThreadDeleted, threadID)
 		}
 		if ownerExited {
 			return domain.Run{}, proj, ErrRelayOwnerGone

@@ -126,13 +126,13 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		_ = rows.Close()
 	}
 
-	liveThreads := make(map[string]struct{})
-	tRows, err := db.QueryContext(ctx, "SELECT thread_id FROM thread_projections WHERE deleted_at IS NULL")
+	deletedThreads := make(map[string]struct{})
+	tRows, err := db.QueryContext(ctx, "SELECT thread_id FROM thread_projections WHERE deleted_at IS NOT NULL")
 	if err == nil {
 		for tRows.Next() {
 			var tid string
 			if scanErr := tRows.Scan(&tid); scanErr == nil {
-				liveThreads[tid] = struct{}{}
+				deletedThreads[tid] = struct{}{}
 			}
 		}
 		_ = tRows.Close()
@@ -165,7 +165,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 			if tid == "" {
 				continue
 			}
-			if _, ok := liveThreads[tid]; !ok {
+			if _, ok := deletedThreads[tid]; ok {
 				report.OrphanCheckpointRefs = append(report.OrphanCheckpointRefs, OrphanCheckpointRef{
 					ProjectID: p.ID,
 					RepoRoot:  root,

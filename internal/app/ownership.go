@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -17,7 +20,11 @@ import (
 
 var ErrHomeInUse = errors.New("another xocode process is using this home")
 
-const gateRetryDelay = time.Millisecond
+const (
+	gateRetryDelay          = time.Millisecond
+	schemaUpgradeWait       = 3 * time.Second
+	schemaUpgradeRetryDelay = 25 * time.Millisecond
+)
 
 func databaseGate(dbPath string) *flock.Flock {
 	return flock.New(dbPath + config.DBGateSuffix)
@@ -69,50 +76,102 @@ func borrowDatabase(dbPath string) (release func() error, unowned bool, err erro
 	return func() error { return errors.Join(lock.Unlock(), gate.Unlock()) }, true, nil
 }
 
+type homeRole int
+
+const (
+	homeShared homeRole = iota
+	homeBorrowed
+	homeOwned
+)
+
+type homeAccess struct {
+	role    homeRole
+	release func() error
+}
+
+func newHomeAccess(role homeRole, release func() error) homeAccess {
+	return homeAccess{role: role, release: sync.OnceValue(release)}
+}
+
+var sharedHome = newHomeAccess(homeShared, func() error { return nil })
+
+func openHome(ctx context.Context, cfg config.Config, sharedRead bool) (*store.Store, homeAccess, error) {
+	dbPath := cfg.EffectiveDBPath()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, homeAccess{}, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
+	}
+	if err := store.KeepPrivate(cfg.HomeDir); err != nil {
+		return nil, homeAccess{}, err
+	}
+	if sharedRead {
+		return joinHome(ctx, dbPath)
+	}
+	lock, err := claimDatabase(ctx, dbPath)
+	if err != nil {
+		return nil, homeAccess{}, err
+	}
+	return openStore(ctx, dbPath, newHomeAccess(homeOwned, lock.Unlock))
+}
+
+func joinHome(ctx context.Context, dbPath string) (*store.Store, homeAccess, error) {
+	deadline := time.Now().Add(schemaUpgradeWait)
+	for {
+		release, unowned, err := borrowDatabase(dbPath)
+		if err != nil {
+			return nil, homeAccess{}, err
+		}
+		if unowned {
+			return openStore(ctx, dbPath, newHomeAccess(homeBorrowed, release))
+		}
+		st, err := store.OpenCurrent(ctx, dbPath)
+		if err == nil {
+			return st, sharedHome, nil
+		}
+		if !errors.Is(err, store.ErrSchemaOutdated) || time.Now().After(deadline) {
+			return nil, homeAccess{}, fmt.Errorf("open store: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, homeAccess{}, fmt.Errorf("open store: %w", errors.Join(err, ctx.Err()))
+		case <-time.After(schemaUpgradeRetryDelay):
+		}
+	}
+}
+
+func openStore(ctx context.Context, dbPath string, access homeAccess) (*store.Store, homeAccess, error) {
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, homeAccess{}, errors.Join(fmt.Errorf("open store: %w", err), access.release())
+	}
+	return st, access, nil
+}
+
 func startEngine(
 	ctx context.Context,
 	eng *orchestrator.Engine,
 	st *store.Store,
 	workflows *workflow.Runner,
-	sharedRead bool,
+	access homeAccess,
 	serveOwned func() error,
-) (*flock.Flock, orchestrator.RecoverySummary, error) {
-	if sharedRead {
-		summary, err := recoverUnownedHome(ctx, eng, st, workflows)
-		return nil, summary, err
-	}
-	lock, err := claimDatabase(ctx, st.Path())
-	if err != nil {
-		return nil, orchestrator.RecoverySummary{}, err
-	}
-	if err := settleLeftovers(ctx, st, workflows); err != nil {
-		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
-	}
-	if err := serveOwned(); err != nil {
-		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
-	}
-	summary, err := eng.Start(ctx)
-	if err != nil {
-		return nil, summary, errors.Join(err, lock.Unlock())
-	}
-	return lock, summary, nil
-}
-
-func recoverUnownedHome(
-	ctx context.Context,
-	eng *orchestrator.Engine,
-	st *store.Store,
-	workflows *workflow.Runner,
 ) (orchestrator.RecoverySummary, error) {
-	release, unowned, err := borrowDatabase(st.Path())
-	if err != nil || !unowned {
-		return orchestrator.RecoverySummary{}, err
+	switch access.role {
+	case homeOwned:
+		if err := settleLeftovers(ctx, st, workflows); err != nil {
+			return orchestrator.RecoverySummary{}, err
+		}
+		if err := serveOwned(); err != nil {
+			return orchestrator.RecoverySummary{}, err
+		}
+		return eng.Start(ctx)
+	case homeBorrowed:
+		if err := settleLeftovers(ctx, st, workflows); err != nil {
+			return orchestrator.RecoverySummary{}, errors.Join(err, access.release())
+		}
+		summary, err := eng.RecoverOnStartup(ctx)
+		return summary, errors.Join(err, access.release())
+	default:
+		return orchestrator.RecoverySummary{}, nil
 	}
-	if err := settleLeftovers(ctx, st, workflows); err != nil {
-		return orchestrator.RecoverySummary{}, errors.Join(err, release())
-	}
-	summary, err := eng.RecoverOnStartup(ctx)
-	return summary, errors.Join(err, release())
 }
 
 func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {
