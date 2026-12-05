@@ -150,6 +150,10 @@ func (b *TUIBackend) SetThreadPinned(ctx context.Context, threadID domain.Thread
 	})
 }
 
+func (b *TUIBackend) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
+	return b.app.MoveThread(ctx, threadID, direction)
+}
+
 func (b *TUIBackend) SetThreadSettled(ctx context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
 	return b.app.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{
 		CommandID: domain.NewCommandID(),

@@ -124,6 +124,7 @@ func (m Model) findThread(id domain.ThreadID) (domain.ThreadShell, bool) {
 }
 
 func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
+	previous, known := m.findThread(shell.ID)
 	switch {
 	case shell.DeletedAt != nil:
 		m.removeThread(shell.ID)
@@ -135,7 +136,7 @@ func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 		m.archivedThreads = removeShellByID(m.archivedThreads, shell.ID)
 		m.threads = upsertShell(m.threads, shell)
 	}
-	if markUnread && shell.ID != m.activeThreadID {
+	if markUnread && shell.ID != m.activeThreadID && (!known || shell.UpdatedAt.After(previous.UpdatedAt)) {
 		unread := maps.Clone(m.unread)
 		if unread == nil {
 			unread = map[domain.ThreadID]bool{}

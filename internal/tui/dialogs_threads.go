@@ -19,6 +19,7 @@ import (
 
 const (
 	categoryPinned   = "Pinned"
+	categoryActive   = "Active"
 	categoryToday    = "Today"
 	categorySettled  = "Settled"
 	categoryArchived = "Archived"
@@ -57,8 +58,22 @@ func (m Model) threadActions() []dialog.Action[intent] {
 			return m.toggleThreadFlag(flag, id)
 		})
 	}
+	move := func(key, label string, direction domain.ThreadMoveDirection) dialog.Action[intent] {
+		action := onThread(key, label, false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
+			if m.groupThreads {
+				return m, m.setToast(toastError, "Ungroup threads to reorder them")
+			}
+			return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+				return b.MoveThread(ctx, id, direction)
+			})
+		})
+		action.Unfiltered = true
+		return action
+	}
 	return []dialog.Action[intent]{
 		toggle("alt+p", "pin", flagPinned),
+		move("shift+up", "move up", domain.ThreadMoveUp),
+		move("shift+down", "move down", domain.ThreadMoveDown),
 		onThread("ctrl+r", "rename", false, Model.openRename),
 		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
@@ -134,10 +149,7 @@ func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
 	if includeArchived {
 		all = append(all, m.archivedThreads...)
 	}
-	all = slices.DeleteFunc(all, func(t domain.ThreadShell) bool {
-		hidden := !domain.IsListedThreadLineage(t.Lineage) && t.PendingRuntimeRequest == nil
-		return hidden || t.DeletedAt != nil
-	})
+	all = slices.DeleteFunc(all, func(t domain.ThreadShell) bool { return !t.IsListed() })
 	slices.SortStableFunc(all, func(a, b domain.ThreadShell) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	return all
 }
@@ -160,24 +172,21 @@ func (m Model) threadItems() []dialog.Item[intent] {
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
 	}
-	pinnedAt := func(t domain.ThreadShell) time.Time {
-		if !t.Pinned || t.PinnedAt == nil {
-			return time.Time{}
-		}
-		return *t.PinnedAt
-	}
-	slices.SortStableFunc(threads, func(a, b domain.ThreadShell) int {
-		ra, _ := threadStateRank(a)
-		rb, _ := threadStateRank(b)
-		return cmp.Or(cmp.Compare(ra, rb), pinnedAt(b).Compare(pinnedAt(a)))
+	arranged := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
+		return !t.Pinned && t.ManualOrder != 0
 	})
-	items := make([]dialog.Item[intent], len(threads))
-	for i, thread := range threads {
-		_, category := threadStateRank(thread)
-		if category == "" {
-			category = m.dayLabel(thread.UpdatedAt)
+	category := func(t domain.ThreadShell) string {
+		if _, state := threadStateRank(t); state != "" {
+			return state
 		}
-		items[i] = m.threadItem(thread, category, m.projectTitle(thread.ProjectID))
+		if arranged {
+			return categoryActive
+		}
+		return m.dayLabel(t.UpdatedAt)
+	}
+	items := make([]dialog.Item[intent], len(threads))
+	for i, thread := range domain.SortThreadShells(threads) {
+		items[i] = m.threadItem(thread, category(thread), m.projectTitle(thread.ProjectID))
 	}
 	return items
 }

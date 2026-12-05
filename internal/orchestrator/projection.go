@@ -33,6 +33,10 @@ type ThreadPinnedUpdatedPayload struct {
 	PinnedAt *time.Time `json:"pinnedAt,omitempty"`
 }
 
+type ThreadOrderUpdatedPayload struct {
+	Order int64 `json:"order"`
+}
+
 type ThreadSettledUpdatedPayload struct {
 	Settled   bool       `json:"settled"`
 	SettledAt *time.Time `json:"settledAt,omitempty"`
@@ -198,6 +202,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		ts := resolveEventTime(p.ArchivedAt, ev.OccurredAt)
 		proj.Thread.ArchivedAt = &ts
+		proj.Thread.ManualOrder = 0
 		proj.Thread.UpdatedAt = ts
 
 	case domain.EventThreadUnarchived:
@@ -245,7 +250,15 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			return err
 		}
 		proj.Thread.PinnedAt = optionalEventTime(p.Pinned, p.PinnedAt, ev.OccurredAt)
+		proj.Thread.ManualOrder = 0
 		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadOrderUpdated:
+		p, err := decodePayload[ThreadOrderUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.ManualOrder = p.Order
 
 	case domain.EventThreadSettledUpdated:
 		p, err := decodePayload[ThreadSettledUpdatedPayload](ev)
@@ -253,6 +266,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			return err
 		}
 		proj.Thread.SettledAt = optionalEventTime(p.Settled, p.SettledAt, ev.OccurredAt)
+		proj.Thread.ManualOrder = 0
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadAutoSettleUpdated:
@@ -595,7 +609,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		return fmt.Errorf("apply event: unknown event type %q", ev.Type)
 	}
 
-	if ev.Type != domain.EventThreadReadMarked && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
+	if ev.Type != domain.EventThreadReadMarked && ev.Type != domain.EventThreadOrderUpdated && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
 		proj.UpdatedAt = ev.OccurredAt
 	}
 	if needsVisibleRebuild {

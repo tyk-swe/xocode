@@ -125,6 +125,60 @@ func printedCommand(t *testing.T, ctx context.Context, output *lockedBuffer, don
 	}
 }
 
+func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "ordered-repo")
+	initCLITestRepo(t, repoDir)
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	for _, title := range []string{"first", "second"} {
+		if _, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          title,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		}); err != nil {
+			t.Fatalf("CreateThread %s: %v", title, err)
+		}
+	}
+	listed := func() []domain.ThreadID {
+		t.Helper()
+		out, _, err := runCLI(t, homeDir, []provider.ProviderAdapter{adapter}, "thread", "list", "--json")
+		if err != nil {
+			t.Fatalf("thread list: %v", err)
+		}
+		var shells []domain.ThreadShell
+		if err := json.Unmarshal([]byte(out), &shells); err != nil {
+			t.Fatalf("decode thread list: %v\n%s", err, out)
+		}
+		ids := make([]domain.ThreadID, 0, len(shells))
+		for _, shell := range shells {
+			ids = append(ids, shell.ID)
+		}
+		return ids
+	}
+
+	before := listed()
+	if len(before) != 2 {
+		t.Fatalf("expected two listed threads, got %v", before)
+	}
+	if err := a.MoveThread(ctx, before[0], domain.ThreadMoveDown); err != nil {
+		t.Fatalf("MoveThread: %v", err)
+	}
+	if after := listed(); !slices.Equal(after, []domain.ThreadID{before[1], before[0]}) {
+		t.Fatalf("thread list order got %v want %v", after, []domain.ThreadID{before[1], before[0]})
+	}
+}
+
 func TestCLIEndToEndLifecycle(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", homeDir)

@@ -12,6 +12,7 @@ const (
 	CmdThreadMetadataUpdate     CommandType = "thread.metadata.update"
 	CmdThreadWorkspaceMove      CommandType = "thread.workspace.move"
 	CmdThreadPinSet             CommandType = "thread.pin.set"
+	CmdThreadOrderSet           CommandType = "thread.order.set"
 	CmdThreadSettleSet          CommandType = "thread.settle.set"
 	CmdThreadAutoSettleSet      CommandType = "thread.auto-settle.set"
 	CmdThreadAutoSettle         CommandType = "thread.auto-settle"
@@ -151,6 +152,11 @@ type ThreadWorkspaceMoveCommand struct {
 type ThreadPinSetCommand struct {
 	BaseCommand
 	Pinned bool `json:"pinned"`
+}
+
+type ThreadOrderSetCommand struct {
+	BaseCommand
+	Order int64 `json:"order"`
 }
 
 type ThreadSettleSetCommand struct {
