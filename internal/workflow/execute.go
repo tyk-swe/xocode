@@ -620,14 +620,13 @@ func (r *Runner) runShellStep(
 		cmd.Dir = cwd
 	}
 	cmd.Env = env
-	proc.KillGroupOnCancel(cmd)
 
 	stdoutBuf := &cappedBuffer{limit: maxShellOutputBytes}
 	stderrBuf := &cappedBuffer{limit: maxShellOutputBytes}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	runErr := cmd.Run()
+	runErr := proc.RunTiedToOwner(cmd)
 	exitCode := 0
 	if runErr != nil {
 		exitCode = -1

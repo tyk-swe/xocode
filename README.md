@@ -191,7 +191,7 @@ xocode workflow resume <run-id>
 xocode workflow cancel <run-id> [--reason <text>]
 ```
 
-If the process running a workflow dies, the next xocode process to start while the home is unused marks the run as paused, and `workflow resume` continues from the interrupted step. A resumed agent step reuses the answer when its thread already finished, and otherwise sends the prompt again in a new thread. An interrupted shell step runs again.
+If the process running a workflow dies, the next xocode process to start while the home is unused marks the run as paused, and `workflow resume` continues from the interrupted step. A resumed agent step reuses the answer when the step's own prompt, or a background or delegated task follow-up to it, already finished in its thread, and otherwise sends the prompt again in a new thread. Prompts you send to that thread yourself never count as the step's answer. The commands a shell step started are stopped when the process running it dies, except on Windows, and an interrupted shell step runs again.
 
 ### Providers, Configuration & Diagnostics
 

@@ -120,11 +120,33 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 	if err != nil || !ok || len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{}, false, err
 	}
-	last := proj.Runs[len(proj.Runs)-1]
-	if last.Status != domain.RunStatusCompleted {
+	initial := slices.MinFunc(proj.Runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+	outcome := stepOutcomeRun(proj, initial)
+	if outcome.Status != domain.RunStatusCompleted {
 		return workflow.AgentStepResult{}, false, nil
 	}
-	return agentStepResult(&proj, last), true, nil
+	return agentStepResult(&proj, outcome), true, nil
+}
+
+func stepOutcomeRun(proj domain.ThreadProjection, attempt domain.Run) domain.Run {
+	followUps := domain.ThreadProjection{Runs: slices.DeleteFunc(slices.Clone(proj.Runs), func(run domain.Run) bool {
+		return run.Ordinal <= attempt.Ordinal || !(run.IsContinuation() || reportsDelegatedTask(proj, run))
+	})}
+	if latest, started := followUps.LatestStartedRun(); started {
+		return latest
+	}
+	return attempt
+}
+
+func reportsDelegatedTask(proj domain.ThreadProjection, run domain.Run) bool {
+	index := slices.IndexFunc(proj.Messages, func(msg domain.ConversationMessage) bool { return msg.ID == run.UserMessageID })
+	if index < 0 || proj.Messages[index].SenderThreadID == nil {
+		return false
+	}
+	sender := *proj.Messages[index].SenderThreadID
+	return slices.ContainsFunc(proj.Subagents, func(sub domain.Subagent) bool {
+		return sub.ChildThreadID != nil && *sub.ChildThreadID == sender
+	})
 }
 
 func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID domain.ThreadID) error {
@@ -160,10 +182,7 @@ func (r *OrchestratorAgentRunner) finishStep(
 	if index < 0 {
 		return created, fmt.Errorf("workflow agent step %q: initial run disappeared", stepID)
 	}
-	run := proj.Runs[index]
-	if latest, started := proj.LatestStartedRun(); started && latest.Ordinal > run.Ordinal {
-		run = latest
-	}
+	run := stepOutcomeRun(proj, proj.Runs[index])
 	res := agentStepResult(&proj, run)
 	if run.Status == domain.RunStatusCompleted {
 		return res, nil

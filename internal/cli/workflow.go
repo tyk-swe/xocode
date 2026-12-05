@@ -140,7 +140,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				def, found, err := workflow.FindByName(a.Config().HomeDir, project.WorkspaceRoot, args[0])
+				def, found, err := workflow.FindByNameOrPath(a.Config().HomeDir, project.WorkspaceRoot, args[0])
 				if err != nil {
 					return err
 				}

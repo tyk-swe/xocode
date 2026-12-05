@@ -537,27 +537,32 @@ func Discover(homeDir, projectDir string) ([]Definition, error) {
 	return out, nil
 }
 
-func FindByName(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
-	if strings.TrimSpace(nameOrPath) == "" {
+func FindByName(homeDir, projectDir, name string) (Definition, bool, error) {
+	if strings.TrimSpace(name) == "" {
 		return Definition{}, false, nil
-	}
-	if info, err := os.Stat(nameOrPath); err == nil && !info.IsDir() {
-		def, err := LoadFile(nameOrPath)
-		if err != nil {
-			return Definition{}, false, err
-		}
-		return def, true, nil
 	}
 	defs, err := Discover(homeDir, projectDir)
 	if err != nil {
 		return Definition{}, false, err
 	}
 	for _, d := range defs {
-		if d.Name == nameOrPath {
+		if d.Name == name {
 			return d, true, nil
 		}
 	}
 	return Definition{}, false, nil
+}
+
+func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
+	info, err := os.Stat(nameOrPath)
+	if err != nil || info.IsDir() {
+		return FindByName(homeDir, projectDir, nameOrPath)
+	}
+	def, err := LoadFile(nameOrPath)
+	if err != nil {
+		return Definition{}, false, err
+	}
+	return def, true, nil
 }
 
 type StepTemplateData struct {

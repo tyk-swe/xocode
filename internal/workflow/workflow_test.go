@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,11 +279,33 @@ steps:
 		if err != nil || !ok || found.Version != 2 {
 			t.Fatalf("FindByName failed: ok=%v err=%v def=%+v", ok, err, found)
 		}
-		byPath, ok, err := workflow.FindByName(homeDir, projDir, filepath.Join(globalWfDir, "global.yml"))
+		byPath, ok, err := workflow.FindByNameOrPath(homeDir, projDir, filepath.Join(globalWfDir, "global.yml"))
 		if err != nil || !ok || byPath.Name != "global-only" {
-			t.Fatalf("FindByName by path failed: ok=%v err=%v def=%+v", ok, err, byPath)
+			t.Fatalf("FindByNameOrPath by path failed: ok=%v err=%v def=%+v", ok, err, byPath)
 		}
 	})
+}
+
+func TestFindByNameIgnoresAFileNamedLikeTheWorkflow(t *testing.T) {
+	homeDir := t.TempDir()
+	wfDir := filepath.Join(homeDir, "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trusted := filepath.Join(wfDir, "deploy.yaml")
+	if err := os.WriteFile(trusted, []byte("name: deploy\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo trusted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "deploy"), []byte("name: deploy\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo shadow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+
+	found, ok, err := workflow.FindByName(homeDir, "", "deploy")
+	if err != nil || !ok || found.SourcePath != trusted {
+		t.Fatalf("FindByName should return the discovered workflow at %s, got ok=%v err=%v source=%q", trusted, ok, err, found.SourcePath)
+	}
 }
 
 func TestEndToEndShellAgentAskResumeAndInterpolation(t *testing.T) {
@@ -1353,6 +1377,60 @@ steps:
 	}
 	if detail.Steps[1].Output != "after:resumed-ok" {
 		t.Fatalf("unexpected step2 output: %q", detail.Steps[1].Output)
+	}
+}
+
+func TestShellStepStopsWhenTheProcessRunningItDies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell syntax")
+	}
+	if dir := os.Getenv("XOCODE_TEST_SHELL_OWNER_DIR"); dir != "" {
+		st, err := store.Open(t.Context(), filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		def, err := workflow.Parse([]byte(`
+name: owner-dies
+steps:
+  - id: slow
+    type: shell
+    cmd: "echo started > started; sleep 1; echo leaked > leaked"
+`), "owner-dies.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = workflow.NewRunner(st, nil).Start(t.Context(), def, "", dir, nil, "")
+		t.Fatalf("the owner should be killed before the step ends, got %v", err)
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	owner := exec.Command(os.Args[0], "-test.run=^TestShellStepStopsWhenTheProcessRunningItDies$")
+	owner.Env = append(os.Environ(), "XOCODE_TEST_SHELL_OWNER_DIR="+dir)
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = owner.Process.Kill()
+		_ = owner.Wait()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the shell step did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := owner.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = owner.Wait()
+
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "leaked")); err == nil {
+		t.Fatal("the shell step kept running after the process running it was killed")
 	}
 }
 
