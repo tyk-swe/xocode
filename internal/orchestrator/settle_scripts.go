@@ -40,7 +40,7 @@ func runProjectSettleScript(ctx context.Context, cwd, command string) (string, *
 
 func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
 	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok || proj.Thread.DeletedAt != nil || proj.Thread.WorktreePath == "" {
+	if err != nil || !ok || proj.Thread.DeletedAt != nil || !proj.Thread.WorktreeOwned {
 		return err
 	}
 	project, found, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
