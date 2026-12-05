@@ -2752,6 +2752,9 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 		{"defaults.interaction_mode", "plan"},
 		{"defaults.use_worktree", "true"},
 		{"defaults.auto_checkpoint", "false"},
+		{"settlement.after_days", "2.5"},
+		{"settlement.settle_on_pull_request_terminal", "false"},
+		{"settlement.keep_threads_with_pull_requests", "true"},
 		{"providers.codex.display_name", "Codex CLI"},
 	} {
 		if _, _, err := runCLI(t, homeDir, adapters, "config", "set", kv[0], kv[1]); err != nil {
@@ -2771,7 +2774,9 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if cfg.Defaults.Provider != "codex" || cfg.Defaults.Effort != "high" || !cfg.Defaults.FastMode ||
 		cfg.Defaults.FollowUpBehavior != "queue" || cfg.Defaults.RuntimeMode != domain.RuntimeModeAuto ||
 		cfg.Defaults.InteractionMode != domain.InteractionModePlan || !cfg.Defaults.UseWorktree ||
-		cfg.Defaults.AutoCheckpointEnabled() || cfg.Providers["codex"].DisplayName != "Codex CLI" {
+		cfg.Defaults.AutoCheckpointEnabled() || cfg.Providers["codex"].DisplayName != "Codex CLI" ||
+		cfg.Settlement.EffectiveAfterDays() != 2.5 || cfg.Settlement.EffectiveSettleOnPullRequestTerminal() ||
+		!cfg.Settlement.KeepThreadsWithPullRequests {
 		t.Fatalf("unexpected saved config: %+v", cfg)
 	}
 
@@ -2869,5 +2874,57 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if proj.Thread.Title != "Updated Title" || proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess ||
 		proj.Thread.InteractionMode != domain.InteractionModeDefault || proj.Thread.ArchivedAt != nil {
 		t.Fatalf("unexpected thread state after rename/mode/unarchive: %+v", proj.Thread)
+	}
+}
+
+func TestCLIThreadAutoSettle(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
+		"--worktree=false", "--title", "Auto Settle", "--json")
+	if err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &started); err != nil {
+		t.Fatalf("unmarshal started: %v", err)
+	}
+	prefix := string(started.Thread.ID)[:12]
+
+	neverOut, _, err := runCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "never", "--json")
+	if err != nil {
+		t.Fatalf("thread auto-settle never: %v", err)
+	}
+	var never struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(neverOut), &never); err != nil {
+		t.Fatalf("unmarshal never result: %v", err)
+	}
+	if never.Thread.AutoSettleDisabledAt == nil {
+		t.Fatalf("expected never to set AutoSettleDisabledAt: %+v", never.Thread)
+	}
+
+	defaultOut, _, err := runCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "default", "--json")
+	if err != nil {
+		t.Fatalf("thread auto-settle default: %v", err)
+	}
+	var restored struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(defaultOut), &restored); err != nil {
+		t.Fatalf("unmarshal default result: %v", err)
+	}
+	if restored.Thread.AutoSettleDisabledAt != nil {
+		t.Fatalf("expected default to clear AutoSettleDisabledAt: %+v", restored.Thread)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "sometimes"); err == nil {
+		t.Fatal("expected an invalid auto-settle behavior to fail")
 	}
 }

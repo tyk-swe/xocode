@@ -11,7 +11,7 @@
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
   - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
   - **Steering by Restart**: A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
-  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it. A background sweep also settles inactive finished threads, or threads whose linked pull request has merged or closed. Pinned threads, threads opted out with `thread auto-settle <thread-id> never`, and threads with queued work, pending requests, or awaited background work stay open. A snoozed thread is not settled for inactivity until its snooze ends. The sweep runs every minute while a writing xocode process is open and uses the last known state of linked pull requests. `[settlement]` in `config.toml` sets `after_days` (default 7), `settle_on_pull_request_terminal` (default true) and `keep_threads_with_pull_requests` (default false).
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -156,6 +156,7 @@ xocode thread show <thread-id>
 xocode thread rename <thread-id> <title>
 xocode thread move <thread-id> --project <id|path> [--directory <path>]
 xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]
+xocode thread auto-settle <thread-id> <never|default>
 xocode thread archive <thread-id>
 xocode thread unarchive <thread-id>
 xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
@@ -287,6 +288,7 @@ xocode version
 | `/project add [path]` | Add a project directory |
 | `/rename [title]` | Rename the thread |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
+| `/auto-settle` | Toggle whether the thread can settle automatically |
 | `/delete` | Delete the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
 | `/merge-back` | Hand this fork's work to its parent thread |
@@ -312,7 +314,7 @@ xocode version
 
 ## Configuration & Custom ACP Agents
 
-Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`. A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in:
+Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`. A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.:
 
 ```toml
 # db_path = "/custom/path/state.db"  (optional, defaults to state.db in the home)
@@ -328,6 +330,11 @@ interaction_mode = "default"
 use_worktree = false
 auto_checkpoint = true
 usage_limit_retry = true
+
+[settlement]
+after_days = 7
+settle_on_pull_request_terminal = true
+keep_threads_with_pull_requests = false
 
 [providers.claude]
 driver = "claude"

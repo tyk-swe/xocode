@@ -120,6 +120,7 @@ type Backend interface {
 	RenameThread(ctx context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error)
 	SetThreadPinned(ctx context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error)
 	SetThreadSettled(ctx context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error)
+	SetThreadAutoSettleDisabled(ctx context.Context, threadID domain.ThreadID, disabled bool) (domain.ThreadProjection, error)
 	MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	ArchiveThread(ctx context.Context, threadID domain.ThreadID) error
 	UnarchiveThread(ctx context.Context, threadID domain.ThreadID) error

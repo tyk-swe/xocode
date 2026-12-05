@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -62,6 +63,8 @@ type PullRequestReadResult struct {
 	CommentCount      int                       `json:"commentCount,omitempty"`
 	ReviewCount       int                       `json:"reviewCount,omitempty"`
 	ReviewDecision    string                    `json:"reviewDecision,omitempty"`
+	ClosedAt          *time.Time                `json:"closedAt,omitempty"`
+	MergedAt          *time.Time                `json:"mergedAt,omitempty"`
 	Body              string                    `json:"body,omitempty"`
 	CheckRuns         []PullRequestCheck        `json:"checkRuns,omitempty"`
 	ReviewThreads     []PullRequestReviewThread `json:"reviewThreads,omitempty"`

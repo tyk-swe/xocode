@@ -36,6 +36,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadShowCmd(st),
 		newThreadRenameCmd(st),
 		newThreadMoveCmd(st),
+		newThreadAutoSettleCmd(st),
 		newThreadArchiveCmd(st),
 		newThreadUnarchiveCmd(st),
 		newThreadModeCmd(st),
@@ -519,6 +520,9 @@ func formatThreadListStatus(s domain.ThreadShell) string {
 		}
 		status += fmt.Sprintf(" (pending %s)", kind)
 	}
+	if s.Settled {
+		status += " (settled)"
+	}
 	if s.ArchivedAt != nil {
 		status += " (archived)"
 	}
@@ -906,6 +910,52 @@ func newThreadMoveCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Destination project ID, workspace path, or title")
 	cmd.Flags().StringVar(&directoryFlag, "directory", "", "Existing directory for the thread (default: project root)")
 	return cmd
+}
+
+func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "auto-settle <thread-id> <never|default>",
+		Short: "Set whether a thread is exempt from automatic settlement",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var disabled bool
+			switch strings.ToLower(strings.TrimSpace(args[1])) {
+			case "never":
+				disabled = true
+			case "default":
+				disabled = false
+			default:
+				return fmt.Errorf("expected never or default, got %q", args[1])
+			}
+			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				command := domain.ThreadAutoSettleSetCommand{
+					BaseCommand: newBaseCommand(tid, domain.CmdThreadAutoSettleSet),
+					Disabled:    disabled,
+				}
+				if _, err := a.Submit(ctx, command); err != nil {
+					return err
+				}
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
+					return err
+				}
+				behavior := "default"
+				if disabled {
+					behavior = "never"
+				}
+				return st.writeResult(cmd, map[string]any{
+					"threadId":  tid,
+					"behavior":  behavior,
+					"thread":    proj.Thread,
+					"updatedAt": proj.Thread.UpdatedAt,
+				}, "Thread %s auto-settle behavior: %s\n", tid, behavior)
+			})
+		},
+	}
 }
 
 func newThreadArchiveCmd(st *rootState) *cobra.Command {

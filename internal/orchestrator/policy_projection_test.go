@@ -430,3 +430,264 @@ func TestApplyEventRollbackSupersedesPlansCancelsRequestsAndMatchesReplay(t *tes
 		t.Fatalf("expected shell cleared after rollback, plan=%v req=%+v", shell.HasActionablePlan, shell.PendingRuntimeRequest)
 	}
 }
+
+func TestDecideThreadAutoSettle(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	threadID := domain.NewThreadID()
+	createdAt := now.Add(-8 * 24 * time.Hour)
+
+	baseProjection := func() domain.ThreadProjection {
+		runID := domain.NewRunID()
+		completedAt := createdAt.Add(time.Hour)
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:        threadID,
+				CreatedAt: createdAt,
+				UpdatedAt: createdAt,
+			},
+			Runs: []domain.Run{{
+				ID:          runID,
+				ThreadID:    threadID,
+				Ordinal:     1,
+				Status:      domain.RunStatusCompleted,
+				RequestedAt: createdAt,
+				CompletedAt: &completedAt,
+			}},
+		}
+	}
+	baseCommand := func() domain.ThreadAutoSettleCommand {
+		return domain.ThreadAutoSettleCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: domain.NewCommandID(),
+				ThreadID:  threadID,
+				Type:      domain.CmdThreadAutoSettle,
+			},
+			InactivityDays:              7,
+			SettleOnPullRequestTerminal: true,
+		}
+	}
+
+	t.Run("settles after the configured inactivity", func(t *testing.T) {
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(baseProjection(), baseCommand(), now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt == nil || !decision.Projection.Thread.SettledAt.Equal(now) {
+			t.Fatalf("expected the inactive thread settled at %v, got %+v", now, decision.Projection.Thread.SettledAt)
+		}
+	})
+
+	blockers := []struct {
+		name  string
+		alter func(*domain.ThreadProjection, *domain.ThreadAutoSettleCommand)
+	}{
+		{"pinned", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) { p.Thread.PinnedAt = &createdAt }},
+		{"opted out", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) {
+			p.Thread.AutoSettleDisabledAt = &createdAt
+		}},
+		{"active run", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) {
+			p.Runs[0].Status = domain.RunStatusRunning
+		}},
+		{"queued message", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) {
+			p.Runs[0].Status = domain.RunStatusQueued
+		}},
+		{"pending request", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{ID: domain.NewRuntimeRequestID(), ThreadID: threadID, Status: domain.RuntimeRequestPending}}
+		}},
+		{"waited background work", func(p *domain.ThreadProjection, _ *domain.ThreadAutoSettleCommand) {
+			p.Thread.BackgroundWaits = []domain.BackgroundWaitTask{{TaskID: "bg", Awaited: true}}
+		}},
+		{"watched pull request", func(_ *domain.ThreadProjection, c *domain.ThreadAutoSettleCommand) {
+			c.PullRequests = []domain.ThreadLinkedPullRequest{{Host: "github.com", Repository: "owner/repo", Number: 1, Watching: true}}
+		}},
+		{"kept pull request", func(_ *domain.ThreadProjection, c *domain.ThreadAutoSettleCommand) {
+			c.KeepThreadsWithPullRequests = true
+			c.PullRequests = []domain.ThreadLinkedPullRequest{{Host: "github.com", Repository: "owner/repo", Number: 1}}
+		}},
+	}
+	for _, tc := range blockers {
+		t.Run("blocked by "+tc.name, func(t *testing.T) {
+			proj, cmd := baseProjection(), baseCommand()
+			tc.alter(&proj, &cmd)
+			decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+			if err != nil {
+				t.Fatalf("DecideThreadAutoSettle: %v", err)
+			}
+			if decision.Projection.Thread.SettledAt != nil || len(decision.Events) != 0 {
+				t.Fatalf("expected no settlement, got settledAt=%v events=%d", decision.Projection.Thread.SettledAt, len(decision.Events))
+			}
+		})
+	}
+
+	t.Run("system messages do not reset inactivity", func(t *testing.T) {
+		proj := baseProjection()
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleSystem, Text: "notification", CreatedAt: now, UpdatedAt: now,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt == nil {
+			t.Fatal("expected a system notification not to keep the thread active")
+		}
+	})
+
+	t.Run("merged pull request settles recent work", func(t *testing.T) {
+		proj := baseProjection()
+		userAt := now.Add(-3 * time.Hour)
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorUser, Text: "finish it", CreatedAt: userAt, UpdatedAt: userAt,
+		}}
+		mergedAt := now.Add(-time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt == nil {
+			t.Fatal("expected the merged pull request to settle its thread")
+		}
+	})
+
+	t.Run("run completion after merge does not block settlement", func(t *testing.T) {
+		proj := baseProjection()
+		userAt := now.Add(-3 * time.Hour)
+		completedAt := now.Add(-time.Hour)
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorUser, Text: "finish it", CreatedAt: userAt, UpdatedAt: userAt,
+		}}
+		proj.Runs[0].CompletedAt = &completedAt
+		mergedAt := now.Add(-2 * time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt == nil {
+			t.Fatal("expected the merged pull request to settle the thread after its run completed")
+		}
+	})
+
+	t.Run("user activity after merge wins", func(t *testing.T) {
+		proj := baseProjection()
+		userAt := now.Add(-time.Hour)
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorUser, Text: "continue", CreatedAt: userAt, UpdatedAt: userAt,
+		}}
+		mergedAt := now.Add(-2 * time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt != nil {
+			t.Fatal("expected user activity after the merge to keep the thread active")
+		}
+	})
+
+	t.Run("work another agent sent after a merge keeps the thread open", func(t *testing.T) {
+		proj := baseProjection()
+		sentAt := now.Add(-time.Hour)
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorAgent, CreationSource: domain.CreationSourceProvider, Text: "follow up", CreatedAt: sentAt, UpdatedAt: sentAt,
+		}}
+		mergedAt := now.Add(-2 * time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt != nil {
+			t.Fatal("an old merge settled a thread that an agent sent new work to")
+		}
+	})
+
+	t.Run("follow-ups xocode generates after a merge do not count as user activity", func(t *testing.T) {
+		proj := baseProjection()
+		followUpAt := now.Add(-time.Hour)
+		proj.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorSystem, CreationSource: domain.CreationSourceSystem, Text: "PR merged", CreatedAt: followUpAt, UpdatedAt: followUpAt,
+		}, {
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorAgent, CreationSource: domain.CreationSourceSystem, Text: "delegated task finished", CreatedAt: followUpAt, UpdatedAt: followUpAt,
+		}}
+		completedAt := now.Add(-30 * time.Minute)
+		proj.Runs = append(proj.Runs, domain.Run{
+			ID: domain.NewRunID(), ThreadID: threadID, Ordinal: 2, Status: domain.RunStatusCompleted, RequestedAt: followUpAt, CompletedAt: &completedAt,
+		})
+		mergedAt := now.Add(-2 * time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt == nil {
+			t.Fatal("a system follow-up after the merge kept the thread from settling")
+		}
+	})
+
+	t.Run("a snoozed thread does not settle for inactivity until its snooze ends", func(t *testing.T) {
+		proj := baseProjection()
+		snoozedUntil := now.Add(time.Hour)
+		proj.Thread.SnoozedUntil = &snoozedUntil
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt != nil {
+			t.Fatal("an inactive thread settled while it was still snoozed")
+		}
+		woken, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), snoozedUntil.Add(6*24*time.Hour))
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if woken.Projection.Thread.SettledAt != nil {
+			t.Fatal("inactivity was not measured from the end of the snooze")
+		}
+		woken, err = CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), snoozedUntil.Add(8*24*time.Hour))
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if woken.Projection.Thread.SettledAt == nil {
+			t.Fatal("a thread that stayed inactive after its snooze ended never settled")
+		}
+	})
+
+	t.Run("never setting blocks evaluation", func(t *testing.T) {
+		setting, err := CommandPolicy{}.DecideThreadAutoSettleSet(baseProjection(), domain.ThreadAutoSettleSetCommand{
+			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdThreadAutoSettleSet},
+			Disabled:    true,
+		}, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettleSet: %v", err)
+		}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(setting.Projection, baseCommand(), now.Add(365*24*time.Hour))
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt != nil {
+			t.Fatal("expected the per-thread never setting to block automatic settlement")
+		}
+	})
+}

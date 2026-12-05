@@ -14,6 +14,7 @@ const (
 	ThreadRename     ID = "thread.rename"
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
+	ThreadAutoSettle ID = "thread.auto-settle"
 	ThreadArchive    ID = "thread.archive"
 	ThreadDelete     ID = "thread.delete"
 	ThreadFork       ID = "thread.fork"
@@ -125,6 +126,7 @@ var commands = []Command{
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
+	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle"},
 	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive"},
 	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},

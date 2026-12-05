@@ -13,6 +13,8 @@ const (
 	CmdThreadWorkspaceMove      CommandType = "thread.workspace.move"
 	CmdThreadPinSet             CommandType = "thread.pin.set"
 	CmdThreadSettleSet          CommandType = "thread.settle.set"
+	CmdThreadAutoSettleSet      CommandType = "thread.auto-settle.set"
+	CmdThreadAutoSettle         CommandType = "thread.auto-settle"
 	CmdThreadPendingSettleSet   CommandType = "thread.pending-settle.set"
 	CmdThreadSnoozeSet          CommandType = "thread.snooze.set"
 	CmdThreadReadMark           CommandType = "thread.read.mark"
@@ -153,6 +155,19 @@ type ThreadPinSetCommand struct {
 type ThreadSettleSetCommand struct {
 	BaseCommand
 	Settled bool `json:"settled"`
+}
+
+type ThreadAutoSettleSetCommand struct {
+	BaseCommand
+	Disabled bool `json:"disabled"`
+}
+
+type ThreadAutoSettleCommand struct {
+	BaseCommand
+	InactivityDays              float64                   `json:"inactivityDays"`
+	SettleOnPullRequestTerminal bool                      `json:"settleOnPullRequestTerminal"`
+	KeepThreadsWithPullRequests bool                      `json:"keepThreadsWithPullRequests"`
+	PullRequests                []ThreadLinkedPullRequest `json:"pullRequests,omitempty"`
 }
 
 type ThreadReadMarkCommand struct {

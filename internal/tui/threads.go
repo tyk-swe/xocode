@@ -19,6 +19,7 @@ const (
 	flagPinned threadFlag = iota
 	flagSettled
 	flagArchived
+	flagAutoSettleDisabled
 )
 
 type threadUndo struct {
@@ -34,6 +35,8 @@ func (f threadFlag) of(thread domain.ThreadShell) bool {
 		return thread.Pinned
 	case flagSettled:
 		return thread.Settled
+	case flagAutoSettleDisabled:
+		return thread.AutoSettleDisabled
 	default:
 		return thread.ArchivedAt != nil
 	}
@@ -49,6 +52,10 @@ func (f threadFlag) notice(value bool) string {
 		return "Settled thread"
 	case f == flagSettled:
 		return "Reactivated thread"
+	case f == flagAutoSettleDisabled && value:
+		return "Auto-settle disabled"
+	case f == flagAutoSettleDisabled:
+		return "Auto-settle enabled"
 	case value:
 		return "Archived thread"
 	default:
@@ -65,6 +72,10 @@ func (m Model) setThreadFlagCmd(flag threadFlag, id domain.ThreadID, value bool,
 	case flagSettled:
 		return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
 			return b.SetThreadSettled(ctx, id, value)
+		})
+	case flagAutoSettleDisabled:
+		return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+			return b.SetThreadAutoSettleDisabled(ctx, id, value)
 		})
 	default:
 		return m.actionCmd(notice, true, func(ctx context.Context, b Backend) error {
