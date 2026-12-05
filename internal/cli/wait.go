@@ -19,13 +19,8 @@ type waitOutputOptions struct {
 	initialSeen map[domain.TurnItemID]domain.TurnItemStatus
 }
 
-func (s *rootState) drainWatching(
-	ctx context.Context,
-	a *app.App,
-	out io.Writer,
-	relevant func(domain.ThreadShell) bool,
-) error {
-	stopWatching := s.watchRequests(ctx, a, out, relevant)
+func (s *rootState) drainWatching(ctx context.Context, a *app.App, out io.Writer) error {
+	stopWatching := s.watchRequests(ctx, a, out, everyThread)
 	defer stopWatching()
 	return a.Drain(ctx)
 }
@@ -39,9 +34,16 @@ func (s *rootState) awaitMessage(
 	opts waitOutputOptions,
 ) (domain.Run, domain.ThreadProjection, error) {
 	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
-	stopWatching := s.watchActivity(ctx, a, out, threadAndSubagents(threadID), threadID, opts.initialSeen, showProgress)
+	stopWatching := s.watchActivity(ctx, a, out, awaitedRequests(a, threadID), threadID, opts.initialSeen, showProgress)
 	defer stopWatching()
 	return a.WaitForSentMessage(ctx, threadID, messageID)
+}
+
+func awaitedRequests(a *app.App, threadID domain.ThreadID) func(domain.ThreadShell) bool {
+	if a.IsReader() {
+		return threadAndSubagents(threadID)
+	}
+	return everyThread
 }
 
 func (s *rootState) finishAwaitedMessage(

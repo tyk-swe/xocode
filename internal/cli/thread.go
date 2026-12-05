@@ -1209,8 +1209,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 					targetReq = &cp
 				}
 
-				raw := cmp.Or(strings.TrimSpace(decisionFlag), strings.TrimSpace(optionFlag), string(domain.ApprovalAccept))
-				decision, err := parseApprovalDecision(raw, targetReq)
+				decision, err := parseApprovalDecision(approvalChoice(cmd, decisionFlag, optionFlag), targetReq)
 				if err != nil {
 					return err
 				}
@@ -1344,7 +1343,17 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func approvalChoice(cmd *cobra.Command, decision, option string) string {
+	if !cmd.Flags().Changed("decision") && !cmd.Flags().Changed("option") {
+		return string(domain.ApprovalAccept)
+	}
+	return cmp.Or(strings.TrimSpace(decision), strings.TrimSpace(option))
+}
+
 func parseApprovalDecision(raw string, req *domain.RuntimeRequest) (domain.ApprovalDecision, error) {
+	if raw == "" {
+		return "", errors.New("approval decision must not be blank")
+	}
 	if req != nil && len(req.Options) > 0 {
 		if idx, err := strconv.Atoi(raw); err == nil && idx >= 1 && idx <= len(req.Options) {
 			return req.Options[idx-1].Decision, nil

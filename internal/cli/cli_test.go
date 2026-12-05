@@ -1115,6 +1115,12 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	if printed[1] != "--home" || printed[2] != homeDir {
 		t.Fatalf("the printed command must name the home in use, got %v", printed)
 	}
+	for _, blank := range []string{"--decision= ", "--option="} {
+		args := slices.Concat(printed[3:len(printed)-2], []string{blank})
+		if _, _, err := runCLI(t, printed[2], adapters, args...); err == nil {
+			t.Fatalf("a blank %q must be rejected instead of approving", blank)
+		}
+	}
 	if _, _, err := runCLI(t, printed[2], adapters, printed[3:]...); err != nil {
 		t.Fatalf("run the printed command %v: %v", printed, err)
 	}
@@ -1123,6 +1129,74 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Tests passed.") {
 		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
+	}
+}
+
+func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "shared")
+	initCLITestRepo(t, repoDir)
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	out, _, err := runCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--title", "other", "--json")
+	if err != nil {
+		t.Fatalf("create the other thread: %v", err)
+	}
+	var other struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	if err := json.Unmarshal([]byte(out), &other); err != nil {
+		t.Fatalf("decode the other thread: %v\n%s", err, out)
+	}
+	mockAdapter.EnqueueScript(
+		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Mine is done."}},
+		mock.TurnScript{
+			Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "rm -rf build"},
+			TextDeltas: []string{"Other is done."},
+		},
+	)
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "mine", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--wait")
+	}()
+	for !strings.Contains(stdout.String(), " started\n") {
+		select {
+		case err := <-done:
+			t.Fatalf("the waiting command ended early: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("the run was never announced: %q", stdout.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	mine := strings.Fields(stdout.String())[1]
+	waitForThread(t, homeDir, adapters, mine, "the running turn", providerTurnRunning(0))
+
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", string(other.Thread.ID), "clean", "--queue", "--wait=false"); err != nil {
+		t.Fatalf("send to the other thread from a second terminal: %v", err)
+	}
+	pending := waitForThread(t, homeDir, adapters, string(other.Thread.ID), "the other approval", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	printed := printedCommand(t, ctx, &stderr, done, string(pending.RuntimeRequests[0].ID)+" --decision accept")
+	if _, _, err := runCLI(t, homeDir, adapters, printed[3:]...); err != nil {
+		t.Fatalf("run the printed command %v: %v", printed, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false"); err != nil {
+		t.Fatalf("steer the waited run: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Mine is done.") {
+		t.Fatalf("the waiting command should print its own reply, got %q", stdout.String())
 	}
 }
 
