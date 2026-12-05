@@ -973,6 +973,22 @@ func (f *fakeBackend) SetThreadSettled(_ context.Context, threadID domain.Thread
 	return *p, nil
 }
 
+func (f *fakeBackend) SetThreadAutoSettleDisabled(_ context.Context, threadID domain.ThreadID, disabled bool) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	if disabled {
+		now := time.Now().UTC()
+		p.Thread.AutoSettleDisabledAt = &now
+	} else {
+		p.Thread.AutoSettleDisabledAt = nil
+	}
+	return *p, nil
+}
+
 func (f *fakeBackend) MarkThreadRead(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

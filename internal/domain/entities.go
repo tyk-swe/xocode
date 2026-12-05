@@ -98,6 +98,7 @@ type AppThread struct {
 	UpdatedAt              time.Time                 `json:"updatedAt"`
 	PinnedAt               *time.Time                `json:"pinnedAt,omitempty"`
 	SettledAt              *time.Time                `json:"settledAt,omitempty"`
+	AutoSettleDisabledAt   *time.Time                `json:"autoSettleDisabledAt,omitempty"`
 	PendingSettle          bool                      `json:"pendingSettle,omitempty"`
 	SnoozedUntil           *time.Time                `json:"snoozedUntil,omitempty"`
 	Tags                   []string                  `json:"tags,omitempty"`

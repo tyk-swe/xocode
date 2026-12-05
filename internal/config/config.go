@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -51,6 +53,23 @@ func (p ProviderInstanceConfig) IsEnabled() bool {
 	return p.Enabled == nil || *p.Enabled
 }
 
+type SettlementConfig struct {
+	AfterDays                   *float64 `toml:"after_days,omitempty" json:"afterDays,omitempty"`
+	SettleOnPullRequestTerminal *bool    `toml:"settle_on_pull_request_terminal,omitempty" json:"settleOnPullRequestTerminal,omitempty"`
+	KeepThreadsWithPullRequests bool     `toml:"keep_threads_with_pull_requests,omitempty" json:"keepThreadsWithPullRequests,omitempty"`
+}
+
+func (s SettlementConfig) EffectiveAfterDays() float64 {
+	if s.AfterDays == nil {
+		return 7
+	}
+	return *s.AfterDays
+}
+
+func (s SettlementConfig) EffectiveSettleOnPullRequestTerminal() bool {
+	return s.SettleOnPullRequestTerminal == nil || *s.SettleOnPullRequestTerminal
+}
+
 type DefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider" json:"provider"`
 	Model            string                    `toml:"model" json:"model"`
@@ -79,6 +98,7 @@ type Config struct {
 	EnvironmentLabel            string                                               `toml:"environment_label,omitempty" json:"environmentLabel,omitempty"`
 	CustomInstructions          string                                               `toml:"custom_instructions,omitempty" json:"customInstructions,omitempty"`
 	NewWorktreesStartFromOrigin bool                                                 `toml:"new_worktrees_start_from_origin,omitempty" json:"newWorktreesStartFromOrigin,omitempty"`
+	Settlement                  SettlementConfig                                     `toml:"settlement" json:"settlement"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
@@ -136,6 +156,10 @@ func DefaultConfig(homeDir string) Config {
 		DBPath:           filepath.Join(homeDir, DefaultDBFileName),
 		EnvironmentID:    domain.NewEnvironmentID(),
 		EnvironmentLabel: cmp.Or(strings.TrimSpace(hostname), "local"),
+		Settlement: SettlementConfig{
+			AfterDays:                   new(7.0),
+			SettleOnPullRequestTerminal: new(true),
+		},
 		Defaults: DefaultsConfig{
 			Provider:         domain.DefaultInstanceIDForDriver(domain.DriverClaude),
 			Model:            "claude-opus-5-5",
@@ -195,6 +219,12 @@ func LoadFromDir(homeDir string) (Config, error) {
 	cfg.EnvironmentLabel = cmp.Or(strings.TrimSpace(parsed.EnvironmentLabel), cfg.EnvironmentLabel)
 	cfg.CustomInstructions = parsed.CustomInstructions
 	cfg.NewWorktreesStartFromOrigin = parsed.NewWorktreesStartFromOrigin
+	cfg.Settlement.AfterDays = cmp.Or(parsed.Settlement.AfterDays, cfg.Settlement.AfterDays)
+	cfg.Settlement.SettleOnPullRequestTerminal = cmp.Or(parsed.Settlement.SettleOnPullRequestTerminal, cfg.Settlement.SettleOnPullRequestTerminal)
+	cfg.Settlement.KeepThreadsWithPullRequests = parsed.Settlement.KeepThreadsWithPullRequests
+	if err := validateSettlement(cfg.Settlement); err != nil {
+		return Config{}, err
+	}
 	if len(parsed.MCPServers) > 0 {
 		cfg.MCPServers = make(map[string]domain.MCPServerConfig, len(parsed.MCPServers))
 		for rawName, server := range parsed.MCPServers {
@@ -338,7 +368,18 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 	return merged
 }
 
+func validateSettlement(s SettlementConfig) error {
+	maxDays := float64(math.MaxInt64) / float64(24*time.Hour)
+	if s.AfterDays != nil && (*s.AfterDays <= 0 || *s.AfterDays > maxDays || math.IsNaN(*s.AfterDays) || math.IsInf(*s.AfterDays, 0)) {
+		return fmt.Errorf("invalid settlement.after_days %v: expected a positive number of days", *s.AfterDays)
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
+	if err := validateSettlement(cfg.Settlement); err != nil {
+		return err
+	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
 		return fmt.Errorf("invalid defaults.effort: %w", err)
 	}

@@ -399,3 +399,47 @@ func TestLoadDisabledImplicitDefaultProviderFallsBackAndSaves(t *testing.T) {
 		t.Fatalf("Save all-disabled config: %v", err)
 	}
 }
+
+func TestSettlementConfig(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(ConfigPath(dir), []byte(`
+[settlement]
+after_days = 2.5
+settle_on_pull_request_terminal = false
+keep_threads_with_pull_requests = true
+`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	loaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if loaded.Settlement.EffectiveAfterDays() != 2.5 || loaded.Settlement.EffectiveSettleOnPullRequestTerminal() || !loaded.Settlement.KeepThreadsWithPullRequests {
+		t.Fatalf("unexpected settlement config: %+v", loaded.Settlement)
+	}
+	if err := Save(loaded); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadFromDir after save: %v", err)
+	}
+	if reloaded.Settlement.EffectiveAfterDays() != 2.5 || reloaded.Settlement.EffectiveSettleOnPullRequestTerminal() || !reloaded.Settlement.KeepThreadsWithPullRequests {
+		t.Fatalf("settlement config did not round-trip: %+v", reloaded.Settlement)
+	}
+}
+
+func TestSettlementAfterDaysMustBePositive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(ConfigPath(dir), []byte(`
+[settlement]
+after_days = 0
+`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := LoadFromDir(dir); err == nil {
+		t.Fatal("expected nonpositive settlement.after_days to be rejected")
+	}
+}

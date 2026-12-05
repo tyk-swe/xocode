@@ -90,6 +90,14 @@ func appendGHHostArg(args []string, host string) []string {
 	return args
 }
 
+func parseGitHubTime(raw string) *time.Time {
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return nil
+	}
+	return &parsed
+}
+
 func parseActionsRunJob(rawLink string) (runID, jobID string) {
 	parts := strings.Split(rawLink, "/")
 	for i := 0; i < len(parts)-1; i++ {
@@ -111,7 +119,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	if target.Repository != "" {
 		args = append(args, "--repo", target.Repository)
 	}
-	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision")
+	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return PullRequestReadResult{}, err
@@ -148,6 +156,8 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			State string `json:"state"`
 		} `json:"reviews"`
 		ReviewDecision string `json:"reviewDecision"`
+		ClosedAt       string `json:"closedAt"`
+		MergedAt       string `json:"mergedAt"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return PullRequestReadResult{}, fmt.Errorf("parse gh pr view: %w", err)
@@ -172,6 +182,8 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		CommentCount:        len(raw.Comments),
 		ReviewCount:         len(raw.Reviews),
 		ReviewDecision:      raw.ReviewDecision,
+		ClosedAt:            parseGitHubTime(raw.ClosedAt),
+		MergedAt:            parseGitHubTime(raw.MergedAt),
 	}
 	for _, c := range raw.Checks {
 		name := c.Name

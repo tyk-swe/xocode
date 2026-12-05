@@ -220,6 +220,8 @@ type ThreadLinkedPullRequest struct {
 	LastReviewCount    int                    `json:"lastReviewCount,omitempty"`
 	LastReviewDecision string                 `json:"lastReviewDecision,omitempty"`
 	LastPolledAt       *time.Time             `json:"lastPolledAt,omitempty"`
+	ClosedAt           *time.Time             `json:"closedAt,omitempty"`
+	MergedAt           *time.Time             `json:"mergedAt,omitempty"`
 	IsDraft            *bool                  `json:"isDraft,omitempty"`
 	Watching           bool                   `json:"watching"`
 	WatchUntil         PullRequestWatchUntil  `json:"watchUntil,omitempty"`

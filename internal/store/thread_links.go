@@ -12,7 +12,7 @@ type ThreadLinkStore struct {
 	exec dbExecutor
 }
 
-type WatchedPullRequest struct {
+type ThreadPullRequestLink struct {
 	ThreadID domain.ThreadID                `json:"threadId"`
 	PR       domain.ThreadLinkedPullRequest `json:"pr"`
 }
@@ -71,20 +71,30 @@ func (s *ThreadLinkStore) ListPullRequests(ctx context.Context, threadID domain.
 	)
 }
 
-func (s *ThreadLinkStore) ListWatchedPullRequests(ctx context.Context) ([]WatchedPullRequest, error) {
+func (s *ThreadLinkStore) ListPullRequestLinks(ctx context.Context) ([]ThreadPullRequestLink, error) {
+	return queryRows(
+		ctx, s.exec, "thread link store list pr links",
+		scanThreadPullRequestLink,
+		"SELECT thread_id, payload_json FROM thread_pull_requests ORDER BY updated_at ASC",
+	)
+}
+
+func scanThreadPullRequestLink(r rowScanner) (ThreadPullRequestLink, error) {
+	var tid, raw string
+	if err := r.Scan(&tid, &raw); err != nil {
+		return ThreadPullRequestLink{}, err
+	}
+	var pr domain.ThreadLinkedPullRequest
+	if err := json.Unmarshal([]byte(raw), &pr); err != nil {
+		return ThreadPullRequestLink{}, err
+	}
+	return ThreadPullRequestLink{ThreadID: domain.ThreadID(tid), PR: pr}, nil
+}
+
+func (s *ThreadLinkStore) ListWatchedPullRequests(ctx context.Context) ([]ThreadPullRequestLink, error) {
 	return queryRows(
 		ctx, s.exec, "thread link store list watched prs",
-		func(r rowScanner) (WatchedPullRequest, error) {
-			var tid, raw string
-			if err := r.Scan(&tid, &raw); err != nil {
-				return WatchedPullRequest{}, err
-			}
-			var pr domain.ThreadLinkedPullRequest
-			if err := json.Unmarshal([]byte(raw), &pr); err != nil {
-				return WatchedPullRequest{}, err
-			}
-			return WatchedPullRequest{ThreadID: domain.ThreadID(tid), PR: pr}, nil
-		},
+		scanThreadPullRequestLink,
 		"SELECT thread_id, payload_json FROM thread_pull_requests WHERE watching = 1 AND state NOT IN ('merged', 'closed') ORDER BY updated_at ASC",
 	)
 }

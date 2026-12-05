@@ -665,6 +665,10 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.SetThreadPinned(ctx, SetThreadPinnedInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Pinned: c.Pinned})
 	case domain.ThreadSettleSetCommand:
 		return e.SetThreadSettled(ctx, SetThreadSettledInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Settled: c.Settled})
+	case domain.ThreadAutoSettleSetCommand:
+		return e.SetThreadAutoSettleDisabled(ctx, SetThreadAutoSettleDisabledInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Disabled: c.Disabled})
+	case domain.ThreadAutoSettleCommand:
+		return e.AutoSettleThread(ctx, c)
 	case domain.ThreadReadMarkCommand:
 		return e.markThreadReadCmd(ctx, c)
 	case domain.ThreadArchiveCommand:

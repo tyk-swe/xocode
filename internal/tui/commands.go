@@ -27,7 +27,7 @@ const helpKeyColumn = 24
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.RunStop, keymap.DiffOpen:
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.ThreadMergeBack:
 		return m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil &&
@@ -258,6 +258,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 	case keymap.ThreadSettle:
 		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
+	case keymap.ThreadAutoSettle:
+		return m.toggleThreadFlag(flagAutoSettleDisabled, m.activeThreadID)
 	case keymap.ThreadArchive:
 		return m.toggleThreadFlag(flagArchived, m.activeThreadID)
 	case keymap.ThreadDelete:

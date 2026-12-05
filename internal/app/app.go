@@ -98,6 +98,7 @@ type App struct {
 	forgeClient forge.Client
 	prWatcher   *forge.Watcher
 	prGuides    *forge.GuideRunner
+	settlement  *settlementSweeper
 	scheduler   *scheduler.Scheduler
 	tools       *mcpserver.Server
 	engine      *orchestrator.Engine
@@ -229,12 +230,15 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
 	a.scheduler = scheduler.New(st, a.engine, scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()))
 	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
+	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	if !a.IsReader() {
+		a.settlement.sweepOnce(ctx)
+		a.settlement.Start(context.Background())
 		a.secrets.StartSweeper(context.Background(), 0)
 		a.scheduler.Start(context.Background())
 		a.prWatcher.Start(context.Background())
@@ -257,6 +261,9 @@ func (a *App) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+		if a.settlement != nil {
+			a.settlement.Close()
+		}
 		if a.prWatcher != nil {
 			a.prWatcher.Close()
 		}
@@ -546,6 +553,11 @@ func (a *App) SetThreadSettled(ctx context.Context, input orchestrator.SetThread
 	return a.loadAfter(ctx, input.ThreadID, err)
 }
 
+func (a *App) SetThreadAutoSettleDisabled(ctx context.Context, input orchestrator.SetThreadAutoSettleDisabledInput) (domain.ThreadProjection, error) {
+	_, err := a.engine.SetThreadAutoSettleDisabled(ctx, input)
+	return a.loadAfter(ctx, input.ThreadID, err)
+}
+
 func (a *App) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	_, err := a.engine.MarkThreadRead(ctx, threadID)
 	return a.loadAfter(ctx, threadID, err)
@@ -747,6 +759,11 @@ func cloneBoolPtr(src *bool) *bool {
 func cloneConfig(cfg config.Config) config.Config {
 	out := cfg
 	out.Defaults.AutoCheckpoint = cloneBoolPtr(cfg.Defaults.AutoCheckpoint)
+	if cfg.Settlement.AfterDays != nil {
+		days := *cfg.Settlement.AfterDays
+		out.Settlement.AfterDays = &days
+	}
+	out.Settlement.SettleOnPullRequestTerminal = cloneBoolPtr(cfg.Settlement.SettleOnPullRequestTerminal)
 	if cfg.Providers != nil {
 		providers := make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig, len(cfg.Providers))
 		for id, p := range cfg.Providers {

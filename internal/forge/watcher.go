@@ -117,6 +117,8 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 		entry.PR.LastReviewCount = cur.ReviewCount
 		entry.PR.LastReviewDecision = cur.ReviewDecision
 		entry.PR.LastPolledAt = &now
+		entry.PR.ClosedAt = cur.ClosedAt
+		entry.PR.MergedAt = cur.MergedAt
 		if cur.State == domain.PullRequestStateMerged || cur.State == domain.PullRequestStateClosed {
 			entry.PR.Watching = false
 		} else if entry.PR.WatchUntil == domain.PullRequestWatchUntilChecks && curChecks != domain.PullRequestChecksPending {

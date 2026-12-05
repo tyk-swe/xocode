@@ -38,6 +38,11 @@ type ThreadSettledUpdatedPayload struct {
 	SettledAt *time.Time `json:"settledAt,omitempty"`
 }
 
+type ThreadAutoSettleUpdatedPayload struct {
+	Disabled   bool       `json:"disabled"`
+	DisabledAt *time.Time `json:"disabledAt,omitempty"`
+}
+
 type ThreadReadMarkedPayload struct {
 	ReadAt time.Time `json:"readAt"`
 }
@@ -248,6 +253,14 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			return err
 		}
 		proj.Thread.SettledAt = optionalEventTime(p.Settled, p.SettledAt, ev.OccurredAt)
+		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadAutoSettleUpdated:
+		p, err := decodePayload[ThreadAutoSettleUpdatedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.AutoSettleDisabledAt = optionalEventTime(p.Disabled, p.DisabledAt, ev.OccurredAt)
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadReadMarked:

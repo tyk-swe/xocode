@@ -158,6 +158,14 @@ func (b *TUIBackend) SetThreadSettled(ctx context.Context, threadID domain.Threa
 	})
 }
 
+func (b *TUIBackend) SetThreadAutoSettleDisabled(ctx context.Context, threadID domain.ThreadID, disabled bool) (domain.ThreadProjection, error) {
+	return b.app.SetThreadAutoSettleDisabled(ctx, orchestrator.SetThreadAutoSettleDisabledInput{
+		CommandID: domain.NewCommandID(),
+		ThreadID:  threadID,
+		Disabled:  disabled,
+	})
+}
+
 func (b *TUIBackend) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	return b.app.MarkThreadRead(ctx, threadID)
 }

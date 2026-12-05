@@ -27,6 +27,12 @@ type SetThreadSettledInput struct {
 	Settled   bool
 }
 
+type SetThreadAutoSettleDisabledInput struct {
+	CommandID domain.CommandID
+	ThreadID  domain.ThreadID
+	Disabled  bool
+}
+
 func (e *Engine) RenameThread(ctx context.Context, input RenameThreadInput) (domain.CommandReceipt, error) {
 	trimmed := strings.TrimSpace(input.Title)
 	if trimmed == "" {
@@ -59,6 +65,23 @@ func (e *Engine) SetThreadSettled(ctx context.Context, input SetThreadSettledInp
 			BaseCommand: base,
 			Settled:     input.Settled,
 		}, now)
+	})
+}
+
+func (e *Engine) SetThreadAutoSettleDisabled(ctx context.Context, input SetThreadAutoSettleDisabledInput) (domain.CommandReceipt, error) {
+	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadAutoSettleSet)
+	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadAutoSettleSet(proj, domain.ThreadAutoSettleSetCommand{
+			BaseCommand: base,
+			Disabled:    input.Disabled,
+		}, now)
+	})
+}
+
+func (e *Engine) AutoSettleThread(ctx context.Context, cmd domain.ThreadAutoSettleCommand) (domain.CommandReceipt, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadAutoSettle)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadAutoSettle(proj, cmd, now)
 	})
 }
 

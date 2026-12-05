@@ -21,6 +21,7 @@ type configShowOutput struct {
 	HomeDir            string                                                      `json:"homeDir"`
 	DBPath             string                                                      `json:"dbPath"`
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
+	Settlement         config.SettlementConfig                                     `json:"settlement"`
 	EffectiveSelection domain.ModelSelection                                       `json:"effectiveSelection"`
 	Providers          map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
@@ -58,6 +59,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				HomeDir:            cfg.HomeDir,
 				DBPath:             cfg.EffectiveDBPath(),
 				Defaults:           cfg.Defaults,
+				Settlement:         cfg.Settlement,
 				EffectiveSelection: cfg.DefaultModelSelection(),
 				Providers:          cfg.Providers,
 			}
@@ -81,6 +83,11 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
 			fmt.Fprintf(out, "  Usage Limit Retry:  %t\n", cfg.Defaults.UsageLimitRetryEnabled())
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Settlement:")
+			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
+			fmt.Fprintf(out, "  Settle On PR Merge Or Close:   %t\n", cfg.Settlement.EffectiveSettleOnPullRequestTerminal())
+			fmt.Fprintf(out, "  Keep Threads With Pull Requests: %t\n", cfg.Settlement.KeepThreadsWithPullRequests)
 
 			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
@@ -145,7 +152,8 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 		Long: `Set a configuration key in config.toml. Supported keys:
   defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
-  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, db_path,
+  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days,
+  settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
   providers.<id>.enabled, providers.<id>.workdir`,
 		Args: cobra.ExactArgs(2),
@@ -252,6 +260,27 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 		cfg.Defaults.UsageLimitRetry = &v
 		return nil
+	case "settlement.after_days":
+		days, err := strconv.ParseFloat(value, 64)
+		if err != nil || days <= 0 {
+			return fmt.Errorf("invalid positive number of days for %s: %q", key, value)
+		}
+		cfg.Settlement.AfterDays = &days
+		return nil
+	case "settlement.settle_on_pull_request_terminal":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Settlement.SettleOnPullRequestTerminal = &v
+		return nil
+	case "settlement.keep_threads_with_pull_requests":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Settlement.KeepThreadsWithPullRequests = v
+		return nil
 	case "db_path":
 		if value == "" {
 			return fmt.Errorf("db_path must not be empty")
@@ -302,5 +331,5 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path, providers.<id>.<field>)", key)
 }
