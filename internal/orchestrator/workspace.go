@@ -17,6 +17,7 @@ import (
 type threadWorkspace struct {
 	branch       string
 	worktreePath string
+	owned        bool
 	repoDir      string
 	created      *checkpoint.WorktreeInfo
 }
@@ -34,6 +35,7 @@ func provisionThreadWorkspace(ctx context.Context, project domain.Project, threa
 	return threadWorkspace{
 		branch:       cmp.Or(info.Branch, branch),
 		worktreePath: info.Path,
+		owned:        true,
 		repoDir:      project.WorkspaceRoot,
 		created:      info,
 	}, nil

@@ -470,8 +470,9 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 		b := ws.branch
 		w := ws.worktreePath
 		return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
-			Branch:       &b,
-			WorktreePath: &w,
+			Branch:        &b,
+			WorktreePath:  &w,
+			WorktreeOwned: ws.owned,
 		}, nil, nil)
 	}); err != nil {
 		_ = ws.discard(ctx)

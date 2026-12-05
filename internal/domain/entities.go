@@ -85,6 +85,7 @@ type AppThread struct {
 	InteractionMode        InteractionMode           `json:"interactionMode"`
 	Branch                 string                    `json:"branch,omitempty"`
 	WorktreePath           string                    `json:"worktreePath,omitempty"`
+	WorktreeOwned          bool                      `json:"worktreeOwned,omitempty"`
 	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
 	Lineage                ThreadLineage             `json:"lineage"`
 	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`

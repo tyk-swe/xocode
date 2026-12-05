@@ -753,6 +753,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		InteractionMode:    interactionMode,
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -913,7 +914,7 @@ func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteComman
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
 		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})
-		if strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
+		if change.proj.Thread.WorktreeOwned && strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
 			change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
 				Type:         domain.EffectWorktreeCleanup,
 				WorktreePath: change.proj.Thread.WorktreePath,
@@ -1040,6 +1041,7 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 		InteractionMode:    interactionMode,
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
 		Lineage: domain.ThreadLineage{
 			ParentThreadID:       &srcID,
 			RelationshipToParent: &rel,
@@ -1130,7 +1132,7 @@ func (e *Engine) resolveForkWorkspace(
 			wtPath = cmp.Or(strings.TrimSpace(strategy.WorktreePath), wtPath)
 			branch = cmp.Or(strings.TrimSpace(strategy.Branch), branch)
 		}
-		return threadWorkspace{branch: branch, worktreePath: wtPath}, nil
+		return threadWorkspace{branch: branch, worktreePath: wtPath, owned: srcProj.Thread.WorktreeOwned && wtPath == srcProj.Thread.WorktreePath}, nil
 	}
 	switch strategy.Type {
 	case "root":

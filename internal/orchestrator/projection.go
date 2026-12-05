@@ -19,9 +19,10 @@ type ThreadDeletedPayload struct {
 }
 
 type ThreadMetadataUpdatedPayload struct {
-	Title        *string `json:"title,omitempty"`
-	Branch       *string `json:"branch,omitempty"`
-	WorktreePath *string `json:"worktreePath,omitempty"`
+	Title         *string `json:"title,omitempty"`
+	Branch        *string `json:"branch,omitempty"`
+	WorktreePath  *string `json:"worktreePath,omitempty"`
+	WorktreeOwned bool    `json:"worktreeOwned,omitempty"`
 }
 
 type ThreadPinnedUpdatedPayload struct {
@@ -217,6 +218,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		if p.WorktreePath != nil {
 			proj.Thread.WorktreePath = *p.WorktreePath
+			proj.Thread.WorktreeOwned = p.WorktreeOwned
 		}
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
