@@ -1474,6 +1474,9 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 	if left := stored(); len(left) != 0 {
 		t.Fatalf("deleting the thread left its attachments behind: %v", left)
 	}
+	if out, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID, "--json"); err == nil {
+		t.Fatalf("a deleted thread should not be shown:\n%s", out)
+	}
 	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "look", "--attach", evidence); err == nil {
 		t.Fatal("a deleted thread should reject the message")
 	}

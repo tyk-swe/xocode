@@ -349,6 +349,9 @@ func (a *App) waitForRelayedMessage(
 				run.Status == domain.RunStatusQueued && run.QueueHeld) {
 			return run, proj, nil
 		}
+		if proj.Thread.DeletedAt != nil {
+			return domain.Run{}, proj, fmt.Errorf("%w: %s", orchestrator.ErrThreadDeleted, threadID)
+		}
 		if ownerExited {
 			return domain.Run{}, proj, ErrRelayOwnerGone
 		}

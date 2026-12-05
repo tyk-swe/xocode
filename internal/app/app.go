@@ -181,13 +181,14 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	st, err := store.Open(ctx, cfg.EffectiveDBPath())
+	st, access, err := openHome(ctx, cfg.EffectiveDBPath(), oc.sharedRead)
 	if err != nil {
-		return nil, fmt.Errorf("app: open store: %w", err)
+		return nil, fmt.Errorf("app: %w", err)
 	}
 	a := &App{
 		cfg:               cfg,
 		store:             st,
+		lock:              access.owner,
 		checkpoints:       checkpoint.NewStore(),
 		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
@@ -195,7 +196,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	ready := false
 	defer func() {
 		if !ready {
-			_ = a.Close(context.Background())
+			_ = errors.Join(a.Close(context.Background()), access.release())
 		}
 	}()
 
@@ -231,7 +232,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.scheduler = scheduler.New(st, a.engine)
 	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
 
-	a.lock, a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, oc.sharedRead, a.serveTools)
+	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}

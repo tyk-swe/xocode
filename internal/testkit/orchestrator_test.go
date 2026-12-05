@@ -3,6 +3,7 @@ package testkit
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1595,6 +1596,50 @@ func TestScenario9_DeletedThreadsRejectLifecycleCommands(t *testing.T) {
 	}
 }
 
+func TestScenario9_DeletingAThreadPurgesItsTranscript(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	const prompt, reply = "purge-me-prompt", "purge-me-reply"
+	id := h.CreateThread("Short lived").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{reply}})
+	sent := h.Send(id, prompt)
+	if run := h.WaitForRun(id, *sent.RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("run status = %s", run.Status)
+	}
+	deleteThreadAndSettle(t, h, id)
+
+	proj, found, err := h.Store.Projections().Get(ctx, id)
+	if err != nil || !found || proj.Thread.DeletedAt == nil {
+		t.Fatalf("the deleted thread should keep a tombstone: found=%v deletedAt=%v err=%v", found, proj.Thread.DeletedAt, err)
+	}
+	stored, err := json.Marshal(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := h.Store.Events().Read(ctx, store.EventQuery{ThreadID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		stored = append(stored, ev.Event.Payload...)
+	}
+	for _, text := range []string{prompt, reply} {
+		if strings.Contains(string(stored), text) {
+			t.Errorf("the deleted thread's storage still holds %q", text)
+		}
+	}
+	rebuilt, found, err := h.Engine.RebuildThreadProjection(ctx, id)
+	if err != nil || !found || rebuilt.Thread.DeletedAt == nil {
+		t.Fatalf("the remaining events should rebuild the tombstone: found=%v err=%v", found, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := h.Engine.WaitForRun(waitCtx, id, *sent.RunID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
+		t.Fatalf("waiting on a purged thread should report the deletion, got %v", err)
+	}
+}
+
 func deleteThreadAndSettle(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID) {
 	t.Helper()
 	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
@@ -1883,12 +1928,21 @@ func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *test
 	running := h.Send(tid, "Long task")
 	waitForRunningRun(h, tid, *running.RunID)
 	queued := h.Send(tid, "Afterwards", func(c *domain.MessageDispatchCommand) { c.ExplicitQueue = true })
+	sub := h.Engine.Subscribe(tid)
+	defer sub.Close()
 
 	deleteThreadAndSettle(t, h, tid)
 
-	proj, _, err := h.Engine.GetThreadProjection(context.Background(), tid)
-	if err != nil {
-		t.Fatalf("GetThreadProjection: %v", err)
+	var proj domain.ThreadProjection
+	for proj.Thread.DeletedAt == nil {
+		select {
+		case live := <-sub.Events():
+			if live.Projection != nil {
+				proj = *live.Projection
+			}
+		default:
+			t.Fatal("the deletion was never published")
+		}
 	}
 	if got := runByID(proj, *running.RunID).Status; got != domain.RunStatusInterrupted {
 		t.Fatalf("expected the active run to be interrupted, got %s", got)

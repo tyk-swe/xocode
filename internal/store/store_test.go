@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -542,6 +543,54 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 		_ = reopened.Close()
 		t.Fatalf("expected Open to reject schema version %d > %d", futureVersion, len(migrations))
 	}
+}
+
+func TestOpenKeepsTheDatabaseAndItsDirectoryPrivate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assertPrivate := func(paths ...string) {
+		t.Helper()
+		for _, path := range paths {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("stat %s: %v", path, err)
+			}
+			if mode := info.Mode().Perm(); mode&0o077 != 0 {
+				t.Errorf("%s has mode %#o, other local users can read it", path, mode)
+			}
+		}
+	}
+
+	home := filepath.Join(t.TempDir(), "fresh")
+	dbPath := filepath.Join(home, "state.db")
+	fresh, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := fresh.Projects().Upsert(ctx, domain.Project{ID: "proj_private", Title: "private", WorkspaceRoot: home}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	assertPrivate(home, dbPath, dbPath+"-wal", dbPath+"-shm")
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.WriteFile(sidecar, nil, 0o644); err != nil {
+			t.Fatalf("leave %s behind: %v", sidecar, err)
+		}
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatalf("chmod %s: %v", path, err)
+		}
+	}
+	legacy, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	assertPrivate(dbPath, dbPath+"-wal", dbPath+"-shm")
 }
 
 func TestRelayClaimAtomicAndTxRelayReset(t *testing.T) {

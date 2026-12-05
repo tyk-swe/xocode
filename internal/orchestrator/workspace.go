@@ -99,6 +99,9 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 	if err := w.removeUnreferencedAttachments(ctx, proj); err != nil {
 		return err
 	}
+	if err := w.engine.purgeDeletedTranscript(ctx, eff.ThreadID); err != nil {
+		return err
+	}
 	if w.engine.checkpoints == nil {
 		return nil
 	}
@@ -118,6 +121,22 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 		}
 	}
 	return nil
+}
+
+func (e *Engine) purgeDeletedTranscript(ctx context.Context, threadID domain.ThreadID) error {
+	unlock := e.lockThread(threadID)
+	defer unlock()
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
+	if err != nil || !ok || proj.Thread.DeletedAt == nil {
+		return err
+	}
+	tombstone := domain.ThreadProjection{Thread: proj.Thread, UpdatedAt: proj.UpdatedAt}
+	return e.store.WithTx(ctx, func(tx *store.Tx) error {
+		if err := tx.Events().DeleteThreadEventsExcept(ctx, threadID, domain.EventThreadCreated, domain.EventThreadDeleted); err != nil {
+			return err
+		}
+		return tx.Projections().Upsert(ctx, tombstone, 0)
+	})
 }
 
 func (w *EffectWorker) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {

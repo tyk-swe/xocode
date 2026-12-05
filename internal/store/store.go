@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -42,13 +43,20 @@ type Tx struct {
 }
 
 func Open(ctx context.Context, dbPath string) (*Store, error) {
+	return open(ctx, dbPath, (*Store).migrate)
+}
+
+func OpenCurrent(ctx context.Context, dbPath string) (*Store, error) {
+	return open(ctx, dbPath, (*Store).requireCurrentSchema)
+}
+
+func open(ctx context.Context, dbPath string, prepareSchema func(*Store, context.Context) error) (*Store, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("store: dbPath must not be empty")
 	}
 	if dbPath != ":memory:" {
-		dir := filepath.Dir(dbPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("store: create db dir %s: %w", dir, err)
+		if err := createPrivateDatabase(dbPath); err != nil {
+			return nil, err
 		}
 	}
 
@@ -72,11 +80,48 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	s := &Store{db: db, path: dbPath}
-	if err := s.migrate(ctx); err != nil {
+	if err := prepareSchema(s, ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+func createPrivateDatabase(dbPath string) error {
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("store: create db dir %s: %w", dir, err)
+	}
+	file, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("store: create db %s: %w", dbPath, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("store: create db %s: %w", dbPath, err)
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := restrictToOwner(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func restrictToOwner(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: stat %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(path, info.Mode().Perm()&0o700); err != nil {
+		return fmt.Errorf("store: make %s private: %w", path, err)
+	}
+	return nil
 }
 
 func connectRetryingBusy(ctx context.Context, db *sql.DB) error {

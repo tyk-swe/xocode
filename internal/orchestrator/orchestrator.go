@@ -290,21 +290,24 @@ func (e *Engine) WaitForCondition(
 	sub := e.Subscribe(threadID)
 	defer sub.Close()
 
-	if proj, ok, err := e.GetThreadProjection(ctx, threadID); err != nil {
-		return domain.ThreadProjection{}, err
-	} else if ok && pred(proj) {
-		return proj, nil
+	checkPersisted := func() (domain.ThreadProjection, bool, error) {
+		proj, found, err := e.GetThreadProjection(ctx, threadID)
+		switch {
+		case err != nil || !found:
+			return domain.ThreadProjection{}, false, err
+		case pred(proj):
+			return proj, true, nil
+		case proj.Thread.DeletedAt != nil:
+			return proj, true, ErrThreadDeleted
+		}
+		return domain.ThreadProjection{}, false, nil
+	}
+	if proj, done, err := checkPersisted(); done || err != nil {
+		return proj, err
 	}
 
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-
-	checkPersisted := func() (domain.ThreadProjection, bool) {
-		if proj, found, err := e.GetThreadProjection(ctx, threadID); err == nil && found && pred(proj) {
-			return proj, true
-		}
-		return domain.ThreadProjection{}, false
-	}
 
 	for {
 		select {
@@ -322,12 +325,12 @@ func (e *Engine) WaitForCondition(
 				}
 				continue
 			}
-			if proj, done := checkPersisted(); done {
-				return proj, nil
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
 			}
 		case <-ticker.C:
-			if proj, done := checkPersisted(); done {
-				return proj, nil
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
 			}
 		}
 	}

@@ -149,3 +149,16 @@ func (s *EventStore) LatestSequence(ctx context.Context, threadID domain.ThreadI
 	}
 	return seq.Int64, nil
 }
+
+func (s *EventStore) DeleteThreadEventsExcept(ctx context.Context, threadID domain.ThreadID, keep ...domain.EventType) error {
+	args := make([]any, 0, 1+len(keep))
+	args = append(args, string(threadID))
+	for _, eventType := range keep {
+		args = append(args, string(eventType))
+	}
+	query := "DELETE FROM events WHERE thread_id = ? AND event_type NOT IN (" + placeholders(len(keep)) + ")"
+	if _, err := s.exec.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("event store delete thread events (%s): %w", threadID, err)
+	}
+	return nil
+}

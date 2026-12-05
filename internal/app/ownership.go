@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -67,33 +69,74 @@ func borrowDatabase(dbPath string) (release func() error, unowned bool, err erro
 	return func() error { return errors.Join(lock.Unlock(), gate.Unlock()) }, true, nil
 }
 
+type homeAccess struct {
+	owner    *flock.Flock
+	borrowed func() error
+}
+
+func (h homeAccess) exclusive() bool {
+	return h.owner != nil || h.borrowed != nil
+}
+
+func (h homeAccess) release() error {
+	if h.owner != nil {
+		return h.owner.Unlock()
+	}
+	if h.borrowed != nil {
+		return h.borrowed()
+	}
+	return nil
+}
+
+func openHome(ctx context.Context, dbPath string, sharedRead bool) (*store.Store, homeAccess, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, homeAccess{}, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
+	}
+	access, err := enterHome(ctx, dbPath, sharedRead)
+	if err != nil {
+		return nil, homeAccess{}, err
+	}
+	open := store.OpenCurrent
+	if access.exclusive() {
+		open = store.Open
+	}
+	st, err := open(ctx, dbPath)
+	if err != nil {
+		return nil, homeAccess{}, errors.Join(fmt.Errorf("open store: %w", err), access.release())
+	}
+	return st, access, nil
+}
+
+func enterHome(ctx context.Context, dbPath string, sharedRead bool) (homeAccess, error) {
+	if !sharedRead {
+		lock, err := claimDatabase(ctx, dbPath)
+		return homeAccess{owner: lock}, err
+	}
+	release, unowned, err := borrowDatabase(dbPath)
+	if err != nil || !unowned {
+		return homeAccess{}, err
+	}
+	return homeAccess{borrowed: release}, nil
+}
+
 func startEngine(
 	ctx context.Context,
 	eng *orchestrator.Engine,
 	st *store.Store,
 	workflows *workflow.Runner,
-	sharedRead bool,
+	access homeAccess,
 	serveOwned func() error,
-) (*flock.Flock, orchestrator.RecoverySummary, error) {
-	if sharedRead {
-		summary, err := recoverUnownedHome(ctx, eng, st, workflows)
-		return nil, summary, err
-	}
-	lock, err := claimDatabase(ctx, st.Path())
-	if err != nil {
-		return nil, orchestrator.RecoverySummary{}, err
+) (orchestrator.RecoverySummary, error) {
+	if access.owner == nil {
+		return recoverUnownedHome(ctx, eng, st, workflows, access)
 	}
 	if err := settleLeftovers(ctx, st, workflows); err != nil {
-		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
+		return orchestrator.RecoverySummary{}, err
 	}
 	if err := serveOwned(); err != nil {
-		return nil, orchestrator.RecoverySummary{}, errors.Join(err, lock.Unlock())
+		return orchestrator.RecoverySummary{}, err
 	}
-	summary, err := eng.Start(ctx)
-	if err != nil {
-		return nil, summary, errors.Join(err, lock.Unlock())
-	}
-	return lock, summary, nil
+	return eng.Start(ctx)
 }
 
 func recoverUnownedHome(
@@ -101,16 +144,16 @@ func recoverUnownedHome(
 	eng *orchestrator.Engine,
 	st *store.Store,
 	workflows *workflow.Runner,
+	access homeAccess,
 ) (orchestrator.RecoverySummary, error) {
-	release, unowned, err := borrowDatabase(st.Path())
-	if err != nil || !unowned {
-		return orchestrator.RecoverySummary{}, err
+	if access.borrowed == nil {
+		return orchestrator.RecoverySummary{}, nil
 	}
 	if err := settleLeftovers(ctx, st, workflows); err != nil {
-		return orchestrator.RecoverySummary{}, errors.Join(err, release())
+		return orchestrator.RecoverySummary{}, errors.Join(err, access.release())
 	}
 	summary, err := eng.RecoverOnStartup(ctx)
-	return summary, errors.Join(err, release())
+	return summary, errors.Join(err, access.release())
 }
 
 func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {

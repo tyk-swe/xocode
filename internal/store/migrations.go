@@ -324,6 +324,17 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	})
 }
 
+func (s *Store) requireCurrentSchema(ctx context.Context) error {
+	pending, err := pendingMigrations(ctx, s.db)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	return fmt.Errorf(
+		"store: database schema version %d is older than supported version %d, close the xocode process using this home so it can be upgraded",
+		pending[0].version-1, len(migrations),
+	)
+}
+
 func pendingMigrations(ctx context.Context, exec dbExecutor) ([]migration, error) {
 	var tables int
 	if err := exec.QueryRowContext(
