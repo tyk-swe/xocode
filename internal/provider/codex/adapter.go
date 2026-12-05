@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -786,11 +787,9 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{}, err
 	}
 
-	var turnsToRemove []domain.ProviderTurn
 	var headRef *domain.ProviderRef
 	switch input.Target.Type {
 	case "thread_start":
-		turnsToRemove = append(turnsToRemove, input.ProviderThreadTurns...)
 	case "provider_turn":
 		if input.Target.ProviderTurn == nil {
 			return provider.ThreadSnapshot{}, &provider.AdapterError{
@@ -800,11 +799,6 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 			}
 		}
 		headRef = input.Target.ProviderTurn.NativeTurnRef
-		for _, t := range input.ProviderThreadTurns {
-			if t.Ordinal > input.Target.ProviderTurn.Ordinal {
-				turnsToRemove = append(turnsToRemove, t)
-			}
-		}
 	default:
 		return provider.ThreadSnapshot{}, &provider.AdapterError{
 			Driver:  domain.DriverCodex,
@@ -813,8 +807,10 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		}
 	}
 
-	numTurns := len(turnsToRemove)
-	if numTurns == 0 {
+	laterTurns := slices.ContainsFunc(input.ProviderThreadTurns, func(t domain.ProviderTurn) bool {
+		return input.Target.Type == "thread_start" || t.Ordinal > input.Target.ProviderTurn.Ordinal
+	})
+	if !laterTurns {
 		pt := input.ProviderThread
 		pt.NativeConversationHeadRef = headRef
 		pt.Status = domain.ProviderThreadIdle
@@ -831,7 +827,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}
 	s.rememberToolThread(nativeThreadID, input.Tools)
 
-	res, err := s.rollbackOrRevert(ctx, nativeThreadID, numTurns, input.Target)
+	res, err := s.rollbackOrRevert(ctx, nativeThreadID, input.Target)
 	if err != nil {
 		return provider.ThreadSnapshot{}, err
 	}
@@ -854,11 +850,15 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}, nil
 }
 
-func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, numTurns int, target provider.RollbackTarget) (ThreadRevertResult, error) {
+func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, target provider.RollbackTarget) (ThreadRevertResult, error) {
 	var res ThreadRevertResult
-	err := s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
+	removed, err := s.nativeTurnsAfter(ctx, nativeThreadID, target)
+	if err != nil || len(removed) == 0 {
+		return res, err
+	}
+	err = s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
 		ThreadID: nativeThreadID,
-		NumTurns: numTurns,
+		NumTurns: len(removed),
 	}, &res)
 	if err == nil {
 		return res, nil
@@ -867,46 +867,27 @@ func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, n
 	if !errors.As(err, &rpcErr) || !rpcErr.rejectsMethod("thread/rollback") {
 		return res, wrapRPCError(err)
 	}
-
-	beforeTurnID, err := s.firstNativeTurnAfter(ctx, nativeThreadID, target)
-	if err != nil || beforeTurnID == "" {
-		return res, err
-	}
 	if err := s.client.Request(ctx, "thread/revert", ThreadRevertParams{
 		ThreadID:     nativeThreadID,
-		BeforeTurnID: beforeTurnID,
+		BeforeTurnID: removed[len(removed)-1],
 	}, &res); err != nil {
 		return res, wrapRPCError(err)
 	}
 	return res, nil
 }
 
-func (s *Session) firstNativeTurnAfter(ctx context.Context, nativeThreadID string, target provider.RollbackTarget) (string, error) {
-	if target.Type == "thread_start" {
-		var page ThreadTurnsListResult
-		if err := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
-			ThreadID:      nativeThreadID,
-			Limit:         1,
-			SortDirection: "asc",
-			ItemsView:     "notLoaded",
-		}, &page); err != nil {
-			return "", wrapRPCError(err)
-		}
-		if len(page.Data) == 0 {
-			return "", nil
-		}
-		return page.Data[0].ID, nil
-	}
-
+func (s *Session) nativeTurnsAfter(ctx context.Context, nativeThreadID string, target provider.RollbackTarget) ([]string, error) {
 	targetID := ""
-	if ref := target.ProviderTurn.NativeTurnRef; ref != nil {
-		targetID = ref.NativeID
+	if target.Type == "provider_turn" {
+		if ref := target.ProviderTurn.NativeTurnRef; ref != nil {
+			targetID = ref.NativeID
+		}
+		if targetID == "" {
+			return nil, rollbackBoundaryError("the rollback target has no native Codex turn")
+		}
 	}
-	if targetID == "" {
-		return "", rollbackBoundaryError("the rollback target has no native Codex turn")
-	}
+	var newestFirst []string
 	var cursor *string
-	newer := ""
 	for {
 		var page ThreadTurnsListResult
 		if err := s.client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{
@@ -915,19 +896,23 @@ func (s *Session) firstNativeTurnAfter(ctx context.Context, nativeThreadID strin
 			SortDirection: "desc",
 			ItemsView:     "notLoaded",
 		}, &page); err != nil {
-			return "", wrapRPCError(err)
+			return nil, wrapRPCError(err)
 		}
 		for _, turn := range page.Data {
-			if turn.ID == targetID {
-				return newer, nil
+			if targetID != "" && turn.ID == targetID {
+				return newestFirst, nil
 			}
-			newer = turn.ID
+			newestFirst = append(newestFirst, turn.ID)
 		}
 		if page.NextCursor == nil || *page.NextCursor == "" {
-			return "", rollbackBoundaryError(fmt.Sprintf("native Codex turn %s is not in the thread history", targetID))
+			break
 		}
 		cursor = page.NextCursor
 	}
+	if targetID != "" {
+		return nil, rollbackBoundaryError(fmt.Sprintf("native Codex turn %s is not in the thread history", targetID))
+	}
+	return newestFirst, nil
 }
 
 func rollbackBoundaryError(msg string) error {
@@ -1775,17 +1760,17 @@ func decodeRequestParams[T any](params json.RawMessage) (T, error) {
 	return p, nil
 }
 
-func decodeAdditionalPermissions(raw json.RawMessage) (PermissionProfile, error) {
-	var perms PermissionProfile
+func decodeStrict[T any](raw json.RawMessage) (T, error) {
+	var v T
 	if len(raw) == 0 {
-		return perms, nil
+		return v, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&perms); err != nil {
-		return perms, &RPCError{Code: -32602, Message: fmt.Sprintf("cannot show the additional permissions this command requests: %v", err)}
+	if err := dec.Decode(&v); err != nil {
+		return v, &RPCError{Code: -32602, Message: fmt.Sprintf("cannot show everything this request would grant: %v", err)}
 	}
-	return perms, nil
+	return v, nil
 }
 
 func (s *Session) requireRequestTurn(threadID, turnID string) (*activeTurnState, *agentAsker, error) {
@@ -1804,7 +1789,7 @@ func (s *Session) onCommandApprovalRequest(ctx context.Context, _ RPCID, params 
 	if err != nil {
 		return nil, err
 	}
-	extra, err := decodeAdditionalPermissions(p.AdditionalPermissions)
+	extra, err := decodeStrict[PermissionProfile](p.AdditionalPermissions)
 	if err != nil {
 		return nil, err
 	}
@@ -1844,15 +1829,16 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Permissions) > 0 {
-		_ = json.Unmarshal(p.Permissions, &p.ParsedPerms)
+	perms, err := decodeStrict[PermissionProfile](p.Permissions)
+	if err != nil {
+		return nil, err
 	}
 	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
 	if err != nil {
 		return nil, err
 	}
 	kind := domain.RequestKindCommand
-	if fs := p.ParsedPerms.FileSystem; fs != nil {
+	if fs := perms.FileSystem; fs != nil {
 		hasWrite := len(fs.Write) > 0
 		hasRead := len(fs.Read) > 0
 		for _, entry := range fs.Entries {
@@ -1869,7 +1855,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 			kind = domain.RequestKindFileRead
 		}
 	}
-	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, FormatPermissionsApprovalPrompt(p.ParsedPerms), p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, kind, FormatPermissionsApprovalPrompt(perms), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -1880,11 +1866,7 @@ func (s *Session) onPermissionsApprovalRequest(ctx context.Context, _ RPCID, par
 	if decision == domain.ApprovalAcceptForSession || decision == domain.ApprovalAcceptAlways {
 		scope = "session"
 	}
-	granted := any(p.ParsedPerms)
-	if len(p.Permissions) > 0 && string(p.Permissions) != "null" {
-		granted = p.Permissions
-	}
-	return PermissionsRequestApprovalResponse{Permissions: granted, Scope: scope}, nil
+	return PermissionsRequestApprovalResponse{Permissions: perms, Scope: scope}, nil
 }
 
 func (s *Session) onLegacyExecApprovalRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {

@@ -576,17 +576,16 @@ type PermissionProfile struct {
 }
 
 type PermissionsRequestApprovalParams struct {
-	ThreadID    string            `json:"threadId"`
-	TurnID      string            `json:"turnId"`
-	ItemID      string            `json:"itemId"`
-	Reason      string            `json:"reason,omitempty"`
-	Permissions json.RawMessage   `json:"permissions"`
-	ParsedPerms PermissionProfile `json:"-"`
+	ThreadID    string          `json:"threadId"`
+	TurnID      string          `json:"turnId"`
+	ItemID      string          `json:"itemId"`
+	Reason      string          `json:"reason,omitempty"`
+	Permissions json.RawMessage `json:"permissions"`
 }
 
 type PermissionsRequestApprovalResponse struct {
-	Permissions any    `json:"permissions"`
-	Scope       string `json:"scope"`
+	Permissions PermissionProfile `json:"permissions"`
+	Scope       string            `json:"scope"`
 }
 
 type UserInputQuestionOption struct {
