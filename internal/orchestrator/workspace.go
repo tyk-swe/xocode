@@ -97,13 +97,17 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 	if err := w.engine.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
 		return err
 	}
-	if err := w.engine.store.TruncateWAL(ctx); err != nil {
+	if err := w.deleteThreadCheckpointRefs(ctx, eff.ThreadID); err != nil {
 		return err
 	}
+	return w.engine.store.TruncateWAL(ctx)
+}
+
+func (w *EffectWorker) deleteThreadCheckpointRefs(ctx context.Context, threadID domain.ThreadID) error {
 	if w.engine.checkpoints == nil {
 		return nil
 	}
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := w.engine.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		return err
 	}
@@ -118,7 +122,7 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 		if _, err := os.Stat(dir); err != nil {
 			continue
 		}
-		if _, err := w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(eff.ThreadID)); err == nil {
+		if _, err := w.engine.checkpoints.DeleteThreadRefs(ctx, dir, string(threadID)); err == nil {
 			break
 		}
 	}

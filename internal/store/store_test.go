@@ -640,6 +640,65 @@ func TestDeletedRowsDoNotLingerInTheDatabaseFile(t *testing.T) {
 	}
 }
 
+func TestTruncatingTheWALReportsAReaderStillUsingIt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	other, err := Open(ctx, s.Path())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	reader, err := other.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	defer reader.Close()
+	if _, err := s.Events().Append(ctx, nil, []domain.DomainEvent{{
+		ID: domain.NewEventID(), ThreadID: "thr_wal", Type: domain.EventMessageUpdated, Payload: []byte(`{}`), OccurredAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	var events int
+	if _, err := reader.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := reader.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&events); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	started := time.Now()
+	err = s.TruncateWAL(ctx)
+	if elapsed := time.Since(started); !errors.Is(err, ErrWALInUse) || elapsed >= busyTimeout {
+		t.Fatalf("TruncateWAL with a reader open returned %v after %v, want ErrWALInUse well before %v", err, elapsed, busyTimeout)
+	}
+	if _, err := reader.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := s.TruncateWAL(ctx); err != nil {
+		t.Fatalf("TruncateWAL after the reader finished: %v", err)
+	}
+
+	if _, err := reader.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(2 * walTruncateBusyTimeout)
+		_, err := reader.ExecContext(ctx, "COMMIT")
+		released <- err
+	}()
+	if err := s.WithTx(ctx, func(tx *Tx) error {
+		_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO home_owner (id, epoch) VALUES (1, 'owner')")
+		return err
+	}); err != nil {
+		t.Fatalf("after truncating the WAL, a write no longer waits for another writer: %v", err)
+	}
+	if err := <-released; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+}
+
 func TestRelayClaimAtomicAndTxRelayReset(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

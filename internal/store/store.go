@@ -19,9 +19,12 @@ import (
 )
 
 const (
-	busyTimeout          = 5 * time.Second
-	connectRetryInterval = 10 * time.Millisecond
+	busyTimeout            = 5 * time.Second
+	walTruncateBusyTimeout = 250 * time.Millisecond
+	connectRetryInterval   = 10 * time.Millisecond
 )
+
+var ErrWALInUse = errors.New("store: another connection still reads the write-ahead log, so it was not truncated")
 
 type dbExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -171,8 +174,23 @@ func (s *Store) Path() string { return s.path }
 func (s *Store) DB() *sql.DB  { return s.db }
 
 func (s *Store) TruncateWAL(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
 		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", walTruncateBusyTimeout.Milliseconds())); err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()))
+	}()
+	var busy, logFrames, checkpointed int
+	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	if busy != 0 {
+		return ErrWALInUse
 	}
 	return nil
 }
