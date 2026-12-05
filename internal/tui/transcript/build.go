@@ -34,14 +34,11 @@ func Items(p domain.ThreadProjection) []domain.TurnItem {
 			mirrored[*item.MessageID] = true
 		}
 	}
-	rolledBack := make(map[domain.RunID]bool, len(p.Runs))
-	for _, run := range p.Runs {
-		rolledBack[run.ID] = run.Status == domain.RunStatusRolledBack
-	}
+	hidden := domain.HiddenRuns(p.Runs)
 	return slices.DeleteFunc(items, func(item domain.TurnItem) bool {
 		duplicate := item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil &&
 			mirrored[*item.MessageID] && item.ID == domain.AssistantMessageItemID(*item.MessageID)
-		return duplicate || item.RunID != nil && rolledBack[*item.RunID]
+		return duplicate || hidden(item.RunID)
 	})
 }
 
@@ -63,17 +60,18 @@ type builder struct {
 	source  Source
 	runs    map[domain.RunID]domain.Run
 	claimed map[string]bool
+	hidden  func(*domain.RunID) bool
 }
 
 func Build(source Source) []Entry {
 	p := source.Projection
-	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool)}
+	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool), hidden: domain.HiddenRuns(p.Runs)}
 	for _, run := range p.Runs {
 		b.runs[run.ID] = run
 	}
 	items := Items(p)
-	if len(items) == 0 {
-		items = messageItems(p.Messages)
+	if len(p.TurnItems) == 0 {
+		items = messageItems(p.Messages, b.hidden)
 	}
 	lastOfRun := make(map[domain.RunID]int)
 	lastTodos := -1
@@ -128,9 +126,12 @@ func Build(source Source) []Entry {
 	return entries
 }
 
-func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
-	items := make([]domain.TurnItem, len(messages))
-	for i, message := range messages {
+func messageItems(messages []domain.ConversationMessage, hidden func(*domain.RunID) bool) []domain.TurnItem {
+	items := make([]domain.TurnItem, 0, len(messages))
+	for _, message := range messages {
+		if hidden(message.RunID) {
+			continue
+		}
 		kind := domain.TurnItemSystemNotice
 		switch message.Role {
 		case domain.MessageRoleUser:
@@ -138,7 +139,7 @@ func messageItems(messages []domain.ConversationMessage) []domain.TurnItem {
 		case domain.MessageRoleAssistant:
 			kind = domain.TurnItemAssistantMessage
 		}
-		items[i] = domain.TurnItem{ID: domain.TurnItemID(message.ID), Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted}
+		items = append(items, domain.TurnItem{ID: domain.TurnItemID(message.ID), Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted})
 	}
 	return items
 }
@@ -473,7 +474,7 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 	var entries []Entry
 	var todos *Entry
 	for _, plan := range p.Plans {
-		if slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID }) {
+		if b.hidden(plan.RunID) || slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.PlanID != nil && *item.PlanID == plan.ID }) {
 			continue
 		}
 		if plan.Kind != domain.PlanKindProposedPlan {
@@ -491,7 +492,7 @@ func (b builder) unlisted(hasTodos bool, items []domain.TurnItem) []Entry {
 		entries = append(entries, *todos)
 	}
 	for _, agent := range p.Subagents {
-		if slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.SubagentID != nil && *item.SubagentID == agent.ID }) {
+		if b.hidden(agent.RunID) || slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.SubagentID != nil && *item.SubagentID == agent.ID }) {
 			continue
 		}
 		state := Pending

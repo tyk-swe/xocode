@@ -123,16 +123,18 @@ func (m Model) Complete() Model {
 }
 
 func (m Model) sync() Model {
+	value, cursor := m.input.Value(), m.cursorOffset()
+	m.pastes = trackPastes(m.pastes, m.synced, value, min(m.syncedCursor, cursor))
+	m.synced, m.syncedCursor = value, cursor
 	previous := m.popup
 	m.popup = popup{}
-	value := m.input.Value()
 	if value == m.dismissed && m.dismissed != "" {
 		return m
 	}
 	m.dismissed = ""
 	if commands := matchCommands(value); len(commands) > 0 {
 		m.popup = popup{kind: popupCommands, commands: commands}
-	} else if token, ok := mentionToken(value[:m.cursorOffset()]); ok {
+	} else if token, ok := mentionToken(value[:cursor]); ok {
 		if files := matchFiles(m.files, token[1:]); len(files) > 0 {
 			m.popup = popup{kind: popupFiles, files: files, token: token}
 		}

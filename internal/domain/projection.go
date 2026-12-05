@@ -300,14 +300,11 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 
 	var latestRun *Run
 	var latestFinishedRun *Run
-	hiddenRuns := make(map[RunID]struct{})
+	hidden := HiddenRuns(p.Runs)
 	runOrdinalByID := make(map[RunID]int, len(p.Runs))
 	for i := range p.Runs {
 		r := &p.Runs[i]
 		runOrdinalByID[r.ID] = r.Ordinal
-		if r.Status == RunStatusRolledBack || (r.Status == RunStatusCancelled && r.StartedAt == nil) {
-			hiddenRuns[r.ID] = struct{}{}
-		}
 		if latestRun == nil || r.Ordinal > latestRun.Ordinal {
 			latestRun = r
 		}
@@ -364,10 +361,8 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 
 	for i := len(p.Messages) - 1; i >= 0; i-- {
 		m := p.Messages[i]
-		if m.RunID != nil {
-			if _, hidden := hiddenRuns[*m.RunID]; hidden {
-				continue
-			}
+		if hidden(m.RunID) {
+			continue
 		}
 		if m.Role == MessageRoleUser || m.Role == MessageRoleAssistant {
 			shell.LatestVisibleMessage = &LatestVisibleMessageSummary{
@@ -386,10 +381,10 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		if item.Type != TurnItemError || item.Failure == nil {
 			continue
 		}
+		if hidden(item.RunID) {
+			continue
+		}
 		if item.RunID != nil {
-			if _, hidden := hiddenRuns[*item.RunID]; hidden {
-				continue
-			}
 			if clearedByCompletion && runOrdinalByID[*item.RunID] <= latestFinishedRun.Ordinal {
 				continue
 			}
@@ -402,12 +397,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 	}
 
 	shell.HasActionablePlan = slices.ContainsFunc(p.Plans, func(plan PlanArtifact) bool {
-		if plan.RunID != nil {
-			if _, hidden := hiddenRuns[*plan.RunID]; hidden {
-				return false
-			}
-		}
-		return plan.Kind == PlanKindProposedPlan && (plan.Status == PlanStatusDraft || plan.Status == PlanStatusActive)
+		return !hidden(plan.RunID) && plan.Kind == PlanKindProposedPlan && (plan.Status == PlanStatusDraft || plan.Status == PlanStatusActive)
 	})
 
 	return shell

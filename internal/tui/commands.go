@@ -45,7 +45,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.SidebarToggle:
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SubagentsOpen:
-		return m.activeProj != nil && len(m.activeProj.Subagents) > 0
+		return len(m.visibleSubagents()) > 0
 	case keymap.WorkflowsOpen:
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:

@@ -298,3 +298,41 @@ func TestAnEmptyForkSaysItContinuesTheConversation(t *testing.T) {
 	assertShows(t, fresh, []string{"start the conversation"}, []string{"forked"})
 	assertShows(t, fork, []string{"continue the forked conversation"}, []string{"start the conversation"})
 }
+
+func TestRolledBackTurnsStayHiddenWithTheirMessagesPlansAndSubagents(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	projection := func(runs ...domain.Run) domain.ThreadProjection {
+		p := domain.ThreadProjection{Runs: runs}
+		for _, run := range runs {
+			name, rolledBack := string(run.ID), run.Status == domain.RunStatusRolledBack
+			items := []domain.TurnItem{
+				{ID: domain.TurnItemID("u-" + name), Type: domain.TurnItemUserMessage, RunID: &run.ID, Text: "prompt " + name, Status: domain.TurnItemStatusCompleted},
+				{ID: domain.TurnItemID("a-" + name), Type: domain.TurnItemAssistantMessage, RunID: &run.ID, Text: "reply " + name, Status: domain.TurnItemStatusCompleted},
+			}
+			p.TurnItems = append(p.TurnItems, items...)
+			for _, it := range items {
+				if !rolledBack {
+					p.VisibleTurnItems = append(p.VisibleTurnItems, domain.ProjectedTurnItem{Position: len(p.VisibleTurnItems), SourceItemID: it.ID, Item: it})
+				}
+			}
+			p.Messages = append(p.Messages,
+				domain.ConversationMessage{ID: domain.MessageID("mu-" + name), RunID: &run.ID, Role: domain.MessageRoleUser, Text: "prompt " + name},
+				domain.ConversationMessage{ID: domain.MessageID("ma-" + name), RunID: &run.ID, Role: domain.MessageRoleAssistant, Text: "reply " + name},
+			)
+			status := domain.PlanStatusActive
+			if rolledBack {
+				status = domain.PlanStatusSuperseded
+			}
+			p.Plans = append(p.Plans, domain.PlanArtifact{ID: domain.PlanID("plan-" + name), RunID: &run.ID, Kind: domain.PlanKindProposedPlan, Status: status, Markdown: "plan " + name})
+			p.Subagents = append(p.Subagents, domain.Subagent{ID: domain.NodeID("agent-" + name), RunID: &run.ID, Title: "agent " + name, Status: domain.SubagentStatusCompleted})
+		}
+		return p
+	}
+	kept := domain.Run{ID: "kept", Ordinal: 1, Status: domain.RunStatusCompleted, StartedAt: &start}
+	discarded := domain.Run{ID: "discarded", Ordinal: 2, Status: domain.RunStatusRolledBack, StartedAt: &start}
+	discardedText := []string{"prompt discarded", "reply discarded", "plan discarded", "agent discarded"}
+
+	assertShows(t, plain(show(projection(discarded), 80, 40)), []string{"Send a message"}, discardedText)
+	assertShows(t, plain(show(projection(kept, discarded), 80, 40)), []string{"prompt kept", "reply kept", "plan kept", "agent kept"}, discardedText)
+}

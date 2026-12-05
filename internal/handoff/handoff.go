@@ -255,9 +255,7 @@ func visibleRunsThrough(runs []domain.Run, throughRunID *domain.RunID) map[domai
 	}
 	visible := make(map[domain.RunID]domain.Run, len(runs))
 	for _, r := range runs {
-		if r.Status == domain.RunStatusRolledBack || r.Status == domain.RunStatusQueued ||
-			(r.Status == domain.RunStatusCancelled && r.StartedAt == nil) ||
-			(maxOrdinal >= 0 && r.Ordinal > maxOrdinal) {
+		if r.Hidden() || r.Status == domain.RunStatusQueued || maxOrdinal >= 0 && r.Ordinal > maxOrdinal {
 			continue
 		}
 		visible[r.ID] = r
