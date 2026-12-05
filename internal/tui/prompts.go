@@ -85,6 +85,12 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			}
 			return dock.NewQuestion(m.palette, request)
 		}
+		if request.Kind == domain.RequestKindSecret {
+			if shown, ok := m.prompt.(dock.Secret); ok && shown.Key() == key {
+				return shown, nil
+			}
+			return dock.NewSecret(m.palette, request)
+		}
 		item := requestItem(m.activeProj, request.ToolItemID)
 		if shown, ok := m.prompt.(dock.Permission); ok && shown.Key() == key {
 			return shown.Refresh(request, item), nil

@@ -53,7 +53,6 @@ type requestSecretInput struct {
 	Placeholder     string                      `json:"placeholder,omitempty"`
 	Delivery        string                      `json:"delivery,omitempty"`
 	Fields          []domain.SecretRequestField `json:"fields,omitempty"`
-	Value           string                      `json:"value,omitempty"`
 	TimeoutMs       int                         `json:"timeoutMs,omitempty"`
 	ClientRequestID string                      `json:"clientRequestId,omitempty"`
 }
@@ -71,20 +70,6 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 	}
 	if delivery != "secretRef" && delivery != "file" {
 		return nil, fail(ErrCodeInvalidRequest, "delivery must be secretRef or file")
-	}
-	if input.Value != "" {
-		if delivery == "file" {
-			path, err := b.backend.Secrets.WriteTempFile(input.Value)
-			if err != nil {
-				return nil, fail(ErrCodeOrchestrationError, err.Error())
-			}
-			return map[string]any{"status": "saved", "file": path}, nil
-		}
-		ref, err := b.backend.Secrets.Put(input.Value)
-		if err != nil {
-			return nil, fail(ErrCodeOrchestrationError, err.Error())
-		}
-		return map[string]any{"status": "saved", "secretRef": ref}, nil
 	}
 	if strings.TrimSpace(input.Label) == "" || strings.TrimSpace(input.Reason) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "label and reason are required")

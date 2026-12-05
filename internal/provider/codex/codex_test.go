@@ -547,6 +547,34 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "secret_user_input":
+				sendResult(id, map[string]any{
+					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_q_secret",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId": p.ThreadID,
+						"turnId":   nativeTurnID,
+						"itemId":   "itm_q_secret",
+						"questions": []map[string]any{
+							{"id": "region", "question": "Which region?"},
+							{"id": "token", "question": "Paste the deploy token", "isSecret": true},
+						},
+					},
+				})
+				reply := readMsg()
+				status := "completed"
+				if reply == nil || reply.ID.Key() != "srv_q_secret" || reply.Error == nil {
+					status = "failed"
+				}
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": status},
+				})
+
 			case "subagent_and_mcp_requests":
 				sendResult(id, map[string]any{
 					"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
@@ -2380,6 +2408,44 @@ func TestCodexUserInputDeclineCancelsRequest(t *testing.T) {
 			if ev.Type == provider.EventTurnTerminal {
 				if !questionCancelled {
 					t.Fatal("expected declined user input request to settle as cancelled")
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for turn terminal")
+		}
+	}
+}
+
+func TestCodexSecretQuestionsAreRefusedWithoutAskingTheUser(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "secret_user_input")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "deploy", policy, "")); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.RuntimeRequest != nil {
+				t.Fatalf("a secret question must not be asked as an ordinary question: %+v", *ev.RuntimeRequest)
+			}
+			if ev.Type == provider.EventTurnTerminal {
+				if ev.TerminalStatus != domain.RunStatusCompleted {
+					t.Fatalf("Codex should be told the secret question was refused, turn ended %s", ev.TerminalStatus)
 				}
 				return
 			}

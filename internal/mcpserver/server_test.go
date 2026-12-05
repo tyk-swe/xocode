@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/testkit"
 )
 
@@ -358,6 +360,49 @@ func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the bridge kept running after its agent disconnected")
+	}
+}
+
+func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
+	t.Parallel()
+	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
+	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
+	home := t.TempDir()
+	vault, err := secrets.New(home)
+	if err != nil {
+		t.Fatalf("secrets store: %v", err)
+	}
+	if err := server.Serve(mcpserver.Backend{
+		Engine:    h.Engine,
+		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Secrets:   vault,
+	}); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	_, tools := runningThread(t, h, "Secrets")
+	session := agent(t, overHTTP(tools))
+
+	const raw = "tok-agent-77a1"
+	for _, delivery := range []string{"secretRef", "file"} {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: map[string]any{
+			"label": "Deploy token", "reason": "publish", "delivery": delivery, "value": raw, "timeoutMs": 1,
+		}})
+		if err == nil && !result.IsError {
+			t.Fatalf("request_secret must not take a secret from the agent's arguments (%s), got %v", delivery, result.StructuredContent)
+		}
+	}
+	if err := filepath.WalkDir(home, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), raw) {
+			return fmt.Errorf("%s holds the agent's value", path)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("request_secret stored an agent-supplied value: %v", err)
 	}
 }
 

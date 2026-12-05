@@ -720,6 +720,33 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	}
 }
 
+func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	const token = "tok-env-51d7"
+	for _, args := range [][]string{
+		{"provider", "add-acp", "vault-acp", "--command", "echo", "--env", "API_TOKEN=" + token, "--json"},
+		{"provider", "disable", "vault-acp", "--json"},
+		{"provider", "enable", "vault-acp", "--json"},
+		{"config", "show", "--json"},
+	} {
+		out, _, err := runCLI(t, homeDir, nil, args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if strings.Contains(out, token) {
+			t.Fatalf("%v printed the provider's environment value: %s", args, out)
+		}
+	}
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if got := cfg.Providers["vault-acp"].Env["API_TOKEN"]; got != token {
+		t.Fatalf("the provider should still launch with its environment, got %q", got)
+	}
+}
+
 func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
@@ -1089,6 +1116,70 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	detail, _, err := owner.Workflows().GetRun(ctx, gated.ID)
 	if err != nil || detail.Run.Status != domain.WorkflowRunCancelled {
 		t.Fatalf("want the workflow cancelled in the running process, got %s (err=%v)", detail.Run.Status, err)
+	}
+}
+
+func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithWorkerPollInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("open owner: %v", err)
+	}
+	defer func() { _ = owner.Close(context.Background()) }()
+	repoDir := filepath.Join(t.TempDir(), "deploy")
+	initCLITestRepo(t, repoDir)
+	project, _, err := owner.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Deploy",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	threadID := created.Thread.ID
+	const secret = "tok-relayed-8c1f"
+	answered := make(chan orchestrator.SecretResponse, 1)
+	go func() {
+		_, response, _ := owner.Engine().RequestSecret(ctx, threadID, domain.SecretRequestSpec{Label: "Deploy token", Reason: "publish"}, time.Minute)
+		answered <- response
+	}()
+	pending, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	if err != nil {
+		t.Fatalf("wait for the secret request: %v", err)
+	}
+
+	out, _, err := runCLI(t, homeDir, adapters, "thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID), "--answer", "value="+secret, "--json")
+	if err != nil {
+		t.Fatalf("answer from a second terminal: %v", err)
+	}
+	if response := <-answered; response.Status != orchestrator.SecretStatusSaved || response.Value != secret {
+		t.Fatalf("the running process should receive the secret, got %+v", response)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("the answer command must not print the secret, got %s", out)
+	}
+	if err := filepath.WalkDir(homeDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(data, []byte(secret)) {
+			return fmt.Errorf("%s holds the secret", path)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("the secret must not be stored in the home: %v", err)
 	}
 }
 

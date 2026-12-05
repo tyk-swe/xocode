@@ -137,8 +137,60 @@ func (a *App) applyRelayed(ctx context.Context, command domain.Command) error {
 		_, err := a.workflows.Cancel(ctx, cancel.RunID, cancel.Reason)
 		return err
 	}
-	_, err := a.engine.Dispatch(ctx, command)
-	return err
+	unsealed, err := a.unsealAnswers(command)
+	if err != nil {
+		return err
+	}
+	_, dispatchErr := a.engine.Dispatch(ctx, unsealed)
+	return dispatchErr
+}
+
+func (a *App) sealAnswers(command domain.Command) (domain.Command, func(), error) {
+	respond, ok := command.(domain.RuntimeRequestRespondCommand)
+	if !ok || len(respond.Answers) == 0 {
+		return command, func() {}, nil
+	}
+	encoded, err := json.Marshal(respond.Answers)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode answers: %w", err)
+	}
+	ref, err := a.secrets.Put(string(encoded))
+	if err != nil {
+		return nil, nil, err
+	}
+	sealed := domain.RuntimeRequestRespondCommand{
+		BaseCommand: respond.BaseCommand,
+		RequestID:   respond.RequestID,
+		Decision:    respond.Decision,
+		Feedback:    respond.Feedback,
+		AnswersRef:  ref,
+	}
+	return sealed, func() { _ = a.secrets.Delete(ref) }, nil
+}
+
+func (a *App) unsealAnswers(command domain.Command) (domain.Command, error) {
+	respond, ok := command.(domain.RuntimeRequestRespondCommand)
+	if !ok || respond.AnswersRef == "" {
+		return command, nil
+	}
+	encoded, found, readErr := a.secrets.Get(respond.AnswersRef)
+	if err := errors.Join(readErr, a.secrets.Delete(respond.AnswersRef)); err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, errors.New("the relayed answers are no longer available")
+	}
+	var answers domain.UserInputAnswers
+	if err := json.Unmarshal([]byte(encoded), &answers); err != nil {
+		return nil, fmt.Errorf("decode relayed answers: %w", err)
+	}
+	return domain.RuntimeRequestRespondCommand{
+		BaseCommand: respond.BaseCommand,
+		RequestID:   respond.RequestID,
+		Decision:    respond.Decision,
+		Feedback:    respond.Feedback,
+		Answers:     answers,
+	}, nil
 }
 
 func (a *App) IsReader() bool { return a.lock == nil }
@@ -147,11 +199,16 @@ func (a *App) Submit(ctx context.Context, command domain.Command) (domain.Comman
 	if !a.IsReader() {
 		return a.engine.Dispatch(ctx, command)
 	}
+	sealed, discard, err := a.sealAnswers(command)
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	defer discard()
 	applied := func(ctx context.Context) (bool, error) {
 		_, found, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
 		return found, err
 	}
-	if err := a.relay(ctx, command, applied); err != nil {
+	if err := a.relay(ctx, sealed, applied); err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	receipt, _, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
