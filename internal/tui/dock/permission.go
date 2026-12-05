@@ -43,7 +43,7 @@ var requestKindDescriptions = map[domain.RequestKind]string{
 	domain.RequestKindAuthRefresh:     "Refresh sign-in",
 }
 
-type permDetailCache struct {
+type permBodyCache struct {
 	mu    sync.Mutex
 	width int
 	rows  []string
@@ -58,7 +58,7 @@ type Permission struct {
 	subject    string
 	promptText string
 	reasonText string
-	cache      *permDetailCache
+	bodyCache  *permBodyCache
 	selected   int
 	scroll     int
 	full       bool
@@ -93,7 +93,7 @@ func (p Permission) prepare() Permission {
 	}
 	p.promptText = unshownText(p.root, p.subject, prompt)
 	p.reasonText = unshownText(p.root, p.subject, p.request.Reason)
-	p.cache = &permDetailCache{}
+	p.bodyCache = &permBodyCache{}
 	return p
 }
 
@@ -309,35 +309,39 @@ func (p Permission) layout(size Size) sheet {
 }
 
 func (p Permission) details(width int) []string {
-	if p.cache != nil {
-		p.cache.mu.Lock()
-		cachedWidth, cachedRows := p.cache.width, p.cache.rows
-		p.cache.mu.Unlock()
+	if p.bodyCache != nil {
+		p.bodyCache.mu.Lock()
+		cachedWidth, cachedRows := p.bodyCache.width, p.bodyCache.rows
+		p.bodyCache.mu.Unlock()
 		if cachedWidth == width {
 			return cachedRows
 		}
 	}
 	rows := p.renderDetails(width)
-	if p.cache != nil {
-		p.cache.mu.Lock()
-		p.cache.width, p.cache.rows = width, rows
-		p.cache.mu.Unlock()
+	if p.bodyCache != nil {
+		p.bodyCache.mu.Lock()
+		p.bodyCache.width, p.bodyCache.rows = width, rows
+		p.bodyCache.mu.Unlock()
 	}
 	return rows
 }
 
 func (p Permission) renderDetails(width int) []string {
-	var rows []string
+	var notes []string
 	if p.promptText != "" {
-		rows = append(rows, wrapped(p.promptText, width, ui.Fg(p.palette.Text))...)
+		notes = append(notes, wrapped(p.promptText, width, ui.Fg(p.palette.Text))...)
 	}
 	if p.reasonText != "" {
-		rows = append(rows, wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))...)
+		notes = append(notes, wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))...)
 	}
 	if p.subject == "" {
-		return rows
+		return notes
 	}
-	return append(append(rows, ""), p.renderBody(width)...)
+	body := p.renderBody(width)
+	if len(notes) == 0 {
+		return body
+	}
+	return slices.Concat(body, []string{""}, notes)
 }
 
 func (p Permission) renderBody(width int) []string {

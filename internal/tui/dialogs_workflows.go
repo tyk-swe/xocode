@@ -276,12 +276,18 @@ func (m Model) openSubagents() (Model, tea.Cmd) {
 	return m.openList("Subagents", dialog.Large, listSource{items: Model.subagentItems})
 }
 
-func (m Model) subagentItems() []dialog.Item[intent] {
+func (m Model) visibleSubagents() []domain.Subagent {
 	if m.activeProj == nil {
 		return nil
 	}
-	items := make([]dialog.Item[intent], len(m.activeProj.Subagents))
-	for i, agent := range m.activeProj.Subagents {
+	hidden := domain.HiddenRuns(m.activeProj.Runs)
+	return slices.DeleteFunc(slices.Clone(m.activeProj.Subagents), func(agent domain.Subagent) bool { return hidden(agent.RunID) })
+}
+
+func (m Model) subagentItems() []dialog.Item[intent] {
+	agents := m.visibleSubagents()
+	items := make([]dialog.Item[intent], len(agents))
+	for i, agent := range agents {
 		id, name := agent.ID, oneLine(subagentName(agent))
 		var child domain.ThreadID
 		if agent.Origin == domain.SubagentOriginAppOwned && agent.ChildThreadID != nil {

@@ -198,12 +198,10 @@ func (m Model) filesSection(width int) sidebarSection {
 
 func (m Model) subagentSection(width int) sidebarSection {
 	muted := ui.Fg(m.palette.Muted)
-	hidden := domain.HiddenRuns(m.activeProj.Runs)
-	var lines []string
-	for _, agent := range m.activeProj.Subagents {
-		if !hidden(agent.RunID) {
-			lines = append(lines, alignLeftRight(muted.Render(oneLine(subagentName(agent))), subagentPill(m.palette, agent.Status), width))
-		}
+	agents := m.visibleSubagents()
+	lines := make([]string, len(agents))
+	for i, agent := range agents {
+		lines[i] = alignLeftRight(muted.Render(oneLine(subagentName(agent))), subagentPill(m.palette, agent.Status), width)
 	}
 	return sidebarSection{title: "Subagents", lines: lines}
 }

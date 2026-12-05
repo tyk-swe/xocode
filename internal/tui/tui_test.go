@@ -1607,11 +1607,14 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 
 func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {
 	t.Parallel()
-	for _, size := range []struct{ width, height int }{{44, 12}, {60, 14}} {
-		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+	for _, tc := range []struct {
+		width, height int
+		fullscreen    bool
+	}{{44, 12, true}, {60, 14, true}, {120, 60, false}} {
+		t.Run(fmt.Sprintf("%dx%d fullscreen=%v", tc.width, tc.height, tc.fullscreen), func(t *testing.T) {
 			t.Parallel()
 			fb := newFakeBackend()
-			m := bootModel(t, fb, size.width, size.height)
+			m := bootModel(t, fb, tc.width, tc.height)
 			defer m.Close()
 			commandID := domain.TurnItemID("itm_cmd")
 			m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
@@ -1619,23 +1622,27 @@ func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {
 				p.RuntimeRequests = []domain.RuntimeRequest{{
 					ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, ToolItemID: &commandID,
 					Prompt: "Allow this command?",
-					Reason: strings.Repeat("The parser tests need network access to refresh golden fixtures. ", 6) + "Zanzibar.",
+					Reason: strings.Repeat("The parser tests need network access to refresh golden fixtures.\n", 16) + "Zanzibar.",
 				}}
 			})
-			m = sendKey(t, m, press('f', tea.ModCtrl))
-			seen := map[string]bool{}
+			if tc.fullscreen {
+				m = sendKey(t, m, press('f', tea.ModCtrl))
+			}
+			view := screen(m)
+			if _, dock, _ := strings.Cut(view, "Permission required"); !strings.Contains(dock, "$ go test ./internal/parser") {
+				t.Fatalf("the approval dock must show the command before any scrolling:\n%s", view)
+			}
+			reasonSeen := false
 			for range 40 {
 				view := screen(m)
-				for _, text := range []string{"$ go test ./internal/parser", "Zanzibar."} {
-					seen[text] = seen[text] || strings.Contains(view, text)
-				}
+				reasonSeen = reasonSeen || strings.Contains(view, "Zanzibar.")
 				if !strings.Contains(view, "Allow once") {
 					t.Fatalf("the decision buttons must stay on screen while scrolling:\n%s", view)
 				}
 				m = sendKey(t, m, press(tea.KeyDown))
 			}
-			if !seen["$ go test ./internal/parser"] || !seen["Zanzibar."] {
-				t.Fatalf("every part of the approval must be reachable by scrolling, saw %v:\n%s", seen, screen(m))
+			if !reasonSeen {
+				t.Fatalf("the whole reason must be reachable by scrolling:\n%s", screen(m))
 			}
 		})
 	}
@@ -2035,7 +2042,7 @@ func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
 	}
 }
 
-func TestSidebarHidesTodosAndSubagentsOfRolledBackRuns(t *testing.T) {
+func TestSidebarAndSubagentsDialogHideRolledBackRuns(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
 	thread := fb.threads["thr_1"]
@@ -2060,6 +2067,11 @@ func TestSidebarHidesTodosAndSubagentsOfRolledBackRuns(t *testing.T) {
 			t.Errorf("expected %q from the rolled-back run to be hidden:\n%s", unwanted, sidebar)
 		}
 	}
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "subagents")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Verifier Agent"}, []string{"Discarded Agent"})
 }
 
 func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {

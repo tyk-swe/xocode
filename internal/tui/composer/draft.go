@@ -142,6 +142,9 @@ func (m Model) insertPaste(added paste) Model {
 	m.recall = -1
 	m = m.sync()
 	inserted := m.input.Value()[at:m.cursorOffset()]
+	if inserted == "" {
+		return m
+	}
 	m.pastes = append(slices.Clip(m.pastes), paste{at: at, label: inserted, text: added.text, file: added.file})
 	return m
 }

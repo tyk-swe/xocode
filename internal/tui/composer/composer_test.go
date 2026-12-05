@@ -314,6 +314,22 @@ func TestRetypingADeletedChipLabelDoesNotRestoreItsContent(t *testing.T) {
 	}
 }
 
+func TestPasteRejectedByAFullComposerLeavesNoHiddenContent(t *testing.T) {
+	t.Parallel()
+	root := workspace(t)
+	notes := filepath.Join(workspace(t, "notes.txt"), "notes.txt")
+	full := strings.Repeat("x\n", 9999) + strings.Repeat("y", 40)
+	for name, content := range map[string]string{
+		"text":       "SECRET\nb\nc\nd\ne\nf",
+		"attachment": notes,
+	} {
+		m := paste(rooted(newModel(), root).Restore(composer.Plain(full)), content)
+		if got := m.Draft(); got.Value() != full || got.Text() != full || len(got.Files()) != 0 {
+			t.Errorf("%s: a paste the composer could not fit must not be sent, got value changed=%v text changed=%v files %v", name, got.Value() != full, got.Text() != full, got.Files())
+		}
+	}
+}
+
 func TestMultilineHistoryRecallAllowsLineNavigation(t *testing.T) {
 	t.Parallel()
 	m := newModel().
