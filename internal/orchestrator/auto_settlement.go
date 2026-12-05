@@ -72,14 +72,11 @@ func autoSettlementBlocked(proj domain.ThreadProjection, prs []domain.ThreadLink
 }
 
 func EvaluateAutoSettlement(proj domain.ThreadProjection, cmd domain.ThreadAutoSettleCommand, now time.Time) bool {
-	if autoSettlementBlocked(proj, cmd.PullRequests) {
+	if autoSettlementBlocked(proj, cmd.PullRequests) || cmd.KeepThreadsWithPullRequests && len(cmd.PullRequests) > 0 {
 		return false
 	}
 	if terminalAt, ok := pullRequestsTerminalAt(cmd.PullRequests); ok && cmd.SettleOnPullRequestTerminal && !terminalAt.Before(threadUserActivityAt(proj)) {
 		return true
-	}
-	if cmd.KeepThreadsWithPullRequests && len(cmd.PullRequests) > 0 {
-		return false
 	}
 	return threadActivityAt(proj).Add(time.Duration(cmd.InactivityDays * float64(24*time.Hour))).Before(now)
 }

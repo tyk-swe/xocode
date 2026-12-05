@@ -674,6 +674,23 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 		}
 	})
 
+	t.Run("keeping threads with pull requests also keeps them after a merge", func(t *testing.T) {
+		mergedAt := now.Add(-time.Hour)
+		state := domain.PullRequestStateMerged
+		cmd := baseCommand()
+		cmd.KeepThreadsWithPullRequests = true
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
+		}}
+		decision, err := CommandPolicy{}.DecideThreadAutoSettle(baseProjection(), cmd, now)
+		if err != nil {
+			t.Fatalf("DecideThreadAutoSettle: %v", err)
+		}
+		if decision.Projection.Thread.SettledAt != nil {
+			t.Fatal("a merged pull request settled a thread kept open by keep_threads_with_pull_requests")
+		}
+	})
+
 	t.Run("never setting blocks evaluation", func(t *testing.T) {
 		setting, err := CommandPolicy{}.DecideThreadAutoSettleSet(baseProjection(), domain.ThreadAutoSettleSetCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdThreadAutoSettleSet},
