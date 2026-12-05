@@ -314,11 +314,18 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 	}, nil, nil); err != nil {
 		return err
 	}
+	wasSettled := change.proj.Thread.SettledAt != nil
 	now := change.now
-	return change.emit(domain.EventThreadSettledUpdated, ThreadSettledUpdatedPayload{
+	if err := change.emit(domain.EventThreadSettledUpdated, ThreadSettledUpdatedPayload{
 		Settled:   true,
 		SettledAt: &now,
-	}, nil, nil)
+	}, nil, nil); err != nil {
+		return err
+	}
+	if !wasSettled {
+		change.addEffect(domain.NewCommandID(), domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+	}
+	return nil
 }
 
 func idleProviderThreads(change *threadChange, covers func(domain.ProviderThread) bool) error {

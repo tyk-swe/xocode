@@ -86,6 +86,7 @@ type ProjectScript struct {
 	Name    string `json:"name"`
 	Command string `json:"command"`
 	Setup   bool   `json:"setup,omitempty"`
+	Settle  bool   `json:"settle,omitempty"`
 }
 
 type SecretRequestField struct {

@@ -59,9 +59,10 @@ const (
 	CmdDelegatedTaskComplete CommandType = "delegated_task.complete"
 	CmdSubagentStop          CommandType = "subagent.stop"
 
-	CmdProviderSessionDetach CommandType = "provider-session.detach"
-	CmdProviderTurnFailed    CommandType = "provider-turn.failed"
-	CmdRunOutputSubmit       CommandType = "run.output.submit"
+	CmdProviderSessionDetach       CommandType = "provider-session.detach"
+	CmdProviderTurnFailed          CommandType = "provider-turn.failed"
+	CmdRunOutputSubmit             CommandType = "run.output.submit"
+	CmdProjectSettleScriptComplete CommandType = "project-settle-script.complete"
 )
 
 type DispatchModeType string

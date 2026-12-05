@@ -39,6 +39,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadAutoSettleCmd(st),
 		newThreadArchiveCmd(st),
 		newThreadUnarchiveCmd(st),
+		newThreadSettleCmd(st),
 		newThreadModeCmd(st),
 		newThreadForkCmd(st),
 		newThreadMergeBackCmd(st),
@@ -980,6 +981,31 @@ func newThreadArchiveCmd(st *rootState) *cobra.Command {
 					"threadId": tid,
 					"receipt":  receipt,
 				}, "Archived thread %s\n", tid)
+			})
+		},
+	}
+}
+
+func newThreadSettleCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "settle <thread-id>",
+		Short: "Settle a thread and run its project's settle scripts",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				tid, err := resolveThreadID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				receipt, err := a.Engine().SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true})
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"settled":  true,
+					"threadId": tid,
+					"receipt":  receipt,
+				}, "Settled thread %s\n", tid)
 			})
 		},
 	}

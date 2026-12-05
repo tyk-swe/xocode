@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -115,4 +118,57 @@ func settled(t *testing.T, a *App, threadID domain.ThreadID) bool {
 		t.Fatalf("get projection: ok=%v err=%v", ok, err)
 	}
 	return proj.Thread.SettledAt != nil
+}
+
+func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	home, workspace := t.TempDir(), t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.email=t@x", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", workspace}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, workspace)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
+	if err := a.Engine().UpdateProject(ctx, project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	create := func(worktree bool) domain.ThreadProjection {
+		created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			CreateWorktree: worktree,
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		return created
+	}
+	inWorktree, inRoot := create(true), create(false)
+	time.Sleep(100 * time.Millisecond)
+
+	days := 0.000001
+	rules := config.DefaultConfig(home).Settlement
+	rules.AfterDays = &days
+	newSettlementSweeper(a.Store(), a.Engine(), rules).sweepOnce(ctx)
+	if err := a.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if !settled(t, a, inWorktree.Thread.ID) || !settled(t, a, inRoot.Thread.ID) {
+		t.Fatal("the inactive threads were not settled")
+	}
+	if _, err := os.Stat(filepath.Join(inWorktree.Thread.WorktreePath, "settle-script-ran")); err != nil {
+		t.Fatalf("automatic settlement did not run the settle script in the thread's worktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "settle-script-ran")); !os.IsNotExist(err) {
+		t.Fatalf("a settle script ran in the shared project folder: %v", err)
+	}
 }

@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +92,9 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 		rec, err := b.backend.Engine.SnoozeThread(ctx, tid, nil)
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "settle":
+		if err := b.assertMayRunSettleScripts(ctx, tid); err != nil {
+			return threadOrganizeOutput{}, err
+		}
 		if tid == b.scope.ThreadID {
 			if _, err := b.backend.Engine.SetThreadPendingSettle(ctx, tid, true); err != nil {
 				return threadOrganizeOutput{}, mapOrchestratorError(err)
@@ -485,4 +489,19 @@ func (b *toolkitBuilder) handleSubmitOutput(ctx context.Context, input submitOut
 		return submitOutputResult{}, mapOrchestratorError(err)
 	}
 	return submitOutputResult{RunID: runID}, nil
+}
+
+func (b *toolkitBuilder) assertMayRunSettleScripts(ctx context.Context, tid domain.ThreadID) error {
+	proj, err := b.projection(ctx, tid)
+	if err != nil {
+		return err
+	}
+	project, _, err := b.backend.Engine.Store().Projects().Get(ctx, proj.Thread.ProjectID, true)
+	if err != nil {
+		return mapOrchestratorError(err)
+	}
+	if !slices.ContainsFunc(project.Scripts, func(script domain.ProjectScript) bool { return script.Settle }) {
+		return nil
+	}
+	return requireHostAccessCaller(ctx, b.backend, b.scope, "xo_thread_organize settle with project settle scripts")
 }
