@@ -1849,6 +1849,9 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			if _, err := vault.Put("captured-api-key"); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
+			if err := os.WriteFile(config.ConfigPath(cfg.HomeDir), []byte("[providers.mock.env]\nAPI_KEY = \"captured-api-key\"\n"), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
 			project, _, err := a.EnsureProject(ctx, repoDir)
 			if err != nil {
 				t.Fatalf("EnsureProject: %v", err)

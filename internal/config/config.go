@@ -432,6 +432,7 @@ func (c Config) PrivatePaths() []string {
 	db := c.EffectiveDBPath()
 	return []string{
 		c.HomeDir,
+		ConfigPath(c.HomeDir),
 		filepath.Join(c.HomeDir, SecretsDirName),
 		filepath.Join(c.HomeDir, RunDirName),
 		filepath.Join(c.HomeDir, AttachmentsDirName),
