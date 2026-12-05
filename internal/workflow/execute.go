@@ -141,6 +141,9 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 		if spec.Type == StepTypeAsk {
 			return s.pauseForAsk(step, spec, i)
 		}
+		if spec.Type == StepTypeWait {
+			return s.pauseForWait(step, spec, i)
+		}
 		if done, err := s.executeStepWithRetries(spec, i, step); done || err != nil {
 			return s.run, err
 		}
@@ -427,6 +430,40 @@ func (s *runState) pauseForAsk(step domain.WorkflowStep, spec StepSpec, stepIdx 
 
 	s.runner.emit(EventAskCreated, s.run, &step, &ask)
 	s.runner.emit(EventRunPaused, s.run, &step, &ask)
+	return s.run, nil
+}
+
+func (s *runState) pauseForWait(step domain.WorkflowStep, spec StepSpec, stepIdx int) (domain.WorkflowRun, error) {
+	channel, err := RenderTemplate(spec.ID+".channel", spec.Channel, s.tmplCtx)
+	if err != nil {
+		return s.pauseOnStepFailure(step, stepIdx, err)
+	}
+
+	now := s.runner.now()
+	step.Attempts++
+	step.Status = domain.WorkflowStepWaiting
+	step.Detail = "waiting for a signal"
+	step.StartedAt = &now
+	step.UpdatedAt = now
+	step.Result = map[string]any{"channel": channel}
+
+	s.run.Status = domain.WorkflowRunWaiting
+	s.run.CurrentStep = stepIdx
+	s.run.Detail = fmt.Sprintf("waiting for a signal on %q", spec.ID)
+	s.run.UpdatedAt = now
+
+	err = s.runner.store.WithTx(s.persistCtx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		if err := ws.UpsertStep(s.persistCtx, step); err != nil {
+			return err
+		}
+		return ws.UpsertRun(s.persistCtx, s.run)
+	})
+	if err != nil {
+		return s.run, err
+	}
+
+	s.runner.emit(EventRunPaused, s.run, &step, nil)
 	return s.run, nil
 }
 
@@ -803,6 +840,7 @@ func stepToTemplateData(st domain.WorkflowStep) StepTemplateData {
 		d.ThreadID = string(*st.ThreadID)
 	}
 	if m, ok := st.Result.(map[string]any); ok {
+		d.Value = m["value"]
 		d.Stdout, _ = m["stdout"].(string)
 		d.Stderr, _ = m["stderr"].(string)
 		d.Choice, _ = m["choice"].(string)

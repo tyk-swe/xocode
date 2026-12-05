@@ -380,6 +380,65 @@ steps:
 		t.Fatalf("workflow list: %v", err)
 	}
 
+	signalContent := `
+name: cli-signal
+steps:
+  - id: external
+    type: wait
+    channel: cli-published
+  - id: confirm
+    type: ask
+    prompt: Continue?
+    choices: [yes, no]
+  - id: done
+    type: shell
+    cmd: "printf '%s|%s|%s' {{shellQuote .Steps.external.Value}} {{shellQuote .Steps.confirm.Choice}} {{shellQuote .Steps.confirm.Reason}}"
+`
+	if err := os.WriteFile(filepath.Join(wfDir, "cli-signal.yaml"), []byte(signalContent), 0o644); err != nil {
+		t.Fatalf("write signal workflow yaml: %v", err)
+	}
+	out, _, err = runCLI(t, homeDir, adapters, "workflow", "run", "cli-signal", "--project", repoDir, "--json")
+	if err != nil {
+		t.Fatalf("workflow run cli-signal: %v\n%s", err, out)
+	}
+	var signalRunResp struct {
+		Run domain.WorkflowRun `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(out), &signalRunResp); err != nil || signalRunResp.Run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected waiting workflow run, got %s (err=%v)", out, err)
+	}
+	var signalResp, withdrawResp struct {
+		Run   domain.WorkflowRun    `json:"run"`
+		Steps []domain.WorkflowStep `json:"steps"`
+		Asks  []domain.WorkflowAsk  `json:"asks"`
+	}
+	out, _, err = runCLI(t, homeDir, adapters,
+		"workflow", "signal", "--workflow", "cli-signal", "--channel", "cli-published", "--value", `"ready"`, "--json",
+	)
+	if err != nil {
+		t.Fatalf("workflow signal: %v\n%s", err, out)
+	}
+	if err := json.Unmarshal([]byte(out), &signalResp); err != nil || signalResp.Run.ID != signalRunResp.Run.ID || signalResp.Run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected the signal to resume the run into its ask, got %s (err=%v)", out, err)
+	}
+	if _, _, err := runCLI(t, homeDir, adapters,
+		"workflow", "signal", "--workflow", "cli-signal", "--channel", "cli-published", "--value", `"again"`,
+	); err == nil || !strings.Contains(err.Error(), "nothing is waiting") {
+		t.Fatalf("expected a signal with nothing waiting to fail, got %v", err)
+	}
+	out, _, err = runCLI(t, homeDir, adapters,
+		"workflow", "withdraw", string(signalRunResp.Run.ID), "confirm", "--reason", "too late", "--json",
+	)
+	if err != nil {
+		t.Fatalf("workflow withdraw: %v\n%s", err, out)
+	}
+	if err := json.Unmarshal([]byte(out), &withdrawResp); err != nil || withdrawResp.Run.Status != domain.WorkflowRunCompleted || len(withdrawResp.Steps) != 3 || len(withdrawResp.Asks) != 1 {
+		t.Fatalf("expected withdrawal to complete the run, got %s (err=%v)", out, err)
+	}
+	if withdrawResp.Asks[0].Status != domain.WorkflowAskWithdrawn || withdrawResp.Steps[2].Output != "ready||too late" {
+		t.Fatalf("unexpected withdrawn workflow detail: %s", out)
+	}
+
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "custom-acp", "--command", "echo", "--arg", "--stdio", "--json")
 	if err != nil {
 		t.Fatalf("provider add-acp: %v", err)

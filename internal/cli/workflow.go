@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,7 @@ import (
 func newWorkflowCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "workflow",
-		Short: "Discover, run, inspect, answer, resume, and cancel durable workflows",
+		Short: "Discover, run, inspect, signal, answer, withdraw, resume, and cancel durable workflows",
 	}
 
 	cmd.AddCommand(
@@ -30,6 +31,8 @@ func newWorkflowCmd(st *rootState) *cobra.Command {
 		newWorkflowShowCmd(st),
 		newWorkflowAsksCmd(st),
 		newWorkflowAnswerCmd(st),
+		newWorkflowSignalCmd(st),
+		newWorkflowWithdrawCmd(st),
 		newWorkflowResumeCmd(st),
 		newWorkflowCancelCmd(st),
 	)
@@ -411,6 +414,88 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Optional rationale or comment")
 	cmd.Flags().StringVar(&textFlag, "text", "", "Free-text answer (used as choice if --choice omitted, else reason)")
 	cmd.Flags().BoolVar(&resumeFlag, "resume", false, "Immediately resume the workflow run after answering")
+	return cmd
+}
+
+func newWorkflowSignalCmd(st *rootState) *cobra.Command {
+	var (
+		projectFlag  string
+		runFlag      string
+		waitFlag     string
+		workflowFlag string
+		channelFlag  string
+		valueFlag    string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "signal",
+		Short: "Wake a waiting workflow step with a JSON value and resume its run",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var value any
+			if err := json.Unmarshal([]byte(valueFlag), &value); err != nil {
+				return fmt.Errorf("parse --value as JSON: %w", err)
+			}
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
+				if err != nil {
+					return err
+				}
+				wait, err := a.Workflows().FindOpenWait(ctx, projectID, workflow.SignalAddress{
+					RunID:    domain.WorkflowRunID(runFlag),
+					Wait:     waitFlag,
+					Workflow: workflowFlag,
+					Channel:  channelFlag,
+				})
+				if err != nil {
+					return err
+				}
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
+					return a.Workflows().Signal(ctx, wait, value)
+				})
+				header := fmt.Sprintf("Signalled %q on workflow run %s: %s", wait.Step.Name, run.ID, run.Status)
+				return st.writeWorkflowRunResult(cmd, a, run, wait.Run.ID, runErr, false, header)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&projectFlag, "project", "", "Only signal runs in this project ID, path, or title")
+	cmd.Flags().StringVar(&runFlag, "run", "", "Workflow run ID, used with --wait")
+	cmd.Flags().StringVar(&waitFlag, "wait", "", "Waiting step in the run")
+	cmd.Flags().StringVar(&workflowFlag, "workflow", "", "Workflow name, used with --channel")
+	cmd.Flags().StringVar(&channelFlag, "channel", "", "Channel the wait step listens on")
+	cmd.Flags().StringVar(&valueFlag, "value", "", `JSON value for the step, or {"choice":"...","reason":"..."} for a question`)
+	_ = cmd.MarkFlagRequired("value")
+	return cmd
+}
+
+func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
+	var reason string
+
+	cmd := &cobra.Command{
+		Use:   "withdraw <run-id> <ask-step>",
+		Short: "End an open workflow question unanswered and resume its run",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+				runID, err := resolveWorkflowRunID(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				wait, err := a.Workflows().FindOpenWait(ctx, "", workflow.SignalAddress{RunID: runID, Wait: args[1]})
+				if err != nil {
+					return err
+				}
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
+					return a.Workflows().Withdraw(ctx, wait, reason)
+				})
+				header := fmt.Sprintf("Withdrew %q on workflow run %s: %s", args[1], run.ID, run.Status)
+				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&reason, "reason", "", "Optional reason recorded on the question")
 	return cmd
 }
 

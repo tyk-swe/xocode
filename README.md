@@ -197,6 +197,8 @@ xocode workflow list [--project <id|path>] [--status <status>]
 xocode workflow show <run-id>
 xocode workflow asks [--run <run-id>]
 xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--text <text>] [--resume]
+xocode workflow signal (--run <run-id> --wait <step> | --workflow <name> --channel <channel>) --value <json> [--project <id|path>]
+xocode workflow withdraw <run-id> <ask-step> [--reason <text>]
 xocode workflow resume <run-id>
 xocode workflow cancel <run-id> [--reason <text>]
 ```
@@ -402,14 +404,19 @@ steps:
       approve: continue
       cancel: cancel
 
+  - id: published
+    name: Wait for the external publish job
+    type: wait
+    channel: "release-published-{{.Inputs.target}}"
+
   - id: announce
     name: Record approval
     type: shell
     when: '{{eq .Steps.gate.Choice "approve"}}'
-    cmd: 'echo "Release approved for {{.Inputs.target}}"'
+    cmd: 'echo Release {{shellQuote .Steps.published.Value}} approved for {{shellQuote .Inputs.target}}'
 ```
 
-Other fields: a workflow takes `concurrency`, an input takes `description` and `required`, and any step takes `description` and `retries`. A shell step takes `cwd` and `env` (and `command` as another name for `cmd`). An agent step takes `model`, `runtime_mode`, `interaction_mode` and `worktree`. An `on_choice` target is `continue`, `stop`, `cancel`, or the `id` of a later step.
+Other fields: a workflow takes `concurrency`, an input takes `description` and `required`, and any step takes `description` and `retries`. A shell step takes `cwd` and `env` (and `command` as another name for `cmd`). An agent step takes `model`, `runtime_mode`, `interaction_mode` and `worktree`. A wait step takes `channel`, and its signal is available to later steps as `.Steps.<step>.Value` and `.Output`. An `on_choice` target is `continue`, `stop`, `cancel`, or the `id` of a later step.
 
 Run and resume across interruptions:
 
@@ -417,7 +424,11 @@ Run and resume across interruptions:
 xocode workflow run release-check --input target=v0.1.0
 xocode workflow asks
 xocode workflow answer <run-id> <ask-id> --choice approve --resume
+xocode workflow signal --workflow release-check --channel release-published-v0.1.0 --value '"v0.1.0"'
+xocode workflow withdraw <run-id> gate --reason "release window passed"
 ```
+
+A signal wakes the step it names, or the oldest wait on that workflow and channel, and resumes the run. It fails when nothing is waiting. A wait step takes any JSON value, and an ask step takes `{"choice":"approve","reason":"optional"}`. Withdrawing an ask ends it with an empty choice and the given reason, and the run carries on.
 
 ## Architecture Overview
 

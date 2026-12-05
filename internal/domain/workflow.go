@@ -39,6 +39,7 @@ const (
 	WorkflowStepAgent WorkflowStepKind = "agent"
 	WorkflowStepShell WorkflowStepKind = "shell"
 	WorkflowStepAsk   WorkflowStepKind = "ask"
+	WorkflowStepWait  WorkflowStepKind = "wait"
 )
 
 type WorkflowStepStatus string
@@ -58,6 +59,7 @@ type WorkflowAskStatus string
 const (
 	WorkflowAskPending   WorkflowAskStatus = "pending"
 	WorkflowAskAnswered  WorkflowAskStatus = "answered"
+	WorkflowAskWithdrawn WorkflowAskStatus = "withdrawn"
 	WorkflowAskCancelled WorkflowAskStatus = "cancelled"
 )
 

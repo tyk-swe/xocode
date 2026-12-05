@@ -1640,3 +1640,177 @@ func TestEvalWhenPreInterpolationAskMetadataAndIntOverflow(t *testing.T) {
 		t.Fatalf("expected AnswerAsk to fail when persisted workflow metadata cannot be decoded")
 	}
 }
+
+func TestSignalWakesWaitStepsByRunOrChannel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, nil)
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	def, err := workflow.Parse([]byte(`
+name: signal-wait
+inputs:
+  env:
+    type: string
+    required: true
+steps:
+  - id: external
+    type: wait
+    channel: published-{{.Inputs.env}}
+  - id: finish
+    type: shell
+    cmd: "printf '%s' {{shellQuote .Steps.external.Value}}"
+`), "signal-wait.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	signal := func(addr workflow.SignalAddress, value any) (domain.WorkflowRun, error) {
+		wait, err := runner.FindOpenWait(ctx, projectID, addr)
+		if err != nil {
+			return domain.WorkflowRun{}, err
+		}
+		return runner.Signal(ctx, wait, value)
+	}
+	finishOutput := func(runID domain.WorkflowRunID) string {
+		detail, ok, err := runner.GetRun(ctx, runID)
+		if err != nil || !ok || len(detail.Steps) != 2 {
+			t.Fatalf("GetRun %s: ok=%v err=%v detail=%+v", runID, ok, err, detail)
+		}
+		return detail.Steps[1].Output
+	}
+
+	run, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"env": "prod"}, "")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected run waiting at external wait, got %s (%s)", run.Status, run.Detail)
+	}
+	resumed, err := runner.Resume(ctx, run.ID)
+	if err != nil || resumed.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("resuming without a signal must keep the run waiting, got %s err=%v", resumed.Status, err)
+	}
+	if _, err := signal(workflow.SignalAddress{Workflow: "signal-wait", Channel: "published-dev"}, "wrong-channel"); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("signal on a channel nobody waits on = %v, want ErrNothingWaiting", err)
+	}
+	if _, err := signal(workflow.SignalAddress{RunID: run.ID, Wait: "external", Channel: "published-prod"}, "mixed"); err == nil {
+		t.Fatal("a signal mixing run and channel addresses was accepted")
+	}
+	active := run
+	active.Status = domain.WorkflowRunRunning
+	if err := st.Workflows().UpsertRun(ctx, active); err != nil {
+		t.Fatalf("mark run running: %v", err)
+	}
+	if _, err := signal(workflow.SignalAddress{RunID: run.ID, Wait: "external"}, "while-running"); !errors.Is(err, workflow.ErrRunAlreadyActive) {
+		t.Fatalf("signal while the run is running = %v, want ErrRunAlreadyActive", err)
+	}
+	if _, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: run.ID, Wait: "external"}); err != nil {
+		t.Fatalf("a signal rejected while the run was running consumed the wait: %v", err)
+	}
+	if err := st.Workflows().UpsertRun(ctx, run); err != nil {
+		t.Fatalf("restore waiting run: %v", err)
+	}
+
+	signalled, err := signal(workflow.SignalAddress{RunID: run.ID, Wait: "external"}, "artifact-1")
+	if err != nil || signalled.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal by run and wait: status=%s err=%v", signalled.Status, err)
+	}
+	if got := finishOutput(run.ID); got != "artifact-1" {
+		t.Fatalf("expected the next step to see the signal value, got %q", got)
+	}
+	if _, err := signal(workflow.SignalAddress{RunID: run.ID, Wait: "external"}, "artifact-2"); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("second signal to a finished wait = %v, want ErrNothingWaiting", err)
+	}
+
+	channelRun, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"env": "prod"}, "")
+	if err != nil {
+		t.Fatalf("Start channel run: %v", err)
+	}
+	channelSignal, err := signal(workflow.SignalAddress{Workflow: "signal-wait", Channel: "published-prod"}, "artifact-channel")
+	if err != nil || channelSignal.ID != channelRun.ID || channelSignal.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal by workflow and channel: run=%s status=%s err=%v, want run %s completed", channelSignal.ID, channelSignal.Status, err, channelRun.ID)
+	}
+	if got := finishOutput(channelRun.ID); got != "artifact-channel" {
+		t.Fatalf("expected the channel run to see the signal value, got %q", got)
+	}
+	if _, err := signal(workflow.SignalAddress{Workflow: "signal-wait", Channel: "published-prod"}, "late"); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("signal with nothing waiting = %v, want ErrNothingWaiting", err)
+	}
+}
+
+func TestSignalAnswersAskAndWithdrawContinuesUnanswered(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, nil)
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+	def, err := workflow.Parse([]byte(`
+name: signal-ask
+steps:
+  - id: gate
+    type: ask
+    prompt: Ship?
+    choices:
+      - value: ship
+      - value: hold
+        require_reason: true
+  - id: finish
+    type: shell
+    cmd: "printf '%s|%s' {{shellQuote .Steps.gate.Choice}} {{shellQuote .Steps.gate.Reason}}"
+`), "signal-ask.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	openGate := func() workflow.OpenWait {
+		run, err := runner.Start(ctx, def, projectID, workDir, nil, "")
+		if err != nil || run.Status != domain.WorkflowRunPaused {
+			t.Fatalf("Start: status=%s err=%v", run.Status, err)
+		}
+		wait, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: run.ID, Wait: "gate"})
+		if err != nil {
+			t.Fatalf("FindOpenWait: %v", err)
+		}
+		return wait
+	}
+
+	answered := openGate()
+	if _, err := runner.Signal(ctx, answered, map[string]any{"choice": "hold"}); err == nil {
+		t.Fatalf("expected a required-reason choice signal to be rejected")
+	}
+	if asks, err := runner.ListOpenAsks(ctx, answered.Run.ID); err != nil || len(asks) != 1 {
+		t.Fatalf("invalid signal must leave the ask open, got %d err=%v", len(asks), err)
+	}
+	run, err := runner.Signal(ctx, answered, map[string]any{"choice": "ship"})
+	if err != nil || run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("Signal ask: status=%s err=%v", run.Status, err)
+	}
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun answered: ok=%v err=%v", ok, err)
+	}
+	if detail.Asks[0].Status != domain.WorkflowAskAnswered || detail.Steps[1].Output != "ship|" {
+		t.Fatalf("unexpected answered detail: asks=%+v finish=%+v", detail.Asks, detail.Steps[1])
+	}
+
+	withdrawn := openGate()
+	withdrawnRun, err := runner.Withdraw(ctx, withdrawn, "release window passed")
+	if err != nil || withdrawnRun.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("Withdraw: status=%s err=%v", withdrawnRun.Status, err)
+	}
+	withdrawnDetail, ok, err := runner.GetRun(ctx, withdrawnRun.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRun withdrawn: ok=%v err=%v", ok, err)
+	}
+	if withdrawnDetail.Asks[0].Status != domain.WorkflowAskWithdrawn || withdrawnDetail.Asks[0].Reason != "release window passed" {
+		t.Fatalf("unexpected withdrawn ask: %+v", withdrawnDetail.Asks[0])
+	}
+	if withdrawnDetail.Steps[1].Output != "|release window passed" {
+		t.Fatalf("expected withdrawn gate to continue with an empty choice, got %+v", withdrawnDetail.Steps[1])
+	}
+	if _, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: withdrawnRun.ID, Wait: "gate"}); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("withdrawn question must no longer be open, got %v", err)
+	}
+}
