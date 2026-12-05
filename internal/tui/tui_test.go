@@ -87,6 +87,7 @@ type fakeBackend struct {
 	failSend            error
 	failCreate          error
 	mutationOrder       []string
+	afterSnapshot       func()
 
 	subs []chan Event
 }
@@ -483,6 +484,14 @@ func (f *fakeBackend) pushEvent(ev Event) {
 }
 
 func (f *fakeBackend) LoadSnapshot(context.Context) (domain.ShellSnapshot, error) {
+	snapshot := f.readSnapshot()
+	if f.afterSnapshot != nil {
+		f.afterSnapshot()
+	}
+	return snapshot, nil
+}
+
+func (f *fakeBackend) readSnapshot() domain.ShellSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var active, archived []domain.ThreadShell
@@ -502,7 +511,7 @@ func (f *fakeBackend) LoadSnapshot(context.Context) (domain.ShellSnapshot, error
 		Projects:         append([]domain.Project(nil), f.projects...),
 		Threads:          active,
 		ArchivedThreads:  archived,
-	}, nil
+	}
 }
 
 func (f *fakeBackend) AddProject(_ context.Context, path string) (domain.Project, error) {
@@ -1205,10 +1214,6 @@ func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
 		}
 		return m
 	}
-	if _, isSub := msg.(subscribedMsg); isSub {
-		next, _ := m.Update(msg)
-		return next.(Model)
-	}
 	next, cmd := m.Update(msg)
 	m = next.(Model)
 	if cmd != nil {
@@ -1341,6 +1346,47 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	}
 }
 
+func drainQueuedEvents(t *testing.T, m Model) Model {
+	t.Helper()
+	for {
+		select {
+		case ev, ok := <-m.sub.channel():
+			m = drainMsg(t, m, backendEventMsg{event: ev, ok: ok})
+			if !ok {
+				return m
+			}
+		default:
+			return m
+		}
+	}
+}
+
+func TestStartupKeepsUpdatesCommittedWhileLoadingState(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+		ID: "req_startup", ThreadID: "thr_2", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, Prompt: "Continue?",
+	}}
+	var once sync.Once
+	fb.afterSnapshot = func() {
+		once.Do(func() {
+			fb.mu.Lock()
+			fb.threads["thr_2"].RuntimeRequests[0].Status = domain.RuntimeRequestResolved
+			resolved := *fb.threads["thr_2"]
+			fb.mu.Unlock()
+			fb.pushEvent(Event{Type: EventThreadUpdated, ThreadID: "thr_2", Projection: &resolved})
+		})
+	}
+	m := bootWithOptions(t, fb, 160, 45)
+	defer m.Close()
+	m = drainQueuedEvents(t, m)
+
+	m = leader(t, m, 'l')
+	if line := screenLine(m, "Fix SQLite WAL lock"); strings.Contains(line, "Approval") {
+		t.Fatalf("the approval was answered during startup but the thread list still shows %q", strings.TrimSpace(line))
+	}
+}
+
 func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -1386,6 +1432,30 @@ func TestLiveStreamingEventUpdatesTimelineAndBadges(t *testing.T) {
 	if !strings.Contains(view, "esc interrupt") {
 		t.Errorf("expected the live run to offer an interrupt:\n%s", view)
 	}
+}
+
+func TestDelayedThreadReadKeepsNewerLiveUpdate(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{ID: "run_live", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning})
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	delayed := m.loadThreadCmd("thr_1")()
+	fb.mu.Lock()
+	live := fb.threads["thr_1"]
+	live.Runs[len(live.Runs)-1].Status = domain.RunStatusCompleted
+	live.TurnItems = append(live.TurnItems, domain.TurnItem{
+		ID: "itm_live_final", Type: domain.TurnItemAssistantMessage, ThreadID: "thr_1", Ordinal: 99,
+		Status: domain.TurnItemStatusCompleted, Text: "live final reply",
+	})
+	completed := *live
+	fb.mu.Unlock()
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_1", Projection: &completed}})
+	assertScreen(t, m, []string{"live final reply"}, []string{"esc interrupt"})
+
+	m = drainMsg(t, m, delayed)
+	assertScreen(t, m, []string{"live final reply"}, []string{"esc interrupt"})
 }
 
 func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
@@ -2148,6 +2218,39 @@ func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
 	assertScreen(t, m, []string{"Nightly sweep", "Release Verification"}, []string{"Elsewhere"})
 }
 
+func TestWorkflowPickerOnlyStartsTheActiveProjectsDefinitions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	fb.threads["thr_2"].Thread.ProjectID = "prj_2"
+	fb.workflows = nil
+	fb.workflowDefs = map[domain.ProjectID][]WorkflowDefinition{
+		"prj_1": {{Name: "check", Description: "Read-only lint", StepCount: 1}},
+		"prj_2": {{Name: "check", Description: "Regenerates workspace output", StepCount: 1}},
+	}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Read-only lint"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m, open := m.selectThread("thr_2")
+	m = runCmd(t, m, open)
+
+	m = typeText(t, m, "/workflows")
+	next, reload := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	assertScreen(t, m, nil, []string{"Read-only lint"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.startedWorkflows) != 0 {
+		t.Fatalf("started %q in prj_2 from a row loaded for prj_1", fb.startedWorkflows)
+	}
+
+	m = runCmd(t, m, reload)
+	assertScreen(t, m, []string{"Regenerates workspace output"}, nil)
+}
+
 func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -2398,6 +2501,39 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	m = leader(t, m, 'n')
 	if !m.IsDraftMode() {
 		t.Fatalf("expected ctrl+x n to open a new draft")
+	}
+}
+
+func TestLateThreadOpenLeavesTheNewerEditorAlone(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, draftCmd := m.startDraft("prj_1")
+	m = runCmd(t, m, draftCmd)
+	m = typeText(t, m, "first project initial prompt")
+	next, create := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m, draftCmd = m.startDraft("prj_2")
+	m = runCmd(t, m, draftCmd)
+	m = typeText(t, m, "second project initial prompt")
+	m = runCmd(t, m, create)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 0 || len(fb.createdInputs) != 2 || fb.createdInputs[1].ProjectID != "prj_2" {
+		t.Fatalf("the second draft was not submitted to prj_2, sent=%+v created=%+v", fb.sentMessages, fb.createdInputs)
+	}
+
+	m, open := m.selectThread("thr_1")
+	m = runCmd(t, m, open)
+	m = typeText(t, m, "/fork")
+	next, fork := m.Update(press(tea.KeyEnter))
+	m, open = next.(Model).selectThread("thr_2")
+	m = runCmd(t, m, open)
+	m = runCmd(t, m, fork)
+	if len(fb.forkInputs) != 1 || m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("a late fork moved the view from thr_2 to %q, forks=%+v", m.ActiveThreadID(), fb.forkInputs)
 	}
 }
 
@@ -4357,6 +4493,36 @@ func TestCtrlCStashesDraftAndDoubleCtrlCGuardsBusyBackgroundThreads(t *testing.T
 	}
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("expected tea.QuitMsg on second ctrl+c")
+	}
+}
+
+func TestRelativeAttachmentUsesTheSelectedThreadsWorkspaceBeforeItLoads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	root := t.TempDir()
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	for _, dir := range []string{first, second} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte(filepath.Base(dir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb.threads["thr_1"].Thread.WorktreePath = first
+	fb.threads["thr_2"].Thread.WorktreePath = second
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, load := m.selectThread("thr_2")
+	m = typeText(t, m, "/attach notes.txt")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = runCmd(t, m, load)
+	m = typeText(t, m, "look at notes")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{filepath.Join(second, "notes.txt")}) {
+		t.Fatalf("expected thr_2 to receive its own notes.txt, got %+v", fb.sentMessages)
 	}
 }
 

@@ -278,10 +278,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to merge back")
 		}
-		forkID := m.activeThreadID
+		forkID, origin := m.activeThreadID, m.origin()
 		return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 			parent, err := b.MergeBackThread(ctx, forkID)
-			return threadMergedMsg{parent: parent, err: err}
+			return threadMergedMsg{parent: parent, origin: origin, err: err}
 		})
 	case keymap.DiffOpen:
 		if m.activeThreadID == "" {
