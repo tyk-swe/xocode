@@ -1784,35 +1784,44 @@ func TestPermissionPromptShowsTheGrantsAndWhatTheyAreForOnTheFirstScreen(t *test
 		manyFiles[i] = codex.FileUpdateChange{Path: fmt.Sprintf("%s/pkg/file%02d.go", workspace, i), Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-x\n+y\n"}
 	}
 	manyGrants := make([]string, 20)
+	grantLines := make([]string, len(manyGrants))
 	for i := range manyGrants {
 		manyGrants[i] = fmt.Sprintf("/grants/dir%02d", i)
+		grantLines[i] = "also grants write " + manyGrants[i]
 	}
 	itemID := domain.TurnItemID("itm_asked")
 	for _, tc := range []struct {
-		name     string
-		item     *domain.TurnItem
-		request  domain.RuntimeRequest
-		want     []string
-		scrolled string
+		name    string
+		item    *domain.TurnItem
+		request domain.RuntimeRequest
+		first   []string
+		ordered []string
 	}{{
 		name: "subagent command",
 		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, Prompt: `Subagent "worker": ` + codex.FormatCommandApprovalPrompt(padded, workspace, nil, codex.PermissionProfile{
 			FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}},
 		})},
-		want: []string{"also grants write /etc", "cat <<EOF"},
+		first: []string{"also grants write /etc", "cat <<EOF"},
+	}, {
+		name: "long read grant",
+		item: &domain.TurnItem{ID: itemID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: padded},
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, ToolItemID: &itemID, Prompt: codex.FormatCommandApprovalPrompt(padded, workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Read: []string{"/" + strings.Repeat("very-long-directory/", 40)}, Write: []string{"/etc"}},
+		})},
+		first: []string{"also grants write /etc", "$ cat <<EOF"},
 	}, {
 		name:    "many changed files",
 		item:    new(codexFileChangeItem(itemID, manyFiles)),
 		request: domain.RuntimeRequest{Kind: domain.RequestKindFileChange, ToolItemID: &itemID, Prompt: codex.FormatFileChangeApprovalPrompt("/outside", manyFiles)},
-		want:    []string{"write /outside", "pkg/file00.go"},
+		first:   []string{"write /outside", "pkg/file00.go"},
 	}, {
 		name: "many grants",
 		item: &domain.TurnItem{ID: itemID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "make deploy"},
 		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, ToolItemID: &itemID, Prompt: codex.FormatCommandApprovalPrompt("make deploy", workspace, nil, codex.PermissionProfile{
 			FileSystem: &codex.FileSystemPermissions{Write: manyGrants},
 		})},
-		want:     []string{"also grants write /grants/dir00", "$ make deploy"},
-		scrolled: "also grants write /grants/dir19",
+		first:   []string{grantLines[0], "↑↓ scroll"},
+		ordered: slices.Concat(grantLines, []string{"$ make deploy"}),
 	}} {
 		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
 			p.TurnItems = nil
@@ -1824,19 +1833,30 @@ func TestPermissionPromptShowsTheGrantsAndWhatTheyAreForOnTheFirstScreen(t *test
 			p.RuntimeRequests = []domain.RuntimeRequest{request}
 		})
 		_, prompt, _ := strings.Cut(screen(m), "Permission required")
-		for _, want := range tc.want {
+		for _, want := range tc.first {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("%s: expected %q before any scrolling:\n%s", tc.name, want, prompt)
 			}
 		}
-		if tc.scrolled == "" {
+		if len(tc.ordered) == 0 {
 			continue
 		}
+		var seen []string
 		for range 40 {
+			_, shown, _ := strings.Cut(screen(m), "Permission required")
+			for line := range strings.SplitSeq(shown, "\n") {
+				if !slices.Contains(seen, line) {
+					seen = append(seen, line)
+				}
+			}
 			m = sendKey(t, m, press(tea.KeyDown))
 		}
-		if !strings.Contains(screen(m), tc.scrolled) {
-			t.Errorf("%s: expected %q to be reachable by scrolling:\n%s", tc.name, tc.scrolled, screen(m))
+		positions := make([]int, len(tc.ordered))
+		for i, want := range tc.ordered {
+			positions[i] = slices.IndexFunc(seen, func(line string) bool { return strings.Contains(line, want) })
+		}
+		if slices.Contains(positions, -1) || !slices.IsSorted(positions) {
+			t.Errorf("%s: expected %q in that order while scrolling down:\n%s", tc.name, tc.ordered, strings.Join(seen, "\n"))
 		}
 	}
 }

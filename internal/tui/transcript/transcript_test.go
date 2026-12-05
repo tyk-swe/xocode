@@ -261,6 +261,31 @@ func TestResolvedRequestsLeaveOneLineAndPendingOnesStayInTheDock(t *testing.T) {
 	}
 }
 
+func TestRefusedRequestsNameTheCommandOrFileNotTheirFirstGrant(t *testing.T) {
+	t.Parallel()
+	declined := domain.ApprovalDecline
+	commandID, editID := domain.TurnItemID("c1"), domain.TurnItemID("e1")
+	view := plain(show(domain.ThreadProjection{
+		RuntimeRequests: []domain.RuntimeRequest{
+			{ID: "req_cmd", Decision: &declined, ToolItemID: &commandID},
+			{ID: "req_edit", ToolItemID: &editID},
+		},
+		TurnItems: []domain.TurnItem{
+			item("c1", domain.TurnItemCommandExecution, func(it *domain.TurnItem) { it.Command = "make deploy" }),
+			item("q1", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) {
+				it.Prompt, it.RequestID = "network https example.com\nalso grants write /etc\nmake deploy", new(domain.RuntimeRequestID("req_cmd"))
+			}),
+			item("e1", domain.TurnItemFileChange, func(it *domain.TurnItem) {
+				it.FileChanges = []domain.FileChangeDetail{{Operation: "update", Path: "/repo/greet.go"}}
+			}),
+			item("q2", domain.TurnItemApprovalRequest, func(it *domain.TurnItem) {
+				it.Prompt, it.RequestID = "write /outside\nupdate /repo/greet.go", new(domain.RuntimeRequestID("req_edit"))
+			}),
+		},
+	}, 80, 24))
+	assertShows(t, view, []string{"Denied: make deploy", "Dismissed: greet.go"}, []string{"network", "write /"})
+}
+
 func TestProviderTextCannotInjectEscapesOrSpinners(t *testing.T) {
 	t.Parallel()
 	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{

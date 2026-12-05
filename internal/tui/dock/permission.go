@@ -19,7 +19,6 @@ import (
 
 const (
 	bodyRows           = 15
-	leadRows           = 5
 	feedbackCharLimit  = 500
 	permissionRequired = "△ Permission required"
 )
@@ -394,16 +393,7 @@ func (p Permission) renderDetails(width int) []string {
 	if p.subject == "" {
 		return slices.Concat(prompt, reason)
 	}
-	lead, rest := p.splitLead(prompt)
-	return slices.Concat(lead, spacer(lead), p.renderBody(width), spacer(rest), rest, spacer(reason), reason)
-}
-
-func (p Permission) splitLead(rows []string) ([]string, []string) {
-	if len(rows) <= leadRows {
-		return rows, nil
-	}
-	more := ui.Fg(p.palette.Muted).Render(fmt.Sprintf("… %d more lines below", len(rows)-leadRows+1))
-	return slices.Concat(rows[:leadRows-1], []string{more}), rows[leadRows-1:]
+	return slices.Concat(prompt, spacer(prompt), p.renderBody(width), spacer(reason), reason)
 }
 
 func spacer(rows []string) []string {

@@ -395,11 +395,6 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 	if item.RequestID != nil && !b.claim("request\x00"+string(*item.RequestID)) {
 		return nil, false
 	}
-	asked := ""
-	if len(item.Questions) > 0 {
-		asked = item.Questions[0].Question
-	}
-	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(item.Prompt, item.Title, asked)), "\n")
 	var request domain.RuntimeRequest
 	if item.RequestID != nil {
 		for _, c := range b.source.Projection.RuntimeRequests {
@@ -408,6 +403,11 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 			}
 		}
 	}
+	asked := ""
+	if len(item.Questions) > 0 {
+		asked = item.Questions[0].Question
+	}
+	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(b.toolSubject(request.ToolItemID), item.Prompt, item.Title, asked)), "\n")
 	if item.Type == domain.TurnItemUserInputRequest {
 		if item.Status == domain.TurnItemStatusCancelled || cmp.Or(len(request.Answers), len(item.Answers)) == 0 {
 			return Notice{Text: ui.Sanitize("Question dismissed: " + subject)}, true
@@ -424,6 +424,19 @@ func (b builder) resolved(item domain.TurnItem) (Block, bool) {
 		}
 	}
 	return Notice{Text: ui.Sanitize(verb + ": " + ui.RelativeText(b.source.Root, subject))}, true
+}
+
+func (b builder) toolSubject(id *domain.TurnItemID) string {
+	items := b.source.Projection.TurnItems
+	i := slices.IndexFunc(items, func(item domain.TurnItem) bool { return id != nil && item.ID == *id })
+	if i < 0 {
+		return ""
+	}
+	tool := items[i]
+	if tool.Command == "" && len(tool.FileChanges) > 0 {
+		return tool.FileChanges[0].Path
+	}
+	return tool.Command
 }
 
 func answerSummary(item domain.TurnItem, request domain.RuntimeRequest) string {
