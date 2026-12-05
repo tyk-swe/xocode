@@ -41,7 +41,7 @@ type ProviderInstanceConfig struct {
 	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
 	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
 	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
-	Env          map[string]string         `toml:"env,omitempty" json:"env,omitempty"`
+	Env          map[string]string         `toml:"env,omitempty" json:"-"`
 	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
 	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`

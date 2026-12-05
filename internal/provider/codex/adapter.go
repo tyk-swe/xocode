@@ -1923,6 +1923,9 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 	if err != nil {
 		return nil, err
 	}
+	if slices.ContainsFunc(p.Questions, func(q UserInputQuestion) bool { return q.IsSecret }) {
+		return nil, &RPCError{Code: -32000, Message: "xocode does not take secrets as question answers. Ask for the secret with the request_secret tool instead."}
+	}
 	turn, asking, err := s.requireRequestTurn(p.ThreadID, p.TurnID)
 	if err != nil {
 		return nil, err

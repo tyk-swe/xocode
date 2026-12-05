@@ -1291,7 +1291,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				return st.writeResult(cmd, map[string]any{
 					"threadId":  tid,
 					"requestId": reqID,
-					"answers":   answers,
+					"answers":   echoedAnswers(proj, reqID, answers),
 					"receipt":   receipt,
 				}, "Submitted answers for request %s on thread %s\n", reqID, tid)
 			})
@@ -1301,6 +1301,15 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&answersJSON, "answers-json", "", "JSON object mapping question IDs to answers")
 	cmd.Flags().StringArrayVar(&answerPairs, "answer", nil, "Answer pair in key=value format (repeatable)")
 	return cmd
+}
+
+func echoedAnswers(proj domain.ThreadProjection, requestID domain.RuntimeRequestID, answers domain.UserInputAnswers) domain.UserInputAnswers {
+	if slices.ContainsFunc(proj.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+		return r.ID == requestID && r.Kind == domain.RequestKindSecret
+	}) {
+		return nil
+	}
+	return answers
 }
 
 func newThreadDeleteCmd(st *rootState) *cobra.Command {

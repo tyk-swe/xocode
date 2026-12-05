@@ -1684,6 +1684,61 @@ func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 	}
 }
 
+func TestSecretPromptMasksWhatIsTypedAndSendsItAsTheAnswer(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, tick := fakeClock(m)
+	visible := false
+	askSecret := func(id domain.RuntimeRequestID, spec domain.SecretRequestSpec) {
+		t.Helper()
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID: id, ThreadID: "thr_1", Kind: domain.RequestKindSecret, Status: domain.RuntimeRequestPending,
+				Prompt: spec.Label, Reason: spec.Reason, SecretRequest: &spec,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+			}}
+		})
+		tick()
+	}
+
+	askSecret("req_token", domain.SecretRequestSpec{Label: "Deploy token", Reason: "Needed to publish the release"})
+	m = typeText(t, m, "tok-9f2c")
+	assertScreen(t, m, []string{"Deploy token", "Needed to publish the release"}, []string{"tok-9f2c", "Allow once"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 1 {
+		t.Fatalf("expected the secret to be sent once, got %+v", fb.requestResponses)
+	}
+	if got := fb.requestResponses[0]; got.RequestID != "req_token" || got.Decision != nil || !reflect.DeepEqual(got.Answers, domain.UserInputAnswers{"value": "tok-9f2c"}) {
+		t.Fatalf("unexpected secret response: %+v", got)
+	}
+
+	askSecret("req_login", domain.SecretRequestSpec{Label: "Registry login", Reason: "Push the image", Fields: []domain.SecretRequestField{
+		{Name: "user", Label: "Username", Secret: &visible},
+		{Name: "password", Label: "Password"},
+	}})
+	m = typeText(t, m, "builder")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "hunter2-pass")
+	assertScreen(t, m, []string{"Username", "Password", "builder"}, []string{"hunter2-pass"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 2 {
+		t.Fatalf("expected both fields to be sent together, got %+v", fb.requestResponses)
+	}
+	if got := fb.requestResponses[1]; got.RequestID != "req_login" || !reflect.DeepEqual(got.Answers, domain.UserInputAnswers{"user": "builder", "password": "hunter2-pass"}) {
+		t.Fatalf("unexpected multi-field response: %+v", got)
+	}
+
+	askSecret("req_skip", domain.SecretRequestSpec{Label: "Backup key", Reason: "Restore the archive"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Backup key"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(fb.requestResponses) != 2 || !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_skip"}) {
+		t.Fatalf("expected an empty secret to stay open and esc to cancel it, got responses=%+v dismissed=%+v", fb.requestResponses, fb.dismissedRequests)
+	}
+}
+
 func TestFailedSubmitPutsTheTextBack(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
