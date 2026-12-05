@@ -43,7 +43,7 @@ func runProjectSettleScript(ctx context.Context, cwd, command string) (string, *
 
 func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
 	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok || proj.Thread.DeletedAt != nil || strings.TrimSpace(proj.Thread.WorktreePath) == "" {
+	if err != nil || !ok || proj.Thread.DeletedAt != nil || !proj.Thread.WorktreeOwned {
 		return err
 	}
 	project, found, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
@@ -57,8 +57,8 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 	if err != nil {
 		return err
 	}
-	last, err := w.lastOpenThreadInOwnedWorktree(ctx, eff.ThreadID, proj.Thread.WorktreePath)
-	if err != nil || !last {
+	shared, err := w.worktreeSharedWithAnotherThread(ctx, eff.ThreadID, proj.Thread.WorktreePath)
+	if err != nil || shared {
 		return err
 	}
 
@@ -116,7 +116,7 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 	return nil
 }
 
-func (w *EffectWorker) lastOpenThreadInOwnedWorktree(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
+func (w *EffectWorker) worktreeSharedWithAnotherThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
 	target, err := checkpoint.CanonicalizePath(worktreePath)
 	if err != nil {
 		return false, err
@@ -125,26 +125,11 @@ func (w *EffectWorker) lastOpenThreadInOwnedWorktree(ctx context.Context, thread
 	if err != nil {
 		return false, err
 	}
-	sharers := slices.DeleteFunc(shells, func(shell domain.ThreadShell) bool {
-		if strings.TrimSpace(shell.WorktreePath) == "" {
-			return true
+	return slices.ContainsFunc(shells, func(shell domain.ThreadShell) bool {
+		if shell.ID == threadID || strings.TrimSpace(shell.WorktreePath) == "" {
+			return false
 		}
 		canonical, err := checkpoint.CanonicalizePath(shell.WorktreePath)
-		return err != nil || canonical != target
-	})
-	if slices.ContainsFunc(sharers, func(shell domain.ThreadShell) bool {
-		return shell.ID != threadID && !shell.Settled && shell.ArchivedAt == nil
-	}) {
-		return false, nil
-	}
-	for _, shell := range sharers {
-		proj, ok, err := w.engine.store.Projections().Get(ctx, shell.ID)
-		if err != nil {
-			return false, err
-		}
-		if ok && proj.Thread.WorktreeOwned {
-			return true, nil
-		}
-	}
-	return false, nil
+		return err == nil && canonical == target
+	}), nil
 }
