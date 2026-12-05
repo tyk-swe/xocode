@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"cmp"
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -60,17 +59,11 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		}
 		return map[string]any{"run": run, "steps": steps}, nil
 	case "questions":
-		asks, err := wfStore.ListPendingAsks(ctx, domain.WorkflowRunID(input.RunID))
+		asks, err := b.projectQuestions(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
-			return nil, mapOrchestratorError(err)
+			return nil, err
 		}
-		runs, err := wfStore.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: b.scope.ProjectID})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"questions": slices.DeleteFunc(asks, func(ask domain.WorkflowAsk) bool {
-			return !slices.ContainsFunc(runs, func(run domain.WorkflowRun) bool { return run.ID == ask.WorkflowRunID })
-		})}, nil
+		return map[string]any{"questions": asks}, nil
 	case "hooks":
 		return map[string]any{"hooks": []any{}}, nil
 	case "store":
@@ -96,8 +89,9 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		}
 		return map[string]any{}, nil
 	case "start":
-		if b.backend.Workflows == nil {
-			return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+		runner, err := b.workflowRunner("xo_workflow start")
+		if err != nil {
+			return nil, err
 		}
 		proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, b.scope.ProjectID, false)
 		if err != nil || !ok {
@@ -133,14 +127,15 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
 			return nil, err
 		}
-		run, err := b.backend.Workflows.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
+		run, err := runner.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
 		return map[string]any{"run": run}, nil
 	case "resume":
-		if b.backend.Workflows == nil {
-			return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+		runner, err := b.workflowRunner("xo_workflow resume")
+		if err != nil {
+			return nil, err
 		}
 		existingRun, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
@@ -170,20 +165,21 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 				}
 			}
 		}
-		run, err := b.backend.Workflows.Resume(ctx, existingRun.ID)
+		run, err := runner.Resume(ctx, existingRun.ID)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
 		return map[string]any{"run": run}, nil
 	case "cancel":
-		if b.backend.Workflows == nil {
-			return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+		runner, err := b.workflowRunner("xo_workflow cancel")
+		if err != nil {
+			return nil, err
 		}
 		existingRun, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
 			return nil, err
 		}
-		run, err := b.backend.Workflows.Cancel(ctx, existingRun.ID, input.Reason)
+		run, err := runner.Cancel(ctx, existingRun.ID, input.Reason)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
@@ -191,6 +187,30 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
 	}
+}
+
+func (b *toolkitBuilder) workflowRunner(op string) (*workflow.Runner, error) {
+	if err := forbidSubagent(b.scope, op); err != nil {
+		return nil, err
+	}
+	if b.backend.Workflows == nil {
+		return nil, fail(ErrCodeCapabilityDenied, "workflow runner is unavailable")
+	}
+	return b.backend.Workflows, nil
+}
+
+func (b *toolkitBuilder) projectQuestions(ctx context.Context, runID domain.WorkflowRunID) ([]domain.WorkflowAsk, error) {
+	wfStore := b.backend.Engine.Store().Workflows()
+	if runID == "" {
+		asks, err := wfStore.ListProjectPendingAsks(ctx, b.scope.ProjectID)
+		return asks, mapOrchestratorError(err)
+	}
+	run, err := b.projectRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	asks, err := wfStore.ListPendingAsks(ctx, run.ID)
+	return asks, mapOrchestratorError(err)
 }
 
 func (b *toolkitBuilder) projectRun(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, error) {

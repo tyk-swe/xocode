@@ -188,7 +188,7 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 			BatchThreadCreation:   !b.scope.IsSubagent,
 			ThreadManagement:      true,
 			IncrementalThreadRead: true,
-			ScheduledTasks:        b.backend.Scheduler != nil,
+			ScheduledTasks:        b.backend.Scheduler != nil && !b.scope.IsSubagent,
 			MaxBatchThreads:       20,
 		},
 	}, nil
@@ -982,10 +982,11 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 	if strings.TrimSpace(input.Message) == "" {
 		return threadSendOutput{}, fail(ErrCodeInvalidRequest, "message must not be empty")
 	}
-	dispatch, intent, err := sendDelivery(input.Mode)
+	mode, err := sendMode(input.Mode)
 	if err != nil {
 		return threadSendOutput{}, err
 	}
+	delivery := domain.DeliveryFor(mode)
 	if b.scope.ThreadID != "" {
 		caller, err := b.projection(ctx, b.scope.ThreadID)
 		if err != nil {
@@ -1017,9 +1018,9 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		},
 		MessageID:      domain.NewMessageID(),
 		Text:           input.Message,
-		DispatchMode:   domain.DispatchMode{Type: dispatch},
-		DeliveryIntent: intent,
-		ExplicitQueue:  dispatch == domain.DispatchQueueAfterActive,
+		DispatchMode:   delivery.DispatchMode,
+		DeliveryIntent: delivery.DeliveryIntent,
+		ExplicitQueue:  delivery.ExplicitQueue,
 		FreshContext:   input.FreshContext,
 		OutputSchema:   input.OutputSchema,
 		CreatedBy:      domain.ActorAgent,
@@ -1029,51 +1030,56 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 	if err != nil {
 		return threadSendOutput{}, mapOrchestratorError(err)
 	}
-	target, err := b.projection(ctx, tid)
-	if err != nil {
-		return threadSendOutput{}, err
-	}
-	delivery := "started"
-	if res.DispatchMode.Type == domain.DispatchQueueAfterActive {
-		delivery = "queued"
-	} else if res.DispatchMode.Type == domain.DispatchSteerActive {
-		delivery = "steered"
-	} else if res.DispatchMode.Type == domain.DispatchRestartActive {
-		delivery = "restarted"
-	}
 	return threadSendOutput{
 		ThreadID:  tid,
 		Link:      formatThreadLink(tid),
 		MessageID: res.MessageID,
 		RunID:     res.RunID,
-		Status:    runStatus(target.Runs, res.RunID),
-		Delivery:  delivery,
+		Status:    b.runStatus(ctx, tid, res.RunID),
+		Delivery:  sendOutcome(res.DispatchMode.Type),
 	}, nil
 }
 
-func sendDelivery(mode string) (domain.DispatchModeType, string, error) {
+func sendOutcome(mode domain.DispatchModeType) string {
 	switch mode {
-	case "", "auto":
-		return domain.DispatchStartImmediately, "auto", nil
-	case "queue":
-		return domain.DispatchQueueAfterActive, "", nil
-	case "steer":
-		return domain.DispatchSteerActive, "steer", nil
-	case "restart":
-		return domain.DispatchRestartActive, "restart", nil
+	case domain.DispatchQueueAfterActive:
+		return "queued"
+	case domain.DispatchSteerActive:
+		return "steered"
+	case domain.DispatchRestartActive:
+		return "restarted"
+	default:
+		return "started"
 	}
-	return "", "", failf(ErrCodeInvalidRequest, "unknown mode %q, use auto, queue, steer, or restart", mode)
 }
 
-func runStatus(runs []domain.Run, id *domain.RunID) string {
-	if id == nil {
+func sendMode(mode string) (domain.DispatchModeType, error) {
+	switch mode {
+	case "", "auto":
+		return domain.DispatchStartImmediately, nil
+	case "queue":
+		return domain.DispatchQueueAfterActive, nil
+	case "steer":
+		return domain.DispatchSteerActive, nil
+	case "restart":
+		return domain.DispatchRestartActive, nil
+	}
+	return "", failf(ErrCodeInvalidRequest, "unknown mode %q, use auto, queue, steer, or restart", mode)
+}
+
+func (b *toolkitBuilder) runStatus(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID) string {
+	if runID == nil {
 		return ""
 	}
-	idx := slices.IndexFunc(runs, func(r domain.Run) bool { return r.ID == *id })
+	proj, err := b.projection(ctx, threadID)
+	if err != nil {
+		return ""
+	}
+	idx := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *runID })
 	if idx < 0 {
 		return ""
 	}
-	return string(runs[idx].Status)
+	return string(proj.Runs[idx].Status)
 }
 
 type threadWaitInput struct {

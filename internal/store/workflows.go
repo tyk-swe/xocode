@@ -190,6 +190,17 @@ func (s *WorkflowStore) ListPendingAsks(ctx context.Context, runID domain.Workfl
 	return queryRows(ctx, s.exec, "workflow store list pending asks", scanJSON[domain.WorkflowAsk](nil), query, args...)
 }
 
+func (s *WorkflowStore) ListProjectPendingAsks(ctx context.Context, projectID domain.ProjectID) ([]domain.WorkflowAsk, error) {
+	return queryRows(
+		ctx, s.exec, "workflow store list project pending asks", scanJSON[domain.WorkflowAsk](nil),
+		`SELECT a.payload_json FROM workflow_asks a
+		JOIN workflow_runs r ON r.run_id = a.workflow_run_id
+		WHERE a.status = 'pending' AND r.project_id = ?
+		ORDER BY a.asked_at ASC`,
+		string(projectID),
+	)
+}
+
 func (s *WorkflowStore) AnswerAsk(
 	ctx context.Context,
 	askID domain.WorkflowAskID,
