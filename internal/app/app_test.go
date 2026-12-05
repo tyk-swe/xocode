@@ -1147,6 +1147,81 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	}
 }
 
+func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repoDir := filepath.Join(t.TempDir(), "dotfiles")
+	initTestGitRepo(t, repoDir)
+	homeDir := filepath.Join(repoDir, ".xocode")
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	engine := a.Engine()
+	thread, err := engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:       project.ID,
+		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	tid := thread.Thread.ID
+	sent, err := engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:        "hello",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if _, err := engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
+		t.Fatalf("WaitForRun: %v", err)
+	}
+	proj, _, err := engine.GetThreadProjection(ctx, tid)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	var baseline domain.Checkpoint
+	for _, cp := range proj.Checkpoints {
+		if cp.OrdinalWithinScope == 0 {
+			baseline = cp
+		}
+		if leaked := runGit(t, repoDir, "ls-tree", "-r", "--name-only", string(cp.Ref), "--", ".xocode"); leaked != "" {
+			t.Fatalf("checkpoint %d copied xocode's private files into Git:\n%s", cp.OrdinalWithinScope, leaked)
+		}
+	}
+
+	private := filepath.Join(homeDir, "private.txt")
+	if err := os.WriteFile(private, []byte("secret\n"), 0o600); err != nil {
+		t.Fatalf("write private file: %v", err)
+	}
+	if _, err := engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
+		CheckpointID: baseline.ID,
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true)); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	settled, err := engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if err != nil || settled.Thread.RollbackFailure != nil {
+		t.Fatalf("rollback: failure=%+v err=%v", settled.Thread.RollbackFailure, err)
+	}
+	if _, err := os.Stat(private); err != nil {
+		t.Fatalf("rollback removed xocode's private file: %v", err)
+	}
+}
+
 func TestWaitingCommandsAndWorkflowStepsIncludeDelegatedWork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

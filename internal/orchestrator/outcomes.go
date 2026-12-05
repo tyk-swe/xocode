@@ -149,19 +149,9 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		})
 		return err
 
-	case domain.EffectProviderThreadRollback:
-		proj, ok, err := e.GetThreadProjection(ctx, outcome.ThreadID)
-		if err != nil || !ok || proj.Thread.RollbackRequestID == nil {
-			return err
-		}
-		_, err = e.Dispatch(ctx, domain.CheckpointRollbackFailCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: cmdID,
-				ThreadID:  outcome.ThreadID,
-				Type:      domain.CmdCheckpointRollbackFail,
-			},
-			RequestID: *proj.Thread.RollbackRequestID,
-			Message:   failure.Message,
+	case domain.EffectProviderThreadRollback, domain.EffectCheckpointRollbackFinish:
+		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+			return e.abandonRollback(change, failure.Message)
 		})
 		return err
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,19 +52,32 @@ type Store struct {
 	AuthorName      string
 	AuthorEmail     string
 
+	privatePaths []string
+
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
 }
 
-func NewStore() *Store {
+func NewStore(privatePaths ...string) *Store {
 	return &Store{
 		CaptureTimeout:  defaultCaptureTimeout,
 		BaselineTimeout: defaultBaselineTimeout,
 		CommandTimeout:  defaultCommandTimeout,
 		AuthorName:      defaultAuthorName,
 		AuthorEmail:     defaultAuthorEmail,
+		privatePaths:    canonicalizePaths(privatePaths),
 		locks:           make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *Store) privateExcludes(repoRoot string) []string {
+	var excludes []string
+	for _, private := range s.privatePaths {
+		if rel, err := filepath.Rel(repoRoot, private); err == nil && rel != "." && pathContains(repoRoot, private) {
+			excludes = append(excludes, rel)
+		}
+	}
+	return excludes
 }
 
 func (s *Store) lockRepo(key string) func() {
@@ -197,7 +211,7 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	}
 	indexEnv, cleanup, err := stageWorkspaceToTempIndex(
 		capCtx, repoRoot, "capture", "xocode-checkpoint-index-*",
-		headOID, headExists, opts.ExcludePaths, nil, authorEnv, "", timeout,
+		headOID, headExists, slices.Concat(opts.ExcludePaths, s.privateExcludes(repoRoot)), nil, authorEnv, "", timeout,
 	)
 	if err != nil {
 		return nil, err

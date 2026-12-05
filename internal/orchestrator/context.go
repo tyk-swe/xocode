@@ -146,6 +146,28 @@ func retireConversation(change *threadChange, instanceID domain.ProviderInstance
 	return change.emit(domain.EventProviderThreadUpdated, *conversation, nil, nil)
 }
 
+func retireConversationsHolding(change *threadChange, runs []domain.RunID, rewound domain.ProviderThreadID) error {
+	holds := func(conversation domain.ProviderThreadID) bool {
+		return slices.ContainsFunc(change.proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.ProviderThreadID == conversation && turn.RunAttemptID != nil &&
+				slices.ContainsFunc(change.proj.Attempts, func(attempt domain.RunAttempt) bool {
+					return attempt.ID == *turn.RunAttemptID && slices.Contains(runs, attempt.RunID)
+				})
+		})
+	}
+	for _, conversation := range slices.Clone(change.proj.ProviderThreads) {
+		if conversation.ID == rewound || isRetired(conversation) || !holds(conversation.ID) {
+			continue
+		}
+		conversation.Status = domain.ProviderThreadClosed
+		conversation.UpdatedAt = change.now
+		if err := change.emit(domain.EventProviderThreadUpdated, conversation, nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func conversationRetired(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) bool {
 	return activeProviderThread(proj, instanceID) == nil &&
 		slices.ContainsFunc(proj.ProviderThreads, func(thread domain.ProviderThread) bool {

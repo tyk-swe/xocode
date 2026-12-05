@@ -422,6 +422,11 @@ func (c Config) EffectiveDBPath() string {
 	return filepath.Join(c.HomeDir, DefaultDBFileName)
 }
 
+func (c Config) PrivatePaths() []string {
+	db := c.EffectiveDBPath()
+	return []string{c.HomeDir, db, db + "-wal", db + "-shm"}
+}
+
 func (c Config) DefaultModelSelection() domain.ModelSelection {
 	instID := cmp.Or(c.Defaults.Provider, domain.DefaultInstanceIDForDriver(domain.DriverClaude))
 	model := c.Defaults.Model
