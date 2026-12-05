@@ -1605,6 +1605,42 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 	assertScreen(t, m, []string{"network https example.com"}, []string{"cwd "})
 }
 
+func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {
+	t.Parallel()
+	for _, size := range []struct{ width, height int }{{44, 12}, {60, 14}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			t.Parallel()
+			fb := newFakeBackend()
+			m := bootModel(t, fb, size.width, size.height)
+			defer m.Close()
+			commandID := domain.TurnItemID("itm_cmd")
+			m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+				p.TurnItems = []domain.TurnItem{{ID: commandID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "go test ./internal/parser"}}
+				p.RuntimeRequests = []domain.RuntimeRequest{{
+					ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, ToolItemID: &commandID,
+					Prompt: "Allow this command?",
+					Reason: strings.Repeat("The parser tests need network access to refresh golden fixtures. ", 6) + "Zanzibar.",
+				}}
+			})
+			m = sendKey(t, m, press('f', tea.ModCtrl))
+			seen := map[string]bool{}
+			for range 40 {
+				view := screen(m)
+				for _, text := range []string{"$ go test ./internal/parser", "Zanzibar."} {
+					seen[text] = seen[text] || strings.Contains(view, text)
+				}
+				if !strings.Contains(view, "Allow once") {
+					t.Fatalf("the decision buttons must stay on screen while scrolling:\n%s", view)
+				}
+				m = sendKey(t, m, press(tea.KeyDown))
+			}
+			if !seen["$ go test ./internal/parser"] || !seen["Zanzibar."] {
+				t.Fatalf("every part of the approval must be reachable by scrolling, saw %v:\n%s", seen, screen(m))
+			}
+		})
+	}
+}
+
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

@@ -85,12 +85,11 @@ func (m Model) AttachFile(rawPath string) (Model, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		taken := m.presentPastes()
-		label := uniqueLabel("[Attached "+filepath.Base(resolved), taken)
+		label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
 		if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
 			m.input.InsertString(" ")
 		}
-		m = m.insertPaste(taken, paste{label: label, text: label, file: resolved})
+		m = m.insertPaste(paste{label: label, text: label, file: resolved})
 		m.input.InsertString(" ")
 		return m.sync(), nil
 	}
@@ -100,23 +99,21 @@ func (m Model) AttachFile(rawPath string) (Model, error) {
 func (m Model) paste(content string) (Model, tea.Cmd) {
 	content = cleanPaste(content)
 	if file, ok := attachableFile(content, m.root); ok {
-		taken := m.presentPastes()
-		label := uniqueLabel("[Attached "+filepath.Base(file), taken)
-		return m.insertPaste(taken, paste{label: label, text: label, file: file}), nil
+		label := uniqueLabel("[Attached "+filepath.Base(file), m.pastes)
+		return m.insertPaste(paste{label: label, text: label, file: file}), nil
 	}
 	if strings.Count(content, "\n")+1 < pasteSummaryLines && utf8.RuneCountInString(content) <= pasteSummaryRunes {
 		return m.edit(tea.PasteMsg{Content: content})
 	}
-	taken := m.presentPastes()
-	return m.insertPaste(taken, paste{label: pasteLabel(content, taken), text: content}), nil
+	return m.insertPaste(paste{label: pasteLabel(content, m.pastes), text: content}), nil
 }
 
 func (m Model) presentPastes() []paste {
 	return slices.DeleteFunc(slices.Clone(m.pastes), func(p paste) bool { return !strings.Contains(m.input.Value(), p.label) })
 }
 
-func (m Model) insertPaste(taken []paste, added paste) Model {
-	m.pastes = append(taken, added)
+func (m Model) insertPaste(added paste) Model {
+	m.pastes = append(slices.Clip(m.pastes), added)
 	m.input.InsertString(added.label)
 	m.recall = -1
 	return m.sync()

@@ -123,6 +123,7 @@ func (m Model) Complete() Model {
 }
 
 func (m Model) sync() Model {
+	m.pastes = m.presentPastes()
 	previous := m.popup
 	m.popup = popup{}
 	value := m.input.Value()

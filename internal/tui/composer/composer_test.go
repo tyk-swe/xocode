@@ -292,6 +292,30 @@ func TestPastedFilePathsBecomeAttachments(t *testing.T) {
 	}
 }
 
+func TestRetypingADeletedChipLabelDoesNotRestoreItsContent(t *testing.T) {
+	t.Parallel()
+	root := workspace(t)
+	notes := filepath.Join(workspace(t, "notes.txt"), "notes.txt")
+	deleted := func(content string) composer.Model {
+		return press(paste(rooted(newModel(), root), content), tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	for name, tc := range map[string]struct {
+		model  composer.Model
+		label  string
+		retype func(composer.Model, string) composer.Model
+	}{
+		"attachment pasted back": {deleted(notes), "[Attached notes.txt]", paste},
+		"attachment typed back":  {deleted(notes), "[Attached notes.txt]", typeText},
+		"text paste typed back":  {deleted("secret\nb\nc"), "[Pasted ~3 lines]", typeText},
+	} {
+		m := tc.retype(typeText(tc.model, "The interface displayed "), tc.label)
+		want := "The interface displayed " + tc.label
+		if got := m.Draft(); got.Text() != want || len(got.Files()) != 0 {
+			t.Errorf("%s: expected literal text %q without files, got %q with files %v", name, want, got.Text(), got.Files())
+		}
+	}
+}
+
 func TestMultilineHistoryRecallAllowsLineNavigation(t *testing.T) {
 	t.Parallel()
 	m := newModel().

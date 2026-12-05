@@ -43,7 +43,7 @@ var requestKindDescriptions = map[domain.RequestKind]string{
 	domain.RequestKindAuthRefresh:     "Refresh sign-in",
 }
 
-type permBodyCache struct {
+type permDetailCache struct {
 	mu    sync.Mutex
 	width int
 	rows  []string
@@ -58,7 +58,7 @@ type Permission struct {
 	subject    string
 	promptText string
 	reasonText string
-	bodyCache  *permBodyCache
+	cache      *permDetailCache
 	selected   int
 	scroll     int
 	full       bool
@@ -93,7 +93,7 @@ func (p Permission) prepare() Permission {
 	}
 	p.promptText = unshownText(p.root, p.subject, prompt)
 	p.reasonText = unshownText(p.root, p.subject, p.request.Reason)
-	p.bodyCache = &permBodyCache{}
+	p.cache = &permDetailCache{}
 	return p
 }
 
@@ -202,24 +202,26 @@ func (p Permission) newSheet(width int) sheet {
 }
 
 func (p Permission) overflow(size Size) int {
-	headRows := len(p.head(size.Width).rows)
-	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
-	return max(len(p.body(p.newSheet(size.Width).inner()))-p.visibleRowsFor(size, headRows, tailRows), 0)
+	head := p.head(size.Width)
+	details := len(p.details(head.inner()))
+	return details - p.visibleRowsFor(size, len(head.rows), len(p.tail(p.newSheet(size.Width)).rows), details)
 }
 
-func (p Permission) visibleRowsFor(size Size, headRows, tailRows int) int {
-	available := max(size.Height-headRows-tailRows-1, 0)
-	if p.full {
-		return available
+func (p Permission) visibleRowsFor(size Size, headRows, tailRows, detailRows int) int {
+	available := size.Height - headRows - tailRows
+	if !p.full {
+		available = min(available, bodyRows)
 	}
-	return min(available, bodyRows)
+	if detailRows <= available {
+		return detailRows
+	}
+	return min(max(available-1, 1), detailRows)
 }
 
 func (p Permission) head(width int) sheet {
 	s := p.newSheet(width).add("")
 	sign, label, _ := strings.Cut(permissionRequired, " ")
-	s = s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
-	return s.text(p.promptText, p.palette.Text).text(p.reasonText, p.palette.Muted)
+	return s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
 }
 
 func unshownText(root, subject, text string) string {
@@ -291,15 +293,12 @@ func (p Permission) tail(s sheet) sheet {
 func (p Permission) layout(size Size) sheet {
 	s := p.head(size.Width)
 	tailRows := len(p.tail(p.newSheet(size.Width)).rows)
-	body := p.body(s.inner())
-	visible := p.visibleRowsFor(size, len(s.rows), tailRows)
-	if len(body) > 0 && visible > 0 {
-		offset := min(p.scroll, max(len(body)-visible, 0))
-		shown := body[offset:min(offset+visible, len(body))]
-		s = s.add("").add(shown...)
-		if hidden := len(body) - len(shown); hidden > 0 {
-			s = s.text(fmt.Sprintf("↑↓ scroll · %d more lines", hidden), p.palette.Muted)
-		}
+	details := p.details(s.inner())
+	visible := p.visibleRowsFor(size, len(s.rows), tailRows, len(details))
+	offset := min(p.scroll, len(details)-visible)
+	s = s.add(details[offset : offset+visible]...)
+	if hidden := len(details) - visible; hidden > 0 {
+		s = s.add(ui.Fg(p.palette.Muted).Render(fmt.Sprintf("↑↓ scroll · %d more lines", hidden)))
 	}
 	if p.full {
 		for len(s.rows) < size.Height-tailRows {
@@ -309,25 +308,36 @@ func (p Permission) layout(size Size) sheet {
 	return p.tail(s)
 }
 
-func (p Permission) body(width int) []string {
-	if p.subject == "" {
-		return nil
-	}
-	if p.bodyCache != nil {
-		p.bodyCache.mu.Lock()
-		cachedWidth, cachedRows := p.bodyCache.width, p.bodyCache.rows
-		p.bodyCache.mu.Unlock()
+func (p Permission) details(width int) []string {
+	if p.cache != nil {
+		p.cache.mu.Lock()
+		cachedWidth, cachedRows := p.cache.width, p.cache.rows
+		p.cache.mu.Unlock()
 		if cachedWidth == width {
 			return cachedRows
 		}
 	}
-	rows := p.renderBody(width)
-	if p.bodyCache != nil {
-		p.bodyCache.mu.Lock()
-		p.bodyCache.width, p.bodyCache.rows = width, rows
-		p.bodyCache.mu.Unlock()
+	rows := p.renderDetails(width)
+	if p.cache != nil {
+		p.cache.mu.Lock()
+		p.cache.width, p.cache.rows = width, rows
+		p.cache.mu.Unlock()
 	}
 	return rows
+}
+
+func (p Permission) renderDetails(width int) []string {
+	var rows []string
+	if p.promptText != "" {
+		rows = append(rows, wrapped(p.promptText, width, ui.Fg(p.palette.Text))...)
+	}
+	if p.reasonText != "" {
+		rows = append(rows, wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))...)
+	}
+	if p.subject == "" {
+		return rows
+	}
+	return append(append(rows, ""), p.renderBody(width)...)
 }
 
 func (p Permission) renderBody(width int) []string {
