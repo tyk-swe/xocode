@@ -227,7 +227,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 
 	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
-	a.scheduler = scheduler.New(st, a.engine)
+	a.scheduler = scheduler.New(st, a.engine, scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()))
 	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)

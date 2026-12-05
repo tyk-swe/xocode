@@ -80,6 +80,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Interaction Mode:   %s\n", valueOrDash(string(cfg.Defaults.InteractionMode)))
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
+			fmt.Fprintf(out, "  Usage Limit Retry:  %t\n", cfg.Defaults.UsageLimitRetryEnabled())
 
 			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
@@ -144,7 +145,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 		Long: `Set a configuration key in config.toml. Supported keys:
   defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
-  defaults.use_worktree, defaults.auto_checkpoint, db_path,
+  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, db_path,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
   providers.<id>.enabled, providers.<id>.workdir`,
 		Args: cobra.ExactArgs(2),
@@ -244,6 +245,13 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 		cfg.Defaults.AutoCheckpoint = &v
 		return nil
+	case "defaults.usage_limit_retry", "usage_limit_retry":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Defaults.UsageLimitRetry = &v
+		return nil
 	case "db_path":
 		if value == "" {
 			return fmt.Errorf("db_path must not be empty")
@@ -294,5 +302,5 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, db_path, providers.<id>.<field>)", key)
 }

@@ -124,17 +124,18 @@ func (e *Engine) promoteQueue(change *threadChange) error {
 }
 
 type queuedMessage struct {
-	message       domain.ConversationMessage
-	model         domain.ModelSelection
-	explicitQueue bool
-	freshContext  bool
-	hold          bool
-	outputSchema  map[string]any
-	ceiling       *domain.PermissionCeiling
+	message           domain.ConversationMessage
+	model             domain.ModelSelection
+	explicitQueue     bool
+	freshContext      bool
+	hold              bool
+	outputSchema      map[string]any
+	ceiling           *domain.PermissionCeiling
+	resumesUsageLimit bool
 }
 
 func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
-	releases := queued.message.CreatedBy == domain.ActorUser
+	releases := queued.message.CreatedBy == domain.ActorUser || queued.resumesUsageLimit
 	held := !releases && queueIsHeld(change.proj)
 	if releases {
 		if err := releaseQueue(change); err != nil {

@@ -30,10 +30,13 @@ type Engine interface {
 	SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (orchestrator.SendMessageResult, error)
 }
 
+type Option func(*Scheduler)
+
 type Scheduler struct {
-	store  *store.Store
-	engine Engine
-	clock  func() time.Time
+	store           *store.Store
+	engine          Engine
+	clock           func() time.Time
+	usageLimitRetry bool
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -42,14 +45,18 @@ type Scheduler struct {
 	wg      sync.WaitGroup
 }
 
-func New(st *store.Store, engine Engine) *Scheduler {
-	return &Scheduler{
+func New(st *store.Store, engine Engine, opts ...Option) *Scheduler {
+	s := &Scheduler{
 		store:   st,
 		engine:  engine,
 		clock:   func() time.Time { return time.Now().UTC() },
 		running: map[domain.ScheduledTaskID]bool{},
 		wakeCh:  make(chan struct{}, 1),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func SettleInterruptedRuns(ctx context.Context, tasks *store.ScheduledTaskStore, now time.Time) error {
@@ -114,7 +121,11 @@ func (s *Scheduler) loop(ctx context.Context) {
 }
 
 func (s *Scheduler) tick(ctx context.Context) {
-	due, err := s.store.ScheduledTasks().ListDue(ctx, s.clock())
+	now := s.clock()
+	if s.usageLimitRetry {
+		s.resumeUsageLimitedRuns(ctx, now)
+	}
+	due, err := s.store.ScheduledTasks().ListDue(ctx, now)
 	if err != nil {
 		return
 	}

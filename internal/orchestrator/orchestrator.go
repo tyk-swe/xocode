@@ -1532,11 +1532,12 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 			CreationSource: cmd.CreationSource,
 			SenderThreadID: cmd.SenderThreadID,
 		},
-		model:         modelSel,
-		explicitQueue: cmd.ExplicitQueue,
-		freshContext:  cmd.FreshContext,
-		outputSchema:  cmd.OutputSchema,
-		ceiling:       cmd.PermissionCeiling,
+		model:             modelSel,
+		explicitQueue:     cmd.ExplicitQueue,
+		freshContext:      cmd.FreshContext,
+		outputSchema:      cmd.OutputSchema,
+		ceiling:           cmd.PermissionCeiling,
+		resumesUsageLimit: cmd.ResumesUsageLimit,
 	}
 
 	var runID *domain.RunID
