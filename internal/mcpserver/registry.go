@@ -175,7 +175,7 @@ type toolCallInput struct {
 	Arguments any    `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, schemas *mcp.SchemaCache, listingOnly bool) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
 	server := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemas,
@@ -228,7 +228,10 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		if !t.enabled {
 			continue
 		}
-		if listingOnly && !exposure.isListed(sessionKey, t.name, mode) {
+		if request.listing() && !exposure.isListed(sessionKey, t.name, mode) {
+			continue
+		}
+		if called := request.calledTool(); called != "" && called != t.name {
 			continue
 		}
 		t.register(server)
