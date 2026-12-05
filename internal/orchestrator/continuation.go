@@ -12,13 +12,13 @@ import (
 
 const continuationNotice = "Continuing after background work finished"
 
-func isPendingContinuation(run domain.Run) bool {
-	return run.IsContinuation() && !domain.IsRunTerminal(run.Status)
+func isQueuedContinuation(run domain.Run) bool {
+	return run.IsContinuation() && isQueued(run)
 }
 
 func (e *Engine) requestContinuation(change *threadChange, sessionID domain.ProviderSessionID) error {
 	proj, now := change.proj, change.now
-	if proj.Thread.DeletedAt != nil || proj.Thread.ArchivedAt != nil || slices.ContainsFunc(proj.Runs, isPendingContinuation) {
+	if proj.Thread.DeletedAt != nil || proj.Thread.ArchivedAt != nil || slices.ContainsFunc(proj.Runs, isQueuedContinuation) {
 		return nil
 	}
 	if active := e.policy.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {

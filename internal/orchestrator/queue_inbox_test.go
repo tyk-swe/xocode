@@ -1642,3 +1642,29 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 		t.Fatalf("expected exactly 1 provider StartTurn call (turn 2 only), got %d", len(calls))
 	}
 }
+
+func TestWorktreeHandoffWithoutAContinuationStartsTheReleasedQueue(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, true)
+	tid := env.createThread("Handoff", false).Thread.ID
+	deferred, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+		Text:         "run after the move",
+		DispatchMode: domain.DispatchMode{Type: domain.DispatchDeferStart},
+	})
+	if err != nil || deferred.RunID == nil {
+		t.Fatalf("SendMessage defer_start: res=%+v err=%v", deferred, err)
+	}
+
+	res, err := env.engine.HandoffThreadToWorktree(ctx, WorktreeHandoffInput{ThreadID: tid, Branch: "handoff"})
+	if err != nil || res.WorktreePath == "" {
+		t.Fatalf("HandoffThreadToWorktree: res=%+v err=%v", res, err)
+	}
+	run, err := env.engine.WaitForRun(ctx, tid, *deferred.RunID)
+	if err != nil || run.Status != domain.RunStatusCompleted {
+		t.Fatalf("the released prompt should run in the worktree, got status=%s held=%v err=%v", run.Status, run.QueueHeld, err)
+	}
+}
