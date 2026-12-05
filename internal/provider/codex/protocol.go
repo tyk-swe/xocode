@@ -501,6 +501,7 @@ type CommandExecutionRequestApprovalParams struct {
 	CWD                    string                  `json:"cwd,omitempty"`
 	Reason                 string                  `json:"reason,omitempty"`
 	NetworkApprovalContext *NetworkApprovalContext `json:"networkApprovalContext,omitempty"`
+	AdditionalPermissions  json.RawMessage         `json:"additionalPermissions,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {
@@ -634,7 +635,7 @@ type LegacyApplyPatchApprovalParams struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext) string {
+func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext, extra PermissionProfile) string {
 	var lines []string
 	if c := strings.TrimSpace(command); c != "" {
 		lines = append(lines, c)
@@ -644,6 +645,9 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 	}
 	if netCtx != nil {
 		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
+	}
+	if granted := FormatPermissionsApprovalPrompt(extra); granted != "" {
+		lines = append(lines, granted)
 	}
 	return strings.Join(lines, "\n")
 }
