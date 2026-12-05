@@ -145,7 +145,7 @@ func dataSourceName(dbPath string) (string, error) {
 		"_busy_timeout": {strconv.FormatInt(busyTimeout.Milliseconds(), 10)},
 		"_foreign_keys": {"1"},
 		"_journal_mode": {"WAL"},
-		"_pragma":       {"temp_store(MEMORY)"},
+		"_pragma":       {"secure_delete(ON)", "temp_store(MEMORY)"},
 		"_synchronous":  {"NORMAL"},
 		"_txlock":       {"immediate"},
 	}.Encode()

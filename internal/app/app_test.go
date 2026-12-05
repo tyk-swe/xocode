@@ -2,8 +2,10 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -917,48 +919,76 @@ func TestOpeningAHomeAnotherProcessOwnsLeavesItsSchemaAlone(t *testing.T) {
 	defer cancel()
 	homeDir := t.TempDir()
 	dbPath := config.DefaultConfig(homeDir).EffectiveDBPath()
-	older, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = older.Close() })
-	if _, err := older.DB().ExecContext(ctx,
-		"DROP TABLE thread_search_docs; DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations)",
-	); err != nil {
-		t.Fatalf("roll the schema back one version: %v", err)
-	}
-	version := func() int {
-		t.Helper()
-		var v int
-		if err := older.DB().QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&v); err != nil {
-			t.Fatalf("read schema version: %v", err)
-		}
-		return v
-	}
-	before := version()
 	lock := flock.New(dbPath + ".lock")
 	if held, err := lock.TryLock(); err != nil || !held {
 		t.Fatalf("hold the home for an older process: held=%v err=%v", held, err)
 	}
 	t.Cleanup(func() { _ = lock.Unlock() })
+	assertNotUpgraded := func(opened error) {
+		t.Helper()
+		check, err := store.OpenCurrent(ctx, dbPath)
+		if err == nil {
+			_ = check.Close()
+		}
+		if !errors.Is(err, store.ErrSchemaOutdated) {
+			t.Fatalf("the schema moved under the owner's feet (open returned %v, schema check %v)", opened, err)
+		}
+	}
 
 	for _, opts := range [][]app.Option{nil, {app.WithSharedRead()}} {
-		opened, err := app.Open(ctx, append([]app.Option{app.WithHomeDir(homeDir)}, opts...)...)
+		openCtx, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+		opened, err := app.Open(openCtx, append([]app.Option{app.WithHomeDir(homeDir)}, opts...)...)
+		stop()
 		if err == nil {
 			_ = opened.Close(ctx)
 			t.Fatalf("opening a home whose owner runs an older schema should fail")
 		}
-		if after := version(); after != before {
-			t.Fatalf("the schema moved from %d to %d under the owner's feet (open returned %v)", before, after, err)
-		}
+		assertNotUpgraded(err)
 	}
 
-	if err := lock.Unlock(); err != nil {
-		t.Fatalf("release the home: %v", err)
+	type opening struct {
+		app *app.App
+		err error
 	}
-	upgraded := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
-	if !upgraded.IsReader() || version() == before {
-		t.Fatalf("a reader alone with the home should bring the schema up to date")
+	reader := make(chan opening, 1)
+	go func() {
+		opened, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithSharedRead())
+		reader <- opening{opened, err}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	upgraded, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("the owner upgrades the schema: %v", err)
+	}
+	t.Cleanup(func() { _ = upgraded.Close() })
+	opened := <-reader
+	if opened.err != nil {
+		t.Fatalf("a reader that raced the owner's upgrade should open once it finishes: %v", opened.err)
+	}
+	t.Cleanup(func() { _ = opened.app.Close(context.Background()) })
+	if !opened.app.IsReader() {
+		t.Fatal("the reader should not take over a home another process owns")
+	}
+}
+
+func TestOpeningAHomeLeftSharedByAnOlderVersionMakesItPrivate(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(homeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	info, err := os.Stat(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode&0o077 != 0 {
+		t.Fatalf("the home still has mode %#o, other local users can read it", mode)
 	}
 }
 
@@ -1078,6 +1108,208 @@ func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
 	defer stopWaiting()
 	if _, _, err := reader.WaitForSentMessage(waitCtx, created.Thread.ID, sent.MessageID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
 		t.Fatalf("waiting on a deleted thread should report the deletion, got %v", err)
+	}
+}
+
+func storedText(t *testing.T, ctx context.Context, db *sql.DB) string {
+	t.Helper()
+	var tables []string
+	rows, err := db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type = 'table'")
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		tables = append(tables, name)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	var dump strings.Builder
+	for _, table := range tables {
+		rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %q", table))
+		if err != nil {
+			t.Fatalf("read %s: %v", table, err)
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatalf("read %s columns: %v", table, err)
+		}
+		values := make([]any, len(columns))
+		targets := make([]any, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		for rows.Next() {
+			if err := rows.Scan(targets...); err != nil {
+				t.Fatalf("scan %s: %v", table, err)
+			}
+			for _, value := range values {
+				fmt.Fprintf(&dump, "%s\n", value)
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatalf("read %s: %v", table, err)
+		}
+	}
+	return dump.String()
+}
+
+func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	owner := openRelayApp(t, ctx, homeDir, adapter)
+	project, err := owner.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Relayed",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	reader := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	const prompt = "relayed-secret-prompt"
+	sent, err := reader.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
+		Text:        prompt,
+	})
+	if err != nil {
+		t.Fatalf("relay the message: %v", err)
+	}
+	if _, _, err := reader.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
+		t.Fatalf("wait for the relayed message: %v", err)
+	}
+	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
+	}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := owner.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if strings.Contains(storedText(t, ctx, owner.Store().DB()), prompt) {
+		t.Fatal("the deleted thread's relayed prompt is still stored")
+	}
+}
+
+func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"legacy-secret-reply"}}))
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	project, err := earlier.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	created, err := earlier.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Deleted long ago",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	const prompt = "legacy-secret-prompt"
+	command := domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
+		Text:        prompt,
+	}
+	sent, err := earlier.SendMessage(ctx, command)
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if _, _, err := earlier.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	proj, _, err := earlier.Engine().GetThreadProjection(ctx, created.Thread.ID)
+	if err != nil {
+		t.Fatalf("read thread: %v", err)
+	}
+	deletedAt := time.Now().UTC()
+	proj.Thread.DeletedAt = &deletedAt
+	if err := earlier.Store().Projections().Upsert(ctx, proj, 0); err != nil {
+		t.Fatalf("delete the thread the way older versions did: %v", err)
+	}
+	payload, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := earlier.Store().DB().ExecContext(ctx,
+		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
+		VALUES (?, 'older', ?, ?, ?, '', '')`,
+		string(domain.NewCommandID()), string(command.Type), string(payload), string(store.RelayApplied),
+	); err != nil {
+		t.Fatalf("keep a relayed copy the way older versions did: %v", err)
+	}
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	upgraded := openRelayApp(t, ctx, homeDir, adapter)
+	stored := storedText(t, ctx, upgraded.Store().DB())
+	for _, text := range []string{prompt, "legacy-secret-reply"} {
+		if strings.Contains(stored, text) {
+			t.Errorf("a thread deleted before upgrading still has %q stored", text)
+		}
+	}
+	if tombstone, found, err := upgraded.Engine().GetThreadProjection(ctx, created.Thread.ID); err != nil || !found || tombstone.Thread.DeletedAt == nil {
+		t.Fatalf("the deleted thread should keep its tombstone: found=%v err=%v", found, err)
+	}
+}
+
+func TestAWorkflowAgentStepWhoseThreadIsDeletedReportsTheDeletion(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForSteer: true}))
+	owner := openRelayApp(t, ctx, t.TempDir(), adapter)
+	project, err := owner.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+	threadID := domain.NewThreadID()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Config()).RunAgentStep(ctx, workflow.AgentStepRequest{
+			RunID:        "wfr_deleted",
+			ThreadID:     threadID,
+			WorkflowName: "review",
+			StepID:       "review",
+			ProjectID:    project.ID,
+			Prompt:       "Review the change",
+			Provider:     "mock",
+			Model:        "mock-1",
+		})
+		finished <- err
+	}()
+	for len(adapter.StartCalls()) == 0 {
+		select {
+		case err := <-finished:
+			t.Fatalf("the step ended before its turn started: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the step's turn")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadDelete},
+	}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := <-finished; !errors.Is(err, orchestrator.ErrThreadDeleted) {
+		t.Fatalf("the step should report that its thread was deleted, got %v", err)
 	}
 }
 

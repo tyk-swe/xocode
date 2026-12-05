@@ -141,7 +141,7 @@ func (a *App) applyRelayed(ctx context.Context, command domain.Command) error {
 	return err
 }
 
-func (a *App) IsReader() bool { return a.lock == nil }
+func (a *App) IsReader() bool { return a.home.role != homeOwned }
 
 func (a *App) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
 	if !a.IsReader() {

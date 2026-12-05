@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -548,7 +549,7 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 func TestOpenKeepsTheDatabaseAndItsDirectoryPrivate(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	assertPrivate := func(paths ...string) {
+	assertPrivate := func(t *testing.T, paths ...string) {
 		t.Helper()
 		for _, path := range paths {
 			info, err := os.Stat(path)
@@ -560,37 +561,83 @@ func TestOpenKeepsTheDatabaseAndItsDirectoryPrivate(t *testing.T) {
 			}
 		}
 	}
-
-	home := filepath.Join(t.TempDir(), "fresh")
-	dbPath := filepath.Join(home, "state.db")
-	fresh, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if err := fresh.Projects().Upsert(ctx, domain.Project{ID: "proj_private", Title: "private", WorkspaceRoot: home}); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	assertPrivate(home, dbPath, dbPath+"-wal", dbPath+"-shm")
-	if err := fresh.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	openAndWrite := func(t *testing.T, dbPath string) *Store {
+		t.Helper()
+		s, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		if err := s.Projects().Upsert(ctx, domain.Project{ID: "proj_private", Title: "private", WorkspaceRoot: dbPath}); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return s
 	}
 
-	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		if err := os.WriteFile(sidecar, nil, 0o644); err != nil {
-			t.Fatalf("leave %s behind: %v", sidecar, err)
+	t.Run("fresh home", func(t *testing.T) {
+		t.Parallel()
+		probe := filepath.Join(t.TempDir(), "probe")
+		if err := os.WriteFile(probe, nil, 0o644); err != nil {
+			t.Fatalf("probe umask: %v", err)
+		}
+		if info, err := os.Stat(probe); err != nil || info.Mode().Perm()&0o044 == 0 {
+			t.Skipf("the umask already hides new files from other users, so it would mask a shared default (probe %v)", err)
+		}
+		home := filepath.Join(t.TempDir(), "fresh")
+		dbPath := filepath.Join(home, "state.db")
+		openAndWrite(t, dbPath)
+		assertPrivate(t, home, dbPath, dbPath+"-wal", dbPath+"-shm")
+	})
+
+	t.Run("database left shared by an older version", func(t *testing.T) {
+		t.Parallel()
+		dbPath := filepath.Join(t.TempDir(), "state.db")
+		if err := openAndWrite(t, dbPath).Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if err := os.WriteFile(path, nil, 0o644); err != nil && !errors.Is(err, os.ErrExist) {
+				t.Fatalf("leave %s behind: %v", path, err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatalf("chmod %s: %v", path, err)
+			}
+		}
+		openAndWrite(t, dbPath)
+		assertPrivate(t, dbPath, dbPath+"-wal", dbPath+"-shm")
+	})
+}
+
+func TestDeletedRowsDoNotLingerInTheDatabaseFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	const secret = "lingering-secret-transcript"
+	threadID := domain.ThreadID("thr_secure_delete")
+	if _, err := s.Events().Append(ctx, nil, []domain.DomainEvent{{
+		ID:         domain.NewEventID(),
+		ThreadID:   threadID,
+		Type:       domain.EventMessageUpdated,
+		Payload:    []byte(`{"text":"` + secret + `"}`),
+		OccurredAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := s.Events().DeleteThreadEventsExcept(ctx, threadID, domain.EventThreadCreated); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	for _, path := range []string{s.Path(), s.Path() + "-wal"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("%s still holds the deleted row's bytes", path)
 		}
 	}
-	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		if err := os.Chmod(path, 0o644); err != nil {
-			t.Fatalf("chmod %s: %v", path, err)
-		}
-	}
-	legacy, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	t.Cleanup(func() { _ = legacy.Close() })
-	assertPrivate(dbPath, dbPath+"-wal", dbPath+"-shm")
 }
 
 func TestRelayClaimAtomicAndTxRelayReset(t *testing.T) {

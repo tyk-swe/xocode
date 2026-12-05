@@ -13,8 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
-
 	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -105,7 +103,7 @@ type App struct {
 	engine      *orchestrator.Engine
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
-	lock        *flock.Flock
+	home        homeAccess
 
 	inbox             *relayServer
 	relayClaimTimeout time.Duration
@@ -181,14 +179,14 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	st, access, err := openHome(ctx, cfg.EffectiveDBPath(), oc.sharedRead)
+	st, access, err := openHome(ctx, cfg, oc.sharedRead)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a := &App{
 		cfg:               cfg,
 		store:             st,
-		lock:              access.owner,
+		home:              access,
 		checkpoints:       checkpoint.NewStore(),
 		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
@@ -196,7 +194,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	ready := false
 	defer func() {
 		if !ready {
-			_ = errors.Join(a.Close(context.Background()), access.release())
+			_ = a.Close(context.Background())
 		}
 	}()
 
@@ -236,7 +234,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.lock != nil {
+	if !a.IsReader() {
 		a.secrets.StartSweeper(context.Background(), 0)
 		a.scheduler.Start(context.Background())
 		a.prWatcher.Start(context.Background())
@@ -282,8 +280,8 @@ func (a *App) Close(ctx context.Context) error {
 		if a.store != nil {
 			errs = append(errs, a.store.Close())
 		}
-		if a.lock != nil {
-			errs = append(errs, a.lock.Unlock())
+		if a.home.release != nil {
+			errs = append(errs, a.home.release())
 		}
 		a.closeErr = errors.Join(errs...)
 	})

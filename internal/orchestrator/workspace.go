@@ -72,19 +72,19 @@ func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
 	return slices.Compact(ids)
 }
 
-func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
-	if w.engine.attachments == nil {
+func (e *Engine) removeUnreferencedAttachments(ctx context.Context, proj domain.ThreadProjection) error {
+	if e.attachments == nil {
 		return nil
 	}
 	for _, id := range collectProjectionAttachmentIDs(proj) {
-		referenced, err := w.engine.store.Projections().ReferencedByLiveThread(ctx, id)
+		referenced, err := e.store.Projections().ReferencedByLiveThread(ctx, id)
 		if err != nil {
 			return err
 		}
 		if referenced {
 			continue
 		}
-		if err := w.engine.attachments.Remove(id); err != nil {
+		if err := e.attachments.Remove(id); err != nil {
 			return err
 		}
 	}
@@ -92,18 +92,15 @@ func (w *EffectWorker) removeUnreferencedAttachments(ctx context.Context, proj d
 }
 
 func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return err
-	}
-	if err := w.removeUnreferencedAttachments(ctx, proj); err != nil {
-		return err
-	}
-	if err := w.engine.purgeDeletedTranscript(ctx, eff.ThreadID); err != nil {
+	if err := w.engine.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
 		return err
 	}
 	if w.engine.checkpoints == nil {
 		return nil
+	}
+	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
 	}
 	project, _, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
@@ -123,20 +120,45 @@ func (w *EffectWorker) handleThreadContentPurge(ctx context.Context, eff domain.
 	return nil
 }
 
-func (e *Engine) purgeDeletedTranscript(ctx context.Context, threadID domain.ThreadID) error {
+func (e *Engine) purgeDeletedThread(ctx context.Context, threadID domain.ThreadID) error {
 	unlock := e.lockThread(threadID)
 	defer unlock()
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt == nil {
 		return err
 	}
+	if err := e.removeUnreferencedAttachments(ctx, proj); err != nil {
+		return err
+	}
 	tombstone := domain.ThreadProjection{Thread: proj.Thread, UpdatedAt: proj.UpdatedAt}
 	return e.store.WithTx(ctx, func(tx *store.Tx) error {
-		if err := tx.Events().DeleteThreadEventsExcept(ctx, threadID, domain.EventThreadCreated, domain.EventThreadDeleted); err != nil {
+		if err := tx.Events().DeleteThreadEventsExcept(ctx, threadID, tombstoneEvents...); err != nil {
 			return err
 		}
 		return tx.Projections().Upsert(ctx, tombstone, 0)
 	})
+}
+
+var tombstoneEvents = []domain.EventType{domain.EventThreadCreated, domain.EventThreadDeleted}
+
+func (e *Engine) purgeLeftoverDeletedThreads(ctx context.Context) error {
+	threadIDs, err := e.store.Projections().ListDeletedThreadIDsWithEventsBesides(ctx, tombstoneEvents...)
+	if err != nil {
+		return err
+	}
+	for _, threadID := range threadIDs {
+		pending, err := e.store.Outbox().HasUnsettled(ctx, &threadID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			continue
+		}
+		if err := e.purgeDeletedThread(ctx, threadID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *EffectWorker) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {

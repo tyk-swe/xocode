@@ -18,6 +18,10 @@ const (
 	RelayExpired  RelayStatus = "expired"
 )
 
+func (s RelayStatus) settled() bool {
+	return s == RelayApplied || s == RelayRejected || s == RelayExpired
+}
+
 type RelayRequest struct {
 	ID          domain.CommandID
 	CommandType domain.CommandType
@@ -46,6 +50,9 @@ func (s *RelayStore) Reset(ctx context.Context, reason string) error {
 		RelayExpired, reason, formatTime(time.Now()), RelayPending, RelayClaimed,
 	); err != nil {
 		return fmt.Errorf("relay store expire open requests: %w", err)
+	}
+	if _, err := s.exec.ExecContext(ctx, "UPDATE relay_requests SET payload_json = '' WHERE payload_json <> ''"); err != nil {
+		return fmt.Errorf("relay store forget settled payloads: %w", err)
 	}
 	return nil
 }
@@ -85,6 +92,9 @@ func (s *RelayStore) Transition(
 	if len(from) == 0 {
 		return false, fmt.Errorf("relay store move %s to %s: at least one source status is required", id, to)
 	}
+	if !to.settled() {
+		return false, fmt.Errorf("relay store move %s to %s: requests can only move to a settled status", id, to)
+	}
 	args := make([]any, 0, 4+len(from))
 	args = append(args, to, detail, formatTime(time.Now()), string(id))
 	for _, status := range from {
@@ -92,7 +102,7 @@ func (s *RelayStore) Transition(
 	}
 	return execAffectedOne(
 		ctx, s.exec, fmt.Sprintf("relay store move %s to %s", id, to),
-		"UPDATE relay_requests SET status = ?, error = ?, updated_at = ? WHERE request_id = ? AND status IN ("+placeholders(len(from))+")",
+		"UPDATE relay_requests SET status = ?, error = ?, payload_json = '', updated_at = ? WHERE request_id = ? AND status IN ("+placeholders(len(from))+")",
 		args...,
 	)
 }

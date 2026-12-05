@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
+
+var ErrSchemaOutdated = errors.New("database schema is outdated")
 
 type migration struct {
 	version int
@@ -330,8 +333,8 @@ func (s *Store) requireCurrentSchema(ctx context.Context) error {
 		return err
 	}
 	return fmt.Errorf(
-		"store: database schema version %d is older than supported version %d, close the xocode process using this home so it can be upgraded",
-		pending[0].version-1, len(migrations),
+		"store: %w: version %d is older than supported version %d, close the xocode process using this home so it can be upgraded",
+		ErrSchemaOutdated, pending[0].version-1, len(migrations),
 	)
 }
 
