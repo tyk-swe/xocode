@@ -360,6 +360,15 @@ func (s *OutboxStore) PruneSettled(ctx context.Context, cutoff time.Time) (int64
 	return res.RowsAffected()
 }
 
+func (s *OutboxStore) DeleteSettledForThread(ctx context.Context, threadID domain.ThreadID) error {
+	if _, err := s.exec.ExecContext(
+		ctx, "DELETE FROM outbox_effects WHERE thread_id = ? AND status NOT IN ('pending', 'running')", string(threadID),
+	); err != nil {
+		return fmt.Errorf("outbox delete settled (%s): %w", threadID, err)
+	}
+	return nil
+}
+
 func scanOutboxRow(scanner rowScanner) (domain.OutboxEffect, error) {
 	var (
 		effID, cmdID, threadID, payloadStr, status string

@@ -52,6 +52,31 @@ func Attaching[T any](
 	return result, errors.Join(failure, a.attachments.Remove(domain.AttachmentIDsOf(attachments)...))
 }
 
+func (a *App) discardUnappliedAttachments(ctx context.Context, command domain.Command) error {
+	ids := domain.AttachmentIDsOf(attachmentsOf(command))
+	if len(ids) == 0 {
+		return nil
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, applied, err := a.store.Receipts().GetByCommandID(checkCtx, command.GetCommandID())
+	if err != nil || applied {
+		return err
+	}
+	return a.engine.RemoveUnreferencedAttachments(checkCtx, ids...)
+}
+
+func attachmentsOf(command domain.Command) []domain.ChatAttachment {
+	switch command := command.(type) {
+	case domain.MessageDispatchCommand:
+		return command.Attachments
+	case domain.QueuedRunEditCommand:
+		return command.Attachments
+	default:
+		return nil
+	}
+}
+
 func (a *App) commandMayApply(ctx context.Context, commandID domain.CommandID) (bool, error) {
 	request, relayed, err := a.store.Relay().Get(ctx, commandID)
 	if err != nil {

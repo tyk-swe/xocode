@@ -626,8 +626,8 @@ func TestDeletedRowsDoNotLingerInTheDatabaseFile(t *testing.T) {
 	if err := s.Events().DeleteThreadEventsExcept(ctx, threadID, domain.EventThreadCreated); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := s.DB().ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		t.Fatalf("checkpoint: %v", err)
+	if err := s.TruncateWAL(ctx); err != nil {
+		t.Fatalf("truncate wal: %v", err)
 	}
 	for _, path := range []string{s.Path(), s.Path() + "-wal"} {
 		raw, err := os.ReadFile(path)

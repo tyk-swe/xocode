@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,7 +99,7 @@ func openHome(ctx context.Context, cfg config.Config, sharedRead bool) (*store.S
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, homeAccess{}, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
 	}
-	if err := keepPrivate(cfg.HomeDir); err != nil {
+	if err := store.KeepPrivate(cfg.HomeDir); err != nil {
 		return nil, homeAccess{}, err
 	}
 	if sharedRead {
@@ -144,23 +143,6 @@ func openStore(ctx context.Context, dbPath string, access homeAccess) (*store.St
 		return nil, homeAccess{}, errors.Join(fmt.Errorf("open store: %w", err), access.release())
 	}
 	return st, access, nil
-}
-
-func keepPrivate(dir string) error {
-	info, err := os.Stat(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", dir, err)
-	}
-	if info.Mode().Perm()&0o077 == 0 {
-		return nil
-	}
-	if err := os.Chmod(dir, info.Mode().Perm()&0o700); err != nil && !errors.Is(err, fs.ErrPermission) {
-		return fmt.Errorf("make %s private: %w", dir, err)
-	}
-	return nil
 }
 
 func startEngine(

@@ -100,14 +100,14 @@ func createPrivateDatabase(dbPath string) error {
 		return fmt.Errorf("store: create db %s: %w", dbPath, err)
 	}
 	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		if err := restrictToOwner(path); err != nil {
+		if err := KeepPrivate(path); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func restrictToOwner(path string) error {
+func KeepPrivate(path string) error {
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -118,7 +118,7 @@ func restrictToOwner(path string) error {
 	if info.Mode().Perm()&0o077 == 0 {
 		return nil
 	}
-	if err := os.Chmod(path, info.Mode().Perm()&0o700); err != nil {
+	if err := os.Chmod(path, info.Mode().Perm()&0o700); err != nil && !errors.Is(err, fs.ErrPermission) {
 		return fmt.Errorf("store: make %s private: %w", path, err)
 	}
 	return nil
@@ -169,6 +169,13 @@ func (s *Store) Close() error {
 
 func (s *Store) Path() string { return s.path }
 func (s *Store) DB() *sql.DB  { return s.db }
+
+func (s *Store) TruncateWAL(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		return fmt.Errorf("store: truncate wal: %w", err)
+	}
+	return nil
+}
 
 func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	sqlTx, err := s.db.BeginTx(ctx, nil)

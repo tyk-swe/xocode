@@ -1069,6 +1069,52 @@ func TestAttachmentsOfARelayedMessageSurviveTheSenderGivingUpAfterTheOwnerClaime
 	}
 }
 
+func TestTheOwnerDiscardsAttachmentsOfARelayedMessageItRejects(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	owner := openRelayApp(t, ctx, t.TempDir(), mock.New(mock.WithInstanceID("mock")))
+	notes := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(notes, []byte("user notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commandID := domain.NewCommandID()
+	handedOver, err := app.Attaching(ctx, owner, commandID, []string{notes}, func(attachments []domain.ChatAttachment) ([]domain.ChatAttachment, error) {
+		payload, err := json.Marshal(domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{CommandID: commandID, ThreadID: domain.NewThreadID(), Type: domain.CmdMessageDispatch},
+			Text:        "to a thread that does not exist",
+			Attachments: attachments,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if submitted, err := owner.Store().Relay().Submit(ctx, commandID, domain.CmdMessageDispatch, payload); err != nil || !submitted {
+			return nil, fmt.Errorf("hand the message to the owner: submitted=%v err=%w", submitted, err)
+		}
+		return attachments, nil
+	})
+	if err != nil || len(handedOver) != 1 {
+		t.Fatalf("relay a message with one attachment and give up waiting: attachments=%+v err=%v", handedOver, err)
+	}
+	for {
+		request, _, err := owner.Store().Relay().Get(ctx, commandID)
+		if err != nil {
+			t.Fatalf("read the request: %v", err)
+		}
+		if request.Status == store.RelayRejected {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("the owner never rejected the message, status %s", request.Status)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := os.Stat(handedOver[0].Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("nobody is left to remove the rejected message's attachment (stat: %v)", err)
+	}
+}
+
 func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1171,14 +1217,19 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	}
 	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
-		Title:          "Relayed",
+		Title:          "relayed-secret-title",
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
 	if err != nil {
 		t.Fatalf("create thread: %v", err)
 	}
 	reader := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	const prompt = "relayed-secret-prompt"
+	approvalID := domain.NewRuntimeRequestID()
+	adapter.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{RequestID: approvalID, Kind: domain.RequestKindCommand, Prompt: "Run it?"},
+		TextDeltas: []string{"Done."},
+	})
+	const prompt, feedback = "relayed-secret-prompt", "approval-secret-feedback"
 	sent, err := reader.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
 		Text:        prompt,
@@ -1186,8 +1237,27 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relay the message: %v", err)
 	}
+	if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+			return r.ID == approvalID && r.Status == domain.RuntimeRequestPending
+		})
+	}); err != nil {
+		t.Fatalf("wait for the approval: %v", err)
+	}
+	accept := domain.ApprovalAccept
+	if _, err := owner.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   approvalID,
+		Decision:    &accept,
+		Feedback:    feedback,
+	}); err != nil {
+		t.Fatalf("answer the approval: %v", err)
+	}
 	if _, _, err := reader.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
 		t.Fatalf("wait for the relayed message: %v", err)
+	}
+	if err := owner.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
 	}
 	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
@@ -1197,74 +1267,113 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	if err := owner.Drain(ctx); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
-	if strings.Contains(storedText(t, ctx, owner.Store().DB()), prompt) {
-		t.Fatal("the deleted thread's relayed prompt is still stored")
+	stored := storedText(t, ctx, owner.Store().DB())
+	dbPath := owner.Store().Path()
+	for _, path := range []string{dbPath, dbPath + "-wal"} {
+		raw, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		stored += string(raw)
+	}
+	for _, text := range []string{prompt, feedback, "relayed-secret-title"} {
+		if strings.Contains(stored, text) {
+			t.Errorf("the deleted thread's %q is still stored", text)
+		}
 	}
 }
 
 func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.T) {
 	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove attachments from a read-only directory, so no purge can get stuck")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
-	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"legacy-secret-reply"}}))
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
 	earlier := openRelayApp(t, ctx, homeDir, adapter)
 	project, err := earlier.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatalf("add project: %v", err)
 	}
-	created, err := earlier.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
-		ProjectID:      project.ID,
-		Title:          "Deleted long ago",
-		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
-	})
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
-	const prompt = "legacy-secret-prompt"
-	command := domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
-		Text:        prompt,
-	}
-	sent, err := earlier.SendMessage(ctx, command)
-	if err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	if _, _, err := earlier.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
-		t.Fatalf("wait: %v", err)
-	}
-	proj, _, err := earlier.Engine().GetThreadProjection(ctx, created.Thread.ID)
-	if err != nil {
-		t.Fatalf("read thread: %v", err)
-	}
-	deletedAt := time.Now().UTC()
-	proj.Thread.DeletedAt = &deletedAt
-	if err := earlier.Store().Projections().Upsert(ctx, proj, 0); err != nil {
-		t.Fatalf("delete the thread the way older versions did: %v", err)
-	}
-	payload, err := json.Marshal(command)
-	if err != nil {
+	notes := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(notes, []byte("user notes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := earlier.Store().DB().ExecContext(ctx,
-		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
-		VALUES (?, 'older', ?, ?, ?, '', '')`,
-		string(domain.NewCommandID()), string(command.Type), string(payload), string(store.RelayApplied),
-	); err != nil {
-		t.Fatalf("keep a relayed copy the way older versions did: %v", err)
+	deleteTheOldWay := func(prompt string, attachmentPaths []string) domain.MessageDispatchCommand {
+		t.Helper()
+		created, err := earlier.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Deleted long ago",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		})
+		if err != nil {
+			t.Fatalf("create thread: %v", err)
+		}
+		base := domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch}
+		sent, err := app.Attaching(ctx, earlier, base.CommandID, attachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
+			return earlier.SendMessage(ctx, domain.MessageDispatchCommand{BaseCommand: base, Text: prompt, Attachments: attachments})
+		})
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		if _, _, err := earlier.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
+			t.Fatalf("wait: %v", err)
+		}
+		proj, _, err := earlier.Engine().GetThreadProjection(ctx, created.Thread.ID)
+		if err != nil {
+			t.Fatalf("read thread: %v", err)
+		}
+		deletedAt := time.Now().UTC()
+		proj.Thread.DeletedAt = &deletedAt
+		if err := earlier.Store().Projections().Upsert(ctx, proj, 0); err != nil {
+			t.Fatalf("delete the thread the way older versions did: %v", err)
+		}
+		return domain.MessageDispatchCommand{BaseCommand: base, Text: prompt}
 	}
+	const prompt, reply = "legacy-secret-prompt", "legacy-secret-reply"
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{reply}})
+	purgeable := deleteTheOldWay(prompt, nil)
+	deleteTheOldWay("stuck-prompt", []string{notes})
 	if err := earlier.Close(ctx); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+	payload, err := json.Marshal(purgeable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := store.Open(ctx, config.DefaultConfig(homeDir).EffectiveDBPath())
+	if err != nil {
+		t.Fatalf("reopen the store: %v", err)
+	}
+	if _, err := legacy.DB().ExecContext(ctx,
+		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
+		VALUES (?, 'older', ?, ?, ?, '', '')`,
+		string(domain.NewCommandID()), string(purgeable.Type), string(payload), string(store.RelayApplied),
+	); err != nil {
+		t.Fatalf("keep a relayed copy the way older versions did: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close the store: %v", err)
+	}
+	attachmentsDir := filepath.Join(homeDir, "attachments")
+	if err := os.Chmod(attachmentsDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(attachmentsDir, 0o700) })
 
 	upgraded := openRelayApp(t, ctx, homeDir, adapter)
+	if err := upgraded.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
 	stored := storedText(t, ctx, upgraded.Store().DB())
-	for _, text := range []string{prompt, "legacy-secret-reply"} {
+	for _, text := range []string{prompt, reply} {
 		if strings.Contains(stored, text) {
 			t.Errorf("a thread deleted before upgrading still has %q stored", text)
 		}
 	}
-	if tombstone, found, err := upgraded.Engine().GetThreadProjection(ctx, created.Thread.ID); err != nil || !found || tombstone.Thread.DeletedAt == nil {
+	if tombstone, found, err := upgraded.Engine().GetThreadProjection(ctx, purgeable.ThreadID); err != nil || !found || tombstone.Thread.DeletedAt == nil {
 		t.Fatalf("the deleted thread should keep its tombstone: found=%v err=%v", found, err)
 	}
 }

@@ -18,10 +18,6 @@ const (
 	RelayExpired  RelayStatus = "expired"
 )
 
-func (s RelayStatus) settled() bool {
-	return s == RelayApplied || s == RelayRejected || s == RelayExpired
-}
-
 type RelayRequest struct {
 	ID          domain.CommandID
 	CommandType domain.CommandType
@@ -91,9 +87,6 @@ func (s *RelayStore) Transition(
 ) (bool, error) {
 	if len(from) == 0 {
 		return false, fmt.Errorf("relay store move %s to %s: at least one source status is required", id, to)
-	}
-	if !to.settled() {
-		return false, fmt.Errorf("relay store move %s to %s: requests can only move to a settled status", id, to)
 	}
 	args := make([]any, 0, 4+len(from))
 	args = append(args, to, detail, formatTime(time.Now()), string(id))

@@ -162,3 +162,13 @@ func (s *EventStore) DeleteThreadEventsExcept(ctx context.Context, threadID doma
 	}
 	return nil
 }
+
+func (s *EventStore) ReplaceThreadEventPayloads(ctx context.Context, threadID domain.ThreadID, eventType domain.EventType, payload []byte) error {
+	if _, err := s.exec.ExecContext(
+		ctx, "UPDATE events SET payload_json = ? WHERE thread_id = ? AND event_type = ?",
+		string(payload), string(threadID), string(eventType),
+	); err != nil {
+		return fmt.Errorf("event store replace %s payloads (%s): %w", eventType, threadID, err)
+	}
+	return nil
+}

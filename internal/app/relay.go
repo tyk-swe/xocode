@@ -138,7 +138,10 @@ func (a *App) applyRelayed(ctx context.Context, command domain.Command) error {
 		return err
 	}
 	_, err := a.engine.Dispatch(ctx, command)
-	return err
+	if err == nil {
+		return nil
+	}
+	return errors.Join(err, a.discardUnappliedAttachments(ctx, command))
 }
 
 func (a *App) IsReader() bool { return a.home.role != homeOwned }
