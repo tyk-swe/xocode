@@ -1070,6 +1070,69 @@ func TestAttachmentsOfARelayedMessageSurviveTheSenderGivingUpAfterTheOwnerClaime
 	}
 }
 
+func TestRelayedAnswersSurviveTheSenderGivingUpAfterTheOwnerClaimedThem(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	earlier := openRelayApp(t, ctx, homeDir, adapter)
+	lock := flock.New(earlier.Store().Path() + ".lock")
+	if err := earlier.Close(ctx); err != nil {
+		t.Fatalf("close earlier owner: %v", err)
+	}
+	if held, err := lock.TryLock(); err != nil || !held {
+		t.Fatalf("hold the home: held=%v err=%v", held, err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	sender := openRelayApp(t, ctx, homeDir, adapter, app.WithSharedRead())
+	if err := sender.Store().Relay().SetOwner(ctx, "owner"); err != nil {
+		t.Fatalf("record owner: %v", err)
+	}
+
+	commandID := domain.NewCommandID()
+	senderCtx, giveUp := context.WithCancel(ctx)
+	defer giveUp()
+	sent := make(chan error, 1)
+	go func() {
+		_, err := sender.Submit(senderCtx, domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.BaseCommand{CommandID: commandID, ThreadID: domain.NewThreadID(), Type: domain.CmdRuntimeRequestRespond},
+			RequestID:   "req-1",
+			Answers:     domain.UserInputAnswers{"token": "relayed-answer"},
+		})
+		sent <- err
+	}()
+	for {
+		if request, found, err := sender.Store().Relay().Get(ctx, commandID); err == nil && found && request.Status == store.RelayPending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the answers were never handed to the owner")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	claimed, ok, err := sender.Store().Relay().Claim(ctx, "owner")
+	if err != nil || !ok {
+		t.Fatalf("claim as the owner: claimed=%v err=%v", ok, err)
+	}
+	giveUp()
+	if err := <-sent; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the sender should report giving up, got %v", err)
+	}
+	var sealed domain.RuntimeRequestRespondCommand
+	if err := json.Unmarshal(claimed.Payload, &sealed); err != nil || sealed.AnswersRef == "" {
+		t.Fatalf("the relayed command should carry sealed answers: ref=%q err=%v", sealed.AnswersRef, err)
+	}
+	vault, err := secrets.New(homeDir)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	if value, found, err := vault.TakeTemp(sealed.AnswersRef); err != nil || !found || !strings.Contains(value, "relayed-answer") {
+		t.Fatalf("the owner may still apply the answers, but they are gone: value=%q found=%v err=%v", value, found, err)
+	}
+}
+
 func TestTheOwnerDiscardsAttachmentsOfARelayedMessageItRejects(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

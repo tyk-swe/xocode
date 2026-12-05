@@ -171,6 +171,16 @@ func (a *App) sealAnswers(command domain.Command) (domain.Command, func(), error
 	return sealed, func() { _ = a.secrets.DeleteTemp(ref) }, nil
 }
 
+func (a *App) discardUnlessClaimed(id domain.CommandID, discard func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request, found, err := a.store.Relay().Get(ctx, id)
+	if err == nil && found && request.Status == store.RelayClaimed {
+		return
+	}
+	discard()
+}
+
 func (a *App) unsealAnswers(command domain.Command) (domain.Command, error) {
 	respond, ok := command.(domain.RuntimeRequestRespondCommand)
 	if !ok || respond.AnswersRef == "" {
@@ -206,7 +216,7 @@ func (a *App) Submit(ctx context.Context, command domain.Command) (domain.Comman
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	defer discard()
+	defer a.discardUnlessClaimed(command.GetCommandID(), discard)
 	applied := func(ctx context.Context) (bool, error) {
 		_, found, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
 		return found, err
