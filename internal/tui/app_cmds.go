@@ -291,9 +291,9 @@ func (m Model) loadWorkflowDefsCmd(projectID domain.ProjectID) tea.Cmd {
 	})
 }
 
-func (m Model) startWorkflowCmd(projectID domain.ProjectID, nameOrPath string, inputs map[string]any) tea.Cmd {
+func (m Model) startWorkflowCmd(projectID domain.ProjectID, name string, inputs map[string]any) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		overview, err := b.StartWorkflow(ctx, projectID, nameOrPath, inputs)
+		overview, err := b.StartWorkflow(ctx, projectID, name, inputs)
 		return workflowStartedMsg{projectID: projectID, workflow: overview, err: err}
 	})
 }

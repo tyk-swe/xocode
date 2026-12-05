@@ -160,28 +160,12 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if b.backend.Config != nil {
 			homeDir = b.backend.Config().HomeDir
 		}
-		var def workflow.Definition
-		if strings.HasSuffix(input.Workflow, ".yaml") || strings.HasSuffix(input.Workflow, ".yml") {
-			def, err = workflow.LoadFile(input.Workflow)
-		} else {
-			var defs []workflow.Definition
-			defs, err = workflow.Discover(homeDir, proj.WorkspaceRoot)
-			if err == nil {
-				found := false
-				for _, d := range defs {
-					if d.Name == input.Workflow {
-						def = d
-						found = true
-						break
-					}
-				}
-				if !found {
-					return nil, failf(ErrCodeInvalidRequest, "workflow %q not found", input.Workflow)
-				}
-			}
-		}
+		def, found, err := workflow.FindByNameOrPath(homeDir, proj.WorkspaceRoot, input.Workflow)
 		if err != nil {
 			return nil, fail(ErrCodeInvalidRequest, err.Error())
+		}
+		if !found {
+			return nil, failf(ErrCodeInvalidRequest, "workflow %q not found", input.Workflow)
 		}
 		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
 			return nil, err

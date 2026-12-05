@@ -286,7 +286,7 @@ steps:
 	})
 }
 
-func TestFindByNameIgnoresAFileNamedLikeTheWorkflow(t *testing.T) {
+func TestFindByNameOrPathIgnoresAFileNamedLikeTheWorkflow(t *testing.T) {
 	homeDir := t.TempDir()
 	wfDir := filepath.Join(homeDir, "workflows")
 	if err := os.MkdirAll(wfDir, 0o755); err != nil {
@@ -302,9 +302,9 @@ func TestFindByNameIgnoresAFileNamedLikeTheWorkflow(t *testing.T) {
 	}
 	t.Chdir(cwd)
 
-	found, ok, err := workflow.FindByName(homeDir, "", "deploy")
+	found, ok, err := workflow.FindByNameOrPath(homeDir, "", "deploy")
 	if err != nil || !ok || found.SourcePath != trusted {
-		t.Fatalf("FindByName should return the discovered workflow at %s, got ok=%v err=%v source=%q", trusted, ok, err, found.SourcePath)
+		t.Fatalf("FindByNameOrPath should return the discovered workflow at %s, got ok=%v err=%v source=%q", trusted, ok, err, found.SourcePath)
 	}
 }
 

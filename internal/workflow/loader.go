@@ -485,8 +485,7 @@ func DiscoverDir(dir string) ([]Definition, error) {
 	var files []string
 	for _, entry := range entries {
 		name := entry.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if entry.IsDir() || strings.HasPrefix(name, ".") || (ext != ".yaml" && ext != ".yml") {
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !isYAMLFile(name) {
 			continue
 		}
 		files = append(files, filepath.Join(dir, name))
@@ -554,8 +553,7 @@ func FindByName(homeDir, projectDir, name string) (Definition, bool, error) {
 }
 
 func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
-	info, err := os.Stat(nameOrPath)
-	if err != nil || info.IsDir() {
+	if !isYAMLFile(nameOrPath) {
 		return FindByName(homeDir, projectDir, nameOrPath)
 	}
 	def, err := LoadFile(nameOrPath)
@@ -563,6 +561,11 @@ func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool,
 		return Definition{}, false, err
 	}
 	return def, true, nil
+}
+
+func isYAMLFile(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return ext == ".yaml" || ext == ".yml"
 }
 
 type StepTemplateData struct {

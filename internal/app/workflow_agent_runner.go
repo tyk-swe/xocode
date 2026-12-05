@@ -129,24 +129,11 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 }
 
 func stepOutcomeRun(proj domain.ThreadProjection, attempt domain.Run) domain.Run {
-	followUps := domain.ThreadProjection{Runs: slices.DeleteFunc(slices.Clone(proj.Runs), func(run domain.Run) bool {
-		return run.Ordinal <= attempt.Ordinal || !(run.IsContinuation() || reportsDelegatedTask(proj, run))
-	})}
+	followUps := domain.ThreadProjection{Runs: proj.TaskResultRunsAfter(attempt)}
 	if latest, started := followUps.LatestStartedRun(); started {
 		return latest
 	}
 	return attempt
-}
-
-func reportsDelegatedTask(proj domain.ThreadProjection, run domain.Run) bool {
-	index := slices.IndexFunc(proj.Messages, func(msg domain.ConversationMessage) bool { return msg.ID == run.UserMessageID })
-	if index < 0 || proj.Messages[index].SenderThreadID == nil {
-		return false
-	}
-	sender := *proj.Messages[index].SenderThreadID
-	return slices.ContainsFunc(proj.Subagents, func(sub domain.Subagent) bool {
-		return sub.ChildThreadID != nil && *sub.ChildThreadID == sender
-	})
 }
 
 func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID domain.ThreadID) error {

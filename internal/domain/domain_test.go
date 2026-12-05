@@ -320,6 +320,28 @@ func TestBuildThreadShellCountsSubagents(t *testing.T) {
 	}
 }
 
+func TestTaskResultRunsAreOnlyReportsFromThisThreadsSubagents(t *testing.T) {
+	child, stranger := NewThreadID(), NewThreadID()
+	message := func(sender *ThreadID) ConversationMessage {
+		return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorAgent, SenderThreadID: sender}
+	}
+	sentMsg, childMsg, strangerMsg := message(nil), message(&child), message(&stranger)
+	run := func(ordinal int, msg ConversationMessage) Run {
+		return Run{ID: NewRunID(), Ordinal: ordinal, UserMessageID: msg.ID, Status: RunStatusCompleted}
+	}
+	sent, report, unrelated := run(1, sentMsg), run(2, childMsg), run(3, strangerMsg)
+	proj := ThreadProjection{
+		Subagents: []Subagent{{ID: NewNodeID(), Origin: SubagentOriginAppOwned, ChildThreadID: &child}},
+		Messages:  []ConversationMessage{sentMsg, childMsg, strangerMsg},
+		Runs:      []Run{sent, report, unrelated},
+	}
+
+	results := proj.TaskResultRunsAfter(sent)
+	if len(results) != 1 || results[0].ID != report.ID {
+		t.Fatalf("only the subagent's report should follow the sent run, got %+v", results)
+	}
+}
+
 func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
 	now := time.Now().UTC()
 	tid := NewThreadID()

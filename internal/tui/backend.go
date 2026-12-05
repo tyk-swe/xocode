@@ -162,7 +162,7 @@ type Backend interface {
 
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)
 	ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error)
-	StartWorkflow(ctx context.Context, projectID domain.ProjectID, nameOrPath string, inputs map[string]any) (WorkflowOverview, error)
+	StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any) (WorkflowOverview, error)
 	CancelWorkflow(ctx context.Context, runID domain.WorkflowRunID, reason string) error
 	AnswerWorkflowAsk(ctx context.Context, input AnswerWorkflowAskInput) error
 	ResumeWorkflow(ctx context.Context, runID domain.WorkflowRunID) error

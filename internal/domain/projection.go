@@ -184,7 +184,14 @@ func (p ThreadProjection) QueuedPrompts() []Run {
 
 func (p ThreadProjection) reportsTaskResult(run Run) bool {
 	return run.IsContinuation() || slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
-		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
+		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil &&
+			p.isSubagentThread(*message.SenderThreadID)
+	})
+}
+
+func (p ThreadProjection) isSubagentThread(threadID ThreadID) bool {
+	return slices.ContainsFunc(p.Subagents, func(sub Subagent) bool {
+		return sub.ChildThreadID != nil && *sub.ChildThreadID == threadID
 	})
 }
 

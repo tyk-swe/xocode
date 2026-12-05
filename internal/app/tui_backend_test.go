@@ -142,3 +142,41 @@ steps:
 		t.Fatalf("expected cancelled workflow run, got err=%v runs=%+v", err, runs)
 	}
 }
+
+func TestTUIBackendStartsThePickedWorkflowNotAFileWithItsName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	wfDir := filepath.Join(home, "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatalf("mkdir workflows: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "deploy.yaml"), []byte("name: deploy\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo picked\n"), 0o644); err != nil {
+		t.Fatalf("write workflow: %v", err)
+	}
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "deploy"), []byte("name: deploy\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo shadow\n"), 0o644); err != nil {
+		t.Fatalf("write shadow file: %v", err)
+	}
+	t.Chdir(cwd)
+
+	a, err := Open(ctx, WithHomeDir(home), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+	backend := a.TUIBackend()
+	proj, err := backend.AddProject(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+
+	overview, err := backend.StartWorkflow(ctx, proj.ID, "deploy", nil)
+	if err != nil || len(overview.Steps) != 1 {
+		t.Fatalf("StartWorkflow: steps=%+v err=%v", overview.Steps, err)
+	}
+	if output := overview.Steps[0].Output; output != "picked" {
+		t.Fatalf("the workflow picked in the TUI should run, got output %q", output)
+	}
+}
