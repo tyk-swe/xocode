@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -636,12 +634,6 @@ type LegacyApplyPatchApprovalParams struct {
 
 func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext, extra PermissionProfile) string {
 	var lines []string
-	if c := strings.TrimSpace(command); c != "" {
-		lines = append(lines, c)
-	}
-	if d := strings.TrimSpace(cwd); d != "" {
-		lines = append(lines, "cwd "+d)
-	}
 	if netCtx != nil {
 		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
 	}
@@ -650,22 +642,26 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 			lines = append(lines, "also grants "+grant)
 		}
 	}
+	if c := strings.TrimSpace(command); c != "" {
+		lines = append(lines, c)
+	}
+	if d := strings.TrimSpace(cwd); d != "" {
+		lines = append(lines, "cwd "+d)
+	}
 	return strings.Join(lines, "\n")
 }
 
-func FormatFileChangeApprovalPrompt(grantRoot string, changes map[string]PatchChangeKind) string {
-	paths := slices.Sorted(maps.Keys(changes))
-	lines := make([]string, 0, len(paths)+1)
-	for _, p := range paths {
-		ch := changes[p]
-		if ch.Type == "update" && ch.MovePath != "" {
-			lines = append(lines, fmt.Sprintf("%s %s -> %s", ch.Type, p, ch.MovePath))
-		} else {
-			lines = append(lines, fmt.Sprintf("%s %s", ch.Type, p))
-		}
-	}
+func FormatFileChangeApprovalPrompt(grantRoot string, changes []FileUpdateChange) string {
+	lines := make([]string, 0, len(changes)+1)
 	if r := strings.TrimSpace(grantRoot); r != "" {
 		lines = append(lines, "write "+r)
+	}
+	for _, ch := range changes {
+		if ch.Kind.Type == "update" && ch.Kind.MovePath != "" {
+			lines = append(lines, fmt.Sprintf("%s %s -> %s", ch.Kind.Type, ch.Path, ch.Kind.MovePath))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s %s", ch.Kind.Type, ch.Path))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

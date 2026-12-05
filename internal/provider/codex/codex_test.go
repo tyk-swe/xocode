@@ -865,6 +865,18 @@ func TestHelperProcess(t *testing.T) {
 					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
 				})
 
+			case "start_refused":
+				if turnSeq == 1 {
+					_ = os.WriteFile(os.Getenv("XOCODE_FAKE_GATE"), nil, 0o600)
+					sendError(id, -32600, "thread already has an active turn")
+					continue
+				}
+				sendResult(id, map[string]any{"turn": map[string]any{"id": nativeTurnID, "status": "inProgress"}})
+				sendNotif("turn/completed", map[string]any{
+					"threadId": p.ThreadID,
+					"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+				})
+
 			case "start_reply_stalls":
 				if turnSeq > 1 {
 					sendResult(id, map[string]any{"turn": map[string]any{"id": nativeTurnID, "status": "inProgress"}})
@@ -1694,6 +1706,54 @@ func TestStartTimeoutEndsTheSessionWhenCodexNeverConfirmsTheTurn(t *testing.T) {
 	}
 	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "sent after the abandon window", policy, "")); !errors.Is(err, provider.ErrSessionStopped) {
 		t.Fatalf("a prompt after the abandon window must not reach the app-server that may still run the unconfirmed turn, got %v", err)
+	}
+}
+
+type expiresOnceCodexReads struct {
+	context.Context
+	gate string
+}
+
+func (c expiresOnceCodexReads) Err() error {
+	if _, err := os.Stat(c.gate); err == nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestStartCodexRefusesAsItsDeadlinePassesStaysARefusal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	gate := filepath.Join(t.TempDir(), "turn-start-read")
+	sess, err := newFakeCodexAdapter(t, "start_refused", "XOCODE_FAKE_GATE="+gate).OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(expiresOnceCodexReads{Context: ctx, gate: gate}, makeCodexTurnInput(threadID, pt, "refused", policy, "")); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("a start Codex refused must be reported as refused even when its deadline passes as the refusal arrives, got %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "sent next", policy, "")); err != nil {
+		t.Fatalf("the next prompt must reach the same app-server, got %v", err)
+	}
+	for {
+		ev := nextCodexEvent(t, sess)
+		if ev.Type == provider.EventSessionExited {
+			t.Fatalf("a start Codex refused must not end the session, got %+v", ev)
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if ev.TerminalStatus != domain.RunStatusCompleted {
+				t.Fatalf("the next prompt must run to completion, got %+v", ev)
+			}
+			return
+		}
 	}
 }
 

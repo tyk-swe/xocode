@@ -347,7 +347,7 @@ type activeTurnState struct {
 	settled         atomic.Bool
 	itemSeq         atomic.Int64
 	itemsByNative   map[string]*activeItemState
-	fileChangeKinds map[string]map[string]PatchChangeKind
+	fileChanges     map[string][]FileUpdateChange
 	latestError     *TurnErrorPayload
 }
 
@@ -525,14 +525,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
 	turn := &activeTurnState{
-		input:           input,
-		scope:           provider.NewTurnScope(domain.DriverCodex, input, turnID, now),
-		providerTurnID:  turnID,
-		nativeThreadID:  nativeThreadID,
-		startedAt:       now,
-		turnStartedCh:   make(chan struct{}),
-		itemsByNative:   make(map[string]*activeItemState),
-		fileChangeKinds: make(map[string]map[string]PatchChangeKind),
+		input:          input,
+		scope:          provider.NewTurnScope(domain.DriverCodex, input, turnID, now),
+		providerTurnID: turnID,
+		nativeThreadID: nativeThreadID,
+		startedAt:      now,
+		turnStartedCh:  make(chan struct{}),
+		itemsByNative:  make(map[string]*activeItemState),
+		fileChanges:    make(map[string][]FileUpdateChange),
 	}
 
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
@@ -602,7 +602,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	var res TurnStartResult
 	if err := s.client.Request(ctx, "turn/start", params, &res); err != nil {
-		if ctx.Err() != nil && !errors.Is(err, errRequestNotSent) {
+		if (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) && !errors.Is(err, errRequestNotSent) {
 			go s.abandonTurn(turn)
 			return wrapRPCError(err)
 		}
@@ -742,7 +742,7 @@ func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) erro
 	return s.requestInterrupt(ctx, nativeThreadID, nativeTurnID)
 }
 
-var errUnconfirmedTurn = errors.New("Codex did not confirm or stop a timed-out turn, so xocode closed its app-server")
+var errUnconfirmedTurn = errors.New("codex did not confirm or stop a timed-out turn, so xocode closed its app-server")
 
 func (s *Session) abandonTurn(turn *activeTurnState) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.adapter.cfg.InterruptTimeout)
@@ -1361,11 +1361,7 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemFileChange)
 		s.mu.Lock()
 		if len(item.Changes) > 0 {
-			kinds := make(map[string]PatchChangeKind, len(item.Changes))
-			for _, ch := range item.Changes {
-				kinds[ch.Path] = ch.Kind
-			}
-			turn.fileChangeKinds[item.ID] = kinds
+			turn.fileChanges[item.ID] = item.Changes
 		}
 		st.settled = st.settled || completed
 		stCopy := *st
@@ -1831,9 +1827,9 @@ func (s *Session) onFileChangeApprovalRequest(ctx context.Context, _ RPCID, para
 		return nil, err
 	}
 	s.mu.Lock()
-	kinds := turn.fileChangeKinds[p.ItemID]
+	changes := turn.fileChanges[p.ItemID]
 	s.mu.Unlock()
-	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, domain.RequestKindFileChange, FormatFileChangeApprovalPrompt(p.GrantRoot, kinds), p.Reason, nativeApprovalOptions)
+	decision, err := s.awaitApproval(ctx, turn, asking, p.ItemID, p.ItemID, domain.RequestKindFileChange, FormatFileChangeApprovalPrompt(p.GrantRoot, changes), p.Reason, nativeApprovalOptions)
 	if err != nil {
 		return nil, err
 	}

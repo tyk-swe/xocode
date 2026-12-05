@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/codex"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
@@ -1665,7 +1666,7 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: commandID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: command}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_cmd", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &commandID, Prompt: command + "\ncwd " + m.activeWorkspaceDir() + "\nnetwork https example.com",
+			ToolItemID: &commandID, Prompt: codex.FormatCommandApprovalPrompt(command, m.activeWorkspaceDir(), &codex.NetworkApprovalContext{Protocol: "https", Host: "example.com"}, codex.PermissionProfile{}),
 		}}
 	})
 	_, prompt, _ := strings.Cut(screen(m), "Permission required")
@@ -1679,7 +1680,9 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: grantID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "docker network ls /outside/x write"}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_grant", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &grantID, Prompt: "docker network ls /outside/x write\ncwd " + m.activeWorkspaceDir() + "\nnetwork\nwrite /outside/x",
+			ToolItemID: &grantID, Prompt: codex.FormatCommandApprovalPrompt("docker network ls /outside/x write", m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/outside/x"}}, Network: &codex.NetworkPermissions{Enabled: true},
+			}),
 		}}
 	})
 	_, prompt, _ = strings.Cut(screen(m), "Permission required")
@@ -1694,7 +1697,7 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: heredocID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: heredoc}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_heredoc", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &heredocID, Prompt: heredoc + "\ncwd " + m.activeWorkspaceDir(),
+			ToolItemID: &heredocID, Prompt: codex.FormatCommandApprovalPrompt(heredoc, m.activeWorkspaceDir(), nil, codex.PermissionProfile{}),
 		}}
 	})
 	_, prompt, _ = strings.Cut(screen(m), "Permission required")
@@ -1708,7 +1711,9 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: spoofID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: spoof}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_spoof", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &spoofID, Prompt: spoof + "\ncwd " + m.activeWorkspaceDir() + "\nalso grants write /etc\nalso grants network",
+			ToolItemID: &spoofID, Prompt: codex.FormatCommandApprovalPrompt(spoof, m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}}, Network: &codex.NetworkPermissions{Enabled: true},
+			}),
 		}}
 	})
 	_, prompt, _ = strings.Cut(screen(m), "Permission required")
@@ -1723,7 +1728,9 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		p.TurnItems = []domain.TurnItem{{ID: paddedID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: padded}}
 		p.RuntimeRequests = []domain.RuntimeRequest{{
 			ID: "req_padded", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
-			ToolItemID: &paddedID, Prompt: padded + "\ncwd " + m.activeWorkspaceDir() + "\nalso grants write /etc",
+			ToolItemID: &paddedID, Prompt: codex.FormatCommandApprovalPrompt(padded, m.activeWorkspaceDir(), nil, codex.PermissionProfile{
+				FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}},
+			}),
 		}}
 	})
 	if _, prompt, _ = strings.Cut(screen(m), "Permission required"); !strings.Contains(prompt, "also grants write /etc") {
@@ -1745,6 +1752,103 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 	_, prompt, _ = strings.Cut(screen(m), "Permission required")
 	if got := strings.Count(prompt, "update b.go"); got != 1 || !strings.Contains(prompt, "write /w") {
 		t.Fatalf("expected each changed file once next to the write grant, got %d:\n%s", got, prompt)
+	}
+
+	patchID := domain.TurnItemID("itm_patch")
+	patch := []codex.FileUpdateChange{
+		{Path: workspace + "/b.go", Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-before b\n+after b\n"},
+		{Path: workspace + "/a.go", Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-before a\n+after a\n"},
+	}
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{codexFileChangeItem(patchID, patch)}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_patch", ThreadID: "thr_1", Kind: domain.RequestKindFileChange, Status: domain.RuntimeRequestPending,
+			ToolItemID: &patchID, Prompt: codex.FormatFileChangeApprovalPrompt("/w", patch),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "b.go"); got != 1 || !strings.Contains(prompt, "after b") || !strings.Contains(prompt, "write /w") {
+		t.Fatalf("expected each file Codex changes once next to its diff and the write grant, got %d:\n%s", got, prompt)
+	}
+}
+
+func TestPermissionPromptShowsTheGrantsAndWhatTheyAreForOnTheFirstScreen(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	workspace := m.activeWorkspaceDir()
+	padded := "cat <<EOF\n" + strings.Repeat("padding line\n", 22) + "EOF"
+	manyFiles := make([]codex.FileUpdateChange, 20)
+	for i := range manyFiles {
+		manyFiles[i] = codex.FileUpdateChange{Path: fmt.Sprintf("%s/pkg/file%02d.go", workspace, i), Kind: codex.PatchChangeKind{Type: "update"}, Diff: "@@ -1 +1 @@\n-x\n+y\n"}
+	}
+	manyGrants := make([]string, 20)
+	for i := range manyGrants {
+		manyGrants[i] = fmt.Sprintf("/grants/dir%02d", i)
+	}
+	itemID := domain.TurnItemID("itm_asked")
+	for _, tc := range []struct {
+		name     string
+		item     *domain.TurnItem
+		request  domain.RuntimeRequest
+		want     []string
+		scrolled string
+	}{{
+		name: "subagent command",
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, Prompt: `Subagent "worker": ` + codex.FormatCommandApprovalPrompt(padded, workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Write: []string{"/etc"}},
+		})},
+		want: []string{"also grants write /etc", "cat <<EOF"},
+	}, {
+		name:    "many changed files",
+		item:    new(codexFileChangeItem(itemID, manyFiles)),
+		request: domain.RuntimeRequest{Kind: domain.RequestKindFileChange, ToolItemID: &itemID, Prompt: codex.FormatFileChangeApprovalPrompt("/outside", manyFiles)},
+		want:    []string{"write /outside", "pkg/file00.go"},
+	}, {
+		name: "many grants",
+		item: &domain.TurnItem{ID: itemID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "make deploy"},
+		request: domain.RuntimeRequest{Kind: domain.RequestKindCommand, ToolItemID: &itemID, Prompt: codex.FormatCommandApprovalPrompt("make deploy", workspace, nil, codex.PermissionProfile{
+			FileSystem: &codex.FileSystemPermissions{Write: manyGrants},
+		})},
+		want:     []string{"also grants write /grants/dir00", "$ make deploy"},
+		scrolled: "also grants write /grants/dir19",
+	}} {
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.TurnItems = nil
+			if tc.item != nil {
+				p.TurnItems = []domain.TurnItem{*tc.item}
+			}
+			request := tc.request
+			request.ID, request.ThreadID, request.Status = domain.RuntimeRequestID("req_"+strings.ReplaceAll(tc.name, " ", "_")), "thr_1", domain.RuntimeRequestPending
+			p.RuntimeRequests = []domain.RuntimeRequest{request}
+		})
+		_, prompt, _ := strings.Cut(screen(m), "Permission required")
+		for _, want := range tc.want {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("%s: expected %q before any scrolling:\n%s", tc.name, want, prompt)
+			}
+		}
+		if tc.scrolled == "" {
+			continue
+		}
+		for range 40 {
+			m = sendKey(t, m, press(tea.KeyDown))
+		}
+		if !strings.Contains(screen(m), tc.scrolled) {
+			t.Errorf("%s: expected %q to be reachable by scrolling:\n%s", tc.name, tc.scrolled, screen(m))
+		}
+	}
+}
+
+func codexFileChangeItem(id domain.TurnItemID, changes []codex.FileUpdateChange) domain.TurnItem {
+	details := make([]domain.FileChangeDetail, len(changes))
+	for i, change := range changes {
+		details[i] = domain.FileChangeDetail{Operation: change.Kind.Type, Path: change.Path}
+	}
+	return domain.TurnItem{
+		ID: id, Type: domain.TurnItemFileChange, Status: domain.TurnItemStatusRunning, ToolName: "fileChange",
+		DiffStr: codex.FormatMultiFilePatch(changes), FileChanges: details,
 	}
 }
 

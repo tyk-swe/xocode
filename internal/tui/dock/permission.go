@@ -19,6 +19,7 @@ import (
 
 const (
 	bodyRows           = 15
+	leadRows           = 5
 	feedbackCharLimit  = 500
 	permissionRequired = "△ Permission required"
 )
@@ -226,21 +227,24 @@ func (p Permission) head(width int) sheet {
 
 func unshownText(root, subject, text string) string {
 	lines := strings.Split(ui.RelativeText(root, text), "\n")
-	unshown := slices.DeleteFunc(lines[shownLines(root, subject, lines):], func(line string) bool {
+	start, end := shownBlock(root, subject, lines)
+	unshown := slices.DeleteFunc(slices.Concat(lines[:start], lines[end:]), func(line string) bool {
 		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/")
 	})
 	return strings.Join(unshown, "\n")
 }
 
-func shownLines(root, subject string, lines []string) int {
+func shownBlock(root, subject string, lines []string) (int, int) {
 	shown := strings.Split(strings.TrimSpace(ui.RelativeText(root, subject)), "\n")
 	repeats := func(shownLine, line string) bool {
 		return phrase(line) == phrase(shownLine) || phrase(line) == phrase(unmarked(shownLine))
 	}
-	if len(shown) > len(lines) || !slices.EqualFunc(shown, lines[:len(shown)], repeats) {
-		return 0
+	for start := range len(lines) - len(shown) + 1 {
+		if slices.EqualFunc(shown, lines[start:start+len(shown)], repeats) {
+			return start, start + len(shown)
+		}
 	}
-	return len(shown)
+	return 0, 0
 }
 
 const (
@@ -274,19 +278,7 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 	if item.Command != "" {
 		return commandMarker + item.Command
 	}
-	verb := "Edit"
-	if path.Base(item.ToolName) == "Write" {
-		verb = "Write"
-	}
-	var lines []string
-	for _, file := range files {
-		lines = append(lines, editMarker+verb+" "+ui.RelativePath(root, file.Path))
-	}
-	if len(lines) == 0 {
-		for _, change := range item.FileChanges {
-			lines = append(lines, editMarker+change.Operation+" "+ui.RelativePath(root, change.Path))
-		}
-	}
+	lines := changeLines(*item, files, root)
 	switch {
 	case len(lines) > 0:
 		return strings.Join(lines, "\n")
@@ -297,6 +289,45 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 	default:
 		return ""
 	}
+}
+
+func changeLines(item domain.TurnItem, files []diffview.File, root string) []string {
+	if len(files) == 0 {
+		lines := make([]string, len(item.FileChanges))
+		for i, change := range item.FileChanges {
+			lines[i] = changeLine(change, root)
+		}
+		return lines
+	}
+	lines := make([]string, len(files))
+	for i, file := range files {
+		lines[i] = fileLine(item, file, root)
+	}
+	return lines
+}
+
+func fileLine(item domain.TurnItem, file diffview.File, root string) string {
+	if i := slices.IndexFunc(item.FileChanges, func(change domain.FileChangeDetail) bool {
+		return equalIgnoringLeadingSlash(change.Path, file.Path)
+	}); i >= 0 {
+		return changeLine(item.FileChanges[i], root)
+	}
+	if path.Base(item.ToolName) == "Write" {
+		return editMarker + "Write " + ui.RelativePath(root, file.Path)
+	}
+	return editMarker + "Edit " + ui.RelativePath(root, file.Path)
+}
+
+func changeLine(change domain.FileChangeDetail, root string) string {
+	operation := editMarker + ui.Sanitize(change.Operation) + " "
+	if change.OldPath == "" {
+		return operation + ui.RelativePath(root, change.Path)
+	}
+	return operation + ui.RelativePath(root, change.OldPath) + " -> " + ui.RelativePath(root, change.Path)
+}
+
+func equalIgnoringLeadingSlash(a, b string) bool {
+	return strings.TrimLeft(a, "/") == strings.TrimLeft(b, "/")
 }
 
 func (p Permission) tail(s sheet) sheet {
@@ -358,17 +389,21 @@ func (p Permission) details(width int) []string {
 }
 
 func (p Permission) renderDetails(width int) []string {
-	var prompt, reason []string
-	if p.promptText != "" {
-		prompt = wrapped(p.promptText, width, ui.Fg(p.palette.Text))
-	}
-	if p.reasonText != "" {
-		reason = wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))
-	}
+	prompt := wrapped(p.promptText, width, ui.Fg(p.palette.Text))
+	reason := wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))
 	if p.subject == "" {
 		return slices.Concat(prompt, reason)
 	}
-	return slices.Concat(prompt, spacer(prompt), p.renderBody(width), spacer(reason), reason)
+	lead, rest := p.splitLead(prompt)
+	return slices.Concat(lead, spacer(lead), p.renderBody(width), spacer(rest), rest, spacer(reason), reason)
+}
+
+func (p Permission) splitLead(rows []string) ([]string, []string) {
+	if len(rows) <= leadRows {
+		return rows, nil
+	}
+	more := ui.Fg(p.palette.Muted).Render(fmt.Sprintf("… %d more lines below", len(rows)-leadRows+1))
+	return slices.Concat(rows[:leadRows-1], []string{more}), rows[leadRows-1:]
 }
 
 func spacer(rows []string) []string {
