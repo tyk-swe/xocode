@@ -34,6 +34,7 @@ type TextDeltaCoalescer struct {
 	interval time.Duration
 	emit     func(TextDeltaUpdate)
 
+	emitMu    sync.Mutex
 	mu        sync.Mutex
 	buffers   map[textBufferKey]*bufferedText
 	timer     *time.Timer
@@ -77,6 +78,8 @@ func (c *TextDeltaCoalescer) Append(turnID, itemID, kind, delta string) {
 }
 
 func (c *TextDeltaCoalescer) flush(clearScheduled, complete bool, match func(textBufferKey, *bufferedText) bool) {
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
 	c.mu.Lock()
 	if clearScheduled {
 		c.scheduled = false
@@ -125,6 +128,8 @@ func (c *TextDeltaCoalescer) FlushTurn(turnID string) {
 }
 
 func (c *TextDeltaCoalescer) Complete(turnID, itemID, kind, finalText string, emitEmpty bool) string {
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
 	c.mu.Lock()
 	key := textBufferKey{turnID: turnID, itemID: itemID, kind: kind}
 	buf := c.buffers[key]

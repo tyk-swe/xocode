@@ -79,6 +79,12 @@ func TestHelperProcess(t *testing.T) {
 	var offered []string
 
 	for {
+		if mode == "stalled_input" && threadSeq > 0 {
+			_, _ = os.Stdin.Read(make([]byte, 1))
+			_ = os.WriteFile(os.Getenv("XOCODE_FAKE_GATE"), nil, 0o600)
+			time.Sleep(time.Minute)
+			return
+		}
 		msg := readMsg()
 		if msg == nil {
 			return
@@ -1380,6 +1386,67 @@ func TestEarlyInterruptGatedOnTurnStarted(t *testing.T) {
 			t.Fatal("timed out waiting for interrupted terminal")
 		}
 	}
+}
+
+func TestStoppingATurnDoesNotWaitForCodexToReadItsStart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	reading, pidFile := filepath.Join(dir, "reading"), filepath.Join(dir, "pid")
+	adapter := newFakeCodexAdapter(t, "stalled_input", "XOCODE_FAKE_GATE="+reading, "XOCODE_FAKE_PID_FILE="+pidFile)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	startCtx, stop := context.WithCancel(ctx)
+	started := make(chan error, 1)
+	go func() {
+		started <- sess.StartTurn(startCtx, makeCodexTurnInput(threadID, pt, strings.Repeat("x", 4<<20), policy, ""))
+	}()
+	codex := awaitStalledFake(t, reading, pidFile)
+	stop()
+	select {
+	case err := <-started:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StartTurn returned %v, want it cancelled", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = codex.Kill()
+		t.Fatal("StartTurn ignored its cancellation while Codex was not reading its input")
+	}
+}
+
+func awaitStalledFake(t *testing.T, gate, pidFile string) *os.Process {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake Codex never started reading its input")
+		}
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read fake Codex pid: %v", err)
+	}
+	pid, err := strconv.Atoi(string(data))
+	if err != nil {
+		t.Fatalf("parse fake Codex pid: %v", err)
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatalf("find fake Codex: %v", err)
+	}
+	return proc
 }
 
 func assertOwnProcessGroup(t *testing.T, pidFile string) {

@@ -1313,3 +1313,51 @@ func TestACPTransportCloseUnblocksBlockedWriter(t *testing.T) {
 		t.Fatal("blocked write did not unblock after Close")
 	}
 }
+
+func TestACPTransportDeadlinesApplyWhileTheAgentStopsReading(t *testing.T) {
+	t.Parallel()
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+	outR, outW := io.Pipe()
+	defer func() { _ = outR.Close() }()
+
+	writing := make(chan struct{})
+	tr := NewTransport(inR, &signalingPipeWriter{w: outW, started: writing})
+	defer func() { _ = tr.Close() }()
+
+	promptCtx, cancelPrompt := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancelPrompt()
+	promptDone := make(chan error, 1)
+	go func() {
+		promptDone <- tr.Call(promptCtx, MethodSessionPrompt, map[string]string{"sessionId": "s1"}, nil)
+	}()
+	select {
+	case <-writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt never reached the agent's input")
+	}
+
+	cancelCtx, cancelCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelCancel()
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- tr.Notify(cancelCtx, MethodSessionCancel, map[string]string{"sessionId": "s1"}) }()
+
+	for _, op := range []struct {
+		name string
+		ctx  context.Context
+		done <-chan error
+	}{
+		{"session/cancel queued behind the prompt", cancelCtx, cancelDone},
+		{"session/prompt the agent never read", promptCtx, promptDone},
+	} {
+		<-op.ctx.Done()
+		select {
+		case err := <-op.done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s returned %v, want its deadline", op.name, err)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s was still blocked a second after its deadline", op.name)
+		}
+	}
+}

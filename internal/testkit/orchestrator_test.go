@@ -1690,6 +1690,59 @@ func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) 
 	}
 }
 
+func TestScenario3_StoppingATurnTheProviderNeverAcceptedSettlesItAsInterrupted(t *testing.T) {
+	t.Parallel()
+	stalled := stalledStartAdapter{Adapter: mock.New(mock.WithInstanceID("stalled-start")), reached: make(chan struct{}, 1)}
+	h := NewScenarioHarness(t, WithAdapters(stalled), WithDisableCheckpoints(true))
+	tid := h.CreateThread("Stalled start", onInstance(stalled.Adapter)).Thread.ID
+	sent := h.Send(tid, "never accepted")
+	select {
+	case <-stalled.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn never reached the provider")
+	}
+
+	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid},
+		Reason:      "stop",
+	}); err != nil {
+		t.Fatalf("StopThread: %v", err)
+	}
+	if run := h.WaitForRun(tid, *sent.RunID); run.Status != domain.RunStatusInterrupted {
+		t.Fatalf("stopped run = %s, want interrupted", run.Status)
+	}
+}
+
+type stalledStartAdapter struct {
+	*mock.Adapter
+	reached chan struct{}
+}
+
+func (a stalledStartAdapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	session, err := a.Adapter.OpenSession(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return stalledStartSession{SessionHandle: session, reached: a.reached}, nil
+}
+
+type stalledStartSession struct {
+	provider.SessionHandle
+	reached chan struct{}
+}
+
+func (s stalledStartSession) StartTurn(ctx context.Context, _ provider.StartTurnInput) error {
+	s.reached <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s stalledStartSession) Close(ctx context.Context) error {
+	err := s.SessionHandle.Close(ctx)
+	time.Sleep(500 * time.Millisecond)
+	return err
+}
+
 func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

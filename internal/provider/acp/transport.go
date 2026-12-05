@@ -72,13 +72,9 @@ type ProcessSpec struct {
 }
 
 type Transport struct {
-	in  io.ReadCloser
-	out io.WriteCloser
-
-	writeMu      sync.Mutex
-	outClosed    atomic.Bool
-	outCloseOnce sync.Once
-	nextID       atomic.Int64
+	in     io.ReadCloser
+	out    *provider.FrameWriter
+	nextID atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResult
@@ -119,7 +115,7 @@ func NewTransport(in io.ReadCloser, out io.WriteCloser) *Transport {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Transport{
 		in:       in,
-		out:      out,
+		out:      provider.NewFrameWriter(out, nil),
 		pending:  make(map[string]chan rpcResult),
 		readDone: make(chan struct{}),
 		ctx:      ctx,
@@ -221,15 +217,6 @@ func (t *Transport) waitProcess() {
 	})
 }
 
-func (t *Transport) closeOut() {
-	t.outClosed.Store(true)
-	t.outCloseOnce.Do(func() {
-		if t.out != nil {
-			_ = t.out.Close()
-		}
-	})
-}
-
 func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) {
 	if params == nil {
 		return nil, nil
@@ -263,7 +250,7 @@ func (t *Transport) Call(ctx context.Context, method string, params any, out any
 	t.pending[idKey] = resCh
 	t.pendingMu.Unlock()
 
-	if err := t.writeMessage(RPCMessage{
+	if err := t.writeMessage(ctx, RPCMessage{
 		JSONRPC: JSONRPCVersion,
 		ID:      idRaw,
 		Method:  method,
@@ -307,28 +294,26 @@ func (t *Transport) Notify(ctx context.Context, method string, params any) error
 	if err != nil {
 		return err
 	}
-	return t.writeMessage(RPCMessage{JSONRPC: JSONRPCVersion, Method: method, Params: paramsRaw})
+	return t.writeMessage(ctx, RPCMessage{JSONRPC: JSONRPCVersion, Method: method, Params: paramsRaw})
 }
 
-func (t *Transport) writeMessage(msg RPCMessage) error {
+func (t *Transport) writeMessage(ctx context.Context, msg RPCMessage) error {
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("marshal json-rpc message: %w", err)
 	}
-	payload = append(payload, '\n')
-
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	if t.outClosed.Load() {
-		return provider.ErrSessionStopped
-	}
 	if err := t.TerminationError(); err != nil {
 		return err
 	}
-	if _, err := t.out.Write(payload); err != nil {
-		return fmt.Errorf("write json-rpc message: %w", err)
+	writeErr := t.out.Write(ctx, append(payload, '\n'))
+	switch {
+	case writeErr == nil:
+		return nil
+	case errors.Is(writeErr, provider.ErrWriterClosed):
+		return provider.ErrSessionStopped
+	default:
+		return fmt.Errorf("write json-rpc message: %w", writeErr)
 	}
-	return nil
 }
 
 func (t *Transport) writeResponse(id json.RawMessage, result any, rpcErr *RPCError) error {
@@ -346,7 +331,7 @@ func (t *Transport) writeResponse(id json.RawMessage, result any, rpcErr *RPCErr
 			msg.Result = b
 		}
 	}
-	return t.writeMessage(msg)
+	return t.writeMessage(context.Background(), msg)
 }
 
 func (t *Transport) removePending(key string) {
@@ -377,7 +362,7 @@ func (t *Transport) readLoop() {
 			if !errors.Is(err, io.EOF) {
 				t.terminate(err)
 				if t.cmd != nil {
-					t.closeOut()
+					t.out.Close()
 					go t.waitProcess()
 					if !provider.WaitClosed(t.waitDone, 200*time.Millisecond) {
 						provider.TerminateProcessGroup(t.cmd, t.waitDone)
@@ -388,7 +373,7 @@ func (t *Transport) readLoop() {
 			if t.cmd != nil {
 				go t.waitProcess()
 				if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
-					t.closeOut()
+					t.out.Close()
 					if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
 						provider.TerminateProcessGroup(t.cmd, t.waitDone)
 					}
@@ -529,7 +514,7 @@ func (t *Transport) terminate(err error) {
 func (t *Transport) Close() error {
 	t.closed.Store(true)
 	t.cancel()
-	t.closeOut()
+	t.out.Close()
 
 	if t.cmd != nil && t.cmd.Process != nil {
 		if !t.started.Load() {
