@@ -1394,7 +1394,7 @@ name: owner-dies
 steps:
   - id: slow
     type: shell
-    cmd: "echo started > started; sleep 1; echo leaked > leaked"
+    cmd: "echo $$ > pid.tmp && mv pid.tmp pid && sleep 60"
 `), "owner-dies.yaml")
 		if err != nil {
 			t.Fatal(err)
@@ -1413,25 +1413,37 @@ steps:
 		_ = owner.Process.Kill()
 		_ = owner.Wait()
 	})
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
-			break
+	poll := func(waitingFor string, done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for !done() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", waitingFor)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the shell step did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
+	pid := 0
+	poll("the shell step to start", func() bool {
+		data, _ := os.ReadFile(filepath.Join(dir, "pid"))
+		parsed, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		pid = parsed
+		return err == nil
+	})
+	t.Cleanup(func() {
+		if step, err := os.FindProcess(pid); err == nil {
+			_ = step.Kill()
+		}
+	})
 	if err := owner.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_ = owner.Wait()
 
-	time.Sleep(1500 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(dir, "leaked")); err == nil {
-		t.Fatal("the shell step kept running after the process running it was killed")
-	}
+	poll("the shell step to stop after the process running it was killed", func() bool {
+		status, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		return err != nil || strings.HasPrefix(strings.TrimSpace(string(status)), "Z")
+	})
 }
 
 func TestCancelSerializesWithResumeAndDBEnforcesConcurrencyAndRunningStatus(t *testing.T) {

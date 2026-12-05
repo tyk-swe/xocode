@@ -1089,9 +1089,13 @@ steps:
 	}
 
 	adapter := mock.New(mock.WithInstanceID("mock"))
-	adapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}})
-	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Unrelated answer"}})
-	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Workflow answer"}})
+	adapter.EnqueueScript(
+		mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}},
+		mock.TurnScript{TextDeltas: []string{"Unrelated answer"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Task findings"}},
+		mock.TurnScript{TextDeltas: []string{"Unrelated task follow-up"}},
+		mock.TurnScript{TextDeltas: []string{"Workflow answer"}},
+	)
 	a := openRelayApp(t, ctx, t.TempDir(), adapter)
 	project, _, err := a.EnsureProject(ctx, repoDir)
 	if err != nil {
@@ -1107,17 +1111,47 @@ steps:
 		t.Fatalf("read paused run: %+v %v", detail.Steps, err)
 	}
 	stepThread := *detail.Steps[0].ThreadID
-	if _, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: stepThread, Type: domain.CmdMessageDispatch},
-		Text:         "something else",
-		DispatchMode: domain.DispatchMode{Type: domain.DispatchStartImmediately},
-		CreatedBy:    domain.ActorUser,
-	}); err != nil {
-		t.Fatalf("send unrelated prompt: %v", err)
+	send := func(text string, mode domain.DispatchModeType) {
+		t.Helper()
+		if _, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: stepThread, Type: domain.CmdMessageDispatch},
+			Text:         text,
+			DispatchMode: domain.DispatchMode{Type: mode},
+			CreatedBy:    domain.ActorUser,
+		}); err != nil {
+			t.Fatalf("send %q: %v", text, err)
+		}
 	}
-	if err := a.Engine().WaitThreadSettled(ctx, stepThread); err != nil {
-		t.Fatalf("wait for unrelated prompt: %v", err)
+	until := func(waitingFor string, ready func(domain.ThreadProjection) bool) {
+		t.Helper()
+		for {
+			proj, _, err := a.Engine().GetThreadProjection(ctx, stepThread)
+			if err != nil {
+				t.Fatalf("read step thread: %v", err)
+			}
+			if ready(proj) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s: %+v", waitingFor, proj.Runs)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
+	send("something else", domain.DispatchStartImmediately)
+	until("the unrelated prompt to start", func(proj domain.ThreadProjection) bool {
+		return slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	if _, err := a.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{ParentThreadID: stepThread, Task: "Look around"}); err != nil {
+		t.Fatalf("delegate from the unrelated prompt: %v", err)
+	}
+	send("finish", domain.DispatchSteerActive)
+	until("the unrelated task to report back", func(proj domain.ThreadProjection) bool {
+		return len(proj.Runs) == 3 && proj.Runs[2].Status == domain.RunStatusCompleted
+	})
 
 	resumed, err := a.Workflows().Resume(ctx, paused.ID)
 	if err != nil || resumed.Status != domain.WorkflowRunCompleted {

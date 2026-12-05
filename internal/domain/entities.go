@@ -735,6 +735,11 @@ func (r Run) IsContinuation() bool {
 	return r.ContinuesSessionID != nil
 }
 
+func (r Run) Started() bool {
+	return r.Status != RunStatusQueued && r.Status != RunStatusRolledBack &&
+		(r.Status != RunStatusCancelled || r.StartedAt != nil)
+}
+
 func (s Subagent) IsRunningTask() bool {
 	return s.Origin == SubagentOriginAppOwned && s.IsRunning()
 }

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -320,25 +321,36 @@ func TestBuildThreadShellCountsSubagents(t *testing.T) {
 	}
 }
 
-func TestTaskResultRunsAreOnlyReportsFromThisThreadsSubagents(t *testing.T) {
-	child, stranger := NewThreadID(), NewThreadID()
-	message := func(sender *ThreadID) ConversationMessage {
-		return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorAgent, SenderThreadID: sender}
+func TestFollowUpRunsAreOnlyThoseLinkedToTheAttempt(t *testing.T) {
+	session := ProviderSessionID("session")
+	proj := ThreadProjection{}
+	add := func(status RunStatus, message ConversationMessage, continues *ProviderSessionID) Run {
+		run := Run{
+			ID: NewRunID(), Ordinal: len(proj.Runs) + 1, UserMessageID: message.ID, Status: status, ContinuesSessionID: continues,
+		}
+		proj.Messages = append(proj.Messages, message)
+		proj.Runs = append(proj.Runs, run)
+		return run
 	}
-	sentMsg, childMsg, strangerMsg := message(nil), message(&child), message(&stranger)
-	run := func(ordinal int, msg ConversationMessage) Run {
-		return Run{ID: NewRunID(), Ordinal: ordinal, UserMessageID: msg.ID, Status: RunStatusCompleted}
-	}
-	sent, report, unrelated := run(1, sentMsg), run(2, childMsg), run(3, strangerMsg)
-	proj := ThreadProjection{
-		Subagents: []Subagent{{ID: NewNodeID(), Origin: SubagentOriginAppOwned, ChildThreadID: &child}},
-		Messages:  []ConversationMessage{sentMsg, childMsg, strangerMsg},
-		Runs:      []Run{sent, report, unrelated},
+	prompt := func() ConversationMessage { return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorUser} }
+	reportOfTaskFrom := func(spawner Run) ConversationMessage {
+		child := NewThreadID()
+		proj.Subagents = append(proj.Subagents, Subagent{ID: NewNodeID(), RunID: &spawner.ID, ChildThreadID: &child})
+		return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorAgent, SenderThreadID: &child}
 	}
 
-	results := proj.TaskResultRunsAfter(sent)
-	if len(results) != 1 || results[0].ID != report.ID {
-		t.Fatalf("only the subagent's report should follow the sent run, got %+v", results)
+	attempt := add(RunStatusFailed, prompt(), nil)
+	report := add(RunStatusCompleted, reportOfTaskFrom(attempt), nil)
+	continuation := add(RunStatusCompleted, prompt(), &session)
+	nestedReport := add(RunStatusCompleted, reportOfTaskFrom(report), nil)
+	unrelated := add(RunStatusCompleted, prompt(), nil)
+	add(RunStatusCompleted, reportOfTaskFrom(unrelated), nil)
+	add(RunStatusCompleted, prompt(), &session)
+
+	got := proj.FollowUpRuns(attempt)
+	want := []RunID{report.ID, continuation.ID, nestedReport.ID}
+	if !slices.EqualFunc(got, want, func(run Run, id RunID) bool { return run.ID == id }) {
+		t.Fatalf("follow-ups should be only the runs linked to the attempt, got %+v", got)
 	}
 }
 

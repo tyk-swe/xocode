@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"time"
@@ -165,9 +166,7 @@ func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 	var latest Run
 	found := false
 	for _, run := range p.Runs {
-		started := run.Status != RunStatusQueued && run.Status != RunStatusRolledBack &&
-			(run.Status != RunStatusCancelled || run.StartedAt != nil)
-		if started && (!found || run.Ordinal > latest.Ordinal) {
+		if run.Started() && (!found || run.Ordinal > latest.Ordinal) {
 			latest, found = run, true
 		}
 	}
@@ -184,15 +183,50 @@ func (p ThreadProjection) QueuedPrompts() []Run {
 
 func (p ThreadProjection) reportsTaskResult(run Run) bool {
 	return run.IsContinuation() || slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
-		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil &&
-			p.isSubagentThread(*message.SenderThreadID)
+		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
 	})
 }
 
-func (p ThreadProjection) isSubagentThread(threadID ThreadID) bool {
-	return slices.ContainsFunc(p.Subagents, func(sub Subagent) bool {
-		return sub.ChildThreadID != nil && *sub.ChildThreadID == threadID
+func (p ThreadProjection) FollowUpRuns(attempt Run) []Run {
+	later := slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool { return run.Ordinal <= attempt.Ordinal })
+	slices.SortFunc(later, func(a, b Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+	return p.linkedRuns(later, []RunID{attempt.ID}, false)
+}
+
+func (p ThreadProjection) linkedRuns(runs []Run, chain []RunID, interleaved bool) []Run {
+	if len(runs) == 0 {
+		return nil
+	}
+	run, rest := runs[0], runs[1:]
+	if !p.followsUp(run, chain, interleaved) {
+		return p.linkedRuns(rest, chain, interleaved || run.Started())
+	}
+	return slices.Concat([]Run{run}, p.linkedRuns(rest, slices.Concat(chain, []RunID{run.ID}), interleaved))
+}
+
+func (p ThreadProjection) followsUp(run Run, chain []RunID, interleaved bool) bool {
+	if run.IsContinuation() {
+		return !interleaved
+	}
+	spawner, ok := p.taskSpawnerOfReport(run)
+	return ok && slices.Contains(chain, spawner)
+}
+
+func (p ThreadProjection) taskSpawnerOfReport(run Run) (RunID, bool) {
+	report := slices.IndexFunc(p.Messages, func(message ConversationMessage) bool {
+		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
 	})
+	if report < 0 {
+		return "", false
+	}
+	sender := *p.Messages[report].SenderThreadID
+	task := slices.IndexFunc(p.Subagents, func(sub Subagent) bool {
+		return sub.RunID != nil && sub.ChildThreadID != nil && *sub.ChildThreadID == sender
+	})
+	if task < 0 {
+		return "", false
+	}
+	return *p.Subagents[task].RunID, true
 }
 
 func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
