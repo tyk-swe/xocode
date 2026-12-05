@@ -46,7 +46,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 		Name:        "xo_thread_search",
 		Description: "Search active threads by title, branch, PR, project, then message text. Skips subagent threads.",
 		Annotations: readOnlyAnnotations(),
-	}, true, b.handleThreadSearch)
+	}, !b.scope.IsSubagent, b.handleThreadSearch)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_submit_output",

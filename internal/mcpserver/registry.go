@@ -251,11 +251,24 @@ func (b *toolkitBuilder) projection(ctx context.Context, threadID domain.ThreadI
 }
 
 func (b *toolkitBuilder) targetThreadID(requested string) (domain.ThreadID, error) {
+	if b.scope.IsSubagent {
+		return b.ownThreadID(requested, "delegated child tasks")
+	}
 	if requested != "" {
 		return domain.ThreadID(requested), nil
 	}
 	if b.scope.ThreadID == "" {
 		return "", fail(ErrCodeThreadCredentialRequired, "threadId is required outside a thread")
+	}
+	return b.scope.ThreadID, nil
+}
+
+func (b *toolkitBuilder) ownThreadID(requested, actor string) (domain.ThreadID, error) {
+	if err := requireThreadScope(b.scope, actor); err != nil {
+		return "", err
+	}
+	if requested != "" && domain.ThreadID(requested) != b.scope.ThreadID {
+		return "", failf(ErrCodeCapabilityDenied, "%s can only act on the calling thread", actor)
 	}
 	return b.scope.ThreadID, nil
 }

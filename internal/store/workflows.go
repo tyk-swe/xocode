@@ -218,22 +218,6 @@ func (s *WorkflowStore) AnswerAsk(
 	)
 }
 
-func (s *WorkflowStore) GetRunByIdempotencyKey(
-	ctx context.Context,
-	projectID domain.ProjectID,
-	workflowName, key string,
-) (domain.WorkflowRun, bool, error) {
-	if key == "" {
-		return domain.WorkflowRun{}, false, nil
-	}
-	return queryOne(
-		ctx, s.exec, "workflow store get by idempotency key",
-		scanJSON(decodeWorkflowRun),
-		"SELECT payload_json FROM workflow_runs WHERE project_id = ? AND workflow_name = ? AND idempotency_key = ? LIMIT 1",
-		string(projectID), workflowName, key,
-	)
-}
-
 type WorkflowKVEntry struct {
 	Key   string `json:"key"`
 	Value any    `json:"value"`
@@ -283,25 +267,4 @@ func (s *WorkflowStore) SetKV(ctx context.Context, key string, value any) error 
 func (s *WorkflowStore) DeleteKV(ctx context.Context, key string) (bool, error) {
 	return execAffectedOne(ctx, s.exec, fmt.Sprintf("workflow store delete kv (%s)", key),
 		"DELETE FROM workflow_kv WHERE key = ?", key)
-}
-
-func (s *WorkflowStore) RecordSignal(ctx context.Context, signalID string, runID domain.WorkflowRunID, waitName string, value any) (bool, error) {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return false, fmt.Errorf("workflow store marshal signal: %w", err)
-	}
-	res, err := s.exec.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO workflow_signals (signal_id, workflow_run_id, wait_name, payload_json, created_at)
-		VALUES (?, ?, ?, ?, ?)`,
-		signalID, string(runID), waitName, string(raw), formatTime(time.Now().UTC()),
-	)
-	if err != nil {
-		return false, fmt.Errorf("workflow store record signal (%s): %w", signalID, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n == 1, nil
 }

@@ -57,7 +57,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 		Name:        "xo_thread_launch",
 		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema.",
 		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleThreadLaunch)
+	}, !b.scope.IsSubagent, b.handleThreadLaunch)
 }
 
 type projectListInput struct {
