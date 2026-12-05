@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/proc"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const (
@@ -52,6 +55,10 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 	}
 	cwd, err := w.resolveThreadCwd(ctx, proj)
 	if err != nil {
+		return err
+	}
+	shared, err := w.worktreeUsedByAnotherOpenThread(ctx, eff.ThreadID, proj.Thread.WorktreePath)
+	if err != nil || shared {
 		return err
 	}
 
@@ -107,4 +114,22 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 		}
 	}
 	return nil
+}
+
+func (w *EffectWorker) worktreeUsedByAnotherOpenThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
+	target, err := checkpoint.CanonicalizePath(worktreePath)
+	if err != nil {
+		return false, err
+	}
+	shells, err := w.engine.store.Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(shells, func(shell domain.ThreadShell) bool {
+		if shell.ID == threadID || shell.Settled || shell.ArchivedAt != nil || strings.TrimSpace(shell.WorktreePath) == "" {
+			return false
+		}
+		canonical, err := checkpoint.CanonicalizePath(shell.WorktreePath)
+		return err == nil && canonical == target
+	}), nil
 }

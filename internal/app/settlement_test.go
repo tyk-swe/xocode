@@ -172,3 +172,62 @@ func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T)
 		t.Fatalf("a settle script ran in the shared project folder: %v", err)
 	}
 }
+
+func TestSettleScriptsWaitForTheLastOpenThreadInASharedWorktree(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	home, workspace := t.TempDir(), t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.email=t@x", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", workspace}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, workspace)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
+	if err := a.Engine().UpdateProject(ctx, project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	create := func(input orchestrator.CreateThreadInput) domain.ThreadID {
+		input.ProjectID = project.ID
+		input.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-1"}
+		created, err := a.Engine().CreateThread(ctx, input)
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		return created.Thread.ID
+	}
+	owner := create(orchestrator.CreateThreadInput{CreateWorktree: true})
+	ownerProj, _, err := a.Store().Projections().Get(ctx, owner)
+	if err != nil {
+		t.Fatalf("get owner: %v", err)
+	}
+	worktree := ownerProj.Thread.WorktreePath
+	sharer := create(orchestrator.CreateThreadInput{WorktreePath: worktree})
+	settle := func(thread domain.ThreadID, value bool) {
+		if _, err := a.Engine().SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: thread, Settled: value}); err != nil {
+			t.Fatalf("SetThreadSettled(%s, %v): %v", thread, value, err)
+		}
+		if err := a.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+	}
+	marker := filepath.Join(worktree, "settle-script-ran")
+
+	settle(owner, true)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle scripts ran while another open thread still used the worktree: %v", err)
+	}
+	settle(owner, false)
+	settle(sharer, true)
+	settle(owner, true)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("settle scripts did not run once the last thread in the worktree settled: %v", err)
+	}
+}
