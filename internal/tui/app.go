@@ -471,6 +471,11 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
 		return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 	}
+	for _, shell := range msg.snapshot.Threads {
+		if previous, known := m.findThread(shell.ID); known && shell.UpdatedAt.After(previous.UpdatedAt) {
+			m.upsertThread(shell, true)
+		}
+	}
 	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
 	var cmds []tea.Cmd
 	if m.activeThreadID != "" {

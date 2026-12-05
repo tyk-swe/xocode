@@ -2878,6 +2878,15 @@ func TestThreadsDialogReordersActiveThreads(t *testing.T) {
 	if strings.Contains(strings.Split(screen(m), "\n")[line("Write release notes")], "●") {
 		t.Fatalf("expected a reordered thread not to be marked unread:\n%s", screen(m))
 	}
+
+	finished := *fb.threads["thr_2"]
+	finished.UpdatedAt = time.Now()
+	fb.threads["thr_2"] = &finished
+	m = drainMsg(t, m, m.loadSnapshotCmd()())
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_2", Projection: &finished}})
+	if !strings.Contains(strings.Split(screen(m), "\n")[line("Fix SQLite WAL lock")], "●") {
+		t.Fatalf("expected a thread whose new activity arrived in a snapshot first to be marked unread:\n%s", screen(m))
+	}
 }
 
 func TestThreadsDialogManagesThreads(t *testing.T) {
