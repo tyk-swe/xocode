@@ -248,11 +248,7 @@ func (b *TUIBackend) SetInteractionMode(ctx context.Context, threadID domain.Thr
 }
 
 func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput) error {
-	modeType := cmp.Or(input.DispatchMode, domain.DispatchStartImmediately)
-	deliveryIntent := "auto"
-	if modeType == domain.DispatchSteerActive {
-		deliveryIntent = "steer"
-	}
+	delivery := domain.DeliveryFor(cmp.Or(input.DispatchMode, domain.DispatchStartImmediately))
 	commandID := domain.NewCommandID()
 	_, err := Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 		return b.app.engine.SendMessage(ctx, domain.MessageDispatchCommand{
@@ -260,9 +256,9 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 			MessageID:      domain.NewMessageID(),
 			Text:           input.Text,
 			Attachments:    attachments,
-			DispatchMode:   domain.DispatchMode{Type: modeType},
-			DeliveryIntent: deliveryIntent,
-			ExplicitQueue:  modeType == domain.DispatchQueueAfterActive,
+			DispatchMode:   delivery.DispatchMode,
+			DeliveryIntent: delivery.DeliveryIntent,
+			ExplicitQueue:  delivery.ExplicitQueue,
 			CreatedBy:      domain.ActorUser,
 			CreationSource: domain.CreationSourceTUI,
 		})

@@ -361,13 +361,12 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				}
 
 				modeType := domain.DispatchStartImmediately
-				deliveryIntent := "auto"
 				if steerFlag {
 					modeType = domain.DispatchSteerActive
-					deliveryIntent = "steer"
 				} else if queueFlag {
 					modeType = domain.DispatchQueueAfterActive
 				}
+				delivery := domain.DeliveryFor(modeType)
 
 				base := newBaseCommand(threadID, domain.CmdMessageDispatch)
 				res, err := app.Attaching(ctx, a, base.CommandID, attachFlags, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
@@ -377,9 +376,9 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 						Text:           text,
 						Attachments:    attachments,
 						ModelSelection: modelSelOverride,
-						DispatchMode:   domain.DispatchMode{Type: modeType},
-						DeliveryIntent: deliveryIntent,
-						ExplicitQueue:  queueFlag,
+						DispatchMode:   delivery.DispatchMode,
+						DeliveryIntent: delivery.DeliveryIntent,
+						ExplicitQueue:  delivery.ExplicitQueue,
 						CreatedBy:      domain.ActorUser,
 						CreationSource: domain.CreationSourceCLI,
 					})

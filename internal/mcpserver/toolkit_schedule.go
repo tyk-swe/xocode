@@ -16,25 +16,25 @@ func (b *toolkitBuilder) registerScheduleTools() {
 		Name:        "schedule_task",
 		Description: "Create or update scheduled work that runs while xocode is running, from prompt and schedule ({type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}).",
 		Annotations: writeAnnotations(true),
-	}, true, b.handleScheduleTask)
+	}, !b.scope.IsSubagent, b.handleScheduleTask)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "list_scheduled_tasks",
 		Description: "List scheduled tasks. Omit projectId for this thread's project.",
 		Annotations: readOnlyAnnotations(),
-	}, true, b.handleListScheduledTasks)
+	}, !b.scope.IsSubagent, b.handleListScheduledTasks)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "delete_scheduled_task",
 		Description: "Delete one scheduled task by scheduledTaskId. It stops at once. Needs a caller with at least the task's permissions.",
 		Annotations: writeAnnotations(true),
-	}, true, b.handleDeleteScheduledTask)
+	}, !b.scope.IsSubagent, b.handleDeleteScheduledTask)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "run_scheduled_task_now",
 		Description: "Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.",
 		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleRunScheduledTaskNow)
+	}, !b.scope.IsSubagent, b.handleRunScheduledTaskNow)
 }
 
 type scheduleTaskInput struct {

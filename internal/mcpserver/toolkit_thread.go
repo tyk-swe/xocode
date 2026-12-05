@@ -46,7 +46,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 		Name:        "xo_thread_search",
 		Description: "Search active threads by title, branch, PR, project, then message text. Skips subagent threads.",
 		Annotations: readOnlyAnnotations(),
-	}, true, b.handleThreadSearch)
+	}, !b.scope.IsSubagent, b.handleThreadSearch)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_submit_output",
@@ -383,6 +383,9 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 	}
 	switch input.Action {
 	case "fork":
+		if err := forbidSubagent(b.scope, "xo_thread_transfer fork"); err != nil {
+			return nil, err
+		}
 		sp := domain.ThreadForkSourcePoint{Type: "latest_stable"}
 		if input.SourcePoint != nil {
 			sp = *input.SourcePoint

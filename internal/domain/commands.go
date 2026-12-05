@@ -216,6 +216,31 @@ type MessageDispatchCommand struct {
 	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
 }
 
+type MessageDelivery struct {
+	DispatchMode   DispatchMode
+	DeliveryIntent string
+	ExplicitQueue  bool
+}
+
+func DeliveryFor(mode DispatchModeType) MessageDelivery {
+	return MessageDelivery{
+		DispatchMode:   DispatchMode{Type: mode},
+		DeliveryIntent: deliveryIntent(mode),
+		ExplicitQueue:  mode == DispatchQueueAfterActive,
+	}
+}
+
+func deliveryIntent(mode DispatchModeType) string {
+	switch mode {
+	case DispatchSteerActive:
+		return "steer"
+	case DispatchRestartActive:
+		return "restart"
+	default:
+		return "auto"
+	}
+}
+
 type RunInterruptCommand struct {
 	BaseCommand
 	RunID  RunID  `json:"runId"`
