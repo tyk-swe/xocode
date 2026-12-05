@@ -1697,6 +1697,92 @@ func TestStartTimeoutEndsTheSessionWhenCodexNeverConfirmsTheTurn(t *testing.T) {
 	}
 }
 
+func TestStartStoppedBeforeItIsSentKeepsTheSessionForTheNextPrompt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, err := newFakeCodexAdapter(t, "extra_items").OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(stopped, makeCodexTurnInput(threadID, pt, "stopped before sending", policy, "")); !errors.Is(err, context.Canceled) || !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("a start stopped before it reached Codex must be refused before the prompt, got %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "sent next", policy, "")); err != nil {
+		t.Fatalf("the next prompt must reach the same app-server, got %v", err)
+	}
+	for {
+		ev := nextCodexEvent(t, sess)
+		if ev.Type == provider.EventSessionExited {
+			t.Fatalf("a start Codex never received must not end the session, got %+v", ev)
+		}
+		if ev.Type != provider.EventTurnTerminal {
+			continue
+		}
+		if ev.TerminalStatus != domain.RunStatusCompleted {
+			t.Fatalf("the next prompt must run to completion, got %+v", ev)
+		}
+		return
+	}
+}
+
+func TestStartTimeoutFailsTheForkSharingTheSessionWithTheReason(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	threadID, forkID := domain.NewThreadID(), domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	adapter := newFakeCodexAdapter(t, "close_mid_turn")
+	adapter.cfg.InterruptTimeout = 50 * time.Millisecond
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	forked, err := sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: pt, TargetThreadID: forkID, RuntimePolicy: &policy})
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(forkID, forked, "keeps running", policy, "")); err != nil {
+		t.Fatalf("StartTurn on the fork: %v", err)
+	}
+	startCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := sess.StartTurn(startCtx, makeCodexTurnInput(threadID, pt, "never confirmed", policy, "")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartTurn should time out while Codex withholds its reply, got %v", err)
+	}
+
+	terminals := make(map[domain.ThreadID]provider.ProviderEvent)
+	exited := nextCodexEvent(t, sess)
+	for ; exited.Type != provider.EventSessionExited; exited = nextCodexEvent(t, sess) {
+		if exited.Type == provider.EventTurnTerminal {
+			terminals[exited.ThreadID] = exited
+		}
+	}
+	fork := terminals[forkID]
+	if fork.TerminalStatus != domain.RunStatusFailed || fork.Failure == nil || fork.Failure.Message == "" {
+		t.Fatalf("the fork's turn must fail with the reason its session ended, got %+v", fork)
+	}
+	if exited.Failure == nil || exited.Failure.Message != fork.Failure.Message {
+		t.Fatalf("the session exit must carry the same reason as the failed fork, got %+v", exited)
+	}
+	if got := terminals[threadID].TerminalStatus; got != domain.RunStatusInterrupted {
+		t.Fatalf("the timed-out turn must still settle as interrupted, got %s", got)
+	}
+}
+
 func assertOwnProcessGroup(t *testing.T, pidFile string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {

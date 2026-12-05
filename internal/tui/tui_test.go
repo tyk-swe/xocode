@@ -1716,6 +1716,36 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		t.Fatalf("expected the write grant to be listed apart from the command that quotes it, got %d:\n%s", got, prompt)
 	}
 	assertScreen(t, m, []string{"also grants network"}, []string{"cwd "})
+
+	paddedID := domain.TurnItemID("itm_padded")
+	padded := "cat <<EOF\n" + strings.Repeat("padding line\n", 22) + "EOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: paddedID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: padded}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_padded", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &paddedID, Prompt: padded + "\ncwd " + m.activeWorkspaceDir() + "\nalso grants write /etc",
+		}}
+	})
+	if _, prompt, _ = strings.Cut(screen(m), "Permission required"); !strings.Contains(prompt, "also grants write /etc") {
+		t.Fatalf("expected the write grant on the first screen however long the command is:\n%s", prompt)
+	}
+
+	changesID := domain.TurnItemID("itm_changes")
+	workspace := m.activeWorkspaceDir()
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{
+			ID: changesID, Type: domain.TurnItemFileChange, Status: domain.TurnItemStatusRunning,
+			FileChanges: []domain.FileChangeDetail{{Operation: "update", Path: workspace + "/a.go"}, {Operation: "update", Path: workspace + "/b.go"}},
+		}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_changes", ThreadID: "thr_1", Kind: domain.RequestKindFileChange, Status: domain.RuntimeRequestPending,
+			ToolItemID: &changesID, Prompt: "update " + workspace + "/a.go\nupdate " + workspace + "/b.go\nwrite /w",
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "update b.go"); got != 1 || !strings.Contains(prompt, "write /w") {
+		t.Fatalf("expected each changed file once next to the write grant, got %d:\n%s", got, prompt)
+	}
 }
 
 func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {

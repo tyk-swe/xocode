@@ -383,6 +383,7 @@ type Session struct {
 	pendingReqs       map[domain.RuntimeRequestID]*pendingRequest
 	rateLimitSnap     *RateLimitSnapshot
 	closed            bool
+	closeReason       error
 
 	coalescer    *provider.TextDeltaCoalescer
 	emitter      *provider.EventEmitter
@@ -601,7 +602,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	var res TurnStartResult
 	if err := s.client.Request(ctx, "turn/start", params, &res); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !errors.Is(err, errRequestNotSent) {
 			go s.abandonTurn(turn)
 			return wrapRPCError(err)
 		}
@@ -741,13 +742,15 @@ func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) erro
 	return s.requestInterrupt(ctx, nativeThreadID, nativeTurnID)
 }
 
+var errUnconfirmedTurn = errors.New("Codex did not confirm or stop a timed-out turn, so xocode closed its app-server")
+
 func (s *Session) abandonTurn(turn *activeTurnState) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.adapter.cfg.InterruptTimeout)
 	defer cancel()
 	if s.interruptTurn(ctx, turn) == nil || turn.settled.Load() {
 		return
 	}
-	_ = s.Close(context.Background())
+	s.close(errUnconfirmedTurn)
 }
 
 func (s *Session) requestInterrupt(ctx context.Context, nativeThreadID, nativeTurnID string) error {
@@ -1043,9 +1046,15 @@ func extractSnapshotMessages(pt domain.ProviderThread, info ThreadInfo) []domain
 }
 
 func (s *Session) Close(_ context.Context) error {
+	s.close(nil)
+	return nil
+}
+
+func (s *Session) close(reason error) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.closeReason = reason
 		s.providerSess.Status = domain.ProviderSessionStopped
 		s.providerSess.UpdatedAt = time.Now().UTC()
 		s.mu.Unlock()
@@ -1062,12 +1071,11 @@ func (s *Session) Close(_ context.Context) error {
 		}
 
 		s.settleMu.Lock()
-		s.settleAllOnExit(nil, true)
-		s.emitSessionExited(nil)
+		s.settleAllOnExit(reason, reason == nil)
+		s.emitSessionExited(reason)
 		s.settleMu.Unlock()
 		s.emitter.Close()
 	})
-	return nil
 }
 
 func (s *Session) registerHandlers(c *Client) {
@@ -2016,11 +2024,12 @@ func (s *Session) emitCancelledRequests(reqs []*pendingRequest, status domain.Ru
 
 func (s *Session) handleProcessExit(exitErr error) {
 	s.mu.Lock()
-	closed := s.closed
+	closed, closeReason := s.closed, s.closeReason
 	s.mu.Unlock()
+	reason := cmp.Or(exitErr, closeReason)
 	s.settleMu.Lock()
-	s.settleAllOnExit(exitErr, closed)
-	s.emitSessionExited(exitErr)
+	s.settleAllOnExit(reason, closed && closeReason == nil)
+	s.emitSessionExited(reason)
 	s.settleMu.Unlock()
 	if !closed {
 		s.emitter.Close()

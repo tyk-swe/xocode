@@ -233,9 +233,11 @@ func unshownText(root, subject, text string) string {
 }
 
 func shownLines(root, subject string, lines []string) int {
-	shown := strings.Split(strings.TrimSpace(unmarked(ui.RelativeText(root, subject))), "\n")
-	samePhrase := func(a, b string) bool { return phrase(a) == phrase(b) }
-	if len(shown) > len(lines) || !slices.EqualFunc(shown, lines[:len(shown)], samePhrase) {
+	shown := strings.Split(strings.TrimSpace(ui.RelativeText(root, subject)), "\n")
+	repeats := func(shownLine, line string) bool {
+		return phrase(line) == phrase(shownLine) || phrase(line) == phrase(unmarked(shownLine))
+	}
+	if len(shown) > len(lines) || !slices.EqualFunc(shown, lines[:len(shown)], repeats) {
 		return 0
 	}
 	return len(shown)
@@ -356,21 +358,24 @@ func (p Permission) details(width int) []string {
 }
 
 func (p Permission) renderDetails(width int) []string {
-	var notes []string
+	var prompt, reason []string
 	if p.promptText != "" {
-		notes = append(notes, wrapped(p.promptText, width, ui.Fg(p.palette.Text))...)
+		prompt = wrapped(p.promptText, width, ui.Fg(p.palette.Text))
 	}
 	if p.reasonText != "" {
-		notes = append(notes, wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))...)
+		reason = wrapped(p.reasonText, width, ui.Fg(p.palette.Muted))
 	}
 	if p.subject == "" {
-		return notes
+		return slices.Concat(prompt, reason)
 	}
-	body := p.renderBody(width)
-	if len(notes) == 0 {
-		return body
+	return slices.Concat(prompt, spacer(prompt), p.renderBody(width), spacer(reason), reason)
+}
+
+func spacer(rows []string) []string {
+	if len(rows) == 0 {
+		return nil
 	}
-	return slices.Concat(body, []string{""}, notes)
+	return []string{""}
 }
 
 func (p Permission) renderBody(width int) []string {

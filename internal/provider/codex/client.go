@@ -22,6 +22,8 @@ const (
 	closeGrace               = 1500 * time.Millisecond
 )
 
+var errRequestNotSent = errors.New("codex request not sent")
+
 type ServerRequestHandler func(ctx context.Context, id RPCID, params json.RawMessage) (any, error)
 
 type ServerNotificationHandler func(params json.RawMessage)
@@ -162,7 +164,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 		Params:  params,
 	}); err != nil {
 		cleanup()
-		return err
+		return fmt.Errorf("%w: %w", errRequestNotSent, err)
 	}
 
 	select {
