@@ -185,15 +185,18 @@ type runScheduledTaskNowInput struct {
 }
 
 func (b *toolkitBuilder) handleRunScheduledTaskNow(ctx context.Context, input runScheduledTaskNowInput) (any, error) {
-	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "run_scheduled_task_now"); err != nil {
+	caller, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "run_scheduled_task_now")
+	if err != nil {
 		return nil, err
 	}
 	if b.backend.Scheduler == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "scheduler is unavailable")
 	}
-	task, err := b.backend.Scheduler.RunNow(ctx, domain.ScheduledTaskID(input.TaskID))
+	task, err := b.backend.Scheduler.RunNow(ctx, domain.ScheduledTaskID(input.TaskID), func(task domain.ScheduledTask) error {
+		return assertModeCeiling(caller.Thread, task.RuntimeMode, task.InteractionMode)
+	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, mapOrchestratorError(err)
 	}
 	var link string
 	if task.ThreadID != nil {

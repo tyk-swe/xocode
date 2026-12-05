@@ -2,8 +2,10 @@ package forge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -384,29 +386,41 @@ func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, li
 	return res, nil
 }
 
+func runGit(ctx context.Context, cwd string, args ...string) error {
+	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", args...)
+	cmd.Dir = cwd
+	proc.KillGroupOnCancel(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return errors.New(cmp.Or(strings.TrimSpace(stderr.String()), err.Error()))
+	}
+	return nil
+}
+
+func pushBranch(ctx context.Context, cwd, branch string) error {
+	ref := "refs/heads/" + branch
+	if err := runGit(ctx, cwd, "show-ref", "--verify", "--quiet", ref); err != nil {
+		return fmt.Errorf("head %q is not a local branch", branch)
+	}
+	if err := runGit(ctx, cwd, "push", "-u", "--", "origin", ref+":"+ref); err != nil {
+		return fmt.Errorf("git push -u origin %s: %w", branch, err)
+	}
+	return nil
+}
+
 func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
-	if head := strings.TrimSpace(in.Head); head != "" {
-		pushCtx, cancel := context.WithTimeout(ctx, ghTimeout)
-		cmd := exec.CommandContext(pushCtx, "git", "push", "-u", "origin", head)
-		if in.Cwd != "" {
-			cmd.Dir = in.Cwd
-		}
-		proc.KillGroupOnCancel(cmd)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		err := cmd.Run()
-		cancel()
-		if err != nil {
-			msg := strings.TrimSpace(stderr.String())
-			if msg == "" {
-				msg = err.Error()
-			}
-			return PullRequestIdentity{}, false, fmt.Errorf("git push -u origin %s: %s", head, msg)
+	head := strings.TrimSpace(in.Head)
+	if head != "" {
+		if err := pushBranch(ctx, in.Cwd, head); err != nil {
+			return PullRequestIdentity{}, false, err
 		}
 	}
 	args := []string{"pr", "create", "--title", in.Title, "--body", in.Body}
-	if in.Head != "" {
-		args = append(args, "--head", in.Head)
+	if head != "" {
+		args = append(args, "--head", head)
 	}
 	if in.Base != "" {
 		args = append(args, "--base", in.Base)

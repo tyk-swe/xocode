@@ -84,31 +84,31 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 		Annotations: openWorldAnnotations(true, false),
 	}, hasForge, b.handlePRList)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "pull_request_create",
 		Description: "Push this thread's branch, or head, then open its PR and link it.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handlePRCreate)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "pull_request_update",
 		Description: "Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handlePRUpdate)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "pull_request_respond",
 		Description: "Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handlePRRespond)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "pull_request_review",
 		Description: "Submit a review: approve, request_changes, or comment. Approving checks expectedHeadSha.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handlePRReview)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "pull_request_merge",
 		Description: "Merge a PR. Refuses if the head moved from expectedHeadSha.",
 		Annotations: openWorldAnnotations(false, true),
@@ -120,7 +120,7 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 		Annotations: openWorldAnnotations(true, false),
 	}, hasForge, b.handleCILogs)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "ci_rerun",
 		Description: "Re-run a PR's failing checks, or one named check.",
 		Annotations: openWorldAnnotations(false, false),

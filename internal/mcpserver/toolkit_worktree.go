@@ -141,11 +141,16 @@ type worktreeHandoffInput struct {
 }
 
 func (b *toolkitBuilder) handleWorktreeHandoff(ctx context.Context, input worktreeHandoffInput) (any, error) {
-	if err := requireThreadScope(b.scope, "xo_worktree_handoff"); err != nil {
+	caller, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_worktree_handoff")
+	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(input.Branch) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "branch is required")
+	}
+	setupDenied := assertHostAccess(caller.Thread, "xo_worktree_handoff with runSetupScript")
+	if setupDenied != nil && input.RunSetupScript != nil && *input.RunSetupScript {
+		return nil, setupDenied
 	}
 	startOrigin := false
 	if input.StartFromOrigin != nil {
@@ -153,7 +158,7 @@ func (b *toolkitBuilder) handleWorktreeHandoff(ctx context.Context, input worktr
 	} else if b.backend.Config != nil {
 		startOrigin = b.backend.Config().NewWorktreesStartFromOrigin
 	}
-	runSetup := input.RunSetupScript == nil || *input.RunSetupScript
+	runSetup := setupDenied == nil && (input.RunSetupScript == nil || *input.RunSetupScript)
 	res, err := b.backend.Engine.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
 		ThreadID:           b.scope.ThreadID,
 		Branch:             input.Branch,

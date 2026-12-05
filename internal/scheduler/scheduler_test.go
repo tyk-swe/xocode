@@ -2,11 +2,15 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit"
 )
 
 func TestComputeNextRun(t *testing.T) {
@@ -64,5 +68,165 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	deleted, err := sched.DeleteTask(ctx, saved.ID)
 	if err != nil || !deleted {
 		t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
+	}
+}
+
+func dueTaskHarness(t *testing.T, task domain.ScheduledTask) (*testkit.ScenarioHarness, *Scheduler, domain.ScheduledTask, time.Time) {
+	t.Helper()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	sched := New(h.Store, h.Engine)
+	savedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return savedAt }
+	task.ProjectID = h.Project.ID
+	task.Enabled = true
+	saved, err := sched.SaveTask(t.Context(), task)
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	due := savedAt.Add(time.Hour)
+	sched.clock = func() time.Time { return due }
+	return h, sched, saved, due
+}
+
+func allowAny(domain.ScheduledTask) error { return nil }
+
+func liveThreads(t *testing.T, h *testkit.ScenarioHarness) []domain.ThreadID {
+	t.Helper()
+	ids, err := h.Store.Projections().ListLiveThreadIDs(t.Context())
+	if err != nil {
+		t.Fatalf("ListLiveThreadIDs: %v", err)
+	}
+	return ids
+}
+
+func TestAScheduledRunIsNotRepeatedWhenItsResultCannotBeSaved(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+		Prompt:   "Say hello once",
+		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+	})
+	if _, err := h.Store.DB().ExecContext(ctx, `CREATE TRIGGER reject_run_results BEFORE UPDATE ON scheduled_tasks
+		WHEN json_extract(NEW.payload_json, '$.lastRunStatus') <> 'running'
+		BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sched.RunNow(ctx, task.ID, allowAny); err == nil {
+		t.Error("RunNow reported success although the run result was never saved")
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, `DROP TRIGGER reject_run_results`); err != nil {
+		t.Fatal(err)
+	}
+	sched.tick(ctx)
+	if threads := liveThreads(t, h); len(threads) != 1 {
+		t.Fatalf("a one-time task started %d threads, want 1", len(threads))
+	}
+}
+
+func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
+	t.Parallel()
+	whileDispatching := func(t *testing.T, act func(*Scheduler, domain.ScheduledTask)) (*testkit.ScenarioHarness, domain.ScheduledTask) {
+		t.Helper()
+		h, sched, task, due := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:   "Check the build",
+			Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		var acted atomic.Bool
+		sched.clock = func() time.Time {
+			if len(liveThreads(t, h)) > 0 && acted.CompareAndSwap(false, true) {
+				act(sched, task)
+			}
+			return due
+		}
+		sched.tick(t.Context())
+		if !acted.Load() {
+			t.Fatal("the scheduler never dispatched the due task")
+		}
+		return h, task
+	}
+
+	t.Run("deleted", func(t *testing.T) {
+		t.Parallel()
+		h, task := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			if deleted, err := sched.DeleteTask(t.Context(), task.ID); err != nil || !deleted {
+				t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
+			}
+		})
+		if stored, found, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID); err != nil || found {
+			t.Fatalf("a task deleted during its run came back: %+v err=%v", stored, err)
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		h, task := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			current, _, err := sched.store.ScheduledTasks().Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current.Enabled = false
+			if _, err := sched.SaveTask(t.Context(), current); err != nil {
+				t.Fatalf("SaveTask: %v", err)
+			}
+		})
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Enabled || stored.NextRunAt != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
+			t.Fatalf("after disabling a running task: enabled=%v nextRunAt=%v lastRunStatus=%s", stored.Enabled, stored.NextRunAt, stored.LastRunStatus)
+		}
+	})
+
+	t.Run("run again", func(t *testing.T) {
+		t.Parallel()
+		var runNowErr error
+		h, _ := whileDispatching(t, func(sched *Scheduler, task domain.ScheduledTask) {
+			_, runNowErr = sched.RunNow(t.Context(), task.ID, allowAny)
+		})
+		if threads := liveThreads(t, h); len(threads) != 1 || !errors.Is(runNowErr, errTaskRunning) {
+			t.Fatalf("RunNow during a dispatch of the same task: threads=%d err=%v", len(threads), runNowErr)
+		}
+	})
+}
+
+func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks").Thread
+	sched := New(h.Store, h.Engine)
+	task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		BoundThreadID:   &thread.ID,
+		Prompt:          "Run the nightly checks",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  thread.ModelSelection,
+		RuntimeMode:     thread.RuntimeMode,
+		InteractionMode: thread.InteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	fullAccess := domain.RuntimeModeFullAccess
+	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: thread.ID, RuntimeMode: &fullAccess}); err != nil {
+		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	}
+	sched.clock = func() time.Time { return task.NextRunAt.Add(time.Second) }
+	sched.tick(ctx)
+
+	proj, _, err := h.Engine.GetThreadProjection(ctx, thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj.Runs) != 0 || stored.LastRunStatus != domain.ScheduledTaskStatusFailed || stored.LastRunError == "" {
+		t.Fatalf("a task scheduled as %s ran in a thread now at %s: runs=%d lastRunStatus=%s lastRunError=%q",
+			task.RuntimeMode, fullAccess, len(proj.Runs), stored.LastRunStatus, stored.LastRunError)
 	}
 }

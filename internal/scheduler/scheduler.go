@@ -3,6 +3,7 @@ package scheduler
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -17,23 +18,31 @@ import (
 
 const tickInterval = 5 * time.Second
 
+var (
+	errTaskNotFound = errors.New("scheduled task not found")
+	errTaskRunning  = errors.New("scheduled task is already running")
+	errTaskNotDue   = errors.New("scheduled task is not due")
+)
+
 type Scheduler struct {
 	store  *store.Store
 	engine *orchestrator.Engine
 	clock  func() time.Time
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wakeCh chan struct{}
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	running map[domain.ScheduledTaskID]bool
+	wakeCh  chan struct{}
+	wg      sync.WaitGroup
 }
 
 func New(st *store.Store, engine *orchestrator.Engine) *Scheduler {
 	return &Scheduler{
-		store:  st,
-		engine: engine,
-		clock:  func() time.Time { return time.Now().UTC() },
-		wakeCh: make(chan struct{}, 1),
+		store:   st,
+		engine:  engine,
+		clock:   func() time.Time { return time.Now().UTC() },
+		running: map[domain.ScheduledTaskID]bool{},
+		wakeCh:  make(chan struct{}, 1),
 	}
 }
 
@@ -91,7 +100,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		_, _ = s.executeTask(ctx, task)
+		_, _ = s.execute(ctx, task.ID, isDue)
 	}
 }
 
@@ -144,58 +153,93 @@ func (s *Scheduler) DeleteTask(ctx context.Context, id domain.ScheduledTaskID) (
 	return deleted, err
 }
 
-func (s *Scheduler) RunNow(ctx context.Context, id domain.ScheduledTaskID) (domain.ScheduledTask, error) {
-	task, ok, err := s.store.ScheduledTasks().Get(ctx, id)
+func (s *Scheduler) RunNow(ctx context.Context, id domain.ScheduledTaskID, authorize func(domain.ScheduledTask) error) (domain.ScheduledTask, error) {
+	return s.execute(ctx, id, func(task domain.ScheduledTask, _ time.Time) error { return authorize(task) })
+}
+
+func isDue(task domain.ScheduledTask, now time.Time) error {
+	if !task.Enabled || task.NextRunAt == nil || task.NextRunAt.After(now) {
+		return errTaskNotDue
+	}
+	return nil
+}
+
+func (s *Scheduler) execute(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error) (domain.ScheduledTask, error) {
+	if !s.markRunning(id) {
+		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", errTaskRunning, id)
+	}
+	defer s.clearRunning(id)
+	claimed, err := s.claim(ctx, id, admit)
 	if err != nil {
 		return domain.ScheduledTask{}, err
 	}
-	if !ok {
-		return domain.ScheduledTask{}, fmt.Errorf("scheduled task %s not found", id)
-	}
-	return s.executeTask(ctx, task)
+	threadID, runErr := s.dispatch(ctx, claimed)
+	settled, err := s.settle(ctx, claimed, threadID, runErr)
+	return settled, errors.Join(runErr, err)
 }
 
-func (s *Scheduler) executeTask(ctx context.Context, task domain.ScheduledTask) (domain.ScheduledTask, error) {
+func (s *Scheduler) markRunning(id domain.ScheduledTaskID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running[id] {
+		return false
+	}
+	s.running[id] = true
+	return true
+}
+
+func (s *Scheduler) clearRunning(id domain.ScheduledTaskID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.running, id)
+}
+
+func (s *Scheduler) claim(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error) (domain.ScheduledTask, error) {
 	now := s.clock()
-	task.LastRunAt = &now
-	task.LastRunStatus = domain.ScheduledTaskStatusRunning
-	task.LastRunError = ""
-	task.RunCount++
-	if task.Schedule.Type == domain.ScheduleTypeOnce {
-		task.Enabled = false
-		task.NextRunAt = nil
-	} else if task.Enabled {
-		next, err := ComputeNextRun(task.Schedule, now)
-		if err == nil {
-			task.NextRunAt = next
+	claimed, found, err := s.update(ctx, id, func(task domain.ScheduledTask) (domain.ScheduledTask, error) {
+		if err := admit(task, now); err != nil {
+			return domain.ScheduledTask{}, err
+		}
+		return startRun(task, now), nil
+	})
+	if err != nil {
+		return domain.ScheduledTask{}, err
+	}
+	if !found {
+		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
+	}
+	return claimed, nil
+}
+
+func startRun(task domain.ScheduledTask, now time.Time) domain.ScheduledTask {
+	started := task
+	started.LastRunAt = &now
+	started.LastRunStatus = domain.ScheduledTaskStatusRunning
+	started.LastRunError = ""
+	started.RunCount = task.RunCount + 1
+	started.UpdatedAt = now
+	switch {
+	case task.Schedule.Type == domain.ScheduleTypeOnce:
+		started.Enabled = false
+		started.NextRunAt = nil
+	case task.Enabled:
+		if next, err := ComputeNextRun(task.Schedule, now); err == nil {
+			started.NextRunAt = next
 		}
 	}
+	return started
+}
 
-	var runErr error
-	targetThreadID := task.BoundThreadID
-	if targetThreadID == nil && task.FreshSession && task.ThreadID != nil {
-		targetThreadID = task.ThreadID
+func dispatchTarget(task domain.ScheduledTask) *domain.ThreadID {
+	if task.BoundThreadID == nil && task.FreshSession {
+		return task.ThreadID
 	}
+	return task.BoundThreadID
+}
 
-	if targetThreadID != nil {
-		_, runErr = s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  *targetThreadID,
-				Type:      domain.CmdMessageDispatch,
-			},
-			MessageID:      domain.NewMessageID(),
-			Text:           task.Prompt,
-			DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-			FreshContext:   task.FreshSession,
-			CreatedBy:      domain.ActorSystem,
-			CreationSource: domain.CreationSourceSystem,
-		})
-		if runErr == nil {
-			id := *targetThreadID
-			task.ThreadID = &id
-		}
-	} else {
+func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*domain.ThreadID, error) {
+	target := dispatchTarget(task)
+	if target == nil {
 		proj, err := s.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID:       domain.NewCommandID(),
 			ProjectID:       task.ProjectID,
@@ -211,22 +255,90 @@ func (s *Scheduler) executeTask(ctx context.Context, task domain.ScheduledTask) 
 			},
 		})
 		if err != nil {
-			runErr = err
-		} else {
-			id := proj.Thread.ID
-			task.ThreadID = &id
+			return nil, err
 		}
+		return &proj.Thread.ID, nil
 	}
+	if err := s.assertWithinTaskModes(ctx, task, *target); err != nil {
+		return nil, err
+	}
+	if _, err := s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.NewCommandID(),
+			ThreadID:  *target,
+			Type:      domain.CmdMessageDispatch,
+		},
+		MessageID:      domain.NewMessageID(),
+		Text:           task.Prompt,
+		DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+		FreshContext:   task.FreshSession,
+		CreatedBy:      domain.ActorSystem,
+		CreationSource: domain.CreationSourceSystem,
+	}); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
 
-	if runErr != nil {
-		task.LastRunStatus = domain.ScheduledTaskStatusFailed
-		task.LastRunError = runErr.Error()
-	} else {
-		task.LastRunStatus = domain.ScheduledTaskStatusSucceeded
+func (s *Scheduler) assertWithinTaskModes(ctx context.Context, task domain.ScheduledTask, threadID domain.ThreadID) error {
+	proj, found, err := s.engine.GetThreadProjection(ctx, threadID)
+	if err != nil || !found {
+		return err
 	}
-	task.UpdatedAt = s.clock()
-	_ = s.store.ScheduledTasks().Upsert(ctx, task)
-	return task, runErr
+	thread := proj.Thread
+	if domain.TightensPermissions(thread.RuntimeMode, task.RuntimeMode, thread.InteractionMode, task.InteractionMode) {
+		return fmt.Errorf("thread %s now runs as %s in %s mode, above the %s in %s mode this task was scheduled with",
+			threadID, thread.RuntimeMode, thread.InteractionMode, task.RuntimeMode, task.InteractionMode)
+	}
+	return nil
+}
+
+func (s *Scheduler) settle(ctx context.Context, claimed domain.ScheduledTask, threadID *domain.ThreadID, runErr error) (domain.ScheduledTask, error) {
+	finishedAt := s.clock()
+	settled, found, err := s.update(ctx, claimed.ID, func(current domain.ScheduledTask) (domain.ScheduledTask, error) {
+		return finishRun(current, threadID, runErr, finishedAt), nil
+	})
+	if err != nil {
+		return finishRun(claimed, threadID, runErr, finishedAt), fmt.Errorf("save the result of scheduled task %s: %w", claimed.ID, err)
+	}
+	if !found {
+		return finishRun(claimed, threadID, runErr, finishedAt), nil
+	}
+	return settled, nil
+}
+
+func finishRun(task domain.ScheduledTask, threadID *domain.ThreadID, runErr error, at time.Time) domain.ScheduledTask {
+	finished := task
+	finished.UpdatedAt = at
+	if threadID != nil {
+		finished.ThreadID = threadID
+	}
+	if runErr != nil {
+		finished.LastRunStatus = domain.ScheduledTaskStatusFailed
+		finished.LastRunError = runErr.Error()
+		return finished
+	}
+	finished.LastRunStatus = domain.ScheduledTaskStatusSucceeded
+	finished.LastRunError = ""
+	return finished
+}
+
+func (s *Scheduler) update(ctx context.Context, id domain.ScheduledTaskID, change func(domain.ScheduledTask) (domain.ScheduledTask, error)) (domain.ScheduledTask, bool, error) {
+	var updated domain.ScheduledTask
+	found := false
+	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
+		current, ok, err := tx.ScheduledTasks().Get(ctx, id)
+		if err != nil || !ok {
+			return err
+		}
+		next, err := change(current)
+		if err != nil {
+			return err
+		}
+		updated, found = next, true
+		return tx.ScheduledTasks().Upsert(ctx, next)
+	})
+	return updated, found, err
 }
 
 func ComputeNextRun(sched domain.ScheduledTaskSchedule, now time.Time) (*time.Time, error) {

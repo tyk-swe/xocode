@@ -27,19 +27,19 @@ func (b *toolkitBuilder) registerIssueTools() {
 		Annotations: openWorldAnnotations(true, false),
 	}, hasForge, b.handleReadIssue)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "create_issue",
 		Description: "File an issue in a project's tracker.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handleCreateIssue)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "comment_on_issue",
 		Description: "Post a comment on an issue.",
 		Annotations: openWorldAnnotations(false, false),
 	}, hasForge, b.handleCommentOnIssue)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "set_issue_state",
 		Description: "Move an issue to one of its states (e.g. open or closed).",
 		Annotations: openWorldAnnotations(false, false),

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -47,7 +48,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectDelete)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "xo_project_clone",
 		Description: "Clone a git repository into a new or empty destinationPath.",
 		Annotations: openWorldAnnotations(false, true),
@@ -102,22 +103,34 @@ type projectCreateInput struct {
 	CreateWorkspaceRootIfMissing bool   `json:"createWorkspaceRootIfMissing,omitempty"`
 }
 
-func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+func (b *toolkitBuilder) projectWorkspaceRoot(ctx context.Context, input projectCreateInput) (string, error) {
 	root := strings.TrimSpace(input.WorkspaceRoot)
 	if root == "" {
 		base, err := os.MkdirTemp("", "xocode-project-*")
 		if err != nil {
-			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+			return "", fail(ErrCodeOrchestrationError, err.Error())
 		}
-		root = base
 		cmd := exec.CommandContext(ctx, "git", "init")
-		cmd.Dir = root
+		cmd.Dir = base
 		proc.KillGroupOnCancel(cmd)
 		_ = cmd.Run()
-	} else if input.CreateWorkspaceRootIfMissing {
+		return base, nil
+	}
+	if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_create with a workspaceRoot"); err != nil {
+		return "", err
+	}
+	if input.CreateWorkspaceRootIfMissing {
 		if err := os.MkdirAll(root, 0o755); err != nil {
-			return domain.Project{}, fail(ErrCodeOrchestrationError, err.Error())
+			return "", fail(ErrCodeOrchestrationError, err.Error())
 		}
+	}
+	return root, nil
+}
+
+func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+	root, err := b.projectWorkspaceRoot(ctx, input)
+	if err != nil {
+		return domain.Project{}, err
 	}
 	p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
 		Title:         cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
@@ -144,6 +157,11 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	}
 	if !ok {
 		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+	}
+	if input.Scripts != nil && !slices.Equal(*input.Scripts, p.Scripts) {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_update with new scripts"); err != nil {
+			return domain.Project{}, err
+		}
 	}
 	if input.Title != nil {
 		p.Title = strings.TrimSpace(*input.Title)
@@ -179,7 +197,7 @@ func (b *toolkitBuilder) handleProjectClone(ctx context.Context, input projectCl
 	if strings.TrimSpace(input.URL) == "" || strings.TrimSpace(input.DestinationPath) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "url and destinationPath are required")
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", input.URL, input.DestinationPath)
+	cmd := exec.CommandContext(ctx, "git", "clone", "--", input.URL, input.DestinationPath)
 	proc.KillGroupOnCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, failf(ErrCodeOrchestrationError, "git clone failed: %s", strings.TrimSpace(string(out)))

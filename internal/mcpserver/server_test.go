@@ -10,16 +10,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/testkit"
 )
 
@@ -31,26 +34,37 @@ func (b bearer) RoundTrip(request *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(signed)
 }
 
-func serveHarness(t *testing.T, runDir string) (*testkit.ScenarioHarness, *mcpserver.Server) {
+func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend)) (*testkit.ScenarioHarness, *mcpserver.Server) {
 	t.Helper()
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
-	if err := server.Serve(mcpserver.Backend{
+	backend := mcpserver.Backend{
 		Engine:    h.Engine,
 		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return []provider.ProbeResult{h.Mock.Probe(ctx)}
 		},
-	}); err != nil {
+	}
+	for _, fn := range configure {
+		fn(h, &backend)
+	}
+	if err := server.Serve(backend); err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
 	return h, server
 }
 
-func runningThread(t *testing.T, h *testkit.ScenarioHarness, title string) (domain.ThreadID, provider.ToolServer) {
+func withModes(runtime domain.RuntimeMode, interaction domain.InteractionMode) func(*orchestrator.CreateThreadInput) {
+	return func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = runtime
+		in.InteractionMode = interaction
+	}
+}
+
+func runningThread(t *testing.T, h *testkit.ScenarioHarness, title string, opts ...func(*orchestrator.CreateThreadInput)) (domain.ThreadID, provider.ToolServer) {
 	t.Helper()
-	thread := h.CreateThread(title).Thread.ID
+	thread := h.CreateThread(title, opts...).Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	h.Send(thread, "plan the work")
 	h.WaitFor(thread, "provider turn is running", func(p domain.ThreadProjection) bool {
@@ -580,5 +594,214 @@ func TestDeferredExposureSendToUserAndCallOnce(t *testing.T) {
 	onceOut, err := mcpserver.CallOnce(context.Background(), tools, "xo_worktree_status", "{}")
 	if err != nil || !strings.Contains(onceOut, "projectWorkspaceRoot") {
 		t.Fatalf("CallOnce: out=%q err=%v", onceOut, err)
+	}
+}
+
+var examplePR = forge.PullRequestIdentity{Host: "github.com", Repository: "example/app", Number: 7, URL: "https://github.com/example/app/pull/7"}
+
+type recordingForge struct {
+	forge.Client
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *recordingForge) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+func (f *recordingForge) recorded() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func (f *recordingForge) Available(context.Context, string) bool { return true }
+
+func (f *recordingForge) CreatePR(context.Context, forge.CreatePRInput) (forge.PullRequestIdentity, bool, error) {
+	f.record("CreatePR")
+	return examplePR, true, nil
+}
+
+func (f *recordingForge) UpdatePR(context.Context, forge.UpdatePRInput) (forge.PullRequestIdentity, error) {
+	f.record("UpdatePR")
+	return examplePR, nil
+}
+
+func (f *recordingForge) RespondPR(context.Context, string, forge.PullRequestIdentity, string, string, *bool) (bool, *bool, error) {
+	f.record("RespondPR")
+	return true, nil, nil
+}
+
+func (f *recordingForge) ReviewPR(context.Context, forge.ReviewPRInput) (forge.PullRequestIdentity, error) {
+	f.record("ReviewPR")
+	return examplePR, nil
+}
+
+func (f *recordingForge) MergePR(context.Context, forge.MergePRInput) (forge.PullRequestIdentity, *domain.PullRequestState, error) {
+	f.record("MergePR")
+	return examplePR, nil, nil
+}
+
+func (f *recordingForge) CIRerun(context.Context, string, forge.PullRequestIdentity, string) ([]forge.RerunCheckEntry, error) {
+	f.record("CIRerun")
+	return nil, nil
+}
+
+func (f *recordingForge) CreateIssue(context.Context, string, string, string, []string, []string) (forge.IssueItem, error) {
+	f.record("CreateIssue")
+	return forge.IssueItem{}, nil
+}
+
+func (f *recordingForge) CommentIssue(context.Context, string, string, string) (forge.IssueItem, error) {
+	f.record("CommentIssue")
+	return forge.IssueItem{}, nil
+}
+
+func (f *recordingForge) SetIssueState(context.Context, string, string, string) (forge.IssueItem, error) {
+	f.record("SetIssueState")
+	return forge.IssueItem{}, nil
+}
+
+func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
+	t.Parallel()
+	hosted := &recordingForge{}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = hosted })
+	outside := t.TempDir()
+	clone, folder := filepath.Join(outside, "clone"), filepath.Join(outside, "project")
+	headSHA := strings.Repeat("a", 40)
+	tools := map[string]map[string]any{
+		"pull_request_create":  {"title": "Fix the build", "body": "Fixes the build"},
+		"pull_request_update":  {"url": examplePR.URL, "title": "Fix the build"},
+		"pull_request_respond": {"url": examplePR.URL, "body": "Done"},
+		"pull_request_review":  {"url": examplePR.URL, "verdict": "approve", "expectedHeadSha": headSHA},
+		"pull_request_merge":   {"url": examplePR.URL, "expectedHeadSha": headSHA},
+		"ci_rerun":             {"url": examplePR.URL},
+		"create_issue":         {"title": "The build is broken"},
+		"comment_on_issue":     {"key": "7", "body": "Still broken"},
+		"set_issue_state":      {"key": "7", "state": "closed"},
+		"xo_project_clone":     {"url": h.RepoDir, "destinationPath": clone},
+		"xo_project_create":    {"title": "Elsewhere", "workspaceRoot": folder, "createWorkspaceRootIfMissing": true},
+		"xo_project_update": {"projectId": string(h.Project.ID), "scripts": []domain.ProjectScript{
+			{Name: "setup", Command: "make setup", Setup: true},
+		}},
+	}
+
+	for name, modes := range map[string]func(*orchestrator.CreateThreadInput){
+		"supervised": withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault),
+		"auto":       withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault),
+		"planning":   withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan),
+	} {
+		_, granted := runningThread(t, h, name, modes)
+		session := agent(t, overHTTP(granted))
+		for tool, arguments := range tools {
+			if text, failed := call(t, session, tool, arguments); !failed {
+				t.Errorf("a %s agent ran %s: %s", name, tool, text)
+			}
+		}
+	}
+	project, _, err := h.Store.Projects().Get(context.Background(), h.Project.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cloneErr := os.Stat(clone)
+	_, folderErr := os.Stat(folder)
+	if calls := hosted.recorded(); len(calls) > 0 || len(project.Scripts) > 0 || !os.IsNotExist(cloneErr) || !os.IsNotExist(folderErr) {
+		t.Fatalf("restricted agents acted on the host: forge calls %v, project scripts %v, clone %v, project folder %v",
+			calls, project.Scripts, cloneErr, folderErr)
+	}
+
+	_, granted := runningThread(t, h, "full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+	for tool, arguments := range tools {
+		if text, failed := call(t, session, tool, arguments); failed {
+			t.Errorf("a full-access agent could not run %s: %s", tool, text)
+		}
+	}
+}
+
+func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	marker := filepath.Join(t.TempDir(), "setup-ran")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "setup", Command: "touch '" + marker + "'", Setup: true}}
+	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	handoff := func(title, branch string, modes func(*orchestrator.CreateThreadInput)) (string, bool, error) {
+		t.Helper()
+		_, granted := runningThread(t, h, title, modes)
+		text, failed := call(t, agent(t, overHTTP(granted)), "xo_worktree_handoff", map[string]any{"branch": branch})
+		_, markerErr := os.Stat(marker)
+		return text, failed, markerErr
+	}
+
+	if text, failed, markerErr := handoff("Planning", "planning-handoff", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan)); !failed || !os.IsNotExist(markerErr) {
+		t.Fatalf("a planning agent handed its thread off: failed=%v setup marker=%v: %s", failed, markerErr, text)
+	}
+	if text, failed, markerErr := handoff("Supervised", "supervised-handoff", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)); failed || !os.IsNotExist(markerErr) {
+		t.Fatalf("a supervised agent's handoff: failed=%v setup marker=%v: %s", failed, markerErr, text)
+	}
+	if text, failed, markerErr := handoff("Full access", "full-access-handoff", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)); failed || markerErr != nil {
+		t.Fatalf("a full-access agent's handoff: failed=%v setup marker=%v: %s", failed, markerErr, text)
+	}
+}
+
+func TestRunScheduledTaskNowStaysWithinTheCallersPermissions(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Scheduler = scheduler.New(h.Store, h.Engine)
+	})
+	ctx := context.Background()
+	nextRun := time.Now().Add(time.Hour).UTC()
+	task := domain.ScheduledTask{
+		ID:              domain.NewScheduledTaskID(),
+		ProjectID:       h.Project.ID,
+		Prompt:          "Deploy the release",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 3_600_000},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		NextRunAt:       &nextRun,
+	}
+	if err := h.Store.ScheduledTasks().Upsert(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	threads := func() int {
+		ids, err := h.Store.Projections().ListLiveThreadIDs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ids)
+	}
+	runNow := func(title string, modes func(*orchestrator.CreateThreadInput)) (int, bool, string) {
+		_, granted := runningThread(t, h, title, modes)
+		session := agent(t, overHTTP(granted))
+		before := threads()
+		text, failed := call(t, session, "run_scheduled_task_now", map[string]any{"taskId": string(task.ID)})
+		return threads() - before, failed, text
+	}
+
+	if started, failed, text := runNow("Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)); !failed || started != 0 {
+		t.Fatalf("a supervised agent ran a full-access task: failed=%v new threads=%d: %s", failed, started, text)
+	}
+	if started, failed, text := runNow("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)); failed || started != 1 {
+		t.Fatalf("a full-access agent could not run its task: failed=%v new threads=%d: %s", failed, started, text)
+	}
+}
+
+func TestProjectCloneReadsItsInputsAsARepositoryAndAPath(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	_, granted := runningThread(t, h, "Cloner", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	marker := filepath.Join(t.TempDir(), "transport-ran")
+	text, failed := call(t, agent(t, overHTTP(granted)), "xo_project_clone", map[string]any{
+		"url":             "--config=protocol.ext.allow=always",
+		"destinationPath": "ext::sh -c touch% " + marker,
+	})
+	if _, err := os.Stat(marker); !failed || !os.IsNotExist(err) {
+		t.Fatalf("git read the clone inputs as options and ran a command: failed=%v marker=%v: %s", failed, err, text)
 	}
 }

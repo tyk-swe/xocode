@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"context"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -66,4 +68,29 @@ func requireFullOrDefaultCaller(ctx context.Context, backend Backend, scope Invo
 		return domain.ThreadProjection{}, failf(ErrCodeCapabilityDenied, "%s requires a default-mode caller thread", op)
 	}
 	return proj, nil
+}
+
+func assertHostAccess(caller domain.AppThread, op string) error {
+	if caller.RuntimeMode == domain.RuntimeModeFullAccess && caller.InteractionMode != domain.InteractionModePlan {
+		return nil
+	}
+	return failf(ErrCodeRuntimeModeEscalation, "%s acts as the user outside the sandbox without an approval prompt, so it needs a full-access thread outside plan mode. Ask the user for full access, or use your own tools so the user can approve it", op)
+}
+
+func requireHostAccessCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) error {
+	caller, err := requireFullOrDefaultCaller(ctx, backend, scope, op)
+	if err != nil {
+		return err
+	}
+	return assertHostAccess(caller.Thread, op)
+}
+
+func addHostTool[In, Out any](b *toolkitBuilder, tool *mcp.Tool, enabled bool, fn func(context.Context, In) (Out, error)) {
+	addTypedTool(b, tool, enabled, func(ctx context.Context, input In) (Out, error) {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, tool.Name); err != nil {
+			var zero Out
+			return zero, err
+		}
+		return fn(ctx, input)
+	})
 }
