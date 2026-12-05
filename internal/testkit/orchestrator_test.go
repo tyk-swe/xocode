@@ -1537,6 +1537,31 @@ func TestScenario9_DeletePurgesRefsAfterTheWorktreeWasRemovedByHand(t *testing.T
 	}
 }
 
+func TestScenario9_DeleteKeepsABorrowedCheckout(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	info, err := checkpoint.CreateWorktree(ctx, h.RepoDir, "main", "feat/mine", filepath.Join(h.TempDir, "wt-mine"))
+	if err != nil {
+		t.Fatalf("create the user's worktree: %v", err)
+	}
+	unsaved := filepath.Join(info.Path, "local-note.txt")
+	if err := os.WriteFile(unsaved, []byte("not committed\n"), 0o644); err != nil {
+		t.Fatalf("write uncommitted file: %v", err)
+	}
+
+	thread := h.CreateThread("Borrowed checkout", func(in *orchestrator.CreateThreadInput) {
+		in.WorktreePath = info.Path
+		in.Branch = info.Branch
+	})
+	deleteThreadAndSettle(t, h, thread.Thread.ID)
+
+	if _, err := os.Stat(unsaved); err != nil {
+		t.Fatalf("deleting the thread removed the pre-existing checkout it only borrowed: %v", err)
+	}
+}
+
 func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
