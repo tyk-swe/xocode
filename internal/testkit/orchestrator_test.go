@@ -4198,6 +4198,37 @@ func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T)
 	}
 }
 
+func TestScenario7_AWakeDuringAContinuationsCheckpointGetsItsOwnRun(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	threadID := h.CreateThread("Back to back reports").Thread.ID
+	_, session := completedRun(t, h, threadID, "start background work")
+
+	restore := loseEffects(t, h, domain.EffectCheckpointCapture)
+	continueAfterBackground(t, h, threadID, session)
+	proj := h.WaitFor(threadID, "the first continuation waits for its checkpoint", func(p domain.ThreadProjection) bool {
+		runs := continuations(p)
+		return len(runs) == 1 && runs[0].Status == domain.RunStatusWaiting
+	})
+	first := continuations(proj)[0].ID
+	continueAfterBackground(t, h, threadID, session)
+	restore()
+	if _, err := h.Engine.Dispatch(context.Background(), domain.CheckpointCaptureCompleteCommand{
+		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdCheckpointCaptureComplete},
+		Checkpoint: domain.Checkpoint{
+			ID: domain.NewCheckpointID(), ThreadID: threadID, RunID: &first,
+			Status: domain.CheckpointStatusReady, CapturedAt: time.Now().UTC(),
+		},
+	}); err != nil {
+		t.Fatalf("finish the checkpoint: %v", err)
+	}
+
+	h.WaitFor(threadID, "the second report runs in its own continuation", func(p domain.ThreadProjection) bool {
+		runs := continuations(p)
+		return len(runs) == 2 && runs[1].Status == domain.RunStatusCompleted
+	})
+}
+
 func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
 	t.Parallel()
 	t.Run("a held queue stays held", func(t *testing.T) {

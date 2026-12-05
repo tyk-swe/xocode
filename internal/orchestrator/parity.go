@@ -522,7 +522,7 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 			return err
 		}
 		if prompt == "" {
-			return nil
+			return e.promoteQueue(change)
 		}
 		qm := queuedMessage{
 			message: domain.ConversationMessage{
