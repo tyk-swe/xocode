@@ -347,7 +347,7 @@ enabled = true
 MY_AGENT_LOG = "warn"
 ```
 
-When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model and permissions as the failed run. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
+When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model, permissions and output schema as the failed run. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
 
 ## Example Durable Workflow YAML
 

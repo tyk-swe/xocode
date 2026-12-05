@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -358,12 +359,15 @@ func usageLimitedThread(t *testing.T, scripts ...mock.TurnScript) (*testkit.Scen
 	h.Mock.EnqueueScript(scripts...)
 	sent := h.Send(threadID, "work through the limit", func(cmd *domain.MessageDispatchCommand) {
 		cmd.PermissionCeiling = &usageLimitedCeiling
+		cmd.OutputSchema = usageLimitedSchema
 	})
 	if run := h.WaitForRun(threadID, *sent.RunID); run.Status != domain.RunStatusFailed {
 		t.Fatalf("initial run status = %s, want failed", run.Status)
 	}
 	return h, threadID
 }
+
+var usageLimitedSchema = map[string]any{"type": "object", "required": []any{"summary"}}
 
 var usageLimitedCeiling = domain.PermissionCeiling{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault}
 
@@ -404,6 +408,9 @@ func TestAUsageLimitedRunResumesAfterTheResetEvenAcrossARestart(t *testing.T) {
 	})
 	if ceiling := proj.Runs[1].PermissionCeiling; ceiling == nil || *ceiling != usageLimitedCeiling {
 		t.Fatalf("continuation permission ceiling = %+v, want the failed run's %+v", ceiling, usageLimitedCeiling)
+	}
+	if !reflect.DeepEqual(proj.Runs[1].OutputSchema, usageLimitedSchema) {
+		t.Fatalf("continuation output schema = %v, want the failed run's %v", proj.Runs[1].OutputSchema, usageLimitedSchema)
 	}
 	after.tick(t.Context())
 

@@ -48,6 +48,7 @@ func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
 			Text:              usageLimitContinuationPrompt,
 			ModelSelection:    &run.ModelSelection,
 			PermissionCeiling: run.PermissionCeiling,
+			OutputSchema:      run.OutputSchema,
 			DispatchMode:      domain.DispatchMode{Type: domain.DispatchStartImmediately},
 			CreatedBy:         domain.ActorAgent,
 			CreationSource:    domain.CreationSourceSystem,
