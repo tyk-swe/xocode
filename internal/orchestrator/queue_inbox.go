@@ -58,6 +58,13 @@ func (e *Engine) SetThreadPinned(ctx context.Context, input SetThreadPinnedInput
 	})
 }
 
+func (e *Engine) SetThreadOrder(ctx context.Context, cmd domain.ThreadOrderSetCommand) (domain.CommandReceipt, error) {
+	base := normalizedBase(cmd.BaseCommand, domain.CmdThreadOrderSet)
+	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadOrderSet(proj, domain.ThreadOrderSetCommand{BaseCommand: base, Order: cmd.Order}, now)
+	})
+}
+
 func (e *Engine) SetThreadSettled(ctx context.Context, input SetThreadSettledInput) (domain.CommandReceipt, error) {
 	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadSettleSet)
 	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {

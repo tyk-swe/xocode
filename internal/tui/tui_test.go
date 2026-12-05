@@ -956,6 +956,20 @@ func (f *fakeBackend) SetThreadPinned(_ context.Context, threadID domain.ThreadI
 	return *p, nil
 }
 
+func (f *fakeBackend) MoveThread(_ context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	shells := make([]domain.ThreadShell, 0, len(f.threads))
+	for _, p := range f.threads {
+		shells = append(shells, domain.BuildThreadShell(*p))
+	}
+	orders, err := domain.PlanThreadMove(shells, threadID, direction)
+	for _, order := range orders {
+		f.threads[order.ThreadID].Thread.ManualOrder = order.Order
+	}
+	return err
+}
+
 func (f *fakeBackend) SetThreadSettled(_ context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2820,6 +2834,58 @@ func TestDiscoveredModelsCanBeChosenFromTheCatalog(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" || fb.providerSwitches[0].Model != "codex-live-model" {
 		t.Fatalf("expected the discovered model applied through a provider switch, got switches=%+v sets=%+v", fb.providerSwitches, fb.modelSelections)
+	}
+}
+
+func TestThreadsDialogReordersActiveThreads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].UpdatedAt = time.Now().Add(-72 * time.Hour)
+	newest := *fb.threads["thr_2"]
+	newest.Thread.ID, newest.Thread.Title, newest.UpdatedAt = "thr_3", "Write release notes", time.Now()
+	fb.threads["thr_3"] = &newest
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	line := func(title string) int {
+		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(r string) bool { return strings.Contains(r, title+" xocode") })
+	}
+	assertOrder := func(want ...string) {
+		t.Helper()
+		lines := make([]int, len(want))
+		for i, title := range want {
+			lines[i] = line(title)
+		}
+		if lines[0] < 0 || !slices.IsSorted(lines) {
+			t.Fatalf("expected threads in order %q:\n%s", want, screen(m))
+		}
+	}
+
+	m = leader(t, m, 'l')
+	assertOrder("Write release notes", "Implement TUI", "Fix SQLite WAL lock")
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	assertOrder("Write release notes", "Fix SQLite WAL lock", "Implement TUI")
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
+	assertOrder("Implement TUI", "Write release notes", "Fix SQLite WAL lock")
+	m = typeText(t, m, "i")
+	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = leader(t, m, 'l')
+	assertOrder("Implement TUI", "Write release notes", "Fix SQLite WAL lock")
+
+	reordered := *fb.threads["thr_3"]
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_3", Projection: &reordered}})
+	if strings.Contains(strings.Split(screen(m), "\n")[line("Write release notes")], "●") {
+		t.Fatalf("expected a reordered thread not to be marked unread:\n%s", screen(m))
+	}
+
+	finished := *fb.threads["thr_2"]
+	finished.UpdatedAt = time.Now()
+	fb.threads["thr_2"] = &finished
+	m = drainMsg(t, m, m.loadSnapshotCmd()())
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_2", Projection: &finished}})
+	if !strings.Contains(strings.Split(screen(m), "\n")[line("Fix SQLite WAL lock")], "●") {
+		t.Fatalf("expected a thread whose new activity arrived in a snapshot first to be marked unread:\n%s", screen(m))
 	}
 }
 

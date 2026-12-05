@@ -277,6 +277,108 @@ steps:
 	}
 }
 
+func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	listed := func(a *app.App, filter store.ThreadListFilter) []domain.ThreadID {
+		t.Helper()
+		shells, err := a.Engine().ListThreadShells(ctx, filter)
+		if err != nil {
+			t.Fatalf("ListThreadShells: %v", err)
+		}
+		ids := make([]domain.ThreadID, 0, len(shells))
+		for _, shell := range domain.SortThreadShells(shells) {
+			ids = append(ids, shell.ID)
+		}
+		return ids
+	}
+	pin := func(a *app.App, id domain.ThreadID) {
+		t.Helper()
+		if _, err := a.SetThreadPinned(ctx, orchestrator.SetThreadPinnedInput{ThreadID: id, Pinned: true}); err != nil {
+			t.Fatalf("pin %s: %v", id, err)
+		}
+	}
+	move := func(a *app.App, id domain.ThreadID, direction domain.ThreadMoveDirection) {
+		t.Helper()
+		if err := a.MoveThread(ctx, id, direction); err != nil {
+			t.Fatalf("MoveThread %s: %v", id, err)
+		}
+	}
+	for i := range 5 {
+		created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          fmt.Sprintf("thread %d", i),
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		if i >= 3 {
+			pin(a, created.Thread.ID)
+		}
+	}
+	start := listed(a, store.ThreadListFilter{})
+
+	move(a, start[2], domain.ThreadMoveDown)
+	move(a, start[4], domain.ThreadMoveUp)
+	move(a, start[0], domain.ThreadMoveDown)
+	pin(a, start[2])
+	want := []domain.ThreadID{start[2], start[1], start[0], start[3], start[4]}
+	if got := listed(a, store.ThreadListFilter{}); !slices.Equal(got, want) {
+		t.Fatalf("order after moves got %v want %v", got, want)
+	}
+
+	if err := a.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close(context.Background()) }()
+	if got := listed(reopened, store.ThreadListFilter{}); !slices.Equal(got, want) {
+		t.Fatalf("order after reopening got %v want %v", got, want)
+	}
+
+	for _, id := range []domain.ThreadID{start[3], start[4]} {
+		if _, err := reopened.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: id, Settled: true}); err != nil {
+			t.Fatalf("settle %s: %v", id, err)
+		}
+	}
+	assertImmovable := func(state string) {
+		t.Helper()
+		before := listed(reopened, store.ThreadListFilter{IncludeArchived: true})
+		for _, direction := range []domain.ThreadMoveDirection{domain.ThreadMoveUp, domain.ThreadMoveDown} {
+			if err := reopened.MoveThread(ctx, start[3], direction); err == nil {
+				t.Fatalf("expected moving a %s thread to fail", state)
+			}
+		}
+		if after := listed(reopened, store.ThreadListFilter{IncludeArchived: true}); !slices.Equal(after, before) {
+			t.Fatalf("moving a %s thread changed the order from %v to %v", state, before, after)
+		}
+	}
+	assertImmovable("settled")
+	for _, id := range []domain.ThreadID{start[3], start[4]} {
+		if _, err := reopened.Engine().ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: id}}); err != nil {
+			t.Fatalf("archive %s: %v", id, err)
+		}
+	}
+	assertImmovable("archived")
+}
+
 func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -42,10 +42,11 @@ type Item[I any] struct {
 }
 
 type Action[I any] struct {
-	Key     string
-	Label   string
-	Confirm bool
-	Intent  func(selected string) I
+	Key        string
+	Label      string
+	Confirm    bool
+	Unfiltered bool
+	Intent     func(selected string) I
 }
 
 type Select[I any] struct {
@@ -340,6 +341,9 @@ func (s Select[I]) footerLines(width int) []string {
 }
 
 func (s Select[I]) perform(action Action[I]) (Select[I], Result[I]) {
+	if action.Unfiltered && s.input.Value() != "" {
+		return s, Result[I]{}
+	}
 	selected := s.selectedKey()
 	if action.Confirm {
 		wanted := confirmation{action: action.Key, item: selected}

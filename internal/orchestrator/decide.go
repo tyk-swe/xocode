@@ -398,6 +398,24 @@ func (CommandPolicy) DecideThreadPinSet(
 	return b.result(), nil
 }
 
+func (CommandPolicy) DecideThreadOrderSet(
+	proj domain.ThreadProjection,
+	cmd domain.ThreadOrderSetCommand,
+	now time.Time,
+) (CommandDecision, error) {
+	if err := queueableThread(proj); err != nil {
+		return CommandDecision{}, err
+	}
+	if proj.Thread.SettledAt != nil {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "settled threads cannot be reordered")
+	}
+	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	if err := b.emit("thread.order", domain.EventThreadOrderUpdated, ThreadOrderUpdatedPayload{Order: cmd.Order}, nil, nil); err != nil {
+		return CommandDecision{}, err
+	}
+	return b.result(), nil
+}
+
 func (CommandPolicy) DecideThreadSettleSet(
 	proj domain.ThreadProjection,
 	cmd domain.ThreadSettleSetCommand,

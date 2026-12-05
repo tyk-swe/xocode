@@ -89,6 +89,7 @@ const providerModelDiscoveryTimeout = 8 * time.Second
 
 type App struct {
 	cfgMu       sync.RWMutex
+	moveMu      sync.Mutex
 	cfg         config.Config
 	store       *store.Store
 	checkpoints *checkpoint.Store
@@ -546,6 +547,26 @@ func (a *App) RenameThread(ctx context.Context, input orchestrator.RenameThreadI
 func (a *App) SetThreadPinned(ctx context.Context, input orchestrator.SetThreadPinnedInput) (domain.ThreadProjection, error) {
 	_, err := a.engine.SetThreadPinned(ctx, input)
 	return a.loadAfter(ctx, input.ThreadID, err)
+}
+
+func (a *App) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
+	a.moveMu.Lock()
+	defer a.moveMu.Unlock()
+	shells, err := a.engine.ListThreadShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
+	if err != nil {
+		return err
+	}
+	orders, err := domain.PlanThreadMove(shells, threadID, direction)
+	if err != nil {
+		return err
+	}
+	for _, order := range orders {
+		command := domain.ThreadOrderSetCommand{BaseCommand: domain.BaseCommand{ThreadID: order.ThreadID}, Order: order.Order}
+		if _, err := a.engine.SetThreadOrder(ctx, command); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *App) SetThreadSettled(ctx context.Context, input orchestrator.SetThreadSettledInput) (domain.ThreadProjection, error) {

@@ -97,6 +97,7 @@ type AppThread struct {
 	CreatedAt              time.Time                 `json:"createdAt"`
 	UpdatedAt              time.Time                 `json:"updatedAt"`
 	PinnedAt               *time.Time                `json:"pinnedAt,omitempty"`
+	ManualOrder            int64                     `json:"manualOrder,omitempty"`
 	SettledAt              *time.Time                `json:"settledAt,omitempty"`
 	AutoSettleDisabledAt   *time.Time                `json:"autoSettleDisabledAt,omitempty"`
 	PendingSettle          bool                      `json:"pendingSettle,omitempty"`

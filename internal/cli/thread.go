@@ -562,7 +562,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 					}
 				}
 				now := time.Now()
-				return writeList(st, cmd, shells, "No threads found.",
+				return writeList(st, cmd, domain.SortThreadShells(shells), "No threads found.",
 					"ID\tPROJECT\tSTATUS\tBRANCH\tPROVIDER\tMODEL\tCHECKPOINTS\tUPDATED\tTITLE",
 					func(w io.Writer, s domain.ThreadShell) {
 						projName := cmp.Or(projectNames[s.ProjectID], string(s.ProjectID))

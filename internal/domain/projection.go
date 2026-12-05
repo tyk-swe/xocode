@@ -99,6 +99,7 @@ type ThreadShell struct {
 	HasUnseenFailure          bool                          `json:"hasUnseenFailure,omitempty"`
 	Pinned                    bool                          `json:"pinned,omitempty"`
 	PinnedAt                  *time.Time                    `json:"pinnedAt,omitempty"`
+	ManualOrder               int64                         `json:"manualOrder,omitempty"`
 	Settled                   bool                          `json:"settled,omitempty"`
 	SettledAt                 *time.Time                    `json:"settledAt,omitempty"`
 	AutoSettleDisabled        bool                          `json:"autoSettleDisabled,omitempty"`
@@ -284,6 +285,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		Status:                    ShellStatusIdle,
 		Pinned:                    p.Thread.PinnedAt != nil,
 		PinnedAt:                  p.Thread.PinnedAt,
+		ManualOrder:               p.Thread.ManualOrder,
 		Settled:                   p.Thread.SettledAt != nil,
 		SettledAt:                 p.Thread.SettledAt,
 		AutoSettleDisabled:        p.Thread.AutoSettleDisabledAt != nil,
