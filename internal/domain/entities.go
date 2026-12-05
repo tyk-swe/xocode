@@ -316,6 +316,18 @@ type Run struct {
 	CompletedAt                *time.Time         `json:"completedAt,omitempty"`
 }
 
+func (r Run) Hidden() bool {
+	return r.Status == RunStatusRolledBack || r.Status == RunStatusCancelled && r.StartedAt == nil
+}
+
+func HiddenRuns(runs []Run) func(*RunID) bool {
+	hidden := make(map[RunID]bool, len(runs))
+	for _, r := range runs {
+		hidden[r.ID] = r.Hidden()
+	}
+	return func(id *RunID) bool { return id != nil && hidden[*id] }
+}
+
 type RunAttemptReason string
 
 const (

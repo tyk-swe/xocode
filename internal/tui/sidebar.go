@@ -149,7 +149,7 @@ func (m Model) contextSection() sidebarSection {
 }
 
 func (m Model) todoSection(width int) sidebarSection {
-	steps := latestTodoSteps(m.activeProj.Plans)
+	steps := latestTodoSteps(*m.activeProj)
 	if !slices.ContainsFunc(steps, func(step domain.PlanStep) bool { return step.Status != "completed" }) {
 		return sidebarSection{}
 	}
@@ -173,9 +173,10 @@ func (m Model) todoSection(width int) sidebarSection {
 	return sidebarSection{title: "Todo", lines: lines}
 }
 
-func latestTodoSteps(plans []domain.PlanArtifact) []domain.PlanStep {
-	for _, plan := range slices.Backward(plans) {
-		if plan.Kind == domain.PlanKindTodoList {
+func latestTodoSteps(p domain.ThreadProjection) []domain.PlanStep {
+	hidden := domain.HiddenRuns(p.Runs)
+	for _, plan := range slices.Backward(p.Plans) {
+		if plan.Kind == domain.PlanKindTodoList && !hidden(plan.RunID) {
 			return plan.Steps
 		}
 	}
@@ -197,9 +198,12 @@ func (m Model) filesSection(width int) sidebarSection {
 
 func (m Model) subagentSection(width int) sidebarSection {
 	muted := ui.Fg(m.palette.Muted)
-	lines := make([]string, len(m.activeProj.Subagents))
-	for i, agent := range m.activeProj.Subagents {
-		lines[i] = alignLeftRight(muted.Render(oneLine(subagentName(agent))), subagentPill(m.palette, agent.Status), width)
+	hidden := domain.HiddenRuns(m.activeProj.Runs)
+	var lines []string
+	for _, agent := range m.activeProj.Subagents {
+		if !hidden(agent.RunID) {
+			lines = append(lines, alignLeftRight(muted.Render(oneLine(subagentName(agent))), subagentPill(m.palette, agent.Status), width))
+		}
 	}
 	return sidebarSection{title: "Subagents", lines: lines}
 }

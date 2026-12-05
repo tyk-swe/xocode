@@ -34,20 +34,12 @@ func Items(p domain.ThreadProjection) []domain.TurnItem {
 			mirrored[*item.MessageID] = true
 		}
 	}
-	hidden := hiddenRuns(p)
+	hidden := domain.HiddenRuns(p.Runs)
 	return slices.DeleteFunc(items, func(item domain.TurnItem) bool {
 		duplicate := item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil &&
 			mirrored[*item.MessageID] && item.ID == domain.AssistantMessageItemID(*item.MessageID)
 		return duplicate || hidden(item.RunID)
 	})
-}
-
-func hiddenRuns(p domain.ThreadProjection) func(*domain.RunID) bool {
-	hidden := make(map[domain.RunID]bool, len(p.Runs))
-	for _, run := range p.Runs {
-		hidden[run.ID] = run.Status == domain.RunStatusRolledBack || run.Status == domain.RunStatusCancelled && run.StartedAt == nil
-	}
-	return func(id *domain.RunID) bool { return id != nil && hidden[*id] }
 }
 
 func PlanMarkdown(markdown string, steps []domain.PlanStep, explanation string) string {
@@ -73,7 +65,7 @@ type builder struct {
 
 func Build(source Source) []Entry {
 	p := source.Projection
-	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool), hidden: hiddenRuns(p)}
+	b := builder{source: source, runs: make(map[domain.RunID]domain.Run, len(p.Runs)), claimed: make(map[string]bool), hidden: domain.HiddenRuns(p.Runs)}
 	for _, run := range p.Runs {
 		b.runs[run.ID] = run
 	}

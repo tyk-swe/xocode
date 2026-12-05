@@ -2035,6 +2035,33 @@ func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
 	}
 }
 
+func TestSidebarHidesTodosAndSubagentsOfRolledBackRuns(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	thread := fb.threads["thr_1"]
+	gone := domain.RunID("run_gone")
+	thread.Runs = append(thread.Runs, domain.Run{ID: gone, ThreadID: "thr_1", Ordinal: 99, Status: domain.RunStatusRolledBack})
+	thread.Plans = []domain.PlanArtifact{
+		{ID: "plan_kept", Kind: domain.PlanKindTodoList, Steps: []domain.PlanStep{{ID: "t1", Text: "Kept step", Status: "pending"}}},
+		{ID: "plan_gone", RunID: &gone, Kind: domain.PlanKindTodoList, Steps: []domain.PlanStep{{ID: "t2", Text: "Discarded step", Status: "pending"}}},
+	}
+	thread.Subagents = append(thread.Subagents, domain.Subagent{ID: "nod_gone", ThreadID: "thr_1", RunID: &gone, Title: "Discarded Agent", Status: domain.SubagentStatusRunning})
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+
+	sidebar := sidebarScreen(m)
+	for _, want := range []string{"[ ] Kept step", "Verifier Agent"} {
+		if !strings.Contains(sidebar, want) {
+			t.Errorf("expected %q in the sidebar:\n%s", want, sidebar)
+		}
+	}
+	for _, unwanted := range []string{"Discarded step", "Discarded Agent"} {
+		if strings.Contains(sidebar, unwanted) {
+			t.Errorf("expected %q from the rolled-back run to be hidden:\n%s", unwanted, sidebar)
+		}
+	}
+}
+
 func TestSidebarDerivesUsageFromTheModelWindowAndEveryProvider(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

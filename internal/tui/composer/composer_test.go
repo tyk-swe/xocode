@@ -296,22 +296,20 @@ func TestRetypingADeletedChipLabelDoesNotRestoreItsContent(t *testing.T) {
 	t.Parallel()
 	root := workspace(t)
 	notes := filepath.Join(workspace(t, "notes.txt"), "notes.txt")
-	deleted := func(content string) composer.Model {
-		return press(paste(rooted(newModel(), root), content), tea.KeyPressMsg{Code: tea.KeyBackspace})
-	}
+	chip := func(content string) composer.Model { return paste(rooted(newModel(), root), content) }
+	backspace, home, del := tea.KeyPressMsg{Code: tea.KeyBackspace}, tea.KeyPressMsg{Code: tea.KeyHome}, tea.KeyPressMsg{Code: tea.KeyDelete}
 	for name, tc := range map[string]struct {
-		model  composer.Model
-		label  string
-		retype func(composer.Model, string) composer.Model
+		model composer.Model
+		want  string
 	}{
-		"attachment pasted back": {deleted(notes), "[Attached notes.txt]", paste},
-		"attachment typed back":  {deleted(notes), "[Attached notes.txt]", typeText},
-		"text paste typed back":  {deleted("secret\nb\nc"), "[Pasted ~3 lines]", typeText},
+		"attachment pasted back":                    {paste(typeText(press(chip(notes), backspace), "see "), "[Attached notes.txt]"), "see [Attached notes.txt]"},
+		"attachment typed back":                     {typeText(press(chip(notes), backspace), "see [Attached notes.txt]"), "see [Attached notes.txt]"},
+		"text paste typed back":                     {typeText(press(chip("secret\nb\nc"), backspace), "see [Pasted ~3 lines]"), "see [Pasted ~3 lines]"},
+		"attachment deleted after typing its label": {press(press(typeText(chip(notes), " see [Attached notes.txt]"), home), del), " see [Attached notes.txt]"},
+		"text paste deleted after typing its label": {press(press(typeText(chip("secret\nb\nc"), " see [Pasted ~3 lines]"), home), del), " see [Pasted ~3 lines]"},
 	} {
-		m := tc.retype(typeText(tc.model, "The interface displayed "), tc.label)
-		want := "The interface displayed " + tc.label
-		if got := m.Draft(); got.Text() != want || len(got.Files()) != 0 {
-			t.Errorf("%s: expected literal text %q without files, got %q with files %v", name, want, got.Text(), got.Files())
+		if got := tc.model.Draft(); got.Value() != tc.want || got.Text() != tc.want || len(got.Files()) != 0 {
+			t.Errorf("%s: expected literal text %q without files, got %q sent as %q with files %v", name, tc.want, got.Value(), got.Text(), got.Files())
 		}
 	}
 }

@@ -611,19 +611,12 @@ func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
 	if proj == nil {
 		return
 	}
-	hiddenRuns := make(map[domain.RunID]struct{})
-	for _, r := range proj.Runs {
-		if r.Status == domain.RunStatusRolledBack || (r.Status == domain.RunStatusCancelled && r.StartedAt == nil) {
-			hiddenRuns[r.ID] = struct{}{}
-		}
-	}
+	hidden := domain.HiddenRuns(proj.Runs)
 
 	visible := make([]domain.ProjectedTurnItem, 0, len(proj.TurnItems))
 	for _, item := range proj.TurnItems {
-		if item.RunID != nil {
-			if _, hidden := hiddenRuns[*item.RunID]; hidden {
-				continue
-			}
+		if hidden(item.RunID) {
+			continue
 		}
 		visible = append(visible, domain.ProjectedTurnItem{
 			Position:       len(visible),

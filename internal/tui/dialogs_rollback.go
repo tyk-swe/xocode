@@ -245,9 +245,7 @@ func keptRuns(p *domain.ThreadProjection) []domain.Run {
 	if p == nil {
 		return nil
 	}
-	runs := slices.DeleteFunc(slices.Clone(p.Runs), func(r domain.Run) bool {
-		return r.Status == domain.RunStatusRolledBack || r.Status == domain.RunStatusCancelled && r.StartedAt == nil
-	})
+	runs := slices.DeleteFunc(slices.Clone(p.Runs), domain.Run.Hidden)
 	slices.SortFunc(runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 	return runs
 }
