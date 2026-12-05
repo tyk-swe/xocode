@@ -106,6 +106,7 @@ These commands also work from a second terminal, which hands them to the running
 - `thread approve` and `thread answer`
 - `thread stop`
 - `thread mode`
+- `thread move`
 - `thread send` with `--steer` or `--queue`, including the model flags
 - `thread queue resume`, `start`, `move` and `cancel` (`thread queue list` only reads)
 - `workflow cancel`
@@ -153,6 +154,7 @@ xocode thread send <thread-id> [message|-] [--model <id>]
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread rename <thread-id> <title>
+xocode thread move <thread-id> --project <id|path> [--directory <path>]
 xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]
 xocode thread archive <thread-id>
 xocode thread unarchive <thread-id>
@@ -173,6 +175,10 @@ xocode thread queue cancel <thread-id> <run-id>
 ```
 
 A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates.
+
+`thread move` changes the thread's project and working directory metadata. It does not move files, so `--directory` must name an existing directory. The thread must not have unfinished work, and archived threads and delegated-task threads cannot move. xocode checks that the thread is still in the project and directory the caller saw, detaches the live provider session, and starts the next turn in the destination. When the working directory changes it also clears the branch, and the thread can no longer roll back to checkpoints taken in the old checkout.
+
+Moving a thread to a project rooted at the folder it already works in, for example a worktree that later became a project of its own, keeps its branch because its working directory does not change.
 
 ### Checkpoints
 

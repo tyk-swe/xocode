@@ -10,6 +10,7 @@ const (
 	CmdThreadUnarchive          CommandType = "thread.unarchive"
 	CmdThreadDelete             CommandType = "thread.delete"
 	CmdThreadMetadataUpdate     CommandType = "thread.metadata.update"
+	CmdThreadWorkspaceMove      CommandType = "thread.workspace.move"
 	CmdThreadPinSet             CommandType = "thread.pin.set"
 	CmdThreadSettleSet          CommandType = "thread.settle.set"
 	CmdThreadPendingSettleSet   CommandType = "thread.pending-settle.set"
@@ -134,6 +135,14 @@ type ThreadMetadataUpdateCommand struct {
 	Title        *string `json:"title,omitempty"`
 	Branch       *string `json:"branch,omitempty"`
 	WorktreePath *string `json:"worktreePath,omitempty"`
+}
+
+type ThreadWorkspaceMoveCommand struct {
+	BaseCommand
+	ProjectID            ProjectID `json:"projectId"`
+	WorktreePath         string    `json:"worktreePath,omitempty"`
+	ExpectedProjectID    ProjectID `json:"expectedProjectId"`
+	ExpectedWorktreePath string    `json:"expectedWorktreePath,omitempty"`
 }
 
 type ThreadPinSetCommand struct {

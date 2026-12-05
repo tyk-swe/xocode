@@ -35,6 +35,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadListCmd(st),
 		newThreadShowCmd(st),
 		newThreadRenameCmd(st),
+		newThreadMoveCmd(st),
 		newThreadArchiveCmd(st),
 		newThreadUnarchiveCmd(st),
 		newThreadModeCmd(st),
@@ -842,6 +843,69 @@ func newThreadRenameCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func newThreadMoveCmd(st *rootState) *cobra.Command {
+	var (
+		projectFlag   string
+		directoryFlag string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "move <thread-id>",
+		Short: "Move a thread to another project and, optionally, another directory",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(projectFlag) == "" {
+				return fmt.Errorf("--project is required")
+			}
+			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
+				current, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				target, err := a.ResolveProject(ctx, projectFlag)
+				if err != nil {
+					return err
+				}
+				worktreePath := ""
+				if raw := strings.TrimSpace(directoryFlag); raw != "" {
+					abs, err := filepath.Abs(raw)
+					if err != nil {
+						return fmt.Errorf("resolve destination directory: %w", err)
+					}
+					worktreePath = abs
+				}
+				threadID := current.Thread.ID
+				receipt, err := a.Submit(ctx, domain.ThreadWorkspaceMoveCommand{
+					BaseCommand:          newBaseCommand(threadID, domain.CmdThreadWorkspaceMove),
+					ProjectID:            target.ID,
+					WorktreePath:         worktreePath,
+					ExpectedProjectID:    current.Thread.ProjectID,
+					ExpectedWorktreePath: current.Thread.WorktreePath,
+				})
+				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+					return err
+				}
+				updated, err := loadProjection(ctx, a, threadID)
+				if err != nil {
+					return err
+				}
+				destination := cmp.Or(updated.Thread.WorktreePath, target.WorkspaceRoot)
+				return st.writeResult(cmd, map[string]any{
+					"threadId":   threadID,
+					"project":    target,
+					"thread":     updated.Thread,
+					"projection": updated,
+					"receipt":    receipt,
+				}, "Moved thread %s to project %s (%s)\n", threadID, target.Title, destination)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&projectFlag, "project", "", "Destination project ID, workspace path, or title")
+	cmd.Flags().StringVar(&directoryFlag, "directory", "", "Existing directory for the thread (default: project root)")
+	return cmd
 }
 
 func newThreadArchiveCmd(st *rootState) *cobra.Command {

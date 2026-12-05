@@ -98,6 +98,7 @@ var relayedDecoders = map[domain.CommandType]func([]byte) (domain.Command, error
 	domain.CmdRunInterrupt:             decodeCommand[domain.RunInterruptCommand],
 	domain.CmdRuntimeRequestRespond:    decodeCommand[domain.RuntimeRequestRespondCommand],
 	domain.CmdThreadModelSelectionSet:  decodeCommand[domain.ThreadModelSelectionSetCommand],
+	domain.CmdThreadWorkspaceMove:      decodeCommand[domain.ThreadWorkspaceMoveCommand],
 	domain.CmdThreadRuntimeModeSet:     decodeCommand[domain.ThreadRuntimeModeSetCommand],
 	domain.CmdThreadInteractionModeSet: decodeCommand[domain.ThreadInteractionModeSetCommand],
 	domain.CmdProviderSwitch:           decodeCommand[domain.ProviderSwitchCommand],
