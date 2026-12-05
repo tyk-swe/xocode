@@ -1508,7 +1508,7 @@ func buildApprovalOptions(native []PermissionOption) ([]domain.ApprovalOption, m
 		optByID[o.OptionID] = o
 		dec := optionDecision(o)
 		hasDecline = hasDecline || o.Kind == PermissionRejectOnce || o.Kind == PermissionRejectAlways
-		if _, exists := decToOpt[dec]; !exists {
+		if current, exists := decToOpt[dec]; !exists || o.Kind == PermissionRejectOnce && optByID[current].Kind != PermissionRejectOnce {
 			decToOpt[dec] = o.OptionID
 		}
 		opts = append(opts, domain.ApprovalOption{

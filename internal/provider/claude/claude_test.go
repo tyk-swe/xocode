@@ -2054,7 +2054,7 @@ func TestApprovalGrantsStayWithinTheirScope(t *testing.T) {
 		{"once", domain.InteractionModeDefault, domain.ApprovalAccept,
 			[]string{"null"}, []string{"toolName", "setMode"}},
 		{"always", domain.InteractionModeDefault, domain.ApprovalAcceptAlways,
-			[]string{"projectSettings"}, nil},
+			[]string{"projectSettings"}, []string{"setMode"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

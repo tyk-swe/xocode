@@ -1108,7 +1108,7 @@ func runFakeACPAgent(scenario string) {
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "ask_permission_colliding_ids":
-					outcomes := make([]string, 0, 2)
+					outcomes := make([]string, 0, 3)
 					for i, options := range [][]map[string]any{
 						{
 							{"optionId": "decline", "name": "Allow", "kind": "allow_once"},
@@ -1117,6 +1117,10 @@ func runFakeACPAgent(scenario string) {
 						{
 							{"optionId": "ok_opt", "name": "Allow", "kind": "allow_once"},
 							{"optionId": "decline", "name": "Allow for project", "kind": "allow_for_project"},
+						},
+						{
+							{"optionId": "never_opt", "name": "Always reject", "kind": "reject_always"},
+							{"optionId": "reject_once_opt", "name": "Reject once", "kind": "reject_once"},
 						},
 					} {
 						reply := callClient(MethodSessionRequestPermission, map[string]any{

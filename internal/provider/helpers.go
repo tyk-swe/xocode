@@ -30,9 +30,13 @@ func ContainsAny(s string, needles ...string) bool {
 	return slices.ContainsFunc(needles, func(needle string) bool { return strings.Contains(s, needle) })
 }
 
+func IsBareCommand(command string) bool {
+	return !strings.ContainsAny(command, "/"+string(filepath.Separator))
+}
+
 func ResolveExecutable(command string) (string, error) {
 	name := strings.TrimSpace(command)
-	if !filepath.IsAbs(name) && strings.ContainsAny(name, "/"+string(filepath.Separator)) {
+	if !filepath.IsAbs(name) && !IsBareCommand(name) {
 		return "", fmt.Errorf("executable %q must be an absolute path or a command name on PATH", name)
 	}
 	return exec.LookPath(name)
@@ -246,7 +250,7 @@ func ProbeCLI(ctx context.Context, spec ProbeCLISpec) ProbeResult {
 
 	execPath, err := ResolveExecutable(spec.Binary)
 	if err != nil {
-		res.Detail = fmt.Sprintf("%s CLI (%s) not found on PATH", spec.CLIName, spec.Binary)
+		res.Detail = fmt.Sprintf("%s CLI (%s) unavailable", spec.CLIName, spec.Binary)
 		res.Error = err.Error()
 		return res
 	}

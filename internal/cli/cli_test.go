@@ -605,6 +605,12 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	if want, _ := filepath.Abs(relative); relativeResp.Provider.Command != want {
 		t.Fatalf("relative command stored as %q, want %q", relativeResp.Provider.Command, want)
 	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.acp-relative.command", relative); err != nil {
+		t.Fatalf("config set relative command: %v", err)
+	}
+	if saved, _ := config.LoadFromDir(homeDir); !filepath.IsAbs(saved.Providers["acp-relative"].Command) {
+		t.Fatalf("config set stored the relative command %q", saved.Providers["acp-relative"].Command)
+	}
 
 	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
 	if err != nil {
@@ -1138,6 +1144,44 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Tests passed.") {
 		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
+	}
+}
+
+func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "offered")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		Approval: &mock.ApprovalScript{Kind: domain.RequestKindFileChange, Prompt: "write notes.txt", Options: []domain.ApprovalOption{
+			{Decision: domain.ApprovalAccept, Label: "deny"},
+			{Decision: domain.ApprovalDecline, Label: "Reject"},
+		}},
+		TextDeltas: []string{"Done."},
+	}))}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var stdout, stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
+			"thread", "start", "write notes", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--wait")
+	}()
+	printed := printedCommand(t, ctx, &stderr, done, "--decision accept")
+	threadID, requestID := printed[5], printed[6]
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "always"); err == nil {
+		t.Fatal("approving with a decision the request never offered must fail")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "deny"); err != nil {
+		t.Fatalf("deny: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("thread start: %v", err)
+	}
+	request := showThread(t, homeDir, adapters, threadID).RuntimeRequests[0]
+	if request.Decision == nil || *request.Decision != domain.ApprovalDecline {
+		t.Fatalf("--decision deny must decline the request, got %+v", request)
 	}
 }
 

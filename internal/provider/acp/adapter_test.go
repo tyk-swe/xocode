@@ -515,7 +515,7 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	}
 }
 
-func TestAdapterDeclineNeverSelectsAnOptionNamedLikeADecision(t *testing.T) {
+func TestAdapterDeclineRejectsOnceOrCancels(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -551,8 +551,8 @@ func TestAdapterDeclineNeverSelectsAnOptionNamedLikeADecision(t *testing.T) {
 			text.WriteString(ev.Delta)
 		}
 	}
-	if got := text.String(); got != "deny_opt,cancelled" {
-		t.Fatalf("declining both requests sent %q to the agent, want deny_opt,cancelled", got)
+	if got, want := text.String(), "deny_opt,cancelled,reject_once_opt"; got != want {
+		t.Fatalf("declining every request sent %q to the agent, want %s", got, want)
 	}
 }
 

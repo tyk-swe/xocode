@@ -1607,17 +1607,12 @@ func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req 
 	if provider.IsAcceptedDecision(decision) {
 		turnItem.Status = domain.TurnItemStatusCompleted
 		turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-		permRes := PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: req.Request.Input,
-			ToolUseID:    req.Request.ToolUseID,
-		}
-		if decision == domain.ApprovalAcceptAlways {
-			permRes.UpdatedPermissions = req.Request.PermissionSuggestions
-		} else if decision == domain.ApprovalAcceptForSession {
-			permRes.UpdatedPermissions = sessionScopedPermissions(req.Request.PermissionSuggestions)
-		}
-		_ = client.RespondControlSuccess(req.RequestID, permRes)
+		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
+			Behavior:           "allow",
+			UpdatedInput:       req.Request.Input,
+			ToolUseID:          req.Request.ToolUseID,
+			UpdatedPermissions: grantedPermissions(req.Request.PermissionSuggestions, decision),
+		})
 		return
 	}
 

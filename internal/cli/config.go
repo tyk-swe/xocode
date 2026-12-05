@@ -268,7 +268,11 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 				if value == "" {
 					return fmt.Errorf("%s must not be empty", key)
 				}
-				p.Command = value
+				command, err := commandPath(value)
+				if err != nil {
+					return err
+				}
+				p.Command = command
 			case "display_name":
 				p.DisplayName = value
 			case "enabled":

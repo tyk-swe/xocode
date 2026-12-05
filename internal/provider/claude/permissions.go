@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -24,24 +25,31 @@ func (s *Session) ApplyRuntimePolicy(ctx context.Context, policy provider.Runtim
 	return nil
 }
 
-func sessionScopedPermissions(suggestions json.RawMessage) json.RawMessage {
+func grantedPermissions(suggestions json.RawMessage, decision domain.ApprovalDecision) json.RawMessage {
+	if decision != domain.ApprovalAcceptAlways && decision != domain.ApprovalAcceptForSession {
+		return nil
+	}
 	var updates []map[string]json.RawMessage
 	if json.Unmarshal(suggestions, &updates) != nil {
 		return nil
 	}
-	scoped := make([]map[string]json.RawMessage, 0, len(updates))
+	granted := make([]map[string]json.RawMessage, 0, len(updates))
 	for _, update := range updates {
 		if jsonString(update["type"]) == "setMode" {
 			continue
 		}
+		if decision == domain.ApprovalAcceptAlways {
+			granted = append(granted, update)
+			continue
+		}
 		sessionOnly := maps.Clone(update)
 		sessionOnly["destination"] = json.RawMessage(`"session"`)
-		scoped = append(scoped, sessionOnly)
+		granted = append(granted, sessionOnly)
 	}
-	if len(scoped) == 0 {
+	if len(granted) == 0 {
 		return nil
 	}
-	encoded, err := json.Marshal(scoped)
+	encoded, err := json.Marshal(granted)
 	if err != nil {
 		return nil
 	}

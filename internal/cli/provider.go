@@ -520,7 +520,7 @@ func formatCapabilitiesSummary(c domain.ProviderCapabilities) string {
 
 func commandPath(raw string) (string, error) {
 	command := strings.TrimSpace(raw)
-	if filepath.Base(command) == command {
+	if provider.IsBareCommand(command) {
 		return command, nil
 	}
 	return filepath.Abs(command)
