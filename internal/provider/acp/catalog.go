@@ -43,7 +43,7 @@ func mapACPConfigOptions(configOptions []SessionConfigOption) (modelOpt *Session
 		case "mode":
 			id = cmp.Or(id, "mode")
 			label = cmp.Or(label, "Mode")
-			role = "mode"
+			role = provider.ModelOptionRoleMode
 		default:
 			if id == "" {
 				continue

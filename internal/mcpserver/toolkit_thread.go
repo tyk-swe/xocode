@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -207,18 +208,8 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
 	case "edit":
-		if b.scope.ThreadID != "" && b.scope.ThreadID != tid {
-			caller, err := b.projection(ctx, b.scope.ThreadID)
-			if err != nil {
-				return nil, err
-			}
-			target, err := b.projection(ctx, tid)
-			if err != nil {
-				return nil, err
-			}
-			if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
-				return nil, err
-			}
+		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
 		}
 		rec, err := b.backend.Engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunEdit},
@@ -245,18 +236,8 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "promote_to_steer":
-		if b.scope.ThreadID != "" && b.scope.ThreadID != tid {
-			caller, err := b.projection(ctx, b.scope.ThreadID)
-			if err != nil {
-				return nil, err
-			}
-			target, err := b.projection(ctx, tid)
-			if err != nil {
-				return nil, err
-			}
-			if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
-				return nil, err
-			}
+		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
 		}
 		rec, err := b.backend.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
@@ -312,6 +293,9 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 		if target == nil || target.Kind != domain.RequestKindUserInput {
 			return nil, fail(ErrCodeCapabilityDenied, "only pending user questions can be answered via xo_pending_request")
 		}
+		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
+		}
 		rec, err := b.backend.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdRuntimeRequestRespond},
 			RequestID:   target.ID,
@@ -345,6 +329,16 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 			"runtimeMode":        proj.Thread.RuntimeMode,
 			"interactionMode":    proj.Thread.InteractionMode,
 		}, nil
+	}
+	if b.scope.ThreadID != "" {
+		caller, err := b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return nil, err
+		}
+		instance := cmp.Or(input.ModelSelection.InstanceID, proj.Thread.ProviderInstanceID)
+		if err := b.assertNoModeOptions(ctx, caller.Thread, instance, input.ModelSelection.Options); err != nil {
+			return nil, err
+		}
 	}
 	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
 		sw, err := b.backend.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{

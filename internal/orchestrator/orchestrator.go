@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -564,12 +565,12 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 		return root, nil
 	}
 
-	toWorkspace := func(s domain.ThreadShell) (checkpoint.ThreadWorkspace, error) {
+	toWorkspace := func(s domain.ThreadShell, repoRootOf func(string) (string, error)) (checkpoint.ThreadWorkspace, error) {
 		cwd, err := resolveShellCwd(s)
 		if err != nil {
 			return checkpoint.ThreadWorkspace{}, err
 		}
-		repoRoot, err := resolveRepoRoot(cwd)
+		repoRoot, err := repoRootOf(cwd)
 		if err != nil {
 			return checkpoint.ThreadWorkspace{}, err
 		}
@@ -591,16 +592,23 @@ func (e *Engine) CheckRollbackIsolation(ctx context.Context, threadID domain.Thr
 		}, nil
 	}
 
-	target, err := toWorkspace(*targetShell)
+	target, err := toWorkspace(*targetShell, resolveRepoRoot)
 	if err != nil {
 		return checkpoint.RestoreIsolationResult{}, err
+	}
+	sharedRepoRoot := func(cwd string) (string, error) {
+		canonical, err := checkpoint.CanonicalizePath(cwd)
+		if target.RepoRoot == "" || err == nil && !checkpoint.PathContains(target.RepoRoot, canonical) {
+			return "", nil
+		}
+		return resolveRepoRoot(cwd)
 	}
 	others := make([]checkpoint.ThreadWorkspace, 0, len(allShells))
 	for _, s := range allShells {
 		if s.ID == threadID {
 			continue
 		}
-		other, err := toWorkspace(s)
+		other, err := toWorkspace(s, sharedRepoRoot)
 		if err != nil {
 			return checkpoint.RestoreIsolationResult{}, err
 		}
@@ -1883,19 +1891,21 @@ func secretResponseFromCommand(cmd domain.RuntimeRequestRespondCommand) SecretRe
 			return SecretResponse{Status: SecretStatusCancelled}
 		}
 	}
-	if raw, ok := cmd.Answers["value"].(string); ok {
-		if v := strings.TrimSpace(raw); v != "" {
-			return SecretResponse{Status: SecretStatusSaved, Value: v}
-		}
-	}
-	for _, raw := range cmd.Answers {
-		if s, ok := raw.(string); ok {
-			if v := strings.TrimSpace(s); v != "" {
-				return SecretResponse{Status: SecretStatusSaved, Value: v}
+	values := maps.Collect(func(yield func(string, string) bool) {
+		for name, raw := range cmd.Answers {
+			text, ok := raw.(string)
+			if v := strings.TrimSpace(text); ok && v != "" && !yield(name, v) {
+				return
 			}
 		}
+	})
+	if len(values) == 0 {
+		return SecretResponse{Status: SecretStatusCancelled}
 	}
-	return SecretResponse{Status: SecretStatusCancelled}
+	if value, ok := values["value"]; ok && len(values) == 1 {
+		return SecretResponse{Status: SecretStatusSaved, Value: value}
+	}
+	return SecretResponse{Status: SecretStatusSaved, Values: values}
 }
 
 func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePolicyInput) (domain.CommandReceipt, error) {

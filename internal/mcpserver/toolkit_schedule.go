@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -145,10 +146,15 @@ func (b *toolkitBuilder) assertCanManageTask(ctx context.Context, caller domain.
 	if task.BoundThreadID == nil {
 		return nil
 	}
-	if bound, err := b.projection(ctx, *task.BoundThreadID); err == nil {
-		return assertModeCeiling(caller, bound.Thread.RuntimeMode, bound.Thread.InteractionMode)
+	bound, err := b.projection(ctx, *task.BoundThreadID)
+	var failure Failure
+	if errors.As(err, &failure) && failure.Code == ErrCodeThreadNotFound {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	return assertModeCeiling(caller, bound.Thread.RuntimeMode, bound.Thread.InteractionMode)
 }
 
 type listScheduledTasksInput struct {

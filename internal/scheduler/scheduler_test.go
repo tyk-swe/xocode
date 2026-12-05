@@ -10,6 +10,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit"
@@ -203,6 +204,27 @@ func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 	})
 }
 
+func TestARunThatStartedIsSavedAfterTheCallerStopsWaiting(t *testing.T) {
+	t.Parallel()
+	runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+		Prompt:   "Say hello once",
+		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+	})
+	ctx, stopWaiting := context.WithCancel(t.Context())
+	sched.engine = afterThreadCreated{Engine: sched.engine, hook: stopWaiting}
+	_, _ = sched.RunNow(ctx, task.ID, allowAny)
+
+	stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threads := liveThreads(t, h)
+	if stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded || stored.ThreadID == nil || len(threads) != 1 || *stored.ThreadID != threads[0] {
+		t.Fatalf("a run that started its thread was saved as %s in thread %v, with %d live threads", stored.LastRunStatus, stored.ThreadID, len(threads))
+	}
+}
+
 func dueBoundTask(t *testing.T, h *testkit.ScenarioHarness, sched *Scheduler, thread domain.AppThread) domain.ScheduledTask {
 	t.Helper()
 	task, err := sched.SaveTask(t.Context(), domain.ScheduledTask{
@@ -266,10 +288,18 @@ func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile
 	sched := New(h.Store, h.Engine)
 	task := dueBoundTask(t, h, sched, thread)
 	sched.tick(ctx)
-	h.WaitFor(thread.ID, "the scheduled prompt waits in the queue", func(p domain.ThreadProjection) bool {
+	waiting := h.WaitFor(thread.ID, "the scheduled prompt waits in the queue", func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })
 	})
 	grantFullAccess(t, h, thread.ID)
+	queued := waiting.Runs[slices.IndexFunc(waiting.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })]
+	if _, err := h.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdQueuedRunPromoteToSteer},
+		QueuedRunID: queued.ID,
+		TargetRunID: busy,
+	}); err == nil {
+		t.Fatalf("a prompt scheduled as %s was moved into a turn running with full access", task.RuntimeMode)
+	}
 	accept := domain.ApprovalAccept
 	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdRuntimeRequestRespond},
@@ -287,5 +317,36 @@ func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile
 		if start.Message.Text == task.Prompt && domain.IsRuntimeModeAbove(start.RuntimePolicy.RuntimeMode, task.RuntimeMode) {
 			t.Fatalf("a prompt scheduled as %s started as %s", task.RuntimeMode, start.RuntimePolicy.RuntimeMode)
 		}
+	}
+}
+
+func TestAUserCanSteerAScheduledRunAfterGivingTheThreadMorePermissions(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Turns.SupportsActiveSteering = false
+	caps.Turns.SupportsSteeringByInterruptRestart = true
+	adapter := mock.New(mock.WithInstanceID("restarting"), mock.WithCapabilities(caps), mock.WithScripts(
+		mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Run the checks?"}, WaitForInterrupt: true},
+		mock.TurnScript{TextDeltas: []string{"Updated the changelog too"}},
+	))
+	h := testkit.NewScenarioHarness(t, testkit.WithAdapters(adapter), testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Nightly checks", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"}
+	}).Thread
+	sched := New(h.Store, h.Engine)
+	dueBoundTask(t, h, sched, thread)
+	sched.tick(t.Context())
+	h.WaitFor(thread.ID, "the scheduled run asks for approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
+	grantFullAccess(t, h, thread.ID)
+
+	const steer = "also update the changelog"
+	run := *h.Send(thread.ID, steer, func(c *domain.MessageDispatchCommand) {
+		c.DispatchMode = domain.DispatchMode{Type: domain.DispatchSteerActive}
+	}).RunID
+	if finished := h.WaitForRun(thread.ID, run); finished.Status != domain.RunStatusCompleted {
+		t.Fatalf("the scheduled run the user steered ended %s", finished.Status)
+	}
+	if !slices.ContainsFunc(adapter.StartCalls(), func(start provider.StartTurnInput) bool { return start.Message.Text == steer }) {
+		t.Fatalf("the user's message never reached the provider: %+v", adapter.StartCalls())
 	}
 }

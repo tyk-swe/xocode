@@ -277,6 +277,9 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	}
 	model := caller.Thread.ModelSelection
 	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
+		if err := b.assertNoModeOptions(ctx, caller.Thread, input.ModelSelection.InstanceID, input.ModelSelection.Options); err != nil {
+			return nil, err
+		}
 		model = *input.ModelSelection
 	}
 	createIn := orchestrator.CreateThreadInput{

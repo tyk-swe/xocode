@@ -343,7 +343,7 @@ func parseTargetOptions(rawAny any) (map[string]any, error) {
 	return nil, fail(ErrCodeInvalidRequest, "target.options must be an object or array of {id, value}")
 }
 
-func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domain.AppThread) (domain.ModelSelection, error) {
+func (b *toolkitBuilder) resolveTargetModel(ctx context.Context, target *delegateTarget, parent domain.AppThread) (domain.ModelSelection, error) {
 	if target == nil {
 		return domain.ModelSelection{}, nil
 	}
@@ -351,14 +351,19 @@ func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domai
 	if err != nil {
 		return domain.ModelSelection{}, err
 	}
-	sel := domain.ModelSelection{
-		InstanceID: domain.ProviderInstanceID(target.ProviderInstanceID),
-		Model:      target.Model,
-		Options:    opts,
+	instance, err := b.targetInstance(domain.ProviderInstanceID(target.ProviderInstanceID), domain.ProviderDriverKind(target.DriverKind), parent)
+	if err != nil {
+		return domain.ModelSelection{}, err
 	}
-	driver := domain.ProviderDriverKind(target.DriverKind)
-	if sel.InstanceID != "" || driver == "" {
-		return sel, nil
+	if err := b.assertNoModeOptions(ctx, parent, cmp.Or(instance, parent.ProviderInstanceID), opts); err != nil {
+		return domain.ModelSelection{}, err
+	}
+	return domain.ModelSelection{InstanceID: instance, Model: target.Model, Options: opts}, nil
+}
+
+func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driver domain.ProviderDriverKind, parent domain.AppThread) (domain.ProviderInstanceID, error) {
+	if instance != "" || driver == "" {
+		return instance, nil
 	}
 	var candidates []domain.ProviderInstanceID
 	for _, inst := range b.backend.Instances {
@@ -367,13 +372,12 @@ func (b *toolkitBuilder) resolveTargetModel(target *delegateTarget, parent domai
 		}
 	}
 	if len(candidates) == 0 {
-		return domain.ModelSelection{}, failf(ErrCodeProviderUnavailable, "no provider uses the %q driver", driver)
+		return "", failf(ErrCodeProviderUnavailable, "no provider uses the %q driver", driver)
 	}
-	sel.InstanceID = slices.Min(candidates)
 	if slices.Contains(candidates, parent.ProviderInstanceID) {
-		sel.InstanceID = parent.ProviderInstanceID
+		return parent.ProviderInstanceID, nil
 	}
-	return sel, nil
+	return slices.Min(candidates), nil
 }
 
 func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
@@ -421,7 +425,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
-	model, err := b.resolveTargetModel(target, parent.Thread)
+	model, err := b.resolveTargetModel(ctx, target, parent.Thread)
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
@@ -619,7 +623,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
-		model, err := b.resolveTargetModel(target, caller.Thread)
+		model, err := b.resolveTargetModel(ctx, target, caller.Thread)
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
@@ -987,18 +991,9 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		return threadSendOutput{}, err
 	}
 	delivery := domain.DeliveryFor(mode)
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return threadSendOutput{}, err
-		}
-		target, err := b.projection(ctx, tid)
-		if err != nil {
-			return threadSendOutput{}, err
-		}
-		if err := assertModeCeiling(caller.Thread, target.Thread.RuntimeMode, target.Thread.InteractionMode); err != nil {
-			return threadSendOutput{}, err
-		}
+	ceiling, err := b.callerCeiling(ctx, tid)
+	if err != nil {
+		return threadSendOutput{}, err
 	}
 	cmdID := domain.NewCommandID()
 	if input.ClientRequestID != "" {
@@ -1016,16 +1011,17 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 			ThreadID:  tid,
 			Type:      domain.CmdMessageDispatch,
 		},
-		MessageID:      domain.NewMessageID(),
-		Text:           input.Message,
-		DispatchMode:   delivery.DispatchMode,
-		DeliveryIntent: delivery.DeliveryIntent,
-		ExplicitQueue:  delivery.ExplicitQueue,
-		FreshContext:   input.FreshContext,
-		OutputSchema:   input.OutputSchema,
-		CreatedBy:      domain.ActorAgent,
-		CreationSource: domain.CreationSourceProvider,
-		SenderThreadID: senderPtr,
+		MessageID:         domain.NewMessageID(),
+		Text:              input.Message,
+		DispatchMode:      delivery.DispatchMode,
+		DeliveryIntent:    delivery.DeliveryIntent,
+		ExplicitQueue:     delivery.ExplicitQueue,
+		FreshContext:      input.FreshContext,
+		OutputSchema:      input.OutputSchema,
+		CreatedBy:         domain.ActorAgent,
+		CreationSource:    domain.CreationSourceProvider,
+		SenderThreadID:    senderPtr,
+		PermissionCeiling: ceiling,
 	})
 	if err != nil {
 		return threadSendOutput{}, mapOrchestratorError(err)

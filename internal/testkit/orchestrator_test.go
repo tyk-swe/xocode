@@ -3368,6 +3368,42 @@ func TestScenario5_RollbackRefusesToRestoreFilesOfASiblingProject(t *testing.T) 
 	}
 }
 
+func TestScenario5_AnUnreadableFolderOfAnUnrelatedProjectDoesNotBlockRollback(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	parent := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(filepath.Join(parent, "project"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(parent, "project")})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	h.CreateThread("Unrelated", func(in *orchestrator.CreateThreadInput) { in.ProjectID = unrelated.ID })
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, []byte("now a file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := h.CreateThread("Target").Thread.ID
+	done := completeRun(h, target, "change the main project")
+	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
+
+	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
+		CheckpointID: checkpointAfter(proj, done),
+		RestoreFiles: true,
+	}); err != nil {
+		t.Fatalf("a folder outside the restored repository blocked the rollback: %v", err)
+	}
+	settled := h.WaitFor(target, "rollback settled", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+	if settled.Thread.RollbackFailure != nil {
+		t.Fatalf("rollback failed: %+v", settled.Thread.RollbackFailure)
+	}
+}
+
 func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)

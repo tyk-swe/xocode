@@ -206,7 +206,7 @@ func sameWorktreePath(canonicalTargetWorktree, otherWorktreeRaw string) bool {
 func anyPathOverlaps(aDirs, bDirs []string) bool {
 	for _, a := range aDirs {
 		for _, b := range bDirs {
-			if pathContains(a, b) || pathContains(b, a) {
+			if PathContains(a, b) || PathContains(b, a) {
 				return true
 			}
 		}
@@ -214,7 +214,7 @@ func anyPathOverlaps(aDirs, bDirs []string) bool {
 	return false
 }
 
-func pathContains(parent, child string) bool {
+func PathContains(parent, child string) bool {
 	rel, err := filepath.Rel(parent, child)
 	if err != nil || filepath.IsAbs(rel) {
 		return false

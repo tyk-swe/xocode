@@ -74,7 +74,7 @@ func (s *Store) privateExcludes(repoRoot string) []string {
 	return slices.Collect(func(yield func(string) bool) {
 		for _, private := range s.privatePaths {
 			rel, err := filepath.Rel(repoRoot, private)
-			if err == nil && rel != "." && pathContains(repoRoot, private) && !yield(rel) {
+			if err == nil && rel != "." && PathContains(repoRoot, private) && !yield(rel) {
 				return
 			}
 		}

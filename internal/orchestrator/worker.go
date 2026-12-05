@@ -473,8 +473,10 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	if err != nil {
 		return err
 	}
-	if err := withinPermissionCeiling(proj.Thread, run.PermissionCeiling); err != nil {
-		return err
+	if !restarted {
+		if err := withinPermissionCeiling(proj.Thread, run.PermissionCeiling); err != nil {
+			return err
+		}
 	}
 	runtimePolicy := provider.RuntimePolicy{
 		RuntimeMode:     proj.Thread.RuntimeMode,

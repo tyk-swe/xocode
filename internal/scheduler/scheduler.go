@@ -196,7 +196,7 @@ func (s *Scheduler) execute(ctx context.Context, id domain.ScheduledTaskID, admi
 		return domain.ScheduledTask{}, err
 	}
 	threadID, runErr := s.dispatch(ctx, claimed)
-	settled, err := s.settle(ctx, claimed, threadID, runErr)
+	settled, err := s.settle(context.WithoutCancel(ctx), claimed, threadID, runErr)
 	return settled, errors.Join(runErr, err)
 }
 

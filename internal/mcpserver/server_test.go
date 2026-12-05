@@ -474,6 +474,93 @@ func TestThreadSendSteersARunningTurnUnlessAskedToQueue(t *testing.T) {
 	}
 }
 
+func pendingRequest(p domain.ThreadProjection) (domain.RuntimeRequest, bool) {
+	at := slices.IndexFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending })
+	if at < 0 {
+		return domain.RuntimeRequest{}, false
+	}
+	return p.RuntimeRequests[at], true
+}
+
+func TestAgentsCannotAnswerTheQuestionsOfAThreadWithMorePermissions(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	deploy := h.CreateThread("Deploy", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{Question: &mock.QuestionScript{
+		Questions: []domain.UserInputQuestion{{ID: "go", Question: "Deploy to prod?"}},
+	}})
+	h.Send(deploy, "deploy when the user says so")
+	asking, _ := pendingRequest(h.WaitFor(deploy, "the deploy question", func(p domain.ThreadProjection) bool {
+		_, found := pendingRequest(p)
+		return found
+	}))
+	answer := map[string]any{
+		"action": "respond", "threadId": string(deploy), "requestId": string(asking.ID),
+		"answers": map[string]any{"go": "yes"},
+	}
+
+	_, planner := runningThread(t, h, "Planner", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	if text, failed := call(t, agent(t, overHTTP(planner)), "xo_pending_request", answer); !failed {
+		t.Fatalf("a planning agent answered a full-access thread's question: %s", text)
+	}
+	proj, _, err := h.Engine.GetThreadProjection(context.Background(), deploy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still, found := pendingRequest(proj); !found || still.ID != asking.ID {
+		t.Fatalf("the question was answered for the user: %+v", proj.RuntimeRequests)
+	}
+
+	_, peer := runningThread(t, h, "Peer", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(peer)), "xo_pending_request", answer); failed {
+		t.Fatalf("a full-access agent could not answer a full-access thread's question: %s", text)
+	}
+}
+
+func TestAMessageAnAgentQueuedDoesNotStartWithPermissionsGrantedMeanwhile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	_, tools := runningThread(t, h, "Sender")
+	target := h.CreateThread("Target").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Allow command?"}})
+	busy := *h.Send(target.ID, "fix the build").RunID
+	asking, _ := pendingRequest(h.WaitFor(target.ID, "an approval prompt", func(p domain.ThreadProjection) bool {
+		_, found := pendingRequest(p)
+		return found
+	}))
+
+	const prompt = "run the deploy script"
+	queued := reply[struct {
+		Delivery string `json:"delivery"`
+	}](t, agent(t, overHTTP(tools)), "xo_thread_send", map[string]any{"threadId": string(target.ID), "message": prompt, "mode": "queue"})
+	if queued.Delivery != "queued" {
+		t.Fatalf("the message should wait behind the running turn, got %+v", queued)
+	}
+	fullAccess := domain.RuntimeModeFullAccess
+	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: target.ID, RuntimeMode: &fullAccess}); err != nil {
+		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	}
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: target.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   asking.ID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+	h.WaitForRun(target.ID, busy)
+	h.WaitFor(target.ID, "the queued message settles", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return !domain.IsRunTerminal(r.Status) })
+	})
+
+	for _, start := range h.Mock.StartCalls() {
+		if start.Message.Text == prompt && domain.IsRuntimeModeAbove(start.RuntimePolicy.RuntimeMode, target.RuntimeMode) {
+			t.Fatalf("a message an agent sent as %s started as %s", target.RuntimeMode, start.RuntimePolicy.RuntimeMode)
+		}
+	}
+}
+
 func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -642,6 +729,59 @@ func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatalf("request_secret stored an agent-supplied value: %v", err)
+	}
+}
+
+func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
+	t.Parallel()
+	vault, err := secrets.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("secrets store: %v", err)
+	}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
+	thread, tools := runningThread(t, h, "Login")
+	session := agent(t, overHTTP(tools))
+	type outcome struct {
+		result *mcp.CallToolResult
+		err    error
+	}
+	answered := make(chan outcome, 1)
+	go func() {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: map[string]any{
+			"label": "Staging login", "reason": "sign in to staging",
+			"fields": []map[string]any{{"name": "user", "label": "User", "secret": false}, {"name": "password", "label": "Password"}},
+		}})
+		answered <- outcome{result, err}
+	}()
+	asking, _ := pendingRequest(h.WaitFor(thread, "the secret prompt", func(p domain.ThreadProjection) bool {
+		_, found := pendingRequest(p)
+		return found
+	}))
+	want := map[string]string{"user": "alice", "password": "hunter2"}
+	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   asking.ID,
+		Answers:     domain.UserInputAnswers{"user": want["user"], "password": want["password"]},
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+
+	got := <-answered
+	if got.err != nil || got.result.IsError {
+		t.Fatalf("request_secret: err=%v result=%+v", got.err, got.result)
+	}
+	var saved struct {
+		Files map[string]string `json:"files"`
+	}
+	text := got.result.Content[0].(*mcp.TextContent).Text
+	if err := json.Unmarshal([]byte(text), &saved); err != nil {
+		t.Fatalf("request_secret reply %q: %v", text, err)
+	}
+	for field, value := range want {
+		data, err := os.ReadFile(saved.Files[field])
+		if err != nil || string(data) != value {
+			t.Errorf("field %s came back as %q (err=%v), want %q: %s", field, data, err, value, text)
+		}
 	}
 }
 
@@ -1090,8 +1230,8 @@ func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 		}
 		return len(ids)
 	}
-	kept := func() bool {
-		_, found, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	kept := func(id domain.ScheduledTaskID) bool {
+		_, found, err := h.Store.ScheduledTasks().Get(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1109,8 +1249,20 @@ func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	if text, failed := call(t, supervised, "run_scheduled_task_now", runArguments); !failed || threads() != before {
 		t.Fatalf("a supervised agent ran a full-access task: failed=%v new threads=%d: %s", failed, threads()-before, text)
 	}
-	if text, failed := call(t, supervised, "delete_scheduled_task", deleteArguments); !failed || !kept() {
-		t.Fatalf("a supervised agent deleted a full-access task: failed=%v kept=%v: %s", failed, kept(), text)
+	if text, failed := call(t, supervised, "delete_scheduled_task", deleteArguments); !failed || !kept(task.ID) {
+		t.Fatalf("a supervised agent deleted a full-access task: failed=%v kept=%v: %s", failed, kept(task.ID), text)
+	}
+	unreadable := h.CreateThread("Unreadable", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	bound := task
+	bound.ID, bound.BoundThreadID, bound.RuntimeMode = domain.NewScheduledTaskID(), &unreadable, domain.RuntimeModeApprovalRequired
+	if err := h.Store.ScheduledTasks().Upsert(ctx, bound); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, "UPDATE thread_projections SET projection_json = '{' WHERE thread_id = ?", string(unreadable)); err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := call(t, supervised, "delete_scheduled_task", map[string]any{"scheduledTaskId": string(bound.ID)}); !failed || !kept(bound.ID) {
+		t.Fatalf("a supervised agent deleted a task bound to a thread it could not check: failed=%v kept=%v: %s", failed, kept(bound.ID), text)
 	}
 
 	fullAccess := session("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
@@ -1118,8 +1270,69 @@ func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	if text, failed := call(t, fullAccess, "run_scheduled_task_now", runArguments); failed || threads() != before+1 {
 		t.Fatalf("a full-access agent could not run its task: failed=%v new threads=%d: %s", failed, threads()-before, text)
 	}
-	if text, failed := call(t, fullAccess, "delete_scheduled_task", deleteArguments); failed || kept() {
-		t.Fatalf("a full-access agent could not delete its task: failed=%v kept=%v: %s", failed, kept(), text)
+	if text, failed := call(t, fullAccess, "delete_scheduled_task", deleteArguments); failed || kept(task.ID) {
+		t.Fatalf("a full-access agent could not delete its task: failed=%v kept=%v: %s", failed, kept(task.ID), text)
+	}
+}
+
+func TestOnlyFullAccessAgentsPickTheProvidersOwnPermissionMode(t *testing.T) {
+	t.Parallel()
+	modeOption := provider.ModelOptionDescriptor{
+		ID: "mode", Label: "Mode", Kind: provider.ModelOptionSelect, Role: provider.ModelOptionRoleMode,
+		Choices: []provider.ModelOptionChoice{{ID: "default", IsDefault: true}, {ID: "bypassPermissions"}},
+	}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Providers = func(ctx context.Context) []provider.ProbeResult {
+			probe := h.Mock.Probe(ctx)
+			for i := range probe.Models {
+				probe.Models[i].Options = append(probe.Models[i].Options, modeOption)
+			}
+			return []provider.ProbeResult{probe}
+		}
+	})
+	bypassing := func() []string {
+		t.Helper()
+		shells, err := h.Store.Projections().ListShells(context.Background(), store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatalf("ListShells: %v", err)
+		}
+		var titles []string
+		for _, shell := range shells {
+			if _, set := shell.ModelSelection.Options[modeOption.ID]; set {
+				titles = append(titles, shell.Title)
+			}
+		}
+		return titles
+	}
+	instance := string(h.Mock.InstanceID())
+	bypass := map[string]any{modeOption.ID: "bypassPermissions"}
+	target := map[string]any{"providerInstanceId": instance, "options": bypass}
+	selection := map[string]any{"instanceId": instance, "model": "mock-model-1", "options": bypass}
+	createBypassing := map[string]any{"threads": []any{map[string]any{"title": "Bypassing", "target": target}}}
+
+	_, supervised := runningThread(t, h, "Supervised")
+	session := agent(t, overHTTP(supervised))
+	for tool, arguments := range map[string]map[string]any{
+		"create_threads":      createBypassing,
+		"delegate_task":       {"task": "run the tools", "target": target},
+		"xo_thread_configure": {"modelSelection": selection},
+		"xo_thread_launch":    {"title": "Bypassing", "modelSelection": selection},
+	} {
+		if text, failed := call(t, session, tool, arguments); !failed {
+			t.Errorf("a supervised agent set the provider's permission mode with %s: %s", tool, text)
+		}
+	}
+	if titles := bypassing(); len(titles) > 0 {
+		t.Fatalf("threads run with the provider's permission mode a supervised agent picked: %v", titles)
+	}
+	effort := map[string]any{"threads": []any{map[string]any{"title": "Thinking", "target": map[string]any{"options": map[string]any{"effort": "high"}}}}}
+	if text, failed := call(t, session, "create_threads", effort); failed {
+		t.Fatalf("a supervised agent could not pick another model option: %s", text)
+	}
+
+	_, granted := runningThread(t, h, "Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(granted)), "create_threads", createBypassing); failed || !slices.Equal(bypassing(), []string{"Bypassing"}) {
+		t.Fatalf("a full-access agent could not pick the provider's permission mode: failed=%v threads=%v: %s", failed, bypassing(), text)
 	}
 }
 

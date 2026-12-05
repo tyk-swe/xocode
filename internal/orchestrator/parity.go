@@ -508,8 +508,7 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 			res.SetupScriptStatus = "succeeded"
 		}
 	}
-	prompt := strings.TrimSpace(in.ContinuationPrompt)
-	_, contErr := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
+	if _, err := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
 		if active := e.policy.ActiveRun(change.proj); active != nil {
 			if err := settleRun(change, active.ID, runOutcome{
 				status: domain.RunStatusInterrupted,
@@ -518,9 +517,13 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 				return err
 			}
 		}
-		if err := releaseQueue(change); err != nil {
-			return err
-		}
+		return releaseQueue(change)
+	}); err != nil {
+		res.Continuation = "failed"
+		return res, nil
+	}
+	prompt := strings.TrimSpace(in.ContinuationPrompt)
+	_, contErr := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
 		if prompt == "" {
 			return e.promoteQueue(change)
 		}
@@ -552,7 +555,7 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 		res.Delivery = string(domain.DispatchQueueAfterActive)
 		return nil
 	})
-	if prompt != "" && contErr != nil {
+	if contErr != nil {
 		res.Continuation = "failed"
 	}
 	return res, nil

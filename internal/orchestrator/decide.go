@@ -215,6 +215,9 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		target = p.ActiveRun(b.proj)
 	}
 
+	if err := withinPermissionCeiling(proj.Thread, queued.PermissionCeiling); err != nil {
+		return CommandDecision{}, err
+	}
 	if target == nil {
 		return p.decidePromoteQueuedRunToStart(*b.proj, queued, cmd.CommandID, now)
 	}

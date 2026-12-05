@@ -6,6 +6,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type InvocationScope struct {
@@ -53,6 +54,24 @@ func assertModeCeiling(caller domain.AppThread, requestedRuntime domain.RuntimeM
 	return nil
 }
 
+func (b *toolkitBuilder) callerCeiling(ctx context.Context, target domain.ThreadID) (*domain.PermissionCeiling, error) {
+	if b.scope.ThreadID == "" || b.scope.ThreadID == target {
+		return nil, nil
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	targetProj, err := b.projection(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if err := assertModeCeiling(caller.Thread, targetProj.Thread.RuntimeMode, targetProj.Thread.InteractionMode); err != nil {
+		return nil, err
+	}
+	return &domain.PermissionCeiling{RuntimeMode: caller.Thread.RuntimeMode, InteractionMode: caller.Thread.InteractionMode}, nil
+}
+
 func requireFullOrDefaultCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) (domain.ThreadProjection, error) {
 	if err := requireThreadScope(scope, op); err != nil {
 		return domain.ThreadProjection{}, err
@@ -70,11 +89,34 @@ func requireFullOrDefaultCaller(ctx context.Context, backend Backend, scope Invo
 	return proj, nil
 }
 
+func hasHostAccess(caller domain.AppThread) bool {
+	return caller.RuntimeMode == domain.RuntimeModeFullAccess && caller.InteractionMode != domain.InteractionModePlan
+}
+
 func assertHostAccess(caller domain.AppThread, op string) error {
-	if caller.RuntimeMode == domain.RuntimeModeFullAccess && caller.InteractionMode != domain.InteractionModePlan {
+	if hasHostAccess(caller) {
 		return nil
 	}
 	return failf(ErrCodeRuntimeModeEscalation, "%s acts as the user outside the sandbox without an approval prompt, so it needs a full-access thread outside plan mode. Ask the user for full access, or use your own tools so the user can approve it", op)
+}
+
+func (b *toolkitBuilder) assertNoModeOptions(ctx context.Context, caller domain.AppThread, instance domain.ProviderInstanceID, options map[string]any) error {
+	if len(options) == 0 || b.backend.Providers == nil || hasHostAccess(caller) {
+		return nil
+	}
+	for _, probe := range b.backend.Providers(ctx) {
+		if probe.InstanceID != instance {
+			continue
+		}
+		for _, model := range probe.Models {
+			for _, option := range model.Options {
+				if _, set := options[option.ID]; set && option.Role == provider.ModelOptionRoleMode {
+					return failf(ErrCodeRuntimeModeEscalation, "option %q sets the permission mode of %s, which needs a full-access thread outside plan mode. Ask the user to choose it", option.ID, instance)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func requireHostAccessCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) error {
