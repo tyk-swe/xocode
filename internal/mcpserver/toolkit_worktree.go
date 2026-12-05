@@ -26,7 +26,7 @@ func (b *toolkitBuilder) registerWorktreeTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_worktree_handoff",
-		Description: "Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn.",
+		Description: "Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn. Not in plan mode. Setup scripts run only for a full-access caller.",
 		Annotations: openWorldAnnotations(false, true),
 	}, b.scope.ThreadID != "", b.handleWorktreeHandoff)
 }

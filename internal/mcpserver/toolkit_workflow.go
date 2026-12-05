@@ -207,27 +207,17 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			if !ok {
 				return nil, failf(ErrCodeInvalidRequest, "workflow run %q not found", input.RunID)
 			}
-			if existingRun.DefinitionRaw == "" {
+			def, parseErr := workflow.Parse([]byte(existingRun.DefinitionRaw), existingRun.SourcePath)
+			if existingRun.DefinitionRaw == "" || parseErr != nil {
 				caller, err := b.projection(ctx, b.scope.ThreadID)
 				if err != nil {
 					return nil, err
 				}
-				if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
+				if err := assertHostAccess(caller.Thread, "resuming a workflow run whose steps cannot be read"); err != nil {
 					return nil, err
 				}
-			} else {
-				def, err := workflow.Parse([]byte(existingRun.DefinitionRaw), existingRun.SourcePath)
-				if err != nil {
-					caller, cerr := b.projection(ctx, b.scope.ThreadID)
-					if cerr != nil {
-						return nil, cerr
-					}
-					if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
-						return nil, err
-					}
-				} else if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
-					return nil, err
-				}
+			} else if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
+				return nil, err
 			}
 		}
 		run, err := b.backend.Workflows.Resume(ctx, domain.WorkflowRunID(input.RunID))
@@ -267,7 +257,7 @@ func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, de
 	for _, step := range def.Steps {
 		switch {
 		case step.Type == workflow.StepTypeShell || step.EffectiveCmd() != "":
-			if err := assertModeCeiling(caller.Thread, domain.RuntimeModeFullAccess, domain.InteractionModeDefault); err != nil {
+			if err := assertHostAccess(caller.Thread, "a workflow shell step"); err != nil {
 				return err
 			}
 		case step.Type == workflow.StepTypeAgent:

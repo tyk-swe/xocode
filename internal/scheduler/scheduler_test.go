@@ -124,21 +124,31 @@ func TestAScheduledRunIsNotRepeatedWhenItsResultCannotBeSaved(t *testing.T) {
 	}
 }
 
+type afterThreadCreated struct {
+	Engine
+	hook func()
+}
+
+func (e afterThreadCreated) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+	proj, err := e.Engine.CreateThread(ctx, input)
+	e.hook()
+	return proj, err
+}
+
 func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 	t.Parallel()
 	whileDispatching := func(t *testing.T, act func(*Scheduler, domain.ScheduledTask)) (*testkit.ScenarioHarness, domain.ScheduledTask) {
 		t.Helper()
-		h, sched, task, due := dueTaskHarness(t, domain.ScheduledTask{
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
 			Prompt:   "Check the build",
 			Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		var acted atomic.Bool
-		sched.clock = func() time.Time {
-			if len(liveThreads(t, h)) > 0 && acted.CompareAndSwap(false, true) {
+		sched.engine = afterThreadCreated{Engine: sched.engine, hook: func() {
+			if acted.CompareAndSwap(false, true) {
 				act(sched, task)
 			}
-			return due
-		}
+		}}
 		sched.tick(t.Context())
 		if !acted.Load() {
 			t.Fatal("the scheduler never dispatched the due task")

@@ -9,6 +9,7 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -115,7 +116,10 @@ func recoverUnownedHome(
 
 func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {
 	if err := st.WithTx(ctx, func(tx *store.Tx) error {
-		return tx.Relay().Reset(ctx, ErrRelayOwnerGone.Error())
+		if err := tx.Relay().Reset(ctx, ErrRelayOwnerGone.Error()); err != nil {
+			return err
+		}
+		return scheduler.SettleInterruptedRuns(ctx, tx.ScheduledTasks(), time.Now().UTC())
 	}); err != nil {
 		return err
 	}

@@ -32,9 +32,9 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 		Annotations: readOnlyAnnotations(),
 	}, true, b.handleMCPServersRead)
 
-	addTypedTool(b, &mcp.Tool{
+	addHostTool(b, &mcp.Tool{
 		Name:        "xo_mcp_server_update",
-		Description: "Add, replace, or remove (server: null) an MCP server this environment gives agents. Live full-access or default caller only.",
+		Description: "Add, replace, or remove (server: null) an MCP server this environment gives agents.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleMCPServerUpdate)
 }
@@ -219,9 +219,6 @@ func parseMCPVars(raw map[string]any) []domain.MCPServerVariable {
 }
 
 func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpServerUpdateInput) (any, error) {
-	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_mcp_server_update"); err != nil {
-		return nil, err
-	}
 	name, err := domain.ValidateMCPServerName(input.Name)
 	if err != nil {
 		return nil, fail(ErrCodeInvalidRequest, err.Error())

@@ -32,7 +32,7 @@ func (b *toolkitBuilder) registerScheduleTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "run_scheduled_task_now",
-		Description: "Run one scheduled task now. Needs a full-access or default caller.",
+		Description: "Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.",
 		Annotations: openWorldAnnotations(false, true),
 	}, true, b.handleRunScheduledTaskNow)
 }

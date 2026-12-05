@@ -86,7 +86,9 @@ func requireHostAccessCaller(ctx context.Context, backend Backend, scope Invocat
 }
 
 func addHostTool[In, Out any](b *toolkitBuilder, tool *mcp.Tool, enabled bool, fn func(context.Context, In) (Out, error)) {
-	addTypedTool(b, tool, enabled, func(ctx context.Context, input In) (Out, error) {
+	gated := *tool
+	gated.Description = tool.Description + " Full-access caller outside plan mode only."
+	addTypedTool(b, &gated, enabled, func(ctx context.Context, input In) (Out, error) {
 		if err := requireHostAccessCaller(ctx, b.backend, b.scope, tool.Name); err != nil {
 			var zero Out
 			return zero, err

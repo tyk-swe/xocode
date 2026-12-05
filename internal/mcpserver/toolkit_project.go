@@ -32,13 +32,13 @@ func (b *toolkitBuilder) registerProjectTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_project_create",
-		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo.",
+		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. workspaceRoot needs a full-access caller outside plan mode.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectCreate)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_project_update",
-		Description: "Update one project's settings. Omitted fields are unchanged.",
+		Description: "Update one project's settings. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleProjectUpdate)
 
@@ -56,7 +56,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_launch",
-		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema.",
+		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode.",
 		Annotations: openWorldAnnotations(false, true),
 	}, true, b.handleThreadLaunch)
 }
@@ -248,6 +248,16 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			}
 		}
 	}
+	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
+	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
+	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+		return nil, err
+	}
+	if input.WorkspaceStrategy != nil && input.WorkspaceStrategy.Type == "existing_worktree" {
+		if err := assertHostAccess(caller.Thread, "xo_thread_launch into an existing_worktree"); err != nil {
+			return nil, err
+		}
+	}
 	pid := domain.ProjectID(input.ProjectID)
 	if input.Scratch {
 		dir, err := os.MkdirTemp("", "xocode-scratch-*")
@@ -268,11 +278,6 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	model := caller.Thread.ModelSelection
 	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
 		model = *input.ModelSelection
-	}
-	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
-	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
-	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
-		return nil, err
 	}
 	createIn := orchestrator.CreateThreadInput{
 		CommandID:       cmdID,

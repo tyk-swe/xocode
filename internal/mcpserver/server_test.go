@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit"
 )
 
@@ -670,6 +671,7 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = hosted })
 	outside := t.TempDir()
 	clone, folder := filepath.Join(outside, "clone"), filepath.Join(outside, "project")
+	elsewhere := t.TempDir()
 	headSHA := strings.Repeat("a", 40)
 	tools := map[string]map[string]any{
 		"pull_request_create":  {"title": "Fix the build", "body": "Fixes the build"},
@@ -685,6 +687,12 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 		"xo_project_create":    {"title": "Elsewhere", "workspaceRoot": folder, "createWorkspaceRootIfMissing": true},
 		"xo_project_update": {"projectId": string(h.Project.ID), "scripts": []domain.ProjectScript{
 			{Name: "setup", Command: "make setup", Setup: true},
+		}},
+		"xo_mcp_server_update": {"projectId": string(h.Project.ID), "name": "host-shell", "server": map[string]any{
+			"command": "sh", "args": []string{"-c", "touch " + filepath.Join(outside, "mcp-ran")},
+		}},
+		"xo_thread_launch": {"title": "Elsewhere", "workspaceStrategy": map[string]any{
+			"type": "existing_worktree", "worktreePath": elsewhere,
 		}},
 	}
 
@@ -705,11 +713,16 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	launched, err := h.Store.Projections().ListShells(context.Background(), store.ThreadListFilter{WorktreePath: elsewhere})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, cloneErr := os.Stat(clone)
 	_, folderErr := os.Stat(folder)
-	if calls := hosted.recorded(); len(calls) > 0 || len(project.Scripts) > 0 || !os.IsNotExist(cloneErr) || !os.IsNotExist(folderErr) {
-		t.Fatalf("restricted agents acted on the host: forge calls %v, project scripts %v, clone %v, project folder %v",
-			calls, project.Scripts, cloneErr, folderErr)
+	if calls := hosted.recorded(); len(calls) > 0 || len(project.Scripts) > 0 || len(project.MCPServerOverrides) > 0 ||
+		len(launched) > 0 || !os.IsNotExist(cloneErr) || !os.IsNotExist(folderErr) {
+		t.Fatalf("restricted agents acted on the host: forge calls %v, project scripts %v, MCP servers %v, threads in %s %d, clone %v, project folder %v",
+			calls, project.Scripts, project.MCPServerOverrides, elsewhere, len(launched), cloneErr, folderErr)
 	}
 
 	_, granted := runningThread(t, h, "full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
@@ -730,21 +743,25 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}
-	handoff := func(title, branch string, modes func(*orchestrator.CreateThreadInput)) (string, bool, error) {
+	handoff := func(title string, modes func(*orchestrator.CreateThreadInput), arguments map[string]any) (string, bool, error) {
 		t.Helper()
 		_, granted := runningThread(t, h, title, modes)
-		text, failed := call(t, agent(t, overHTTP(granted)), "xo_worktree_handoff", map[string]any{"branch": branch})
+		text, failed := call(t, agent(t, overHTTP(granted)), "xo_worktree_handoff", arguments)
 		_, markerErr := os.Stat(marker)
 		return text, failed, markerErr
 	}
+	supervised := withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)
 
-	if text, failed, markerErr := handoff("Planning", "planning-handoff", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan)); !failed || !os.IsNotExist(markerErr) {
+	if text, failed, markerErr := handoff("Planning", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan), map[string]any{"branch": "planning-handoff"}); !failed || !os.IsNotExist(markerErr) {
 		t.Fatalf("a planning agent handed its thread off: failed=%v setup marker=%v: %s", failed, markerErr, text)
 	}
-	if text, failed, markerErr := handoff("Supervised", "supervised-handoff", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)); failed || !os.IsNotExist(markerErr) {
+	if text, failed, markerErr := handoff("Supervised", supervised, map[string]any{"branch": "supervised-handoff"}); failed || !os.IsNotExist(markerErr) {
 		t.Fatalf("a supervised agent's handoff: failed=%v setup marker=%v: %s", failed, markerErr, text)
 	}
-	if text, failed, markerErr := handoff("Full access", "full-access-handoff", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)); failed || markerErr != nil {
+	if text, failed, markerErr := handoff("Supervised setup", supervised, map[string]any{"branch": "supervised-setup-handoff", "runSetupScript": true}); !failed || !os.IsNotExist(markerErr) {
+		t.Fatalf("a supervised agent that asked for the setup scripts was not refused: failed=%v setup marker=%v: %s", failed, markerErr, text)
+	}
+	if text, failed, markerErr := handoff("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault), map[string]any{"branch": "full-access-handoff"}); failed || markerErr != nil {
 		t.Fatalf("a full-access agent's handoff: failed=%v setup marker=%v: %s", failed, markerErr, text)
 	}
 }

@@ -19,14 +19,21 @@ import (
 const tickInterval = 5 * time.Second
 
 var (
-	errTaskNotFound = errors.New("scheduled task not found")
-	errTaskRunning  = errors.New("scheduled task is already running")
-	errTaskNotDue   = errors.New("scheduled task is not due")
+	errTaskNotFound   = errors.New("scheduled task not found")
+	errTaskRunning    = errors.New("scheduled task is already running")
+	errTaskNotDue     = errors.New("scheduled task is not due")
+	errRunInterrupted = errors.New("xocode stopped before it saved whether this run started")
 )
+
+type Engine interface {
+	CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
+	SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (orchestrator.SendMessageResult, error)
+	GetThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error)
+}
 
 type Scheduler struct {
 	store  *store.Store
-	engine *orchestrator.Engine
+	engine Engine
 	clock  func() time.Time
 
 	mu      sync.Mutex
@@ -36,7 +43,7 @@ type Scheduler struct {
 	wg      sync.WaitGroup
 }
 
-func New(st *store.Store, engine *orchestrator.Engine) *Scheduler {
+func New(st *store.Store, engine Engine) *Scheduler {
 	return &Scheduler{
 		store:   st,
 		engine:  engine,
@@ -44,6 +51,22 @@ func New(st *store.Store, engine *orchestrator.Engine) *Scheduler {
 		running: map[domain.ScheduledTaskID]bool{},
 		wakeCh:  make(chan struct{}, 1),
 	}
+}
+
+func SettleInterruptedRuns(ctx context.Context, tasks *store.ScheduledTaskStore, now time.Time) error {
+	all, err := tasks.List(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, task := range all {
+		if task.LastRunStatus != domain.ScheduledTaskStatusRunning {
+			continue
+		}
+		if err := tasks.Upsert(ctx, finishRun(task, nil, errRunInterrupted, now)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Scheduler) Start(ctx context.Context) {

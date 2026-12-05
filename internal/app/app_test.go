@@ -1070,6 +1070,39 @@ steps:
 	}
 }
 
+func TestAScheduledRunCutShortByAStopShowsAsFailedAfterRestart(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	stopped := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")))
+	startedAt := time.Now().Add(-time.Minute).UTC()
+	task := domain.ScheduledTask{
+		ID:            domain.NewScheduledTaskID(),
+		ProjectID:     "prj_release",
+		Prompt:        "Ship the release",
+		Schedule:      domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &startedAt},
+		LastRunAt:     &startedAt,
+		LastRunStatus: domain.ScheduledTaskStatusRunning,
+		RunCount:      1,
+	}
+	if err := stopped.Store().ScheduledTasks().Upsert(ctx, task); err != nil {
+		t.Fatalf("save the claimed run: %v", err)
+	}
+	if err := stopped.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	restarted := openRelayApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")))
+	settled, _, err := restarted.Store().ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("read task: %v", err)
+	}
+	if settled.LastRunStatus != domain.ScheduledTaskStatusFailed || settled.LastRunError == "" {
+		t.Fatalf("a run left running by a stopped process: lastRunStatus=%s lastRunError=%q", settled.LastRunStatus, settled.LastRunError)
+	}
+}
+
 func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
