@@ -224,9 +224,7 @@ func TestSettleScriptsWaitForTheLastOpenThreadInASharedWorktree(t *testing.T) {
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("settle scripts ran while another open thread still used the worktree: %v", err)
 	}
-	settle(owner, false)
 	settle(sharer, true)
-	settle(owner, true)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("settle scripts did not run once the last thread in the worktree settled: %v", err)
 	}

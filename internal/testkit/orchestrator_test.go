@@ -4829,3 +4829,41 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 		}
 	}
 }
+
+func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	marker := filepath.Join(h.TempDir, "settle-script-ran")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: fmt.Sprintf("touch %q", marker), Settle: true}}
+	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"done"}})
+	threadID := h.CreateThread("native subagents", onInstance(h.Mock), func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	}).Thread.ID
+	runID := startTurn(h, threadID, "explore the code")
+	n := nativeSubagentRun{h: h, threadID: threadID, runID: runID, attempt: activeAttempt(waitForRunningRun(h, threadID, runID), runID)}
+	if _, err := h.Engine.SetThreadPendingSettle(ctx, threadID, true); err != nil {
+		t.Fatalf("SetThreadPendingSettle: %v", err)
+	}
+	sub := n.start("explore")
+	n.finishTurn()
+	if n.projection().Thread.SettledAt == nil {
+		t.Fatal("expected the pending settle to settle the thread at the end of its turn")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle scripts ran while a native subagent was still working in the worktree: %v", err)
+	}
+
+	ended := sub
+	ended.Status = domain.SubagentStatusCompleted
+	n.report(ended)
+	waitForSettledEffects(t, h, threadID)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle scripts ran later for a settle that skipped them: %v", err)
+	}
+}

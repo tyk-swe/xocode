@@ -322,7 +322,7 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 	}, nil, nil); err != nil {
 		return err
 	}
-	if !wasSettled {
+	if !wasSettled && !slices.ContainsFunc(change.proj.Subagents, domain.Subagent.IsRunning) {
 		change.addEffect(domain.NewCommandID(), domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	}
 	return nil
