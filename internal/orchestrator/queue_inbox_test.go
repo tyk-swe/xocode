@@ -1648,8 +1648,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 
 func TestWorktreeHandoffWithoutAContinuationStartsTheReleasedQueue(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := t.Context()
 
 	env := newOrchestratorTestEnv(t, true)
 	tid := env.createThread("Handoff", false).Thread.ID

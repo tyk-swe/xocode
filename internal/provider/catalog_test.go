@@ -164,6 +164,11 @@ func TestTextDeltaCoalescerCompletionIsPublishedAfterAnInFlightFlush(t *testing.
 	completed := make(chan string, 1)
 	go func() { completed <- c.Complete("t1", "i1", "text", "", false) }()
 	time.Sleep(100 * time.Millisecond)
+	select {
+	case got := <-completed:
+		t.Fatalf("Complete returned %q while a flush was still publishing", got)
+	default:
+	}
 	close(release)
 	if got := <-completed; got != "Hello world" {
 		t.Fatalf("Complete = %q, want %q", got, "Hello world")
