@@ -1603,6 +1603,34 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 		t.Fatalf("expected the command to be shown once in the prompt, got %d:\n%s", got, prompt)
 	}
 	assertScreen(t, m, []string{"network https example.com"}, []string{"cwd "})
+
+	grantID := domain.TurnItemID("itm_grant")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: grantID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: "docker network ls /outside/x write"}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_grant", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &grantID, Prompt: "docker network ls /outside/x write\ncwd " + m.activeWorkspaceDir() + "\nnetwork\nwrite /outside/x",
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "network"); got != 2 {
+		t.Fatalf("expected the network grant to be shown next to the command that mentions network, got %d:\n%s", got, prompt)
+	}
+	assertScreen(t, m, []string{"write /outside/x"}, []string{"cwd "})
+
+	heredocID := domain.TurnItemID("itm_heredoc")
+	heredoc := "cat <<EOF\nhello from line two\nEOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: heredocID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: heredoc}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_heredoc", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &heredocID, Prompt: heredoc + "\ncwd " + m.activeWorkspaceDir(),
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "hello from line two"); got != 1 {
+		t.Fatalf("expected every line of a multi-line command to be shown once, got %d:\n%s", got, prompt)
+	}
 }
 
 func TestQuestionPromptCollectsEveryAnswer(t *testing.T) {

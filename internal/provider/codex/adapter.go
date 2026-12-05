@@ -540,6 +540,15 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		s.mu.Unlock()
 		return provider.ErrSessionStopped
 	}
+	if s.pendingByThread[nativeThreadID] != nil {
+		s.mu.Unlock()
+		return &provider.AdapterError{
+			Driver:              domain.DriverCodex,
+			Class:               domain.FailureClassProviderError,
+			Message:             "Codex has not confirmed whether the previous turn on this thread started, try again shortly",
+			RefusedBeforePrompt: true,
+		}
+	}
 	s.pendingByThread[nativeThreadID] = turn
 	s.ownThreads[nativeThreadID] = struct{}{}
 	s.activeByAppID[turnID] = turn
@@ -787,7 +796,6 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return provider.ThreadSnapshot{}, err
 	}
 
-	var headRef *domain.ProviderRef
 	switch input.Target.Type {
 	case "thread_start":
 	case "provider_turn":
@@ -798,7 +806,6 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 				Message: "cannot roll back Codex thread without a target turn",
 			}
 		}
-		headRef = input.Target.ProviderTurn.NativeTurnRef
 	default:
 		return provider.ThreadSnapshot{}, &provider.AdapterError{
 			Driver:  domain.DriverCodex,
@@ -807,6 +814,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		}
 	}
 
+	headRef := nativeRollbackHead(input.Target, input.ProviderThreadTurns)
 	laterTurns := slices.ContainsFunc(input.ProviderThreadTurns, func(t domain.ProviderTurn) bool {
 		return input.Target.Type == "thread_start" || t.Ordinal > input.Target.ProviderTurn.Ordinal
 	})
@@ -827,7 +835,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}
 	s.rememberToolThread(nativeThreadID, input.Tools)
 
-	res, err := s.rollbackOrRevert(ctx, nativeThreadID, input.Target)
+	res, err := s.rollbackOrRevert(ctx, nativeThreadID, headRef)
 	if err != nil {
 		return provider.ThreadSnapshot{}, err
 	}
@@ -850,9 +858,9 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}, nil
 }
 
-func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, target provider.RollbackTarget) (ThreadRevertResult, error) {
+func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, head *domain.ProviderRef) (ThreadRevertResult, error) {
 	var res ThreadRevertResult
-	removed, err := s.nativeTurnsAfter(ctx, nativeThreadID, target)
+	removed, err := s.nativeTurnsAfter(ctx, nativeThreadID, head)
 	if err != nil || len(removed) == 0 {
 		return res, err
 	}
@@ -876,15 +884,23 @@ func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, t
 	return res, nil
 }
 
-func (s *Session) nativeTurnsAfter(ctx context.Context, nativeThreadID string, target provider.RollbackTarget) ([]string, error) {
+func nativeRollbackHead(target provider.RollbackTarget, turns []domain.ProviderTurn) *domain.ProviderRef {
+	if target.Type != "provider_turn" {
+		return nil
+	}
+	reached := slices.DeleteFunc(append(slices.Clone(turns), *target.ProviderTurn), func(t domain.ProviderTurn) bool {
+		return t.Ordinal > target.ProviderTurn.Ordinal || t.NativeTurnRef == nil || t.NativeTurnRef.NativeID == ""
+	})
+	if len(reached) == 0 {
+		return nil
+	}
+	return slices.MaxFunc(reached, func(a, b domain.ProviderTurn) int { return cmp.Compare(a.Ordinal, b.Ordinal) }).NativeTurnRef
+}
+
+func (s *Session) nativeTurnsAfter(ctx context.Context, nativeThreadID string, head *domain.ProviderRef) ([]string, error) {
 	targetID := ""
-	if target.Type == "provider_turn" {
-		if ref := target.ProviderTurn.NativeTurnRef; ref != nil {
-			targetID = ref.NativeID
-		}
-		if targetID == "" {
-			return nil, rollbackBoundaryError("the rollback target has no native Codex turn")
-		}
+	if head != nil {
+		targetID = head.NativeID
 	}
 	var newestFirst []string
 	var cursor *string

@@ -646,7 +646,9 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
 	}
 	if granted := FormatPermissionsApprovalPrompt(extra); granted != "" {
-		lines = append(lines, granted)
+		for _, grant := range strings.Split(granted, "\n") {
+			lines = append(lines, "also grants "+grant)
+		}
 	}
 	return strings.Join(lines, "\n")
 }

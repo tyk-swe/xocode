@@ -223,15 +223,40 @@ func (p Permission) head(width int) sheet {
 }
 
 func unshownText(root, subject, text string) string {
-	shown := strings.Fields(subject)
-	missing := func(word string) bool {
-		return !slices.Contains(shown, strings.TrimSuffix(word, ":")) && !slices.Contains(shown, word)
+	subjectLines := strings.Split(ui.RelativeText(root, subject), "\n")
+	shown := make([]string, len(subjectLines))
+	for i, line := range subjectLines {
+		shown[i] = phrase(unmarked(line))
 	}
 	repeated := func(line string) bool {
-		return line == "cwd "+strings.TrimSuffix(root, "/") || !slices.ContainsFunc(strings.Fields(line), missing)
+		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/") || slices.Contains(shown, phrase(line))
 	}
 	lines := strings.Split(ui.RelativeText(root, text), "\n")
 	return strings.Join(slices.DeleteFunc(lines, repeated), "\n")
+}
+
+const (
+	commandMarker = "$ "
+	editMarker    = "← "
+	readMarker    = "→ "
+	toolMarker    = "⚙ "
+)
+
+func unmarked(line string) string {
+	for _, marker := range []string{commandMarker, editMarker, readMarker, toolMarker} {
+		if rest, ok := strings.CutPrefix(line, marker); ok {
+			return rest
+		}
+	}
+	return line
+}
+
+func phrase(line string) string {
+	words := strings.Fields(line)
+	for i, word := range words {
+		words[i] = strings.TrimSuffix(word, ":")
+	}
+	return strings.Join(words, " ")
 }
 
 func computeSubject(item *domain.TurnItem, files []diffview.File, root string) string {
@@ -239,7 +264,7 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 		return ""
 	}
 	if item.Command != "" {
-		return "$ " + item.Command
+		return commandMarker + item.Command
 	}
 	verb := "Edit"
 	if path.Base(item.ToolName) == "Write" {
@@ -247,20 +272,20 @@ func computeSubject(item *domain.TurnItem, files []diffview.File, root string) s
 	}
 	var lines []string
 	for _, file := range files {
-		lines = append(lines, "← "+verb+" "+ui.RelativePath(root, file.Path))
+		lines = append(lines, editMarker+verb+" "+ui.RelativePath(root, file.Path))
 	}
 	if len(lines) == 0 {
 		for _, change := range item.FileChanges {
-			lines = append(lines, "← "+change.Operation+" "+ui.RelativePath(root, change.Path))
+			lines = append(lines, editMarker+change.Operation+" "+ui.RelativePath(root, change.Path))
 		}
 	}
 	switch {
 	case len(lines) > 0:
 		return strings.Join(lines, "\n")
 	case item.Type == domain.TurnItemFileRead && item.FileName != "":
-		return "→ Read " + ui.RelativePath(root, item.FileName)
+		return readMarker + "Read " + ui.RelativePath(root, item.FileName)
 	case item.ToolName != "":
-		return strings.TrimSpace("⚙ " + item.ToolName + " " + compactInput(item.Input))
+		return strings.TrimSpace(toolMarker + item.ToolName + " " + compactInput(item.Input))
 	default:
 		return ""
 	}
@@ -342,7 +367,7 @@ func (p Permission) renderBody(width int) []string {
 			}
 			return rows
 		}
-		if strings.HasPrefix(p.subject, "← ") {
+		if strings.HasPrefix(p.subject, editMarker) {
 			return wrapped(p.subject, width, muted)
 		}
 	}

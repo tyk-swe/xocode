@@ -84,15 +84,8 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":%q,"turns":[{"id":"codex_turn_1","items":[{"id":"itm_big","type":"agentMessage","text":"%s"}]}]}}}`+"\n",
 			id.Key(), threadID, strings.Repeat("x", MaxIncomingMessageBytes))
 	}
-	sendHistory := func(id RPCID, threadID string) {
-		turns := make([]map[string]any, 0, len(nativeHistory))
-		for _, turnID := range nativeHistory {
-			turns = append(turns, map[string]any{
-				"id":    turnID,
-				"items": []map[string]any{{"id": "itm_" + turnID, "type": "agentMessage", "text": turnID}},
-			})
-		}
-		sendResult(id, map[string]any{"thread": map[string]any{"id": threadID, "turns": turns}})
+	sendRevertedThread := func(id RPCID, threadID string) {
+		sendResult(id, map[string]any{"thread": map[string]any{"id": threadID, "turns": []any{}}})
 	}
 
 	for {
@@ -279,7 +272,7 @@ func TestHelperProcess(t *testing.T) {
 				continue
 			}
 			nativeHistory = nativeHistory[:max(0, len(nativeHistory)-p.NumTurns)]
-			sendHistory(id, p.ThreadID)
+			sendRevertedThread(id, p.ThreadID)
 
 		case "thread/revert":
 			var p ThreadRevertParams
@@ -295,7 +288,7 @@ func TestHelperProcess(t *testing.T) {
 			if cut := slices.Index(nativeHistory, p.BeforeTurnID); cut >= 0 {
 				nativeHistory = nativeHistory[:cut]
 			}
-			sendHistory(id, p.ThreadID)
+			sendRevertedThread(id, p.ThreadID)
 
 		case "thread/turns/list":
 			var p ThreadTurnsListParams
@@ -839,6 +832,17 @@ func TestHelperProcess(t *testing.T) {
 				})
 
 			case "start_reply_stalls":
+				if turnSeq > 1 {
+					sendResult(id, map[string]any{"turn": map[string]any{"id": nativeTurnID, "status": "inProgress"}})
+					sendNotif("turn/completed", map[string]any{
+						"threadId": p.ThreadID,
+						"turn":     map[string]any{"id": nativeTurnID, "status": "completed"},
+					})
+					continue
+				}
+				if release := readMsg(); release != nil && release.ID != nil {
+					sendResult(*release.ID, map[string]any{})
+				}
 				sendNotif("turn/started", map[string]any{
 					"threadId": p.ThreadID,
 					"turn":     map[string]any{"id": nativeTurnID, "status": "inProgress"},
@@ -1529,18 +1533,32 @@ func TestStartTimeoutStopsATurnCodexAlreadyStarted(t *testing.T) {
 	if !errors.Is(startErr, context.DeadlineExceeded) || (errors.As(startErr, &adapterErr) && adapterErr.RefusedBeforePrompt) {
 		t.Fatalf("a start whose delivery is unknown must time out without claiming Codex refused it, got %v", startErr)
 	}
+
+	nextCtx, cancelNext := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelNext()
+	nextErr := sess.StartTurn(nextCtx, makeCodexTurnInput(threadID, pt, "sent while Codex is silent", policy, ""))
+	if !errors.As(nextErr, &adapterErr) || !adapterErr.RefusedBeforePrompt {
+		t.Fatalf("a prompt sent before Codex confirms the abandoned turn must be refused before it reaches Codex, got %v", nextErr)
+	}
+	if err := sess.(*Session).client.Request(nextCtx, "test/release", nil, nil); err != nil {
+		t.Fatalf("releasing the stalled turn: %v", err)
+	}
+
 	for {
 		ev := nextCodexEvent(t, sess)
 		if ev.Type != provider.EventTurnTerminal {
 			continue
 		}
-		if ev.TerminalStatus != domain.RunStatusInterrupted || ev.ProviderTurn == nil || ev.ProviderTurn.NativeTurnRef == nil {
+		if ev.TerminalStatus != domain.RunStatusInterrupted || ev.ProviderTurn == nil || ev.ProviderTurn.NativeTurnRef == nil || ev.ProviderTurn.NativeTurnRef.NativeID != "codex_turn_1" {
 			t.Fatalf("the turn Codex started must be stopped and settled, got %+v", ev)
 		}
 		if got := sess.ProviderSession().Status; got != domain.ProviderSessionReady {
 			t.Fatalf("session should be ready after the abandoned turn settles, got %s", got)
 		}
-		return
+		break
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "after the abandoned turn settled", policy, "")); err != nil {
+		t.Fatalf("StartTurn after the abandoned turn settled: %v", err)
 	}
 }
 
@@ -1741,50 +1759,66 @@ func TestRollbackCutsNativeHistoryRightAfterTheTarget(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
-	ref := func(nativeID string) *domain.ProviderRef {
-		return &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: nativeID, Strength: domain.NativeRefStrong}
+	saved := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: "codex_thr_saved", Strength: domain.NativeRefStrong},
 	}
-	saved := domain.ProviderThread{ID: domain.NewProviderThreadID(), NativeThreadRef: ref("codex_thr_saved")}
+	turn := func(ordinal int, nativeID string) domain.ProviderTurn {
+		if nativeID == "" {
+			return domain.ProviderTurn{ID: domain.NewProviderTurnID(), Ordinal: ordinal, Status: domain.ProviderTurnFailed}
+		}
+		ref := &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: nativeID, Strength: domain.NativeRefStrong}
+		return domain.ProviderTurn{ID: domain.NewProviderTurnID(), Ordinal: ordinal, Status: domain.ProviderTurnCompleted, NativeTurnRef: ref}
+	}
+	cases := []struct {
+		name   string
+		turns  []domain.ProviderTurn
+		target int
+		kept   []string
+	}{
+		{"later records never reached Codex", []domain.ProviderTurn{turn(1, "codex_turn_1"), turn(2, ""), turn(3, ""), turn(4, "codex_turn_3")}, 0, []string{"codex_turn_1"}},
+		{"target never reached Codex", []domain.ProviderTurn{turn(1, "codex_turn_1"), turn(2, ""), turn(3, "codex_turn_2"), turn(4, "codex_turn_3")}, 1, []string{"codex_turn_1"}},
+		{"first turn never reached Codex", []domain.ProviderTurn{turn(1, ""), turn(2, "codex_turn_1"), turn(3, "codex_turn_2"), turn(4, "codex_turn_3")}, 0, []string{}},
+		{"target missing from Codex history", []domain.ProviderTurn{turn(1, "codex_turn_unknown"), turn(2, "codex_turn_2")}, 0, nil},
+	}
 	for _, mode := range []string{"rollback", "revert_unknown_variant"} {
-		t.Run(mode, func(t *testing.T) {
-			threadID := domain.NewThreadID()
-			sess, err := newFakeCodexAdapter(t, mode).OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
-			if err != nil {
-				t.Fatalf("OpenSession: %v", err)
-			}
-			defer sess.Close(ctx)
-			rollback := func(target domain.ProviderTurn) (provider.ThreadSnapshot, error) {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				turns := []domain.ProviderTurn{
-					target,
-					{ID: domain.NewProviderTurnID(), Ordinal: 2, Status: domain.ProviderTurnFailed},
-					{ID: domain.NewProviderTurnID(), Ordinal: 3, Status: domain.ProviderTurnFailed},
-					{ID: domain.NewProviderTurnID(), Ordinal: 4, NativeTurnRef: ref("codex_turn_3")},
+				sess, err := newFakeCodexAdapter(t, mode).OpenSession(ctx, provider.OpenSessionInput{ThreadID: domain.NewThreadID(), RuntimePolicy: policy})
+				if err != nil {
+					t.Fatalf("OpenSession: %v", err)
 				}
-				return sess.RollbackThread(ctx, provider.RollbackThreadInput{
+				defer sess.Close(ctx)
+				_, err = sess.RollbackThread(ctx, provider.RollbackThreadInput{
 					ProviderThread:      saved,
-					ProviderThreadTurns: turns,
-					Target:              provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &target},
+					ProviderThreadTurns: tc.turns,
+					Target:              provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &tc.turns[tc.target]},
 				})
-			}
-
-			snap, err := rollback(domain.ProviderTurn{ID: domain.NewProviderTurnID(), Ordinal: 1, NativeTurnRef: ref("codex_turn_1")})
-			if err != nil {
-				t.Fatalf("RollbackThread: %v", err)
-			}
-			var kept []string
-			for _, msg := range snap.Messages {
-				kept = append(kept, msg.Text)
-			}
-			if !slices.Equal(kept, []string{"codex_turn_1"}) {
-				t.Fatalf("rolling back to the first turn must drop exactly the later native turns, Codex kept %v", kept)
-			}
-
-			if _, err := rollback(domain.ProviderTurn{ID: domain.NewProviderTurnID(), Ordinal: 1, NativeTurnRef: ref("codex_turn_unknown")}); err == nil {
-				t.Fatal("rollback must fail when the target turn is not in Codex history")
-			}
-		})
+				if tc.kept == nil {
+					if err == nil {
+						t.Fatal("rollback must fail when the target turn is not in Codex history")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("RollbackThread: %v", err)
+				}
+				var page ThreadTurnsListResult
+				if err := sess.(*Session).client.Request(ctx, "thread/turns/list", ThreadTurnsListParams{ThreadID: "codex_thr_saved", Limit: 10, SortDirection: "asc"}, &page); err != nil {
+					t.Fatalf("thread/turns/list: %v", err)
+				}
+				kept := []string{}
+				for _, summary := range page.Data {
+					kept = append(kept, summary.ID)
+				}
+				if !slices.Equal(kept, tc.kept) {
+					t.Fatalf("Codex kept %v after the rollback, want %v", kept, tc.kept)
+				}
+			})
+		}
 	}
 }
 
