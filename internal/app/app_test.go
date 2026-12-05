@@ -1635,6 +1635,102 @@ func TestAScheduledRunCutShortByAStopShowsAsFailedAfterRestart(t *testing.T) {
 	}
 }
 
+func TestResumedAgentStepIgnoresAnUnrelatedRunOnItsThread(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repoDir := filepath.Join(t.TempDir(), "unrelated")
+	initTestGitRepo(t, repoDir)
+	def, err := workflow.Parse([]byte(`
+name: review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    prompt: "Review the change"
+`), "review.yaml")
+	if err != nil {
+		t.Fatalf("parse workflow: %v", err)
+	}
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(
+		mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}},
+		mock.TurnScript{TextDeltas: []string{"Unrelated answer"}, WaitForSteer: true},
+		mock.TurnScript{TextDeltas: []string{"Task findings"}},
+		mock.TurnScript{TextDeltas: []string{"Unrelated task follow-up"}},
+		mock.TurnScript{TextDeltas: []string{"Workflow answer"}},
+	)
+	a := openRelayApp(t, ctx, t.TempDir(), adapter)
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("add project: %v", err)
+	}
+
+	paused, err := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
+	if !errors.Is(err, workflow.ErrStepFailed) {
+		t.Fatalf("a failed agent run should pause the workflow, got %s: %v", paused.Status, err)
+	}
+	detail, _, err := a.Workflows().GetRun(ctx, paused.ID)
+	if err != nil || detail.Steps[0].ThreadID == nil {
+		t.Fatalf("read paused run: %+v %v", detail.Steps, err)
+	}
+	stepThread := *detail.Steps[0].ThreadID
+	send := func(text string, mode domain.DispatchModeType) {
+		t.Helper()
+		if _, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: stepThread, Type: domain.CmdMessageDispatch},
+			Text:         text,
+			DispatchMode: domain.DispatchMode{Type: mode},
+			CreatedBy:    domain.ActorUser,
+		}); err != nil {
+			t.Fatalf("send %q: %v", text, err)
+		}
+	}
+	until := func(waitingFor string, ready func(domain.ThreadProjection) bool) {
+		t.Helper()
+		for {
+			proj, _, err := a.Engine().GetThreadProjection(ctx, stepThread)
+			if err != nil {
+				t.Fatalf("read step thread: %v", err)
+			}
+			if ready(proj) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s: %+v", waitingFor, proj.Runs)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	send("something else", domain.DispatchStartImmediately)
+	until("the unrelated prompt to start", func(proj domain.ThreadProjection) bool {
+		return slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	if _, err := a.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{ParentThreadID: stepThread, Task: "Look around"}); err != nil {
+		t.Fatalf("delegate from the unrelated prompt: %v", err)
+	}
+	send("finish", domain.DispatchSteerActive)
+	until("the unrelated task to report back", func(proj domain.ThreadProjection) bool {
+		return len(proj.Runs) == 3 && proj.Runs[2].Status == domain.RunStatusCompleted
+	})
+
+	resumed, err := a.Workflows().Resume(ctx, paused.ID)
+	if err != nil || resumed.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("resume: %s %v", resumed.Status, err)
+	}
+	detail, _, err = a.Workflows().GetRun(ctx, paused.ID)
+	if err != nil {
+		t.Fatalf("read resumed run: %v", err)
+	}
+	if output := detail.Steps[0].Output; output != "Workflow answer" {
+		t.Fatalf("resume should send the workflow prompt again instead of adopting the unrelated run, got %q after %d prompts", output, len(adapter.StartCalls()))
+	}
+}
+
 func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

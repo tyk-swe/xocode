@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -317,6 +318,39 @@ func TestBuildThreadShellCountsSubagents(t *testing.T) {
 	}
 	if !proj.AwaitsDelegatedWork() {
 		t.Fatal("expected AwaitsDelegatedWork to report true when subagents are running")
+	}
+}
+
+func TestFollowUpRunsAreOnlyThoseLinkedToTheAttempt(t *testing.T) {
+	session := ProviderSessionID("session")
+	proj := ThreadProjection{}
+	add := func(status RunStatus, message ConversationMessage, continues *ProviderSessionID) Run {
+		run := Run{
+			ID: NewRunID(), Ordinal: len(proj.Runs) + 1, UserMessageID: message.ID, Status: status, ContinuesSessionID: continues,
+		}
+		proj.Messages = append(proj.Messages, message)
+		proj.Runs = append(proj.Runs, run)
+		return run
+	}
+	prompt := func() ConversationMessage { return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorUser} }
+	reportOfTaskFrom := func(spawner Run) ConversationMessage {
+		child := NewThreadID()
+		proj.Subagents = append(proj.Subagents, Subagent{ID: NewNodeID(), RunID: &spawner.ID, ChildThreadID: &child})
+		return ConversationMessage{ID: NewMessageID(), CreatedBy: ActorAgent, SenderThreadID: &child}
+	}
+
+	attempt := add(RunStatusFailed, prompt(), nil)
+	report := add(RunStatusCompleted, reportOfTaskFrom(attempt), nil)
+	continuation := add(RunStatusCompleted, prompt(), &session)
+	nestedReport := add(RunStatusCompleted, reportOfTaskFrom(report), nil)
+	unrelated := add(RunStatusCompleted, prompt(), nil)
+	add(RunStatusCompleted, reportOfTaskFrom(unrelated), nil)
+	add(RunStatusCompleted, prompt(), &session)
+
+	got := proj.FollowUpRuns(attempt)
+	want := []RunID{report.ID, continuation.ID, nestedReport.ID}
+	if !slices.EqualFunc(got, want, func(run Run, id RunID) bool { return run.ID == id }) {
+		t.Fatalf("follow-ups should be only the runs linked to the attempt, got %+v", got)
 	}
 }
 

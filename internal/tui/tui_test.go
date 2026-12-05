@@ -1076,16 +1076,16 @@ func (f *fakeBackend) ListWorkflowDefs(_ context.Context, projectID domain.Proje
 	return append([]WorkflowDefinition(nil), f.workflowDefs[projectID]...), nil
 }
 
-func (f *fakeBackend) StartWorkflow(_ context.Context, projectID domain.ProjectID, nameOrPath string, _ map[string]any) (WorkflowOverview, error) {
+func (f *fakeBackend) StartWorkflow(_ context.Context, projectID domain.ProjectID, name string, _ map[string]any) (WorkflowOverview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.startedWorkflows = append(f.startedWorkflows, nameOrPath)
+	f.startedWorkflows = append(f.startedWorkflows, name)
 	overview := WorkflowOverview{
 		Run: domain.WorkflowRun{
 			ID:           domain.WorkflowRunID(fmt.Sprintf("wfr_started_%d", len(f.startedWorkflows))),
 			ProjectID:    projectID,
-			WorkflowName: nameOrPath,
-			Title:        nameOrPath,
+			WorkflowName: name,
+			Title:        name,
 			Status:       domain.WorkflowRunCompleted,
 		},
 	}

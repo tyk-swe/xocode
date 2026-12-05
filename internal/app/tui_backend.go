@@ -490,7 +490,7 @@ func (b *TUIBackend) ListWorkflowDefs(ctx context.Context, projectID domain.Proj
 	return out, nil
 }
 
-func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.ProjectID, nameOrPath string, inputs map[string]any) (tui.WorkflowOverview, error) {
+func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any) (tui.WorkflowOverview, error) {
 	proj, ok, err := b.app.engine.GetProject(ctx, projectID)
 	if err != nil {
 		return tui.WorkflowOverview{}, err
@@ -498,12 +498,12 @@ func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.Project
 	if !ok {
 		return tui.WorkflowOverview{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, projectID)
 	}
-	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, nameOrPath)
+	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, name)
 	if err != nil {
 		return tui.WorkflowOverview{}, err
 	}
 	if !found {
-		return tui.WorkflowOverview{}, fmt.Errorf("workflow definition %q not found", nameOrPath)
+		return tui.WorkflowOverview{}, fmt.Errorf("workflow definition %q not found", name)
 	}
 	run, err := b.app.workflows.Start(ctx, def, proj.ID, proj.WorkspaceRoot, inputs, "")
 	overview := tui.WorkflowOverview{Run: run}
