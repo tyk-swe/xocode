@@ -600,9 +600,9 @@ func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 		{"reading another project's run", map[string]any{"action": "read", "runId": string(foreign.ID)}},
 		{"resuming another project's run", map[string]any{"action": "resume", "runId": string(foreign.ID)}},
 		{"cancelling another project's run", map[string]any{"action": "cancel", "runId": string(foreign.ID)}},
-		{"answering this project's question", map[string]any{"action": "signal", "runId": string(own.ID), "value": answer}},
+		{"answering this project's question", map[string]any{"action": "signal", "runId": string(own.ID), "wait": "approve", "value": answer}},
 		{"answering whichever question is open", map[string]any{"action": "signal", "value": answer}},
-		{"withdrawing this project's question", map[string]any{"action": "withdraw", "runId": string(own.ID)}},
+		{"withdrawing this project's question", map[string]any{"action": "withdraw", "runId": string(own.ID), "wait": "approve"}},
 	} {
 		if text, failed := call(t, session, "xo_workflow", attempt.arguments); !failed {
 			t.Errorf("xo_workflow allowed %s: %s", attempt.name, text)
@@ -611,6 +611,49 @@ func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 	pending, err := user.ListOpenAsks(ctx, "")
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("an agent changed the user's open questions: %+v (err=%v)", pending, err)
+	}
+}
+
+func TestAgentsCanSignalExternalWorkflowWaits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	_, tools := runningThread(t, h, "Agent", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	def, err := workflow.Parse([]byte(`name: automation-wait
+steps:
+  - id: external
+    type: wait
+    channel: deploy-finished
+  - id: finish
+    type: shell
+    cmd: "printf '%s' {{shellQuote .Steps.external.Value}}"
+`), "automation-wait.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	run, err := workflow.NewRunner(h.Store, nil).Start(ctx, def, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected the run to wait, got %s", run.Status)
+	}
+
+	result := reply[struct {
+		Run domain.WorkflowRun `json:"run"`
+	}](t, session, "xo_workflow", map[string]any{
+		"action": "signal", "runId": string(run.ID), "wait": "external", "value": "ready",
+	})
+	if result.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected the agent's signal to wake and complete the run, got %+v", result)
+	}
+	detail, ok, err := workflow.NewRunner(h.Store, nil).GetRun(ctx, run.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetRunDetail: ok=%v err=%v", ok, err)
+	}
+	if detail.Steps[1].Output != "ready" {
+		t.Fatalf("expected the shell step to see the signal value, got %+v", detail.Steps[1])
 	}
 }
 

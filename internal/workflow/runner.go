@@ -72,6 +72,7 @@ const (
 	EventStepFailed    EventType = "step.failed"
 	EventAskCreated    EventType = "ask.created"
 	EventAskAnswered   EventType = "ask.answered"
+	EventAskWithdrawn  EventType = "ask.withdrawn"
 	EventAskCancelled  EventType = "ask.cancelled"
 )
 
@@ -445,6 +446,16 @@ func (r *Runner) AnswerAsk(
 	askID domain.WorkflowAskID,
 	answer AskAnswer,
 ) (domain.WorkflowAsk, error) {
+	return r.settleAsk(ctx, runID, askID, domain.WorkflowAskAnswered, answer)
+}
+
+func (r *Runner) settleAsk(
+	ctx context.Context,
+	runID domain.WorkflowRunID,
+	askID domain.WorkflowAskID,
+	status domain.WorkflowAskStatus,
+	answer AskAnswer,
+) (domain.WorkflowAsk, error) {
 	now := r.now().UTC()
 	var updatedRun domain.WorkflowRun
 	var updatedAsk domain.WorkflowAsk
@@ -478,12 +489,14 @@ func (r *Runner) AnswerAsk(
 			updatedAsk = ask
 			return fmt.Errorf("%w: status=%s", ErrRunTerminal, run.Status)
 		}
-		if err := validateAskAnswer(run, ask.StepName, answer); err != nil {
-			return err
+		if status == domain.WorkflowAskAnswered {
+			if err := validateAskAnswer(run, ask.StepName, answer); err != nil {
+				return err
+			}
 		}
 
 		answeredAt := now
-		ask.Status = domain.WorkflowAskAnswered
+		ask.Status = status
 		ask.Choice = answer.Choice
 		ask.Reason = answer.Reason
 		ask.AnsweredAt = &answeredAt
@@ -509,7 +522,7 @@ func (r *Runner) AnswerAsk(
 			break
 		}
 
-		run.Detail = fmt.Sprintf("ask %q answered: %s", ask.StepName, answer.Choice)
+		_, run.Detail = settledAskOutcome(ask)
 		run.UpdatedAt = now
 		if err := ws.UpsertRun(ctx, run); err != nil {
 			return err
@@ -521,11 +534,19 @@ func (r *Runner) AnswerAsk(
 		return updatedAsk, err
 	}
 
-	r.emit(EventAskAnswered, updatedRun, updatedStep, &updatedAsk)
+	event, _ := settledAskOutcome(updatedAsk)
+	r.emit(event, updatedRun, updatedStep, &updatedAsk)
 	if updatedStep != nil {
 		r.emit(EventStepCompleted, updatedRun, updatedStep, &updatedAsk)
 	}
 	return updatedAsk, nil
+}
+
+func settledAskOutcome(ask domain.WorkflowAsk) (EventType, string) {
+	if ask.Status == domain.WorkflowAskWithdrawn {
+		return EventAskWithdrawn, fmt.Sprintf("ask %q withdrawn", ask.StepName)
+	}
+	return EventAskAnswered, fmt.Sprintf("ask %q answered: %s", ask.StepName, ask.Choice)
 }
 
 func validateAskAnswer(run domain.WorkflowRun, stepName string, answer AskAnswer) error {

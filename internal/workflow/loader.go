@@ -28,6 +28,7 @@ const (
 	StepTypeShell StepType = StepType(domain.WorkflowStepShell)
 	StepTypeAgent StepType = StepType(domain.WorkflowStepAgent)
 	StepTypeAsk   StepType = StepType(domain.WorkflowStepAsk)
+	StepTypeWait  StepType = StepType(domain.WorkflowStepWait)
 )
 
 type InputType string
@@ -83,6 +84,7 @@ type StepSpec struct {
 	Title    string            `yaml:"title,omitempty" json:"title,omitempty"`
 	Choices  []AskChoiceSpec   `yaml:"choices,omitempty" json:"choices,omitempty"`
 	OnChoice map[string]string `yaml:"on_choice,omitempty" json:"onChoice,omitempty"`
+	Channel  string            `yaml:"channel,omitempty" json:"channel,omitempty"`
 }
 
 func (s StepSpec) EffectiveCmd() string { return cmp.Or(s.Cmd, s.Command) }
@@ -292,8 +294,12 @@ func validateStep(idx int, step StepSpec, seenIDs map[string]int) error {
 			}
 			seenChoices[ch.Value] = true
 		}
+	case StepTypeWait:
+		if err := validateTemplateSyntax(step.ID+".channel", step.Channel); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("step %q has invalid type %q (expected shell, agent, or ask)", step.ID, step.Type)
+		return fmt.Errorf("step %q has invalid type %q (expected shell, agent, ask, or wait)", step.ID, step.Type)
 	}
 	return nil
 }
@@ -572,6 +578,7 @@ type StepTemplateData struct {
 	ID       string
 	Status   string
 	Output   string
+	Value    any
 	Stdout   string
 	Stderr   string
 	ExitCode int

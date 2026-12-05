@@ -15,7 +15,7 @@ import (
 func (b *toolkitBuilder) registerWorkflowTools() {
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_workflow",
-		Description: "Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, resume, cancel. Only the user answers questions.",
+		Description: "Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. Agents may signal wait steps, but only the user answers or withdraws questions.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleWorkflow)
 }
@@ -26,6 +26,7 @@ type workflowInput struct {
 	Input          map[string]any `json:"input,omitempty"`
 	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
 	RunID          string         `json:"runId,omitempty"`
+	Wait           string         `json:"wait,omitempty"`
 	Status         string         `json:"status,omitempty"`
 	Tag            string         `json:"tag,omitempty"`
 	Subject        string         `json:"subject,omitempty"`
@@ -88,6 +89,48 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			return nil, mapOrchestratorError(err)
 		}
 		return map[string]any{}, nil
+	case "signal":
+		runner, err := b.workflowRunner("xo_workflow signal")
+		if err != nil {
+			return nil, err
+		}
+		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, workflow.SignalAddress{
+			RunID:    domain.WorkflowRunID(input.RunID),
+			Wait:     input.Wait,
+			Workflow: input.Workflow,
+			Channel:  input.Channel,
+		})
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		if b.scope.ThreadID != "" && wait.Step.Kind == domain.WorkflowStepAsk {
+			return nil, fail(ErrCodeCapabilityDenied, "agents cannot answer workflow questions")
+		}
+		if err := b.assertCallerMayResume(ctx, wait.Run); err != nil {
+			return nil, err
+		}
+		run, err := runner.Signal(ctx, wait, input.Value)
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		return map[string]any{"run": run}, nil
+	case "withdraw":
+		if b.scope.ThreadID != "" {
+			return nil, fail(ErrCodeCapabilityDenied, "agents cannot withdraw workflow questions")
+		}
+		runner, err := b.workflowRunner("xo_workflow withdraw")
+		if err != nil {
+			return nil, err
+		}
+		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait})
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		run, err := runner.Withdraw(ctx, wait, input.Reason)
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		return map[string]any{"run": run}, nil
 	case "start":
 		runner, err := b.workflowRunner("xo_workflow start")
 		if err != nil {
@@ -125,19 +168,8 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err != nil {
 			return nil, err
 		}
-		if b.scope.ThreadID != "" {
-			def, parseErr := workflow.Parse([]byte(existingRun.DefinitionRaw), existingRun.SourcePath)
-			if existingRun.DefinitionRaw == "" || parseErr != nil {
-				caller, err := b.projection(ctx, b.scope.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := assertHostAccess(caller.Thread, "resuming a workflow run whose steps cannot be read"); err != nil {
-					return nil, err
-				}
-			} else if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
-				return nil, err
-			}
+		if err := b.assertCallerMayResume(ctx, existingRun); err != nil {
+			return nil, err
 		}
 		run, err := runner.Resume(ctx, existingRun.ID)
 		if err != nil {
@@ -196,6 +228,21 @@ func (b *toolkitBuilder) projectRun(ctx context.Context, runID domain.WorkflowRu
 		return domain.WorkflowRun{}, failf(ErrCodeRunNotFound, "workflow run %q not found in this project", runID)
 	}
 	return run, nil
+}
+
+func (b *toolkitBuilder) assertCallerMayResume(ctx context.Context, run domain.WorkflowRun) error {
+	if b.scope.ThreadID == "" {
+		return nil
+	}
+	def, parseErr := workflow.Parse([]byte(run.DefinitionRaw), run.SourcePath)
+	if run.DefinitionRaw != "" && parseErr == nil {
+		return b.assertCallerWorkflowPermissions(ctx, def)
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return err
+	}
+	return assertHostAccess(caller.Thread, "resuming a workflow run whose steps cannot be read")
 }
 
 func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, def workflow.Definition) error {
