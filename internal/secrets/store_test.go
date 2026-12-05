@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -40,6 +41,52 @@ func TestSecretStorePermissionsAndSweep(t *testing.T) {
 	st.SweepExpired(24 * time.Hour)
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("expected expired temp secret file to be removed")
+	}
+}
+
+func TestTemporarySecretsAreReadOnceAndExpireWhileSavedOnesStay(t *testing.T) {
+	home := t.TempDir()
+	st, err := New(home)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	taken, err := st.PutTemp("relayed answer")
+	if err != nil {
+		t.Fatalf("PutTemp: %v", err)
+	}
+	if value, found, err := st.TakeTemp(taken); err != nil || !found || value != "relayed answer" {
+		t.Fatalf("TakeTemp: value=%q found=%v err=%v", value, found, err)
+	}
+	if _, found, err := st.TakeTemp(taken); err != nil || found {
+		t.Fatalf("a temporary secret was readable twice: found=%v err=%v", found, err)
+	}
+
+	abandoned, err := st.PutTemp("answer a crashed terminal never cleaned up")
+	if err != nil {
+		t.Fatalf("PutTemp: %v", err)
+	}
+	saved, err := st.Put("api key")
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	old := time.Now().Add(-25 * time.Hour)
+	if err := filepath.WalkDir(home, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, old, old)
+	}); err != nil {
+		t.Fatalf("age the store: %v", err)
+	}
+	restarted, err := New(home)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, found, err := restarted.TakeTemp(abandoned); err != nil || found {
+		t.Fatalf("an abandoned temporary secret outlived its lifetime: found=%v err=%v", found, err)
+	}
+	if value, found, err := restarted.Get(saved); err != nil || !found || value != "api key" {
+		t.Fatalf("a saved secret expired: value=%q found=%v err=%v", value, found, err)
 	}
 }
 

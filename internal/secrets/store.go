@@ -45,17 +45,43 @@ func New(homeDir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) secretPath(ref domain.SecretRef) (string, error) {
+func refPath(dir string, ref domain.SecretRef) (string, error) {
 	clean := strings.TrimSpace(string(ref))
 	if clean == "" || strings.ContainsAny(clean, `/\`) || strings.Contains(clean, "..") {
 		return "", fmt.Errorf("invalid secret ref %q", ref)
 	}
-	return filepath.Join(s.secretsDir, clean+".secret"), nil
+	return filepath.Join(dir, clean+".secret"), nil
 }
 
 func (s *Store) Put(value string) (domain.SecretRef, error) {
+	return put(s.secretsDir, value)
+}
+
+func (s *Store) Get(ref domain.SecretRef) (string, bool, error) {
+	return get(s.secretsDir, ref)
+}
+
+func (s *Store) Delete(ref domain.SecretRef) error {
+	return remove(s.secretsDir, ref)
+}
+
+func (s *Store) PutTemp(value string) (domain.SecretRef, error) {
+	s.SweepExpired(tempFileTTL)
+	return put(s.tempDir, value)
+}
+
+func (s *Store) TakeTemp(ref domain.SecretRef) (string, bool, error) {
+	value, found, err := get(s.tempDir, ref)
+	return value, found, errors.Join(err, remove(s.tempDir, ref))
+}
+
+func (s *Store) DeleteTemp(ref domain.SecretRef) error {
+	return remove(s.tempDir, ref)
+}
+
+func put(dir, value string) (domain.SecretRef, error) {
 	ref := domain.NewSecretRef()
-	path, err := s.secretPath(ref)
+	path, err := refPath(dir, ref)
 	if err != nil {
 		return "", err
 	}
@@ -65,8 +91,8 @@ func (s *Store) Put(value string) (domain.SecretRef, error) {
 	return ref, nil
 }
 
-func (s *Store) Get(ref domain.SecretRef) (string, bool, error) {
-	path, err := s.secretPath(ref)
+func get(dir string, ref domain.SecretRef) (string, bool, error) {
+	path, err := refPath(dir, ref)
 	if err != nil {
 		return "", false, err
 	}
@@ -80,8 +106,8 @@ func (s *Store) Get(ref domain.SecretRef) (string, bool, error) {
 	return string(data), true, nil
 }
 
-func (s *Store) Delete(ref domain.SecretRef) error {
-	path, err := s.secretPath(ref)
+func remove(dir string, ref domain.SecretRef) error {
+	path, err := refPath(dir, ref)
 	if err != nil {
 		return err
 	}

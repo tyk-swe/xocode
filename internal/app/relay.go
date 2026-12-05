@@ -157,7 +157,7 @@ func (a *App) sealAnswers(command domain.Command) (domain.Command, func(), error
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode answers: %w", err)
 	}
-	ref, err := a.secrets.Put(string(encoded))
+	ref, err := a.secrets.PutTemp(string(encoded))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -168,7 +168,7 @@ func (a *App) sealAnswers(command domain.Command) (domain.Command, func(), error
 		Feedback:    respond.Feedback,
 		AnswersRef:  ref,
 	}
-	return sealed, func() { _ = a.secrets.Delete(ref) }, nil
+	return sealed, func() { _ = a.secrets.DeleteTemp(ref) }, nil
 }
 
 func (a *App) unsealAnswers(command domain.Command) (domain.Command, error) {
@@ -176,8 +176,8 @@ func (a *App) unsealAnswers(command domain.Command) (domain.Command, error) {
 	if !ok || respond.AnswersRef == "" {
 		return command, nil
 	}
-	encoded, found, readErr := a.secrets.Get(respond.AnswersRef)
-	if err := errors.Join(readErr, a.secrets.Delete(respond.AnswersRef)); err != nil {
+	encoded, found, err := a.secrets.TakeTemp(respond.AnswersRef)
+	if err != nil {
 		return nil, err
 	}
 	if !found {
