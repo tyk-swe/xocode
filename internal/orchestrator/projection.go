@@ -19,10 +19,13 @@ type ThreadDeletedPayload struct {
 }
 
 type ThreadMetadataUpdatedPayload struct {
-	Title         *string `json:"title,omitempty"`
-	Branch        *string `json:"branch,omitempty"`
-	WorktreePath  *string `json:"worktreePath,omitempty"`
-	WorktreeOwned bool    `json:"worktreeOwned,omitempty"`
+	ProjectID     *domain.ProjectID `json:"projectId,omitempty"`
+	Title         *string           `json:"title,omitempty"`
+	Branch        *string           `json:"branch,omitempty"`
+	WorktreePath  *string           `json:"worktreePath,omitempty"`
+	WorktreeOwned bool              `json:"worktreeOwned,omitempty"`
+
+	StaleCheckpointIDs []domain.CheckpointID `json:"staleCheckpointIds,omitempty"`
 }
 
 type ThreadPinnedUpdatedPayload struct {
@@ -209,6 +212,15 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		p, err := decodePayload[ThreadMetadataUpdatedPayload](ev)
 		if err != nil {
 			return err
+		}
+		staleCPs := toSet(p.StaleCheckpointIDs)
+		for i := range proj.Checkpoints {
+			if _, ok := staleCPs[proj.Checkpoints[i].ID]; ok {
+				proj.Checkpoints[i].Status = domain.CheckpointStatusStale
+			}
+		}
+		if p.ProjectID != nil {
+			proj.Thread.ProjectID = *p.ProjectID
 		}
 		if p.Title != nil {
 			proj.Thread.Title = *p.Title

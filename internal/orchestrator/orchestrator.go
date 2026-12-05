@@ -659,6 +659,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return domain.CommandReceipt{CommandID: c.CommandID, CommandType: c.Type, Status: domain.ReceiptAccepted}, nil
 	case domain.ThreadMetadataUpdateCommand:
 		return e.UpdateThread(ctx, c)
+	case domain.ThreadWorkspaceMoveCommand:
+		return e.MoveThreadWorkspace(ctx, c)
 	case domain.ThreadPinSetCommand:
 		return e.SetThreadPinned(ctx, SetThreadPinnedInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Pinned: c.Pinned})
 	case domain.ThreadSettleSetCommand:
