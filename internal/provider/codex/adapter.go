@@ -744,18 +744,10 @@ func (s *Session) interruptTurn(ctx context.Context, turn *activeTurnState) erro
 func (s *Session) abandonTurn(turn *activeTurnState) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.adapter.cfg.InterruptTimeout)
 	defer cancel()
-	if s.interruptTurn(ctx, turn) == nil {
+	if s.interruptTurn(ctx, turn) == nil || turn.settled.Load() {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if turn.nativeTurnID != "" || !turn.settled.CompareAndSwap(false, true) {
-		return
-	}
-	if s.pendingByThread[turn.nativeThreadID] == turn {
-		delete(s.pendingByThread, turn.nativeThreadID)
-	}
-	delete(s.activeByAppID, turn.providerTurnID)
+	_ = s.Close(context.Background())
 }
 
 func (s *Session) requestInterrupt(ctx context.Context, nativeThreadID, nativeTurnID string) error {

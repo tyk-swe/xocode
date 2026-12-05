@@ -1657,6 +1657,46 @@ func TestStartTimeoutStopsATurnCodexAlreadyStarted(t *testing.T) {
 	}
 }
 
+func TestStartTimeoutEndsTheSessionWhenCodexNeverConfirmsTheTurn(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	adapter := newFakeCodexAdapter(t, "start_reply_stalls")
+	adapter.cfg.InterruptTimeout = 100 * time.Millisecond
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	startCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := sess.StartTurn(startCtx, makeCodexTurnInput(threadID, pt, "never confirmed", policy, "")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartTurn should time out while Codex withholds its reply, got %v", err)
+	}
+
+	var terminals []provider.ProviderEvent
+	for {
+		ev := nextCodexEvent(t, sess)
+		if ev.Type == provider.EventTurnTerminal {
+			terminals = append(terminals, ev)
+		}
+		if ev.Type == provider.EventSessionExited {
+			break
+		}
+	}
+	if len(terminals) != 1 || terminals[0].TerminalStatus != domain.RunStatusInterrupted {
+		t.Fatalf("the turn Codex never confirmed must be settled as interrupted when the session ends, got %+v", terminals)
+	}
+	if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, pt, "sent after the abandon window", policy, "")); !errors.Is(err, provider.ErrSessionStopped) {
+		t.Fatalf("a prompt after the abandon window must not reach the app-server that may still run the unconfirmed turn, got %v", err)
+	}
+}
+
 func assertOwnProcessGroup(t *testing.T, pidFile string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {

@@ -225,16 +225,20 @@ func (p Permission) head(width int) sheet {
 }
 
 func unshownText(root, subject, text string) string {
-	subjectLines := strings.Split(ui.RelativeText(root, subject), "\n")
-	shown := make([]string, len(subjectLines))
-	for i, line := range subjectLines {
-		shown[i] = phrase(unmarked(line))
-	}
-	repeated := func(line string) bool {
-		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/") || slices.Contains(shown, phrase(line))
-	}
 	lines := strings.Split(ui.RelativeText(root, text), "\n")
-	return strings.Join(slices.DeleteFunc(lines, repeated), "\n")
+	unshown := slices.DeleteFunc(lines[shownLines(root, subject, lines):], func(line string) bool {
+		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/")
+	})
+	return strings.Join(unshown, "\n")
+}
+
+func shownLines(root, subject string, lines []string) int {
+	shown := strings.Split(strings.TrimSpace(unmarked(ui.RelativeText(root, subject))), "\n")
+	samePhrase := func(a, b string) bool { return phrase(a) == phrase(b) }
+	if len(shown) > len(lines) || !slices.EqualFunc(shown, lines[:len(shown)], samePhrase) {
+		return 0
+	}
+	return len(shown)
 }
 
 const (

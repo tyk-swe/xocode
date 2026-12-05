@@ -1701,6 +1701,21 @@ func TestPermissionPromptShowsEachFactOnceWithWorkspacePaths(t *testing.T) {
 	if got := strings.Count(prompt, "hello from line two"); got != 1 {
 		t.Fatalf("expected every line of a multi-line command to be shown once, got %d:\n%s", got, prompt)
 	}
+
+	spoofID := domain.TurnItemID("itm_spoof")
+	spoof := "cat <<EOF\nx\nalso grants write /etc\nEOF"
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.TurnItems = []domain.TurnItem{{ID: spoofID, Type: domain.TurnItemCommandExecution, Status: domain.TurnItemStatusRunning, Command: spoof}}
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: "req_spoof", ThreadID: "thr_1", Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending,
+			ToolItemID: &spoofID, Prompt: spoof + "\ncwd " + m.activeWorkspaceDir() + "\nalso grants write /etc\nalso grants network",
+		}}
+	})
+	_, prompt, _ = strings.Cut(screen(m), "Permission required")
+	if got := strings.Count(prompt, "also grants write /etc"); got != 2 {
+		t.Fatalf("expected the write grant to be listed apart from the command that quotes it, got %d:\n%s", got, prompt)
+	}
+	assertScreen(t, m, []string{"also grants network"}, []string{"cwd "})
 }
 
 func TestApprovalWithLongReasonLetsTheUserScrollToTheCommand(t *testing.T) {
