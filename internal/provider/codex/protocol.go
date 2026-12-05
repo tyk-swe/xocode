@@ -501,6 +501,7 @@ type CommandExecutionRequestApprovalParams struct {
 	CWD                    string                  `json:"cwd,omitempty"`
 	Reason                 string                  `json:"reason,omitempty"`
 	NetworkApprovalContext *NetworkApprovalContext `json:"networkApprovalContext,omitempty"`
+	AdditionalPermissions  json.RawMessage         `json:"additionalPermissions,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {
@@ -575,17 +576,16 @@ type PermissionProfile struct {
 }
 
 type PermissionsRequestApprovalParams struct {
-	ThreadID    string            `json:"threadId"`
-	TurnID      string            `json:"turnId"`
-	ItemID      string            `json:"itemId"`
-	Reason      string            `json:"reason,omitempty"`
-	Permissions json.RawMessage   `json:"permissions"`
-	ParsedPerms PermissionProfile `json:"-"`
+	ThreadID    string          `json:"threadId"`
+	TurnID      string          `json:"turnId"`
+	ItemID      string          `json:"itemId"`
+	Reason      string          `json:"reason,omitempty"`
+	Permissions json.RawMessage `json:"permissions"`
 }
 
 type PermissionsRequestApprovalResponse struct {
-	Permissions any    `json:"permissions"`
-	Scope       string `json:"scope"`
+	Permissions PermissionProfile `json:"permissions"`
+	Scope       string            `json:"scope"`
 }
 
 type UserInputQuestionOption struct {
@@ -634,7 +634,7 @@ type LegacyApplyPatchApprovalParams struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext) string {
+func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalContext, extra PermissionProfile) string {
 	var lines []string
 	if c := strings.TrimSpace(command); c != "" {
 		lines = append(lines, c)
@@ -644,6 +644,11 @@ func FormatCommandApprovalPrompt(command, cwd string, netCtx *NetworkApprovalCon
 	}
 	if netCtx != nil {
 		lines = append(lines, fmt.Sprintf("network %s %s", netCtx.Protocol, netCtx.Host))
+	}
+	if granted := FormatPermissionsApprovalPrompt(extra); granted != "" {
+		for _, grant := range strings.Split(granted, "\n") {
+			lines = append(lines, "also grants "+grant)
+		}
 	}
 	return strings.Join(lines, "\n")
 }
