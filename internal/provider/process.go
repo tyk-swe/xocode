@@ -30,14 +30,66 @@ type LineProcessConfig struct {
 	OnFinishAfter  func(exitErr error)
 }
 
+var ErrWriterClosed = errors.New("writer closed")
+
+type FrameWriter struct {
+	w         io.WriteCloser
+	onAbort   func()
+	slot      chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func NewFrameWriter(w io.WriteCloser, onAbort func()) *FrameWriter {
+	return &FrameWriter{w: w, onAbort: onAbort, slot: make(chan struct{}, 1), closed: make(chan struct{})}
+}
+
+func (f *FrameWriter) Write(ctx context.Context, frame []byte) error {
+	select {
+	case f.slot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.closed:
+		return ErrWriterClosed
+	}
+	defer func() { <-f.slot }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-f.closed:
+		return ErrWriterClosed
+	default:
+	}
+	stop := context.AfterFunc(ctx, f.abort)
+	_, err := f.w.Write(frame)
+	if !stop() {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (f *FrameWriter) abort() {
+	f.Close()
+	if f.onAbort != nil {
+		f.onAbort()
+	}
+}
+
+func (f *FrameWriter) Close() {
+	f.closeOnce.Do(func() {
+		close(f.closed)
+		_ = f.w.Close()
+	})
+}
+
 type LineProcess struct {
 	cfg        LineProcessConfig
 	cmd        *exec.Cmd
-	stdin      io.WriteCloser
+	stdin      *FrameWriter
 	stdout     io.ReadCloser
 	stderr     io.ReadCloser
 	waitFn     func() error
-	writeMu    sync.Mutex
 	stderrTail *StderrRing
 	readErrMu  sync.Mutex
 	readErr    error
@@ -78,16 +130,17 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, cfg.Binary, err)
 	}
 
-	return &LineProcess{
+	p := &LineProcess{
 		cfg:        cfg,
 		cmd:        cmd,
-		stdin:      stdin,
 		stdout:     stdout,
 		stderr:     stderr,
 		waitFn:     wait,
 		stderrTail: NewStderrRing(cfg.StderrLimit),
 		doneCh:     make(chan struct{}),
-	}, nil
+	}
+	p.stdin = NewFrameWriter(stdin, p.shutdown)
+	return p, nil
 }
 
 func (p *LineProcess) Start(ctx context.Context) {
@@ -137,9 +190,7 @@ func (p *LineProcess) readLoop() {
 }
 
 func (p *LineProcess) abortAfterReadError() {
-	p.writeMu.Lock()
-	_ = p.stdin.Close()
-	p.writeMu.Unlock()
+	p.stdin.Close()
 	TerminateProcessGroup(p.cmd, p.doneCh)
 	if !WaitClosed(p.doneCh, 0) {
 		_ = p.stdout.Close()
@@ -175,18 +226,15 @@ func (p *LineProcess) finish(waitErr error) {
 	})
 }
 
-func (p *LineProcess) WriteJSON(v any) error {
+func (p *LineProcess) WriteJSON(ctx context.Context, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", p.cfg.WriteLabel, err)
 	}
-	data = append(data, '\n')
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
 	if p.closed.Load() {
 		return fmt.Errorf("%s client is closed", p.cfg.Name)
 	}
-	if _, err := p.stdin.Write(data); err != nil {
+	if err := p.stdin.Write(ctx, append(data, '\n')); err != nil {
 		return fmt.Errorf("write %s stdin: %w", p.cfg.Name, err)
 	}
 	return nil
@@ -203,12 +251,14 @@ func (p *LineProcess) ExitError() error {
 
 func (p *LineProcess) Close() error {
 	p.closed.Store(true)
-	p.writeMu.Lock()
-	_ = p.stdin.Close()
-	p.writeMu.Unlock()
+	p.shutdown()
+	return nil
+}
 
+func (p *LineProcess) shutdown() {
+	p.stdin.Close()
 	if WaitClosed(p.doneCh, p.cfg.CloseGrace) {
-		return nil
+		return
 	}
 	TerminateProcessGroup(p.cmd, p.doneCh)
 	if !WaitClosed(p.doneCh, 0) {
@@ -216,5 +266,4 @@ func (p *LineProcess) Close() error {
 		_ = p.stderr.Close()
 		WaitClosed(p.doneCh, 2*time.Second)
 	}
-	return nil
 }

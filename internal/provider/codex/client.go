@@ -128,7 +128,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	if err := c.Request(initCtx, "initialize", params, &res); err != nil {
 		return nil, err
 	}
-	if err := c.Notify("initialized", nil); err != nil {
+	if err := c.Notify(initCtx, "initialized", nil); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -155,7 +155,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 		c.pendingMu.Unlock()
 	}
 
-	if err := c.proc.WriteJSON(OutgoingRequest{
+	if err := c.proc.WriteJSON(ctx, OutgoingRequest{
 		JSONRPC: "2.0",
 		ID:      id,
 		Method:  method,
@@ -188,16 +188,16 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 	}
 }
 
-func (c *Client) Notify(method string, params any) error {
-	return c.proc.WriteJSON(OutgoingNotification{JSONRPC: "2.0", Method: method, Params: params})
+func (c *Client) Notify(ctx context.Context, method string, params any) error {
+	return c.proc.WriteJSON(ctx, OutgoingNotification{JSONRPC: "2.0", Method: method, Params: params})
 }
 
 func (c *Client) Respond(id RPCID, result any) error {
-	return c.proc.WriteJSON(OutgoingResponse{JSONRPC: "2.0", ID: id, Result: result})
+	return c.proc.WriteJSON(context.Background(), OutgoingResponse{JSONRPC: "2.0", ID: id, Result: result})
 }
 
 func (c *Client) RespondError(id RPCID, code int, message string) error {
-	return c.proc.WriteJSON(OutgoingResponse{
+	return c.proc.WriteJSON(context.Background(), OutgoingResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error:   &RPCError{Code: code, Message: message},

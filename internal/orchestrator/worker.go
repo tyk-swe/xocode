@@ -488,8 +488,8 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 	handle, pt, deliveries, err := w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy)
 	if err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
-			_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			w.settleCancelledStart(ctx, eff, run.ID)
+			_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			return nil
 		}
 		return err
@@ -505,8 +505,8 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		domain.IsRunTerminal(preparedRun.Status) ||
 		interruptRequested(&prepared, run.ID) ||
 		(startCtx.Err() != nil && ctx.Err() == nil) {
-		_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		w.settleCancelledStart(ctx, eff, run.ID)
+		_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		return nil
 	}
 	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, userMsg.Text)
@@ -545,8 +545,8 @@ func (w *EffectWorker) handleProviderTurnStart(ctx context.Context, eff domain.O
 		AppContext:     appContext,
 	}); err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
-			_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			w.settleCancelledStart(ctx, eff, run.ID)
+			_ = w.engine.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			return nil
 		}
 		return err
