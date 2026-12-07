@@ -90,14 +90,14 @@ func (m Model) closeDiff() Model {
 }
 
 func (m Model) loadDiffCmd(source diffSource) tea.Cmd {
-	threadID, workdir, base := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch()
+	threadID, workdir, base, git := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch(), m.workspaceGit
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		result, err := fetchDiff(ctx, b, threadID, source, workdir, base)
+		result, err := fetchDiff(ctx, b, git, threadID, source, workdir, base)
 		return diffLoadedMsg{threadID: threadID, source: source, diff: result, err: err}
 	})
 }
 
-func fetchDiff(ctx context.Context, backend Backend, threadID domain.ThreadID, source diffSource, workdir, base string) (*checkpoint.DiffResult, error) {
+func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID domain.ThreadID, source diffSource, workdir, base string) (*checkpoint.DiffResult, error) {
 	switch source.kind {
 	case diffTurn:
 		return backend.DiffCheckpoint(ctx, threadID, source.checkpoint)
@@ -111,11 +111,11 @@ func fetchDiff(ctx context.Context, backend Backend, threadID domain.ThreadID, s
 	var err error
 	switch source.kind {
 	case diffBranch:
-		result, err = backend.BranchDiff(ctx, workdir, base)
+		result, err = git.BranchDiff(ctx, workdir, base)
 	case diffCommit:
-		result, err = backend.CommitDiff(ctx, workdir, source.commit)
+		result, err = git.CommitDiff(ctx, workdir, source.commit)
 	default:
-		result, err = backend.UncommittedDiff(ctx, workdir)
+		result, err = git.UncommittedDiff(ctx, workdir)
 	}
 	return &result, err
 }
@@ -221,11 +221,11 @@ func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 func (m Model) openDiffSources() (Model, tea.Cmd) {
 	m, cmd := m.openList("Diff source", dialog.Medium, listSource{items: Model.diffSourceItems})
 	if workdir := m.activeWorkspaceDir(); workdir != "" {
-		threadID := m.activeThreadID
-		cmd = tea.Batch(cmd, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-			commits, err := b.RecentCommits(ctx, workdir, 50)
+		threadID, git, ctx := m.activeThreadID, m.workspaceGit, m.ctx
+		cmd = tea.Batch(cmd, func() tea.Msg {
+			commits, err := git.RecentCommits(ctx, workdir, 50)
 			return commitsLoadedMsg{threadID: threadID, commits: commits, err: err}
-		}))
+		})
 	}
 	return m, cmd
 }

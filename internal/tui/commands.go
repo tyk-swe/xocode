@@ -341,9 +341,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if m.activeRunID() != "" {
 			return m, m.interruptActiveRunCmd(reason)
 		}
-		threadID := m.activeThreadID
-		return m, m.actionCmd("Thread stopped", false, func(ctx context.Context, b Backend) error {
-			return b.StopThread(ctx, threadID, reason)
+		return m, m.dispatchActionCmd("Thread stopped", false, domain.ThreadStopCommand{
+			BaseCommand:        domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadStop),
+			Reason:             reason,
+			StopDelegatedTasks: true,
 		})
 	case keymap.RunSteer:
 		if m.activeThreadID == "" {
@@ -488,9 +489,9 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	}
 	thread := m.activeProj.Thread
 	m.rememberSessionSelection(thread.ProviderInstanceID, selection.Model, options, thread.RuntimeMode)
-	threadID := m.activeThreadID
-	return m, m.actionCmd(notice, true, func(ctx context.Context, b Backend) error {
-		return b.SetModelSelection(ctx, threadID, selection)
+	return m, m.dispatchActionCmd(notice, true, domain.ThreadModelSelectionSetCommand{
+		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadModelSelectionSet),
+		ModelSelection: selection,
 	})
 }
 
@@ -521,9 +522,9 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 		m.recalculateLayout()
 		return m, nil
 	}
-	threadID := m.activeThreadID
-	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.SetInteractionMode(ctx, threadID, mode)
+	return m, m.dispatchActionCmd("", true, domain.ThreadInteractionModeSetCommand{
+		BaseCommand:     domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadInteractionModeSet),
+		InteractionMode: mode,
 	})
 }
 
@@ -560,9 +561,9 @@ func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 	if mode == thread.RuntimeMode {
 		return m, nil
 	}
-	threadID := m.activeThreadID
-	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.SetRuntimeMode(ctx, threadID, mode)
+	return m, m.dispatchActionCmd("", true, domain.ThreadRuntimeModeSetCommand{
+		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadRuntimeModeSet),
+		RuntimeMode: mode,
 	})
 }
 

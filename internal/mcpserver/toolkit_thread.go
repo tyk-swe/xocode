@@ -10,7 +10,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
@@ -75,10 +74,9 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 	}
 	switch input.Action {
 	case "pin", "unpin":
-		rec, err := b.backend.Engine.SetThreadPinned(ctx, orchestrator.SetThreadPinnedInput{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Pinned:    input.Action == "pin",
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadPinSetCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadPinSet),
+			Pinned:      input.Action == "pin",
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "snooze":
@@ -101,27 +99,25 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 			}
 			return threadOrganizeOutput{SettlesWhenTurnEnds: true}, nil
 		}
-		rec, err := b.backend.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Settled:   true,
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadSettleSetCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+			Settled:     true,
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "unsettle":
-		rec, err := b.backend.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Settled:   false,
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadSettleSetCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+			Settled:     false,
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "archive":
-		rec, err := b.backend.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadArchive},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive),
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "unarchive":
-		rec, err := b.backend.Engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadUnarchive},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadUnarchiveCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadUnarchive),
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "mark_unread":
@@ -215,15 +211,15 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		if _, err := b.callerCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
-		rec, err := b.backend.Engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunEdit},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunEditCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunEdit),
 			RunID:       domain.RunID(input.QueuedRunID),
 			Text:        input.Text,
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "cancel":
-		rec, err := b.backend.Engine.CancelQueuedRun(ctx, domain.QueuedRunCancelCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunCancel},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunCancelCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
 			RunID:       domain.RunID(input.QueuedRunID),
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
@@ -233,8 +229,8 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 			id := domain.RunID(*input.BeforeRunID)
 			before = &id
 		}
-		rec, err := b.backend.Engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunReorder},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunReorderCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunReorder),
 			RunID:       domain.RunID(input.QueuedRunID),
 			BeforeRunID: before,
 		})
@@ -243,8 +239,8 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		if _, err := b.callerCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
-		rec, err := b.backend.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer),
 			QueuedRunID: domain.RunID(input.QueuedRunID),
 			TargetRunID: domain.RunID(input.TargetRunID),
 		})
@@ -300,8 +296,8 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 		if _, err := b.callerCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
-		rec, err := b.backend.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdRuntimeRequestRespond},
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
 			RequestID:   target.ID,
 			Answers:     input.Answers,
 		})
@@ -358,10 +354,9 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 		}
 		return map[string]any{"sequence": sw.Receipt.ResultSequence}, nil
 	}
-	rec, err := b.backend.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		CommandID:      domain.NewCommandID(),
-		ThreadID:       tid,
-		ModelSelection: input.ModelSelection,
+	rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdThreadModelSelectionSet),
+		ModelSelection: *input.ModelSelection,
 	})
 	return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 }

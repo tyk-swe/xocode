@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -49,11 +50,9 @@ func (m *SessionManager) TightenPermissions(
 	if shared {
 		return permissionDeferred
 	}
-	applier, ok := ms.handle.(provider.PermissionApplier)
-	if !ok {
+	if err := ms.handle.ApplyRuntimePolicy(ctx, target); errors.Is(err, provider.ErrUnsupported) {
 		return permissionDeferred
-	}
-	if err := applier.ApplyRuntimePolicy(ctx, target); err != nil {
+	} else if err != nil {
 		return permissionFailed
 	}
 	m.mu.Lock()

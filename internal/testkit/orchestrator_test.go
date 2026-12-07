@@ -264,7 +264,7 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		return false
 	})
 
-	_, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	_, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -343,7 +343,7 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 	})
 
 	accept := domain.ApprovalAccept
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -365,7 +365,7 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 		return false
 	})
 
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -399,7 +399,7 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 		}
 	}
 	decline := domain.ApprovalDecline
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -473,7 +473,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	}
 
 	h.WriteFile("app.txt", "version 0\n")
-	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+	_, _ = h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tNoRB.Thread.ID, Type: domain.CmdThreadDelete},
 	})
 
@@ -520,7 +520,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		t.Fatalf("files touched despite shared workspace rejection: %q", got)
 	}
 
-	_, _ = h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+	_, _ = h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: sibling.Thread.ID, Type: domain.CmdThreadDelete},
 	})
 
@@ -850,7 +850,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 	rejected("a delegated task", tasks[0].ChildThreadID, "grandchild")
 
 	stop := func(id domain.NodeID) error {
-		_, err := h.Engine.StopSubagent(ctx, domain.SubagentStopCommand{
+		_, err := h.Engine.Dispatch(ctx, domain.SubagentStopCommand{
 			BaseCommand: domain.BaseCommand{ThreadID: pid, Type: domain.CmdSubagentStop},
 			SubagentID:  id,
 		})
@@ -869,7 +869,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 	}
 	tasks = append(tasks, mustDelegate(h, pid, "replacement"))
 
-	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: pid}, RunID: parentRun,
 	}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
@@ -950,7 +950,7 @@ func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
 	if calls := h.Mock.StartCalls(); len(calls) != 0 {
 		t.Fatalf("expected nothing to be sent after a restart, got %+v", calls)
 	}
-	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: pid},
 	}); err != nil {
 		t.Fatalf("ResumeQueue: %v", err)
@@ -1064,7 +1064,7 @@ func TestScenario7_StoppingAnIdleThreadStopsItsDelegatedTasks(t *testing.T) {
 	h.Send(pid, "wrap up", steer)
 	h.WaitForRun(pid, parentRun)
 
-	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 		BaseCommand:        domain.BaseCommand{ThreadID: pid, Type: domain.CmdThreadStop},
 		StopDelegatedTasks: true,
 	}); err != nil {
@@ -1094,7 +1094,7 @@ func TestScenario7_ATurnBeingStoppedCannotDelegate(t *testing.T) {
 	defer unblock()
 	pid := h.CreateThread("Parent thread", onInstance(slow)).Thread.ID
 	runID := startTurn(h, pid, "coordinate")
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: pid}, RunID: runID,
 	}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
@@ -1424,7 +1424,7 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 		t.Fatalf("expected checkpoint refs before delete, got %+v err=%v", refsBefore, err)
 	}
 
-	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -1497,7 +1497,7 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 	if err != nil {
 		t.Fatalf("second ForkThread: %v", err)
 	}
-	if _, err := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: second.TargetThreadID, Type: domain.CmdThreadArchive},
 	}); err != nil {
 		t.Fatalf("ArchiveThread: %v", err)
@@ -1613,9 +1613,9 @@ func TestScenario9_DeletedThreadsRejectLifecycleCommands(t *testing.T) {
 	base := func(kind domain.CommandType) domain.BaseCommand {
 		return domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: id, Type: kind}
 	}
-	_, deleteErr := h.Engine.DeleteThread(ctx, domain.ThreadDeleteCommand{BaseCommand: base(domain.CmdThreadDelete)})
-	_, archiveErr := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: base(domain.CmdThreadArchive)})
-	_, unarchiveErr := h.Engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base(domain.CmdThreadUnarchive)})
+	_, deleteErr := h.Engine.Dispatch(ctx, domain.ThreadDeleteCommand{BaseCommand: base(domain.CmdThreadDelete)})
+	_, archiveErr := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{BaseCommand: base(domain.CmdThreadArchive)})
+	_, unarchiveErr := h.Engine.Dispatch(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base(domain.CmdThreadUnarchive)})
 	for name, err := range map[string]error{"delete": deleteErr, "archive": archiveErr, "unarchive": unarchiveErr} {
 		if !errors.Is(err, orchestrator.ErrThreadDeleted) {
 			t.Errorf("%s on a deleted thread: got %v, want ErrThreadDeleted", name, err)
@@ -1669,7 +1669,7 @@ func TestScenario9_DeletingAThreadPurgesItsTranscript(t *testing.T) {
 
 func deleteThreadAndSettle(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID) {
 	t.Helper()
-	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("DeleteThread(%s): %v", threadID, err)
@@ -1713,7 +1713,7 @@ func TestScenario3_MessagesSentAfterAStopRequestRunNext(t *testing.T) {
 	first := h.Send(tid, "first")
 	waitForRunningRun(h, tid, *first.RunID)
 	h.Send(tid, "second", queued)
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		RunID:       *first.RunID,
 	}); err != nil {
@@ -1741,7 +1741,7 @@ func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) 
 
 	stuck := h.Send(tid, "Run forever")
 	waitForRunningRun(h, tid, *stuck.RunID)
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		RunID:       *stuck.RunID,
 	}); err != nil {
@@ -1774,7 +1774,7 @@ func TestScenario3_StoppingATurnTheProviderNeverAcceptedSettlesItAsInterrupted(t
 		t.Fatal("the turn never reached the provider")
 	}
 
-	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid},
 		Reason:      "stop",
 	}); err != nil {
@@ -1835,7 +1835,7 @@ func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *test
 			sent := h.Send(tid, "Do it")
 			h.WaitFor(tid, "pending approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
 			accept := domain.ApprovalAccept
-			if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+			if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRuntimeRequestRespond},
 				RequestID:   requestID,
 				Decision:    &accept,
@@ -2089,14 +2089,14 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 		status domain.RunStatus
 	}{
 		{"interrupted", interrupted, func(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID) error {
-			_, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+			_, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdRunInterrupt},
 				RunID:       runID,
 			})
 			return err
 		}, domain.RunStatusInterrupted},
 		{"stopped", interrupted, func(h *ScenarioHarness, threadID domain.ThreadID, _ domain.RunID) error {
-			_, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+			_, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadStop},
 			})
 			return err
@@ -2104,7 +2104,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 		{"failed", failing, func(h *ScenarioHarness, threadID domain.ThreadID, _ domain.RunID) error {
 			proj := h.WaitFor(threadID, "approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
 			accept := domain.ApprovalAccept
-			_, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+			_, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdRuntimeRequestRespond},
 				RequestID:   proj.RuntimeRequests[0].ID,
 				Decision:    &accept,
@@ -2172,7 +2172,7 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 	ctx := context.Background()
 	tid := h.CreateThread("Queue controls").Thread.ID
 	base := domain.BaseCommand{ThreadID: tid}
-	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); !errors.Is(err, orchestrator.ErrCommandRejected) {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: base}); !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("expected resuming an empty queue to be rejected, got %v", err)
 	}
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
@@ -2182,21 +2182,21 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 	second := h.Send(tid, "second", queued)
 	third := h.Send(tid, "third", queued)
 	fourth := h.Send(tid, "fourth", queued)
-	if _, err := h.Engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *second.RunID}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *second.RunID}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
 		t.Fatalf("expected starting beside an active run to be rejected, got %v", err)
 	}
-	if _, err := h.Engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: first.RunID}); !errors.Is(err, orchestrator.ErrCommandRejected) {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: first.RunID}); !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("expected moving before a running run to be rejected, got %v", err)
 	}
-	if _, err := h.Engine.ReorderQueuedRun(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: second.RunID}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunReorderCommand{BaseCommand: base, RunID: *fourth.RunID, BeforeRunID: second.RunID}); err != nil {
 		t.Fatalf("ReorderQueuedRun: %v", err)
 	}
-	if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: *first.RunID}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: *first.RunID}); err != nil {
 		t.Fatalf("InterruptTurn: %v", err)
 	}
 	h.WaitForRun(tid, *first.RunID)
 
-	if _, err := h.Engine.StartQueuedRun(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *third.RunID}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *third.RunID}); err != nil {
 		t.Fatalf("StartQueuedRun: %v", err)
 	}
 	h.WaitForRun(tid, *third.RunID)
@@ -2208,7 +2208,7 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 		}
 	}
 
-	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
 		t.Fatalf("ResumeQueue: %v", err)
 	}
 	h.WaitForRun(tid, *second.RunID)
@@ -2245,11 +2245,11 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 	tid := h.CreateThread("Archive rules").Thread.ID
 	base := domain.BaseCommand{ThreadID: tid}
 	archive := func() error {
-		_, err := h.Engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: base})
+		_, err := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{BaseCommand: base})
 		return err
 	}
 	settle := func() error {
-		_, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true})
+		_, err := h.Engine.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: true})
 		return err
 	}
 	h.Mock.EnqueueScript(
@@ -2259,7 +2259,7 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 		mock.TurnScript{WaitForInterrupt: true},
 	)
 	interrupt := func(runID domain.RunID) {
-		if _, err := h.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: runID}); err != nil {
+		if _, err := h.Engine.Dispatch(ctx, domain.RunInterruptCommand{BaseCommand: base, RunID: runID}); err != nil {
 			t.Fatalf("InterruptTurn: %v", err)
 		}
 		h.WaitForRun(tid, runID)
@@ -2273,7 +2273,7 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 		}
 	}
 	interrupt(first)
-	if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
 		t.Fatalf("ResumeQueue: %v", err)
 	}
 	waitForRunningTurn(h, tid, *second.RunID)
@@ -2306,7 +2306,7 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 	}); !errors.Is(err, orchestrator.ErrThreadArchived) {
 		t.Fatalf("expected an archived thread to reject messages, got %v", err)
 	}
-	if _, err := h.Engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadUnarchiveCommand{BaseCommand: base}); err != nil {
 		t.Fatalf("UnarchiveThread: %v", err)
 	}
 	back := h.Send(tid, "welcome back")
@@ -2363,7 +2363,7 @@ func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
 				if run := runByID(proj, *third.RunID); run.Status != domain.RunStatusQueued || !run.QueueHeld {
 					t.Fatalf("expected the message to be held after a failed rollback, got %s held=%v", run.Status, run.QueueHeld)
 				}
-				if _, err := h.Engine.ResumeQueue(ctx, domain.QueueResumeCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}}); err != nil {
+				if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}}); err != nil {
 					t.Fatalf("ResumeQueue: %v", err)
 				}
 			}
@@ -2450,7 +2450,7 @@ func TestScenario3_SteeringWithoutLiveSteeringRestartsTheTurn(t *testing.T) {
 		t.Fatalf("the new attempt was closed with the old turn: %+v", attempt)
 	}
 	allow := domain.ApprovalAccept
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread},
 		RequestID:   running.RuntimeRequests[1].ID,
 		Decision:    &allow,
@@ -2568,7 +2568,7 @@ func TestScenario3_PromotingAQueuedMessageRestartsOnlyARunningTurn(t *testing.T)
 		QueuedRunID: *early.RunID,
 		TargetRunID: run,
 	}
-	if _, err := h.Engine.PromoteQueuedRunToSteer(context.Background(), promote); !errors.Is(err, orchestrator.ErrCommandRejected) {
+	if _, err := h.Engine.Dispatch(context.Background(), promote); !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("promoting before the turn runs = %v, want rejection", err)
 	}
 	close(release)
@@ -2578,7 +2578,7 @@ func TestScenario3_PromotingAQueuedMessageRestartsOnlyARunningTurn(t *testing.T)
 	})
 
 	promote.CommandID = domain.NewCommandID()
-	if _, err := h.Engine.PromoteQueuedRunToSteer(context.Background(), promote); err != nil {
+	if _, err := h.Engine.Dispatch(context.Background(), promote); err != nil {
 		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
 	}
 	if got := h.WaitForRun(thread, run).Status; got != domain.RunStatusCompleted {
@@ -2812,19 +2812,34 @@ func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing
 		name    string
 		from    domain.RuntimeMode
 		options []mock.Option
-		change  orchestrator.UpdateRuntimePolicyInput
+		change  func(domain.ThreadID) domain.Command
 		notice  string
 		applied int
 	}{
-		{"live", full, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+		{"live", full, []mock.Option{mock.WithLivePermissions(nil)},
+			func(tid domain.ThreadID) domain.Command {
+				return domain.ThreadRuntimeModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, RuntimeMode: supervised}
+			},
 			"now apply to the running turn", 1},
-		{"live plan", full, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{InteractionMode: &plan},
+		{"live plan", full, []mock.Option{mock.WithLivePermissions(nil)},
+			func(tid domain.ThreadID) domain.Command {
+				return domain.ThreadInteractionModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, InteractionMode: plan}
+			},
 			"now apply to the running turn", 1},
-		{"next turn", full, nil, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+		{"next turn", full, nil,
+			func(tid domain.ThreadID) domain.Command {
+				return domain.ThreadRuntimeModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, RuntimeMode: supervised}
+			},
 			"apply from the next turn", 0},
-		{"rejected", full, []mock.Option{mock.WithLivePermissions(errors.New("refused"))}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &supervised},
+		{"rejected", full, []mock.Option{mock.WithLivePermissions(errors.New("refused"))},
+			func(tid domain.ThreadID) domain.Command {
+				return domain.ThreadRuntimeModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, RuntimeMode: supervised}
+			},
 			"could not be applied", 1},
-		{"loosened", supervised, []mock.Option{mock.WithLivePermissions(nil)}, orchestrator.UpdateRuntimePolicyInput{RuntimeMode: &full},
+		{"loosened", supervised, []mock.Option{mock.WithLivePermissions(nil)},
+			func(tid domain.ThreadID) domain.Command {
+				return domain.ThreadRuntimeModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, RuntimeMode: full}
+			},
 			"", 0},
 	}
 	for _, tc := range cases {
@@ -2840,12 +2855,10 @@ func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing
 			run := *h.Send(thread, "keep working").RunID
 			waitForRunningRun(h, thread, run)
 
-			change := tc.change
-			change.ThreadID = thread
-			if _, err := h.Engine.UpdateRuntimePolicy(context.Background(), change); err != nil {
-				t.Fatalf("UpdateRuntimePolicy: %v", err)
+			if _, err := h.Engine.Dispatch(context.Background(), tc.change(thread)); err != nil {
+				t.Fatalf("Dispatch: %v", err)
 			}
-			if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+			if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: thread},
 				RunID:       run,
 			}); err != nil {
@@ -2894,7 +2907,7 @@ func TestScenario4_ModeChangesCannotBypassProviderLimits(t *testing.T) {
 	ctx := context.Background()
 	other := domain.ModelSelection{InstanceID: builder.InstanceID(), Model: "mock-model-1"}
 
-	_, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: thread, ModelSelection: &other})
+	_, err := h.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{BaseCommand: domain.BaseCommand{ThreadID: thread}, ModelSelection: other})
 	if !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("changing provider through the model selection = %v, want rejection", err)
 	}
@@ -2921,9 +2934,11 @@ func withFullAccess(in *orchestrator.CreateThreadInput) {
 
 func setRuntimeMode(h *ScenarioHarness, threadID domain.ThreadID, mode domain.RuntimeMode) {
 	h.T.Helper()
-	input := orchestrator.UpdateRuntimePolicyInput{ThreadID: threadID, RuntimeMode: &mode}
-	if _, err := h.Engine.UpdateRuntimePolicy(context.Background(), input); err != nil {
-		h.T.Fatalf("UpdateRuntimePolicy: %v", err)
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadRuntimeModeSetCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID},
+		RuntimeMode: mode,
+	}); err != nil {
+		h.T.Fatalf("Dispatch(RuntimeMode): %v", err)
 	}
 }
 
@@ -3091,7 +3106,7 @@ func TestScenario6_HandoffWaitsForAPromptAndCarriesOnlySentMessages(t *testing.T
 	first := *h.Send(tid, "original question").RunID
 	waitForRunningRun(h, tid, first)
 	h.Send(tid, "queued follow-up", queued)
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid},
 		RunID:       first,
 	}); err != nil {
@@ -3783,7 +3798,7 @@ func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
 	waitForRunningRun(h, parent, busy)
 	refused("a busy parent", fork, nil, orchestrator.ErrActiveRunInProgress)
 	h.Send(parent, "waiting in line", queued)
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: parent},
 		RunID:       busy,
 	}); err != nil {
@@ -3803,7 +3818,7 @@ func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
 	}
 	refused("a second fork while the first is undelivered", other, nil, orchestrator.ErrCommandRejected)
 
-	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: parent}}); err != nil {
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: parent}}); err != nil {
 		t.Fatalf("ArchiveThread: %v", err)
 	}
 	refused("an archived parent", fork, nil, orchestrator.ErrThreadArchived)
@@ -3976,7 +3991,7 @@ func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
 	}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
 		t.Fatalf("files must not be rolled back under a running subagent, got %v", err)
 	}
-	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadArchiveCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
 	}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
 		t.Fatalf("a thread with a running subagent must not be archived, got %v", err)
@@ -4025,7 +4040,7 @@ func TestScenario7_InterruptingAFinishedTurnStopsItsNativeSubagents(t *testing.T
 	})
 	requestID := n.ask(sub)
 
-	if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID}, RunID: n.runID,
 	}); err != nil {
 		t.Fatalf("interrupt the run: %v", err)
@@ -4053,7 +4068,7 @@ func TestScenario7_StoppingAnIdleThreadStopsItsNativeSubagents(t *testing.T) {
 	n.finishTurn()
 	requestID := n.ask(sub)
 
-	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
 	}); err != nil {
 		t.Fatalf("stop the thread: %v", err)
@@ -4083,7 +4098,7 @@ func TestScenario7_AProviderThatCannotStopItsSubagentsLosesItsSession(t *testing
 	sub := n.start("explore")
 	n.finishTurn()
 
-	if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
 	}); err != nil {
 		t.Fatalf("stop the thread: %v", err)
@@ -4107,7 +4122,7 @@ func TestScenario7_ALostSubagentAnswerLeavesTheFinishedRunAlone(t *testing.T) {
 	requestID := n.ask(sub)
 
 	accept := domain.ApprovalAccept
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
 		RequestID:   requestID,
 		Decision:    &accept,
@@ -4273,7 +4288,7 @@ func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
 		h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{TextDeltas: []string{"report"}})
 		first := startTurn(h, threadID, "work")
 		waiting := *h.Send(threadID, "next please", queued).RunID
-		if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+		if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 			BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
 		}); err != nil {
 			t.Fatalf("InterruptTurn: %v", err)
@@ -4334,7 +4349,7 @@ func TestScenario7_AContinuationFollowsTheFinishingTurnAheadOfTheQueue(t *testin
 			next := *h.Send(threadID, "next please", queued).RunID
 			continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
 			if interrupted {
-				if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+				if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 					BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
 				}); err != nil {
 					t.Fatalf("InterruptTurn: %v", err)
@@ -4376,7 +4391,7 @@ func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) 
 			threadID := h.CreateThread("Interrupted").Thread.ID
 			h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{WaitForSteer: true})
 			first := startTurn(h, threadID, "work")
-			if _, err := h.Engine.InterruptTurn(context.Background(), domain.RunInterruptCommand{
+			if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: threadID}, RunID: first,
 			}); err != nil {
 				t.Fatalf("InterruptTurn: %v", err)
@@ -4411,7 +4426,7 @@ func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T
 	t.Parallel()
 	for name, end := range map[string]func(*testing.T, *ScenarioHarness, domain.ThreadID, domain.ProviderSessionID){
 		"stopping the thread": func(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, _ domain.ProviderSessionID) {
-			if _, err := h.Engine.StopThread(context.Background(), domain.ThreadStopCommand{
+			if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadStopCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadStop},
 			}); err != nil {
 				t.Fatalf("StopThread: %v", err)
@@ -4484,7 +4499,7 @@ func TestScenario3_ArchivingAThreadClosesItsProviderSession(t *testing.T) {
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	threadID := h.CreateThread("Done").Thread.ID
 	_, session := completedRun(t, h, threadID, "work")
-	if _, err := h.Engine.ArchiveThread(context.Background(), domain.ThreadArchiveCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadArchiveCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID},
 	}); err != nil {
 		t.Fatalf("ArchiveThread: %v", err)
@@ -4551,12 +4566,11 @@ func TestScenario4_MidTurnModelChangeDefersDetachUntilNextTurn(t *testing.T) {
 	ctx := context.Background()
 	cmdID := domain.NewCommandID()
 	nextModel := domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-2"}
-	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		CommandID:      cmdID,
-		ThreadID:       threadID,
-		ModelSelection: &nextModel,
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+		BaseCommand:    domain.BaseCommand{CommandID: cmdID, ThreadID: threadID, Type: domain.CmdThreadModelSelectionSet},
+		ModelSelection: nextModel,
 	}); err != nil {
-		t.Fatalf("UpdateRuntimePolicy: %v", err)
+		t.Fatalf("Dispatch(ModelSelection): %v", err)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -4603,25 +4617,24 @@ func TestScenario4_UpdateRuntimePolicyRecordsExactReceiptType(t *testing.T) {
 	threadID := h.CreateThread("Receipt types").Thread.ID
 	ctx := context.Background()
 
-	plan := domain.InteractionModePlan
-	r1, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		ThreadID:        threadID,
-		InteractionMode: &plan,
+	r1, err := h.Engine.Dispatch(ctx, domain.ThreadInteractionModeSetCommand{
+		BaseCommand:     domain.BaseCommand{ThreadID: threadID},
+		InteractionMode: domain.InteractionModePlan,
 	})
 	if err != nil {
-		t.Fatalf("UpdateRuntimePolicy(interaction): %v", err)
+		t.Fatalf("Dispatch(interaction): %v", err)
 	}
 	if r1.CommandType != domain.CmdThreadInteractionModeSet {
 		t.Fatalf("receipt CommandType = %s, want %s", r1.CommandType, domain.CmdThreadInteractionModeSet)
 	}
 
 	sel := domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-2"}
-	r2, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		ThreadID:       threadID,
-		ModelSelection: &sel,
+	r2, err := h.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+		BaseCommand:    domain.BaseCommand{ThreadID: threadID},
+		ModelSelection: sel,
 	})
 	if err != nil {
-		t.Fatalf("UpdateRuntimePolicy(model): %v", err)
+		t.Fatalf("Dispatch(model): %v", err)
 	}
 	if r2.CommandType != domain.CmdThreadModelSelectionSet {
 		t.Fatalf("receipt CommandType = %s, want %s", r2.CommandType, domain.CmdThreadModelSelectionSet)
@@ -4649,7 +4662,7 @@ func TestSettleScriptsRunInThreadFolderAndRecordResults(t *testing.T) {
 		in.CreateWorktree = true
 	})
 	tid := thread.Thread.ID
-	if _, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: true}); err != nil {
 		t.Fatalf("SetThreadSettled: %v", err)
 	}
 
@@ -4749,7 +4762,7 @@ func TestSettleScriptRunsAgainAfterRestart(t *testing.T) {
 		in.CreateWorktree = true
 	})
 	tid := thread.Thread.ID
-	if _, err := h.Engine.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: true}); err != nil {
 		t.Fatalf("SetThreadSettled: %v", err)
 	}
 

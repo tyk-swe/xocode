@@ -52,8 +52,7 @@ func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.Scenar
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	backend := mcpserver.Backend{
-		Engine:    h.Engine,
-		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Engine: h.Engine,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return []provider.ProbeResult{h.Mock.Probe(ctx)}
 		},
@@ -344,7 +343,7 @@ func TestTheToolServerOnlyAnswersLiveSessionsAboutTheirOwnTasks(t *testing.T) {
 		}
 	}
 
-	if _, err := h.Engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: owner, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
@@ -537,12 +536,14 @@ func TestAMessageAnAgentQueuedDoesNotStartWithPermissionsGrantedMeanwhile(t *tes
 	if queued.Delivery != "queued" {
 		t.Fatalf("the message should wait behind the running turn, got %+v", queued)
 	}
-	fullAccess := domain.RuntimeModeFullAccess
-	if _, err := h.Engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{ThreadID: target.ID, RuntimeMode: &fullAccess}); err != nil {
-		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadRuntimeModeSetCommand{
+		BaseCommand: domain.NewBaseCommand(target.ID, domain.CmdThreadRuntimeModeSet),
+		RuntimeMode: domain.RuntimeModeFullAccess,
+	}); err != nil {
+		t.Fatalf("Dispatch(RuntimeMode): %v", err)
 	}
 	accept := domain.ApprovalAccept
-	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: target.ID, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   asking.ID,
 		Decision:    &accept,
@@ -742,9 +743,8 @@ func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
 		t.Fatalf("secrets store: %v", err)
 	}
 	if err := server.Serve(mcpserver.Backend{
-		Engine:    h.Engine,
-		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
-		Secrets:   vault,
+		Engine:  h.Engine,
+		Secrets: vault,
 	}); err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
@@ -801,7 +801,7 @@ func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 		return found
 	}))
 	want := map[string]string{"user": "alice", "password": "hunter2"}
-	if _, err := h.Engine.RespondRuntimeRequest(context.Background(), domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   asking.ID,
 		Answers:     domain.UserInputAnswers{"user": want["user"], "password": want["password"]},
@@ -929,8 +929,7 @@ func TestShutdownDrainsInFlightToolHandler(t *testing.T) {
 	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	if err := server.Serve(mcpserver.Backend{
-		Engine:    h.Engine,
-		Instances: []mcpserver.Instance{{ID: h.Mock.InstanceID(), Driver: h.Mock.Driver()}},
+		Engine: h.Engine,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			close(entered)
 			<-release

@@ -20,7 +20,6 @@ import (
 
 var (
 	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.ModelDiscoverer = (*Adapter)(nil)
 	_ provider.SessionHandle   = (*Session)(nil)
 )
 
@@ -581,8 +580,12 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	return nil
 }
 
-func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, &provider.AdapterError{
+func (s *Session) ApplyRuntimePolicy(_ context.Context, _ provider.RuntimePolicy) error {
+	return provider.ErrUnsupported
+}
+
+func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) error {
+	return &provider.AdapterError{
 		Driver:  domain.DriverACP,
 		Class:   domain.FailureClassValidationError,
 		Message: "strict ACP does not support conversation rollback",
@@ -628,15 +631,6 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		ProviderThreadID: input.SourceProviderThread.ID,
 		ProviderTurnID:   input.ProviderTurnID,
 	}), nil
-}
-
-func (s *Session) ReadThreadSnapshot(_ context.Context, _ domain.ProviderThread) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, &provider.AdapterError{
-		Driver:  domain.DriverACP,
-		Class:   domain.FailureClassValidationError,
-		Message: "strict ACP does not support reading conversation snapshots",
-		Err:     provider.ErrUnsupported,
-	}
 }
 
 func (s *Session) Close(_ context.Context) error {

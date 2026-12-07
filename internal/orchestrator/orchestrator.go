@@ -64,7 +64,7 @@ type CreateThreadInput struct {
 	InitialMessage  *domain.InitialMessageInput
 }
 
-type UpdateRuntimePolicyInput struct {
+type runtimePolicyUpdate struct {
 	CommandID       domain.CommandID
 	ThreadID        domain.ThreadID
 	RuntimeMode     *domain.RuntimeMode
@@ -658,35 +658,35 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		}
 		return domain.CommandReceipt{CommandID: c.CommandID, CommandType: c.Type, Status: domain.ReceiptAccepted}, nil
 	case domain.ThreadMetadataUpdateCommand:
-		return e.UpdateThread(ctx, c)
+		return e.updateThreadMetadata(ctx, c)
 	case domain.ThreadWorkspaceMoveCommand:
-		return e.MoveThreadWorkspace(ctx, c)
+		return e.moveThreadWorkspace(ctx, c)
 	case domain.ThreadPinSetCommand:
-		return e.SetThreadPinned(ctx, SetThreadPinnedInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Pinned: c.Pinned})
+		return e.setThreadPinned(ctx, c)
 	case domain.ThreadOrderSetCommand:
-		return e.SetThreadOrder(ctx, c)
+		return e.setThreadOrder(ctx, c)
 	case domain.ThreadSettleSetCommand:
-		return e.SetThreadSettled(ctx, SetThreadSettledInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Settled: c.Settled})
+		return e.setThreadSettled(ctx, c)
 	case domain.ThreadAutoSettleSetCommand:
-		return e.SetThreadAutoSettleDisabled(ctx, SetThreadAutoSettleDisabledInput{CommandID: c.CommandID, ThreadID: c.ThreadID, Disabled: c.Disabled})
+		return e.setThreadAutoSettleDisabled(ctx, c)
 	case domain.ThreadAutoSettleCommand:
-		return e.AutoSettleThread(ctx, c)
+		return e.autoSettleThread(ctx, c)
 	case domain.ThreadReadMarkCommand:
-		return e.markThreadReadCmd(ctx, c)
+		return e.markThreadRead(ctx, c)
 	case domain.ThreadArchiveCommand:
-		return e.ArchiveThread(ctx, c)
+		return e.archiveThread(ctx, c)
 	case domain.ThreadUnarchiveCommand:
-		return e.UnarchiveThread(ctx, c)
+		return e.unarchiveThread(ctx, c)
 	case domain.ThreadDeleteCommand:
-		return e.DeleteThread(ctx, c)
+		return e.deleteThread(ctx, c)
 	case domain.ThreadRuntimeModeSetCommand:
-		return e.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{CommandID: c.CommandID, ThreadID: c.ThreadID, RuntimeMode: &c.RuntimeMode})
+		return e.updateRuntimePolicy(ctx, runtimePolicyUpdate{CommandID: c.CommandID, ThreadID: c.ThreadID, RuntimeMode: &c.RuntimeMode})
 	case domain.ThreadInteractionModeSetCommand:
-		return e.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{CommandID: c.CommandID, ThreadID: c.ThreadID, InteractionMode: &c.InteractionMode})
+		return e.updateRuntimePolicy(ctx, runtimePolicyUpdate{CommandID: c.CommandID, ThreadID: c.ThreadID, InteractionMode: &c.InteractionMode})
 	case domain.ThreadModelSelectionSetCommand:
-		return e.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{CommandID: c.CommandID, ThreadID: c.ThreadID, ModelSelection: &c.ModelSelection})
+		return e.updateRuntimePolicy(ctx, runtimePolicyUpdate{CommandID: c.CommandID, ThreadID: c.ThreadID, ModelSelection: &c.ModelSelection})
 	case domain.ThreadStopCommand:
-		return e.StopThread(ctx, c)
+		return e.stopThread(ctx, c)
 	case domain.ThreadMergeBackCommand:
 		res, err := e.MergeBackThread(ctx, c)
 		return res.Receipt, err
@@ -700,21 +700,21 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		res, err := e.SendMessage(ctx, c)
 		return res.Receipt, err
 	case domain.RunInterruptCommand:
-		return e.InterruptTurn(ctx, c)
+		return e.interruptTurn(ctx, c)
 	case domain.QueuedRunCancelCommand:
-		return e.CancelQueuedRun(ctx, c)
+		return e.cancelQueuedRun(ctx, c)
 	case domain.QueuedRunEditCommand:
-		return e.EditQueuedRun(ctx, c)
+		return e.editQueuedRun(ctx, c)
 	case domain.QueuedRunPromoteToSteerCommand:
-		return e.PromoteQueuedRunToSteer(ctx, c)
+		return e.promoteQueuedRunToSteer(ctx, c)
 	case domain.QueueResumeCommand:
-		return e.ResumeQueue(ctx, c)
+		return e.resumeQueue(ctx, c)
 	case domain.QueuedRunStartCommand:
-		return e.StartQueuedRun(ctx, c)
+		return e.startQueuedRun(ctx, c)
 	case domain.QueuedRunReorderCommand:
-		return e.ReorderQueuedRun(ctx, c)
+		return e.reorderQueuedRun(ctx, c)
 	case domain.RuntimeRequestRespondCommand:
-		return e.RespondRuntimeRequest(ctx, c)
+		return e.respondRuntimeRequest(ctx, c)
 	case domain.CheckpointRollbackCommand:
 		return e.RollbackToCheckpoint(ctx, c)
 	case domain.CheckpointCaptureCompleteCommand:
@@ -729,7 +729,7 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 	case domain.DelegatedTaskCompleteCommand:
 		return e.completeDelegatedTask(ctx, c)
 	case domain.SubagentStopCommand:
-		return e.StopSubagent(ctx, c)
+		return e.stopSubagent(ctx, c)
 	case domain.ProviderSessionDetachCommand:
 		return e.handleProviderSessionDetachCmd(ctx, c)
 	case domain.ProviderTurnFailedCommand:
@@ -878,20 +878,28 @@ func (e *Engine) commitThreadCreation(
 	return proj, false, nil
 }
 
-func (e *Engine) UpdateThread(ctx context.Context, cmd domain.ThreadMetadataUpdateCommand) (domain.CommandReceipt, error) {
+func (e *Engine) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMetadataUpdateCommand) (domain.CommandReceipt, error) {
+	var title *string
+	if cmd.Title != nil {
+		trimmed := strings.TrimSpace(*cmd.Title)
+		if trimmed == "" {
+			return domain.CommandReceipt{}, policyErr(ErrCommandRejected, cmd.CommandID, cmd.ThreadID, "", "", "thread title must not be empty")
+		}
+		title = &trimmed
+	}
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
 		}
 		return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
-			Title:        cmd.Title,
+			Title:        title,
 			Branch:       cmd.Branch,
 			WorktreePath: cmd.WorktreePath,
 		}, nil, nil)
 	})
 }
 
-func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveCommand) (domain.CommandReceipt, error) {
+func (e *Engine) archiveThread(ctx context.Context, cmd domain.ThreadArchiveCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadArchive, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
@@ -911,7 +919,7 @@ func (e *Engine) ArchiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 	})
 }
 
-func (e *Engine) UnarchiveThread(ctx context.Context, cmd domain.ThreadUnarchiveCommand) (domain.CommandReceipt, error) {
+func (e *Engine) unarchiveThread(ctx context.Context, cmd domain.ThreadUnarchiveCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadUnarchive, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return ErrThreadDeleted
@@ -920,7 +928,7 @@ func (e *Engine) UnarchiveThread(ctx context.Context, cmd domain.ThreadUnarchive
 	})
 }
 
-func (e *Engine) DeleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
+func (e *Engine) deleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	deleted := false
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
@@ -1749,7 +1757,7 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 	return runID, nil
 }
 
-func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
+func (e *Engine) interruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	var interruptedRunID domain.RunID
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunInterrupt, func(change *threadChange) error {
@@ -1791,7 +1799,7 @@ func (e *Engine) InterruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 	return receipt, err
 }
 
-func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
+func (e *Engine) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	var interruptedRunID domain.RunID
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadStop, func(change *threadChange) error {
@@ -1828,7 +1836,7 @@ func (e *Engine) StopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 	return receipt, err
 }
 
-func (e *Engine) RespondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
+func (e *Engine) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	isSecret := false
 	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
@@ -1917,7 +1925,7 @@ func secretResponseFromCommand(cmd domain.RuntimeRequestRespondCommand) SecretRe
 	return SecretResponse{Status: SecretStatusSaved, Values: values}
 }
 
-func (e *Engine) UpdateRuntimePolicy(ctx context.Context, input UpdateRuntimePolicyInput) (domain.CommandReceipt, error) {
+func (e *Engine) updateRuntimePolicy(ctx context.Context, input runtimePolicyUpdate) (domain.CommandReceipt, error) {
 	cmdID := cmp.Or(input.CommandID, domain.NewCommandID())
 	cmdType := domain.CmdThreadRuntimeModeSet
 	switch {

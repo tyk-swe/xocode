@@ -218,7 +218,6 @@ type ThreadStartResult struct {
 
 type ThreadResumeResult = ThreadStartResult
 type ThreadForkResult = ThreadStartResult
-type ThreadRevertResult = ThreadStartResult
 
 type ThreadResumeParams struct {
 	ThreadID          string         `json:"threadId"`

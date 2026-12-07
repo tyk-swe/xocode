@@ -275,15 +275,6 @@ func (a *Adapter) RollbackCalls() []provider.RollbackThreadInput {
 	return lockedClone(&a.mu, &a.rollbacks)
 }
 
-type liveSession struct{ *Session }
-
-func (s liveSession) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
-	s.adapter.mu.Lock()
-	defer s.adapter.mu.Unlock()
-	s.adapter.appliedPolicies = append(s.adapter.appliedPolicies, policy)
-	return s.adapter.permissionErr
-}
-
 func New(opts ...Option) *Adapter {
 	a := &Adapter{
 		instanceID:   domain.DefaultInstanceIDForDriver(domain.DriverMock),
@@ -322,10 +313,7 @@ func (a *Adapter) nextScript() TurnScript {
 	return s
 }
 
-var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.ModelDiscoverer = (*Adapter)(nil)
-)
+var _ provider.ProviderAdapter = (*Adapter)(nil)
 
 func defaultMockOptions() []provider.ModelOptionDescriptor {
 	return []provider.ModelOptionDescriptor{
@@ -409,9 +397,6 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		Timestamp:       now,
 		ProviderSession: &ps,
 	})
-	if a.livePermissions {
-		return liveSession{s}, nil
-	}
 	return s, nil
 }
 
@@ -1007,16 +992,26 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	return nil
 }
 
-func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+func (s *Session) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
+	if !s.adapter.livePermissions {
+		return provider.ErrUnsupported
+	}
+	s.adapter.mu.Lock()
+	defer s.adapter.mu.Unlock()
+	s.adapter.appliedPolicies = append(s.adapter.appliedPolicies, policy)
+	return s.adapter.permissionErr
+}
+
+func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) error {
 	if !s.adapter.capabilities.CanRollbackWithConversation() {
-		return provider.ThreadSnapshot{}, provider.ErrRollbackUnsupported
+		return provider.ErrRollbackUnsupported
 	}
 	s.adapter.mu.Lock()
 	s.adapter.rollbacks = append(s.adapter.rollbacks, input)
 	s.adapter.mu.Unlock()
 	if hook := s.adapter.rollbackHook; hook != nil {
 		if err := hook(ctx); err != nil {
-			return provider.ThreadSnapshot{}, err
+			return err
 		}
 	}
 
@@ -1038,7 +1033,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		}
 	}
 	ts.thread.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{ProviderThread: ts.thread, Messages: slices.Clone(ts.messages)}, nil
+	return nil
 }
 
 func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
@@ -1062,15 +1057,6 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 	}
 	s.threads[forked.ID] = &mockThreadState{thread: forked, messages: copiedMsgs}
 	return forked, nil
-}
-
-func (s *Session) ReadThreadSnapshot(_ context.Context, pt domain.ProviderThread) (provider.ThreadSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ts, ok := s.threads[pt.ID]; ok {
-		return provider.ThreadSnapshot{ProviderThread: ts.thread, Messages: slices.Clone(ts.messages)}, nil
-	}
-	return provider.ThreadSnapshot{ProviderThread: pt}, nil
 }
 
 func (s *Session) beginShutdown() {

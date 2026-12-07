@@ -365,21 +365,21 @@ func (CommandPolicy) DecideQueuedRunReorder(
 	return b.result(), nil
 }
 
-func (e *Engine) ResumeQueue(ctx context.Context, cmd domain.QueueResumeCommand) (domain.CommandReceipt, error) {
+func (e *Engine) resumeQueue(ctx context.Context, cmd domain.QueueResumeCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueueResume)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideQueueResume(proj, cmd, now)
 	})
 }
 
-func (e *Engine) StartQueuedRun(ctx context.Context, cmd domain.QueuedRunStartCommand) (domain.CommandReceipt, error) {
+func (e *Engine) startQueuedRun(ctx context.Context, cmd domain.QueuedRunStartCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunStart)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideQueuedRunStart(proj, cmd, now)
 	})
 }
 
-func (e *Engine) ReorderQueuedRun(ctx context.Context, cmd domain.QueuedRunReorderCommand) (domain.CommandReceipt, error) {
+func (e *Engine) reorderQueuedRun(ctx context.Context, cmd domain.QueuedRunReorderCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunReorder)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideQueuedRunReorder(proj, cmd, now)

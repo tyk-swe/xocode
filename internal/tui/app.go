@@ -51,6 +51,7 @@ func (s *subState) channel() <-chan Event {
 
 type Model struct {
 	backend        Backend
+	workspaceGit   WorkspaceGit
 	ctx            context.Context
 	palette        ui.Palette
 	sub            *subState
@@ -119,7 +120,7 @@ type Model struct {
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
-	cfg := modelConfig{ctx: context.Background()}
+	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -135,6 +136,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		version:           cfg.version,
 		homeDir:           homeDir,
 		backend:           backend,
+		workspaceGit:      cfg.workspaceGit,
 		ctx:               cfg.ctx,
 		palette:           palette,
 		sub:               &subState{},
@@ -775,8 +777,8 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()
-	return m, tea.Batch(scan, m.loadThreadCmd(id), m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.MarkThreadRead(ctx, id)
+	return m, tea.Batch(scan, m.loadThreadCmd(id), m.dispatchCmd("", domain.ThreadReadMarkCommand{
+		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadReadMark),
 	}))
 }
 

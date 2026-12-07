@@ -41,19 +41,19 @@ type prepareUploadInput struct {
 }
 
 func (b *toolkitBuilder) handleAttachmentPrepareUpload(_ context.Context, input prepareUploadInput) (any, error) {
-	if b.backend.RegisterUpload == nil || b.backend.UploadBaseURL == nil {
-		return nil, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
-	}
 	token := rand.Text()
-	b.backend.RegisterUpload(token, pendingUpload{
+	baseURL, ok := b.uploads.prepare(token, pendingUpload{
 		ID:        token,
 		Name:      input.Upload.Name,
 		MediaType: input.Upload.MediaType,
 	})
+	if !ok {
+		return nil, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
+	}
 	rel := "/attachments/upload/" + token
 	return map[string]any{
 		"attachmentId": token,
-		"uploadUrl":    b.backend.UploadBaseURL() + rel,
+		"uploadUrl":    baseURL + rel,
 		"relativeUrl":  rel,
 	}, nil
 }
@@ -63,9 +63,7 @@ type discardUploadInput struct {
 }
 
 func (b *toolkitBuilder) handleAttachmentDiscard(_ context.Context, input discardUploadInput) (map[string]any, error) {
-	if b.backend.DiscardUpload != nil {
-		b.backend.DiscardUpload(input.AttachmentID)
-	}
+	b.uploads.discard(input.AttachmentID)
 	return map[string]any{}, nil
 }
 
@@ -89,10 +87,7 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 	}
 	var attachments []domain.ChatAttachment
 	for _, id := range input.AttachmentIDs {
-		if b.backend.ConsumeUpload == nil {
-			return nil, fail(ErrCodeCapabilityDenied, "attachment store unavailable")
-		}
-		up, ok := b.backend.ConsumeUpload(id)
+		up, ok := b.uploads.consume(id)
 		if !ok || up.Path == "" {
 			return nil, failf(ErrCodeInvalidRequest, "attachment %q has not been uploaded", id)
 		}

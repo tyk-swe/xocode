@@ -1997,19 +1997,15 @@ testForkRollback:
 		t.Fatalf("unexpected forked native ref: %+v", forked.NativeThreadRef)
 	}
 
-	snap, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+	if err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
 		ProviderThread:      pt,
 		ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
 		Target: provider.RollbackTarget{
 			Type:         "provider_turn",
 			ProviderTurn: &t1,
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("RollbackThread: %v", err)
-	}
-	if snap.ProviderThread.NativeConversationHeadRef == nil || snap.ProviderThread.NativeConversationHeadRef.NativeID != gotNativeTurnID {
-		t.Fatalf("unexpected rollback head ref: %+v", snap.ProviderThread.NativeConversationHeadRef)
 	}
 
 	for _, mode := range []string{"revert_fallback", "revert_unknown_variant"} {
@@ -2023,7 +2019,7 @@ testForkRollback:
 			ID:              domain.NewProviderThreadID(),
 			NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverCodex, NativeID: "codex_thr_saved", Strength: domain.NativeRefStrong},
 		}
-		if _, err := fsess.RollbackThread(ctx, provider.RollbackThreadInput{
+		if err := fsess.RollbackThread(ctx, provider.RollbackThreadInput{
 			ProviderThread:      saved,
 			ProviderThreadTurns: []domain.ProviderTurn{t1, t2},
 			Target: provider.RollbackTarget{
@@ -2073,7 +2069,7 @@ func TestRollbackCutsNativeHistoryRightAfterTheTarget(t *testing.T) {
 					t.Fatalf("OpenSession: %v", err)
 				}
 				defer sess.Close(ctx)
-				_, err = sess.RollbackThread(ctx, provider.RollbackThreadInput{
+				err = sess.RollbackThread(ctx, provider.RollbackThreadInput{
 					ProviderThread:      saved,
 					ProviderThreadTurns: tc.turns,
 					Target:              provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &tc.turns[tc.target]},
@@ -2127,7 +2123,7 @@ func TestResumeForkAndRollbackSurviveHistoryTooLargeToRead(t *testing.T) {
 		{ID: domain.NewProviderTurnID(), Ordinal: 1, NativeTurnRef: &domain.ProviderRef{NativeID: "codex_turn_1"}},
 		{ID: domain.NewProviderTurnID(), Ordinal: 2, NativeTurnRef: &domain.ProviderRef{NativeID: "codex_turn_2"}},
 	}
-	if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+	if err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
 		ProviderThread:      long,
 		ProviderThreadTurns: turns,
 		Target:              provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &turns[0]},
@@ -2710,7 +2706,7 @@ func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *tes
 				{ID: domain.NewProviderTurnID(), ProviderThreadID: thread.ID, Ordinal: 2, NativeTurnRef: &domain.ProviderRef{NativeID: "codex_turn_2"}},
 			}
 			target := provider.RollbackTarget{Type: "provider_turn", ProviderTurn: &turns[0]}
-			if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: thread, ProviderThreadTurns: turns, Target: target, Tools: tools}); err != nil {
+			if err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: thread, ProviderThreadTurns: turns, Target: target, Tools: tools}); err != nil {
 				t.Fatalf("RollbackThread: %v", err)
 			}
 			if err := sess.StartTurn(ctx, makeCodexTurnInput(threadID, thread, "delegate this", policy, "")); err != nil {
@@ -3303,7 +3299,7 @@ func TestCodexClearingFastModeAndEffortResetsPriorValues(t *testing.T) {
 	}
 }
 
-func TestCodexExtraItemsProjectionAndReadThreadSnapshot(t *testing.T) {
+func TestCodexExtraItemsProjection(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeCodexAdapter(t, "extra_items")
 	ctx := context.Background()
@@ -3353,14 +3349,6 @@ checkItems:
 	}
 	if !sawWebSearch || !sawImageView || !sawImageGen || !sawCompact {
 		t.Fatalf("missing projected items: webSearch=%v imageView=%v imageGen=%v compact=%v (all=%+v)", sawWebSearch, sawImageView, sawImageGen, sawCompact, items)
-	}
-
-	snap, err := sess.ReadThreadSnapshot(ctx, pt)
-	if err != nil {
-		t.Fatalf("ReadThreadSnapshot: %v", err)
-	}
-	if len(snap.Messages) != 2 || snap.Messages[0].Text != "hello codex" || snap.Messages[1].Text != "hello user" {
-		t.Fatalf("expected snapshot messages populated from includeTurns, got %+v", snap.Messages)
 	}
 }
 

@@ -83,6 +83,7 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 		}
 	}
 
+	defaults := b.app.Config().Defaults
 	modelSel := input.ModelSelection
 	switch {
 	case modelSel.InstanceID == "":
@@ -98,11 +99,11 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 			modelSel = resolved
 		}
 	default:
-		modelSel.Options = applyDefaultModelOptions(modelSel.Options, b.app.cfg.Defaults)
+		modelSel.Options = applyDefaultModelOptions(modelSel.Options, defaults)
 	}
 
-	runtimeMode := cmp.Or(input.RuntimeMode, b.app.cfg.Defaults.RuntimeMode)
-	interactionMode := cmp.Or(input.InteractionMode, b.app.cfg.Defaults.InteractionMode)
+	runtimeMode := cmp.Or(input.RuntimeMode, defaults.RuntimeMode)
+	interactionMode := cmp.Or(input.InteractionMode, defaults.InteractionMode)
 
 	var initMsg *domain.InitialMessageInput
 	if strings.TrimSpace(input.InitialMessage) != "" || len(input.AttachmentPaths) > 0 {
@@ -134,72 +135,25 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 	})
 }
 
-func (b *TUIBackend) RenameThread(ctx context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error) {
-	return b.app.RenameThread(ctx, orchestrator.RenameThreadInput{
-		CommandID: domain.NewCommandID(),
-		ThreadID:  threadID,
-		Title:     title,
-	})
-}
-
-func (b *TUIBackend) SetThreadPinned(ctx context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error) {
-	return b.app.SetThreadPinned(ctx, orchestrator.SetThreadPinnedInput{
-		CommandID: domain.NewCommandID(),
-		ThreadID:  threadID,
-		Pinned:    pinned,
-	})
-}
-
 func (b *TUIBackend) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
 	return b.app.MoveThread(ctx, threadID, direction)
 }
 
-func (b *TUIBackend) SetThreadSettled(ctx context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
-	return b.app.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{
-		CommandID: domain.NewCommandID(),
-		ThreadID:  threadID,
-		Settled:   settled,
-	})
-}
-
-func (b *TUIBackend) SetThreadAutoSettleDisabled(ctx context.Context, threadID domain.ThreadID, disabled bool) (domain.ThreadProjection, error) {
-	return b.app.SetThreadAutoSettleDisabled(ctx, orchestrator.SetThreadAutoSettleDisabledInput{
-		CommandID: domain.NewCommandID(),
-		ThreadID:  threadID,
-		Disabled:  disabled,
-	})
-}
-
-func (b *TUIBackend) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	return b.app.MarkThreadRead(ctx, threadID)
-}
-
-func (b *TUIBackend) ArchiveThread(ctx context.Context, threadID domain.ThreadID) error {
-	_, err := b.app.engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdThreadArchive),
-	})
-	return err
-}
-
-func (b *TUIBackend) UnarchiveThread(ctx context.Context, threadID domain.ThreadID) error {
-	_, err := b.app.engine.UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdThreadUnarchive),
-	})
-	return err
-}
-
-func (b *TUIBackend) DeleteThread(ctx context.Context, threadID domain.ThreadID) error {
-	_, err := b.app.engine.DeleteThread(ctx, domain.ThreadDeleteCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdThreadDelete),
-	})
-	return err
+func (b *TUIBackend) Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error) {
+	if _, err := b.app.Submit(ctx, cmd); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if _, deleted := cmd.(domain.ThreadDeleteCommand); deleted {
+		return domain.ThreadProjection{}, nil
+	}
+	return b.app.loadThreadProjection(ctx, cmd.GetThreadID())
 }
 
 func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) (domain.ThreadProjection, error) {
 	sourcePoint := input.SourcePoint
 	sourcePoint.Type = cmp.Or(sourcePoint.Type, "latest_stable")
 	res, err := b.app.engine.ForkThread(ctx, domain.ThreadForkCommand{
-		BaseCommand:    newBaseCommand("", input.SourceThreadID, domain.CmdThreadFork),
+		BaseCommand:    domain.NewBaseCommand(input.SourceThreadID, domain.CmdThreadFork),
 		SourceThreadID: input.SourceThreadID,
 		TargetThreadID: domain.NewThreadID(),
 		SourcePoint:    sourcePoint,
@@ -213,7 +167,7 @@ func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) 
 
 func (b *TUIBackend) MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
 	res, err := b.app.engine.MergeBackThread(ctx, domain.ThreadMergeBackCommand{
-		BaseCommand: newBaseCommand("", forkID, domain.CmdThreadMergeBack),
+		BaseCommand: domain.NewBaseCommand(forkID, domain.CmdThreadMergeBack),
 	})
 	return res.Projection, err
 }
@@ -226,45 +180,18 @@ func (b *TUIBackend) SwitchProvider(ctx context.Context, threadID domain.ThreadI
 		}
 	}
 	_, err := b.app.engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
-		BaseCommand:    newBaseCommand("", threadID, domain.CmdProviderSwitch),
+		BaseCommand:    domain.NewBaseCommand(threadID, domain.CmdProviderSwitch),
 		ModelSelection: selection,
-	})
-	return err
-}
-
-func (b *TUIBackend) SetModelSelection(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
-	_, err := b.app.engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		CommandID:      domain.NewCommandID(),
-		ThreadID:       threadID,
-		ModelSelection: &selection,
-	})
-	return err
-}
-
-func (b *TUIBackend) SetRuntimeMode(ctx context.Context, threadID domain.ThreadID, mode domain.RuntimeMode) error {
-	_, err := b.app.engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		CommandID:   domain.NewCommandID(),
-		ThreadID:    threadID,
-		RuntimeMode: &mode,
-	})
-	return err
-}
-
-func (b *TUIBackend) SetInteractionMode(ctx context.Context, threadID domain.ThreadID, mode domain.InteractionMode) error {
-	_, err := b.app.engine.UpdateRuntimePolicy(ctx, orchestrator.UpdateRuntimePolicyInput{
-		CommandID:       domain.NewCommandID(),
-		ThreadID:        threadID,
-		InteractionMode: &mode,
 	})
 	return err
 }
 
 func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput) error {
 	delivery := domain.DeliveryFor(cmp.Or(input.DispatchMode, domain.DispatchStartImmediately))
-	commandID := domain.NewCommandID()
-	_, err := Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
+	base := domain.NewBaseCommand(input.ThreadID, domain.CmdMessageDispatch)
+	_, err := Attaching(ctx, b.app, base.CommandID, input.AttachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 		return b.app.engine.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand:    newBaseCommand(commandID, input.ThreadID, domain.CmdMessageDispatch),
+			BaseCommand:    base,
 			MessageID:      domain.NewMessageID(),
 			Text:           input.Text,
 			Attachments:    attachments,
@@ -278,17 +205,9 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 	return err
 }
 
-func (b *TUIBackend) CancelQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	return b.app.CancelQueuedRun(ctx, CancelQueuedRunInput{
-		CommandID: domain.NewCommandID(),
-		ThreadID:  threadID,
-		RunID:     runID,
-	})
-}
-
 func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
-	commandID := domain.NewCommandID()
-	return Attaching(ctx, b.app, commandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
+	base := domain.NewBaseCommand(input.ThreadID, domain.CmdQueuedRunEdit)
+	return Attaching(ctx, b.app, base.CommandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		var attachments []domain.ChatAttachment
 		if len(added) > 0 {
 			existing, err := b.app.queuedAttachments(ctx, input.ThreadID, input.RunID)
@@ -297,74 +216,13 @@ func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunI
 			}
 			attachments = append(existing, added...)
 		}
-		return b.app.EditQueuedRun(ctx, EditQueuedRunInput{
-			CommandID:      commandID,
-			ThreadID:       input.ThreadID,
+		return b.Dispatch(ctx, domain.QueuedRunEditCommand{
+			BaseCommand:    base,
 			RunID:          input.RunID,
 			Text:           input.Text,
 			ModelSelection: input.ModelSelection,
 			Attachments:    attachments,
 		})
-	})
-}
-
-func (b *TUIBackend) PromoteQueuedRunToSteer(ctx context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, targetRunID domain.RunID) (domain.ThreadProjection, error) {
-	return b.app.PromoteQueuedRunToSteer(ctx, PromoteQueuedRunToSteerInput{
-		CommandID:   domain.NewCommandID(),
-		ThreadID:    threadID,
-		QueuedRunID: queuedRunID,
-		TargetRunID: targetRunID,
-	})
-}
-
-func (b *TUIBackend) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	return b.app.ResumeQueue(ctx, threadID)
-}
-
-func (b *TUIBackend) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	return b.app.StartQueuedRun(ctx, threadID, runID)
-}
-
-func (b *TUIBackend) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
-	return b.app.MoveQueuedRun(ctx, threadID, runID, before)
-}
-
-func (b *TUIBackend) InterruptRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, reason string) error {
-	_, err := b.app.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdRunInterrupt),
-		RunID:       runID,
-		Reason:      reason,
-	})
-	return err
-}
-
-func (b *TUIBackend) StopThread(ctx context.Context, threadID domain.ThreadID, reason string) error {
-	_, err := b.app.engine.StopThread(ctx, domain.ThreadStopCommand{
-		BaseCommand:        newBaseCommand("", threadID, domain.CmdThreadStop),
-		Reason:             reason,
-		StopDelegatedTasks: true,
-	})
-	return err
-}
-
-func (b *TUIBackend) RespondRuntimeRequest(ctx context.Context, input tui.RespondRuntimeRequestInput) error {
-	_, err := b.app.engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
-		BaseCommand: newBaseCommand("", input.ThreadID, domain.CmdRuntimeRequestRespond),
-		RequestID:   input.RequestID,
-		Decision:    input.Decision,
-		Feedback:    input.Feedback,
-		Answers:     input.Answers,
-	})
-	return err
-}
-
-func (b *TUIBackend) DismissRuntimeRequest(ctx context.Context, threadID domain.ThreadID, requestID domain.RuntimeRequestID) error {
-	cancelDecision := domain.ApprovalCancel
-	return b.RespondRuntimeRequest(ctx, tui.RespondRuntimeRequestInput{
-		ThreadID:  threadID,
-		RequestID: requestID,
-		Decision:  &cancelDecision,
-		Feedback:  "Dismissed by user",
 	})
 }
 
@@ -378,32 +236,12 @@ func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID) (
 
 func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {
 	_, err := b.app.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
-		BaseCommand:  newBaseCommand("", input.ThreadID, domain.CmdCheckpointRollback),
+		BaseCommand:  domain.NewBaseCommand(input.ThreadID, domain.CmdCheckpointRollback),
 		ScopeID:      input.ScopeID,
 		CheckpointID: input.CheckpointID,
 		RestoreFiles: input.RestoreFiles,
 	}, orchestrator.WithForceRollback(input.Force))
 	return err
-}
-
-func (b *TUIBackend) InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
-	return checkpoint.InspectWorkspaceGit(ctx, workdir)
-}
-
-func (b *TUIBackend) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
-	return checkpoint.UncommittedDiff(ctx, workdir)
-}
-
-func (b *TUIBackend) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
-	return checkpoint.BranchDiff(ctx, workdir, baseRef)
-}
-
-func (b *TUIBackend) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
-	return checkpoint.RecentCommits(ctx, workdir, limit)
-}
-
-func (b *TUIBackend) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
-	return checkpoint.CommitDiff(ctx, workdir, sha)
 }
 
 func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) {
@@ -470,7 +308,7 @@ func (b *TUIBackend) ListWorkflowDefs(ctx context.Context, projectID domain.Proj
 			projectDir = proj.WorkspaceRoot
 		}
 	}
-	defs, err := workflow.Discover(b.app.cfg.HomeDir, projectDir)
+	defs, err := workflow.Discover(b.app.Config().HomeDir, projectDir)
 	if err != nil {
 		return nil, err
 	}
@@ -510,7 +348,7 @@ func (b *TUIBackend) StartWorkflow(ctx context.Context, projectID domain.Project
 	if !ok {
 		return tui.WorkflowOverview{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, projectID)
 	}
-	def, found, err := workflow.FindByName(b.app.cfg.HomeDir, proj.WorkspaceRoot, name)
+	def, found, err := workflow.FindByName(b.app.Config().HomeDir, proj.WorkspaceRoot, name)
 	if err != nil {
 		return tui.WorkflowOverview{}, err
 	}

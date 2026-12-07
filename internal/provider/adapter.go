@@ -112,10 +112,6 @@ type ModelCatalog struct {
 	Source       string      `json:"source,omitempty"`
 }
 
-type ModelDiscoverer interface {
-	DiscoverModels(ctx context.Context) (ModelCatalog, error)
-}
-
 type ProbeResult struct {
 	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
 	Driver         domain.ProviderDriverKind   `json:"driver"`
@@ -137,10 +133,6 @@ type RuntimePolicy struct {
 	Cwd             string                 `json:"cwd"`
 	ApprovalPolicy  domain.ApprovalPolicy  `json:"approvalPolicy,omitempty"`
 	SandboxPolicy   domain.SandboxMode     `json:"sandboxPolicy,omitempty"`
-}
-
-type PermissionApplier interface {
-	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
 }
 
 type TurnMessage struct {
@@ -250,13 +242,6 @@ type ForkThreadInput struct {
 	Tools                *ToolServer            `json:"-"`
 }
 
-type ThreadSnapshot struct {
-	ProviderThread  domain.ProviderThread        `json:"providerThread"`
-	Messages        []domain.ConversationMessage `json:"messages,omitempty"`
-	RuntimeRequests []domain.RuntimeRequest      `json:"runtimeRequests,omitempty"`
-	RawPayload      any                          `json:"rawPayload,omitempty"`
-}
-
 type ProviderEventType string
 
 const (
@@ -341,10 +326,10 @@ type SessionHandle interface {
 	StartTurn(ctx context.Context, input StartTurnInput) error
 	SteerTurn(ctx context.Context, input SteerTurnInput) error
 	InterruptTurn(ctx context.Context, input InterruptTurnInput) error
+	ApplyRuntimePolicy(ctx context.Context, policy RuntimePolicy) error
 	RespondToRuntimeRequest(ctx context.Context, input RespondToRequestInput) error
-	RollbackThread(ctx context.Context, input RollbackThreadInput) (ThreadSnapshot, error)
+	RollbackThread(ctx context.Context, input RollbackThreadInput) error
 	ForkThread(ctx context.Context, input ForkThreadInput) (domain.ProviderThread, error)
-	ReadThreadSnapshot(ctx context.Context, providerThread domain.ProviderThread) (ThreadSnapshot, error)
 	Close(ctx context.Context) error
 }
 
@@ -354,5 +339,6 @@ type ProviderAdapter interface {
 	DisplayName() string
 	Capabilities() domain.ProviderCapabilities
 	Probe(ctx context.Context) ProbeResult
+	DiscoverModels(ctx context.Context) (ModelCatalog, error)
 	OpenSession(ctx context.Context, input OpenSessionInput) (SessionHandle, error)
 }

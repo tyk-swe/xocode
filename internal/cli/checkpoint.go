@@ -169,7 +169,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				base := newBaseCommand(tid, domain.CmdCheckpointRollback)
+				base := domain.NewBaseCommand(tid, domain.CmdCheckpointRollback)
 				receipt, err := a.Engine().RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 					BaseCommand:  base,
 					ScopeID:      targetCP.ScopeID,

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"image/color"
 	"slices"
@@ -262,9 +261,8 @@ func (m Model) resumeQueue() (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, m.setToast(toastError, "No active thread")
 	}
-	threadID := m.activeThreadID
-	return m, m.mutateCmd("Resumed the queue", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.ResumeQueue(ctx, threadID)
+	return m, m.dispatchCmd("Resumed the queue", domain.QueueResumeCommand{
+		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueueResume),
 	})
 }
 
@@ -283,16 +281,18 @@ func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
 	if after < len(queued) {
 		before = &queued[after].id
 	}
-	threadID := m.activeThreadID
-	return m, m.mutateCmd("", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.MoveQueuedRun(ctx, threadID, id, before)
+	return m, m.dispatchCmd("", domain.QueuedRunReorderCommand{
+		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunReorder),
+		RunID:       id,
+		BeforeRunID: before,
 	})
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
-	threadID, target := m.activeThreadID, m.activeRunID()
-	return m, m.mutateCmd("Promoted queued message to steer", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.PromoteQueuedRunToSteer(ctx, threadID, id, target)
+	return m, m.dispatchCmd("Promoted queued message to steer", domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunPromoteToSteer),
+		QueuedRunID: id,
+		TargetRunID: m.activeRunID(),
 	})
 }
 
@@ -311,9 +311,9 @@ func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if m.editingQueuedRunID == id {
 		m.editingQueuedRunID = ""
 	}
-	threadID := m.activeThreadID
-	return m, m.mutateCmd("Cancelled queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.CancelQueuedRun(ctx, threadID, id)
+	return m, m.dispatchCmd("Cancelled queued message", domain.QueuedRunCancelCommand{
+		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunCancel),
+		RunID:       id,
 	})
 }
 
@@ -348,9 +348,9 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
 		onRun("ctrl+s", "steer now", false, Model.steerQueuedRun),
 		onRun("ctrl+g", "start now", false, func(m Model, id domain.RunID) (Model, tea.Cmd) {
-			threadID := m.activeThreadID
-			return m, m.mutateCmd("Started queued message", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-				return b.StartQueuedRun(ctx, threadID, id)
+			return m, m.dispatchCmd("Started queued message", domain.QueuedRunStartCommand{
+				BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunStart),
+				RunID:       id,
 			})
 		}),
 		modelAction("ctrl+r", "resume", Model.resumeQueue),

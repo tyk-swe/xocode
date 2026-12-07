@@ -197,10 +197,10 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		RunID: *q1.RunID,
 		Text:  "edited follow-up one",
 	}
-	if _, err := env.engine.EditQueuedRun(ctx, editCmd); err != nil {
+	if _, err := env.engine.Dispatch(ctx, editCmd); err != nil {
 		t.Fatalf("EditQueuedRun: %v", err)
 	}
-	if _, err := env.engine.EditQueuedRun(ctx, editCmd); err != nil {
+	if _, err := env.engine.Dispatch(ctx, editCmd); err != nil {
 		t.Fatalf("EditQueuedRun idempotent replay: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("expected edited message text, got %+v", msgQ1)
 	}
 
-	if _, err := env.engine.CancelQueuedRun(ctx, domain.QueuedRunCancelCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.QueuedRunCancelCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunCancel},
 		RunID:       *q2.RunID,
 	}); err != nil {
@@ -227,7 +227,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		}
 	}
 
-	if _, err := env.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
 		QueuedRunID: *q1.RunID,
 		TargetRunID: *first.RunID,
@@ -365,7 +365,7 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 		t.Fatalf("SendMessage queued: %v", err)
 	}
 
-	if _, err := env.engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunPromoteToSteer},
 		QueuedRunID: *queued.RunID,
 		TargetRunID: *first.RunID,
@@ -504,14 +504,14 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	thread := env.createThread("Initial Title", false)
 	tid := thread.Thread.ID
 
-	if _, err := env.engine.RenameThread(ctx, RenameThreadInput{ThreadID: tid, Title: "   "}); !errors.Is(err, ErrCommandRejected) {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Title: new("   ")}); !errors.Is(err, ErrCommandRejected) {
 		t.Fatalf("expected ErrCommandRejected for empty title, got %v", err)
 	}
-	if _, err := env.engine.RenameThread(ctx, RenameThreadInput{ThreadID: tid, Title: "  Renamed Thread  "}); err != nil {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Title: new("  Renamed Thread  ")}); err != nil {
 		t.Fatalf("RenameThread: %v", err)
 	}
 
-	if _, err := env.engine.SetThreadPinned(ctx, SetThreadPinnedInput{ThreadID: tid, Pinned: true}); err != nil {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadPinSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Pinned: true}); err != nil {
 		t.Fatalf("SetThreadPinned(true): %v", err)
 	}
 	proj, _, _ := env.engine.GetThreadProjection(ctx, tid)
@@ -523,7 +523,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("expected pinned shell with timestamp, got pinned=%v at=%v", shell.Pinned, shell.PinnedAt)
 	}
 
-	if _, err := env.engine.SetThreadPinned(ctx, SetThreadPinnedInput{ThreadID: tid, Pinned: false}); err != nil {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadPinSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Pinned: false}); err != nil {
 		t.Fatalf("SetThreadPinned(false): %v", err)
 	}
 	proj, _, _ = env.engine.GetThreadProjection(ctx, tid)
@@ -531,7 +531,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("expected unpinned shell, got pinned=%v at=%v", shell.Pinned, shell.PinnedAt)
 	}
 
-	if _, err := env.engine.SetThreadSettled(ctx, SetThreadSettledInput{ThreadID: tid, Settled: true}); err != nil {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: true}); err != nil {
 		t.Fatalf("SetThreadSettled(true): %v", err)
 	}
 	proj, _, _ = env.engine.GetThreadProjection(ctx, tid)
@@ -563,7 +563,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	}
 	updatedBeforeRead := proj.UpdatedAt
 
-	if _, err := env.engine.MarkThreadRead(ctx, tid); err != nil {
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadReadMarkCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}}); err != nil {
 		t.Fatalf("MarkThreadRead: %v", err)
 	}
 	proj, _, _ = env.engine.GetThreadProjection(ctx, tid)
@@ -934,7 +934,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		t.Fatalf("expected model-only override preserved instanceId, got %+v", deferredRun.ModelSelection)
 	}
 
-	if _, err := env.engine.EditQueuedRun(ctx, domain.QueuedRunEditCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.QueuedRunEditCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: tid, Type: domain.CmdQueuedRunEdit},
 		RunID:          *deferred.RunID,
 		Text:           "still wrong provider",
@@ -951,7 +951,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		t.Fatalf("duplicate SendMessage did not reconstruct payload: got %+v want run=%s msg=%s", replay, *deferred.RunID, deferred.MessageID)
 	}
 
-	if _, err := env.engine.ArchiveThread(ctx, domain.ThreadArchiveCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadArchiveCommand{
 		BaseCommand: domain.BaseCommand{CommandID: deferredCmd.CommandID, ThreadID: tid, Type: domain.CmdThreadArchive},
 	}); !errors.Is(err, ErrCommandRejected) {
 		t.Fatalf("expected mismatched CommandID reuse rejected, got %v", err)
@@ -1127,7 +1127,7 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("seed thread state: %v", err)
 	}
-	if _, err := env2.engine.DeleteThread(ctx, domain.ThreadDeleteCommand{
+	if _, err := env2.engine.Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: delID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
@@ -1139,16 +1139,16 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	if len(delProj.RunningSubagents()) != 0 {
 		t.Fatalf("expected DeleteThread to settle running native subagents, got %+v", delProj.Subagents)
 	}
-	if _, err := env2.engine.InterruptTurn(ctx, domain.RunInterruptCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}}); !errors.Is(err, ErrThreadDeleted) {
+	if _, err := env2.engine.Dispatch(ctx, domain.RunInterruptCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}}); !errors.Is(err, ErrThreadDeleted) {
 		t.Fatalf("InterruptTurn on deleted thread = %v, want ErrThreadDeleted", err)
 	}
-	if _, err := env2.engine.StopThread(ctx, domain.ThreadStopCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}}); !errors.Is(err, ErrThreadDeleted) {
+	if _, err := env2.engine.Dispatch(ctx, domain.ThreadStopCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}}); !errors.Is(err, ErrThreadDeleted) {
 		t.Fatalf("StopThread on deleted thread = %v, want ErrThreadDeleted", err)
 	}
-	if _, err := env2.engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}, RequestID: domain.NewRuntimeRequestID()}); !errors.Is(err, ErrThreadDeleted) {
+	if _, err := env2.engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}, RequestID: domain.NewRuntimeRequestID()}); !errors.Is(err, ErrThreadDeleted) {
 		t.Fatalf("RespondRuntimeRequest on deleted thread = %v, want ErrThreadDeleted", err)
 	}
-	if _, err := env2.engine.StopSubagent(ctx, domain.SubagentStopCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}, SubagentID: subID}); !errors.Is(err, ErrThreadDeleted) {
+	if _, err := env2.engine.Dispatch(ctx, domain.SubagentStopCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}, SubagentID: subID}); !errors.Is(err, ErrThreadDeleted) {
 		t.Fatalf("StopSubagent on deleted thread = %v, want ErrThreadDeleted", err)
 	}
 	if err := env2.engine.IngestProviderEvent(ctx, provider.ProviderEvent{
@@ -1184,7 +1184,7 @@ func TestForkThreadWorkspaceStrategyAndFailedSubagentRollbackIsolation(t *testin
 		t.Fatalf("ForkThread isolated worktree: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = env.engine.DeleteThread(context.Background(), domain.ThreadDeleteCommand{
+		_, _ = env.engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
 			BaseCommand: domain.BaseCommand{ThreadID: isolatedFork.TargetThreadID, Type: domain.CmdThreadDelete},
 		})
 	})
@@ -1385,7 +1385,7 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 	<-started
 
 	interruptCmdID := domain.NewCommandID()
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{CommandID: interruptCmdID, ThreadID: tid, Type: domain.CmdRunInterrupt},
 		RunID:       *sent1.RunID,
 		Reason:      "cancel startup",
@@ -1416,7 +1416,7 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 	unregister2 := env.engine.worker.registerStartCancel(tid, *sent2.RunID, cancelStart2)
 	defer unregister2()
 
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{CommandID: interruptCmdID, ThreadID: tid, Type: domain.CmdRunInterrupt},
 		RunID:       *sent1.RunID,
 		Reason:      "idempotent retry",
@@ -1427,7 +1427,7 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 		t.Fatal("idempotent retry of an earlier interrupt must not cancel a newer run's startup")
 	}
 
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		RunID:       *sent1.RunID,
 		Reason:      "already terminal run",
@@ -1511,7 +1511,7 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 		t.Fatalf("wait for pending approval: %v", err)
 	}
 	accept := domain.ApprovalAccept
-	if _, err := env.engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   reqID,
 		Decision:    &accept,
@@ -1536,7 +1536,7 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 	if !sawFailedRequestItem {
 		t.Fatalf("expected request turn item for %s in %+v", reqID, proj.TurnItems)
 	}
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		Reason:      "cleanup",
 	}); err != nil {
@@ -1587,7 +1587,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	if err != nil || sent1.RunID == nil {
 		t.Fatalf("SendMessage 1: err=%v runID=%v", err, sent1.RunID)
 	}
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		Reason:      "cancel before open",
 	}); err != nil {
@@ -1626,7 +1626,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	if err != nil || sent3.RunID == nil {
 		t.Fatalf("SendMessage 3: err=%v runID=%v", err, sent3.RunID)
 	}
-	if _, err := env.engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		Reason:      "cancel before turn 3",
 	}); err != nil {

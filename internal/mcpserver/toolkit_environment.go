@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -66,30 +65,10 @@ type envPrefsUpdateInput struct {
 }
 
 func (b *toolkitBuilder) updateConfig(fn func(*config.Config) error) (config.Config, error) {
-	if b.backend.UpdateConfig != nil {
-		return b.backend.UpdateConfig(fn)
-	}
-	if b.backend.Config == nil || b.backend.SaveConfig == nil {
+	if b.backend.UpdateConfig == nil {
 		return config.Config{}, fail(ErrCodeOrchestrationError, "config persistence is unavailable")
 	}
-	cfg := b.backend.Config()
-	if cfg.MCPServers != nil {
-		cloned := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers))
-		for k, v := range cfg.MCPServers {
-			cloned[k] = v
-		}
-		cfg.MCPServers = cloned
-	}
-	if cfg.DisabledSkills != nil {
-		cfg.DisabledSkills = slices.Clone(cfg.DisabledSkills)
-	}
-	if err := fn(&cfg); err != nil {
-		return config.Config{}, err
-	}
-	if err := b.backend.SaveConfig(cfg); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
+	return b.backend.UpdateConfig(fn)
 }
 
 func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context, input envPrefsUpdateInput) (any, error) {

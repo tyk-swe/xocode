@@ -221,7 +221,7 @@ steps:
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	if _, err := a.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+	if _, err := a.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: deleted.Thread.ID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
@@ -307,7 +307,7 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 	}
 	pin := func(a *app.App, id domain.ThreadID) {
 		t.Helper()
-		if _, err := a.SetThreadPinned(ctx, orchestrator.SetThreadPinnedInput{ThreadID: id, Pinned: true}); err != nil {
+		if _, err := a.Submit(ctx, domain.ThreadPinSetCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadPinSet), Pinned: true}); err != nil {
 			t.Fatalf("pin %s: %v", id, err)
 		}
 	}
@@ -354,7 +354,7 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 	}
 
 	for _, id := range []domain.ThreadID{start[3], start[4]} {
-		if _, err := reopened.SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: id, Settled: true}); err != nil {
+		if _, err := reopened.Submit(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadSettleSet), Settled: true}); err != nil {
 			t.Fatalf("settle %s: %v", id, err)
 		}
 	}
@@ -372,7 +372,7 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 	}
 	assertImmovable("settled")
 	for _, id := range []domain.ThreadID{start[3], start[4]} {
-		if _, err := reopened.Engine().ArchiveThread(ctx, domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: id}}); err != nil {
+		if _, err := reopened.Engine().Dispatch(ctx, domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: id}}); err != nil {
 			t.Fatalf("archive %s: %v", id, err)
 		}
 	}
@@ -666,7 +666,7 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 	}
 }
 
-func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
+func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -674,16 +674,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 	homeDir := t.TempDir()
 	repoDir := filepath.Join(t.TempDir(), "gitrepo")
 	initTestGitRepo(t, repoDir)
-	baseBranch := runGit(t, repoDir, "branch", "--show-current")
-	runGit(t, repoDir, "checkout", "-b", "feat/work")
-	if err := os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("committed feature\n"), 0o644); err != nil {
-		t.Fatalf("write feature.txt: %v", err)
-	}
-	runGit(t, repoDir, "add", "feature.txt")
-	runGit(t, repoDir, "commit", "-m", "add feature file")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.txt"), []byte("initial\nuncommitted line\n"), 0o644); err != nil {
-		t.Fatalf("modify README.txt: %v", err)
-	}
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	mockAdapter.EnqueueScript(mock.TurnScript{
@@ -709,34 +699,6 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 
 	backend := a.TUIBackend()
 
-	gitStatus, err := backend.InspectWorkspaceGit(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("InspectWorkspaceGit: %v", err)
-	}
-	if gitStatus.Branch != "feat/work" || gitStatus.UncommittedFiles < 1 {
-		t.Fatalf("unexpected workspace git status: %+v", gitStatus)
-	}
-
-	uncommitted, err := backend.UncommittedDiff(ctx, repoDir)
-	if err != nil || len(uncommitted.Files) == 0 {
-		t.Fatalf("UncommittedDiff: files=%d err=%v", len(uncommitted.Files), err)
-	}
-
-	commits, err := backend.RecentCommits(ctx, repoDir, 5)
-	if err != nil || len(commits) < 2 {
-		t.Fatalf("RecentCommits: len=%d err=%v", len(commits), err)
-	}
-
-	commitDiff, err := backend.CommitDiff(ctx, repoDir, commits[0].SHA)
-	if err != nil || len(commitDiff.Files) == 0 {
-		t.Fatalf("CommitDiff: files=%d err=%v", len(commitDiff.Files), err)
-	}
-
-	branchDiff, err := backend.BranchDiff(ctx, repoDir, baseBranch)
-	if err != nil || len(branchDiff.Files) == 0 {
-		t.Fatalf("BranchDiff(base=%q): files=%d err=%v", baseBranch, len(branchDiff.Files), err)
-	}
-
 	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{
 		ProjectID: project.ID,
 		Title:     "Initial Title",
@@ -758,11 +720,17 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("waiting for the first turn to run: %v", err)
 	}
 
-	renamed, err := backend.RenameThread(ctx, tid, "Renamed In App")
+	renamed, err := backend.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadMetadataUpdate),
+		Title:       new("Renamed In App"),
+	})
 	if err != nil || renamed.Thread.Title != "Renamed In App" {
 		t.Fatalf("RenameThread: title=%q err=%v", renamed.Thread.Title, err)
 	}
-	pinned, err := backend.SetThreadPinned(ctx, tid, true)
+	pinned, err := backend.Dispatch(ctx, domain.ThreadPinSetCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadPinSet),
+		Pinned:      true,
+	})
 	if err != nil || pinned.Thread.PinnedAt == nil {
 		t.Fatalf("SetThreadPinned: pinnedAt=%v err=%v", pinned.Thread.PinnedAt, err)
 	}
@@ -814,7 +782,10 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("expected edited queued message text in projection")
 	}
 
-	cancelledProj, err := backend.CancelQueuedRun(ctx, tid, queuedIDs[1])
+	cancelledProj, err := backend.Dispatch(ctx, domain.QueuedRunCancelCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
+		RunID:       queuedIDs[1],
+	})
 	if err != nil {
 		t.Fatalf("CancelQueuedRun: %v", err)
 	}
@@ -829,7 +800,10 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("expected second queued run cancelled")
 	}
 
-	if _, err := backend.PromoteQueuedRunToSteer(ctx, tid, queuedIDs[0], ""); err != nil {
+	if _, err := backend.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer),
+		QueuedRunID: queuedIDs[0],
+	}); err != nil {
 		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
 	}
 
@@ -837,12 +811,17 @@ func TestAppAndTUIBackendInboxQueueAndWorkspaceGit(t *testing.T) {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 
-	settled, err := backend.SetThreadSettled(ctx, tid, true)
+	settled, err := backend.Dispatch(ctx, domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+		Settled:     true,
+	})
 	if err != nil || settled.Thread.SettledAt == nil {
 		t.Fatalf("SetThreadSettled: settledAt=%v err=%v", settled.Thread.SettledAt, err)
 	}
 
-	readProj, err := backend.MarkThreadRead(ctx, tid)
+	readProj, err := backend.Dispatch(ctx, domain.ThreadReadMarkCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadReadMark),
+	})
 	if err != nil || readProj.Thread.LastReadAt == nil {
 		t.Fatalf("MarkThreadRead: lastReadAt=%v err=%v", readProj.Thread.LastReadAt, err)
 	}
@@ -1306,7 +1285,7 @@ func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+	if _, err := owner.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -1411,7 +1390,7 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 		t.Fatalf("wait for the approval: %v", err)
 	}
 	accept := domain.ApprovalAccept
-	if _, err := owner.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+	if _, err := owner.Engine().Dispatch(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   approvalID,
 		Decision:    &accept,
@@ -1425,7 +1404,7 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	if err := owner.Drain(ctx); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
-	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+	if _, err := owner.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -1578,7 +1557,7 @@ func TestAWorkflowAgentStepWhoseThreadIsDeletedReportsTheDeletion(t *testing.T) 
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if _, err := owner.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
+	if _, err := owner.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -2576,5 +2555,44 @@ func TestCachedProviderModelsCachesAndSkipsUnavailableAdapters(t *testing.T) {
 	}
 	if got := unavail.calls.Load(); got != 0 {
 		t.Fatalf("expected DiscoverModels to be skipped for unavailable adapter, got %d calls", got)
+	}
+}
+
+func TestAppConfigAndUpdateConfigAreRaceFree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(t.TempDir()), app.WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 20 {
+			if _, err := a.UpdateConfig(func(cfg *config.Config) error {
+				cfg.CustomInstructions = fmt.Sprintf("instructions-%d", i)
+				cfg.DisabledSkills = []string{fmt.Sprintf("skill-%d", i)}
+				return nil
+			}); err != nil {
+				t.Errorf("UpdateConfig: %v", err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 40 {
+			cfg := a.Config()
+			cfg.DisabledSkills = append(cfg.DisabledSkills, "local-mutation")
+		}
+	})
+	wg.Wait()
+
+	final := a.Config()
+	if final.CustomInstructions != "instructions-19" {
+		t.Fatalf("final CustomInstructions = %q, want instructions-19", final.CustomInstructions)
+	}
+	if len(final.DisabledSkills) != 1 || final.DisabledSkills[0] != "skill-19" {
+		t.Fatalf("final DisabledSkills = %v, want [skill-19]", final.DisabledSkills)
 	}
 }

@@ -366,9 +366,11 @@ func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driv
 		return instance, nil
 	}
 	var candidates []domain.ProviderInstanceID
-	for _, inst := range b.backend.Instances {
-		if inst.Driver == driver {
-			candidates = append(candidates, inst.ID)
+	if b.backend.Engine != nil {
+		for _, adapter := range b.backend.Engine.Registry().List() {
+			if adapter.Driver() == driver {
+				candidates = append(candidates, adapter.InstanceID())
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -567,7 +569,7 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 	if task.ChildThreadID != nil {
 		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID)
 	}
-	if _, err := b.backend.Engine.StopSubagent(ctx, domain.SubagentStopCommand{
+	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  b.scope.ThreadID,
@@ -937,7 +939,7 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 		return threadUpdateOutput{}, err
 	}
 	if input.Title != nil {
-		if _, err := b.backend.Engine.UpdateThread(ctx, domain.ThreadMetadataUpdateCommand{
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.NewCommandID(),
 				ThreadID:  tid,
@@ -1146,7 +1148,7 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	}
 	if input.Stop {
 		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, tid)
-		if _, err := b.backend.Engine.StopThread(ctx, domain.ThreadStopCommand{
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadStopCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.NewCommandID(),
 				ThreadID:  tid,
@@ -1173,7 +1175,7 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	if runID == "" {
 		return threadInterruptOutput{ThreadID: tid, Status: "no_active_run"}, nil
 	}
-	if _, err := b.backend.Engine.InterruptTurn(ctx, domain.RunInterruptCommand{
+	if _, err := b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,
@@ -1228,7 +1230,7 @@ func (b *toolkitBuilder) handleWorkflowStop(ctx context.Context, input workflowS
 	if err != nil {
 		return workflowStopOutput{}, err
 	}
-	if _, err := b.backend.Engine.StopSubagent(ctx, domain.SubagentStopCommand{
+	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.NewCommandID(),
 			ThreadID:  tid,

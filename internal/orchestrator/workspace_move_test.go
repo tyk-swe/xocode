@@ -68,7 +68,7 @@ func TestMoveThreadWorkspace(t *testing.T) {
 		ExpectedProjectID:    thread.Thread.ProjectID,
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	}
-	if _, err := env.engine.MoveThreadWorkspace(ctx, moveCmd); err != nil {
+	if _, err := env.engine.Dispatch(ctx, moveCmd); err != nil {
 		t.Fatalf("MoveThreadWorkspace: %v", err)
 	}
 	if err := env.engine.WaitIdle(ctx); err != nil {
@@ -112,7 +112,7 @@ func TestMoveThreadWorkspace(t *testing.T) {
 	if err := os.RemoveAll(destination); err != nil {
 		t.Fatalf("remove destination: %v", err)
 	}
-	if _, err := env.engine.MoveThreadWorkspace(ctx, moveCmd); err != nil {
+	if _, err := env.engine.Dispatch(ctx, moveCmd); err != nil {
 		t.Fatalf("replaying the move after its destination is gone should return the saved receipt: %v", err)
 	}
 }
@@ -136,7 +136,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 		ExpectedProjectID:    target.ID,
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	}
-	if _, err := env.engine.MoveThreadWorkspace(ctx, stale); !errors.Is(err, ErrCommandRejected) {
+	if _, err := env.engine.Dispatch(ctx, stale); !errors.Is(err, ErrCommandRejected) {
 		t.Fatalf("stale expectation error = %v, want ErrCommandRejected", err)
 	}
 
@@ -149,7 +149,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 		ExpectedProjectID:    thread.Thread.ProjectID,
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	}
-	if _, err := env.engine.MoveThreadWorkspace(ctx, idleMove); !errors.Is(err, ErrActiveRunInProgress) {
+	if _, err := env.engine.Dispatch(ctx, idleMove); !errors.Is(err, ErrActiveRunInProgress) {
 		t.Fatalf("background work error = %v, want ErrActiveRunInProgress", err)
 	}
 	if _, err := env.engine.SetBackgroundWait(ctx, threadID, []string{"bg_move"}, false); err != nil {
@@ -177,7 +177,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 		ExpectedProjectID:    thread.Thread.ProjectID,
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	}
-	if _, err := env.engine.MoveThreadWorkspace(ctx, current); !errors.Is(err, ErrActiveRunInProgress) {
+	if _, err := env.engine.Dispatch(ctx, current); !errors.Is(err, ErrActiveRunInProgress) {
 		t.Fatalf("active run error = %v, want ErrActiveRunInProgress", err)
 	}
 	proj, ok, err := env.engine.GetThreadProjection(ctx, threadID)
@@ -204,7 +204,7 @@ func TestMovingAThreadToAProjectRootedAtItsOwnFolderKeepsItsBranchAndFolder(t *t
 	threadID := thread.Thread.ID
 	sendAndFinish(t, ctx, env, threadID, "before adopt")
 
-	if _, err := env.engine.MoveThreadWorkspace(ctx, domain.ThreadWorkspaceMoveCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadWorkspaceMoveCommand{
 		BaseCommand:          domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadWorkspaceMove},
 		ProjectID:            target.ID,
 		ExpectedProjectID:    thread.Thread.ProjectID,
@@ -258,7 +258,7 @@ func TestAThreadMovedToAnotherCheckoutCannotRollBackToItsOldCheckpoints(t *testi
 		t.Fatalf("wait for checkpoints before move: %v", err)
 	}
 
-	if _, err := env.engine.MoveThreadWorkspace(ctx, domain.ThreadWorkspaceMoveCommand{
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadWorkspaceMoveCommand{
 		BaseCommand:          domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadWorkspaceMove},
 		ProjectID:            target.ID,
 		ExpectedProjectID:    thread.Thread.ProjectID,

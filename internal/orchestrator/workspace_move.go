@@ -11,7 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-func (e *Engine) MoveThreadWorkspace(ctx context.Context, cmd domain.ThreadWorkspaceMoveCommand) (domain.CommandReceipt, error) {
+func (e *Engine) moveThreadWorkspace(ctx context.Context, cmd domain.ThreadWorkspaceMoveCommand) (domain.CommandReceipt, error) {
 	target, destination, cwdChanged, preflightErr := e.prepareWorkspaceMove(ctx, cmd)
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadWorkspaceMove, func(change *threadChange) error {
 		if preflightErr != nil {

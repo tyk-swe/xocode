@@ -117,28 +117,6 @@ type App struct {
 	closeErr  error
 }
 
-type CancelQueuedRunInput struct {
-	CommandID domain.CommandID
-	ThreadID  domain.ThreadID
-	RunID     domain.RunID
-}
-
-type EditQueuedRunInput struct {
-	CommandID      domain.CommandID
-	ThreadID       domain.ThreadID
-	RunID          domain.RunID
-	Text           string
-	ModelSelection *domain.ModelSelection
-	Attachments    []domain.ChatAttachment
-}
-
-type PromoteQueuedRunToSteerInput struct {
-	CommandID   domain.CommandID
-	ThreadID    domain.ThreadID
-	QueuedRunID domain.RunID
-	TargetRunID domain.RunID
-}
-
 func loadOpenConfig(oc openConfig) (config.Config, error) {
 	if oc.cfg != nil {
 		cfg := *oc.cfg
@@ -296,7 +274,25 @@ func (a *App) Close(ctx context.Context) error {
 	return a.closeErr
 }
 
-func (a *App) Config() config.Config { return cloneConfig(a.cfg) }
+func (a *App) Config() config.Config {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.cfg.Clone()
+}
+
+func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	next := a.cfg.Clone()
+	if err := fn(&next); err != nil {
+		return config.Config{}, err
+	}
+	if err := config.Save(next); err != nil {
+		return config.Config{}, err
+	}
+	a.cfg = next.Clone()
+	return next, nil
+}
 
 func (a *App) Store() *store.Store { return a.store }
 
@@ -393,7 +389,7 @@ func (a *App) ResolveModelSelection(
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
 ) (domain.ModelSelection, error) {
-	return resolveModelSelection(a.cfg, a.registry, project, providerOverride, modelOverride)
+	return resolveModelSelection(a.Config(), a.registry, project, providerOverride, modelOverride)
 }
 
 func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
@@ -499,17 +495,14 @@ func (a *App) CachedProviderModels(ctx context.Context) []provider.ProbeResult {
 
 func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.ProviderAdapter) (provider.ProbeResult, string) {
 	res := adapter.Probe(ctx)
-	pcfg, configured := a.cfg.Providers[adapter.InstanceID()]
+	cfg := a.Config()
+	pcfg, configured := cfg.Providers[adapter.InstanceID()]
 	if (configured && !pcfg.IsEnabled()) || !res.Available {
-		return res, "fallback"
-	}
-	disc, ok := adapter.(provider.ModelDiscoverer)
-	if !ok {
 		return res, "fallback"
 	}
 
 	discCtx, cancel := context.WithTimeout(ctx, providerModelDiscoveryTimeout)
-	catalog, err := disc.DiscoverModels(discCtx)
+	catalog, err := adapter.DiscoverModels(discCtx)
 	cancel()
 	if err != nil {
 		return res, "fallback"
@@ -524,31 +517,6 @@ func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.Provid
 	return res, cmp.Or(catalog.Source, "fallback")
 }
 
-func newBaseCommand(cmdID domain.CommandID, threadID domain.ThreadID, cmdType domain.CommandType) domain.BaseCommand {
-	return domain.BaseCommand{
-		CommandID: cmp.Or(cmdID, domain.NewCommandID()),
-		ThreadID:  threadID,
-		Type:      cmdType,
-	}
-}
-
-func (a *App) loadAfter(ctx context.Context, threadID domain.ThreadID, err error) (domain.ThreadProjection, error) {
-	if err != nil {
-		return domain.ThreadProjection{}, err
-	}
-	return a.loadThreadProjection(ctx, threadID)
-}
-
-func (a *App) RenameThread(ctx context.Context, input orchestrator.RenameThreadInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.RenameThread(ctx, input)
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) SetThreadPinned(ctx context.Context, input orchestrator.SetThreadPinnedInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.SetThreadPinned(ctx, input)
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
 func (a *App) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
 	a.moveMu.Lock()
 	defer a.moveMu.Unlock()
@@ -561,79 +529,15 @@ func (a *App) MoveThread(ctx context.Context, threadID domain.ThreadID, directio
 		return err
 	}
 	for _, order := range orders {
-		command := domain.ThreadOrderSetCommand{BaseCommand: domain.BaseCommand{ThreadID: order.ThreadID}, Order: order.Order}
-		if _, err := a.engine.SetThreadOrder(ctx, command); err != nil {
+		command := domain.ThreadOrderSetCommand{
+			BaseCommand: domain.NewBaseCommand(order.ThreadID, domain.CmdThreadOrderSet),
+			Order:       order.Order,
+		}
+		if _, err := a.engine.Dispatch(ctx, command); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (a *App) SetThreadSettled(ctx context.Context, input orchestrator.SetThreadSettledInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.SetThreadSettled(ctx, input)
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) SetThreadAutoSettleDisabled(ctx context.Context, input orchestrator.SetThreadAutoSettleDisabledInput) (domain.ThreadProjection, error) {
-	_, err := a.engine.SetThreadAutoSettleDisabled(ctx, input)
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	_, err := a.engine.MarkThreadRead(ctx, threadID)
-	return a.loadAfter(ctx, threadID, err)
-}
-
-func (a *App) CancelQueuedRun(ctx context.Context, input CancelQueuedRunInput) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueuedRunCancelCommand{
-		BaseCommand: newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunCancel),
-		RunID:       input.RunID,
-	})
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueuedRunEditCommand{
-		BaseCommand:    newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunEdit),
-		RunID:          input.RunID,
-		Text:           input.Text,
-		ModelSelection: input.ModelSelection,
-		Attachments:    input.Attachments,
-	})
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) PromoteQueuedRunToSteer(ctx context.Context, input PromoteQueuedRunToSteerInput) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueuedRunPromoteToSteerCommand{
-		BaseCommand: newBaseCommand(input.CommandID, input.ThreadID, domain.CmdQueuedRunPromoteToSteer),
-		QueuedRunID: input.QueuedRunID,
-		TargetRunID: input.TargetRunID,
-	})
-	return a.loadAfter(ctx, input.ThreadID, err)
-}
-
-func (a *App) ResumeQueue(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueueResumeCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdQueueResume),
-	})
-	return a.loadAfter(ctx, threadID, err)
-}
-
-func (a *App) StartQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueuedRunStartCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdQueuedRunStart),
-		RunID:       runID,
-	})
-	return a.loadAfter(ctx, threadID, err)
-}
-
-func (a *App) MoveQueuedRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
-	_, err := a.Submit(ctx, domain.QueuedRunReorderCommand{
-		BaseCommand: newBaseCommand("", threadID, domain.CmdQueuedRunReorder),
-		RunID:       runID,
-		BeforeRunID: before,
-	})
-	return a.loadAfter(ctx, threadID, err)
 }
 
 func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -767,42 +671,6 @@ func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {
 func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	res.Models = cloneModelInfos(res.Models)
 	return res
-}
-
-func cloneBoolPtr(src *bool) *bool {
-	if src == nil {
-		return nil
-	}
-	v := *src
-	return &v
-}
-
-func cloneConfig(cfg config.Config) config.Config {
-	out := cfg
-	out.Defaults.AutoCheckpoint = cloneBoolPtr(cfg.Defaults.AutoCheckpoint)
-	if cfg.Settlement.AfterDays != nil {
-		days := *cfg.Settlement.AfterDays
-		out.Settlement.AfterDays = &days
-	}
-	out.Settlement.SettleOnPullRequestTerminal = cloneBoolPtr(cfg.Settlement.SettleOnPullRequestTerminal)
-	if cfg.Providers != nil {
-		providers := make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig, len(cfg.Providers))
-		for id, p := range cfg.Providers {
-			p.Enabled = cloneBoolPtr(p.Enabled)
-			if len(p.Args) > 0 {
-				p.Args = slices.Clone(p.Args)
-			}
-			if len(p.Models) > 0 {
-				p.Models = slices.Clone(p.Models)
-			}
-			if len(p.Env) > 0 {
-				p.Env = maps.Clone(p.Env)
-			}
-			providers[id] = p
-		}
-		out.Providers = providers
-	}
-	return out
 }
 
 func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provider.Registry, error) {

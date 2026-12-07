@@ -102,7 +102,7 @@ func TestAThreadSettlesWhenItsPullRequestMergesAndStaysReactivatedAfterwards(t *
 		t.Fatal("a thread whose pull request merged was not settled")
 	}
 
-	if _, err := a.Engine().SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: created.Thread.ID, Settled: false}); err != nil {
+	if _, err := a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdThreadSettleSet), Settled: false}); err != nil {
 		t.Fatalf("reactivate: %v", err)
 	}
 	sweeper.sweepOnce(ctx)
@@ -211,7 +211,7 @@ func TestSettleScriptsNeverRunInAWorktreeAnotherThreadUses(t *testing.T) {
 	worktree := ownerProj.Thread.WorktreePath
 	sharer := create(orchestrator.CreateThreadInput{WorktreePath: worktree})
 	settle := func(thread domain.ThreadID, value bool) {
-		if _, err := a.Engine().SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: thread, Settled: value}); err != nil {
+		if _, err := a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.NewBaseCommand(thread, domain.CmdThreadSettleSet), Settled: value}); err != nil {
 			t.Fatalf("SetThreadSettled(%s, %v): %v", thread, value, err)
 		}
 		if err := a.Drain(ctx); err != nil {

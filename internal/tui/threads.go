@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"maps"
 	"slices"
 	"time"
@@ -66,23 +65,28 @@ func (f threadFlag) notice(value bool) string {
 func (m Model) setThreadFlagCmd(flag threadFlag, id domain.ThreadID, value bool, notice string) tea.Cmd {
 	switch flag {
 	case flagPinned:
-		return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-			return b.SetThreadPinned(ctx, id, value)
+		return m.dispatchCmd(notice, domain.ThreadPinSetCommand{
+			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadPinSet),
+			Pinned:      value,
 		})
 	case flagSettled:
-		return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-			return b.SetThreadSettled(ctx, id, value)
+		return m.dispatchCmd(notice, domain.ThreadSettleSetCommand{
+			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadSettleSet),
+			Settled:     value,
 		})
 	case flagAutoSettleDisabled:
-		return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-			return b.SetThreadAutoSettleDisabled(ctx, id, value)
+		return m.dispatchCmd(notice, domain.ThreadAutoSettleSetCommand{
+			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadAutoSettleSet),
+			Disabled:    value,
 		})
 	default:
-		return m.actionCmd(notice, true, func(ctx context.Context, b Backend) error {
-			if value {
-				return b.ArchiveThread(ctx, id)
-			}
-			return b.UnarchiveThread(ctx, id)
+		if value {
+			return m.dispatchActionCmd(notice, true, domain.ThreadArchiveCommand{
+				BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadArchive),
+			})
+		}
+		return m.dispatchActionCmd(notice, true, domain.ThreadUnarchiveCommand{
+			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadUnarchive),
 		})
 	}
 }

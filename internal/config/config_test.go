@@ -443,3 +443,66 @@ after_days = 0
 		t.Fatal("expected nonpositive settlement.after_days to be rejected")
 	}
 }
+
+func TestConfigCloneIsolatesMutations(t *testing.T) {
+	t.Parallel()
+	orig := DefaultConfig(t.TempDir())
+	orig.Defaults.UsageLimitRetry = new(true)
+	orig.DisabledSkills = []string{"skill-a"}
+	orig.MCPServers = map[string]domain.MCPServerConfig{
+		"demo": {
+			Transport: domain.MCPServerTransport{
+				Args:    []string{"--flag"},
+				Env:     []domain.MCPServerVariable{{Name: "K", Value: "V"}},
+				Headers: []domain.MCPServerVariable{{Name: "X-Test", Value: "1"}},
+				OAuth: &domain.MCPOAuthConfig{
+					ClientID:     "cid",
+					ClientSecret: &domain.MCPServerVariable{Name: "SECRET", Value: "s1"},
+				},
+			},
+		},
+	}
+	prov := orig.Providers["claude"]
+	prov.Enabled = new(true)
+	prov.Args = []string{"--verbose"}
+	prov.Models = []string{"m1"}
+	prov.Env = map[string]string{"A": "1"}
+	orig.Providers["claude"] = prov
+
+	cloned := orig.Clone()
+	*cloned.Defaults.AutoCheckpoint = false
+	*cloned.Defaults.UsageLimitRetry = false
+	*cloned.Settlement.AfterDays = 99
+	*cloned.Settlement.SettleOnPullRequestTerminal = false
+	cloned.DisabledSkills[0] = "changed"
+	cloned.MCPServers["demo"].Transport.Args[0] = "--mutated"
+	cloned.MCPServers["demo"].Transport.Env[0].Value = "MUTATED"
+	cloned.MCPServers["demo"].Transport.Headers[0].Value = "2"
+	cloned.MCPServers["demo"].Transport.OAuth.ClientSecret.Value = "s2"
+	clonedProv := cloned.Providers["claude"]
+	*clonedProv.Enabled = false
+	clonedProv.Args[0] = "--mutated"
+	clonedProv.Models[0] = "m2"
+	clonedProv.Env["A"] = "2"
+	cloned.Providers["claude"] = clonedProv
+
+	if !orig.Defaults.AutoCheckpointEnabled() || !orig.Defaults.UsageLimitRetryEnabled() {
+		t.Fatalf("Defaults pointers mutated: %+v", orig.Defaults)
+	}
+	if orig.Settlement.EffectiveAfterDays() != 7 || !orig.Settlement.EffectiveSettleOnPullRequestTerminal() {
+		t.Fatalf("Settlement pointers mutated: %+v", orig.Settlement)
+	}
+	if orig.DisabledSkills[0] != "skill-a" {
+		t.Fatalf("DisabledSkills mutated: %v", orig.DisabledSkills)
+	}
+	if orig.MCPServers["demo"].Transport.Args[0] != "--flag" ||
+		orig.MCPServers["demo"].Transport.Env[0].Value != "V" ||
+		orig.MCPServers["demo"].Transport.Headers[0].Value != "1" ||
+		orig.MCPServers["demo"].Transport.OAuth.ClientSecret.Value != "s1" {
+		t.Fatalf("MCPServers mutated: %+v", orig.MCPServers["demo"])
+	}
+	origProv := orig.Providers["claude"]
+	if !origProv.IsEnabled() || origProv.Args[0] != "--verbose" || origProv.Models[0] != "m1" || origProv.Env["A"] != "1" {
+		t.Fatalf("Providers mutated: %+v", origProv)
+	}
+}

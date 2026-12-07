@@ -54,7 +54,10 @@ func TestTUIBackendSubscribeEmitsResyncOnOverflow(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 	for range 5 {
-		if _, err := backend.RenameThread(ctx, th.Thread.ID, "Renamed burst"); err != nil {
+		if _, err := backend.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(th.Thread.ID, domain.CmdThreadMetadataUpdate),
+			Title:       new("Renamed burst"),
+		}); err != nil {
 			t.Fatalf("RenameThread: %v", err)
 		}
 	}

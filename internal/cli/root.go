@@ -209,10 +209,6 @@ func writeList[T any](
 	return tw.Flush()
 }
 
-func newBaseCommand(threadID domain.ThreadID, commandType domain.CommandType) domain.BaseCommand {
-	return domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: commandType}
-}
-
 func loadProjection(ctx context.Context, a *app.App, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	proj, found, err := a.Engine().GetThreadProjection(ctx, threadID)
 	if err == nil && !found {

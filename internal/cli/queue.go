@@ -83,7 +83,7 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
 				tid := before.Thread.ID
 				return fmt.Sprintf("Resumed the queue of thread %s", tid),
-					domain.QueueResumeCommand{BaseCommand: newBaseCommand(tid, domain.CmdQueueResume)},
+					domain.QueueResumeCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueueResume)},
 					func(domain.Run) bool { return true },
 					nil
 			})
@@ -105,7 +105,7 @@ func newQueueStartCmd(st *rootState) *cobra.Command {
 				}
 				return fmt.Sprintf("Started run %s on thread %s", runID, tid),
 					domain.QueuedRunStartCommand{
-						BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunStart),
+						BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunStart),
 						RunID:       runID,
 					},
 					func(run domain.Run) bool { return run.ID == runID },
@@ -129,7 +129,7 @@ func newQueueMoveCmd(st *rootState) *cobra.Command {
 					return "", nil, err
 				}
 				command := domain.QueuedRunReorderCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunReorder),
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunReorder),
 					RunID:       runID,
 				}
 				done := fmt.Sprintf("Moved run %s to the end of the queue", runID)
@@ -163,7 +163,7 @@ func newQueueCancelCmd(st *rootState) *cobra.Command {
 				}
 				return fmt.Sprintf("Cancelled queued run %s", runID),
 					domain.QueuedRunCancelCommand{
-						BaseCommand: newBaseCommand(tid, domain.CmdQueuedRunCancel),
+						BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
 						RunID:       runID,
 					},
 					nil

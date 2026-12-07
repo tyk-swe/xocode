@@ -52,10 +52,7 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.ModelDiscoverer = (*Adapter)(nil)
-)
+var _ provider.ProviderAdapter = (*Adapter)(nil)
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
@@ -853,8 +850,8 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	}
 }
 
-func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, provider.ErrRollbackUnsupported
+func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) error {
+	return provider.ErrRollbackUnsupported
 }
 
 func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) (domain.ProviderThread, error) {
@@ -885,10 +882,6 @@ func (s *Session) ForkThread(_ context.Context, input provider.ForkThreadInput) 
 func awaitsFork(pt domain.ProviderThread, resumeID string) bool {
 	pending, _ := pt.Metadata[pendingForkKey].(bool)
 	return pending && pt.NativeThreadRef != nil && strings.TrimSpace(pt.NativeThreadRef.NativeID) == resumeID
-}
-
-func (s *Session) ReadThreadSnapshot(_ context.Context, _ domain.ProviderThread) (provider.ThreadSnapshot, error) {
-	return provider.ThreadSnapshot{}, provider.ErrUnsupported
 }
 
 func (s *Session) Close(_ context.Context) error {

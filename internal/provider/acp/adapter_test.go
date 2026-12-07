@@ -185,7 +185,7 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	if _, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
+	if err := sess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
 		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
 	}
 	if _, err := sess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: pt, TargetThreadID: domain.NewThreadID()}); !errors.Is(err, provider.ErrForkUnsupported) {
@@ -194,8 +194,8 @@ func TestAdapterHonestCapabilitiesAndUnsupportedRefusals(t *testing.T) {
 	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{ProviderThread: pt}); !errors.Is(err, provider.ErrSteerUnsupported) {
 		t.Fatalf("expected ErrSteerUnsupported, got %v", err)
 	}
-	if _, err := sess.ReadThreadSnapshot(ctx, pt); !errors.Is(err, provider.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported from ReadThreadSnapshot, got %v", err)
+	if err := sess.ApplyRuntimePolicy(ctx, provider.RuntimePolicy{}); !errors.Is(err, provider.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from ApplyRuntimePolicy, got %v", err)
 	}
 
 	minAdapter := newTestACPAdapter(t, "v2_minimal")

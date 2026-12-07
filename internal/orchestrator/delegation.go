@@ -365,7 +365,7 @@ func (e *Engine) commitDelegation(
 	}, nil
 }
 
-func (e *Engine) StopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
+func (e *Engine) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
@@ -607,7 +607,7 @@ func (w *EffectWorker) handleDelegatedTasksStop(ctx context.Context, eff domain.
 }
 
 func (w *EffectWorker) stopTaskThread(ctx context.Context, eff domain.OutboxEffect, childID domain.ThreadID, reason string) error {
-	_, err := w.engine.StopThread(ctx, domain.ThreadStopCommand{
+	_, err := w.engine.stopThread(ctx, domain.ThreadStopCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: domain.CommandID(fmt.Sprintf("cmd_stop_child_%s_%s", eff.ID, childID)),
 			ThreadID:  childID,
@@ -633,7 +633,7 @@ func (w *EffectWorker) deleteDelegatedThreads(ctx context.Context, eff domain.Ou
 		if !child.Lineage.IsDelegatedTask() {
 			continue
 		}
-		_, err := w.engine.DeleteThread(ctx, domain.ThreadDeleteCommand{
+		_, err := w.engine.deleteThread(ctx, domain.ThreadDeleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.CommandID(fmt.Sprintf("cmd_delete_child_%s_%s", eff.ID, child.ID)),
 				ThreadID:  child.ID,
@@ -680,7 +680,7 @@ func (w *EffectWorker) tightenTask(
 	if runtimeMode == child.Thread.RuntimeMode && interactionMode == child.Thread.InteractionMode {
 		return nil
 	}
-	_, err = w.engine.UpdateRuntimePolicy(ctx, UpdateRuntimePolicyInput{
+	_, err = w.engine.updateRuntimePolicy(ctx, runtimePolicyUpdate{
 		CommandID:       domain.CommandID(fmt.Sprintf("cmd_tighten_child_%s_%s", eff.ID, childID)),
 		ThreadID:        childID,
 		RuntimeMode:     &runtimeMode,

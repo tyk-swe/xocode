@@ -914,10 +914,13 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app.Open: %v", err)
 	}
-	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
-		InstanceID: "mock",
-		Model:      "mock-model-1",
-		Options:    map[string]any{"effort": "medium", "serviceTier": "default"},
+	if _, err := a.TUIBackend().Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+		BaseCommand: domain.NewBaseCommand(startResp.Thread.ID, domain.CmdThreadModelSelectionSet),
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "mock",
+			Model:      "mock-model-1",
+			Options:    map[string]any{"effort": "medium", "serviceTier": "default"},
+		},
 	}); err != nil {
 		t.Fatalf("SetModelSelection: %v", err)
 	}
@@ -949,10 +952,13 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app.Open 2: %v", err)
 	}
-	if err := a.TUIBackend().SetModelSelection(ctx, startResp.Thread.ID, domain.ModelSelection{
-		InstanceID: "mock",
-		Model:      "mock-model-1",
-		Options:    map[string]any{"effort": "medium", "serviceTier": "priority"},
+	if _, err := a.TUIBackend().Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+		BaseCommand: domain.NewBaseCommand(startResp.Thread.ID, domain.CmdThreadModelSelectionSet),
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "mock",
+			Model:      "mock-model-1",
+			Options:    map[string]any{"effort": "medium", "serviceTier": "priority"},
+		},
 	}); err != nil {
 		t.Fatalf("SetModelSelection 2: %v", err)
 	}
@@ -1070,7 +1076,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 		t.Fatalf("other commands disturbed the live run: run=%s request=%s", live.Runs[0].Status, live.RuntimeRequests[0].Status)
 	}
 	accept := domain.ApprovalAccept
-	if _, err := owner.Engine().RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+	if _, err := owner.Engine().Dispatch(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   requestID,
 		Decision:    &accept,
