@@ -510,3 +510,45 @@ func (c Config) DefaultModelSelection() domain.ModelSelection {
 		Options:    opts,
 	}
 }
+
+func clonePtr[T any](src *T) *T {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+func (c Config) Clone() Config {
+	out := c
+	out.Defaults.AutoCheckpoint = clonePtr(c.Defaults.AutoCheckpoint)
+	out.Defaults.UsageLimitRetry = clonePtr(c.Defaults.UsageLimitRetry)
+	out.Settlement.AfterDays = clonePtr(c.Settlement.AfterDays)
+	out.Settlement.SettleOnPullRequestTerminal = clonePtr(c.Settlement.SettleOnPullRequestTerminal)
+	if c.Providers != nil {
+		out.Providers = make(map[domain.ProviderInstanceID]ProviderInstanceConfig, len(c.Providers))
+		for id, p := range c.Providers {
+			p.Enabled = clonePtr(p.Enabled)
+			p.Args = slices.Clone(p.Args)
+			p.Models = slices.Clone(p.Models)
+			p.Env = maps.Clone(p.Env)
+			out.Providers[id] = p
+		}
+	}
+	if c.MCPServers != nil {
+		out.MCPServers = make(map[string]domain.MCPServerConfig, len(c.MCPServers))
+		for name, srv := range c.MCPServers {
+			srv.Transport.Args = slices.Clone(srv.Transport.Args)
+			srv.Transport.Env = slices.Clone(srv.Transport.Env)
+			srv.Transport.Headers = slices.Clone(srv.Transport.Headers)
+			if srv.Transport.OAuth != nil {
+				oauth := *srv.Transport.OAuth
+				oauth.ClientSecret = clonePtr(oauth.ClientSecret)
+				srv.Transport.OAuth = &oauth
+			}
+			out.MCPServers[name] = srv
+		}
+	}
+	out.DisabledSkills = slices.Clone(c.DisabledSkills)
+	return out
+}

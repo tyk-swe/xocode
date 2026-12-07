@@ -160,6 +160,19 @@ func (m Model) actionCmd(notice string, reload bool, fn func(context.Context, Ba
 	})
 }
 
+func (m Model) dispatchCmd(notice string, cmd domain.Command) tea.Cmd {
+	return m.mutateCmd(notice, func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+		return b.Dispatch(ctx, cmd)
+	})
+}
+
+func (m Model) dispatchActionCmd(notice string, reload bool, cmd domain.Command) tea.Cmd {
+	return m.actionCmd(notice, reload, func(ctx context.Context, b Backend) error {
+		_, err := b.Dispatch(ctx, cmd)
+		return err
+	})
+}
+
 func (m Model) loadSnapshotCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		snap, err := b.LoadSnapshot(ctx)
@@ -226,8 +239,9 @@ func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
 }
 
 func (m Model) renameThreadCmd(threadID domain.ThreadID, title string) tea.Cmd {
-	return m.mutateCmd("Renamed thread", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
-		return b.RenameThread(ctx, threadID, title)
+	return m.dispatchCmd("Renamed thread", domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadMetadataUpdate),
+		Title:       &title,
 	})
 }
 
@@ -235,15 +249,28 @@ func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
 	threadID, runID := m.activeThreadID, m.activeRunID()
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		if runID == "" {
-			return actionResultMsg{notice: "Thread stopped", err: b.StopThread(ctx, threadID, reason)}
+			_, err := b.Dispatch(ctx, domain.ThreadStopCommand{
+				BaseCommand:        domain.NewBaseCommand(threadID, domain.CmdThreadStop),
+				Reason:             reason,
+				StopDelegatedTasks: true,
+			})
+			return actionResultMsg{notice: "Thread stopped", err: err}
 		}
-		return actionResultMsg{notice: "Interrupt requested", err: b.InterruptRun(ctx, threadID, runID, reason)}
+		_, err := b.Dispatch(ctx, domain.RunInterruptCommand{
+			BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunInterrupt),
+			RunID:       runID,
+			Reason:      reason,
+		})
+		return actionResultMsg{notice: "Interrupt requested", err: err}
 	})
 }
 
 func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		if err := b.SetInteractionMode(ctx, threadID, domain.InteractionModeDefault); err != nil {
+		if _, err := b.Dispatch(ctx, domain.ThreadInteractionModeSetCommand{
+			BaseCommand:     domain.NewBaseCommand(threadID, domain.CmdThreadInteractionModeSet),
+			InteractionMode: domain.InteractionModeDefault,
+		}); err != nil {
 			return actionResultMsg{err: err, lost: restore{plan: plan}}
 		}
 		sendErr := b.SendMessage(ctx, SendMessageInput{
@@ -252,7 +279,11 @@ func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) t
 			DispatchMode: domain.DispatchStartImmediately,
 		})
 		if sendErr != nil {
-			sendErr = errors.Join(sendErr, b.SetInteractionMode(ctx, threadID, domain.InteractionModePlan))
+			_, revertErr := b.Dispatch(ctx, domain.ThreadInteractionModeSetCommand{
+				BaseCommand:     domain.NewBaseCommand(threadID, domain.CmdThreadInteractionModeSet),
+				InteractionMode: domain.InteractionModePlan,
+			})
+			sendErr = errors.Join(sendErr, revertErr)
 		}
 		return actionResultMsg{err: sendErr, reload: true, lost: restore{plan: plan}}
 	})
@@ -261,7 +292,10 @@ func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) t
 func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, switchProvider bool, mode domain.RuntimeMode, notice string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		if mode != "" {
-			if err := b.SetRuntimeMode(ctx, threadID, mode); err != nil {
+			if _, err := b.Dispatch(ctx, domain.ThreadRuntimeModeSetCommand{
+				BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadRuntimeModeSet),
+				RuntimeMode: mode,
+			}); err != nil {
 				return actionResultMsg{err: err, reload: true}
 			}
 		}
@@ -271,7 +305,10 @@ func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelec
 			err = b.SwitchProvider(ctx, threadID, sel)
 			defaultNotice = fmt.Sprintf("Switched provider to %s", sel.InstanceID)
 		} else {
-			err = b.SetModelSelection(ctx, threadID, sel)
+			_, err = b.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
+				BaseCommand:    domain.NewBaseCommand(threadID, domain.CmdThreadModelSelectionSet),
+				ModelSelection: sel,
+			})
 		}
 		if mode != "" {
 			defaultNotice = fmt.Sprintf("%s (%s)", defaultNotice, permissionSpecForMode(mode).label)
@@ -283,17 +320,16 @@ func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelec
 	})
 }
 
-func (m Model) respondRuntimeRequestCmd(input RespondRuntimeRequestInput) tea.Cmd {
-	return m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.RespondRuntimeRequest(ctx, input)
-	})
+func (m Model) respondRuntimeRequestCmd(cmd domain.RuntimeRequestRespondCommand) tea.Cmd {
+	return m.dispatchActionCmd("", true, cmd)
 }
 
 func (m Model) loadGitStatusCmd(workdir string) tea.Cmd {
-	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		status, err := b.InspectWorkspaceGit(ctx, workdir)
+	git, ctx := m.workspaceGit, m.ctx
+	return func() tea.Msg {
+		status, err := git.InspectWorkspaceGit(ctx, workdir)
 		return gitStatusLoadedMsg{workdir: workdir, status: status, err: err}
-	})
+	}
 }
 
 func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {

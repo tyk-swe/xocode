@@ -301,7 +301,7 @@ func applySendModelOverride(
 	}
 	updatedSel = applyModelOptionFlags(updatedSel, effort, fastChanged, fastFlag)
 	if _, err := a.Submit(ctx, domain.ThreadModelSelectionSetCommand{
-		BaseCommand:    newBaseCommand(threadID, domain.CmdThreadModelSelectionSet),
+		BaseCommand:    domain.NewBaseCommand(threadID, domain.CmdThreadModelSelectionSet),
 		ModelSelection: updatedSel,
 	}); err != nil {
 		return nil, err
@@ -371,7 +371,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				}
 				delivery := domain.DeliveryFor(modeType)
 
-				base := newBaseCommand(threadID, domain.CmdMessageDispatch)
+				base := domain.NewBaseCommand(threadID, domain.CmdMessageDispatch)
 				res, err := app.Attaching(ctx, a, base.CommandID, attachFlags, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 					return a.SendMessage(ctx, domain.MessageDispatchCommand{
 						BaseCommand:    base,
@@ -831,12 +831,17 @@ func newThreadRenameCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				proj, err := a.RenameThread(ctx, orchestrator.RenameThreadInput{
-					CommandID: domain.NewCommandID(),
-					ThreadID:  tid,
-					Title:     title,
-				})
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+				if _, err := a.Submit(ctx, domain.ThreadMetadataUpdateCommand{
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadMetadataUpdate),
+					Title:       &title,
+				}); err != nil {
+					return err
+				}
+				if err := a.Drain(ctx); err != nil {
+					return err
+				}
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
 					return err
 				}
 				return st.writeResult(cmd, map[string]any{
@@ -883,7 +888,7 @@ func newThreadMoveCmd(st *rootState) *cobra.Command {
 				}
 				threadID := current.Thread.ID
 				receipt, err := a.Submit(ctx, domain.ThreadWorkspaceMoveCommand{
-					BaseCommand:          newBaseCommand(threadID, domain.CmdThreadWorkspaceMove),
+					BaseCommand:          domain.NewBaseCommand(threadID, domain.CmdThreadWorkspaceMove),
 					ProjectID:            target.ID,
 					WorktreePath:         worktreePath,
 					ExpectedProjectID:    current.Thread.ProjectID,
@@ -934,7 +939,7 @@ func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				command := domain.ThreadAutoSettleSetCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdThreadAutoSettleSet),
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadAutoSettleSet),
 					Disabled:    disabled,
 				}
 				if _, err := a.Submit(ctx, command); err != nil {
@@ -970,8 +975,8 @@ func newThreadArchiveCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				receipt, err := a.Engine().ArchiveThread(ctx, domain.ThreadArchiveCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdThreadArchive),
+				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadArchiveCommand{
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive),
 				})
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
@@ -997,7 +1002,10 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				receipt, err := a.Engine().SetThreadSettled(ctx, orchestrator.SetThreadSettledInput{ThreadID: tid, Settled: true})
+				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+					Settled:     true,
+				})
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
 				}
@@ -1022,8 +1030,8 @@ func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				receipt, err := a.Engine().UnarchiveThread(ctx, domain.ThreadUnarchiveCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdThreadUnarchive),
+				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadUnarchiveCommand{
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadUnarchive),
 				})
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
@@ -1067,7 +1075,7 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 				}
 				if runtimeMode != "" {
 					if _, err := a.Submit(ctx, domain.ThreadRuntimeModeSetCommand{
-						BaseCommand: newBaseCommand(tid, domain.CmdThreadRuntimeModeSet),
+						BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadRuntimeModeSet),
 						RuntimeMode: runtimeMode,
 					}); err != nil {
 						return err
@@ -1075,7 +1083,7 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 				}
 				if interactionMode != "" {
 					if _, err := a.Submit(ctx, domain.ThreadInteractionModeSetCommand{
-						BaseCommand:     newBaseCommand(tid, domain.CmdThreadInteractionModeSet),
+						BaseCommand:     domain.NewBaseCommand(tid, domain.CmdThreadInteractionModeSet),
 						InteractionMode: interactionMode,
 					}); err != nil {
 						return err
@@ -1150,7 +1158,7 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 				}
 
 				res, err := a.Engine().ForkThread(ctx, domain.ThreadForkCommand{
-					BaseCommand:    newBaseCommand(sourceID, domain.CmdThreadFork),
+					BaseCommand:    domain.NewBaseCommand(sourceID, domain.CmdThreadFork),
 					SourceThreadID: sourceID,
 					TargetThreadID: domain.NewThreadID(),
 					SourcePoint:    sourcePoint,
@@ -1198,7 +1206,7 @@ func newThreadMergeBackCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				forkID := forkProj.Thread.ID
-				command := domain.ThreadMergeBackCommand{BaseCommand: newBaseCommand(forkID, domain.CmdThreadMergeBack)}
+				command := domain.ThreadMergeBackCommand{BaseCommand: domain.NewBaseCommand(forkID, domain.CmdThreadMergeBack)}
 				if runFlag != "" {
 					runID, err := resolveRunID(forkProj, runFlag)
 					if err != nil {
@@ -1248,7 +1256,7 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				res, err := a.Engine().SwitchProvider(ctx, domain.ProviderSwitchCommand{
-					BaseCommand:    newBaseCommand(tid, domain.CmdProviderSwitch),
+					BaseCommand:    domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
 					ModelSelection: modelSel,
 				})
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
@@ -1291,14 +1299,14 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 				shell := domain.BuildThreadShell(proj)
 				action := "stopped"
 				var stop domain.Command = domain.ThreadStopCommand{
-					BaseCommand:        newBaseCommand(tid, domain.CmdThreadStop),
+					BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
 					Reason:             reason,
 					StopDelegatedTasks: true,
 				}
 				if shell.ActiveRunID != nil {
 					action = "interrupted"
 					stop = domain.RunInterruptCommand{
-						BaseCommand: newBaseCommand(tid, domain.CmdRunInterrupt),
+						BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
 						RunID:       *shell.ActiveRunID,
 						Reason:      reason,
 					}
@@ -1354,7 +1362,7 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 				}
 
 				receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
 					RequestID:   reqID,
 					Decision:    &decision,
 					Feedback:    feedbackFlag,
@@ -1420,7 +1428,7 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				}
 
 				receipt, err := a.Submit(ctx, domain.RuntimeRequestRespondCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
 					RequestID:   reqID,
 					Answers:     answers,
 				})
@@ -1466,14 +1474,14 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				if force {
-					_, _ = a.Engine().StopThread(ctx, domain.ThreadStopCommand{
-						BaseCommand:        newBaseCommand(tid, domain.CmdThreadStop),
+					_, _ = a.Engine().Dispatch(ctx, domain.ThreadStopCommand{
+						BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
 						Reason:             "deleted with --force",
 						StopDelegatedTasks: true,
 					})
 				}
-				receipt, err := a.Engine().DeleteThread(ctx, domain.ThreadDeleteCommand{
-					BaseCommand: newBaseCommand(tid, domain.CmdThreadDelete),
+				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
+					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadDelete),
 				})
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err

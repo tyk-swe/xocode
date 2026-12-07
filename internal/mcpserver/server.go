@@ -42,26 +42,102 @@ type Config struct {
 
 type callerKey struct{}
 
+type uploadStore struct {
+	mu        sync.Mutex
+	baseURL   string
+	configDir string
+	items     map[string]pendingUpload
+}
+
+func newUploadStore() *uploadStore {
+	return &uploadStore{items: map[string]pendingUpload{}}
+}
+
+func (u *uploadStore) configure(baseURL, configDir string) {
+	u.mu.Lock()
+	u.baseURL = baseURL
+	u.configDir = configDir
+	u.mu.Unlock()
+}
+
+func (u *uploadStore) clear() {
+	u.mu.Lock()
+	u.baseURL = ""
+	u.configDir = ""
+	clear(u.items)
+	u.mu.Unlock()
+}
+
+func (u *uploadStore) prepare(token string, up pendingUpload) (string, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.baseURL == "" {
+		return "", false
+	}
+	u.items[token] = up
+	return u.baseURL, true
+}
+
+func (u *uploadStore) targetDir(token string) (string, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_, ok := u.items[token]
+	return u.configDir, ok && u.configDir != ""
+}
+
+func (u *uploadStore) attachFile(token, path string) {
+	u.mu.Lock()
+	if cur, still := u.items[token]; still {
+		cur.Path = path
+		u.items[token] = cur
+	} else {
+		_ = os.Remove(path)
+	}
+	u.mu.Unlock()
+}
+
+func (u *uploadStore) consume(token string) (pendingUpload, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	up, ok := u.items[token]
+	if ok {
+		delete(u.items, token)
+	}
+	return up, ok
+}
+
+func (u *uploadStore) discard(token string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	up, ok := u.items[token]
+	if ok {
+		delete(u.items, token)
+		if up.Path != "" {
+			_ = os.Remove(up.Path)
+		}
+	}
+	return ok
+}
+
 type Server struct {
 	cfg      Config
 	exposure *exposureTracker
+	uploads  *uploadStore
 
 	mu        sync.Mutex
-	baseURL   string
 	url       string
 	configDir string
 	http      *http.Server
 	backend   Backend
 	callers   map[[sha256.Size]byte]InvocationScope
-	uploads   map[string]pendingUpload
 }
 
 func New(cfg Config) *Server {
 	return &Server{
 		cfg:      cfg,
 		exposure: newExposureTracker(),
+		uploads:  newUploadStore(),
 		callers:  map[[sha256.Size]byte]InvocationScope{},
-		uploads:  map[string]pendingUpload{},
 	}
 }
 
@@ -76,33 +152,7 @@ func (s *Server) Serve(backend Backend) error {
 		return fmt.Errorf("agent tool server: listen: %w", err)
 	}
 	baseURL := "http://" + listener.Addr().String()
-	backend.UploadBaseURL = func() string { return baseURL }
-	backend.RegisterUpload = func(token string, up pendingUpload) {
-		s.mu.Lock()
-		s.uploads[token] = up
-		s.mu.Unlock()
-	}
-	backend.ConsumeUpload = func(token string) (pendingUpload, bool) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		up, ok := s.uploads[token]
-		if ok {
-			delete(s.uploads, token)
-		}
-		return up, ok
-	}
-	backend.DiscardUpload = func(token string) bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		up, ok := s.uploads[token]
-		if ok {
-			delete(s.uploads, token)
-			if up.Path != "" {
-				_ = os.Remove(up.Path)
-			}
-		}
-		return ok
-	}
+	s.uploads.configure(baseURL, configDir)
 
 	schemas := mcp.NewSchemaCache()
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
@@ -113,7 +163,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, schemas, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, schemas, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	mux := http.NewServeMux()
@@ -123,7 +173,6 @@ func (s *Server) Serve(backend Backend) error {
 
 	s.mu.Lock()
 	s.http = server
-	s.baseURL = baseURL
 	s.url = baseURL + endpointPath
 	s.configDir = configDir
 	s.backend = backend
@@ -171,11 +220,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimPrefix(r.URL.Path, uploadPathPrefix)
-	s.mu.Lock()
-	_, ok := s.uploads[token]
-	configDir := s.configDir
-	s.mu.Unlock()
-	if !ok || configDir == "" {
+	configDir, ok := s.uploads.targetDir(token)
+	if !ok {
 		http.Error(w, "unknown upload token", http.StatusNotFound)
 		return
 	}
@@ -192,14 +238,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upload failed or exceeded 50 MiB limit", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	if cur, still := s.uploads[token]; still {
-		cur.Path = f.Name()
-		s.uploads[token] = cur
-	} else {
-		_ = os.Remove(f.Name())
-	}
-	s.mu.Unlock()
+	s.uploads.attachFile(token, f.Name())
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"uploaded":true}`))
 }
@@ -320,10 +359,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.baseURL, s.configDir = nil, "", "", ""
+	s.http, s.url, s.configDir = nil, "", ""
 	clear(s.callers)
-	clear(s.uploads)
 	s.mu.Unlock()
+	s.uploads.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
@@ -343,10 +382,10 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.baseURL, s.configDir = nil, "", "", ""
+	s.http, s.url, s.configDir = nil, "", ""
 	clear(s.callers)
-	clear(s.uploads)
 	s.mu.Unlock()
+	s.uploads.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}

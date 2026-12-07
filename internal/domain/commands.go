@@ -84,6 +84,7 @@ type DispatchMode struct {
 
 type Command interface {
 	GetCommandID() CommandID
+	GetThreadID() ThreadID
 	GetType() CommandType
 }
 
@@ -93,7 +94,16 @@ type BaseCommand struct {
 	Type      CommandType `json:"type"`
 }
 
+func NewBaseCommand(threadID ThreadID, typ CommandType) BaseCommand {
+	return BaseCommand{
+		CommandID: NewCommandID(),
+		ThreadID:  threadID,
+		Type:      typ,
+	}
+}
+
 func (c BaseCommand) GetCommandID() CommandID { return c.CommandID }
+func (c BaseCommand) GetThreadID() ThreadID   { return c.ThreadID }
 func (c BaseCommand) GetType() CommandType    { return c.Type }
 
 type ThreadCreateCommand struct {

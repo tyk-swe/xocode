@@ -3,120 +3,61 @@ package orchestrator
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-type RenameThreadInput struct {
-	CommandID domain.CommandID
-	ThreadID  domain.ThreadID
-	Title     string
-}
-
-type SetThreadPinnedInput struct {
-	CommandID domain.CommandID
-	ThreadID  domain.ThreadID
-	Pinned    bool
-}
-
-type SetThreadSettledInput struct {
-	CommandID domain.CommandID
-	ThreadID  domain.ThreadID
-	Settled   bool
-}
-
-type SetThreadAutoSettleDisabledInput struct {
-	CommandID domain.CommandID
-	ThreadID  domain.ThreadID
-	Disabled  bool
-}
-
-func (e *Engine) RenameThread(ctx context.Context, input RenameThreadInput) (domain.CommandReceipt, error) {
-	trimmed := strings.TrimSpace(input.Title)
-	if trimmed == "" {
-		return domain.CommandReceipt{}, policyErr(ErrCommandRejected, input.CommandID, input.ThreadID, "", "", "thread title must not be empty")
-	}
-	return e.UpdateThread(ctx, domain.ThreadMetadataUpdateCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: input.CommandID,
-			ThreadID:  input.ThreadID,
-			Type:      domain.CmdThreadMetadataUpdate,
-		},
-		Title: &trimmed,
+func (e *Engine) setThreadPinned(ctx context.Context, cmd domain.ThreadPinSetCommand) (domain.CommandReceipt, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadPinSet)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadPinSet(proj, cmd, now)
 	})
 }
 
-func (e *Engine) SetThreadPinned(ctx context.Context, input SetThreadPinnedInput) (domain.CommandReceipt, error) {
-	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadPinSet)
-	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideThreadPinSet(proj, domain.ThreadPinSetCommand{
-			BaseCommand: base,
-			Pinned:      input.Pinned,
-		}, now)
+func (e *Engine) setThreadOrder(ctx context.Context, cmd domain.ThreadOrderSetCommand) (domain.CommandReceipt, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadOrderSet)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadOrderSet(proj, cmd, now)
 	})
 }
 
-func (e *Engine) SetThreadOrder(ctx context.Context, cmd domain.ThreadOrderSetCommand) (domain.CommandReceipt, error) {
-	base := normalizedBase(cmd.BaseCommand, domain.CmdThreadOrderSet)
-	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideThreadOrderSet(proj, domain.ThreadOrderSetCommand{BaseCommand: base, Order: cmd.Order}, now)
+func (e *Engine) setThreadSettled(ctx context.Context, cmd domain.ThreadSettleSetCommand) (domain.CommandReceipt, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadSettleSet)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadSettleSet(proj, cmd, now)
 	})
 }
 
-func (e *Engine) SetThreadSettled(ctx context.Context, input SetThreadSettledInput) (domain.CommandReceipt, error) {
-	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadSettleSet)
-	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideThreadSettleSet(proj, domain.ThreadSettleSetCommand{
-			BaseCommand: base,
-			Settled:     input.Settled,
-		}, now)
+func (e *Engine) setThreadAutoSettleDisabled(ctx context.Context, cmd domain.ThreadAutoSettleSetCommand) (domain.CommandReceipt, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadAutoSettleSet)
+	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadAutoSettleSet(proj, cmd, now)
 	})
 }
 
-func (e *Engine) SetThreadAutoSettleDisabled(ctx context.Context, input SetThreadAutoSettleDisabledInput) (domain.CommandReceipt, error) {
-	base := normalizedBase(domain.BaseCommand{CommandID: input.CommandID, ThreadID: input.ThreadID}, domain.CmdThreadAutoSettleSet)
-	return e.decideThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideThreadAutoSettleSet(proj, domain.ThreadAutoSettleSetCommand{
-			BaseCommand: base,
-			Disabled:    input.Disabled,
-		}, now)
-	})
-}
-
-func (e *Engine) AutoSettleThread(ctx context.Context, cmd domain.ThreadAutoSettleCommand) (domain.CommandReceipt, error) {
+func (e *Engine) autoSettleThread(ctx context.Context, cmd domain.ThreadAutoSettleCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadAutoSettle)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideThreadAutoSettle(proj, cmd, now)
 	})
 }
 
-func (e *Engine) MarkThreadRead(ctx context.Context, threadID domain.ThreadID) (domain.CommandReceipt, error) {
-	return e.markThreadReadCmd(ctx, domain.ThreadReadMarkCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  threadID,
-			Type:      domain.CmdThreadReadMark,
-		},
-	})
-}
-
-func (e *Engine) markThreadReadCmd(ctx context.Context, cmd domain.ThreadReadMarkCommand) (domain.CommandReceipt, error) {
+func (e *Engine) markThreadRead(ctx context.Context, cmd domain.ThreadReadMarkCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadReadMark)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideThreadReadMark(proj, cmd, now)
 	})
 }
 
-func (e *Engine) CancelQueuedRun(ctx context.Context, cmd domain.QueuedRunCancelCommand) (domain.CommandReceipt, error) {
+func (e *Engine) cancelQueuedRun(ctx context.Context, cmd domain.QueuedRunCancelCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunCancel)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		return e.policy.DecideQueuedRunCancel(proj, cmd, now)
 	})
 }
 
-func (e *Engine) EditQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
+func (e *Engine) editQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunEdit)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		if cmd.ModelSelection != nil {
@@ -141,7 +82,7 @@ func (e *Engine) EditQueuedRun(ctx context.Context, cmd domain.QueuedRunEditComm
 	})
 }
 
-func (e *Engine) PromoteQueuedRunToSteer(ctx context.Context, cmd domain.QueuedRunPromoteToSteerCommand) (domain.CommandReceipt, error) {
+func (e *Engine) promoteQueuedRunToSteer(ctx context.Context, cmd domain.QueuedRunPromoteToSteerCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunPromoteToSteer)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)

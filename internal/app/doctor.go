@@ -82,13 +82,14 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		return DoctorReport{}, fmt.Errorf("%w: doctor --fix requires exclusive access to the home directory", ErrHomeInUse)
 	}
 
+	cfg := a.Config()
 	dbPath := a.store.Path()
 	report := DoctorReport{
-		HomeDir:              a.cfg.HomeDir,
-		ConfigPath:           config.ConfigPath(a.cfg.HomeDir),
+		HomeDir:              cfg.HomeDir,
+		ConfigPath:           config.ConfigPath(cfg.HomeDir),
 		DBPath:               dbPath,
 		Git:                  probeGitStatus(ctx),
-		Providers:            a.doctorProviderSummaries(ctx),
+		Providers:            a.doctorProviderSummaries(ctx, cfg.Providers),
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
 	}
@@ -243,13 +244,13 @@ func probeGitStatus(ctx context.Context) DoctorGitStatus {
 	}
 }
 
-func (a *App) doctorProviderSummaries(ctx context.Context) []DoctorProviderSummary {
+func (a *App) doctorProviderSummaries(ctx context.Context, configured map[domain.ProviderInstanceID]config.ProviderInstanceConfig) []DoctorProviderSummary {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	probes := a.registry.ProbeAll(probeCtx)
 
-	summaries := make([]DoctorProviderSummary, 0, len(probes)+len(a.cfg.Providers))
-	seen := make(map[domain.ProviderInstanceID]struct{}, len(probes)+len(a.cfg.Providers))
+	summaries := make([]DoctorProviderSummary, 0, len(probes)+len(configured))
+	seen := make(map[domain.ProviderInstanceID]struct{}, len(probes)+len(configured))
 	for _, p := range probes {
 		seen[p.InstanceID] = struct{}{}
 		summaries = append(summaries, DoctorProviderSummary{
@@ -264,7 +265,7 @@ func (a *App) doctorProviderSummaries(ctx context.Context) []DoctorProviderSumma
 			Error:          p.Error,
 		})
 	}
-	for id, cfgProv := range a.cfg.Providers {
+	for id, cfgProv := range configured {
 		if _, ok := seen[id]; ok {
 			continue
 		}

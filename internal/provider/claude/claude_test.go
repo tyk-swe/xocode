@@ -1151,7 +1151,7 @@ func TestHonestCapabilitiesAndRollbackRejected(t *testing.T) {
 	}
 	defer sess.Close(context.Background())
 
-	_, err = sess.RollbackThread(context.Background(), provider.RollbackThreadInput{})
+	err = sess.RollbackThread(context.Background(), provider.RollbackThreadInput{})
 	if !errors.Is(err, provider.ErrRollbackUnsupported) {
 		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
 	}
@@ -2106,14 +2106,10 @@ func TestPermissionModeChangesInARunningTurn(t *testing.T) {
 	if err := sess.StartTurn(ctx, makeTurnInput(threadID, pt, "keep working", policy, "")); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
-	applier, ok := sess.(provider.PermissionApplier)
-	if !ok {
-		t.Fatal("a Claude session must be able to apply permissions to a running turn")
-	}
 	policy.RuntimeMode = domain.RuntimeModeApprovalRequired
 	applyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := applier.ApplyRuntimePolicy(applyCtx, policy); err != nil {
+	if err := sess.ApplyRuntimePolicy(applyCtx, policy); err != nil {
 		t.Fatalf("ApplyRuntimePolicy: %v", err)
 	}
 	if sent, _ := finishTurn(t, sess, nil); sent != "set_permission_mode default" {

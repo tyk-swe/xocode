@@ -20,28 +20,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
-type Instance struct {
-	ID     domain.ProviderInstanceID
-	Driver domain.ProviderDriverKind
-}
-
 type Backend struct {
-	Engine         *orchestrator.Engine
-	Instances      []Instance
-	Providers      func(context.Context) []provider.ProbeResult
-	Workflows      *workflow.Runner
-	Attachments    *attachment.Store
-	Secrets        *secrets.Store
-	Scheduler      *scheduler.Scheduler
-	Forge          forge.Client
-	PRGuides       *forge.GuideRunner
-	Config         func() config.Config
-	SaveConfig     func(config.Config) error
-	UpdateConfig   func(func(*config.Config) error) (config.Config, error)
-	UploadBaseURL  func() string
-	RegisterUpload func(token string, pending pendingUpload)
-	ConsumeUpload  func(token string) (pendingUpload, bool)
-	DiscardUpload  func(token string) bool
+	Engine       *orchestrator.Engine
+	Providers    func(context.Context) []provider.ProbeResult
+	Workflows    *workflow.Runner
+	Attachments  *attachment.Store
+	Secrets      *secrets.Store
+	Scheduler    *scheduler.Scheduler
+	Forge        forge.Client
+	PRGuides     *forge.GuideRunner
+	Config       func() config.Config
+	UpdateConfig func(func(*config.Config) error) (config.Config, error)
 }
 
 type pendingUpload struct {
@@ -68,6 +57,7 @@ type toolkitBuilder struct {
 	backend  Backend
 	scope    InvocationScope
 	exposure *exposureTracker
+	uploads  *uploadStore
 	tools    []registeredTool
 }
 
@@ -175,7 +165,7 @@ type toolCallInput struct {
 	Arguments any    `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
 	server := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemas,
@@ -184,6 +174,7 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		backend:  backend,
 		scope:    scope,
 		exposure: exposure,
+		uploads:  uploads,
 	}
 	b.buildAll()
 

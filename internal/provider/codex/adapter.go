@@ -47,10 +47,7 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.ModelDiscoverer = (*Adapter)(nil)
-)
+var _ provider.ProviderAdapter = (*Adapter)(nil)
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
@@ -785,24 +782,28 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	}
 }
 
-func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) (provider.ThreadSnapshot, error) {
+func (s *Session) ApplyRuntimePolicy(_ context.Context, _ provider.RuntimePolicy) error {
+	return provider.ErrUnsupported
+}
+
+func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThreadInput) error {
 	nativeThreadID, err := provider.ValidateNativeThreadID(domain.DriverCodex, input.ProviderThread, "cannot roll back Codex thread without nativeThreadRef", false)
 	if err != nil {
-		return provider.ThreadSnapshot{}, err
+		return err
 	}
 
 	switch input.Target.Type {
 	case "thread_start":
 	case "provider_turn":
 		if input.Target.ProviderTurn == nil {
-			return provider.ThreadSnapshot{}, &provider.AdapterError{
+			return &provider.AdapterError{
 				Driver:  domain.DriverCodex,
 				Class:   domain.FailureClassValidationError,
 				Message: "cannot roll back Codex thread without a target turn",
 			}
 		}
 	default:
-		return provider.ThreadSnapshot{}, &provider.AdapterError{
+		return &provider.AdapterError{
 			Driver:  domain.DriverCodex,
 			Class:   domain.FailureClassValidationError,
 			Message: fmt.Sprintf("unsupported rollback target type: %s", input.Target.Type),
@@ -814,11 +815,7 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		return input.Target.Type == "thread_start" || t.Ordinal > input.Target.ProviderTurn.Ordinal
 	})
 	if !laterTurns {
-		pt := input.ProviderThread
-		pt.NativeConversationHeadRef = headRef
-		pt.Status = domain.ProviderThreadIdle
-		pt.UpdatedAt = time.Now().UTC()
-		return provider.ThreadSnapshot{ProviderThread: pt}, nil
+		return nil
 	}
 
 	if err := s.client.Request(ctx, "thread/resume", ThreadResumeParams{
@@ -826,57 +823,36 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 		ExcludeTurns: new(true),
 		Config:       toolConfig(input.Tools),
 	}, &ThreadResumeResult{}); err != nil {
-		return provider.ThreadSnapshot{}, wrapRPCError(err)
+		return wrapRPCError(err)
 	}
 	s.rememberToolThread(nativeThreadID, input.Tools)
 
-	res, err := s.rollbackOrRevert(ctx, nativeThreadID, headRef)
-	if err != nil {
-		return provider.ThreadSnapshot{}, err
-	}
-
-	pt := input.ProviderThread
-	if res.Thread.ID != "" {
-		pt.NativeThreadRef = &domain.ProviderRef{
-			Driver:   domain.DriverCodex,
-			NativeID: res.Thread.ID,
-			Strength: domain.NativeRefStrong,
-		}
-	}
-	pt.NativeConversationHeadRef = headRef
-	pt.Status = domain.ProviderThreadIdle
-	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{
-		ProviderThread: pt,
-		Messages:       extractSnapshotMessages(pt, res.Thread),
-		RawPayload:     res.Thread,
-	}, nil
+	return s.rollbackOrRevert(ctx, nativeThreadID, headRef)
 }
 
-func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, head *domain.ProviderRef) (ThreadRevertResult, error) {
-	var res ThreadRevertResult
+func (s *Session) rollbackOrRevert(ctx context.Context, nativeThreadID string, head *domain.ProviderRef) error {
 	removed, err := s.nativeTurnsAfter(ctx, nativeThreadID, head)
 	if err != nil || len(removed) == 0 {
-		return res, err
+		return err
 	}
 	err = s.client.Request(ctx, "thread/rollback", ThreadRollbackParams{
 		ThreadID: nativeThreadID,
 		NumTurns: len(removed),
-	}, &res)
+	}, nil)
 	if err == nil {
-		return res, nil
+		return nil
 	}
 	var rpcErr *RPCError
 	if !errors.As(err, &rpcErr) || !rpcErr.rejectsMethod("thread/rollback") {
-		return res, wrapRPCError(err)
+		return wrapRPCError(err)
 	}
 	if err := s.client.Request(ctx, "thread/revert", ThreadRevertParams{
 		ThreadID:     nativeThreadID,
 		BeforeTurnID: removed[len(removed)-1],
-	}, &res); err != nil {
-		return res, wrapRPCError(err)
+	}, nil); err != nil {
+		return wrapRPCError(err)
 	}
-	return res, nil
+	return nil
 }
 
 func nativeRollbackHead(target provider.RollbackTarget, turns []domain.ProviderTurn) *domain.ProviderRef {
@@ -968,81 +944,6 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		ProviderThreadID: input.SourceProviderThread.ID,
 		ProviderTurnID:   input.ProviderTurnID,
 	}), nil
-}
-
-func (s *Session) ReadThreadSnapshot(ctx context.Context, providerThread domain.ProviderThread) (provider.ThreadSnapshot, error) {
-	nativeID, err := provider.ValidateNativeThreadID(domain.DriverCodex, providerThread, "cannot read Codex thread snapshot without nativeThreadRef", false)
-	if err != nil {
-		return provider.ThreadSnapshot{}, err
-	}
-	var res ThreadStartResult
-	if err := s.client.Request(ctx, "thread/read", map[string]any{
-		"threadId":     nativeID,
-		"includeTurns": true,
-	}, &res); err != nil {
-		return provider.ThreadSnapshot{}, wrapRPCError(err)
-	}
-	pt := providerThread
-	pt.UpdatedAt = time.Now().UTC()
-	return provider.ThreadSnapshot{
-		ProviderThread: pt,
-		Messages:       extractSnapshotMessages(pt, res.Thread),
-		RawPayload:     res.Thread,
-	}, nil
-}
-
-func extractSnapshotMessages(pt domain.ProviderThread, info ThreadInfo) []domain.ConversationMessage {
-	if len(info.Turns) == 0 {
-		return nil
-	}
-	var threadID domain.ThreadID
-	if pt.AppThreadID != nil {
-		threadID = *pt.AppThreadID
-	}
-	now := time.Now().UTC()
-	var msgs []domain.ConversationMessage
-	for _, turn := range info.Turns {
-		for _, item := range turn.Items {
-			switch item.Type {
-			case "userMessage":
-				var parts []UserInputItem
-				if len(item.Content) > 0 && json.Unmarshal(item.Content, &parts) == nil {
-					var texts []string
-					for _, part := range parts {
-						if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
-							texts = append(texts, part.Text)
-						}
-					}
-					if len(texts) > 0 {
-						msgs = append(msgs, domain.ConversationMessage{
-							ID:             domain.NewMessageID(),
-							ThreadID:       threadID,
-							Role:           domain.MessageRoleUser,
-							Text:           strings.Join(texts, "\n\n"),
-							CreatedBy:      domain.ActorUser,
-							CreationSource: domain.CreationSourceProvider,
-							CreatedAt:      now,
-							UpdatedAt:      now,
-						})
-					}
-				}
-			case "agentMessage":
-				if strings.TrimSpace(item.Text) != "" {
-					msgs = append(msgs, domain.ConversationMessage{
-						ID:             domain.NewMessageID(),
-						ThreadID:       threadID,
-						Role:           domain.MessageRoleAssistant,
-						Text:           item.Text,
-						CreatedBy:      domain.ActorAgent,
-						CreationSource: domain.CreationSourceProvider,
-						CreatedAt:      now,
-						UpdatedAt:      now,
-					})
-				}
-			}
-		}
-	}
-	return msgs
 }
 
 func (s *Session) Close(_ context.Context) error {

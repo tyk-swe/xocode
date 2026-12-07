@@ -233,12 +233,11 @@ func TestMockAdapterForkRollbackAndUnsupportedCapabilities(t *testing.T) {
 		t.Fatalf("ForkThread failed: %+v err=%v", forked, err)
 	}
 
-	snap, err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
+	if err := sess.RollbackThread(ctx, provider.RollbackThreadInput{
 		ProviderThread: pt,
 		Target:         provider.RollbackTarget{Type: "thread_start", AppRunOrdinal: 0},
-	})
-	if err != nil || len(snap.Messages) != 0 {
-		t.Fatalf("RollbackThread failed: %+v err=%v", snap, err)
+	}); err != nil {
+		t.Fatalf("RollbackThread failed: %v", err)
 	}
 
 	restricted := mock.New(mock.WithCapabilities(domain.ProviderCapabilities{}))
@@ -247,11 +246,14 @@ func TestMockAdapterForkRollbackAndUnsupportedCapabilities(t *testing.T) {
 	if _, err := rsess.ForkThread(ctx, provider.ForkThreadInput{SourceProviderThread: pt}); !errors.Is(err, provider.ErrForkUnsupported) {
 		t.Fatalf("expected ErrForkUnsupported, got %v", err)
 	}
-	if _, err := rsess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
+	if err := rsess.RollbackThread(ctx, provider.RollbackThreadInput{ProviderThread: pt}); !errors.Is(err, provider.ErrRollbackUnsupported) {
 		t.Fatalf("expected ErrRollbackUnsupported, got %v", err)
 	}
 	if err := rsess.SteerTurn(ctx, provider.SteerTurnInput{ProviderThread: pt}); !errors.Is(err, provider.ErrSteerUnsupported) {
 		t.Fatalf("expected ErrSteerUnsupported, got %v", err)
+	}
+	if err := rsess.ApplyRuntimePolicy(ctx, provider.RuntimePolicy{}); !errors.Is(err, provider.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported, got %v", err)
 	}
 }
 

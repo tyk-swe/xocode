@@ -14,9 +14,9 @@ import (
 const settlementSweepInterval = time.Minute
 
 type settlementSweeper struct {
-	store *store.Store
-	auto  func(context.Context, domain.ThreadAutoSettleCommand) (domain.CommandReceipt, error)
-	rules config.SettlementConfig
+	store    *store.Store
+	dispatch func(context.Context, domain.Command) (domain.CommandReceipt, error)
+	rules    config.SettlementConfig
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -24,7 +24,7 @@ type settlementSweeper struct {
 }
 
 func newSettlementSweeper(st *store.Store, engine *orchestrator.Engine, rules config.SettlementConfig) *settlementSweeper {
-	return &settlementSweeper{store: st, auto: engine.AutoSettleThread, rules: rules}
+	return &settlementSweeper{store: st, dispatch: engine.Dispatch, rules: rules}
 }
 
 func (s *settlementSweeper) Start(ctx context.Context) {
@@ -99,7 +99,7 @@ func (s *settlementSweeper) sweepOnce(ctx context.Context) {
 			PullRequests:                prs,
 		}
 		if orchestrator.EvaluateAutoSettlement(proj, cmd, now) {
-			_, _ = s.auto(ctx, cmd)
+			_, _ = s.dispatch(ctx, cmd)
 		}
 	}
 }

@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"maps"
 	"slices"
 	"time"
@@ -207,23 +206,27 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 	switch outcome := result.Outcome.(type) {
 	case dock.Decided:
 		m.promptShownAt = m.now()
-		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
-			ThreadID:  outcome.ThreadID,
-			RequestID: outcome.RequestID,
-			Decision:  &outcome.Decision,
-			Feedback:  outcome.Feedback,
+		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
+			RequestID:   outcome.RequestID,
+			Decision:    &outcome.Decision,
+			Feedback:    outcome.Feedback,
 		}))
 	case dock.Answered:
 		m.promptShownAt = m.now()
-		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(RespondRuntimeRequestInput{
-			ThreadID:  outcome.ThreadID,
-			RequestID: outcome.RequestID,
-			Answers:   outcome.Answers,
+		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
+			RequestID:   outcome.RequestID,
+			Answers:     outcome.Answers,
 		}))
 	case dock.Dismissed:
 		m.promptShownAt = m.now()
-		return m, tea.Batch(result.Cmd, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-			return b.DismissRuntimeRequest(ctx, outcome.ThreadID, outcome.RequestID)
+		cancel := domain.ApprovalCancel
+		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
+			RequestID:   outcome.RequestID,
+			Decision:    &cancel,
+			Feedback:    "Dismissed by user",
 		}))
 	case dock.PlanChosen:
 		key, markdown, ok := m.readyPlan()

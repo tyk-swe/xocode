@@ -145,8 +145,8 @@ func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID doma
 	}
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_, _ = r.engine.StopThread(stopCtx, domain.ThreadStopCommand{
-		BaseCommand:        newBaseCommand("", threadID, domain.CmdThreadStop),
+	_, _ = r.engine.Dispatch(stopCtx, domain.ThreadStopCommand{
+		BaseCommand:        domain.NewBaseCommand(threadID, domain.CmdThreadStop),
 		Reason:             waitErr.Error(),
 		StopDelegatedTasks: true,
 	})

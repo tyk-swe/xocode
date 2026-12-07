@@ -77,7 +77,10 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		onThread("ctrl+r", "rename", false, Model.openRename),
 		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-				return threadDeletedMsg{threadID: id, err: b.DeleteThread(ctx, id)}
+				_, err := b.Dispatch(ctx, domain.ThreadDeleteCommand{
+					BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete),
+				})
+				return threadDeletedMsg{threadID: id, err: err}
 			})
 		}),
 		toggle("ctrl+s", "settle", flagSettled),
@@ -118,7 +121,10 @@ func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
 				{Key: "cancel", Title: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
 				{Key: "delete", Title: "Delete permanently", Hint: "cannot undo", Intent: func(m Model) (Model, tea.Cmd) {
 					return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-						return threadDeletedMsg{threadID: id, err: b.DeleteThread(ctx, id)}
+						_, err := b.Dispatch(ctx, domain.ThreadDeleteCommand{
+							BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete),
+						})
+						return threadDeletedMsg{threadID: id, err: err}
 					})
 				}},
 			}

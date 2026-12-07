@@ -1146,7 +1146,7 @@ func (w *EffectWorker) handleProviderThreadRollback(ctx context.Context, eff dom
 	if isNewSession {
 		_ = w.engine.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession())
 	}
-	if _, rewindErr := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
+	if rewindErr := handle.RollbackThread(providerCtx, provider.RollbackThreadInput{
 		ProviderThread: *pt,
 		Target: provider.RollbackTarget{
 			Type:          targetType,

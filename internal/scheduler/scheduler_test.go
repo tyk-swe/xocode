@@ -247,9 +247,11 @@ func dueBoundTask(t *testing.T, h *testkit.ScenarioHarness, sched *Scheduler, th
 
 func grantFullAccess(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID) {
 	t.Helper()
-	fullAccess := domain.RuntimeModeFullAccess
-	if _, err := h.Engine.UpdateRuntimePolicy(t.Context(), orchestrator.UpdateRuntimePolicyInput{ThreadID: threadID, RuntimeMode: &fullAccess}); err != nil {
-		t.Fatalf("UpdateRuntimePolicy: %v", err)
+	if _, err := h.Engine.Dispatch(t.Context(), domain.ThreadRuntimeModeSetCommand{
+		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadRuntimeModeSet),
+		RuntimeMode: domain.RuntimeModeFullAccess,
+	}); err != nil {
+		t.Fatalf("Dispatch(RuntimeMode): %v", err)
 	}
 }
 
@@ -294,7 +296,7 @@ func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile
 	})
 	grantFullAccess(t, h, thread.ID)
 	queued := waiting.Runs[slices.IndexFunc(waiting.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusQueued })]
-	if _, err := h.Engine.PromoteQueuedRunToSteer(ctx, domain.QueuedRunPromoteToSteerCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdQueuedRunPromoteToSteer},
 		QueuedRunID: queued.ID,
 		TargetRunID: busy,
@@ -302,7 +304,7 @@ func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile
 		t.Fatalf("a prompt scheduled as %s was moved into a turn running with full access", task.RuntimeMode)
 	}
 	accept := domain.ApprovalAccept
-	if _, err := h.Engine.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+	if _, err := h.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdRuntimeRequestRespond},
 		RequestID:   asking.RuntimeRequests[0].ID,
 		Decision:    &accept,

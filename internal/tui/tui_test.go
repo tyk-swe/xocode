@@ -57,7 +57,7 @@ type fakeBackend struct {
 	favoriteChanges     []favoriteChange
 	forkInputs          []ForkThreadInput
 	createdInputs       []CreateThreadInput
-	requestResponses    []RespondRuntimeRequestInput
+	requestResponses    []domain.RuntimeRequestRespondCommand
 	dismissedRequests   []domain.RuntimeRequestID
 	rollbackInputs      []RollbackCheckpointInput
 	answeredAsks        []AnswerWorkflowAskInput
@@ -595,32 +595,218 @@ func (f *fakeBackend) CreateThread(_ context.Context, input CreateThreadInput) (
 	return *proj, nil
 }
 
-func (f *fakeBackend) ArchiveThread(_ context.Context, threadID domain.ThreadID) error {
+func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.archivedThreads = append(f.archivedThreads, threadID)
-	if p, ok := f.threads[threadID]; ok {
+	switch c := cmd.(type) {
+	case domain.ThreadArchiveCommand:
+		f.archivedThreads = append(f.archivedThreads, c.ThreadID)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			now := time.Now().UTC()
+			p.Thread.ArchivedAt = &now
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadUnarchiveCommand:
+		if p, ok := f.threads[c.ThreadID]; ok {
+			p.Thread.ArchivedAt = nil
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadDeleteCommand:
+		f.deletedThreads = append(f.deletedThreads, c.ThreadID)
+		delete(f.threads, c.ThreadID)
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadMetadataUpdateCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		if c.Title != nil {
+			if f.renamedThreads == nil {
+				f.renamedThreads = make(map[domain.ThreadID]string)
+			}
+			trimmed := strings.TrimSpace(*c.Title)
+			f.renamedThreads[c.ThreadID] = trimmed
+			p.Thread.Title = trimmed
+		}
+		return *p, nil
+	case domain.ThreadPinSetCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.pinnedCalls = append(f.pinnedCalls, c.ThreadID)
+		if c.Pinned {
+			now := time.Now().UTC()
+			p.Thread.PinnedAt = &now
+		} else {
+			p.Thread.PinnedAt = nil
+		}
+		return *p, nil
+	case domain.ThreadSettleSetCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.settledCalls = append(f.settledCalls, c.ThreadID)
+		if c.Settled {
+			now := time.Now().UTC()
+			p.Thread.SettledAt = &now
+		} else {
+			p.Thread.SettledAt = nil
+		}
+		return *p, nil
+	case domain.ThreadAutoSettleSetCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		if c.Disabled {
+			now := time.Now().UTC()
+			p.Thread.AutoSettleDisabledAt = &now
+		} else {
+			p.Thread.AutoSettleDisabledAt = nil
+		}
+		return *p, nil
+	case domain.ThreadReadMarkCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.readThreads = append(f.readThreads, c.ThreadID)
 		now := time.Now().UTC()
-		p.Thread.ArchivedAt = &now
+		p.Thread.LastReadAt = &now
+		return *p, nil
+	case domain.ThreadModelSelectionSetCommand:
+		f.modelSelections = append(f.modelSelections, c.ModelSelection)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			p.Thread.ModelSelection = c.ModelSelection
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadRuntimeModeSetCommand:
+		f.mutationOrder = append(f.mutationOrder, "mode:"+string(c.RuntimeMode))
+		if f.enforceSwitchMode {
+			if p, ok := f.threads[c.ThreadID]; ok {
+				for _, prov := range f.providers {
+					if prov.InstanceID == p.Thread.ProviderInstanceID && !prov.Capabilities.SupportsRuntimeMode(c.RuntimeMode) {
+						return domain.ThreadProjection{}, fmt.Errorf("provider %s does not support runtime mode %s", p.Thread.ProviderInstanceID, c.RuntimeMode)
+					}
+				}
+			}
+		}
+		f.runtimeModeSets = append(f.runtimeModeSets, c.RuntimeMode)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			p.Thread.RuntimeMode = c.RuntimeMode
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadInteractionModeSetCommand:
+		f.mutationOrder = append(f.mutationOrder, "interaction:"+string(c.InteractionMode))
+		if f.failInteractionMode != nil {
+			return domain.ThreadProjection{}, f.failInteractionMode
+		}
+		f.interactionSets = append(f.interactionSets, c.InteractionMode)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			p.Thread.InteractionMode = c.InteractionMode
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.QueueResumeCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.queueActions = append(f.queueActions, "resume")
+		p.Runs = slices.Clone(p.Runs)
+		for i := range p.Runs {
+			p.Runs[i].QueueHeld = false
+		}
+		return *p, nil
+	case domain.QueuedRunStartCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.queueActions = append(f.queueActions, "start "+string(c.RunID))
+		return *p, nil
+	case domain.QueuedRunReorderCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		action := fmt.Sprintf("move %s to the end", c.RunID)
+		if c.BeforeRunID != nil {
+			action = fmt.Sprintf("move %s before %s", c.RunID, *c.BeforeRunID)
+		}
+		f.queueActions = append(f.queueActions, action)
+		return *p, nil
+	case domain.QueuedRunCancelCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.cancelledQueuedRuns = append(f.cancelledQueuedRuns, c.RunID)
+		for i := range p.Runs {
+			if p.Runs[i].ID == c.RunID {
+				p.Runs[i].Status = domain.RunStatusCancelled
+			}
+		}
+		return *p, nil
+	case domain.QueuedRunPromoteToSteerCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		f.promotedQueuedRuns = append(f.promotedQueuedRuns, c.QueuedRunID)
+		for i := range p.Runs {
+			if p.Runs[i].ID == c.QueuedRunID {
+				p.Runs[i].Status = domain.RunStatusCancelled
+			}
+		}
+		return *p, nil
+	case domain.RunInterruptCommand:
+		f.interruptedRuns = append(f.interruptedRuns, c.RunID)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.ThreadStopCommand:
+		f.stoppedThreads = append(f.stoppedThreads, c.ThreadID)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.RuntimeRequestRespondCommand:
+		if c.Decision != nil && *c.Decision == domain.ApprovalCancel && c.Feedback == "Dismissed by user" {
+			f.dismissedRequests = append(f.dismissedRequests, c.RequestID)
+			if p, ok := f.threads[c.ThreadID]; ok {
+				for i := range p.RuntimeRequests {
+					if p.RuntimeRequests[i].ID == c.RequestID {
+						p.RuntimeRequests[i].Status = domain.RuntimeRequestCancelled
+					}
+				}
+				return *p, nil
+			}
+			return domain.ThreadProjection{}, nil
+		}
+		f.requestResponses = append(f.requestResponses, c)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			for i := range p.RuntimeRequests {
+				if p.RuntimeRequests[i].ID == c.RequestID {
+					p.RuntimeRequests[i].Status = domain.RuntimeRequestResolved
+					p.RuntimeRequests[i].Decision = c.Decision
+					p.RuntimeRequests[i].Feedback = c.Feedback
+					p.RuntimeRequests[i].Answers = c.Answers
+				}
+			}
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	default:
+		return domain.ThreadProjection{}, fmt.Errorf("unsupported command %T", cmd)
 	}
-	return nil
-}
-
-func (f *fakeBackend) UnarchiveThread(_ context.Context, threadID domain.ThreadID) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if p, ok := f.threads[threadID]; ok {
-		p.Thread.ArchivedAt = nil
-	}
-	return nil
-}
-
-func (f *fakeBackend) DeleteThread(_ context.Context, threadID domain.ThreadID) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deletedThreads = append(f.deletedThreads, threadID)
-	delete(f.threads, threadID)
-	return nil
 }
 
 func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (domain.ThreadProjection, error) {
@@ -683,50 +869,6 @@ func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID
 	return nil
 }
 
-func (f *fakeBackend) SetModelSelection(_ context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.modelSelections = append(f.modelSelections, selection)
-	if p, ok := f.threads[threadID]; ok {
-		p.Thread.ModelSelection = selection
-	}
-	return nil
-}
-
-func (f *fakeBackend) SetRuntimeMode(_ context.Context, threadID domain.ThreadID, mode domain.RuntimeMode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.mutationOrder = append(f.mutationOrder, "mode:"+string(mode))
-	if f.enforceSwitchMode {
-		if p, ok := f.threads[threadID]; ok {
-			for _, prov := range f.providers {
-				if prov.InstanceID == p.Thread.ProviderInstanceID && !prov.Capabilities.SupportsRuntimeMode(mode) {
-					return fmt.Errorf("provider %s does not support runtime mode %s", p.Thread.ProviderInstanceID, mode)
-				}
-			}
-		}
-	}
-	f.runtimeModeSets = append(f.runtimeModeSets, mode)
-	if p, ok := f.threads[threadID]; ok {
-		p.Thread.RuntimeMode = mode
-	}
-	return nil
-}
-
-func (f *fakeBackend) SetInteractionMode(_ context.Context, threadID domain.ThreadID, mode domain.InteractionMode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.mutationOrder = append(f.mutationOrder, "interaction:"+string(mode))
-	if f.failInteractionMode != nil {
-		return f.failInteractionMode
-	}
-	f.interactionSets = append(f.interactionSets, mode)
-	if p, ok := f.threads[threadID]; ok {
-		p.Thread.InteractionMode = mode
-	}
-	return nil
-}
-
 func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -760,88 +902,6 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 			Text:        input.Text,
 			InputIntent: intent,
 		})
-	}
-	return nil
-}
-
-func (f *fakeBackend) ResumeQueue(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.queueActions = append(f.queueActions, "resume")
-	p.Runs = slices.Clone(p.Runs)
-	for i := range p.Runs {
-		p.Runs[i].QueueHeld = false
-	}
-	return *p, nil
-}
-
-func (f *fakeBackend) StartQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	return f.recordQueueAction(threadID, "start "+string(runID))
-}
-
-func (f *fakeBackend) MoveQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID, before *domain.RunID) (domain.ThreadProjection, error) {
-	if before == nil {
-		return f.recordQueueAction(threadID, fmt.Sprintf("move %s to the end", runID))
-	}
-	return f.recordQueueAction(threadID, fmt.Sprintf("move %s before %s", runID, *before))
-}
-
-func (f *fakeBackend) recordQueueAction(threadID domain.ThreadID, action string) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.queueActions = append(f.queueActions, action)
-	return *p, nil
-}
-
-func (f *fakeBackend) InterruptRun(_ context.Context, _ domain.ThreadID, runID domain.RunID, _ string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.interruptedRuns = append(f.interruptedRuns, runID)
-	return nil
-}
-
-func (f *fakeBackend) StopThread(_ context.Context, threadID domain.ThreadID, _ string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.stoppedThreads = append(f.stoppedThreads, threadID)
-	return nil
-}
-
-func (f *fakeBackend) RespondRuntimeRequest(_ context.Context, input RespondRuntimeRequestInput) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.requestResponses = append(f.requestResponses, input)
-	if p, ok := f.threads[input.ThreadID]; ok {
-		for i := range p.RuntimeRequests {
-			if p.RuntimeRequests[i].ID == input.RequestID {
-				p.RuntimeRequests[i].Status = domain.RuntimeRequestResolved
-				p.RuntimeRequests[i].Decision = input.Decision
-				p.RuntimeRequests[i].Feedback = input.Feedback
-				p.RuntimeRequests[i].Answers = input.Answers
-			}
-		}
-	}
-	return nil
-}
-
-func (f *fakeBackend) DismissRuntimeRequest(_ context.Context, threadID domain.ThreadID, requestID domain.RuntimeRequestID) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.dismissedRequests = append(f.dismissedRequests, requestID)
-	if p, ok := f.threads[threadID]; ok {
-		for i := range p.RuntimeRequests {
-			if p.RuntimeRequests[i].ID == requestID {
-				p.RuntimeRequests[i].Status = domain.RuntimeRequestCancelled
-			}
-		}
 	}
 	return nil
 }
@@ -924,38 +984,6 @@ func (f *fakeBackend) DefaultConfig() config.Config {
 	return config.DefaultConfig("")
 }
 
-func (f *fakeBackend) RenameThread(_ context.Context, threadID domain.ThreadID, title string) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	if f.renamedThreads == nil {
-		f.renamedThreads = make(map[domain.ThreadID]string)
-	}
-	f.renamedThreads[threadID] = strings.TrimSpace(title)
-	p.Thread.Title = strings.TrimSpace(title)
-	return *p, nil
-}
-
-func (f *fakeBackend) SetThreadPinned(_ context.Context, threadID domain.ThreadID, pinned bool) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.pinnedCalls = append(f.pinnedCalls, threadID)
-	if pinned {
-		now := time.Now().UTC()
-		p.Thread.PinnedAt = &now
-	} else {
-		p.Thread.PinnedAt = nil
-	}
-	return *p, nil
-}
-
 func (f *fakeBackend) MoveThread(_ context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -970,68 +998,6 @@ func (f *fakeBackend) MoveThread(_ context.Context, threadID domain.ThreadID, di
 	return err
 }
 
-func (f *fakeBackend) SetThreadSettled(_ context.Context, threadID domain.ThreadID, settled bool) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.settledCalls = append(f.settledCalls, threadID)
-	if settled {
-		now := time.Now().UTC()
-		p.Thread.SettledAt = &now
-	} else {
-		p.Thread.SettledAt = nil
-	}
-	return *p, nil
-}
-
-func (f *fakeBackend) SetThreadAutoSettleDisabled(_ context.Context, threadID domain.ThreadID, disabled bool) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	if disabled {
-		now := time.Now().UTC()
-		p.Thread.AutoSettleDisabledAt = &now
-	} else {
-		p.Thread.AutoSettleDisabledAt = nil
-	}
-	return *p, nil
-}
-
-func (f *fakeBackend) MarkThreadRead(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.readThreads = append(f.readThreads, threadID)
-	now := time.Now().UTC()
-	p.Thread.LastReadAt = &now
-	return *p, nil
-}
-
-func (f *fakeBackend) CancelQueuedRun(_ context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.cancelledQueuedRuns = append(f.cancelledQueuedRuns, runID)
-	for i := range p.Runs {
-		if p.Runs[i].ID == runID {
-			p.Runs[i].Status = domain.RunStatusCancelled
-		}
-	}
-	return *p, nil
-}
-
 func (f *fakeBackend) EditQueuedRun(_ context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1040,22 +1006,6 @@ func (f *fakeBackend) EditQueuedRun(_ context.Context, input EditQueuedRunInput)
 		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", input.ThreadID)
 	}
 	f.editedQueuedRuns = append(f.editedQueuedRuns, input)
-	return *p, nil
-}
-
-func (f *fakeBackend) PromoteQueuedRunToSteer(_ context.Context, threadID domain.ThreadID, queuedRunID domain.RunID, _ domain.RunID) (domain.ThreadProjection, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, ok := f.threads[threadID]
-	if !ok {
-		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
-	}
-	f.promotedQueuedRuns = append(f.promotedQueuedRuns, queuedRunID)
-	for i := range p.Runs {
-		if p.Runs[i].ID == queuedRunID {
-			p.Runs[i].Status = domain.RunStatusCancelled
-		}
-	}
 	return *p, nil
 }
 
@@ -1312,7 +1262,7 @@ func bootModel(t *testing.T, fb *fakeBackend, width, height int) Model {
 
 func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...Option) Model {
 	t.Helper()
-	m := NewModel(fb, opts...)
+	m := NewModel(fb, append([]Option{WithWorkspaceGit(fb)}, opts...)...)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
 	m = next.(Model)
 	m = runCmd(t, m, m.Init())
@@ -1322,7 +1272,7 @@ func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...O
 func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
-	m := NewModel(fb)
+	m := NewModel(fb, WithWorkspaceGit(fb))
 	defer m.Close()
 	m = typeText(t, m, "draft in progress")
 	m = runCmd(t, m, m.Init())
@@ -4455,7 +4405,7 @@ func TestFirstRunNoProjectOnboardingAndAddProject(t *testing.T) {
 	fb := newFakeBackend()
 	fb.projects = nil
 	fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
-	m := NewModel(fb)
+	m := NewModel(fb, WithWorkspaceGit(fb))
 	defer m.Close()
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m = runCmd(t, next.(Model), m.Init())
@@ -4516,7 +4466,7 @@ func TestUnavailableProviderWarningAndDisabledModels(t *testing.T) {
 		fb.providers[i].Available = false
 		fb.providers[i].Error = "CLI not found in PATH"
 	}
-	m := NewModel(fb)
+	m := NewModel(fb, WithWorkspaceGit(fb))
 	defer m.Close()
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m = runCmd(t, next.(Model), m.Init())
