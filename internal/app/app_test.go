@@ -1205,7 +1205,7 @@ func TestRelayedAnswersSurviveTheSenderGivingUpAfterTheOwnerClaimedThem(t *testi
 	if err := json.Unmarshal(claimed.Payload, &sealed); err != nil || sealed.AnswersRef == "" {
 		t.Fatalf("the relayed command should carry sealed answers: ref=%q err=%v", sealed.AnswersRef, err)
 	}
-	vault, err := secrets.New(homeDir)
+	vault, err := secrets.New(homeDir, nil)
 	if err != nil {
 		t.Fatalf("secrets.New: %v", err)
 	}
@@ -1986,11 +1986,11 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 				t.Fatalf("app.Open: %v", err)
 			}
 			defer func() { _ = a.Close(context.Background()) }()
-			vault, err := secrets.New(cfg.HomeDir)
+			vault, err := secrets.New(cfg.HomeDir, nil)
 			if err != nil {
 				t.Fatalf("secrets.New: %v", err)
 			}
-			if _, err := vault.Put("captured-api-key"); err != nil {
+			if _, err := vault.Put(ctx, "captured-api-key"); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
 			if err := os.WriteFile(config.ConfigPath(cfg.HomeDir), []byte("[providers.mock.env]\nAPI_KEY = \"captured-api-key\"\n"), 0o600); err != nil {
@@ -2041,7 +2041,7 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 				}
 			}
 
-			later, err := vault.Put("saved-after-the-snapshot")
+			later, err := vault.Put(ctx, "saved-after-the-snapshot")
 			if err != nil {
 				t.Fatalf("Put: %v", err)
 			}
@@ -2056,7 +2056,7 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			if err != nil || settled.Thread.RollbackFailure != nil {
 				t.Fatalf("rollback: failure=%+v err=%v", settled.Thread.RollbackFailure, err)
 			}
-			if value, ok, err := vault.Get(later); err != nil || !ok || value != "saved-after-the-snapshot" {
+			if value, ok, err := vault.Get(ctx, later); err != nil || !ok || value != "saved-after-the-snapshot" {
 				t.Fatalf("rollback removed a secret xocode saved: value=%q ok=%v err=%v", value, ok, err)
 			}
 		})

@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,19 +12,19 @@ import (
 )
 
 func TestSecretStorePermissionsAndSweep(t *testing.T) {
-	st, err := New(t.TempDir())
+	st, err := New(t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ref, err := st.Put("top-secret-token")
+	ref, err := st.Put(context.Background(), "top-secret-token")
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	got, ok, err := st.Get(ref)
+	got, ok, err := st.Get(context.Background(), ref)
 	if err != nil || !ok || got != "top-secret-token" {
 		t.Fatalf("Get: got=%q ok=%v err=%v", got, ok, err)
 	}
-	tmpPath, err := st.WriteTempFile("ephemeral-pass")
+	tmpPath, err := st.WriteTempFile(context.Background(), "ephemeral-pass")
 	if err != nil {
 		t.Fatalf("WriteTempFile: %v", err)
 	}
@@ -46,7 +47,7 @@ func TestSecretStorePermissionsAndSweep(t *testing.T) {
 
 func TestTemporarySecretsAreReadOnceAndExpireWhileSavedOnesStay(t *testing.T) {
 	home := t.TempDir()
-	st, err := New(home)
+	st, err := New(home, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestTemporarySecretsAreReadOnceAndExpireWhileSavedOnesStay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PutTemp: %v", err)
 	}
-	saved, err := st.Put("api key")
+	saved, err := st.Put(context.Background(), "api key")
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -78,24 +79,24 @@ func TestTemporarySecretsAreReadOnceAndExpireWhileSavedOnesStay(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("age the store: %v", err)
 	}
-	restarted, err := New(home)
+	restarted, err := New(home, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	if _, found, err := restarted.TakeTemp(abandoned); err != nil || found {
 		t.Fatalf("an abandoned temporary secret outlived its lifetime: found=%v err=%v", found, err)
 	}
-	if value, found, err := restarted.Get(saved); err != nil || !found || value != "api key" {
+	if value, found, err := restarted.Get(context.Background(), saved); err != nil || !found || value != "api key" {
 		t.Fatalf("a saved secret expired: value=%q found=%v err=%v", value, found, err)
 	}
 }
 
 func TestResolveAgentToolsLayeringAndSecretMaterialization(t *testing.T) {
-	st, err := New(t.TempDir())
+	st, err := New(t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ref, err := st.Put("s3cr3t")
+	ref, err := st.Put(context.Background(), "s3cr3t")
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestResolveAgentToolsLayeringAndSecretMaterialization(t *testing.T) {
 	overrides := &domain.ThreadToolOverrides{
 		Skills: map[string]bool{"skill-a": true},
 	}
-	resolved := ResolveAgentTools(cfg, proj, overrides, st)
+	resolved := ResolveAgentTools(context.Background(), cfg, proj, overrides, st)
 	if len(resolved.Servers) != 1 || resolved.Servers[0].Headers["Authorization"] != "Bearer s3cr3t" {
 		t.Fatalf("unexpected resolved servers: %+v", resolved.Servers)
 	}

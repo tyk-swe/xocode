@@ -309,7 +309,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 				projPtr = &p
 			}
 		}
-		resolved = secrets.ResolveAgentTools(cfg, projPtr, req.ToolOverrides, backend.Secrets)
+		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
 	}
 
 	token := rand.Text()

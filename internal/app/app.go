@@ -184,7 +184,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.secrets, err = secrets.New(cfg.HomeDir); err != nil {
+	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.forgeClient = forge.NewGitHubClient()
