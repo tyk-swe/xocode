@@ -128,9 +128,10 @@ func newFakeForgejo(t *testing.T) *fakeForgejo {
 		},
 		"GET " + repo + "/pulls/7/reviews/11/comments/21": map[string]any{"id": 21, "path": "search.go", "position": 12, "original_position": 0},
 		"POST " + repo + "/pulls/7/reviews/11/comments":   map[string]any{"id": 24},
-		"GET " + repo + "/issues/7/comments": []map[string]any{
-			{"id": 31, "body": "Looks close", "user": map[string]any{"login": "bo"}, "created_at": "2026-01-01T09:00:00Z"},
-		},
+		"GET " + repo + "/issues/7/comments": totalPages{total: 2, pages: []any{
+			[]map[string]any{{"id": 31, "body": "Looks close", "user": map[string]any{"login": "bo"}, "created_at": "2026-01-01T09:00:00Z"}},
+			[]map[string]any{{"id": 32, "body": "Rebased", "user": map[string]any{"login": "ana"}, "created_at": "2026-01-03T09:00:00Z"}},
+		}},
 		"GET " + repo + "/pulls/7.diff":         "diff --git a/search.go b/search.go\n",
 		"PATCH " + repo + "/pulls/7":            pr(7, "Add search", false),
 		"POST " + repo + "/pulls/7/merge":       "",
@@ -170,7 +171,7 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 		t.Fatalf("ReadPR: %v", err)
 	}
 	if pr.Number != 7 || pr.URL != forgejo.URL+"/team/web/pulls/7" || pr.State != domain.PullRequestStateOpen || !pr.IsDraft ||
-		pr.Mergeability != "unknown" || pr.ReviewDecision != "APPROVED" || pr.ReviewCount != 3 || pr.CommentCount != 1 || pr.DiffPatch == "" {
+		pr.Mergeability != "unknown" || pr.ReviewDecision != "APPROVED" || pr.ReviewCount != 3 || pr.CommentCount != 2 || pr.DiffPatch == "" {
 		t.Fatalf("pull request read as %+v", pr)
 	}
 	if pr.ChecksPassed != 2 || pr.ChecksPending != 1 || !slices.Equal(pr.ChecksFailed, []string{"lint"}) {
@@ -183,7 +184,7 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 		*pr.ReviewThreads[0].Line != 12 || !pr.ReviewThreads[1].IsResolved || *pr.ReviewThreads[1].Line != 3 {
 		t.Fatalf("review threads read as %+v", pr.ReviewThreads)
 	}
-	if len(pr.Comments) != 2 || pr.Comments[0].Body != "Looks close" || pr.Comments[1].ReviewState != "CHANGES_REQUESTED" {
+	if len(pr.Comments) != 3 || pr.Comments[0].Body != "Looks close" || pr.Comments[1].ReviewState != "CHANGES_REQUESTED" || pr.Comments[2].Body != "Rebased" {
 		t.Fatalf("conversation read as %+v", pr.Comments)
 	}
 

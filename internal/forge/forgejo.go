@@ -331,8 +331,8 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	var conversation []forgejoComment
-	if _, err := f.api.do(ctx, http.MethodGet, f.issuePath(pr.Number)+"/comments", nil, &conversation); err != nil {
+	conversation, err := collectAll(forgejoList[forgejoComment](ctx, f.api, f.issuePath(pr.Number)+"/comments"))
+	if err != nil {
 		return PullRequestReadResult{}, err
 	}
 	checks := make([]PullRequestCheck, 0, len(statuses))

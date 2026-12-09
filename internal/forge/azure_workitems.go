@@ -126,36 +126,51 @@ func wiqlQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func azureClosedStates(types []azureWorkItemType) []string {
+func azureClosedStates(t azureWorkItemType) []string {
 	var closed []string
-	for _, t := range types {
-		for _, s := range t.States {
-			if slices.Contains([]string{"Resolved", "Completed", "Removed"}, s.Category) {
-				closed = append(closed, wiqlQuote(s.Name))
-			}
+	for _, s := range t.States {
+		if slices.Contains([]string{"Resolved", "Completed", "Removed"}, s.Category) {
+			closed = append(closed, wiqlQuote(s.Name))
 		}
 	}
-	slices.Sort(closed)
-	return slices.Compact(closed)
+	return closed
 }
 
-func (c *azureClient) stateClause(ctx context.Context, project []string, state string) (string, error) {
+func azureStateTerm(t azureWorkItemType, closed bool) (string, bool) {
+	ofType := "[System.WorkItemType] = " + wiqlQuote(t.Name)
+	states := azureClosedStates(t)
+	switch {
+	case len(states) == 0:
+		return ofType, !closed
+	case closed:
+		return "(" + ofType + " AND [System.State] IN (" + strings.Join(states, ", ") + "))", true
+	default:
+		return "(" + ofType + " AND [System.State] NOT IN (" + strings.Join(states, ", ") + "))", true
+	}
+}
+
+func (c *azureClient) stateClause(ctx context.Context, project []string, state string) (string, bool, error) {
 	switch state {
 	case "all":
-		return "", nil
+		return "", true, nil
 	case "", "open", "closed":
 	default:
-		return "", fmt.Errorf("unsupported Azure DevOps issue state %q (expected open, closed, or all)", state)
+		return "", false, fmt.Errorf("unsupported Azure DevOps issue state %q (expected open, closed, or all)", state)
 	}
 	types, err := c.workItemTypes(ctx, project)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	closed := "(" + strings.Join(azureClosedStates(types), ", ") + ")"
-	if state == "closed" {
-		return " AND [System.State] IN " + closed, nil
+	var terms []string
+	for _, t := range types {
+		if term, ok := azureStateTerm(t, state == "closed"); ok {
+			terms = append(terms, term)
+		}
 	}
-	return " AND [System.State] NOT IN " + closed, nil
+	if len(terms) == 0 {
+		return "", false, nil
+	}
+	return " AND (" + strings.Join(terms, " OR ") + ")", true, nil
 }
 
 func wiqlTitleFilter(query string) string {
@@ -168,9 +183,9 @@ func wiqlTitleFilter(query string) string {
 
 func (c *azureClient) ListIssues(ctx context.Context, _ string, state, query string, limit int) ([]IssueItem, error) {
 	project := c.projectSegments()
-	clause, err := c.stateClause(ctx, project, state)
-	if err != nil {
-		return nil, err
+	clause, matchable, err := c.stateClause(ctx, project, state)
+	if err != nil || !matchable {
+		return []IssueItem{}, err
 	}
 	var found struct {
 		WorkItems []struct {

@@ -356,7 +356,8 @@ func TestAzureDevOpsWorkItemsActAsIssues(t *testing.T) {
 	issueStates := []map[string]any{{"name": "To Do", "category": "Proposed"}, {"name": "Done", "category": "Completed"}, {"name": "Won't fix", "category": "Removed"}}
 	azure := newFakeAzure(t, map[string]any{
 		"GET " + project + "/workitemtypes": []map[string]any{
-			{"name": "Task", "states": []map[string]any{{"name": "To Do", "category": "Proposed"}, {"name": "Doing", "category": "InProgress"}, {"name": "Done", "category": "Completed"}}},
+			{"name": "Task", "states": []map[string]any{{"name": "To Do", "category": "Proposed"}, {"name": "Won't fix", "category": "InProgress"}, {"name": "Done", "category": "Completed"}}},
+			{"name": "Epic", "states": []map[string]any{{"name": "New", "category": "Proposed"}}},
 			{"name": "Issue", "states": issueStates},
 		},
 		"POST " + project + "/wiql":                      map[string]any{"workItems": []map[string]any{{"id": 12}, {"id": 9}}},
@@ -412,7 +413,7 @@ func TestAzureDevOpsWorkItemsActAsIssues(t *testing.T) {
 
 	calls := strings.Join(azure.recorded(), "\n")
 	for _, want := range []string{
-		`POST ` + project + `/wiql?$top=10 application/json {"query":"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.State] NOT IN ('Done', 'Won''t fix') AND [System.Title] CONTAINS 'crash''s' ORDER BY [System.ChangedDate] DESC"}`,
+		`POST ` + project + `/wiql?$top=10 application/json {"query":"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND (([System.WorkItemType] = 'Task' AND [System.State] NOT IN ('Done')) OR [System.WorkItemType] = 'Epic' OR ([System.WorkItemType] = 'Issue' AND [System.State] NOT IN ('Done', 'Won''t fix'))) AND [System.Title] CONTAINS 'crash''s' ORDER BY [System.ChangedDate] DESC"}`,
 		`PATCH ` + project + `/workitems/12 application/json-patch+json [{"op":"add","path":"/fields/System.State","value":"Done"}]`,
 		`POST ` + project + `/workItems/12/comments?format=markdown application/json {"text":"Reproduced"}`,
 		`POST ` + project + `/workitems/$Issue application/json-patch+json [{"op":"add","path":"/fields/System.Title","value":"Crash on empty input"},{"op":"add","path":"/fields/System.Description","value":"Steps"},{"op":"add","path":"/fields/System.Tags","value":"bug; ui"},{"op":"add","path":"/fields/System.AssignedTo","value":"ana@example.com"}]`,
