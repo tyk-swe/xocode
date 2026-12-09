@@ -354,6 +354,28 @@ func TestFollowUpRunsAreOnlyThoseLinkedToTheAttempt(t *testing.T) {
 	}
 }
 
+func TestTaskResultRunsAfterLeaveOutWakesThatNeverStarted(t *testing.T) {
+	child := NewThreadID()
+	started := time.Now().UTC()
+	report := func(status RunStatus, startedAt *time.Time) Run {
+		return Run{ID: NewRunID(), UserMessageID: NewMessageID(), Status: status, StartedAt: startedAt}
+	}
+	sent := Run{ID: NewRunID(), Ordinal: 1, Status: RunStatusCompleted}
+	reports := []Run{report(RunStatusCompleted, &started), report(RunStatusCancelled, nil), report(RunStatusCancelled, &started)}
+	proj := ThreadProjection{Runs: []Run{sent}}
+	for i, run := range reports {
+		run.Ordinal = i + 2
+		proj.Runs = append(proj.Runs, run)
+		proj.Messages = append(proj.Messages, ConversationMessage{ID: run.UserMessageID, CreatedBy: ActorAgent, SenderThreadID: &child})
+	}
+
+	got := proj.TaskResultRunsAfter(sent)
+	want := []RunID{reports[0].ID, reports[2].ID}
+	if !slices.EqualFunc(got, want, func(run Run, id RunID) bool { return run.ID == id }) {
+		t.Fatalf("a wake withdrawn before it started reports nothing, got %+v", got)
+	}
+}
+
 func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
 	now := time.Now().UTC()
 	tid := NewThreadID()

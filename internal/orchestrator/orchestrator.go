@@ -730,6 +730,12 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return res.Receipt, err
 	case domain.DelegatedTaskCompleteCommand:
 		return e.completeDelegatedTask(ctx, c)
+	case domain.DelegatedTaskWakePolicyCommand:
+		return e.setTaskCompletionWake(ctx, c)
+	case domain.DelegatedTaskAcknowledgeCommand:
+		return e.acknowledgeTaskCompletion(ctx, c)
+	case domain.DelegatedTaskDisposeCommand:
+		return e.disposeTaskCompletion(ctx, c)
 	case domain.SubagentStopCommand:
 		return e.stopSubagent(ctx, c)
 	case domain.ProviderSessionDetachCommand:

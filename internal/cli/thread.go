@@ -781,6 +781,15 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 						if sub.ChildThreadID != nil {
 							fmt.Fprintf(out, "    thread=%s\n", *sub.ChildThreadID)
 						}
+						if sub.CompletionWake != "" {
+							fmt.Fprintf(out, "    wake=%s\n", sub.CompletionWake)
+						}
+						if sub.DeliveryState != "" {
+							fmt.Fprintf(out, "    completion=%s\n", sub.DeliveryState)
+						}
+						if sub.ObservedByRunID != nil {
+							fmt.Fprintf(out, "    read_by=%s\n", *sub.ObservedByRunID)
+						}
 						if sub.Result != "" {
 							fmt.Fprintf(out, "    result=%q\n", truncateText(sub.Result, 80))
 						}

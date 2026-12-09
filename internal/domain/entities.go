@@ -732,14 +732,15 @@ type Subagent struct {
 	Model                   string                `json:"model,omitempty"`
 	ModelSelection          *ModelSelection       `json:"modelSelection,omitempty"`
 	Status                  SubagentStatus        `json:"status"`
+	CompletionWake          CompletionWake        `json:"completionWake,omitempty"`
 	DeliveryState           SubagentDeliveryState `json:"deliveryState,omitempty"`
+	ObservedByRunID         *RunID                `json:"observedByRunId,omitempty"`
 	WorkState               SubagentWorkState     `json:"workState,omitempty"`
 	ResultContextTransferID *ContextTransferID    `json:"resultContextTransferId,omitempty"`
 	Progress                string                `json:"progress,omitempty"`
 	Result                  string                `json:"result,omitempty"`
 	StartedAt               *time.Time            `json:"startedAt,omitempty"`
 	CompletedAt             *time.Time            `json:"completedAt,omitempty"`
-	DeliveredAt             *time.Time            `json:"deliveredAt,omitempty"`
 	UpdatedAt               time.Time             `json:"updatedAt"`
 }
 

@@ -120,9 +120,20 @@ type BackgroundWaitTask struct {
 type SubagentDeliveryState string
 
 const (
-	SubagentDeliveryPending   SubagentDeliveryState = "pending"
-	SubagentDeliveryDelivered SubagentDeliveryState = "delivered"
+	SubagentDeliveryAcknowledged SubagentDeliveryState = "acknowledged"
+	SubagentDeliveryDisposed     SubagentDeliveryState = "disposed"
 )
+
+type CompletionWake string
+
+const (
+	CompletionWakeSettledOnly CompletionWake = "settled_only"
+	CompletionWakeAlways      CompletionWake = "always"
+)
+
+func (w CompletionWake) Valid() bool {
+	return w == CompletionWakeSettledOnly || w == CompletionWakeAlways
+}
 
 type SubagentWorkState string
 

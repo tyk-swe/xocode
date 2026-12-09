@@ -30,7 +30,6 @@ const (
 	CmdThreadIssueLink          CommandType = "thread.issue.link"
 	CmdThreadIssueUnlink        CommandType = "thread.issue.unlink"
 	CmdThreadSendToUser         CommandType = "thread.send-to-user"
-	CmdSubagentMarkDelivered    CommandType = "subagent.mark-delivered"
 	CmdThreadRuntimeModeSet     CommandType = "thread.runtime-mode.set"
 	CmdThreadInteractionModeSet CommandType = "thread.interaction-mode.set"
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
@@ -57,9 +56,12 @@ const (
 	CmdCheckpointRollbackComplete CommandType = "checkpoint.rollback.complete"
 	CmdCheckpointRollbackFail     CommandType = "checkpoint.rollback.fail"
 
-	CmdDelegatedTaskRequest  CommandType = "delegated_task.request"
-	CmdDelegatedTaskComplete CommandType = "delegated_task.complete"
-	CmdSubagentStop          CommandType = "subagent.stop"
+	CmdDelegatedTaskRequest     CommandType = "delegated_task.request"
+	CmdDelegatedTaskComplete    CommandType = "delegated_task.complete"
+	CmdDelegatedTaskWakePolicy  CommandType = "delegated_task.wake-policy"
+	CmdDelegatedTaskAcknowledge CommandType = "delegated_task.completion-delivery.acknowledge"
+	CmdDelegatedTaskDispose     CommandType = "delegated_task.completion-delivery.dispose"
+	CmdSubagentStop             CommandType = "subagent.stop"
 
 	CmdProviderSessionDetach       CommandType = "provider-session.detach"
 	CmdProviderTurnFailed          CommandType = "provider-turn.failed"
@@ -379,6 +381,7 @@ type DelegatedTaskRequestCommand struct {
 	RuntimeMode     RuntimeMode        `json:"runtimeMode"`
 	InteractionMode InteractionMode    `json:"interactionMode"`
 	Workspace       *WorkspaceStrategy `json:"workspace,omitempty"`
+	CompletionWake  CompletionWake     `json:"completionWake,omitempty"`
 	CreatedBy       Actor              `json:"createdBy"`
 	CreationSource  CreationSource     `json:"creationSource"`
 }
@@ -389,6 +392,22 @@ type DelegatedTaskCompleteCommand struct {
 	SubagentID     NodeID         `json:"subagentId"`
 	Status         SubagentStatus `json:"status"`
 	Result         string         `json:"result,omitempty"`
+}
+
+type DelegatedTaskWakePolicyCommand struct {
+	BaseCommand
+	SubagentID     NodeID         `json:"subagentId"`
+	CompletionWake CompletionWake `json:"completionWake"`
+}
+
+type DelegatedTaskAcknowledgeCommand struct {
+	BaseCommand
+	SubagentID NodeID `json:"subagentId"`
+}
+
+type DelegatedTaskDisposeCommand struct {
+	BaseCommand
+	SubagentID NodeID `json:"subagentId"`
 }
 
 type SubagentStopCommand struct {

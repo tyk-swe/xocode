@@ -995,6 +995,59 @@ func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
 	}
 }
 
+func TestScenario7_AResultTheParentReadWakesItOnlyIfItAskedForAlways(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+	pid := h.CreateThread("Parent thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true}, mock.TurnScript{}, mock.TurnScript{})
+	parentRun := startTurn(h, pid, "coordinate")
+	settled := mustDelegate(h, pid, "quiet work")
+	always := mustDelegate(h, pid, "loud work", func(c *domain.DelegatedTaskRequestCommand) {
+		c.CompletionWake = domain.CompletionWakeAlways
+	})
+	waitForTask(h, pid, settled.SubagentID, domain.SubagentStatusCompleted)
+	waitForTask(h, pid, always.SubagentID, domain.SubagentStatusCompleted)
+	for _, task := range []domain.NodeID{settled.SubagentID, always.SubagentID} {
+		if _, err := h.Engine.Dispatch(ctx, domain.DelegatedTaskAcknowledgeCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: pid},
+			SubagentID:  task,
+		}); err != nil {
+			t.Fatalf("acknowledge %s: %v", task, err)
+		}
+	}
+	read, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	if reader := taskByID(read, settled.SubagentID).ObservedByRunID; reader == nil || *reader != parentRun {
+		t.Fatalf("expected the running turn to be recorded as the reader, got %v", reader)
+	}
+
+	heal := rejectEvents(t, h, "crash", "1 = 1")
+	h.Close()
+	heal()
+	h.Restart()
+
+	restarted, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	queued := restarted.QueuedPrompts()
+	wakes := func(run domain.Run) bool {
+		return slices.ContainsFunc(restarted.Messages, func(m domain.ConversationMessage) bool {
+			return m.ID == run.UserMessageID && strings.Contains(m.Text, string(always.SubagentID))
+		})
+	}
+	if len(queued) != 1 || !wakes(queued[0]) {
+		t.Fatalf("expected only the always task to still wake the parent after a restart, got %+v", queued)
+	}
+	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: domain.BaseCommand{ThreadID: pid}}); err != nil {
+		t.Fatalf("ResumeQueue: %v", err)
+	}
+	h.WaitForRun(pid, queued[0].ID)
+	if err := h.Engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	if texts := startedTexts(h.Mock); len(texts) != 1 || strings.Contains(texts[0], string(settled.SubagentID)) {
+		t.Fatalf("expected one wake that leaves out the result the parent read, got %q", texts)
+	}
+}
+
 func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true), WithEngineConfig(stallQuickly))

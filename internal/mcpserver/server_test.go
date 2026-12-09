@@ -261,6 +261,51 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 	}
 }
 
+func TestAgentsChooseWhetherAFinishedTaskStillWakesThem(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	parent, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	queuedWakes := func() []string {
+		p := h.WaitFor(parent, "parent", func(domain.ThreadProjection) bool { return true })
+		var texts []string
+		for _, run := range p.QueuedPrompts() {
+			for _, m := range p.Messages {
+				if m.ID == run.UserMessageID {
+					texts = append(texts, m.Text)
+				}
+			}
+		}
+		return texts
+	}
+	finish := func(arguments map[string]any) domain.NodeID {
+		t.Helper()
+		h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+		task := reply[taskReply](t, session, "delegate_task", arguments)
+		waitForStatus(t, h, parent, task.TaskID, domain.SubagentStatusCompleted)
+		return task.TaskID
+	}
+
+	loud := finish(map[string]any{"task": "report back", "completionWake": "always"})
+	reply[taskReply](t, session, "task_status", map[string]any{"taskId": string(loud)})
+	if wakes := queuedWakes(); len(wakes) != 1 || !strings.Contains(wakes[0], string(loud)) {
+		t.Fatalf("an always task should still wake its parent after the parent read it, got %q", wakes)
+	}
+	reply[map[string]any](t, session, "task_wake_policy", map[string]any{"taskId": string(loud), "completionWake": "settled_only"})
+	if wakes := queuedWakes(); len(wakes) != 0 {
+		t.Fatalf("a read result should stop waking the parent once it is settled_only, got %q", wakes)
+	}
+
+	dropped := finish(map[string]any{"task": "report back later"})
+	if wakes := queuedWakes(); len(wakes) != 1 || !strings.Contains(wakes[0], string(dropped)) {
+		t.Fatalf("an unread result should wake the parent, got %q", wakes)
+	}
+	reply[map[string]any](t, session, "task_cancel", map[string]any{"taskId": string(dropped)})
+	if wakes := queuedWakes(); len(wakes) != 0 {
+		t.Fatalf("cancelling a finished task should drop its wake, got %q", wakes)
+	}
+}
+
 func TestTheToolServerOnlyAnswersLiveSessionsAboutTheirOwnTasks(t *testing.T) {
 	t.Parallel()
 	runDir := filepath.Join(t.TempDir(), "run")
@@ -292,6 +337,7 @@ func TestTheToolServerOnlyAnswersLiveSessionsAboutTheirOwnTasks(t *testing.T) {
 	for tool, arguments := range map[string]map[string]any{
 		"task_status":      {"taskId": string(task.TaskID)},
 		"task_cancel":      {"taskId": string(task.TaskID)},
+		"task_wake_policy": {"taskId": string(task.TaskID), "completionWake": "always"},
 		"xo_workflow_stop": {"threadId": string(owner), "subagentId": string(task.TaskID)},
 	} {
 		if text, failed := call(t, stranger, tool, arguments); !failed {
