@@ -90,20 +90,20 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 		return map[string]any{"status": string(resp.Status), "note": resp.Note}, nil
 	}
 	if len(resp.Values) > 0 {
-		files, err := b.backend.Secrets.WriteTempFiles(resp.Values)
+		files, err := b.backend.Secrets.WriteTempFiles(ctx, resp.Values)
 		if err != nil {
 			return nil, fail(ErrCodeOrchestrationError, err.Error())
 		}
 		return map[string]any{"status": "saved", "files": files}, nil
 	}
 	if delivery == "file" {
-		path, err := b.backend.Secrets.WriteTempFile(resp.Value)
+		path, err := b.backend.Secrets.WriteTempFile(ctx, resp.Value)
 		if err != nil {
 			return nil, fail(ErrCodeOrchestrationError, err.Error())
 		}
 		return map[string]any{"status": "saved", "file": path}, nil
 	}
-	ref, err := b.backend.Secrets.Put(resp.Value)
+	ref, err := b.backend.Secrets.Put(ctx, resp.Value)
 	if err != nil {
 		return nil, fail(ErrCodeOrchestrationError, err.Error())
 	}

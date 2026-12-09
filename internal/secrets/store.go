@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,14 +25,15 @@ const tempFileTTL = 24 * time.Hour
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 type Store struct {
-	secretsDir string
-	tempDir    string
-	mu         sync.Mutex
-	stopCh     chan struct{}
-	doneCh     chan struct{}
+	secretsDir  string
+	tempDir     string
+	onePassword OnePassword
+	mu          sync.Mutex
+	stopCh      chan struct{}
+	doneCh      chan struct{}
 }
 
-func New(homeDir string) (*Store, error) {
+func New(homeDir string, onePassword OnePassword) (*Store, error) {
 	secretsDir := filepath.Join(homeDir, config.SecretsDirName)
 	tempDir := filepath.Join(homeDir, config.RunDirName, config.SecretsDirName)
 	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
@@ -40,7 +42,7 @@ func New(homeDir string) (*Store, error) {
 	if err := os.MkdirAll(tempDir, 0o700); err != nil {
 		return nil, fmt.Errorf("secrets store: create %s: %w", tempDir, err)
 	}
-	s := &Store{secretsDir: secretsDir, tempDir: tempDir}
+	s := &Store{secretsDir: secretsDir, tempDir: tempDir, onePassword: onePassword}
 	s.SweepExpired(tempFileTTL)
 	return s, nil
 }
@@ -53,12 +55,43 @@ func refPath(dir string, ref domain.SecretRef) (string, error) {
 	return filepath.Join(dir, clean+".secret"), nil
 }
 
-func (s *Store) Put(value string) (domain.SecretRef, error) {
-	return put(s.secretsDir, value)
+func (s *Store) Put(ctx context.Context, value string) (domain.SecretRef, error) {
+	if !isOnePasswordRef(value) {
+		return put(s.secretsDir, value)
+	}
+	if _, err := s.readOnePassword(ctx, value); err != nil {
+		return "", err
+	}
+	return domain.SecretRef(value), nil
 }
 
-func (s *Store) Get(ref domain.SecretRef) (string, bool, error) {
-	return get(s.secretsDir, ref)
+func (s *Store) Get(ctx context.Context, ref domain.SecretRef) (string, bool, error) {
+	if !isOnePasswordRef(string(ref)) {
+		return get(s.secretsDir, ref)
+	}
+	value, err := s.readOnePassword(ctx, string(ref))
+	return value, err == nil, err
+}
+
+func (s *Store) reveal(ctx context.Context, value string) (string, error) {
+	if !isOnePasswordRef(value) {
+		return value, nil
+	}
+	return s.readOnePassword(ctx, value)
+}
+
+func (s *Store) readOnePassword(ctx context.Context, raw string) (string, error) {
+	ref, err := parseOnePasswordRef(raw)
+	if err != nil {
+		return "", err
+	}
+	readCtx, cancel := context.WithTimeout(ctx, onePasswordReadTimeout)
+	defer cancel()
+	value, err := s.onePassword.read(readCtx, ref)
+	if err != nil {
+		return "", fmt.Errorf("read %s from 1Password: %w", raw, cmp.Or(readCtx.Err(), err))
+	}
+	return value, nil
 }
 
 func (s *Store) Delete(ref domain.SecretRef) error {
@@ -117,7 +150,11 @@ func remove(dir string, ref domain.SecretRef) error {
 	return nil
 }
 
-func (s *Store) WriteTempFile(value string) (string, error) {
+func (s *Store) WriteTempFile(ctx context.Context, value string) (string, error) {
+	plain, err := s.reveal(ctx, value)
+	if err != nil {
+		return "", err
+	}
 	s.SweepExpired(tempFileTTL)
 	f, err := os.CreateTemp(s.tempDir, "secret-*")
 	if err != nil {
@@ -129,7 +166,7 @@ func (s *Store) WriteTempFile(value string) (string, error) {
 		_ = os.Remove(path)
 		return "", fmt.Errorf("secrets store: chmod temp file: %w", err)
 	}
-	if _, err := f.WriteString(value); err != nil {
+	if _, err := f.WriteString(plain); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
 		return "", fmt.Errorf("secrets store: write temp file: %w", err)
@@ -141,10 +178,10 @@ func (s *Store) WriteTempFile(value string) (string, error) {
 	return path, nil
 }
 
-func (s *Store) WriteTempFiles(values map[string]string) (map[string]string, error) {
+func (s *Store) WriteTempFiles(ctx context.Context, values map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(values))
 	for k, v := range values {
-		path, err := s.WriteTempFile(v)
+		path, err := s.WriteTempFile(ctx, v)
 		if err != nil {
 			for _, created := range out {
 				_ = os.Remove(created)
@@ -230,6 +267,7 @@ type ResolvedAgentTools struct {
 }
 
 func ResolveAgentTools(
+	ctx context.Context,
 	cfg config.Config,
 	project *domain.Project,
 	overrides *domain.ThreadToolOverrides,
@@ -275,9 +313,9 @@ func ResolveAgentTools(
 			Type:    srv.Transport.Type,
 			Command: srv.Transport.Command,
 			Args:    slices.Clone(srv.Transport.Args),
-			Env:     materializeVars(srv.Transport.Env, store),
+			Env:     materializeVars(ctx, srv.Transport.Env, store),
 			URL:     srv.Transport.URL,
-			Headers: materializeVars(srv.Transport.Headers, store),
+			Headers: materializeVars(ctx, srv.Transport.Headers, store),
 			OAuth:   srv.Transport.OAuth,
 		})
 	}
@@ -329,14 +367,14 @@ func ResolveAgentTools(
 	}
 }
 
-func materializeVars(vars []domain.MCPServerVariable, store *Store) map[string]string {
+func materializeVars(ctx context.Context, vars []domain.MCPServerVariable, store *Store) map[string]string {
 	if len(vars) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(vars))
 	for _, v := range vars {
 		if v.SecretRef != "" && store != nil {
-			if val, ok, err := store.Get(v.SecretRef); err == nil && ok {
+			if val, ok, err := store.Get(ctx, v.SecretRef); err == nil && ok {
 				out[v.Name] = v.Prefix + val
 				continue
 			}

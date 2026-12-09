@@ -851,7 +851,7 @@ func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
 	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	home := t.TempDir()
-	vault, err := secrets.New(home)
+	vault, err := secrets.New(home, nil)
 	if err != nil {
 		t.Fatalf("secrets store: %v", err)
 	}
@@ -890,7 +890,7 @@ func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
 
 func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 	t.Parallel()
-	vault, err := secrets.New(t.TempDir())
+	vault, err := secrets.New(t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("secrets store: %v", err)
 	}

@@ -25,16 +25,11 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 	if gateway == nil {
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	ms := m.bySession[handle.SessionID()]
-	if ms == nil || ms.closed {
-		return nil
+	ms, granted := m.grantedTools(handle.SessionID(), thread.ID)
+	if ms == nil || granted != nil {
+		return granted
 	}
-	if granted, ok := ms.tools[thread.ID]; ok {
-		return &granted
-	}
-	granted, ok := gateway.Grant(ToolGrantRequest{
+	fresh, ok := gateway.Grant(ToolGrantRequest{
 		SessionID:          handle.SessionID(),
 		ThreadID:           thread.ID,
 		ProjectID:          thread.ProjectID,
@@ -46,8 +41,30 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 	if !ok {
 		return nil
 	}
-	ms.tools[thread.ID] = granted
-	return &granted
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ms.closed {
+		gateway.Revoke(handle.SessionID())
+		return nil
+	}
+	if earlier, ok := ms.tools[thread.ID]; ok {
+		return &earlier
+	}
+	ms.tools[thread.ID] = fresh
+	return &fresh
+}
+
+func (m *SessionManager) grantedTools(sessionID domain.ProviderSessionID, threadID domain.ThreadID) (*managedSession, *provider.ToolServer) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ms := m.bySession[sessionID]
+	if ms == nil || ms.closed {
+		return nil, nil
+	}
+	if granted, ok := ms.tools[threadID]; ok {
+		return ms, &granted
+	}
+	return ms, nil
 }
 
 func (m *SessionManager) revokeTools(ms *managedSession) {

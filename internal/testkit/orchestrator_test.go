@@ -133,6 +133,41 @@ doneDrain:
 	}
 }
 
+type stallingToolGateway struct {
+	stalled  atomic.Pointer[domain.ThreadID]
+	granting chan struct{}
+	release  chan struct{}
+}
+
+func (g *stallingToolGateway) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, bool) {
+	if stalled := g.stalled.Load(); stalled != nil && *stalled == req.ThreadID {
+		close(g.granting)
+		<-g.release
+	}
+	return provider.ToolServer{}, false
+}
+
+func (g *stallingToolGateway) Revoke(domain.ProviderSessionID) {}
+
+func TestScenario1_ASlowToolGrantDoesNotHoldUpOtherThreads(t *testing.T) {
+	t.Parallel()
+	gateway := &stallingToolGateway{granting: make(chan struct{}), release: make(chan struct{})}
+	h := NewScenarioHarness(t, WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = gateway }))
+	t.Cleanup(func() { close(gateway.release) })
+
+	slow := h.CreateThread("Waiting on 1Password").Thread.ID
+	gateway.stalled.Store(&slow)
+	h.Send(slow, "Use the deploy token")
+	select {
+	case <-gateway.granting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the slow thread never asked for its tools")
+	}
+
+	other := h.CreateThread("Unrelated").Thread.ID
+	h.WaitForRun(other, *h.Send(other, "Say hi").RunID)
+}
+
 func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)

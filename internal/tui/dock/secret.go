@@ -13,7 +13,7 @@ import (
 
 const (
 	secretRequested   = "Secret requested"
-	secretPlaceholder = "Type or paste the secret"
+	secretPlaceholder = "Type or paste the secret, or an op://vault/item/field reference"
 	secretCharLimit   = 8192
 )
 
