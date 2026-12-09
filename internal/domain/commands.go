@@ -41,6 +41,7 @@ const (
 
 	CmdMessageDispatch         CommandType = "message.dispatch"
 	CmdRunInterrupt            CommandType = "run.interrupt"
+	CmdRunForceStop            CommandType = "run.force-stop"
 	CmdWorkflowCancel          CommandType = "workflow.cancel"
 	CmdQueuedRunPromoteToSteer CommandType = "queued-message.promote-to-steer"
 	CmdQueueResume             CommandType = "queue.resume"
@@ -284,6 +285,12 @@ func deliveryIntent(mode DispatchModeType) string {
 }
 
 type RunInterruptCommand struct {
+	BaseCommand
+	RunID  RunID  `json:"runId"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type RunForceStopCommand struct {
 	BaseCommand
 	RunID  RunID  `json:"runId"`
 	Reason string `json:"reason,omitempty"`

@@ -701,6 +701,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return res.Receipt, err
 	case domain.RunInterruptCommand:
 		return e.interruptTurn(ctx, c)
+	case domain.RunForceStopCommand:
+		return e.forceStopRun(ctx, c)
 	case domain.QueuedRunCancelCommand:
 		return e.cancelQueuedRun(ctx, c)
 	case domain.QueuedRunEditCommand:

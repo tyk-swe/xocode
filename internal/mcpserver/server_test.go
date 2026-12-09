@@ -473,6 +473,29 @@ func TestThreadSendSteersARunningTurnUnlessAskedToQueue(t *testing.T) {
 	}
 }
 
+func TestThreadInterruptCanForceStopATurnThatIgnoresIt(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	target := h.CreateThread("Hung").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{IgnoreInterrupt: true})
+	stuck := *h.Send(target, "never stops").RunID
+	h.WaitFor(target, "the turn to run", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool { return turn.Status == domain.ProviderTurnRunning })
+	})
+	_, tools := runningThread(t, h, "Sender")
+	session := agent(t, overHTTP(tools))
+
+	type stopped struct {
+		Status string `json:"status"`
+	}
+	if got := reply[stopped](t, session, "xo_thread_interrupt", map[string]any{"threadId": string(target), "force": true}); got.Status != "force_stopped" {
+		t.Fatalf("force should end the turn, got %+v", got)
+	}
+	if run := h.WaitForRun(target, stuck); run.Status != domain.RunStatusInterrupted {
+		t.Fatalf("force stopped run = %s, want interrupted", run.Status)
+	}
+}
+
 func pendingRequest(p domain.ThreadProjection) (domain.RuntimeRequest, bool) {
 	at := slices.IndexFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending })
 	if at < 0 {

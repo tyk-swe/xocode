@@ -799,13 +799,23 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 
 	stopCtx, cancelStop := context.WithTimeout(ctx, w.engine.interruptTimeout)
 	defer cancelStop()
-	err = handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
+	stopErr := w.awaitStop(stopCtx, eff.ThreadID, run.ID, handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
-	})
-	if err != nil && isNonRetryableInterruptError(err) {
-		return nil
+	}))
+	if ctx.Err() == nil && (errors.Is(stopErr, provider.ErrInterruptTimeout) || errors.Is(stopErr, context.DeadlineExceeded)) {
+		return w.engine.markStopUnresponsive(ctx, eff, run.ID)
 	}
+	return stopErr
+}
+
+func (w *EffectWorker) awaitStop(stopCtx context.Context, threadID domain.ThreadID, runID domain.RunID, interruptErr error) error {
+	if interruptErr != nil && !isNonRetryableInterruptError(interruptErr) {
+		return interruptErr
+	}
+	_, err := w.engine.WaitForCondition(stopCtx, threadID, func(latest domain.ThreadProjection) bool {
+		return !stopPending(findRun(&latest, runID))
+	})
 	return err
 }
 

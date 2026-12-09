@@ -36,9 +36,8 @@ func queueIsHeld(proj *domain.ThreadProjection) bool {
 }
 
 func interruptRequested(proj *domain.ThreadProjection, runID domain.RunID) bool {
-	return slices.ContainsFunc(proj.TurnItems, func(item domain.TurnItem) bool {
-		return item.Type == domain.TurnItemRunInterruptRequest && item.RunID != nil && *item.RunID == runID
-	})
+	_, found := proj.StopRequest(runID)
+	return found
 }
 
 func holdQueue(change *threadChange) error {

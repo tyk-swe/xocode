@@ -48,6 +48,7 @@ type fakeBackend struct {
 
 	sentMessages        []SendMessageInput
 	interruptedRuns     []domain.RunID
+	forceStoppedRuns    []domain.RunID
 	stoppedThreads      []domain.ThreadID
 	runtimeModeSets     []domain.RuntimeMode
 	interactionSets     []domain.InteractionMode
@@ -768,6 +769,12 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 		return *p, nil
 	case domain.RunInterruptCommand:
 		f.interruptedRuns = append(f.interruptedRuns, c.RunID)
+		if p, ok := f.threads[c.ThreadID]; ok {
+			return *p, nil
+		}
+		return domain.ThreadProjection{}, nil
+	case domain.RunForceStopCommand:
+		f.forceStoppedRuns = append(f.forceStoppedRuns, c.RunID)
 		if p, ok := f.threads[c.ThreadID]; ok {
 			return *p, nil
 		}
@@ -3910,6 +3917,34 @@ func TestEscKeepsDraftAndInterruptsOnlyOnSecondPress(t *testing.T) {
 	}
 	if m.composer.Value() != "half written" {
 		t.Fatalf("esc must keep the draft, got %q", m.composer.Value())
+	}
+}
+
+func TestEscForceStopsARunWhoseProviderIgnoredTheStop(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	runID, now := domain.RunID("run_active"), time.Now().UTC()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{ID: runID, ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning})
+	fb.threads["thr_1"].TurnItems = append(fb.threads["thr_1"].TurnItems, domain.TurnItem{
+		ID:             "itm_stop",
+		Type:           domain.TurnItemRunInterruptRequest,
+		ThreadID:       "thr_1",
+		RunID:          &runID,
+		Status:         domain.TurnItemStatusPending,
+		UnresponsiveAt: &now,
+		UpdatedAt:      now,
+	})
+	m := bootModel(t, fb, 140, 40)
+	t.Cleanup(m.Close)
+	m.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+	if view := screen(m); !strings.Contains(view, "esc force stop") || !strings.Contains(view, "The provider did not confirm the stop") {
+		t.Fatalf("expected the ignored stop to be shown with a force stop:\n%s", view)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if !slices.Equal(fb.forceStoppedRuns, []domain.RunID{runID}) || len(fb.interruptedRuns) != 0 {
+		t.Fatalf("expected the second esc to force stop, got force=%v interrupt=%v", fb.forceStoppedRuns, fb.interruptedRuns)
 	}
 }
 

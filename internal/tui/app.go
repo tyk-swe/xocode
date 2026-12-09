@@ -815,6 +815,14 @@ func (m Model) activeRunInProgress() bool {
 	return !m.draftMode && m.activeRunID() != ""
 }
 
+func (m Model) stopUnresponsive() bool {
+	if m.activeProj == nil {
+		return false
+	}
+	request, found := m.activeProj.StopRequest(m.activeRunID())
+	return found && request.UnresponsiveAt != nil
+}
+
 func (m Model) reconcileModeForProvider(provID domain.ProviderInstanceID, preferred domain.RuntimeMode) domain.RuntimeMode {
 	if !domain.ValidRuntimeMode(preferred) {
 		preferred = domain.DefaultRuntimeMode

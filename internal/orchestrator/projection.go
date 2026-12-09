@@ -952,6 +952,7 @@ func cloneTurnItem(it domain.TurnItem) domain.TurnItem {
 	it.ForkSource = clonePtr(it.ForkSource)
 	it.SubagentID = clonePtr(it.SubagentID)
 	it.ChildThreadID = clonePtr(it.ChildThreadID)
+	it.UnresponsiveAt = clonePtr(it.UnresponsiveAt)
 	it.StartedAt = clonePtr(it.StartedAt)
 	it.CompletedAt = clonePtr(it.CompletedAt)
 	return it

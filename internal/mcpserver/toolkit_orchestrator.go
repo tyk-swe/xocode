@@ -86,7 +86,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_interrupt",
-		Description: "Interrupt a top-level thread's running turn (or stop=true to stop the thread). For a delegate, use task_cancel.",
+		Description: "Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleThreadInterrupt)
 
@@ -1125,6 +1125,7 @@ type threadInterruptInput struct {
 	RunID           string `json:"runId,omitempty"`
 	Reason          string `json:"reason,omitempty"`
 	Stop            bool   `json:"stop,omitempty"`
+	Force           bool   `json:"force,omitempty"`
 	ClientRequestID string `json:"clientRequestId,omitempty"`
 }
 
@@ -1174,6 +1175,16 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	}
 	if runID == "" {
 		return threadInterruptOutput{ThreadID: tid, Status: "no_active_run"}, nil
+	}
+	if input.Force {
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.RunForceStopCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunForceStop),
+			RunID:       runID,
+			Reason:      input.Reason,
+		}); err != nil {
+			return threadInterruptOutput{}, mapOrchestratorError(err)
+		}
+		return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: "force_stopped"}, nil
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{
 		BaseCommand: domain.BaseCommand{

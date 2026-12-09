@@ -137,17 +137,27 @@ func (m Model) statusLeft(room int) string {
 	muted := ui.Fg(palette.Muted)
 	switch {
 	case m.prompt == nil && m.activeRunInProgress():
-		interrupt := keyHint(palette, "esc", "interrupt")
-		if m.chord == chordInterrupt {
-			interrupt = ui.Fg(palette.Warning).Render("esc again to interrupt")
-		}
-		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+interrupt, room)
+		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+m.stopHint(), room)
 	case m.sidebarVisible():
 		return ""
 	case m.activeThreadID == "":
 		return muted.Render(m.draftLocation(room))
 	default:
 		return muted.Render(truncateStart(m.location(), room))
+	}
+}
+
+func (m Model) stopHint() string {
+	warning := ui.Fg(m.palette.Warning)
+	switch unresponsive := m.stopUnresponsive(); {
+	case unresponsive && m.chord == chordInterrupt:
+		return warning.Render("esc again to force stop")
+	case unresponsive:
+		return warning.Render("provider not responding") + "  " + keyHint(m.palette, "esc", "force stop")
+	case m.chord == chordInterrupt:
+		return warning.Render("esc again to interrupt")
+	default:
+		return keyHint(m.palette, "esc", "interrupt")
 	}
 }
 
