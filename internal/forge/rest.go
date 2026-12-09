@@ -36,6 +36,10 @@ type restResponse struct {
 }
 
 func (a restAPI) do(ctx context.Context, method, path string, in, out any) (restResponse, error) {
+	return a.send(ctx, method, path, "application/json", in, out)
+}
+
+func (a restAPI) send(ctx context.Context, method, path, contentType string, in, out any) (restResponse, error) {
 	var body io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)
@@ -52,7 +56,7 @@ func (a restAPI) do(ctx context.Context, method, path string, in, out any) (rest
 	}
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	a.authorize(req)
 	resp, err := a.http.Do(req)

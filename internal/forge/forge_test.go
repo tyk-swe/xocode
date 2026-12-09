@@ -52,6 +52,7 @@ func TestParseRemoteFindsTheHostAndRepository(t *testing.T) {
 		"https://ana@github.com/tyk-swe/xocode":           {Kind: KindGitHub, Host: "github.com", Repository: "tyk-swe/xocode", WebURL: "https://github.com"},
 		"git@ssh.dev.azure.com:v3/org/project/repo":       {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
 		"https://org@dev.azure.com/org/project/_git/repo": {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
+		"git@ssh.bitbucket.org:team/web.git":              {Kind: KindBitbucket, Host: "bitbucket.org", Repository: "team/web", WebURL: "https://bitbucket.org"},
 	} {
 		got, err := ParseRemote(raw)
 		if err != nil || got != want {
@@ -181,7 +182,7 @@ func TestCreatePRPublishesOnlyTheNamedLocalBranch(t *testing.T) {
 	}
 }
 
-func TestGitLabCredentialsComeFromGlabsEnvironmentOrGitsHelper(t *testing.T) {
+func TestHostCredentialsComeFromTheHostsCLIEnvironmentOrGitsHelper(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "no-global-config"))
@@ -194,7 +195,11 @@ func TestGitLabCredentialsComeFromGlabsEnvironmentOrGitsHelper(t *testing.T) {
 	if out, err := exec.Command("git", "-C", repo, "config", "credential.helper", "store --file="+filepath.ToSlash(store)).CombinedOutput(); err != nil {
 		t.Fatalf("git config: %v\n%s", err, out)
 	}
-	env := map[string]string{"GITLAB_HOST": "https://gitlab.corp.example", "GITLAB_TOKEN": "glpat-env"}
+	env := map[string]string{
+		"GITLAB_HOST": "https://gitlab.corp.example", "GITLAB_TOKEN": "glpat-env",
+		"GITEA_INSTANCE_URL": "https://git.corp.example/", "GITEA_TOKEN": "gitea-env",
+		"BITBUCKET_TOKEN": "bitbucket-env", "AZURE_DEVOPS_EXT_PAT": "azure-env",
+	}
 	lookup := HostCredentials(func(key string) string { return env[key] })
 	selfHosted := Remote{Kind: KindGitLab, Host: "127.0.0.1:8929", WebURL: "http://127.0.0.1:8929"}
 	corp := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "https://gitlab.corp.example"}
@@ -212,6 +217,21 @@ func TestGitLabCredentialsComeFromGlabsEnvironmentOrGitsHelper(t *testing.T) {
 	plaintext := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "http://gitlab.corp.example"}
 	if cred, err := lookup(context.Background(), repo, plaintext); !errors.Is(err, ErrNoCredential) {
 		t.Fatalf("GITLAB_TOKEN for an https host was sent over plain http: %+v, %v", cred, err)
+	}
+
+	envOnly := map[Remote]string{
+		{Kind: KindForgejo, Host: "git.corp.example", WebURL: "https://git.corp.example"}:     "gitea-env",
+		{Kind: KindForgejo, Host: "codeberg.org", WebURL: "https://codeberg.org"}:             "",
+		{Kind: KindBitbucket, Host: "bitbucket.org", WebURL: "https://bitbucket.org"}:         "bitbucket-env",
+		{Kind: KindGitLab, Host: "git.corp.example", WebURL: "https://git.corp.example"}:      "",
+		{Kind: KindAzureDevOps, Host: "dev.azure.com", WebURL: "https://dev.azure.com"}:       "azure-env",
+		{Kind: KindAzureDevOps, Host: "tfs.corp.example", WebURL: "https://tfs.corp.example"}: "",
+	}
+	for remote, want := range envOnly {
+		cred, err := lookup(context.Background(), repo, remote)
+		if want == "" && !errors.Is(err, ErrNoCredential) || want != "" && (err != nil || cred.Secret != want) {
+			t.Fatalf("credentials for %s on %s = %+v, %v, want %q", remote.Kind, remote.Host, cred, err, want)
+		}
 	}
 }
 

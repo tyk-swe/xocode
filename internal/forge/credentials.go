@@ -32,18 +32,30 @@ func HostCredentials(getenv func(string) string) CredentialLookup {
 }
 
 func envToken(getenv func(string) string, remote Remote) string {
-	if remote.Kind != KindGitLab {
+	switch remote.Kind {
+	case KindGitLab:
+		return tokenForHost(remote, cmp.Or(getenv("GITLAB_HOST"), "gitlab.com"), getenv("GITLAB_TOKEN"))
+	case KindBitbucket:
+		return tokenForHost(remote, "bitbucket.org", getenv("BITBUCKET_TOKEN"))
+	case KindAzureDevOps:
+		return tokenForHost(remote, "dev.azure.com", getenv("AZURE_DEVOPS_EXT_PAT"))
+	case KindForgejo:
+		return tokenForHost(remote, cmp.Or(getenv("GITEA_CLI_HOST"), getenv("GITEA_INSTANCE_URL")), getenv("GITEA_TOKEN"))
+	default:
 		return ""
 	}
-	host := strings.TrimRight(cmp.Or(getenv("GITLAB_HOST"), "gitlab.com"), "/")
-	origin := host
-	if !strings.Contains(host, "://") {
-		origin = "https://" + host
+}
+
+func tokenForHost(remote Remote, host, token string) string {
+	trimmed := strings.TrimRight(host, "/")
+	origin := trimmed
+	if !strings.Contains(trimmed, "://") {
+		origin = "https://" + trimmed
 	}
-	if !strings.EqualFold(origin, remote.WebURL) {
+	if trimmed == "" || !strings.EqualFold(origin, remote.WebURL) {
 		return ""
 	}
-	return getenv("GITLAB_TOKEN")
+	return token
 }
 
 func gitCredential(ctx context.Context, dir string, remote Remote) (Credential, error) {
