@@ -785,6 +785,9 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
 		return w.handleProviderSubagentsStop(ctx, eff)
 	}
+	if _, requested := proj.StopRequest(run.ID); !requested {
+		return nil
+	}
 	handle, live := w.engine.sessions.GetByThread(eff.ThreadID)
 	if !live {
 		return provider.ErrSessionStopped
