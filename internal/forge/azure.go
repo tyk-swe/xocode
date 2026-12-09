@@ -319,25 +319,33 @@ func azureReview(reviewers []azureReviewer) (string, int) {
 	}
 }
 
-func (c *azureClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil {
-		return 0, errors.New("the checkout is not on a branch, pass the pull request's url or number")
-	}
+func (c *azureClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
 	prs, err := azurePaged[azurePR](ctx, c.api, c.repoPath()+"/pullrequests", azureAPIVersion, url.Values{
 		"searchCriteria.status": {"active"}, "searchCriteria.sourceRefName": {"refs/heads/" + branch},
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	own := slices.DeleteFunc(prs, func(pr azurePR) bool { return pr.ForkSource != nil })
-	if len(own) != 1 {
-		return 0, fmt.Errorf("found %d open pull requests from branch %s, pass the pull request's url or number", len(own), branch)
+	own := []int{}
+	for _, pr := range prs {
+		if pr.ForkSource == nil {
+			own = append(own, pr.PullRequestID)
+		}
 	}
-	return own[0].PullRequestID, nil
+	return own, nil
+}
+
+func (c *azureClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
+	if target.Number != 0 {
+		return target.Number, nil
+	}
+	return branchPRNumber(ctx, cwd, "pull request", c.openFromBranch)
+}
+
+func (c *azureClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	return readPRBatch(ctx, batch, c.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
+		return c.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
+	})
 }
 
 func (c *azureClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (azurePR, error) {

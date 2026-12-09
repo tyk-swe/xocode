@@ -187,6 +187,11 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 		t.Fatalf("conversation read as %+v", pr.Comments)
 	}
 
+	batch, err := client.ReadPRs(ctx, repo, PullRequestBatch{HeadBranches: []string{"search"}})
+	if err != nil || len(batch) != 1 || batch[0].Number != 7 {
+		t.Fatalf("ReadPRs of the branch this repository and a fork both use = %+v, %v", batch, err)
+	}
+
 	merged, err := client.ListPRs(ctx, repo, "merged", "", 10)
 	if err != nil || len(merged) != 1 || merged[0].Number != 5 || merged[0].HeadBranch != "old-search" {
 		t.Fatalf("merged pull requests listed as %+v, %v", merged, err)

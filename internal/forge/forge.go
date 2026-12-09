@@ -2,6 +2,8 @@ package forge
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -86,6 +88,42 @@ type PullRequestBatch struct {
 	PullRequestIdentity
 	Numbers      []int
 	HeadBranches []string
+}
+
+type openFromBranch func(ctx context.Context, branch string) ([]int, error)
+
+func branchPRNumber(ctx context.Context, cwd, noun string, open openFromBranch) (int, error) {
+	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		return 0, fmt.Errorf("the checkout is not on a branch, pass the %s's url or number", noun)
+	}
+	own, err := open(ctx, branch)
+	if err != nil {
+		return 0, err
+	}
+	if len(own) != 1 {
+		return 0, fmt.Errorf("found %d open %ss from branch %s, pass the %s's url or number", len(own), noun, branch, noun)
+	}
+	return own[0], nil
+}
+
+func readPRBatch(ctx context.Context, batch PullRequestBatch, open openFromBranch, read func(context.Context, int) (PullRequestReadResult, error)) ([]PullRequestReadResult, error) {
+	numbers := slices.Clone(batch.Numbers)
+	for _, branch := range batch.HeadBranches {
+		own, err := open(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		numbers = append(numbers, own...)
+	}
+	slices.Sort(numbers)
+	results := []PullRequestReadResult{}
+	for _, number := range slices.Compact(numbers) {
+		if pr, err := read(ctx, number); err == nil {
+			results = append(results, pr)
+		}
+	}
+	return results, nil
 }
 
 type CreatePRInput struct {

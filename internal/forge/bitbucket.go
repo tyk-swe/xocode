@@ -3,7 +3,6 @@ package forge
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -247,24 +246,32 @@ func (b *bitbucketClient) mergeability(ctx context.Context, pr bitbucketPR) stri
 	return bitbucketMergeability(checks.Values)
 }
 
+func (b *bitbucketClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
+	params := url.Values{"state": {"OPEN"}, "q": {"source.branch.name = " + bbqlString(branch)}, "pagelen": {bitbucketPageSize}}
+	prs, err := bitbucketPages[bitbucketPR](ctx, b.api, b.repoPath()+"/pullrequests?"+params.Encode(), 0)
+	if err != nil {
+		return nil, err
+	}
+	own := []int{}
+	for _, pr := range prs {
+		if strings.EqualFold(pr.Source.Repository.FullName, b.repo.Repository) {
+			own = append(own, pr.ID)
+		}
+	}
+	return own, nil
+}
+
 func (b *bitbucketClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
 	if target.Number != 0 {
 		return target.Number, nil
 	}
-	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil {
-		return 0, errors.New("the checkout is not on a branch, pass the pull request's url or number")
-	}
-	params := url.Values{"state": {"OPEN"}, "q": {"source.branch.name = " + bbqlString(branch)}, "pagelen": {bitbucketPageSize}}
-	prs, err := bitbucketPages[bitbucketPR](ctx, b.api, b.repoPath()+"/pullrequests?"+params.Encode(), 0)
-	if err != nil {
-		return 0, err
-	}
-	own := slices.DeleteFunc(prs, func(pr bitbucketPR) bool { return !strings.EqualFold(pr.Source.Repository.FullName, b.repo.Repository) })
-	if len(own) != 1 {
-		return 0, fmt.Errorf("found %d open pull requests from branch %s, pass the pull request's url or number", len(own), branch)
-	}
-	return own[0].ID, nil
+	return branchPRNumber(ctx, cwd, "pull request", b.openFromBranch)
+}
+
+func (b *bitbucketClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	return readPRBatch(ctx, batch, b.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
+		return b.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
+	})
 }
 
 func (b *bitbucketClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (bitbucketPR, error) {
@@ -291,7 +298,7 @@ func (b *bitbucketClient) ReadPR(ctx context.Context, cwd string, target PullReq
 	for _, s := range latestStatuses(statuses) {
 		checks = append(checks, bitbucketCheck(s))
 	}
-	passed, pending, failed := summarizeChecks(checks)
+	passed, pending, failed := checkTotals(checks)
 	res := PullRequestReadResult{
 		PullRequestIdentity: b.identity(pr),
 		Title:               pr.Title,

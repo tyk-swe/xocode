@@ -3,7 +3,6 @@ package forge
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -218,27 +217,30 @@ func forgejoMergeability(pr forgejoPR) string {
 	return "unknown"
 }
 
-func (f *forgejoClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil {
-		return 0, errors.New("the checkout is not on a branch, pass the pull request's url or number")
-	}
-	var own []int
+func (f *forgejoClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
+	own := []int{}
 	for pr, err := range forgejoList[forgejoPR](ctx, f.api, f.repoPath()+"/pulls?state=open") {
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if forgejoHeadBranch(pr) == branch && pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, f.repo.Repository) {
 			own = append(own, pr.Number)
 		}
 	}
-	if len(own) != 1 {
-		return 0, fmt.Errorf("found %d open pull requests from branch %s, pass the pull request's url or number", len(own), branch)
+	return own, nil
+}
+
+func (f *forgejoClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
+	if target.Number != 0 {
+		return target.Number, nil
 	}
-	return own[0], nil
+	return branchPRNumber(ctx, cwd, "pull request", f.openFromBranch)
+}
+
+func (f *forgejoClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	return readPRBatch(ctx, batch, f.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
+		return f.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
+	})
 }
 
 func (f *forgejoClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (forgejoPR, error) {
@@ -278,7 +280,7 @@ func (f *forgejoClient) check(s forgejoStatus) PullRequestCheck {
 	return PullRequestCheck{Name: s.Context, URL: link, Status: "completed", Conclusion: conclusion}
 }
 
-func summarizeChecks(checks []PullRequestCheck) (passed, pending int, failed []string) {
+func checkTotals(checks []PullRequestCheck) (passed, pending int, failed []string) {
 	failed = []string{}
 	for _, c := range checks {
 		switch {
@@ -337,7 +339,7 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 	for _, s := range statuses {
 		checks = append(checks, f.check(s))
 	}
-	passed, pending, failed := summarizeChecks(checks)
+	passed, pending, failed := checkTotals(checks)
 	res := PullRequestReadResult{
 		PullRequestIdentity: f.identity(pr),
 		Title:               pr.Title,
