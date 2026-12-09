@@ -26,6 +26,7 @@ const (
 	SecretsDirName     = "secrets"
 	RunDirName         = "run"
 	AttachmentsDirName = "attachments"
+	AgentsDirName      = "agents"
 	DBGateSuffix       = ".gate"
 	DBLockSuffix       = ".lock"
 
@@ -484,6 +485,7 @@ func (c Config) PrivatePaths() []string {
 		filepath.Join(c.HomeDir, SecretsDirName),
 		filepath.Join(c.HomeDir, RunDirName),
 		filepath.Join(c.HomeDir, AttachmentsDirName),
+		filepath.Join(c.HomeDir, AgentsDirName),
 		db, db + "-wal", db + "-shm", db + DBGateSuffix, db + DBLockSuffix,
 	}
 }

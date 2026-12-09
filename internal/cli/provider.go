@@ -40,7 +40,7 @@ type providerModelsEntry struct {
 func newProviderCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "provider",
-		Short: "Inspect configured providers, check installed CLIs, and add custom ACP agents",
+		Short: "Inspect configured providers, check installed CLIs, and add ACP agents",
 	}
 
 	cmd.AddCommand(
@@ -48,6 +48,8 @@ func newProviderCmd(st *rootState) *cobra.Command {
 		newProviderStatusCmd(st),
 		newProviderModelsCmd(st),
 		newProviderAddACPCmd(st),
+		newProviderRegistryCmd(st),
+		newProviderInstallCmd(st),
 		newProviderRemoveCmd(st),
 		newProviderSetEnabledCmd(st, true),
 		newProviderSetEnabledCmd(st, false),

@@ -15,7 +15,7 @@
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
-  - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml`)
+  - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml` or installed from the [ACP registry](https://agentclientprotocol.com/get-started/registry))
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
   - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
@@ -223,6 +223,8 @@ xocode provider models [provider-id] [--live=false]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
                                              [--env K=V ...] [--workdir <dir>]
+xocode provider registry
+xocode provider install <agent-id>
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>
@@ -233,7 +235,7 @@ xocode doctor [--fix]
 xocode version
 ```
 
-`provider models` runs live model discovery by default, and `--live=false` shows the fallback catalog without querying provider CLIs. `config set --help` lists the keys it accepts. `doctor` checks Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs, and `--fix` repairs stale metadata and runs `VACUUM`.
+`provider models` runs live model discovery by default, and `--live=false` shows the fallback catalog without querying provider CLIs. `provider registry` lists the agents in the [ACP registry](https://agentclientprotocol.com/get-started/registry) and whether each one installs here as a native build, through `npx`, or through `uvx`. `provider install <agent-id>` adds one as an ACP provider named after its registry ID. A native build is downloaded over HTTPS, checked against the SHA-256 the registry lists when it lists one, and unpacked into `agents/<agent-id>/<version>` in the xocode home, which checkpoints and rollbacks leave alone. An npm or PyPI agent runs through `npx` or `uvx`, which must be on `PATH` and downloads the pinned version the first time the agent starts. Running `provider install` again moves the provider to the version the registry lists now and keeps the display name, models, default model, workdir, and environment values you set. Most agents also need you to sign in with their own CLI before they can start a session. `config set --help` lists the keys it accepts. `doctor` checks Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs, and `--fix` repairs stale metadata and runs `VACUUM`.
 
 ## Interactive TUI Reference
 
@@ -469,6 +471,7 @@ internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/
 internal/handoff/           Fork & provider-switch strategy resolver and bounded portable context handoff
 internal/workflow/          YAML workflow loader, template interpolation, durable step runner & ask gates
 internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp, mock)
+internal/acpregistry/       ACP registry index, platform matching, and agent installs
 internal/mcpserver/         Loopback MCP server and stdio bridge that give agents the delegation tools
 internal/attachment/        Private copies of files and images attached to prompts
 internal/proc/              Process-group handling for the Git and shell commands xocode runs

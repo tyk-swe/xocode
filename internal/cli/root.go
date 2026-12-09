@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -39,6 +41,7 @@ type cliConfig struct {
 	stderr           io.Writer
 	tuiRunner        TUIRunner
 	interactiveCheck InteractiveCheck
+	acpRegistry      acpregistry.Client
 }
 
 func WithAppOptions(opts ...app.Option) Option {
@@ -63,6 +66,12 @@ func WithStreams(stdout, stderr io.Writer) Option {
 func WithTUIRunner(fn TUIRunner) Option {
 	return func(c *cliConfig) {
 		c.tuiRunner = fn
+	}
+}
+
+func WithACPRegistry(client acpregistry.Client) Option {
+	return func(c *cliConfig) {
+		c.acpRegistry = client
 	}
 }
 
@@ -271,9 +280,10 @@ func unknownCommandError(cmd *cobra.Command, arg string) error {
 
 func NewRootCommand(opts ...Option) *cobra.Command {
 	cfg := cliConfig{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
+		stdin:       os.Stdin,
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+		acpRegistry: acpregistry.Client{HTTP: http.DefaultClient, IndexURL: acpregistry.DefaultIndexURL},
 	}
 	for _, opt := range opts {
 		if opt != nil {

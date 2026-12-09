@@ -1996,6 +1996,17 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			if err := os.WriteFile(config.ConfigPath(cfg.HomeDir), []byte("[providers.mock.env]\nAPI_KEY = \"captured-api-key\"\n"), 0o600); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
+			installAgent := func(version string) string {
+				path := filepath.Join(cfg.HomeDir, config.AgentsDirName, "demo", version, "agent")
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("installed-agent-binary"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			installAgent("1.0.0")
 			project, _, err := a.EnsureProject(ctx, repoDir)
 			if err != nil {
 				t.Fatalf("EnsureProject: %v", err)
@@ -2038,6 +2049,9 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 					if strings.HasPrefix(filepath.Base(path), database) {
 						t.Fatalf("checkpoint %d copied xocode's database file %s into Git", cp.OrdinalWithinScope, path)
 					}
+					if filepath.Base(path) == "agent" {
+						t.Fatalf("checkpoint %d copied an agent installed in the home into Git: %s", cp.OrdinalWithinScope, path)
+					}
 				}
 			}
 
@@ -2045,6 +2059,7 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Put: %v", err)
 			}
+			laterAgent := installAgent("2.0.0")
 			if _, err := engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 				CheckpointID: baseline.ID,
@@ -2058,6 +2073,9 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			}
 			if value, ok, err := vault.Get(ctx, later); err != nil || !ok || value != "saved-after-the-snapshot" {
 				t.Fatalf("rollback removed a secret xocode saved: value=%q ok=%v err=%v", value, ok, err)
+			}
+			if _, err := os.Stat(laterAgent); err != nil {
+				t.Fatalf("rollback removed an agent installed in the home: %v", err)
 			}
 		})
 	}
