@@ -16,7 +16,7 @@
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
   - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml` or installed from the [ACP registry](https://agentclientprotocol.com/get-started/registry))
-  - **fx** and **Google Antigravity** (ACP agents whose permission modes xocode switches to match the thread)
+  - **fx**, **Google Antigravity** and **Pi** (ACP agents whose own permission modes xocode reports, and for fx and Antigravity switches to match the thread)
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
   - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
@@ -381,11 +381,11 @@ MY_AGENT_LOG = "warn"
 
 ### Coding agents over ACP
 
-Most coding agents speak ACP and run through the `acp` driver. Install one with `xocode provider install <agent-id>` or add it to `config.toml` yourself, then check it with `xocode provider status` and `xocode provider models <id>`. An agent that needs the client to sign it in takes `auth_method`, the ID of one of the sign-in methods it lists, which xocode sends right after the handshake. If the agent does not list that ID, the session fails with the IDs it does list. The generic `acp` driver offers only Supervised and leaves the agent in whatever permission mode it starts in, because ACP has no standard permission modes. The `fx` and `antigravity` drivers know their agent's modes, so they offer them and switch the agent's own mode to match the thread before its first turn, and the agent's mode setting is no longer shown as a model option. ACP has no conversation rollback, so for all of these agents a rollback can restore files but not the agent's conversation.
+Most coding agents speak ACP and run through the `acp` driver. Install one with `xocode provider install <agent-id>` or add it to `config.toml` yourself, then check it with `xocode provider status` and `xocode provider models <id>`, which says `source=live` when it reached the agent. An agent that needs the client to sign it in takes `auth_method`, the ID of one of the sign-in methods it lists, which xocode sends right after the handshake. If the agent does not list that ID, the session fails with the IDs it does list. The generic `acp` driver offers only Supervised and leaves the agent in whatever permission mode it starts in, because ACP has no standard permission modes. The `fx`, `antigravity` and `pi` drivers know their agent's modes and offer only those. `fx` and `antigravity` also put the agent in the mode that matches the thread before its first turn, and the agent's mode setting is then no longer shown as a model option. ACP has no conversation rollback, so xocode refuses to roll back threads on these agents, though it still captures their checkpoints and diffs.
 
 OpenCode installs with `xocode provider install opencode` and lists its models and its build and plan modes without signing in. Models from providers you set up in OpenCode need its own login.
 
-Pi runs through the pi-acp bridge. `xocode provider install pi-acp` starts it with `npx`, and the bridge starts the `pi` coding agent, which must be on `PATH` (`npm install -g @earendil-works/pi-coding-agent`). Pi has no approvals, so it runs tools without asking.
+Pi runs through the pi-acp bridge. `xocode provider install pi-acp` starts it with `npx` and saves it with the `pi` driver, and the bridge starts the `pi` coding agent, which must be on `PATH` (`npm install -g @earendil-works/pi-coding-agent`). Pi runs tools without asking for approval, so the `pi` driver offers only Full access.
 
 Muse Code installs with `xocode provider install muse-code`, which also sets `MUSE_EXPERIMENTAL_ACP = "on"`. Sign in with `muse login` first, or it refuses to start a session.
 
@@ -395,7 +395,7 @@ Cursor installs with `xocode provider install cursor`. Sign in with Cursor's `ag
 
 Google Antigravity installs with `xocode provider install antigravity-acp`, which saves it with the `antigravity` driver. Supervised runs its default mode, Auto-accept edits its `auto_edit` mode, and Full access its `yolo` mode. To use a Gemini API key, set `auth_method = "gemini-api-key"` and put `GEMINI_API_KEY` in the provider's `env`.
 
-fx is not in the ACP registry. Install it with the script at <https://fx.sh/setup.sh> and add it with the `fx` driver. Supervised runs its `ask` mode, Auto its `auto` mode, which checks actions with fx's automatic safety review and asks only about what that review refuses, and Full access its `full-access` mode.
+fx is not in the ACP registry. Install it with the script at <https://fx.sh/setup.sh> and add it with the `fx` driver. Supervised runs its `ask` mode, Auto its `auto` mode, which checks actions with fx's automatic safety review and asks only about what that review refuses, and Full access its `full-access` mode. xocode passes the mode with `--permission-mode` when it starts fx, so a thread's mode does not become the default fx saves for its own sessions.
 
 ```toml
 [providers.fx]
@@ -504,7 +504,7 @@ internal/store/             Pure-Go SQLite WAL storage (events, projections, rec
 internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/...), diffs, rollback, worktrees
 internal/handoff/           Fork & provider-switch strategy resolver and bounded portable context handoff
 internal/workflow/          YAML workflow loader, template interpolation, durable step runner & ask gates
-internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp with fx and antigravity, mock)
+internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp with fx, antigravity and pi, mock)
 internal/acpregistry/       ACP registry index, platform matching, and agent installs
 internal/mcpserver/         Loopback MCP server and stdio bridge that give agents the delegation tools
 internal/attachment/        Private copies of files and images attached to prompts

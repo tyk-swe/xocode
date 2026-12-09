@@ -895,7 +895,7 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %q\n", agent, agent)
+	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %[1]q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %[1]q\n\n[providers.pi]\ndriver = \"pi\"\ncommand = %[1]q\n", agent)
 	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -915,15 +915,17 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 		t.Fatalf("decode status: %v\n%s", err, out)
 	}
 	for _, want := range []struct {
-		id    domain.ProviderInstanceID
-		modes []domain.RuntimeMode
+		id        domain.ProviderInstanceID
+		modes     []domain.RuntimeMode
+		approvals bool
 	}{
-		{"fx", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}},
-		{"antigravity", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeFullAccess}},
+		{"fx", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}, true},
+		{"antigravity", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeFullAccess}, true},
+		{"pi", []domain.RuntimeMode{domain.RuntimeModeFullAccess}, false},
 	} {
 		i := slices.IndexFunc(probes, func(p provider.ProbeResult) bool { return p.InstanceID == want.id })
-		if i < 0 || !probes[i].Available || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) {
-			t.Fatalf("provider status should list %s with runtime modes %v, got:\n%s", want.id, want.modes, out)
+		if i < 0 || !probes[i].Available || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) || probes[i].Capabilities.Approvals.SupportsCommandApproval != want.approvals {
+			t.Fatalf("provider status should list %s with runtime modes %v and command approvals %v, got:\n%s", want.id, want.modes, want.approvals, out)
 		}
 	}
 }
@@ -1048,6 +1050,16 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 	}
 	if updated.DefaultModel != "demo-model" || updated.AuthMethod != "agent-login" || updated.Env["MY_TOKEN"] != "kept" || updated.Env["DEMO_CHANNEL"] != "mine" {
 		t.Fatalf("update dropped settings you made while it downloaded: %+v", updated)
+	}
+
+	dedicated := updated
+	dedicated.Driver = domain.DriverFx
+	updatedCfg.Providers["demo"] = dedicated
+	if err := config.Save(updatedCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := install("/v2.0.0.json", "install", "demo"); err == nil || !strings.Contains(err.Error(), "fx driver") {
+		t.Fatalf("installing over a provider that runs another agent's driver = %v, want it refused", err)
 	}
 
 	if _, err := install("/v2.0.0.json", "install", "unknown-agent"); err == nil || !strings.Contains(err.Error(), "unknown-agent") {

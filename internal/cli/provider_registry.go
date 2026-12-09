@@ -17,6 +17,7 @@ import (
 
 var registryDrivers = map[string]domain.ProviderDriverKind{
 	"antigravity-acp": domain.DriverAntigravity,
+	"pi-acp":          domain.DriverPi,
 }
 
 type registryAgentEntry struct {
@@ -91,10 +92,11 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}
 			id := domain.ProviderInstanceID(agent.ID)
 			existing := cfg.Providers[id]
-			if existing.Driver != "" && !existing.Driver.SpeaksACP() {
+			driver := cmp.Or(registryDrivers[agent.ID], domain.DriverACP)
+			if existing.Driver != "" && existing.Driver != domain.DriverACP && existing.Driver != driver {
 				return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
 			}
-			entry := registryProvider(existing, agent, launch)
+			entry := registryProvider(existing, agent, driver, launch)
 			cfg.Providers[id] = entry
 			if err := config.Save(cfg); err != nil {
 				return err
@@ -117,10 +119,10 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 	}
 }
 
-func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, launch acpregistry.Launch) config.ProviderInstanceConfig {
+func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
 	return config.ProviderInstanceConfig{
-		Driver:       cmp.Or(registryDrivers[agent.ID], domain.DriverACP),
+		Driver:       driver,
 		DisplayName:  cmp.Or(existing.DisplayName, agent.Name),
 		Enabled:      cmp.Or(existing.Enabled, &enabled),
 		Command:      launch.Command,

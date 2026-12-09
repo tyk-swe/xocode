@@ -109,7 +109,7 @@ type Config struct {
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
 	switch d {
-	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverMock:
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverPi, domain.DriverMock:
 		return true
 	default:
 		return false

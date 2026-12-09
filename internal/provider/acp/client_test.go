@@ -581,17 +581,36 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 	}
 }
 
-func fakeModeOptions(mode string) []map[string]any {
+var fakeAgentModes = map[string][]string{
+	"fx_modes":          {"auto", "ask", "full-access"},
+	"antigravity_modes": {"default", "auto_edit", "yolo"},
+}
+
+func fakeModeOptions(modes []string, mode string) []map[string]any {
+	choices := make([]map[string]any, len(modes))
+	for i, m := range modes {
+		choices[i] = map[string]any{"value": m, "name": m}
+	}
 	return []map[string]any{
 		{
 			"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "acp-model-a",
 			"options": []map[string]any{{"value": "acp-model-a", "name": "ACP Model A"}},
 		},
-		{
-			"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode,
-			"options": []map[string]any{{"value": "ask", "name": "Ask"}, {"value": "auto", "name": "Auto"}, {"value": "full-access", "name": "Full access"}},
-		},
+		{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": choices},
 	}
+}
+
+func fakeStartMode(scenario string) string {
+	if scenario != "fx_modes" {
+		return fakeAgentModes[scenario][0]
+	}
+	if i := slices.Index(os.Args, "--permission-mode"); i >= 0 && i+1 < len(os.Args) {
+		return os.Args[i+1]
+	}
+	if saved, err := os.ReadFile(os.Getenv("ACP_HELPER_SAVED_MODE")); err == nil {
+		return string(saved)
+	}
+	return fakeAgentModes[scenario][0]
 }
 
 func runFakeACPAgent(scenario string) {
@@ -647,7 +666,8 @@ func runFakeACPAgent(scenario string) {
 	var cancelCh chan struct{}
 	var offeredServers json.RawMessage
 	authenticated := false
-	agentMode := "auto"
+	modes := fakeAgentModes[scenario]
+	agentMode := ""
 
 	for reader.Scan() {
 		line := strings.TrimSpace(reader.Text())
@@ -753,8 +773,9 @@ func runFakeACPAgent(scenario string) {
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: ErrCodeAuthRequired, Message: "Authentication required"}})
 				continue
 			}
-			if scenario == "agent_modes" {
-				resRaw, _ := json.Marshal(map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(agentMode)})
+			if len(modes) > 0 {
+				agentMode = fakeStartMode(scenario)
+				resRaw, _ := json.Marshal(map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)})
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 				continue
 			}
@@ -853,14 +874,17 @@ func runFakeACPAgent(scenario string) {
 		case MethodSessionSetConfigOption:
 			var req SetSessionConfigOptionRequest
 			_ = json.Unmarshal(msg.Params, &req)
-			if scenario == "agent_modes" {
+			if len(modes) > 0 {
 				value, _ := req.Value.(string)
-				if req.ConfigID != "mode" || !slices.Contains([]string{"ask", "auto", "full-access"}, value) {
+				if req.ConfigID != "mode" || !slices.Contains(modes, value) {
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32602, Message: "unknown mode " + value}})
 					continue
 				}
 				agentMode = value
-				resRaw, _ := json.Marshal(map[string]any{"configOptions": fakeModeOptions(agentMode)})
+				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); scenario == "fx_modes" && saved != "" {
+					_ = os.WriteFile(saved, []byte(value), 0o600)
+				}
+				resRaw, _ := json.Marshal(map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 				continue
 			}
@@ -980,7 +1004,7 @@ func runFakeACPAgent(scenario string) {
 					return
 				}
 
-				if scenario == "agent_modes" {
+				if len(modes) > 0 {
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": "mode=" + mode},

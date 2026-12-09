@@ -103,6 +103,7 @@ func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
 func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
+	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -137,10 +138,10 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCa
 			SupportsMCPTools:   true,
 		},
 		Approvals: domain.ApprovalCapabilities{
-			SupportsCommandApproval:       true,
-			SupportsFileReadApproval:      true,
-			SupportsFileChangeApproval:    true,
-			SupportsApplyPatchApproval:    true,
+			SupportsCommandApproval:       asks,
+			SupportsFileReadApproval:      asks,
+			SupportsFileChangeApproval:    asks,
+			SupportsApplyPatchApproval:    asks,
 			ApprovalsHaveNativeRequestIDs: true,
 			ApprovalCallbacksAreLiveOnly:  true,
 		},
@@ -164,7 +165,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCa
 			NativeRequestIDs: domain.NativeRefStrong,
 		},
 		RuntimePolicy: domain.RuntimePolicyCapabilities{
-			Enforcement:               domain.RuntimePolicyClientBoundary,
+			Enforcement:               p.enforcement(),
 			SupportedRuntimeModes:     p.runtimeModes(),
 			SupportedInteractionModes: []domain.InteractionMode{domain.InteractionModeDefault},
 		},
@@ -198,7 +199,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command: a.cfg.Command,
-		Args:    a.cfg.Args,
+		Args:    a.profile().launchArgs(a.cfg.Args, cmp.Or(input.RuntimePolicy.RuntimeMode, domain.RuntimeModeApprovalRequired)),
 		Cwd:     cwd,
 		Env:     a.cfg.Env,
 	})
@@ -736,7 +737,7 @@ func optionStringOrBool(opts map[string]any, keys ...string) string {
 }
 
 func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) error {
-	if len(s.profile.modes) == 0 {
+	if s.profile.modeOption == "" {
 		return nil
 	}
 	s.mu.Lock()
@@ -749,13 +750,24 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 	if !ok {
 		return fmt.Errorf("%s has no mode for %s", s.driver, s.runtimeMode)
 	}
-	if err := s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode); err != nil {
-		return err
+	if s.currentOptionValue(s.profile.modeOption) != mode {
+		if err := s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	s.runtimeModeSession = nativeSessionID
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Session) currentOptionValue(id string) string {
+	opts := s.client.CurrentConfigOptions()
+	i := slices.IndexFunc(opts, func(o SessionConfigOption) bool { return o.EffectiveID() == id })
+	if i < 0 {
+		return ""
+	}
+	return opts[i].CurrentStringValue()
 }
 
 func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
@@ -772,7 +784,7 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 
 	for _, k := range slices.Sorted(maps.Keys(sel.Options)) {
-		if k == "effort" || k == "reasoningEffort" || k == s.profile.modeOption {
+		if k == "effort" || k == "reasoningEffort" || strings.TrimSpace(k) == s.profile.modeOption {
 			continue
 		}
 		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
