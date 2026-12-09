@@ -17,6 +17,7 @@ type InvocationScope struct {
 	Driver             domain.ProviderDriverKind
 	IsSubagent         bool
 	ForgeAvailable     bool
+	IssueTracker       bool
 	ExposureMode       string
 }
 

@@ -16,10 +16,26 @@ type Project struct {
 	Scripts                []ProjectScript                     `json:"scripts,omitempty"`
 	MCPServerOverrides     map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
 	DisabledSkillsOverride map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
+	IssueTracker           *IssueTracker                       `json:"issueTracker,omitempty"`
 	CreatedAt              time.Time                           `json:"createdAt"`
 	UpdatedAt              time.Time                           `json:"updatedAt"`
 	ArchivedAt             *time.Time                          `json:"archivedAt,omitempty"`
 	DeletedAt              *time.Time                          `json:"deletedAt,omitempty"`
+}
+
+type IssueTrackerKind string
+
+const (
+	IssueTrackerLinear IssueTrackerKind = "linear"
+	IssueTrackerJira   IssueTrackerKind = "jira"
+)
+
+type IssueTracker struct {
+	Kind     IssueTrackerKind `json:"kind"`
+	Scope    string           `json:"scope"`
+	Site     string           `json:"site,omitempty"`
+	Email    string           `json:"email,omitempty"`
+	TokenRef SecretRef        `json:"tokenRef"`
 }
 
 type ThreadRelationship string

@@ -213,9 +213,5 @@ type Client interface {
 	MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error)
 	CILogs(ctx context.Context, cwd string, target PullRequestIdentity, check string, tailLines int) ([]CheckLogEntry, error)
 	CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error)
-	ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error)
-	ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error)
-	CreateIssue(ctx context.Context, cwd, title, body string, labels, assignees []string) (IssueItem, error)
-	CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error)
-	SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error)
+	IssueTracker
 }

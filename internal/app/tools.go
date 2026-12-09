@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -34,11 +36,14 @@ func (a *App) serveTools() error {
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return a.CachedProviderModels(ctx)
 		},
-		Workflows:    a.workflows,
-		Attachments:  &a.attachments,
-		Secrets:      a.secrets,
-		Scheduler:    a.scheduler,
-		Forge:        a.forgeClient,
+		Workflows:   a.workflows,
+		Attachments: &a.attachments,
+		Secrets:     a.secrets,
+		Scheduler:   a.scheduler,
+		Forge:       a.forgeClient,
+		Trackers: func(ctx context.Context, tracker domain.IssueTracker) (forge.IssueTracker, error) {
+			return a.openTracker(ctx, tracker)
+		},
 		PRGuides:     a.prGuides,
 		Config:       a.Config,
 		UpdateConfig: a.UpdateConfig,

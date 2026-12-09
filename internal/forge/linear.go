@@ -1,0 +1,369 @@
+package forge
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+const (
+	linearHost = "linear.app"
+	linearAPI  = "https://api.linear.app"
+
+	linearIssueFields  = `id identifier title url updatedAt state { name type } assignee { displayName } labels { nodes { name } }`
+	linearIssueSummary = linearIssueFields + ` team { key }`
+	linearIssueDetail  = linearIssueFields + ` description team { key states { nodes { id name type position } } }`
+)
+
+var (
+	linearClosedTypes = []string{"completed", "canceled", "duplicate"}
+	linearTypeOrder   = []string{"triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"}
+)
+
+type linearState struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Type     string  `json:"type"`
+	Position float64 `json:"position"`
+}
+
+type linearIssue struct {
+	ID          string      `json:"id"`
+	Identifier  string      `json:"identifier"`
+	Title       string      `json:"title"`
+	URL         string      `json:"url"`
+	Description string      `json:"description"`
+	UpdatedAt   string      `json:"updatedAt"`
+	State       linearState `json:"state"`
+	Team        struct {
+		Key    string `json:"key"`
+		States struct {
+			Nodes []linearState `json:"nodes"`
+		} `json:"states"`
+	} `json:"team"`
+	Assignee *struct {
+		DisplayName string `json:"displayName"`
+	} `json:"assignee"`
+	Labels struct {
+		Nodes []struct {
+			Name string `json:"name"`
+		} `json:"nodes"`
+	} `json:"labels"`
+}
+
+type linearNamed struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+	Email       string `json:"email"`
+}
+
+type linearTeam struct {
+	ID     string `json:"id"`
+	Labels struct {
+		Nodes []linearNamed `json:"nodes"`
+	} `json:"labels"`
+	Members struct {
+		Nodes []linearNamed `json:"nodes"`
+	} `json:"members"`
+}
+
+type linearClient struct {
+	api  restAPI
+	team string
+}
+
+func newLinearClient(httpClient *http.Client, endpoint, team, apiKey string) *linearClient {
+	return &linearClient{team: team, api: restAPI{
+		http: httpClient, base: endpoint, kind: KindLinear,
+		authorize: func(r *http.Request) { r.Header.Set("Authorization", apiKey) },
+	}}
+}
+
+func (c *linearClient) query(ctx context.Context, query string, variables map[string]any, out any) error {
+	var reply struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if _, err := c.api.do(ctx, http.MethodPost, "/graphql", map[string]any{"query": query, "variables": variables}, &reply); err != nil {
+		return err
+	}
+	if len(reply.Errors) > 0 {
+		return fmt.Errorf("Linear API refused the request: %s", reply.Errors[0].Message)
+	}
+	return json.Unmarshal(reply.Data, out)
+}
+
+func (c *linearClient) teamDetail(ctx context.Context) (linearTeam, []linearNamed, error) {
+	var data struct {
+		Teams struct {
+			Nodes []linearTeam `json:"nodes"`
+		} `json:"teams"`
+		IssueLabels struct {
+			Nodes []linearNamed `json:"nodes"`
+		} `json:"issueLabels"`
+	}
+	gql := `query XoTeam($key: String!) {
+	teams(filter: { key: { eq: $key } }) { nodes { id labels(first: 250) { nodes { id name } } members(first: 250) { nodes { id name displayName email } } } }
+	issueLabels(first: 250, filter: { team: { null: true } }) { nodes { id name } }
+}`
+	if err := c.query(ctx, gql, map[string]any{"key": c.team}, &data); err != nil {
+		return linearTeam{}, nil, err
+	}
+	if len(data.Teams.Nodes) == 0 {
+		return linearTeam{}, nil, fmt.Errorf("no Linear team has the key %s, or this API key cannot see it", c.team)
+	}
+	return data.Teams.Nodes[0], data.IssueLabels.Nodes, nil
+}
+
+func (c *linearClient) Verify(ctx context.Context) error {
+	_, _, err := c.teamDetail(ctx)
+	return err
+}
+
+func linearStateNames(states []linearState) []string {
+	ordered := slices.SortedStableFunc(slices.Values(states), func(a, b linearState) int {
+		return cmp.Or(cmp.Compare(slices.Index(linearTypeOrder, a.Type), slices.Index(linearTypeOrder, b.Type)), cmp.Compare(a.Position, b.Position))
+	})
+	names := make([]string, len(ordered))
+	for i, s := range ordered {
+		names[i] = s.Name
+	}
+	return names
+}
+
+func linearItem(issue linearIssue) IssueItem {
+	labels := make([]string, len(issue.Labels.Nodes))
+	for i, l := range issue.Labels.Nodes {
+		labels[i] = l.Name
+	}
+	var assignees []string
+	if issue.Assignee != nil {
+		assignees = []string{issue.Assignee.DisplayName}
+	}
+	return IssueItem{
+		Host: linearHost, Scope: issue.Team.Key, Key: issue.Identifier, URL: issue.URL,
+		Title: issue.Title, Body: issue.Description, State: issue.State.Name, States: linearStateNames(issue.Team.States.Nodes),
+		Labels: labels, Assignees: assignees, UpdatedAt: issue.UpdatedAt,
+	}
+}
+
+func linearStateFilter(state string) (map[string]any, error) {
+	switch state {
+	case "", "open":
+		return map[string]any{"state": map[string]any{"type": map[string]any{"nin": linearClosedTypes}}}, nil
+	case "closed":
+		return map[string]any{"state": map[string]any{"type": map[string]any{"in": linearClosedTypes}}}, nil
+	case "all":
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unsupported Linear issue state %q (expected open, closed, or all)", state)
+	}
+}
+
+func linearTextFilter(query string) map[string]any {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	return map[string]any{"or": []map[string]any{
+		{"title": map[string]any{"containsIgnoreCase": q}},
+		{"description": map[string]any{"containsIgnoreCase": q}},
+	}}
+}
+
+func (c *linearClient) ListIssues(ctx context.Context, _ string, state, query string, limit int) ([]IssueItem, error) {
+	byState, err := linearStateFilter(state)
+	if err != nil {
+		return nil, err
+	}
+	clauses := slices.DeleteFunc([]map[string]any{
+		{"team": map[string]any{"key": map[string]any{"eq": c.team}}}, byState, linearTextFilter(query),
+	}, func(clause map[string]any) bool { return clause == nil })
+	var data struct {
+		Issues struct {
+			Nodes []linearIssue `json:"nodes"`
+		} `json:"issues"`
+	}
+	gql := `query XoIssues($filter: IssueFilter!, $first: Int!) { issues(filter: $filter, first: $first, orderBy: updatedAt) { nodes { ` + linearIssueSummary + ` } } }`
+	if err := c.query(ctx, gql, map[string]any{"filter": map[string]any{"and": clauses}, "first": limit}, &data); err != nil {
+		return nil, err
+	}
+	items := make([]IssueItem, len(data.Issues.Nodes))
+	for i, issue := range data.Issues.Nodes {
+		items[i] = linearItem(issue)
+	}
+	return items, nil
+}
+
+func linearKey(keyOrURL string) (string, error) {
+	ref := strings.TrimSpace(keyOrURL)
+	if host, _, key, err := ParseTrackerIssueURL(ref); err == nil && host == linearHost {
+		return key, nil
+	}
+	if !trackerKeyPattern.MatchString(ref) {
+		return "", fmt.Errorf("%q is not a Linear issue key like ENG-123 or a linear.app issue URL", ref)
+	}
+	return strings.ToUpper(ref), nil
+}
+
+func (c *linearClient) readIssue(ctx context.Context, keyOrURL string) (linearIssue, error) {
+	key, err := linearKey(keyOrURL)
+	if err != nil {
+		return linearIssue{}, err
+	}
+	var data struct {
+		Issue *linearIssue `json:"issue"`
+	}
+	if err := c.query(ctx, `query XoIssue($id: String!) { issue(id: $id) { `+linearIssueDetail+` } }`, map[string]any{"id": key}, &data); err != nil {
+		return linearIssue{}, err
+	}
+	if data.Issue == nil {
+		return linearIssue{}, fmt.Errorf("Linear has no issue %s that this API key can see", key)
+	}
+	return *data.Issue, nil
+}
+
+func (c *linearClient) ReadIssue(ctx context.Context, _ string, keyOrURL string) (IssueItem, error) {
+	issue, err := c.readIssue(ctx, keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	return linearItem(issue), nil
+}
+
+func linearLabelIDs(known []linearNamed, names []string) ([]string, error) {
+	ids := make([]string, len(names))
+	for i, name := range names {
+		at := slices.IndexFunc(known, func(l linearNamed) bool { return strings.EqualFold(l.Name, strings.TrimSpace(name)) })
+		if at < 0 {
+			return nil, fmt.Errorf("Linear has no label named %q for this team", name)
+		}
+		ids[i] = known[at].ID
+	}
+	return ids, nil
+}
+
+func linearAssigneeID(members []linearNamed, assignees []string) (string, error) {
+	if len(assignees) == 0 {
+		return "", nil
+	}
+	who := strings.TrimSpace(assignees[0])
+	matches := slices.DeleteFunc(slices.Clone(members), func(m linearNamed) bool {
+		return m.ID != who && !strings.EqualFold(m.Email, who) && !strings.EqualFold(m.DisplayName, who) && !strings.EqualFold(m.Name, who)
+	})
+	if len(matches) != 1 {
+		return "", fmt.Errorf("%d members of the Linear team go by %q, pass their email", len(matches), who)
+	}
+	return matches[0].ID, nil
+}
+
+type linearIssueInput struct {
+	TeamID      string   `json:"teamId"`
+	Title       string   `json:"title"`
+	Description string   `json:"description,omitempty"`
+	LabelIDs    []string `json:"labelIds,omitempty"`
+	AssigneeID  string   `json:"assigneeId,omitempty"`
+}
+
+func (c *linearClient) CreateIssue(ctx context.Context, _ string, title, body string, labels, assignees []string) (IssueItem, error) {
+	if len(assignees) > 1 {
+		return IssueItem{}, fmt.Errorf("Linear issues have a single assignee: %w", ErrUnsupported)
+	}
+	team, workspaceLabels, err := c.teamDetail(ctx)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	labelIDs, err := linearLabelIDs(slices.Concat(team.Labels.Nodes, workspaceLabels), labels)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	assignee, err := linearAssigneeID(team.Members.Nodes, assignees)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	var data struct {
+		IssueCreate struct {
+			Issue *linearIssue `json:"issue"`
+		} `json:"issueCreate"`
+	}
+	gql := `mutation XoIssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ` + linearIssueDetail + ` } } }`
+	input := linearIssueInput{TeamID: team.ID, Title: title, Description: body, LabelIDs: labelIDs, AssigneeID: assignee}
+	if err := c.query(ctx, gql, map[string]any{"input": input}, &data); err != nil {
+		return IssueItem{}, err
+	}
+	if data.IssueCreate.Issue == nil {
+		return IssueItem{}, errors.New("Linear did not create the issue")
+	}
+	return linearItem(*data.IssueCreate.Issue), nil
+}
+
+func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body string, internal bool) (IssueItem, error) {
+	if internal {
+		return IssueItem{}, fmt.Errorf("Linear has no internal comments: %w", ErrUnsupported)
+	}
+	issue, err := c.readIssue(ctx, keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	var data struct {
+		CommentCreate struct {
+			Success bool `json:"success"`
+		} `json:"commentCreate"`
+	}
+	gql := `mutation XoCommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`
+	if err := c.query(ctx, gql, map[string]any{"input": map[string]string{"issueId": issue.ID, "body": body}}, &data); err != nil {
+		return IssueItem{}, err
+	}
+	if !data.CommentCreate.Success {
+		return IssueItem{}, fmt.Errorf("Linear did not add the comment to %s", issue.Identifier)
+	}
+	return linearItem(issue), nil
+}
+
+func linearPickState(states []linearState, want string) (linearState, bool) {
+	name := strings.TrimSpace(want)
+	if i := slices.IndexFunc(states, func(s linearState) bool { return strings.EqualFold(s.Name, name) }); i >= 0 {
+		return states[i], true
+	}
+	opened := []string{"unstarted", "backlog"}
+	types := map[string][]string{"open": opened, "reopen": opened, "closed": {"completed"}, "close": {"completed"}}[strings.ToLower(name)]
+	for _, t := range types {
+		ofType := slices.DeleteFunc(slices.Clone(states), func(s linearState) bool { return s.Type != t })
+		if len(ofType) > 0 {
+			return slices.MinFunc(ofType, func(a, b linearState) int { return cmp.Compare(a.Position, b.Position) }), true
+		}
+	}
+	return linearState{}, false
+}
+
+func (c *linearClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
+	issue, err := c.readIssue(ctx, keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	target, ok := linearPickState(issue.Team.States.Nodes, state)
+	if !ok {
+		return IssueItem{}, fmt.Errorf("%s has no %q state, use open, closed, or one of: %s", issue.Identifier, state, strings.Join(linearStateNames(issue.Team.States.Nodes), ", "))
+	}
+	var data struct {
+		IssueUpdate struct {
+			Issue *linearIssue `json:"issue"`
+		} `json:"issueUpdate"`
+	}
+	gql := `mutation XoIssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ` + linearIssueDetail + ` } } }`
+	if err := c.query(ctx, gql, map[string]any{"id": issue.ID, "input": map[string]string{"stateId": target.ID}}, &data); err != nil {
+		return IssueItem{}, err
+	}
+	if data.IssueUpdate.Issue == nil {
+		return IssueItem{}, fmt.Errorf("Linear did not move %s to %s", issue.Identifier, target.Name)
+	}
+	return linearItem(*data.IssueUpdate.Issue), nil
+}

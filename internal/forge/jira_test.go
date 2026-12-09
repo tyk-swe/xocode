@@ -1,0 +1,203 @@
+package forge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const jiraDescription = `{"type":"doc","version":1,"content":[
+	{"type":"paragraph","content":[{"type":"text","text":"Crashes on "},{"type":"text","text":"empty","marks":[{"type":"strong"}]},
+		{"type":"text","text":" input, see "},{"type":"text","text":"the log","marks":[{"type":"link","attrs":{"href":"https://ci.example/1"}}]},
+		{"type":"hardBreak"},{"type":"mention","attrs":{"id":"5b10","text":"@Ana Lima"}}]},
+	{"type":"orderedList","attrs":{"order":3},"content":[
+		{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"open"}]}]},
+		{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"filter","marks":[{"type":"code"},{"type":"link","attrs":{"href":"https://ci.example/2"}}]}]}]}]},
+	{"type":"codeBlock","attrs":{"language":"go"},"content":[{"type":"text","text":"panic(1)"}]},
+	{"type":"mediaSingle","content":[{"type":"media","attrs":{"id":"m1","type":"file"}}]}]}`
+
+func jiraIssueJSON(key, status, category string) map[string]any {
+	return map[string]any{
+		"id": "10007", "key": key,
+		"fields": map[string]any{
+			"summary": "Filter crashes", "labels": []string{"bug"}, "updated": "2026-12-01T10:00:00.000+0000",
+			"status":      map[string]any{"name": status, "statusCategory": map[string]any{"key": category}},
+			"assignee":    map[string]any{"accountId": "5b10", "displayName": "Ana Lima"},
+			"description": json.RawMessage(jiraDescription),
+		},
+		"transitions": []map[string]any{
+			{"id": "21", "name": "Stop progress", "to": map[string]any{"name": "To Do", "statusCategory": map[string]any{"key": "new"}}},
+			{"id": "31", "name": "Resolve", "to": map[string]any{"name": "Done", "statusCategory": map[string]any{"key": "done"}}},
+		},
+	}
+}
+
+func newFakeJira(t *testing.T) *trackerFake {
+	t.Helper()
+	f := &trackerFake{}
+	routes := map[string]any{
+		"GET /rest/api/3/project/WEB":                     map[string]any{"key": "WEB"},
+		"POST /rest/api/3/search/jql":                     map[string]any{"issues": []any{jiraIssueJSON("WEB-7", "In Progress", "indeterminate")}},
+		"GET /rest/api/3/issue/WEB-7":                     jiraIssueJSON("WEB-7", "In Progress", "indeterminate"),
+		"GET /rest/api/3/issue/WEB-8":                     jiraIssueJSON("WEB-8", "To Do", "new"),
+		"GET /rest/api/3/issue/createmeta/WEB/issuetypes": map[string]any{"issueTypes": []map[string]any{{"id": "10003", "name": "Sub-task", "subtask": true}, {"id": "10002", "name": "Bug"}, {"id": "10001", "name": "Task"}}},
+		"GET /rest/api/3/user/assignable/search":          []map[string]any{{"accountId": "5b10", "displayName": "Ana Lima", "emailAddress": "ana@example.com"}, {"accountId": "5b11", "displayName": "Anabel Ruiz"}},
+		"POST /rest/api/3/issue":                          map[string]any{"id": "10008", "key": "WEB-8"},
+		"POST /rest/api/3/issue/WEB-7/comment":            map[string]any{"id": "100"},
+		"POST /rest/api/3/issue/WEB-7/transitions":        nil,
+	}
+	f.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		f.record(strings.TrimSpace(r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery + " " + string(body)))
+		if user, pass, ok := r.BasicAuth(); r.Host != "team.atlassian.net" || !ok || user != "me@example.com" || pass != "jira-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		reply, ok := routes[r.Method+" "+r.URL.EscapedPath()]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"errorMessages":["No project could be found with key 'OPS'."],"errors":{}}`)
+			return
+		}
+		if reply == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+func newJiraForTest(t *testing.T, f *trackerFake, site, project string) Tracker {
+	t.Helper()
+	tracker, err := JiraTracker(site, project, "me@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewTracker(f.client(), tracker, "jira-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func sameJSON(got, want string) bool {
+	var a, b any
+	return json.Unmarshal([]byte(got), &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
+}
+
+func jiraCall(calls []string, prefix string) (string, bool) {
+	i := slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, prefix+" ") })
+	if i < 0 {
+		return "", false
+	}
+	return strings.TrimPrefix(calls[i], prefix+" "), true
+}
+
+func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
+	t.Parallel()
+	jira := newFakeJira(t)
+	client := newJiraForTest(t, jira, "team", "web")
+	ctx := context.Background()
+
+	if err := client.Verify(ctx); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if err := newJiraForTest(t, jira, "https://team.atlassian.net/jira/your-work", "OPS").Verify(ctx); err == nil || !strings.Contains(err.Error(), "No project could be found with key 'OPS'.") {
+		t.Fatalf("Verify for a project the account cannot see returned %v", err)
+	}
+
+	listed, err := client.ListIssues(ctx, "", "closed", `crash "empty"`, 10)
+	if err != nil || len(listed) != 1 || listed[0].Key != "WEB-7" || listed[0].Host != "team.atlassian.net" || listed[0].Scope != "WEB" ||
+		listed[0].URL != "https://team.atlassian.net/browse/WEB-7" || !slices.Equal(listed[0].Assignees, []string{"Ana Lima"}) {
+		t.Fatalf("ListIssues = %+v, %v", listed, err)
+	}
+
+	read, err := client.ReadIssue(ctx, "", "https://team.atlassian.net/browse/WEB-7")
+	wantBody := "Crashes on **empty** input, see [the log](https://ci.example/1)\n@Ana Lima\n\n3. open\n4. [`filter`](https://ci.example/2)\n\n```go\npanic(1)\n```\n\n" + adfAttachment
+	if err != nil || read.Body != wantBody || read.State != "In Progress" || !slices.Equal(read.States, []string{"In Progress", "To Do", "Done"}) {
+		t.Fatalf("ReadIssue by URL = %+v, %v\nwant body %q", read, err, wantBody)
+	}
+
+	before := len(jira.recorded())
+	for _, ref := range []string{"https://other.atlassian.net/browse/WEB-7", "https://linear.app/team/issue/WEB-7/x", "7"} {
+		if _, err := client.ReadIssue(ctx, "", ref); err == nil {
+			t.Errorf("ReadIssue(%q) succeeded", ref)
+		}
+	}
+	if _, err := client.CreateIssue(ctx, "", "Two owners", "", nil, []string{"ana", "bo"}); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("an issue with two assignees returned %v, want ErrUnsupported", err)
+	}
+	if _, err := client.CommentIssue(ctx, "", "WEB-7", "Internal", true); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("an internal comment returned %v, want ErrUnsupported", err)
+	}
+	if extra := jira.recorded()[before:]; len(extra) != 0 {
+		t.Fatalf("refused requests reached Jira: %v", extra)
+	}
+
+	created, err := client.CreateIssue(ctx, "", "Crash on empty input", "Steps:\n\n- open **list**\n- clear `filter`\n\nSee [log](https://ci.example/2) for List<String>", []string{"bug"}, []string{"ana@example.com"})
+	if err != nil || created.Key != "WEB-8" || created.URL != "https://team.atlassian.net/browse/WEB-8" {
+		t.Fatalf("CreateIssue = %+v, %v", created, err)
+	}
+	if _, err := client.CommentIssue(ctx, "", "web-7", "Reproduced", false); err != nil {
+		t.Fatalf("CommentIssue: %v", err)
+	}
+	if _, err := client.SetIssueState(ctx, "", "WEB-7", "Blocked"); err == nil || !strings.Contains(err.Error(), "To Do, Done") {
+		t.Fatalf("an unreachable state returned %v", err)
+	}
+	if _, err := client.SetIssueState(ctx, "", "WEB-7", "closed"); err != nil {
+		t.Fatalf("SetIssueState closed: %v", err)
+	}
+
+	calls := jira.recorded()
+	for prefix, want := range map[string]string{
+		"POST /rest/api/3/search/jql?": `{"jql":"project = \"WEB\" AND statusCategory = Done AND text ~ \"crash \\\"empty\\\"\" ORDER BY updated DESC","maxResults":10,"fields":["summary","status","labels","assignee","updated"]}`,
+		"POST /rest/api/3/issue?": `{"fields":{"project":{"key":"WEB"},"issuetype":{"id":"10001"},"summary":"Crash on empty input","labels":["bug"],"assignee":{"accountId":"5b10"},
+			"description":{"type":"doc","version":1,"content":[
+				{"type":"paragraph","content":[{"type":"text","text":"Steps:"}]},
+				{"type":"bulletList","content":[
+					{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"open "},{"type":"text","text":"list","marks":[{"type":"strong"}]}]}]},
+					{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"clear "},{"type":"text","text":"filter","marks":[{"type":"code"}]}]}]}]},
+				{"type":"paragraph","content":[{"type":"text","text":"See "},{"type":"text","text":"log","marks":[{"type":"link","attrs":{"href":"https://ci.example/2"}}]},
+					{"type":"text","text":" for List"},{"type":"text","text":"<String>"}]}]}}}`,
+		"POST /rest/api/3/issue/WEB-7/comment?":     `{"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Reproduced"}]}]}}`,
+		"POST /rest/api/3/issue/WEB-7/transitions?": `{"transition":{"id":"31"}}`,
+	} {
+		if got, ok := jiraCall(calls, strings.TrimSuffix(prefix, " ")); !ok || !sameJSON(got, want) {
+			t.Errorf("Jira received %s %s, want %s", prefix, got, want)
+		}
+	}
+	if !slices.Contains(calls, "GET /rest/api/3/user/assignable/search?project=WEB&query=ana%40example.com") {
+		t.Errorf("the assignee was not looked up among the project's assignable people:\n%s", strings.Join(calls, "\n"))
+	}
+	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 1 {
+		t.Errorf("a refused state change was still sent:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestJiraTrackerOnlyTalksToAJiraCloudSiteOverHTTPS(t *testing.T) {
+	t.Parallel()
+	for _, site := range []string{"http://team.atlassian.net", "https://me:pw@team.atlassian.net", "https://intranet", "not a site", ""} {
+		if _, err := JiraTracker(site, "WEB", "me@example.com"); err == nil {
+			t.Errorf("JiraTracker accepted the site %q", site)
+		}
+	}
+	for site, want := range map[string]string{
+		"team":                                   "https://team.atlassian.net",
+		"Team.Atlassian.net":                     "https://team.atlassian.net",
+		"https://team.atlassian.net/jira/boards": "https://team.atlassian.net",
+		"https://jira.example.com":               "https://jira.example.com",
+	} {
+		if tracker, err := JiraTracker(site, "WEB", "me@example.com"); err != nil || tracker.Site != want {
+			t.Errorf("JiraTracker(%q) = %+v, %v, want site %s", site, tracker, err, want)
+		}
+	}
+}

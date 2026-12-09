@@ -95,6 +95,9 @@ func (s *Store) readOnePassword(ctx context.Context, raw string) (string, error)
 }
 
 func (s *Store) Delete(ref domain.SecretRef) error {
+	if isOnePasswordRef(string(ref)) {
+		return nil
+	}
 	return remove(s.secretsDir, ref)
 }
 
