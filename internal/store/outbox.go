@@ -29,16 +29,11 @@ const (
 	outboxLaneUnblockedSQL = `NOT EXISTS (
 		SELECT 1
 		FROM outbox_effects AS active
-		WHERE candidate.effect_type != ` + outboxTitleEffectSQL + `
-			AND active.thread_id = candidate.thread_id
-			AND active.effect_type != ` + outboxTitleEffectSQL + `
-			AND ` + outboxAheadSQL + `
-	) AND NOT EXISTS (
-		SELECT 1
-		FROM outbox_effects AS active
-		WHERE candidate.effect_type = ` + outboxTitleEffectSQL + `
-			AND active.effect_type = ` + outboxTitleEffectSQL + `
-			AND ` + outboxAheadSQL + `
+		WHERE ` + outboxAheadSQL + `
+			AND CASE WHEN candidate.effect_type = ` + outboxTitleEffectSQL + `
+				THEN active.effect_type = ` + outboxTitleEffectSQL + `
+				ELSE active.thread_id = candidate.thread_id AND active.effect_type != ` + outboxTitleEffectSQL + `
+			END
 	)`
 )
 
