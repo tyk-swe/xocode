@@ -256,10 +256,10 @@ func (u Usage) PromptCacheTTL() time.Duration {
 	switch {
 	case u.CacheCreation == nil:
 		return 0
-	case positiveInt64(u.CacheCreation.Ephemeral1hInputTokens) > 0:
-		return time.Hour
 	case positiveInt64(u.CacheCreation.Ephemeral5mInputTokens) > 0:
 		return 5 * time.Minute
+	case positiveInt64(u.CacheCreation.Ephemeral1hInputTokens) > 0:
+		return time.Hour
 	default:
 		return 0
 	}

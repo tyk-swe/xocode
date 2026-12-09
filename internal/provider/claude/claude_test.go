@@ -344,12 +344,15 @@ func TestHelperProcess(t *testing.T) {
 				writeLine(map[string]any{"type": "result", "subtype": "success", "session_id": "sess_cache", "total_cost_usd": 0.01, "usage": map[string]any{"input_tokens": 0, "output_tokens": 0}})
 				continue
 			}
-			for i, lifetime := range []string{"1h", "5m"} {
+			for i, creation := range []map[string]any{
+				{"ephemeral_1h_input_tokens": 500},
+				{"ephemeral_1h_input_tokens": 100, "ephemeral_5m_input_tokens": 400},
+			} {
 				writeLine(map[string]any{"type": "stream_event", "session_id": "sess_cache", "event": map[string]any{
 					"type": "message_start",
 					"message": map[string]any{"id": fmt.Sprintf("msg_cache_%d", i), "usage": map[string]any{
 						"input_tokens": 10, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 500,
-						"cache_creation": map[string]any{"ephemeral_" + lifetime + "_input_tokens": 500},
+						"cache_creation": creation,
 					}},
 				}})
 				writeLine(map[string]any{"type": "stream_event", "session_id": "sess_cache", "event": map[string]any{
@@ -1489,7 +1492,7 @@ func TestUsageReportsWhenThePromptCacheExpiresAndCompactionsAreShown(t *testing.
 		t.Fatalf("a request that wrote one-hour cache entries must expire an hour after it started: %+v", usages)
 	}
 	if last := usages[len(usages)-1]; !expiresWithin(last, sent.Add(5*time.Minute), done.Add(5*time.Minute)) {
-		t.Fatalf("the latest request wrote five-minute cache entries, so the cache expires five minutes after it: %+v", last)
+		t.Fatalf("the latest request also wrote five-minute cache entries, so part of the cache expires five minutes after it: %+v", last)
 	}
 
 	usages, items := runTurn(nextRun(first, domain.CompactCommand, false))
