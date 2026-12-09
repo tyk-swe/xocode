@@ -135,7 +135,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCa
 			EmitsToolStarted:   true,
 			EmitsToolCompleted: true,
 			EmitsToolOutput:    true,
-			SupportsMCPTools:   true,
+			SupportsMCPTools:   !p.noTools,
 		},
 		Approvals: domain.ApprovalCapabilities{
 			SupportsCommandApproval:       asks,
@@ -384,6 +384,13 @@ func (s *Session) emitSessionUpdated(threadID domain.ThreadID, runID *domain.Run
 	})
 }
 
+func (s *Session) offeredTools(tools *provider.ToolServer) *provider.ToolServer {
+	if s.profile.noTools {
+		return nil
+	}
+	return tools
+}
+
 func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeSessionID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
 	pt := provider.NewProviderThread(s.driver, s.instanceID, s.id, appThreadID, nativeSessionID, fork, s.buildThreadMetadata())
 	s.setProviderThread(pt, nativeSessionID)
@@ -395,9 +402,10 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		return domain.ProviderThread{}, err
 	}
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.cwd)
-	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
-	if input.Tools != nil {
-		cp := *input.Tools
+	tools := s.offeredTools(input.Tools)
+	resp, err := s.client.NewSession(ctx, cwd, mcpServers(tools))
+	if tools != nil {
+		cp := *tools
 		s.mu.Lock()
 		s.tools = &cp
 		s.mu.Unlock()
@@ -441,7 +449,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 			cwd = input.RuntimePolicy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(input.Tools)); err != nil {
+		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(s.offeredTools(input.Tools))); err != nil {
 			return domain.ProviderThread{}, classifyResumeError(s.driver, err)
 		}
 		s.syncDiscoveredCatalog()
@@ -660,7 +668,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		cwd = input.RuntimePolicy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(input.Tools))
+	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(s.offeredTools(input.Tools)))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
@@ -737,6 +745,13 @@ func optionStringOrBool(opts map[string]any, keys ...string) string {
 }
 
 func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) error {
+	if len(s.profile.modes) == 0 {
+		return nil
+	}
+	mode, ok := s.profile.agentModeFor(s.runtimeMode)
+	if !ok {
+		return fmt.Errorf("%s has no %s mode", s.driver, s.runtimeMode)
+	}
 	if s.profile.modeOption == "" {
 		return nil
 	}
@@ -746,11 +761,11 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 	if applied {
 		return nil
 	}
-	mode, ok := s.profile.agentModeFor(s.runtimeMode)
-	if !ok {
-		return fmt.Errorf("%s has no mode for %s", s.driver, s.runtimeMode)
+	current := s.currentOptionValue(s.profile.modeOption)
+	if current != mode && s.profile.modeFlag != "" {
+		return fmt.Errorf("%s started in %q mode instead of %q", s.driver, current, mode)
 	}
-	if s.currentOptionValue(s.profile.modeOption) != mode {
+	if current != mode {
 		if err := s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode); err != nil {
 			return err
 		}

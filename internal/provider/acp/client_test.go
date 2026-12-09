@@ -583,6 +583,7 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 
 var fakeAgentModes = map[string][]string{
 	"fx_modes":          {"auto", "ask", "full-access"},
+	"fx_modes_no_flag":  {"auto", "ask", "full-access"},
 	"antigravity_modes": {"default", "auto_edit", "yolo"},
 }
 
@@ -601,10 +602,10 @@ func fakeModeOptions(modes []string, mode string) []map[string]any {
 }
 
 func fakeStartMode(scenario string) string {
-	if scenario != "fx_modes" {
+	if !strings.HasPrefix(scenario, "fx_modes") {
 		return fakeAgentModes[scenario][0]
 	}
-	if i := slices.Index(os.Args, "--permission-mode"); i >= 0 && i+1 < len(os.Args) {
+	if i := slices.Index(os.Args, "--permission-mode"); scenario == "fx_modes" && i >= 0 && i+1 < len(os.Args) {
 		return os.Args[i+1]
 	}
 	if saved, err := os.ReadFile(os.Getenv("ACP_HELPER_SAVED_MODE")); err == nil {
@@ -881,7 +882,7 @@ func runFakeACPAgent(scenario string) {
 					continue
 				}
 				agentMode = value
-				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); scenario == "fx_modes" && saved != "" {
+				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); strings.HasPrefix(scenario, "fx_modes") && saved != "" {
 					_ = os.WriteFile(saved, []byte(value), 0o600)
 				}
 				resRaw, _ := json.Marshal(map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})

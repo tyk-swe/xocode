@@ -15,6 +15,7 @@ type profile struct {
 	modeOption string
 	modeFlag   string
 	modes      []agentMode
+	noTools    bool
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
@@ -28,7 +29,7 @@ var profiles = map[domain.ProviderDriverKind]profile{
 		{domain.RuntimeModeAutoAcceptEdits, "auto_edit"},
 		{domain.RuntimeModeFullAccess, "yolo"},
 	}},
-	domain.DriverPi: {modes: []agentMode{
+	domain.DriverPi: {noTools: true, modes: []agentMode{
 		{domain.RuntimeModeFullAccess, ""},
 	}},
 }

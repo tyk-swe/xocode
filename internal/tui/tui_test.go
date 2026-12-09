@@ -89,6 +89,7 @@ type fakeBackend struct {
 	failInteractionMode error
 	failSend            error
 	failCreate          error
+	failSwitch          error
 	mutationOrder       []string
 	afterSnapshot       func()
 
@@ -863,6 +864,9 @@ func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mutationOrder = append(f.mutationOrder, "switch:"+string(selection.InstanceID))
+	if f.failSwitch != nil {
+		return f.failSwitch
+	}
 	if f.enforceSwitchMode {
 		if p, ok := f.threads[threadID]; ok {
 			for _, prov := range f.providers {
@@ -3515,6 +3519,33 @@ func TestCtrlNPreservesSelectedProjectInMultiProjectWorkspace(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ProjectID != "prj_2" {
 		t.Fatalf("expected draft submission to target prj_2, got %+v", fb.createdInputs)
+	}
+}
+
+func TestFailedSwitchToAFullAccessOnlyProviderKeepsTheThreadsPermissions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.enforceSwitchMode = true
+	fb.failSwitch = errors.New("provider acp-local does not support interaction mode plan")
+	for i := range fb.providers {
+		if fb.providers[i].InstanceID == "acp-local" {
+			fb.providers[i].Capabilities.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeFullAccess}
+		}
+	}
+	fb.threads["thr_1"].Thread.ProviderInstanceID = "claude"
+	fb.threads["thr_1"].Thread.RuntimeMode = domain.RuntimeModeApprovalRequired
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "acp-default")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	fb.mu.Lock()
+	thread := fb.threads["thr_1"].Thread
+	fb.mu.Unlock()
+	if thread.ProviderInstanceID != "claude" || thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
+		t.Fatalf("after a failed switch the thread is on %s in %s, want claude in approval-required (toast %q)", thread.ProviderInstanceID, thread.RuntimeMode, m.toastText)
 	}
 }
 

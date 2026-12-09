@@ -293,7 +293,7 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	if mode == thread.RuntimeMode {
 		changed = ""
 	}
-	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, changed, change.notice)
+	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, changed, thread.RuntimeMode, change.notice)
 }
 
 func (m Model) openEffort() (Model, tea.Cmd) {

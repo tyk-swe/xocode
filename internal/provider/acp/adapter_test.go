@@ -1120,9 +1120,22 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 		}
 	}
 
-	var refused *provider.AdapterError
-	if _, err := run(newFakeAgentAdapter("antigravity_modes", domain.DriverFx, "", ""), domain.RuntimeModeFullAccess, ""); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
-		t.Fatalf("an agent that rejects the runtime mode should refuse the prompt, got %v", err)
+	for _, tc := range []struct {
+		name  string
+		agent *Adapter
+		mode  domain.RuntimeMode
+	}{
+		{"an agent that rejects the mode", newFakeAgentAdapter("fx_modes", domain.DriverAntigravity, "", ""), domain.RuntimeModeFullAccess},
+		{"an fx that ignores the launch mode", newFakeAgentAdapter("fx_modes_no_flag", domain.DriverFx, "", fxSavedMode), domain.RuntimeModeFullAccess},
+		{"a thread in a mode the agent lacks", newFakeAgentAdapter("fx_modes", domain.DriverPi, "", ""), domain.RuntimeModeApprovalRequired},
+	} {
+		var refused *provider.AdapterError
+		if _, err := run(tc.agent, tc.mode, ""); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+			t.Fatalf("%s should refuse the prompt, got %v", tc.name, err)
+		}
+	}
+	if saved, err := os.ReadFile(fxSavedMode); err == nil {
+		t.Fatalf("an fx that ignored the launch mode had its own default mode changed to %q", saved)
 	}
 }
 
@@ -1245,6 +1258,44 @@ func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
 				t.Fatalf("tool servers = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestPiGetsNoToolServersItCannotUse(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pi := newFakeAgentAdapter("echo_mcp", domain.DriverPi, "", "")
+	if pi.Capabilities().Tools.SupportsMCPTools {
+		t.Fatal("pi should not report MCP tools, pi-acp does not pass them to pi")
+	}
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := pi.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	tools := &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", Bridge: []string{"/opt/xocode", "mcp-bridge"}}
+	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	in := startInput(threadID, thread, "delegate this")
+	in.RuntimePolicy = policy
+	if err := sess.StartTurn(ctx, in); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	var echoed strings.Builder
+	for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		return ev.Type == provider.EventTurnTerminal
+	}) {
+		if ev.Type == provider.EventTextDelta {
+			echoed.WriteString(ev.Delta)
+		}
+	}
+	if got := echoed.String(); got != "null" && got != "[]" {
+		t.Fatalf("pi was offered tool servers %s", got)
 	}
 }
 
