@@ -5223,6 +5223,39 @@ func TestSetupInterruptedByTheUserCanBeRetried(t *testing.T) {
 	}
 }
 
+func TestDeletingAThreadWhoseWorktreeCreationFailedKeepsTheExistingWorktree(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	existing := filepath.Join(t.TempDir(), "mine")
+	if out, err := exec.Command("git", "-C", h.RepoDir, "worktree", "add", "-b", "mine", existing, "main").CombinedOutput(); err != nil {
+		t.Fatalf("add user worktree: %v: %s", err, out)
+	}
+	work := filepath.Join(existing, "unsaved.txt")
+	if err := os.WriteFile(work, []byte("work in progress"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	launched := h.CreateThread("Taken path", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.WorktreePath = existing
+		in.BaseBranch = "main"
+		in.InitialMessage = &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start working"}
+	})
+	tid := launched.Thread.ID
+	if failed := h.WaitForRun(tid, launched.Runs[0].ID); failed.Status != domain.RunStatusFailed {
+		t.Fatalf("creating a worktree over an existing one ended %s", failed.Status)
+	}
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadDelete),
+	}); err != nil {
+		t.Fatalf("delete thread: %v", err)
+	}
+	waitForSettledEffects(t, h, tid)
+	if _, err := os.Stat(work); err != nil {
+		t.Fatalf("deleting the thread removed a worktree it never created: %v", err)
+	}
+}
+
 func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))

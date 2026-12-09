@@ -95,7 +95,7 @@ func (e *Engine) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, t
 		return "", "", err
 	}
 	doneID := domain.CommandID("cmd_prepare_worktree_done_" + string(eff.ID))
-	planned := threadWorkspace{branch: thread.Branch, worktreePath: thread.WorktreePath, owned: true, repoDir: project.WorkspaceRoot}
+	planned := threadWorkspace{branch: thread.Branch, worktreePath: thread.WorktreePath, repoDir: project.WorkspaceRoot}
 	ws, createErr := planned.create(ctx, prep.BaseRef)
 	if ctx.Err() != nil {
 		return "", "", errors.Join(ctx.Err(), ws.discard(ctx))
@@ -109,7 +109,7 @@ func (e *Engine) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, t
 	created.Status, created.Output = domain.TurnItemStatusCompleted, fmt.Sprintf("Created %s on branch %s", ws.worktreePath, ws.branch)
 	_, err := e.amendThread(ctx, thread.ID, doneID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
-			return nil
+			return ErrThreadDeleted
 		}
 		branch, path := ws.branch, ws.worktreePath
 		if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{Branch: &branch, WorktreePath: &path, WorktreeOwned: true}, nil, nil); err != nil {

@@ -56,7 +56,6 @@ func plannedWorktree(project domain.Project, threadID domain.ThreadID, input Cre
 	return threadWorkspace{
 		branch:       cmp.Or(input.Branch, fmt.Sprintf("xocode/%s", threadID)),
 		worktreePath: cmp.Or(input.WorktreePath, filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID))),
-		owned:        true,
 		repoDir:      project.WorkspaceRoot,
 	}
 }
