@@ -219,7 +219,7 @@ func (c *jiraClient) issueTypeID(ctx context.Context) (string, error) {
 }
 
 func (c *jiraClient) assignable(ctx context.Context, by, who string) ([]jiraUser, error) {
-	params := url.Values{"project": {c.project}, by: {who}}
+	params := url.Values{"project": {c.project}, by: {who}, "maxResults": {"1000"}}
 	var users []jiraUser
 	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/user/assignable/search?"+params.Encode(), nil, &users); err != nil {
 		return nil, err
@@ -298,20 +298,20 @@ func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body 
 	if internal {
 		return IssueItem{}, fmt.Errorf("Jira internal notes are not supported in xocode yet: %w", ErrUnsupported)
 	}
-	key, err := c.projectKey(keyOrURL)
+	issue, err := c.projectIssue(ctx, keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}
 	var comment struct {
 		ID string `json:"id"`
 	}
-	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", map[string]any{"body": markdownToADF(body)}, &comment); err != nil {
+	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(issue.Key)+"/comment", map[string]any{"body": markdownToADF(body)}, &comment); err != nil {
 		return IssueItem{}, err
 	}
 	if comment.ID == "" {
-		return IssueItem{}, fmt.Errorf("%s did not confirm the comment on %s", c.site, key)
+		return IssueItem{}, fmt.Errorf("%s did not confirm the comment on %s", c.site, issue.Key)
 	}
-	return c.written(ctx, key), nil
+	return c.written(ctx, issue.Key), nil
 }
 
 func jiraFirst(transitions []jiraTransition, matches ...func(jiraTransition) bool) (jiraTransition, bool) {
@@ -329,21 +329,17 @@ func jiraToCategory(key string) func(jiraTransition) bool {
 
 func jiraPickTransition(issue jiraIssue, want string) (jiraTransition, bool) {
 	name := strings.TrimSpace(want)
-	if move, ok := jiraFirst(issue.Transitions,
+	byName := []func(jiraTransition) bool{
 		func(t jiraTransition) bool { return strings.EqualFold(t.To.Name, name) },
 		func(t jiraTransition) bool { return strings.EqualFold(t.Name, name) },
-	); ok {
-		return move, true
 	}
 	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
-	switch {
-	case !alias:
-		return jiraTransition{}, false
-	case wantOpen:
-		return jiraFirst(issue.Transitions, jiraToCategory("new"), jiraToCategory("indeterminate"))
-	default:
-		return jiraFirst(issue.Transitions, jiraToCategory("done"))
+	if !alias {
+		return jiraFirst(issue.Transitions, byName...)
 	}
+	categories := map[bool][]string{true: {"new", "indeterminate"}, false: {"done"}}[wantOpen]
+	reaching := slices.DeleteFunc(slices.Clone(issue.Transitions), func(t jiraTransition) bool { return !slices.Contains(categories, t.To.StatusCategory.Key) })
+	return jiraFirst(reaching, slices.Concat(byName, []func(jiraTransition) bool{jiraToCategory(categories[0]), func(jiraTransition) bool { return true }})...)
 }
 
 func jiraAlreadyIn(issue jiraIssue, want string) bool {
@@ -354,23 +350,19 @@ func jiraAlreadyIn(issue jiraIssue, want string) bool {
 	return strings.EqualFold(issue.Fields.Status.Name, name)
 }
 
-func (c *jiraClient) projectKey(keyOrURL string) (string, error) {
-	key, err := c.key(keyOrURL)
+func (c *jiraClient) projectIssue(ctx context.Context, keyOrURL string) (jiraIssue, error) {
+	issue, err := c.readIssue(ctx, keyOrURL)
 	if err != nil {
-		return "", err
+		return jiraIssue{}, err
 	}
-	if !strings.HasPrefix(key, c.project+"-") {
-		return "", fmt.Errorf("%s is not in Jira project %s, the only one this project changes issues in", key, c.project)
+	if !strings.HasPrefix(issue.Key, c.project+"-") {
+		return jiraIssue{}, fmt.Errorf("%s is now in another Jira project, and this project only changes issues in %s", issue.Key, c.project)
 	}
-	return key, nil
+	return issue, nil
 }
 
 func (c *jiraClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
-	key, err := c.projectKey(keyOrURL)
-	if err != nil {
-		return IssueItem{}, err
-	}
-	issue, err := c.readIssue(ctx, key)
+	issue, err := c.projectIssue(ctx, keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}

@@ -124,7 +124,11 @@ func adfBlock(n ast.Node, source []byte) []adfNode {
 	case *ast.ThematicBreak:
 		return []adfNode{{Type: "rule"}}
 	case *ast.HTMLBlock:
-		return []adfNode{{Type: "paragraph", Content: adfText(adfLines(n, source), nil)}}
+		html := adfLines(n, source)
+		if n.HasClosure() {
+			html = strings.TrimSuffix(html+"\n"+string(n.ClosureLine.Value(source)), "\n")
+		}
+		return []adfNode{{Type: "paragraph", Content: adfText(html, nil)}}
 	default:
 		return adfBlocks(n, source)
 	}
@@ -164,13 +168,14 @@ func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 	case *ast.Emphasis:
 		return adfInlines(n, source, withMark(marks, adfMark{Type: map[bool]string{true: "em", false: "strong"}[n.Level == 1]}))
 	case *ast.Link:
-		return adfInlines(n, source, withLink(marks, string(n.Destination)))
+		return adfInlines(n, source, withLink(marks, markdownUnescape(n.Destination)))
 	case *ast.Image:
-		linked := withLink(marks, string(n.Destination))
+		destination := markdownUnescape(n.Destination)
+		linked := withLink(marks, destination)
 		if alt := adfInlines(n, source, linked); len(alt) > 0 {
 			return alt
 		}
-		return adfText(string(n.Destination), linked)
+		return adfText(destination, linked)
 	case *ast.RawHTML:
 		var raw strings.Builder
 		for i := range n.Segments.Len() {
@@ -179,10 +184,18 @@ func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 		}
 		return adfText(raw.String(), marks)
 	case *ast.AutoLink:
-		return adfText(string(n.Label(source)), withLink(marks, string(n.URL(source))))
+		href := string(n.URL(source))
+		if n.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(strings.ToLower(href), "mailto:") {
+			return adfText(string(n.Label(source)), withLink(marks, "mailto:"+href))
+		}
+		return adfText(string(n.Label(source)), withLink(marks, href))
 	default:
 		return adfInlines(n, source, marks)
 	}
+}
+
+func markdownUnescape(raw []byte) string {
+	return string(util.ResolveEntityNames(util.ResolveNumericReferences(util.UnescapePunctuations(raw))))
 }
 
 func adfPlain(n *ast.Text, source []byte) string {
@@ -190,7 +203,7 @@ func adfPlain(n *ast.Text, source []byte) string {
 	if n.IsRaw() {
 		return string(raw)
 	}
-	return string(util.ResolveEntityNames(util.ResolveNumericReferences(util.UnescapePunctuations(raw))))
+	return markdownUnescape(raw)
 }
 
 func linkMarks(marks []adfMark) []adfMark {
@@ -273,6 +286,11 @@ func markdownBlock(n adfNode) string {
 		})
 	case "decisionList":
 		return markdownList(n, func(int) string { return "- " })
+	case "expand", "nestedExpand":
+		if title := adfAttr(n, "title"); title != "" {
+			return markdownBlocks(slices.Concat([]adfNode{{Type: "paragraph", Content: []adfNode{{Type: "text", Text: title, Marks: []adfMark{{Type: "strong"}}}}}}, n.Content))
+		}
+		return markdownBlocks(n.Content)
 	case "taskItem", "decisionItem":
 		return markdownInlines(n.Content)
 	case "blockCard", "embedCard":

@@ -1601,6 +1601,9 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	if j := linked["WEB-7"]; j.Host != "team.atlassian.net" || j.Scope != "WEB" {
 		t.Errorf("a Jira issue linked by URL was stored as %+v", j)
 	}
+	if text, _ := call(t, session, "unlink_issue", map[string]any{"key": "eng-3"}); !strings.Contains(text, `"wasLinked":true`) {
+		t.Errorf("unlinking by the key the issue was linked with returned %s", text)
+	}
 
 	want := []string{"ListIssues open", "ReadIssue ENG-2", "CreateIssue Crash on empty input", "CommentIssue ENG-2", "SetIssueState ENG-2 closed", "ReadIssue eng-3"}
 	if got := tracker.recorded(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
@@ -1639,6 +1642,14 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	}
 	if all := openedTrackers(); all[len(all)-1].Kind != domain.IssueTrackerJira || all[len(all)-1].Scope != "OPS" {
 		t.Errorf("a comment for a thread in the ops project went to %+v", all[len(all)-1])
+	}
+
+	docs, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "docs", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := call(t, session, "list_issues", map[string]any{"projectId": string(docs.ID)}); !failed || !strings.Contains(text, "no issue tracker") {
+		t.Errorf("list_issues for a project with no tracker or Git host returned %s", text)
 	}
 
 	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {

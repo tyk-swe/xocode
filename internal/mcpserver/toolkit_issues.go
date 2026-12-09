@@ -102,6 +102,9 @@ func (b *toolkitBuilder) issues(ctx context.Context, tid domain.ThreadID, projec
 	if err != nil {
 		return nil, "", err
 	}
+	if proj.IssueTracker == nil && b.backend.Forge == nil {
+		return nil, "", fail(ErrCodeCapabilityDenied, "this project has no issue tracker and no Git host xocode can reach")
+	}
 	if proj.IssueTracker == nil {
 		return b.backend.Forge, cwd, nil
 	}
@@ -243,9 +246,6 @@ func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, i
 	if err != nil {
 		return domain.ThreadLinkedIssue{}, err
 	}
-	if issues == nil {
-		return domain.ThreadLinkedIssue{Host: "github.com", Key: issue.Key}, nil
-	}
 	item, err := issues.ReadIssue(ctx, cwd, issue.Key)
 	if err != nil {
 		return domain.ThreadLinkedIssue{}, forgeFailure(err)
@@ -257,7 +257,7 @@ func (b *toolkitBuilder) storedIssue(ctx context.Context, tid domain.ThreadID, i
 	issue := issueFromURL(input)
 	issues, _ := b.backend.Engine.Store().ThreadLinks().ListIssues(ctx, tid)
 	matches := slices.DeleteFunc(issues, func(linked domain.ThreadLinkedIssue) bool {
-		return strings.TrimPrefix(linked.Key, "#") != strings.TrimPrefix(issue.Key, "#") ||
+		return !strings.EqualFold(strings.TrimPrefix(linked.Key, "#"), strings.TrimPrefix(issue.Key, "#")) ||
 			cmp.Or(issue.Scope, linked.Scope) != linked.Scope || cmp.Or(issue.Host, linked.Host) != linked.Host
 	})
 	switch len(matches) {

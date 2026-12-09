@@ -111,6 +111,8 @@ func newFakeLinear(t *testing.T) *trackerFake {
 			named["team"] = map[string]any{"key": "ENG", "states": map[string]any{"nodes": []map[string]any{
 				{"id": "s-open", "name": "Open", "type": "unstarted", "position": 0},
 				{"id": "s-progress", "name": "In Progress", "type": "started", "position": 3},
+				{"id": "s-closed", "name": "Closed", "type": "started", "position": 4},
+				{"id": "s-done", "name": "Done", "type": "completed", "position": 5},
 			}}}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issue": named}})
 			return
@@ -202,6 +204,9 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 			t.Fatalf("SetIssueState open on the started issue %s = %+v, %v", key, still, err)
 		}
 	}
+	if _, err := client.SetIssueState(ctx, "", "ENG-5", "closed"); err != nil {
+		t.Fatalf("SetIssueState closed with a started state named Closed: %v", err)
+	}
 	if read, err := client.ReadIssue(ctx, "", "OPS-3"); err != nil || read.Scope != "OPS" {
 		t.Fatalf("reading another team's issue = %+v, %v", read, err)
 	}
@@ -223,12 +228,13 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 		`XoIssueCreate {"input":{"assigneeId":"u-ana","description":"Steps","labelIds":["l-bug","l-security"],"teamId":"team-eng","title":"Crash on empty input"}}`,
 		`XoCommentCreate {"input":{"body":"Reproduced","issueId":"i-2"}}`,
 		`XoIssueUpdate {"id":"i-2","input":{"stateId":"s-done"}}`,
+		`XoIssueUpdate {"id":"i-5","input":{"stateId":"s-done"}}`,
 	} {
 		if !strings.Contains(calls, want) {
 			t.Errorf("Linear never received %s, got:\n%s", want, calls)
 		}
 	}
-	if strings.Count(calls, "XoIssueCreate") != 1 || strings.Count(calls, "XoIssueUpdate") != 1 || strings.Count(calls, "XoCommentCreate") != 1 {
+	if strings.Count(calls, "XoIssueCreate") != 1 || strings.Count(calls, "XoIssueUpdate") != 2 || strings.Count(calls, "XoCommentCreate") != 1 {
 		t.Errorf("a refused create or state change was still sent:\n%s", calls)
 	}
 }

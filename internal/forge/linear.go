@@ -351,17 +351,22 @@ func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, bod
 
 func linearPickState(states []linearState, current linearState, want string) (linearState, bool) {
 	name := strings.TrimSpace(want)
+	named := func(s linearState) bool { return strings.EqualFold(s.Name, name) }
 	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
-	if alias && wantOpen != slices.Contains(linearClosedTypes, current.Type) {
-		return current, true
-	}
-	if i := slices.IndexFunc(states, func(s linearState) bool { return strings.EqualFold(s.Name, name) }); i >= 0 {
-		return states[i], true
-	}
 	if !alias {
+		if i := slices.IndexFunc(states, named); i >= 0 {
+			return states[i], true
+		}
 		return linearState{}, false
 	}
+	if wantOpen != slices.Contains(linearClosedTypes, current.Type) {
+		return current, true
+	}
 	types := map[bool][]string{true: {"unstarted", "backlog"}, false: {"completed"}}[wantOpen]
+	candidates := slices.DeleteFunc(slices.Clone(states), func(s linearState) bool { return !slices.Contains(types, s.Type) })
+	if i := slices.IndexFunc(candidates, named); i >= 0 {
+		return candidates[i], true
+	}
 	for _, t := range types {
 		ofType := slices.DeleteFunc(slices.Clone(states), func(s linearState) bool { return s.Type != t })
 		if len(ofType) > 0 {

@@ -51,9 +51,12 @@ func newFakeJira(t *testing.T) *trackerFake {
 		{"id": "51", "name": "Open", "to": map[string]any{"name": "Open", "statusCategory": map[string]any{"key": "new"}}},
 		{"id": "52", "name": "Review", "to": map[string]any{"name": "Done", "statusCategory": map[string]any{"key": "done"}}},
 		{"id": "53", "name": "Request review", "to": map[string]any{"name": "Review", "statusCategory": map[string]any{"key": "indeterminate"}}},
+		{"id": "54", "name": "Close", "to": map[string]any{"name": "Pending review", "statusCategory": map[string]any{"key": "indeterminate"}}},
 	}
 	routes := map[string]any{
 		"GET /rest/api/3/issue/WEB-5":                     inProgress,
+		"GET /rest/api/3/issue/OPS-2":                     jiraIssueJSON("OPS-2", "To Do", "new"),
+		"GET /rest/api/3/issue/WEB-4":                     jiraIssueJSON("OPS-12", "To Do", "new"),
 		"POST /rest/api/3/issue/WEB-5/transitions":        nil,
 		"GET /rest/api/3/myself":                          map[string]any{"accountId": "5b12"},
 		"GET /rest/api/3/project/WEB":                     map[string]any{"key": "WEB"},
@@ -213,9 +216,14 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if _, err := client.SetIssueState(ctx, "", "WEB-5", "Review"); err != nil {
 		t.Fatalf("SetIssueState Review: %v", err)
 	}
+	if _, err := client.SetIssueState(ctx, "", "WEB-5", "close"); err != nil {
+		t.Fatalf("SetIssueState close: %v", err)
+	}
 	for _, refused := range []func() error{
 		func() error { _, err := client.CommentIssue(ctx, "", "OPS-2", "Mine now", false); return err },
 		func() error { _, err := client.SetIssueState(ctx, "", "OPS-2", "closed"); return err },
+		func() error { _, err := client.CommentIssue(ctx, "", "WEB-4", "Moved away", false); return err },
+		func() error { _, err := client.SetIssueState(ctx, "", "WEB-4", "closed"); return err },
 	} {
 		if err := refused(); err == nil || !strings.Contains(err.Error(), "WEB") {
 			t.Fatalf("a change to an issue outside the project returned %v", err)
@@ -249,13 +257,16 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 			t.Errorf("Jira received %s %s, want %s", prefix, got, want)
 		}
 	}
-	if !slices.Contains(calls, "GET /rest/api/3/user/assignable/search?project=WEB&query=ana%40example.com") {
+	if !slices.Contains(calls, "GET /rest/api/3/user/assignable/search?maxResults=1000&project=WEB&query=ana%40example.com") {
 		t.Errorf("the assignee was not looked up among the project's assignable people:\n%s", strings.Join(calls, "\n"))
 	}
 	if !slices.ContainsFunc(calls, func(c string) bool { return strings.Contains(c, `"assignee":{"accountId":"5b13"}`) }) {
 		t.Errorf("an assignee given by account ID was not looked up by it:\n%s", strings.Join(calls, "\n"))
 	}
-	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 3 {
+	if !slices.Contains(calls, `POST /rest/api/3/issue/WEB-5/transitions? {"transition":{"id":"52"}}`) {
+		t.Errorf("close did not take the transition into a done status:\n%s", strings.Join(calls, "\n"))
+	}
+	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 4 || strings.Count(strings.Join(calls, "\n"), "/comment") != 1 {
 		t.Errorf("a refused state change was still sent:\n%s", strings.Join(calls, "\n"))
 	}
 }
@@ -314,10 +325,18 @@ func TestJiraBodiesStayValidADFAndReadBackIntact(t *testing.T) {
 	if checklist != "- [x] Write tests\n- [ ] Ship\n\nhttps://ci.example/run/1" {
 		t.Fatalf("a checklist and a card read back as %q", checklist)
 	}
+	expanded := adfToMarkdown(json.RawMessage(`{"type":"doc","version":1,"content":[{"type":"expand","attrs":{"title":"Expected"},"content":[{"type":"paragraph","content":[{"type":"text","text":"No crash"}]}]}]}`))
+	if expanded != "**Expected**\n\nNo crash" {
+		t.Fatalf("an expand section read back as %q", expanded)
+	}
 
 	for markdown, want := range map[string]string{
 		`Use \*literal\* &amp; AT&amp;T`: `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Use *literal* & AT&T"}]}]}`,
 		"> ---":                          `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"> ---"}]}]}`,
+		"<!--\nexpected result -->":      `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"<!--\nexpected result -->"}]}]}`,
+		"[a](https://x.example/?x=1&amp;y=2) <me@example.com>": `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[
+			{"type":"text","text":"a","marks":[{"type":"link","attrs":{"href":"https://x.example/?x=1&y=2"}}]},{"type":"text","text":" "},
+			{"type":"text","text":"me@example.com","marks":[{"type":"link","attrs":{"href":"mailto:me@example.com"}}]}]}]}`,
 	} {
 		if got, err := json.Marshal(markdownToADF(markdown)); err != nil || !sameJSON(string(got), want) {
 			t.Errorf("markdownToADF(%q) wrote %s, want %s", markdown, got, want)
