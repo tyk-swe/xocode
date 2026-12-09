@@ -742,11 +742,11 @@ func (f *forgejoClient) MergePR(ctx context.Context, in MergePRInput) (PullReque
 }
 
 func (f *forgejoClient) CILogs(context.Context, string, PullRequestIdentity, string, int) ([]CheckLogEntry, error) {
-	return nil, unsupported(KindForgejo, "reading CI logs through its API, open the check's URL instead")
+	return nil, unsupported(KindForgejo, "reading CI logs in xocode yet, open the check's URL instead")
 }
 
 func (f *forgejoClient) CIRerun(context.Context, string, PullRequestIdentity, string) ([]RerunCheckEntry, error) {
-	return nil, unsupported(KindForgejo, "rerunning CI through its API, rerun it from the check's URL instead")
+	return nil, unsupported(KindForgejo, "rerunning CI in xocode yet, rerun it from the check's URL instead")
 }
 
 func (f *forgejoClient) issueItem(issue forgejoIssue) IssueItem {
