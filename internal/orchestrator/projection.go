@@ -14,6 +14,7 @@ var eventsWithoutActivity = []domain.EventType{
 	domain.EventThreadReadMarked,
 	domain.EventThreadOrderUpdated,
 	domain.EventThreadTitleGenerated,
+	domain.EventThreadBranchSynced,
 }
 
 type ThreadArchivedPayload struct {
@@ -36,6 +37,10 @@ type ThreadMetadataUpdatedPayload struct {
 
 type ThreadTitleGeneratedPayload struct {
 	Title string `json:"title"`
+}
+
+type ThreadBranchSyncedPayload struct {
+	Branch string `json:"branch"`
 }
 
 type ThreadPinnedUpdatedPayload struct {
@@ -262,6 +267,13 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		proj.Thread.Title = p.Title
 		proj.Thread.GenerateTitle = false
+
+	case domain.EventThreadBranchSynced:
+		p, err := decodePayload[ThreadBranchSyncedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.Branch = p.Branch
 
 	case domain.EventThreadPinnedUpdated:
 		p, err := decodePayload[ThreadPinnedUpdatedPayload](ev)

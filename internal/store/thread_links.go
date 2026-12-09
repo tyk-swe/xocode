@@ -62,6 +62,15 @@ func (s *ThreadLinkStore) DeletePullRequest(ctx context.Context, threadID domain
 	)
 }
 
+func (s *ThreadLinkStore) GetPullRequest(ctx context.Context, threadID domain.ThreadID, host, repository string, number int) (domain.ThreadLinkedPullRequest, bool, error) {
+	return queryOne(
+		ctx, s.exec, "thread link store get pr",
+		scanJSON[domain.ThreadLinkedPullRequest](nil),
+		"SELECT payload_json FROM thread_pull_requests WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?",
+		string(threadID), host, repository, number,
+	)
+}
+
 func (s *ThreadLinkStore) ListPullRequests(ctx context.Context, threadID domain.ThreadID) ([]domain.ThreadLinkedPullRequest, error) {
 	return queryRows(
 		ctx, s.exec, "thread link store list prs",
@@ -91,24 +100,16 @@ func scanThreadPullRequestLink(r rowScanner) (ThreadPullRequestLink, error) {
 	return ThreadPullRequestLink{ThreadID: domain.ThreadID(tid), PR: pr}, nil
 }
 
-func (s *ThreadLinkStore) ListWatchedPullRequests(ctx context.Context) ([]ThreadPullRequestLink, error) {
-	return queryRows(
-		ctx, s.exec, "thread link store list watched prs",
-		scanThreadPullRequestLink,
-		"SELECT thread_id, payload_json FROM thread_pull_requests WHERE watching = 1 AND state NOT IN ('merged', 'closed') ORDER BY updated_at ASC",
-	)
-}
-
 func (s *ThreadLinkStore) ClearWatchesForThread(ctx context.Context, threadID domain.ThreadID) error {
 	prs, err := s.ListPullRequests(ctx, threadID)
 	if err != nil {
 		return err
 	}
 	for _, pr := range prs {
-		if !pr.Watching {
+		if !pr.Watching && pr.WatchUntil == "" {
 			continue
 		}
-		pr.Watching = false
+		pr.Watching, pr.WatchUntil = false, ""
 		if err := s.UpsertPullRequest(ctx, threadID, pr); err != nil {
 			return err
 		}

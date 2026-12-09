@@ -82,6 +82,13 @@ type PullRequestSummary struct {
 	UpdatedAt      string                         `json:"updatedAt"`
 }
 
+type PullRequestBatch struct {
+	Host         string
+	Repository   string
+	Numbers      []int
+	HeadBranches []string
+}
+
 type CreatePRInput struct {
 	Cwd    string
 	Head   string
@@ -160,6 +167,7 @@ type IssueItem struct {
 type Client interface {
 	Available(ctx context.Context, cwd string) bool
 	ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error)
+	ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error)
 	ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error)
 	CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error)
 	UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error)

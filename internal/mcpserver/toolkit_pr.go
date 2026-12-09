@@ -389,7 +389,7 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	for _, pr := range prs {
 		if pr.Host == id.Host && pr.Repository == id.Repository && pr.Number == id.Number {
 			wasWatching = pr.Watching
-			pr.Watching = false
+			pr.Watching, pr.WatchUntil = false, ""
 			_ = b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, pr)
 			break
 		}

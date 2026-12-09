@@ -385,6 +385,15 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	return "", err
 }
 
+func RefContains(ctx context.Context, dir, ref, commit string) bool {
+	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
+	if err != nil {
+		return false
+	}
+	_, err = runGitArgs(ctx, canonical, "ref-contains", 0, "--no-optional-locks", "merge-base", "--is-ancestor", "--end-of-options", commit, ref)
+	return err == nil
+}
+
 func HeadCommit(ctx context.Context, dir string) (string, error) {
 	commit, ok, err := resolveHeadCommit(ctx, dir, defaultCommandTimeout)
 	if err != nil {
