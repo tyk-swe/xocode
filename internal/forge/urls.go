@@ -91,6 +91,13 @@ func markerIndex(parts, marker []string) int {
 	return -1
 }
 
+func issueKind(host, rawURL string) Kind {
+	if strings.Contains(rawURL, "/_workitems/edit/") {
+		return KindAzureDevOps
+	}
+	return knownKind(host)
+}
+
 func ParseIssueURL(rawURL string) (host, scope, key string, err error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {

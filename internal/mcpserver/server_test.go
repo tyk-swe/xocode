@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1415,6 +1416,10 @@ func (gitLabForge) ReadIssue(_ context.Context, _ string, key string) (forge.Iss
 	return forge.IssueItem{Host: gitLabMR.Host, Scope: gitLabMR.Repository, Key: iid, URL: "https://gitlab.example/team/web/-/issues/" + iid}, nil
 }
 
+func (gitLabForge) CreatePR(context.Context, forge.CreatePRInput) (forge.PullRequestIdentity, bool, error) {
+	return gitLabMR, true, errors.New("could not label it: team/web has no label named speed")
+}
+
 func (gitLabForge) MergePR(context.Context, forge.MergePRInput) (forge.PullRequestIdentity, *domain.PullRequestState, error) {
 	return forge.PullRequestIdentity{}, nil, fmt.Errorf("GitLab does not support choosing a rebase merge: %w", forge.ErrUnsupported)
 }
@@ -1476,6 +1481,15 @@ func TestPullRequestAndIssueToolsFollowTheThreadsHost(t *testing.T) {
 	text, failed = call(t, session, "pull_request_merge", map[string]any{"url": gitLabMR.URL, "expectedHeadSha": strings.Repeat("a", 40), "method": "rebase"})
 	if !failed || json.Unmarshal([]byte(text), &refusal) != nil || refusal.Code != mcpserver.ErrCodeCapabilityDenied {
 		t.Fatalf("an operation the host cannot do returned failed=%v %s", failed, text)
+	}
+
+	text, failed = call(t, session, "pull_request_create", map[string]any{"title": "Add filter", "body": "Adds a filter", "labels": []string{"speed"}})
+	if !failed || !strings.Contains(text, gitLabMR.URL) {
+		t.Fatalf("a merge request created before its labels failed was not reported: failed=%v %s", failed, text)
+	}
+	text, _ = call(t, session, "list_thread_pull_requests", map[string]any{})
+	if !strings.Contains(text, gitLabMR.URL) {
+		t.Fatalf("a merge request created before its labels failed was not linked: %s", text)
 	}
 }
 

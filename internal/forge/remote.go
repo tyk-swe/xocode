@@ -47,7 +47,7 @@ func knownKind(host string) Kind {
 		return KindGitHub
 	case h == "gitlab.com":
 		return KindGitLab
-	case h == "bitbucket.org":
+	case h == bitbucketHost || h == "ssh.bitbucket.org":
 		return KindBitbucket
 	case h == "dev.azure.com" || h == "ssh.dev.azure.com" || strings.HasSuffix(h, ".visualstudio.com"):
 		return KindAzureDevOps
@@ -76,6 +76,9 @@ func ParseRemote(raw string) (Remote, error) {
 	}
 	if strings.Count(path, "/") < 1 {
 		return Remote{}, fmt.Errorf("remote %q has no owner/repository path", raw)
+	}
+	if strings.EqualFold(host, "ssh.bitbucket.org") {
+		return Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: path, WebURL: "https://" + bitbucketHost}, nil
 	}
 	return Remote{Kind: knownKind(host), Host: host, Repository: path, WebURL: scheme + "://" + host}, nil
 }

@@ -148,29 +148,44 @@ func (r *Router) issueRemote(ctx context.Context, cwd, keyOrURL string) (Remote,
 	if err != nil {
 		return Remote{}, err
 	}
-	return r.detect(ctx, Remote{Kind: knownKind(host), Host: host, Repository: scope, WebURL: origin}), nil
+	return r.detect(ctx, Remote{Kind: issueKind(host, keyOrURL), Host: host, Repository: scope, WebURL: origin}), nil
 }
 
 func (r *Router) client(ctx context.Context, cwd string, remote Remote) (Client, error) {
-	switch remote.Kind {
-	case KindGitHub:
+	if remote.Kind == KindGitHub {
 		return r.github, nil
-	case KindGitLab:
-		cred, err := r.credentials(ctx, cwd, remote)
-		if err != nil {
-			return nil, credentialHelp(remote, err)
-		}
-		return newGitLabClient(r.http, remote, cred), nil
-	default:
-		return nil, unsupported(remote.Kind, "pull requests or issues in xocode yet")
 	}
+	if remote.Kind == KindBitbucket && !strings.EqualFold(remote.Host, bitbucketHost) {
+		return nil, unsupported(remote.Kind, "Bitbucket Data Center in xocode yet, only Bitbucket Cloud")
+	}
+	cred, err := r.credentials(ctx, cwd, remote)
+	if err != nil {
+		return nil, credentialHelp(remote, err)
+	}
+	switch remote.Kind {
+	case KindBitbucket:
+		return newBitbucketClient(r.http, remote, cred), nil
+	case KindForgejo:
+		return newForgejoClient(r.http, remote, cred), nil
+	case KindAzureDevOps:
+		return newAzureClient(r.http, remote, cred), nil
+	default:
+		return newGitLabClient(r.http, remote, cred), nil
+	}
+}
+
+var envCredentialHelp = map[Kind]string{
+	KindGitLab:      "Set GITLAB_HOST and GITLAB_TOKEN as for glab",
+	KindBitbucket:   "Set BITBUCKET_TOKEN to an API token or access token",
+	KindForgejo:     "Set GITEA_INSTANCE_URL and GITEA_TOKEN as for gt",
+	KindAzureDevOps: "Set AZURE_DEVOPS_EXT_PAT as for az devops",
 }
 
 func credentialHelp(remote Remote, err error) error {
 	if !errors.Is(err, ErrNoCredential) {
 		return err
 	}
-	return fmt.Errorf("no %s credentials for %s. Set GITLAB_HOST and GITLAB_TOKEN as for glab, or let git's credential helper keep a personal access token for this host by pushing over HTTPS once", remote.Kind.Name(), remote.Host)
+	return fmt.Errorf("no %s credentials for %s. %s, or let git's credential helper keep a token for this host by pushing over HTTPS once", remote.Kind.Name(), remote.Host, envCredentialHelp[remote.Kind])
 }
 
 func (r *Router) forPR(ctx context.Context, cwd string, target PullRequestIdentity) (Client, PullRequestIdentity, error) {
@@ -206,7 +221,7 @@ func (r *Router) Available(ctx context.Context, cwd string) bool {
 	if err != nil || remote.Kind == KindGitHub {
 		return r.github.Available(ctx, "")
 	}
-	return remote.Kind == KindGitLab
+	return true
 }
 
 func (r *Router) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {

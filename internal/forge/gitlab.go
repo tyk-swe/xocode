@@ -3,7 +3,6 @@ package forge
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -216,23 +215,25 @@ func jobPath(job gitLabJob, action string) string {
 	return fmt.Sprintf("/projects/%d/jobs/%d/%s", job.Pipeline.ProjectID, job.ID, action)
 }
 
+func (g *gitLabClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
+	var mrs []gitLabMR
+	if _, err := g.api.do(ctx, http.MethodGet, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs); err != nil {
+		return nil, err
+	}
+	own := []int{}
+	for _, mr := range mrs {
+		if mr.SourceProjectID == mr.ProjectID {
+			own = append(own, mr.IID)
+		}
+	}
+	return own, nil
+}
+
 func (g *gitLabClient) mrNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
 	if target.Number != 0 {
 		return target.Number, nil
 	}
-	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil {
-		return 0, errors.New("the checkout is not on a branch, pass the merge request's url or number")
-	}
-	var mrs []gitLabMR
-	if _, err := g.api.do(ctx, http.MethodGet, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs); err != nil {
-		return 0, err
-	}
-	own := slices.DeleteFunc(mrs, func(mr gitLabMR) bool { return mr.SourceProjectID != mr.ProjectID })
-	if len(own) != 1 {
-		return 0, fmt.Errorf("found %d open merge requests from branch %s, pass the merge request's url or number", len(own), branch)
-	}
-	return own[0].IID, nil
+	return branchPRNumber(ctx, cwd, "merge request", g.openFromBranch)
 }
 
 func (g *gitLabClient) readMR(ctx context.Context, cwd string, target PullRequestIdentity) (gitLabMR, error) {
@@ -322,26 +323,9 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *gitLabClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	numbers := slices.Clone(batch.Numbers)
-	for _, branch := range batch.HeadBranches {
-		var mrs []gitLabMR
-		if _, err := g.api.do(ctx, http.MethodGet, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs); err != nil {
-			return nil, err
-		}
-		for _, mr := range mrs {
-			if mr.SourceProjectID == mr.ProjectID {
-				numbers = append(numbers, mr.IID)
-			}
-		}
-	}
-	slices.Sort(numbers)
-	results := []PullRequestReadResult{}
-	for _, number := range slices.Compact(numbers) {
-		if pr, err := g.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil); err == nil {
-			results = append(results, pr)
-		}
-	}
-	return results, nil
+	return readPRBatch(ctx, batch, g.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
+		return g.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
+	})
 }
 
 func gitLabComment(n gitLabNote, kind, path string) PullRequestReadComment {
