@@ -14,6 +14,8 @@ const (
 	KindBitbucket   Kind = "bitbucket"
 	KindAzureDevOps Kind = "azure-devops"
 	KindForgejo     Kind = "forgejo"
+	KindLinear      Kind = "linear"
+	KindJira        Kind = "jira"
 )
 
 func (k Kind) Name() string {
@@ -28,6 +30,10 @@ func (k Kind) Name() string {
 		return "Azure DevOps"
 	case KindForgejo:
 		return "Forgejo"
+	case KindLinear:
+		return "Linear"
+	case KindJira:
+		return "Jira"
 	default:
 		return "this host"
 	}

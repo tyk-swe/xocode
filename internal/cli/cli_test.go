@@ -3218,3 +3218,113 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 		t.Fatal("expected an invalid auto-settle behavior to fail")
 	}
 }
+
+type linearAPI func(*http.Request) (*http.Response, error)
+
+func (f linearAPI) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func fakeLinearTeam(r *http.Request) (*http.Response, error) {
+	reply := func(status int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	}
+	if r.URL.Host != "api.linear.app" || r.Header.Get("Authorization") != "lin_api_good" {
+		return reply(http.StatusUnauthorized, `{"errors":[{"message":"Authentication required, not authenticated"}]}`)
+	}
+	return reply(http.StatusOK, `{"data":{"teams":{"nodes":[{"id":"team-eng","labels":{"nodes":[]},"members":{"nodes":[]}}]},"issueLabels":{"nodes":[]}}}`)
+}
+
+func runWithStdin(t *testing.T, homeDir, stdin string, args ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	linear := linearAPI(func(r *http.Request) (*http.Response, error) {
+		if held := filesHolding(t, homeDir, r.Header.Get("Authorization")); len(held) != 0 {
+			t.Errorf("the API key was written to %v before Linear accepted it", held)
+		}
+		return fakeLinearTeam(r)
+	})
+	root := cli.NewRootCommand(
+		cli.WithAppOptions(app.WithHTTPClient(&http.Client{Transport: linear})),
+		cli.WithStreams(&stdout, &stderr),
+	)
+	root.SetIn(strings.NewReader(stdin))
+	root.SetArgs(append([]string{"--home", homeDir}, args...))
+	err := root.ExecuteContext(ctx)
+	return stdout.String(), err
+}
+
+func filesHolding(t *testing.T, root, secret string) []string {
+	t.Helper()
+	var holding []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), secret) {
+			rel, _ := filepath.Rel(root, path)
+			holding = append(holding, rel)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return holding
+}
+
+func TestProjectTrackerKeepsItsTokenInTheSecretsStoreOnly(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initCLITestRepo(t, repoDir)
+	if _, err := runWithStdin(t, homeDir, "", "project", "add", repoDir, "--title", "Web"); err != nil {
+		t.Fatalf("project add: %v", err)
+	}
+	trackerOf := func() *domain.IssueTracker {
+		out, err := runWithStdin(t, homeDir, "", "project", "list", "--json")
+		var projects []domain.Project
+		if err != nil || json.Unmarshal([]byte(out), &projects) != nil || len(projects) != 1 {
+			t.Fatalf("project list: %s %v", out, err)
+		}
+		return projects[0].IssueTracker
+	}
+
+	if _, err := runWithStdin(t, homeDir, "lin_api_wrong\n", "project", "tracker", "linear", repoDir, "--team", "eng"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("a rejected API key returned %v", err)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_wrong"); len(held) != 0 || trackerOf() != nil {
+		t.Fatalf("a rejected API key was kept in %v or set the tracker %+v", held, trackerOf())
+	}
+
+	out, err := runWithStdin(t, homeDir, "lin_api_good\n", "project", "tracker", "linear", repoDir, "--team", "eng")
+	if err != nil || !strings.Contains(out, "Linear team ENG") {
+		t.Fatalf("project tracker linear: %q %v", out, err)
+	}
+	tracker := trackerOf()
+	if tracker == nil || tracker.Kind != domain.IssueTrackerLinear || tracker.Scope != "ENG" || tracker.TokenRef == "" {
+		t.Fatalf("the project's tracker is %+v", tracker)
+	}
+	held := filesHolding(t, homeDir, "lin_api_good")
+	if len(held) != 1 || filepath.Dir(held[0]) != config.SecretsDirName {
+		t.Fatalf("the API key is stored in %v, want one file in %s", held, config.SecretsDirName)
+	}
+
+	if _, err := runWithStdin(t, homeDir, "", "project", "tracker", "clear", repoDir); err != nil {
+		t.Fatalf("project tracker clear: %v", err)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 0 || trackerOf() != nil {
+		t.Fatalf("after clearing, the API key is still in %v and the tracker is %+v", held, trackerOf())
+	}
+
+	if _, err := runWithStdin(t, homeDir, "lin_api_good\n", "project", "tracker", "linear", repoDir, "--team", "eng"); err != nil {
+		t.Fatalf("project tracker linear again: %v", err)
+	}
+	if _, err := runWithStdin(t, homeDir, "", "project", "remove", repoDir); err != nil {
+		t.Fatalf("project remove: %v", err)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 0 {
+		t.Fatalf("the API key outlived its project in %v", held)
+	}
+}

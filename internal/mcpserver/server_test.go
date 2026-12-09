@@ -1493,6 +1493,173 @@ func TestPullRequestAndIssueToolsFollowTheThreadsHost(t *testing.T) {
 	}
 }
 
+type linearIssues struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *linearIssues) record(call string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, call)
+}
+
+func (l *linearIssues) recorded() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
+func linearItem(key string) forge.IssueItem {
+	return forge.IssueItem{Host: "linear.app", Scope: "ENG", Key: key, URL: "https://linear.app/team/issue/" + key}
+}
+
+func (l *linearIssues) ListIssues(_ context.Context, _, state, _ string, _ int) ([]forge.IssueItem, error) {
+	l.record("ListIssues " + state)
+	return []forge.IssueItem{linearItem("ENG-2")}, nil
+}
+
+func (l *linearIssues) ReadIssue(_ context.Context, _, key string) (forge.IssueItem, error) {
+	l.record("ReadIssue " + key)
+	return linearItem(strings.ToUpper(key)), nil
+}
+
+func (l *linearIssues) CreateIssue(_ context.Context, _, title, _ string, _, _ []string) (forge.IssueItem, error) {
+	l.record("CreateIssue " + title)
+	return linearItem("ENG-9"), nil
+}
+
+func (l *linearIssues) CommentIssue(_ context.Context, _, key, _ string, _ bool) (forge.IssueItem, error) {
+	l.record("CommentIssue " + key)
+	return linearItem(key), nil
+}
+
+func (l *linearIssues) SetIssueState(_ context.Context, _, key, state string) (forge.IssueItem, error) {
+	l.record("SetIssueState " + key + " " + state)
+	return linearItem(key), nil
+}
+
+func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
+	t.Parallel()
+	tracker := &linearIssues{}
+	var opened []domain.IssueTracker
+	var mu sync.Mutex
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenRef, err := vault.Put(context.Background(), "lin_api_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Secrets = vault
+		b.Trackers = func(_ context.Context, config domain.IssueTracker) (forge.IssueTracker, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			opened = append(opened, config)
+			return tracker, nil
+		}
+	})
+	project := h.Project
+	project.IssueTracker = &domain.IssueTracker{Kind: domain.IssueTrackerLinear, Scope: "ENG", TokenRef: tokenRef}
+	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
+		t.Fatal(err)
+	}
+	_, granted := runningThread(t, h, "Linear work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	for tool, arguments := range map[string]map[string]any{
+		"list_issues":      {"state": "open"},
+		"read_issue":       {"key": "ENG-2"},
+		"create_issue":     {"title": "Crash on empty input"},
+		"comment_on_issue": {"key": "ENG-2", "body": "Reproduced"},
+		"set_issue_state":  {"key": "ENG-2", "state": "closed"},
+		"link_issue":       {"key": "eng-3"},
+	} {
+		if text, failed := call(t, session, tool, arguments); failed {
+			t.Fatalf("%s: %s", tool, text)
+		}
+	}
+	if text, failed := call(t, session, "link_issue", map[string]any{"url": "https://team.atlassian.net/browse/WEB-7"}); failed {
+		t.Fatalf("link_issue by Jira URL: %s", text)
+	}
+	text, _ := call(t, session, "list_thread_issues", map[string]any{})
+	var issues struct {
+		Issues []domain.ThreadLinkedIssue `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(text), &issues); err != nil || len(issues.Issues) != 2 {
+		t.Fatalf("linked issues: %s (%v)", text, err)
+	}
+	linked := map[string]domain.ThreadLinkedIssue{}
+	for _, issue := range issues.Issues {
+		linked[issue.Key] = issue
+	}
+	if l := linked["ENG-3"]; l.Host != "linear.app" || l.Scope != "ENG" || l.URL != "https://linear.app/team/issue/ENG-3" {
+		t.Errorf("a Linear issue linked by key was stored as %+v", l)
+	}
+	if j := linked["WEB-7"]; j.Host != "team.atlassian.net" || j.Scope != "WEB" {
+		t.Errorf("a Jira issue linked by URL was stored as %+v", j)
+	}
+	if text, _ := call(t, session, "unlink_issue", map[string]any{"key": "eng-3"}); !strings.Contains(text, `"wasLinked":true`) {
+		t.Errorf("unlinking by the key the issue was linked with returned %s", text)
+	}
+
+	want := []string{"ListIssues open", "ReadIssue ENG-2", "CreateIssue Crash on empty input", "CommentIssue ENG-2", "SetIssueState ENG-2 closed", "ReadIssue eng-3"}
+	if got := tracker.recorded(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+		t.Errorf("the project's tracker received %v, want %v", got, want)
+	}
+	openedTrackers := func() []domain.IssueTracker {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(opened)
+	}
+	if first := openedTrackers(); len(first) == 0 || first[0].Scope != "ENG" || first[0].TokenRef != tokenRef {
+		t.Errorf("the tracker was opened with %+v", first)
+	}
+
+	for tool, arguments := range map[string]map[string]any{
+		"xo_project_list":   {},
+		"xo_project_read":   {"projectId": string(h.Project.ID)},
+		"xo_project_update": {"projectId": string(h.Project.ID), "title": "Web"},
+	} {
+		text, failed := call(t, session, tool, arguments)
+		if failed || !strings.Contains(text, `"scope":"ENG"`) || strings.Contains(text, string(tokenRef)) {
+			t.Errorf("%s showed the agent %s", tool, text)
+		}
+	}
+	ops, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "ops", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops.IssueTracker = &domain.IssueTracker{Kind: domain.IssueTrackerJira, Scope: "OPS", Site: "https://team.atlassian.net", Email: "me@example.com", TokenRef: "jira-token"}
+	if err := h.Store.Projects().Upsert(context.Background(), ops); err != nil {
+		t.Fatal(err)
+	}
+	opsThread := h.CreateThread("Ops work", func(in *orchestrator.CreateThreadInput) { in.ProjectID = ops.ID }).Thread.ID
+	if text, failed := call(t, session, "comment_on_issue", map[string]any{"key": "OPS-1", "body": "Seen here too", "threadId": string(opsThread)}); failed {
+		t.Fatalf("comment_on_issue for another thread: %s", text)
+	}
+	if all := openedTrackers(); all[len(all)-1].Kind != domain.IssueTrackerJira || all[len(all)-1].Scope != "OPS" {
+		t.Errorf("a comment for a thread in the ops project went to %+v", all[len(all)-1])
+	}
+
+	docs, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "docs", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := call(t, session, "list_issues", map[string]any{"projectId": string(docs.ID)}); !failed || !strings.Contains(text, "no issue tracker") {
+		t.Errorf("list_issues for a project with no tracker or Git host returned %s", text)
+	}
+
+	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {
+		t.Fatalf("xo_project_delete: %s", text)
+	}
+	if _, found, err := vault.Get(context.Background(), tokenRef); err != nil || found {
+		t.Errorf("the Linear key outlived its project: found=%v err=%v", found, err)
+	}
+}
+
 func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))

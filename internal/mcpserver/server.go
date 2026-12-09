@@ -325,6 +325,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		Driver:             req.Driver,
 		IsSubagent:         req.IsSubagent,
 		ForgeAvailable:     forgeAvailable,
+		IssueTracker:       projPtr != nil && projPtr.IssueTracker != nil,
 	}
 	s.mu.Lock()
 	s.callers[sha256.Sum256([]byte(token))] = scope

@@ -73,7 +73,7 @@ func (s *Store) Get(ctx context.Context, ref domain.SecretRef) (string, bool, er
 	return value, err == nil, err
 }
 
-func (s *Store) reveal(ctx context.Context, value string) (string, error) {
+func (s *Store) Reveal(ctx context.Context, value string) (string, error) {
 	if !isOnePasswordRef(value) {
 		return value, nil
 	}
@@ -95,6 +95,9 @@ func (s *Store) readOnePassword(ctx context.Context, raw string) (string, error)
 }
 
 func (s *Store) Delete(ref domain.SecretRef) error {
+	if isOnePasswordRef(string(ref)) {
+		return nil
+	}
 	return remove(s.secretsDir, ref)
 }
 
@@ -151,7 +154,7 @@ func remove(dir string, ref domain.SecretRef) error {
 }
 
 func (s *Store) WriteTempFile(ctx context.Context, value string) (string, error) {
-	plain, err := s.reveal(ctx, value)
+	plain, err := s.Reveal(ctx, value)
 	if err != nil {
 		return "", err
 	}

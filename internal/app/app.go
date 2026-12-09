@@ -43,6 +43,7 @@ type openConfig struct {
 	workerPollInterval time.Duration
 	sharedRead         bool
 	relayClaimTimeout  time.Duration
+	httpClient         *http.Client
 }
 
 func WithHomeDir(dir string) Option {
@@ -82,6 +83,10 @@ func WithRelayClaimTimeout(d time.Duration) Option {
 	return func(c *openConfig) { c.relayClaimTimeout = d }
 }
 
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *openConfig) { c.httpClient = client }
+}
+
 func WithSharedRead() Option {
 	return func(c *openConfig) { c.sharedRead = true }
 }
@@ -97,6 +102,7 @@ type App struct {
 	registry    *provider.Registry
 	attachments attachment.Store
 	secrets     *secrets.Store
+	http        *http.Client
 	forgeClient forge.Client
 	prWatcher   *forge.Watcher
 	prGuides    *forge.GuideRunner
@@ -171,6 +177,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		checkpoints:       checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
+		http:              cmp.Or(oc.httpClient, http.DefaultClient),
 	}
 	ready := false
 	defer func() {
@@ -188,7 +195,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), http.DefaultClient, forge.HostCredentials(os.Getenv))
+	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	if a.tools, err = newToolServer(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)

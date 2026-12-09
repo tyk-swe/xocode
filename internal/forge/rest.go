@@ -84,12 +84,14 @@ func (a restAPI) send(ctx context.Context, method, path, contentType string, in,
 
 func errorDetail(raw []byte) string {
 	var shaped struct {
-		Message any    `json:"message"`
-		Error   any    `json:"error"`
-		Detail  string `json:"error_description"`
+		Message  any    `json:"message"`
+		Error    any    `json:"error"`
+		Detail   string `json:"error_description"`
+		Messages any    `json:"errorMessages"`
+		Errors   any    `json:"errors"`
 	}
 	if json.Unmarshal(raw, &shaped) == nil {
-		for _, v := range []any{shaped.Message, shaped.Error, shaped.Detail} {
+		for _, v := range []any{shaped.Message, shaped.Error, shaped.Detail, shaped.Messages, shaped.Errors} {
 			if s := flattenMessage(v); s != "" {
 				return s
 			}
@@ -110,11 +112,19 @@ func flattenMessage(v any) string {
 		if s, ok := m["message"].(string); ok {
 			return s
 		}
+		if len(m) == 0 {
+			return ""
+		}
 		raw, _ := json.Marshal(m)
 		return string(raw)
 	case []any:
-		raw, _ := json.Marshal(m)
-		return string(raw)
+		parts := make([]string, 0, len(m))
+		for _, item := range m {
+			if s := flattenMessage(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, "; ")
 	default:
 		return ""
 	}

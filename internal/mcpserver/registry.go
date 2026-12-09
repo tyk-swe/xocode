@@ -28,6 +28,7 @@ type Backend struct {
 	Secrets      *secrets.Store
 	Scheduler    *scheduler.Scheduler
 	Forge        forge.Client
+	Trackers     func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
 	PRGuides     *forge.GuideRunner
 	Config       func() config.Config
 	UpdateConfig func(func(*config.Config) error) (config.Config, error)
