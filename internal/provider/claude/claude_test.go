@@ -328,6 +328,37 @@ func TestHelperProcess(t *testing.T) {
 			},
 		})
 
+	case "prompt_cache":
+		for {
+			frame := readFrame()
+			if frame == nil {
+				return
+			}
+			if frame["type"] != "user" {
+				continue
+			}
+			writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_cache"})
+			if message, _ := frame["message"].(map[string]any); message["content"] == "/compact" {
+				writeLine(map[string]any{"type": "system", "subtype": "status", "status": "compacting", "session_id": "sess_cache"})
+				writeLine(map[string]any{"type": "system", "subtype": "compact_boundary", "session_id": "sess_cache", "compact_metadata": map[string]any{"trigger": "manual", "pre_tokens": 150000}})
+				writeLine(map[string]any{"type": "result", "subtype": "success", "session_id": "sess_cache", "total_cost_usd": 0.01, "usage": map[string]any{"input_tokens": 0, "output_tokens": 0}})
+				continue
+			}
+			for i, lifetime := range []string{"1h", "5m"} {
+				writeLine(map[string]any{"type": "stream_event", "session_id": "sess_cache", "event": map[string]any{
+					"type": "message_start",
+					"message": map[string]any{"id": fmt.Sprintf("msg_cache_%d", i), "usage": map[string]any{
+						"input_tokens": 10, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 500,
+						"cache_creation": map[string]any{"ephemeral_" + lifetime + "_input_tokens": 500},
+					}},
+				}})
+				writeLine(map[string]any{"type": "stream_event", "session_id": "sess_cache", "event": map[string]any{
+					"type": "message_delta", "usage": map[string]any{"output_tokens": 5},
+				}})
+			}
+			writeLine(map[string]any{"type": "result", "subtype": "success", "session_id": "sess_cache", "result": "done", "total_cost_usd": 0.02})
+		}
+
 	case "replies_around_tool":
 		if readFrame() == nil {
 			return
@@ -1409,6 +1440,64 @@ loop:
 		if reasoningOrds[i] != reasoningOrds[0] || reasoningOrds[0] == 0 {
 			t.Fatalf("reasoning item ordinal drifted or zero: %v", reasoningOrds)
 		}
+	}
+}
+
+func TestUsageReportsWhenThePromptCacheExpiresAndCompactionsAreShown(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	adapter := newFakeClaudeAdapter(t, "prompt_cache")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: t.TempDir()}
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close(ctx)
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	runTurn := func(input provider.StartTurnInput) ([]domain.TokenUsage, []domain.TurnItem) {
+		t.Helper()
+		if err := sess.StartTurn(ctx, input); err != nil {
+			t.Fatalf("StartTurn(%q): %v", input.Message.Text, err)
+		}
+		var usages []domain.TokenUsage
+		var items []domain.TurnItem
+		for {
+			ev := nextEvent(t, sess)
+			switch {
+			case ev.TokenUsage != nil:
+				usages = append(usages, *ev.TokenUsage)
+			case ev.TurnItem != nil:
+				items = append(items, *ev.TurnItem)
+			case ev.Type == provider.EventTurnTerminal:
+				return usages, items
+			}
+		}
+	}
+	expiresWithin := func(usage domain.TokenUsage, from, to time.Time) bool {
+		return usage.PromptCacheExpiresAt != nil && !usage.PromptCacheExpiresAt.Before(from) && !usage.PromptCacheExpiresAt.After(to)
+	}
+
+	first := makeTurnInput(threadID, pt, "work", policy, "claude-sonnet-4-5")
+	sent := time.Now().UTC()
+	usages, _ := runTurn(first)
+	done := time.Now().UTC()
+	if len(usages) == 0 || !expiresWithin(usages[0], sent.Add(time.Hour), done.Add(time.Hour)) {
+		t.Fatalf("a request that wrote one-hour cache entries must expire an hour after it started: %+v", usages)
+	}
+	if last := usages[len(usages)-1]; !expiresWithin(last, sent.Add(5*time.Minute), done.Add(5*time.Minute)) {
+		t.Fatalf("the latest request wrote five-minute cache entries, so the cache expires five minutes after it: %+v", last)
+	}
+
+	usages, items := runTurn(nextRun(first, domain.CompactCommand, false))
+	if !slices.ContainsFunc(items, func(item domain.TurnItem) bool { return item.Type == domain.TurnItemCompaction }) {
+		t.Fatalf("a compaction must show in the transcript, got %+v", items)
+	}
+	if slices.ContainsFunc(usages, func(usage domain.TokenUsage) bool { return usage.PromptCacheExpiresAt != nil }) {
+		t.Fatalf("a compaction leaves nothing cached to expire: %+v", usages)
 	}
 }
 

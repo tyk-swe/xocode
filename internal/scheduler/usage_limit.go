@@ -62,7 +62,7 @@ func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run
 		return domain.Run{}, false
 	}
 	run, ok := proj.LatestStartedRun()
-	if !ok || run.Status != domain.RunStatusFailed || run.CompletedAt == nil {
+	if !ok || run.Status != domain.RunStatusFailed || run.CompletedAt == nil || proj.CompactsContext(run) {
 		return domain.Run{}, false
 	}
 	failure, ok := runFailure(proj, run.ID)

@@ -208,7 +208,10 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 
 	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
-	a.scheduler = scheduler.New(st, a.engine, scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()))
+	a.scheduler = scheduler.New(st, a.engine,
+		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
+		scheduler.WithIdleCompaction(a.registry.Capabilities),
+	)
 	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 

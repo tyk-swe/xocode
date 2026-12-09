@@ -464,3 +464,130 @@ func TestAUsageLimitFailureMoreThanADayOverdueIsNotRevived(t *testing.T) {
 		t.Fatalf("revived a failure more than a day overdue: %d runs", runs)
 	}
 }
+
+func compactable(domain.ProviderInstanceID) (domain.ProviderCapabilities, error) {
+	return domain.ProviderCapabilities{Context: domain.ContextCapabilities{CanCompactContext: true}}, nil
+}
+
+func idleThread(t *testing.T, usage domain.TokenUsage) (*testkit.ScenarioHarness, domain.ThreadID) {
+	t.Helper()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	threadID := h.CreateThread("Idle").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TokenUsage: &usage})
+	if run := h.WaitForRun(threadID, *h.Send(threadID, "read the whole repo").RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("initial run status = %s, want completed", run.Status)
+	}
+	return h, threadID
+}
+
+func TestAnIdleSessionIsCompactedOnceShortlyBeforeItsPromptCacheExpires(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+
+	schedulerAt(h, expiresAt.Add(-3*time.Minute), WithIdleCompaction(compactable)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("compacted while the cache had long to live: %d runs", runs)
+	}
+
+	h.Restart()
+	s := schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(compactable))
+	s.tick(t.Context())
+	proj := h.WaitFor(threadID, "compaction completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	if !slices.ContainsFunc(proj.Messages, func(m domain.ConversationMessage) bool {
+		return m.ID == proj.Runs[1].UserMessageID && m.Text == domain.CompactCommand && m.CreationSource == domain.CreationSourceSystem
+	}) {
+		t.Fatalf("the second run is not a system compaction: %+v", proj.Messages)
+	}
+	if starts := h.Mock.StartCalls(); len(starts) != 1 || starts[0].Message.Text != domain.CompactCommand {
+		t.Fatalf("provider starts = %+v, want one compaction", starts)
+	}
+	s.tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 2 {
+		t.Fatalf("compacted the compaction again: %d runs", runs)
+	}
+}
+
+func TestACompactionStoppedByAUsageLimitIsNotContinuedAfterTheReset(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	resetAt := expiresAt.Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+	schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(compactable)).tick(t.Context())
+	h.WaitFor(threadID, "compaction stopped by the usage limit", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusFailed
+	})
+	schedulerAt(h, resetAt.Add(time.Minute), WithUsageLimitRetry(true)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 2 {
+		t.Fatalf("continued a compaction as if it were unfinished work: %d runs", runs)
+	}
+}
+
+func TestIdleCompactionOnlyGoesToProvidersThatCanCompact(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+	schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(h.Registry.Capabilities)).tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("sent a compaction to a provider that cannot compact: %d runs", runs)
+	}
+}
+
+func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+	providerThreadID := domain.NewProviderThreadID()
+	idle := func() domain.ThreadProjection {
+		messageID := domain.NewMessageID()
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{ID: "thr_idle", ProviderInstanceID: "claude", ActiveProviderThreadID: &providerThreadID},
+			Runs: []domain.Run{{
+				ID: "run_1", Ordinal: 1, Status: domain.RunStatusCompleted, ProviderInstanceID: "claude",
+				ProviderThreadID: &providerThreadID, UserMessageID: messageID, StartedAt: &expiresAt, CompletedAt: &expiresAt,
+			}},
+			Messages: []domain.ConversationMessage{{ID: messageID, Role: domain.MessageRoleUser, Text: "read the whole repo", CreationSource: domain.CreationSourceTUI}},
+			ProviderThreads: []domain.ProviderThread{{
+				ID: providerThreadID, ContextUsage: &domain.TokenUsage{UsedTokens: idleCompactionMinTokens, PromptCacheExpiresAt: &expiresAt},
+			}},
+		}
+	}
+	due := expiresAt.Add(-time.Minute)
+	if _, ok := idleCompactionDue(idle(), due); !ok {
+		t.Fatal("a quiet large session with a warm cache was not due")
+	}
+
+	cases := []struct {
+		name  string
+		now   time.Time
+		alter func(*domain.ThreadProjection)
+	}{
+		{"before the lead time", expiresAt.Add(-idleCompactionLead - time.Second), func(*domain.ThreadProjection) {}},
+		{"once the cache expired", expiresAt, func(*domain.ThreadProjection) {}},
+		{"below the context size", due, func(p *domain.ThreadProjection) { p.ProviderThreads[0].ContextUsage.UsedTokens-- }},
+		{"without a reported cache lifetime", due, func(p *domain.ThreadProjection) { p.ProviderThreads[0].ContextUsage.PromptCacheExpiresAt = nil }},
+		{"with an active run", due, func(p *domain.ThreadProjection) {
+			p.Runs = append(p.Runs, domain.Run{ID: "run_2", Ordinal: 2, Status: domain.RunStatusRunning, StartedAt: &due})
+		}},
+		{"with a queued message", due, func(p *domain.ThreadProjection) {
+			p.Runs = append(p.Runs, domain.Run{ID: "run_2", Ordinal: 2, Status: domain.RunStatusQueued})
+		}},
+		{"with a pending request", due, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{ID: domain.NewRuntimeRequestID(), Status: domain.RuntimeRequestPending}}
+		}},
+		{"right after a compaction", due, func(p *domain.ThreadProjection) { p.Messages[0].Text = domain.CompactCommand }},
+		{"after switching provider", due, func(p *domain.ThreadProjection) { p.Thread.ProviderInstanceID = "codex" }},
+		{"once settled", due, func(p *domain.ThreadProjection) { p.Thread.SettledAt = &due }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proj := idle()
+			tc.alter(&proj)
+			if _, ok := idleCompactionDue(proj, tc.now); ok {
+				t.Fatal("compacted a session that must be left alone")
+			}
+		})
+	}
+}

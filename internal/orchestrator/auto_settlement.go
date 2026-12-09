@@ -7,30 +7,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-func threadUserActivityAt(proj domain.ThreadProjection) time.Time {
-	times := []time.Time{proj.Thread.CreatedAt, proj.Thread.UpdatedAt}
-	for _, message := range proj.Messages {
-		if message.Role == domain.MessageRoleUser && message.CreationSource != domain.CreationSourceSystem {
-			times = append(times, message.CreatedAt, message.UpdatedAt)
-		}
-	}
-	return slices.MaxFunc(times, time.Time.Compare)
-}
-
-func threadActivityAt(proj domain.ThreadProjection) time.Time {
-	times := []time.Time{threadUserActivityAt(proj)}
-	if proj.Thread.SnoozedUntil != nil {
-		times = append(times, *proj.Thread.SnoozedUntil)
-	}
-	for _, run := range proj.Runs {
-		times = append(times, run.RequestedAt)
-		if run.CompletedAt != nil {
-			times = append(times, *run.CompletedAt)
-		}
-	}
-	return slices.MaxFunc(times, time.Time.Compare)
-}
-
 func pullRequestTerminalAt(pr domain.ThreadLinkedPullRequest) *time.Time {
 	if pr.State == nil {
 		return nil
@@ -75,10 +51,10 @@ func EvaluateAutoSettlement(proj domain.ThreadProjection, cmd domain.ThreadAutoS
 	if autoSettlementBlocked(proj, cmd.PullRequests) || cmd.KeepThreadsWithPullRequests && len(cmd.PullRequests) > 0 {
 		return false
 	}
-	if terminalAt, ok := pullRequestsTerminalAt(cmd.PullRequests); ok && cmd.SettleOnPullRequestTerminal && !terminalAt.Before(threadUserActivityAt(proj)) {
+	if terminalAt, ok := pullRequestsTerminalAt(cmd.PullRequests); ok && cmd.SettleOnPullRequestTerminal && !terminalAt.Before(proj.UserActivityAt()) {
 		return true
 	}
-	return threadActivityAt(proj).Add(time.Duration(cmd.InactivityDays * float64(24*time.Hour))).Before(now)
+	return proj.ActivityAt().Add(time.Duration(cmd.InactivityDays * float64(24*time.Hour))).Before(now)
 }
 
 func (CommandPolicy) DecideThreadAutoSettleSet(

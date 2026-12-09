@@ -115,6 +115,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
+			CanCompactContext:           true,
 		},
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem:     true,
@@ -259,6 +260,7 @@ type activeTurnState struct {
 	openTools        map[string]*activeToolState
 	currentUsage     Usage
 	apiMessageID     string
+	requestedAt      time.Time
 	replies          []replyItem
 	messageStart     int
 	usageLimited     bool
@@ -304,6 +306,7 @@ func (t *activeTurnState) beginAPIMessage(id string) {
 	if id == "" || id == t.apiMessageID {
 		return
 	}
+	t.requestedAt = time.Time{}
 	if t.apiMessageID == "" {
 		t.apiMessageID = id
 		return
@@ -984,6 +987,8 @@ func (s *Session) deliver(frame *Frame) {
 		s.handleRateLimitEvent(frame.RateLimitEvent)
 	case frame.Result != nil:
 		s.handleResultMessage(frame.Result)
+	case frame.CompactBoundary:
+		s.handleCompactBoundary()
 	}
 }
 
@@ -1074,6 +1079,7 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 		}
 		s.mu.Lock()
 		turn.beginAPIMessage(body.Message.ID)
+		turn.requestedAt = time.Now().UTC()
 		var usageCopy *Usage
 		if body.Message.Usage != nil {
 			turn.currentUsage = *body.Message.Usage
@@ -1819,16 +1825,44 @@ func contextWindowFromModelUsage(usage map[string]ModelUsageEntry, currentModel 
 
 func (s *Session) emitTokenUsage(turn *activeTurnState, usage Usage, costUSD *float64, maxTokens *int) {
 	inTok, cachedTok, outTok := int(usage.TotalInputTokens()), int(usage.CachedInputTokens()), int(usage.OutputTokenCount())
+	s.mu.Lock()
+	requestedAt := turn.requestedAt
+	s.mu.Unlock()
 	ev := turn.scope.Event(provider.EventTokenUsageUpdated)
 	ev.TokenUsage = &domain.TokenUsage{
-		UsedTokens:        inTok + outTok,
-		MaxTokens:         maxTokens,
-		InputTokens:       inTok,
-		CachedInputTokens: cachedTok,
-		OutputTokens:      outTok,
-		TotalCostUSD:      costUSD,
-		UpdatedAt:         time.Now().UTC(),
+		UsedTokens:           inTok + outTok,
+		MaxTokens:            maxTokens,
+		InputTokens:          inTok,
+		CachedInputTokens:    cachedTok,
+		OutputTokens:         outTok,
+		TotalCostUSD:         costUSD,
+		PromptCacheExpiresAt: promptCacheExpiry(requestedAt, usage.PromptCacheTTL()),
+		UpdatedAt:            time.Now().UTC(),
 	}
+	s.emit(ev)
+}
+
+func promptCacheExpiry(requestedAt time.Time, ttl time.Duration) *time.Time {
+	if requestedAt.IsZero() || ttl == 0 {
+		return nil
+	}
+	return new(requestedAt.Add(ttl))
+}
+
+func (s *Session) handleCompactBoundary() {
+	s.mu.Lock()
+	turn := s.activeTurn
+	s.mu.Unlock()
+	if turn == nil || turn.settled.Load() {
+		return
+	}
+	now := time.Now().UTC()
+	item := turn.scope.TurnItem(domain.NewTurnItemID(), domain.TurnItemCompaction, nil, turn.nextOrdinal(), domain.TurnItemStatusCompleted, now)
+	item.Text = "Context compacted"
+	item.CreatedBy = domain.ActorSystem
+	item.CompletedAt = &now
+	ev := turn.scope.Event(provider.EventTurnItemUpdated)
+	ev.TurnItem = &item
 	s.emit(ev)
 }
 

@@ -120,6 +120,54 @@ func settled(t *testing.T, a *App, threadID domain.ThreadID) bool {
 	return proj.Thread.SettledAt != nil
 }
 
+func TestAnIdleCompactionDoesNotKeepAThreadFromSettling(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	home, workspace := t.TempDir(), t.TempDir()
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, workspace)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	send := func(text string, actor domain.Actor, source domain.CreationSource) {
+		t.Helper()
+		sent, err := a.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:    domain.NewBaseCommand(created.Thread.ID, domain.CmdMessageDispatch),
+			MessageID:      domain.NewMessageID(),
+			Text:           text,
+			DispatchMode:   domain.DispatchMode{Type: domain.DispatchStartImmediately},
+			CreatedBy:      actor,
+			CreationSource: source,
+		})
+		if err != nil {
+			t.Fatalf("SendMessage(%q): %v", text, err)
+		}
+		if _, err := a.Engine().WaitForRun(ctx, created.Thread.ID, *sent.RunID); err != nil {
+			t.Fatalf("WaitForRun(%q): %v", text, err)
+		}
+	}
+	send("finish the refactor", domain.ActorUser, domain.CreationSourceTUI)
+	time.Sleep(400 * time.Millisecond)
+	send(domain.CompactCommand, domain.ActorSystem, domain.CreationSourceSystem)
+
+	days := (200 * time.Millisecond).Hours() / 24
+	rules := config.DefaultConfig(home).Settlement
+	rules.AfterDays = &days
+	newSettlementSweeper(a.Store(), a.Engine(), rules).sweepOnce(ctx)
+	if !settled(t, a, created.Thread.ID) {
+		t.Fatal("an idle compaction kept a thread nobody touched from settling")
+	}
+}
+
 func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -37,6 +37,7 @@ type Scheduler struct {
 	engine          Engine
 	clock           func() time.Time
 	usageLimitRetry bool
+	capabilities    CapabilityLookup
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -124,6 +125,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 	now := s.clock()
 	if s.usageLimitRetry {
 		s.resumeUsageLimitedRuns(ctx, now)
+	}
+	if s.capabilities != nil {
+		s.compactIdleThreads(ctx, now)
 	}
 	due, err := s.store.ScheduledTasks().ListDue(ctx, now)
 	if err != nil {
