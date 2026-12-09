@@ -1511,6 +1511,49 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	}
 }
 
+func TestThreadLaunchIntoANewWorktreeRunsSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	marker := filepath.Join(t.TempDir(), "setup-ran")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "setup", Command: "pwd >> '" + marker + "'", Setup: true}}
+	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	launch := func(title string, modes func(*orchestrator.CreateThreadInput)) (string, string) {
+		t.Helper()
+		_, granted := runningThread(t, h, title, modes)
+		h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"launched"}})
+		text, failed := call(t, agent(t, overHTTP(granted)), "xo_thread_launch", map[string]any{
+			"title": title + " child", "message": "work in the worktree",
+			"workspaceStrategy": map[string]any{"type": "worktree", "branch": strings.ReplaceAll(strings.ToLower(title), " ", "-")},
+		})
+		var launched struct {
+			ThreadID domain.ThreadID `json:"threadId"`
+			RunID    domain.RunID    `json:"runId"`
+		}
+		if err := json.Unmarshal([]byte(text), &launched); failed || err != nil {
+			t.Fatalf("%s agent could not launch a thread: %v %s", title, err, text)
+		}
+		if run := h.WaitForRun(launched.ThreadID, launched.RunID); run.Status != domain.RunStatusCompleted {
+			t.Fatalf("%s agent's launched thread ended %s", title, run.Status)
+		}
+		proj, _, err := h.Store.Projections().Get(context.Background(), launched.ThreadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ran, _ := os.ReadFile(marker)
+		return proj.Thread.WorktreePath, string(ran)
+	}
+
+	if worktree, ran := launch("Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)); worktree == "" || ran != "" {
+		t.Fatalf("a supervised agent's launch into worktree %q ran setup scripts: %q", worktree, ran)
+	}
+	if worktree, ran := launch("Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)); strings.TrimSpace(ran) != worktree {
+		t.Fatalf("a full-access agent's launch did not run setup scripts in its new worktree %q: %q", worktree, ran)
+	}
+}
+
 func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))

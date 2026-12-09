@@ -362,6 +362,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleWorktreeCleanup(ctx, eff)
 	case domain.EffectProjectSettleScripts:
 		return w.handleProjectSettleScripts(ctx, eff)
+	case domain.EffectWorkspacePrepare:
+		return w.handleWorkspacePrepare(ctx, eff)
 	default:
 		return fmt.Errorf("effect worker: unsupported effect type %q", eff.Request.Type)
 	}

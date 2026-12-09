@@ -50,6 +50,7 @@ type fakeBackend struct {
 	interruptedRuns     []domain.RunID
 	forceStoppedRuns    []domain.RunID
 	stoppedThreads      []domain.ThreadID
+	retriedThreads      []domain.ThreadID
 	runtimeModeSets     []domain.RuntimeMode
 	interactionSets     []domain.InteractionMode
 	modelSelections     []domain.ModelSelection
@@ -725,6 +726,9 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 			p.Runs[i].QueueHeld = false
 		}
 		return *p, nil
+	case domain.PreparedRunRetryCommand:
+		f.retriedThreads = append(f.retriedThreads, c.ThreadID)
+		return *f.threads[c.ThreadID], nil
 	case domain.QueuedRunStartCommand:
 		p, ok := f.threads[c.ThreadID]
 		if !ok {
@@ -3842,6 +3846,43 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.queueActions) != len(want)+1 || fb.queueActions[len(want)] != "resume" {
 		t.Fatalf("expected /resume to resume the queue, got %q", fb.queueActions)
+	}
+}
+
+func TestWorktreeLaunchShowsItsPhaseAndRetriesFromTheComposer(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 160, 45)
+	defer m.Close()
+	update := func(run domain.Run) {
+		t.Helper()
+		proj := *m.ActiveProjection()
+		proj.Runs = append(slices.DeleteFunc(slices.Clone(proj.Runs), func(r domain.Run) bool { return r.ID == run.ID }), run)
+		fb.mu.Lock()
+		fb.threads[proj.Thread.ID] = &proj
+		fb.mu.Unlock()
+		fb.pushEvent(Event{Type: EventThreadUpdated, ThreadID: proj.Thread.ID, Projection: &proj})
+		m = drainQueuedEvents(t, m)
+	}
+
+	preparing := domain.Run{
+		ID: "run_prepared", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusPreparing,
+		WorkspacePreparation: &domain.RunPreparation{Phase: domain.PreparationPhaseWorktree, WorktreePath: "/repo/.worktrees/tui", RunSetup: true},
+	}
+	update(preparing)
+	assertScreen(t, m, []string{"creating worktree", "esc interrupt"}, nil)
+	preparing.WorkspacePreparation = &domain.RunPreparation{Phase: domain.PreparationPhaseSetup, WorktreePath: "/repo/.worktrees/tui", RunSetup: true}
+	update(preparing)
+	assertScreen(t, m, []string{"running setup scripts"}, []string{"creating worktree"})
+
+	failed := preparing
+	failed.Status = domain.RunStatusFailed
+	update(failed)
+	assertScreen(t, m, nil, []string{"running setup scripts"})
+	m = typeText(t, m, "/retry")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.retriedThreads, []domain.ThreadID{"thr_1"}) {
+		t.Fatalf("expected /retry to retry the failed preparation of thr_1, got %v", fb.retriedThreads)
 	}
 }
 

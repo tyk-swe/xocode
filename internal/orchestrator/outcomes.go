@@ -117,6 +117,12 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		})
 		return err
 
+	case domain.EffectWorkspacePrepare:
+		if outcome.RunID == nil {
+			return nil
+		}
+		return e.failPreparedRun(ctx, outcome.ThreadID, cmdID, *outcome.RunID, outcome.Error)
+
 	case domain.EffectProviderTurnInterrupt:
 		if outcome.RunID == nil {
 			return nil

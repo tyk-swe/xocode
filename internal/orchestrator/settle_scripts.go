@@ -17,28 +17,42 @@ import (
 )
 
 const (
-	settleScriptOutputLimit = 64 * 1024
-	projectScriptTimeout    = 2 * time.Minute
+	projectScriptOutputLimit = 64 * 1024
+	projectScriptTimeout     = 2 * time.Minute
 )
 
-func runProjectSettleScript(ctx context.Context, cwd, command string) (string, *int, error) {
+func runProjectScript(ctx context.Context, cwd string, started domain.TurnItem) domain.TurnItem {
 	runCtx, cancel := context.WithTimeout(ctx, projectScriptTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "sh", "-c", command)
+	cmd := exec.CommandContext(runCtx, "sh", "-c", started.Command)
 	cmd.Dir = cwd
-	output := &proc.CappedBuffer{Limit: settleScriptOutputLimit}
+	output := &proc.CappedBuffer{Limit: projectScriptOutputLimit}
 	cmd.Stdout, cmd.Stderr = output, output
 	runErr := proc.RunTiedToOwner(cmd)
-	if runErr == nil {
-		exitCode := 0
-		return output.String(), &exitCode, nil
-	}
+	finished := started
+	finished.Status, finished.ExitCode, finished.Output = scriptResult(output.String(), runErr, runCtx.Err())
+	return finished
+}
+
+func scriptResult(output string, runErr, deadline error) (domain.TurnItemStatus, *int, string) {
 	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) {
-		exitCode := exitErr.ExitCode()
-		return output.String(), &exitCode, runErr
+	switch {
+	case runErr == nil:
+		return domain.TurnItemStatusCompleted, new(0), output
+	case errors.Is(deadline, context.DeadlineExceeded):
+		return domain.TurnItemStatusFailed, nil, withLine(output, fmt.Sprintf("timed out after %s", projectScriptTimeout))
+	case errors.As(runErr, &exitErr):
+		return domain.TurnItemStatusFailed, new(exitErr.ExitCode()), output
+	default:
+		return domain.TurnItemStatusFailed, nil, withLine(output, runErr.Error())
 	}
-	return output.String(), nil, runErr
+}
+
+func withLine(output, line string) string {
+	if output == "" || strings.HasSuffix(output, "\n") {
+		return output + line
+	}
+	return output + "\n" + line
 }
 
 func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
@@ -75,39 +89,22 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 			continue
 		}
 
-		output, exitCode, runErr := runProjectSettleScript(ctx, cwd, script.Command)
+		finished := runProjectScript(ctx, cwd, domain.TurnItem{
+			ID:       domain.TurnItemID(fmt.Sprintf("settle_script_%s_%d", eff.ID, index)),
+			Type:     domain.TurnItemCommandExecution,
+			ThreadID: eff.ThreadID,
+			Title:    strings.TrimSpace(script.Name),
+			Command:  script.Command,
+		})
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		status := domain.TurnItemStatusCompleted
-		if runErr != nil {
-			status = domain.TurnItemStatusFailed
-			if exitCode == nil {
-				if output != "" && !strings.HasSuffix(output, "\n") {
-					output += "\n"
-				}
-				output += runErr.Error()
-			}
-		}
-
-		itemID := domain.TurnItemID(fmt.Sprintf("settle_script_%s_%d", eff.ID, index))
-		name := strings.TrimSpace(script.Name)
 		_, err = w.engine.amendThread(ctx, eff.ThreadID, completeID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
 			if change.proj.Thread.DeletedAt != nil {
 				return nil
 			}
-			return change.emitItem(domain.TurnItem{
-				ID:          itemID,
-				Type:        domain.TurnItemCommandExecution,
-				ThreadID:    eff.ThreadID,
-				Status:      status,
-				Title:       name,
-				Command:     script.Command,
-				Output:      output,
-				ExitCode:    exitCode,
-				CompletedAt: &change.now,
-				UpdatedAt:   change.now,
-			})
+			finished.CompletedAt, finished.UpdatedAt = &change.now, change.now
+			return change.emitItem(finished)
 		})
 		if err != nil {
 			return err

@@ -167,7 +167,7 @@ func (p ThreadProjection) RunningTasks() []Subagent {
 
 func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {
 	i := slices.IndexFunc(p.TurnItems, func(item TurnItem) bool {
-		return item.Type == TurnItemRunInterruptRequest && item.RunID != nil && *item.RunID == runID
+		return item.Type == TurnItemRunInterruptRequest && item.RunID != nil && *item.RunID == runID && item.Status != TurnItemStatusCancelled
 	})
 	if i < 0 {
 		return TurnItem{}, false
@@ -184,6 +184,19 @@ func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 		}
 	}
 	return latest, found
+}
+
+func (p ThreadProjection) PreparationToRetry() (Run, bool) {
+	run, started := p.LatestStartedRun()
+	retriable := started && run.WorkspacePreparation != nil &&
+		(run.Status == RunStatusFailed || run.Status == RunStatusInterrupted) &&
+		run.WorkspacePreparation.WorktreePath == p.Thread.WorktreePath
+	return run, retriable
+}
+
+func (p ThreadProjection) AwaitsWorktree() bool {
+	run, retriable := p.PreparationToRetry()
+	return retriable && run.WorkspacePreparation.Phase == PreparationPhaseWorktree
 }
 
 func (p ThreadProjection) QueuedPrompts() []Run {

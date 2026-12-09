@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -388,12 +386,21 @@ type WorktreeHandoffInput struct {
 	ContinuationPrompt string
 }
 
+type SetupScriptStatus string
+
+const (
+	SetupScriptsNone      SetupScriptStatus = "no-script"
+	SetupScriptsSkipped   SetupScriptStatus = "skipped"
+	SetupScriptsSucceeded SetupScriptStatus = "succeeded"
+	SetupScriptsFailed    SetupScriptStatus = "failed"
+)
+
 type WorktreeHandoffResult struct {
 	WorktreePath      string
 	Branch            string
 	BaseRef           string
 	StartedFromOrigin bool
-	SetupScriptStatus string // "no-script" | "skipped" | "started" | "failed"
+	SetupScriptStatus SetupScriptStatus
 	SetupScriptDetail string
 	Continuation      string // "scheduled" | "skipped" | "failed"
 	Delivery          string
@@ -465,33 +472,15 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 	}
 	_ = e.sessions.DetachThread(ctx, in.ThreadID)
 
+	setupStatus, setupDetail := e.runHandoffSetup(ctx, in, ws.worktreePath, project)
 	res := WorktreeHandoffResult{
 		WorktreePath:      ws.worktreePath,
 		Branch:            ws.branch,
 		BaseRef:           baseRef,
 		StartedFromOrigin: startedFromOrigin,
-		SetupScriptStatus: "no-script",
+		SetupScriptStatus: setupStatus,
+		SetupScriptDetail: setupDetail,
 		Continuation:      "skipped",
-	}
-	if !in.RunSetupScript {
-		res.SetupScriptStatus = "skipped"
-	} else {
-		for _, script := range project.Scripts {
-			if !script.Setup || strings.TrimSpace(script.Command) == "" {
-				continue
-			}
-			runCtx, cancel := context.WithTimeout(ctx, projectScriptTimeout)
-			cmd := exec.CommandContext(runCtx, "sh", "-c", script.Command)
-			cmd.Dir = ws.worktreePath
-			proc.KillGroupOnCancel(cmd)
-			err := cmd.Run()
-			cancel()
-			if err != nil {
-				res.SetupScriptStatus = "failed"
-				break
-			}
-			res.SetupScriptStatus = "succeeded"
-		}
 	}
 	if _, err := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
 		if active := e.policy.ActiveRun(change.proj); active != nil {
@@ -544,6 +533,24 @@ func (e *Engine) HandoffThreadToWorktree(ctx context.Context, in WorktreeHandoff
 		res.Continuation = "failed"
 	}
 	return res, nil
+}
+
+func (e *Engine) runHandoffSetup(ctx context.Context, in WorktreeHandoffInput, cwd string, project domain.Project) (SetupScriptStatus, string) {
+	switch {
+	case !in.RunSetupScript:
+		return SetupScriptsSkipped, ""
+	case !slices.ContainsFunc(project.Scripts, isSetupScript):
+		return SetupScriptsNone, ""
+	}
+	failure, err := e.runSetupScripts(ctx, in.ThreadID, nil, cwd, project.Scripts, string(domain.NewCommandID()))
+	switch {
+	case err != nil:
+		return SetupScriptsFailed, err.Error()
+	case failure != "":
+		return SetupScriptsFailed, failure
+	default:
+		return SetupScriptsSucceeded, ""
+	}
 }
 
 type ThreadSearchMatch struct {

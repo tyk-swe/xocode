@@ -45,6 +45,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
 		newThreadStopCmd(st),
+		newThreadRetryCmd(st),
 		newThreadQueueCmd(st),
 		newThreadApproveCmd(st),
 		newThreadAnswerCmd(st),
@@ -202,6 +203,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 						CreateWorktree:  createWorktree,
 						Branch:          branch,
 						BaseBranch:      baseBranch,
+						RunSetupScripts: true,
 						CreatedBy:       domain.ActorUser,
 						CreationSource:  domain.CreationSourceCLI,
 						InitialMessage:  initMsg,
@@ -215,13 +217,21 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					printThreadCreated(cmd.OutOrStdout(), proj)
 				}
 				if initMsg == nil {
-					if err := a.Drain(ctx); err != nil {
+					stopWatching := st.watchActivity(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(proj.Thread.ID), proj.Thread.ID, snapshotSeenItems(proj), !st.asJSON && !quietFlag && !outputOnlyFlag)
+					drainErr := a.Drain(ctx)
+					stopWatching()
+					if drainErr != nil {
+						return drainErr
+					}
+					prepared, err := loadProjection(ctx, a, proj.Thread.ID)
+					if err != nil {
 						return err
 					}
+					failure := failedSetupScript(proj, prepared)
 					if st.asJSON {
-						return st.writeJSON(cmd, map[string]any{"thread": proj.Thread, "projection": proj})
+						return errors.Join(st.writeJSON(cmd, map[string]any{"thread": prepared.Thread, "projection": prepared}), failure)
 					}
-					return nil
+					return failure
 				}
 
 				return st.finishAwaitedMessage(cmd, a, proj.Thread.ID, initMsg.MessageID, waitOutputOptions{
@@ -257,6 +267,17 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func failedSetupScript(created, prepared domain.ThreadProjection) error {
+	for _, item := range prepared.TurnItems {
+		if item.Type != domain.TurnItemCommandExecution || item.Status != domain.TurnItemStatusFailed ||
+			slices.ContainsFunc(created.TurnItems, func(known domain.TurnItem) bool { return known.ID == item.ID }) {
+			continue
+		}
+		return fmt.Errorf("setup script %q failed in %s", cmp.Or(item.Title, item.Command), prepared.Thread.WorktreePath)
+	}
+	return nil
+}
+
 func printThreadCreated(out io.Writer, proj domain.ThreadProjection) {
 	fmt.Fprintf(out, "Thread %s created (%s, provider=%s", proj.Thread.ID, proj.Thread.Title, proj.Thread.ProviderInstanceID)
 	if proj.Thread.ModelSelection.Model != "" {
@@ -272,9 +293,15 @@ func printThreadCreated(out io.Writer, proj domain.ThreadProjection) {
 		fmt.Fprintf(out, ", worktree=%s", proj.Thread.WorktreePath)
 	}
 	fmt.Fprintln(out, ")")
-	if len(proj.Runs) > 0 {
-		fmt.Fprintf(out, "Run %s started\n", proj.Runs[len(proj.Runs)-1].ID)
+	if len(proj.Runs) == 0 {
+		return
 	}
+	run := proj.Runs[len(proj.Runs)-1]
+	if run.WorkspacePreparation != nil {
+		fmt.Fprintf(out, "Run %s is preparing its worktree before the first turn\n", run.ID)
+		return
+	}
+	fmt.Fprintf(out, "Run %s started\n", run.ID)
 }
 
 func applySendModelOverride(

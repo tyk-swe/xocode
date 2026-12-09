@@ -75,6 +75,20 @@ type WorkspaceStrategy struct {
 	WorktreePath string `json:"worktreePath,omitempty"`
 }
 
+type PreparationPhase string
+
+const (
+	PreparationPhaseWorktree PreparationPhase = "worktree"
+	PreparationPhaseSetup    PreparationPhase = "setup"
+)
+
+type RunPreparation struct {
+	Phase        PreparationPhase `json:"phase"`
+	WorktreePath string           `json:"worktreePath"`
+	BaseRef      string           `json:"baseRef,omitempty"`
+	RunSetup     bool             `json:"runSetup,omitempty"`
+}
+
 type AppThread struct {
 	ID                     ThreadID                  `json:"id"`
 	ProjectID              ProjectID                 `json:"projectId"`
@@ -309,7 +323,7 @@ type Run struct {
 	DelegatedTaskID            *NodeID            `json:"delegatedTaskId,omitempty"`
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
-	WorkspacePreparation       *WorkspaceStrategy `json:"workspacePreparation,omitempty"`
+	WorkspacePreparation       *RunPreparation    `json:"workspacePreparation,omitempty"`
 	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
 	PermissionCeiling          *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	ExecutedModel              string             `json:"executedModel,omitempty"`

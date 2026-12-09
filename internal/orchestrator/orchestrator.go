@@ -56,6 +56,7 @@ type CreateThreadInput struct {
 	WorktreePath    string
 	CreateWorktree  bool
 	BaseBranch      string
+	RunSetupScripts bool
 	Lineage         *domain.ThreadLineage
 	ForkedFrom      *domain.ThreadForkOrigin
 	WorkflowOrigin  *domain.ThreadWorkflowOrigin
@@ -711,6 +712,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.promoteQueuedRunToSteer(ctx, c)
 	case domain.QueueResumeCommand:
 		return e.resumeQueue(ctx, c)
+	case domain.PreparedRunRetryCommand:
+		return e.retryPreparedRun(ctx, c)
 	case domain.QueuedRunStartCommand:
 		return e.startQueuedRun(ctx, c)
 	case domain.QueuedRunReorderCommand:
@@ -790,7 +793,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 	}
 
 	threadID := cmp.Or(input.ThreadID, domain.NewThreadID())
-	workspace, err := provisionThreadWorkspace(ctx, project, threadID, input)
+	workspace, preparation, err := launchWorkspace(ctx, project, threadID, input)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -822,7 +825,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		UpdatedAt:          now,
 	}
 
-	proj, duplicate, err := e.commitThreadCreation(ctx, cmdID, thread, input.InitialMessage)
+	proj, duplicate, err := e.commitThreadCreation(ctx, cmdID, thread, input.InitialMessage, preparation)
 	if err != nil || duplicate {
 		return proj, errors.Join(err, workspace.discard(ctx))
 	}
@@ -834,6 +837,7 @@ func (e *Engine) commitThreadCreation(
 	cmdID domain.CommandID,
 	thread domain.AppThread,
 	initial *domain.InitialMessageInput,
+	preparation *domain.RunPreparation,
 ) (domain.ThreadProjection, bool, error) {
 	unlock := e.lockThread(thread.ID)
 	defer unlock()
@@ -856,7 +860,8 @@ func (e *Engine) commitThreadCreation(
 		return domain.ThreadProjection{}, false, err
 	}
 
-	if initial != nil && (strings.TrimSpace(initial.Text) != "" || len(initial.Attachments) > 0) {
+	switch {
+	case startsRun(initial):
 		if _, err := e.startRun(change, cmdID, queuedMessage{
 			message: domain.ConversationMessage{
 				ID:             cmp.Or(initial.MessageID, domain.NewMessageID()),
@@ -867,9 +872,12 @@ func (e *Engine) commitThreadCreation(
 			},
 			model:        thread.ModelSelection,
 			outputSchema: initial.OutputSchema,
+			preparation:  preparation,
 		}); err != nil {
 			return domain.ThreadProjection{}, false, err
 		}
+	case preparation != nil && preparation.RunSetup:
+		change.addEffect(cmdID, domain.OutboxEffectRequest{Type: domain.EffectWorkspacePrepare})
 	}
 
 	receipt := newThreadReceipt(cmdID, thread.ID, domain.CmdThreadCreate, now)
@@ -1686,23 +1694,25 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 
 	mid := msg.ID
 	itemID := cmp.Or(findUserTurnItemIDForMessage(proj, mid), domain.NewTurnItemID())
+	status, launch := runLaunch(input.preparation)
 
 	if err := change.emit(domain.EventRunCreated, domain.Run{
-		ID:                 runID,
-		ThreadID:           proj.Thread.ID,
-		Ordinal:            nextRunOrdinal(proj),
-		ProviderInstanceID: input.model.InstanceID,
-		ModelSelection:     input.model,
-		ProviderThreadID:   proj.Thread.ActiveProviderThreadID,
-		UserMessageID:      mid,
-		RootNodeID:         &rootNodeID,
-		ActiveAttemptID:    &attemptID,
-		Status:             domain.RunStatusStarting,
-		FreshContext:       input.freshContext,
-		OutputSchema:       input.outputSchema,
-		PermissionCeiling:  input.ceiling,
-		RequestedAt:        now,
-		StartedAt:          &now,
+		ID:                   runID,
+		ThreadID:             proj.Thread.ID,
+		Ordinal:              nextRunOrdinal(proj),
+		ProviderInstanceID:   input.model.InstanceID,
+		ModelSelection:       input.model,
+		ProviderThreadID:     proj.Thread.ActiveProviderThreadID,
+		UserMessageID:        mid,
+		RootNodeID:           &rootNodeID,
+		ActiveAttemptID:      &attemptID,
+		Status:               status,
+		FreshContext:         input.freshContext,
+		WorkspacePreparation: input.preparation,
+		OutputSchema:         input.outputSchema,
+		PermissionCeiling:    input.ceiling,
+		RequestedAt:          now,
+		StartedAt:            &now,
 	}, &runID, &rootNodeID); err != nil {
 		return "", err
 	}
@@ -1758,11 +1768,18 @@ func (e *Engine) startRun(change *threadChange, cmdID domain.CommandID, input qu
 		return "", err
 	}
 	change.addEffect(cmdID, domain.OutboxEffectRequest{
-		Type:      domain.EffectProviderTurnStart,
+		Type:      launch,
 		RunID:     &runID,
 		MessageID: &mid,
 	})
 	return runID, nil
+}
+
+func runLaunch(preparation *domain.RunPreparation) (domain.RunStatus, domain.OutboxEffectType) {
+	if preparation != nil {
+		return domain.RunStatusPreparing, domain.EffectWorkspacePrepare
+	}
+	return domain.RunStatusStarting, domain.EffectProviderTurnStart
 }
 
 func (e *Engine) interruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {

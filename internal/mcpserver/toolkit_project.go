@@ -56,7 +56,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_launch",
-		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode.",
+		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller.",
 		Annotations: openWorldAnnotations(false, true),
 	}, !b.scope.IsSubagent, b.handleThreadLaunch)
 }
@@ -298,6 +298,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			createIn.CreateWorktree = true
 			createIn.Branch = input.WorkspaceStrategy.Branch
 			createIn.BaseBranch = input.WorkspaceStrategy.BaseRef
+			createIn.RunSetupScripts = hasHostAccess(caller.Thread)
 		case "existing_worktree":
 			createIn.WorktreePath = input.WorkspaceStrategy.WorktreePath
 			createIn.Branch = input.WorkspaceStrategy.Branch

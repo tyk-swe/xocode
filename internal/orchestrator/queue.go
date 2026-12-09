@@ -97,7 +97,7 @@ func (e *Engine) buildPromoteQueuedRunEvents(
 	cmdID domain.CommandID,
 	now time.Time,
 ) ([]domain.DomainEvent, []domain.PendingOutboxEffect, error) {
-	if e.policy.ActiveRun(proj) != nil || e.policy.HasPendingCheckpoint(proj) {
+	if e.policy.ActiveRun(proj) != nil || e.policy.HasPendingCheckpoint(proj) || proj.AwaitsWorktree() {
 		return nil, nil, nil
 	}
 	next := e.policy.NextQueuedRun(proj)
@@ -131,10 +131,11 @@ type queuedMessage struct {
 	outputSchema      map[string]any
 	ceiling           *domain.PermissionCeiling
 	resumesUsageLimit bool
+	preparation       *domain.RunPreparation
 }
 
 func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
-	releases := queued.message.CreatedBy == domain.ActorUser || queued.resumesUsageLimit
+	releases := (queued.message.CreatedBy == domain.ActorUser || queued.resumesUsageLimit) && !change.proj.AwaitsWorktree()
 	held := !releases && queueIsHeld(change.proj)
 	if releases {
 		if err := releaseQueue(change); err != nil {

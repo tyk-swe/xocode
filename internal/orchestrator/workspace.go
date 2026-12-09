@@ -27,17 +27,50 @@ func provisionThreadWorkspace(ctx context.Context, project domain.Project, threa
 	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil
 	}
-	branch := cmp.Or(input.Branch, fmt.Sprintf("xocode/%s", threadID))
-	path := cmp.Or(input.WorktreePath, filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID)))
-	info, err := checkpoint.CreateWorktree(ctx, project.WorkspaceRoot, input.BaseBranch, branch, path)
+	return plannedWorktree(project, threadID, input).create(ctx, input.BaseBranch)
+}
+
+func launchWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
+	switch {
+	case !input.CreateWorktree:
+		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
+	case startsRun(input.InitialMessage):
+		planned := plannedWorktree(project, threadID, input)
+		return planned, &domain.RunPreparation{
+			Phase:        domain.PreparationPhaseWorktree,
+			WorktreePath: planned.worktreePath,
+			BaseRef:      input.BaseBranch,
+			RunSetup:     input.RunSetupScripts,
+		}, nil
+	default:
+		ws, err := provisionThreadWorkspace(ctx, project, threadID, input)
+		return ws, &domain.RunPreparation{Phase: domain.PreparationPhaseSetup, RunSetup: input.RunSetupScripts}, err
+	}
+}
+
+func startsRun(initial *domain.InitialMessageInput) bool {
+	return initial != nil && (strings.TrimSpace(initial.Text) != "" || len(initial.Attachments) > 0)
+}
+
+func plannedWorktree(project domain.Project, threadID domain.ThreadID, input CreateThreadInput) threadWorkspace {
+	return threadWorkspace{
+		branch:       cmp.Or(input.Branch, fmt.Sprintf("xocode/%s", threadID)),
+		worktreePath: cmp.Or(input.WorktreePath, filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees", string(threadID))),
+		owned:        true,
+		repoDir:      project.WorkspaceRoot,
+	}
+}
+
+func (w threadWorkspace) create(ctx context.Context, baseRef string) (threadWorkspace, error) {
+	info, err := checkpoint.CreateWorktree(ctx, w.repoDir, baseRef, w.branch, w.worktreePath)
 	if err != nil {
 		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
 	}
 	return threadWorkspace{
-		branch:       cmp.Or(info.Branch, branch),
+		branch:       cmp.Or(info.Branch, w.branch),
 		worktreePath: info.Path,
 		owned:        true,
-		repoDir:      project.WorkspaceRoot,
+		repoDir:      w.repoDir,
 		created:      info,
 	}, nil
 }

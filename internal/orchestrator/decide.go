@@ -313,6 +313,9 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	if p.HasPendingCheckpoint(&next) {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run while checkpoint capture or rollback is pending")
 	}
+	if next.AwaitsWorktree() {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run before the thread's worktree exists, retry its workspace preparation first")
+	}
 
 	b := &decisionBuilder{cmdID: cmdID, now: now, proj: &next}
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, next.Thread.ID, "attempt"))

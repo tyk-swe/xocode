@@ -34,6 +34,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -1710,6 +1711,44 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	run("thread", "delete", threadID)
 	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleting the last thread should have removed its worktree before exiting, got %v", err)
+	}
+}
+
+func TestThreadRetryRecoversAFailedWorktreeSetup(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "setup")
+	initCLITestRepo(t, repoDir)
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))}
+	if _, _, err := runCLI(t, homeDir, adapters, "project", "add", repoDir); err != nil {
+		t.Fatalf("project add: %v", err)
+	}
+	st, err := store.Open(context.Background(), filepath.Join(homeDir, "state.db"))
+	if err != nil {
+		t.Fatalf("open state database: %v", err)
+	}
+	projects, err := st.Projects().List(context.Background(), false)
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("expected the added project, got %v: %v", projects, err)
+	}
+	project := projects[0]
+	project.Scripts = []domain.ProjectScript{{Name: "install", Command: "test -f ready || { echo missing; exit 3; }", Setup: true}}
+	if err := errors.Join(st.Projects().Upsert(context.Background(), project), st.Close()); err != nil {
+		t.Fatalf("save setup script: %v", err)
+	}
+
+	started, _, err := runCLI(t, homeDir, adapters, "thread", "start", "go", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree")
+	if err == nil || !strings.Contains(err.Error(), `setup script "install" exited with status 3`) || !strings.Contains(err.Error(), "thread retry") {
+		t.Fatalf("expected the failed setup script and how to retry, got %v\n%s", err, started)
+	}
+	threadID := strings.Fields(started)[1]
+	if err := os.WriteFile(filepath.Join(showThread(t, homeDir, adapters, threadID).Thread.WorktreePath, "ready"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	retried, _, err := runCLI(t, homeDir, adapters, "thread", "retry", threadID)
+	if err != nil || !strings.Contains(retried, "status: completed") || !strings.Contains(retried, "Done.") {
+		t.Fatalf("retry should run the first turn after setup succeeds, got %v\n%s", err, retried)
 	}
 }
 
