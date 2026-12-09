@@ -103,6 +103,10 @@ func newFakeGitLab(t *testing.T) *fakeGitLab {
 				{"id": 32, "name": "lint", "status": "failed", "web_url": f.URL + "/fork/web/-/jobs/32", "pipeline": map[string]any{"project_id": 13}},
 			},
 		},
+		"GET /api/v4/projects/13/pipelines/90/bridges": pages{{
+			{"id": 37, "name": "downstream", "status": "failed", "pipeline": map[string]any{"project_id": 13},
+				"downstream_pipeline": map[string]any{"web_url": f.URL + "/team/deploy/-/pipelines/91"}},
+		}},
 		"GET " + project + "/merge_requests/7/approvals": map[string]any{"approved": false, "approved_by": []any{}},
 		"GET " + project + "/merge_requests/7/reviewers": []map[string]any{{"state": "requested_changes"}},
 		"GET " + project + "/merge_requests/7/discussions": []map[string]any{
@@ -155,7 +159,7 @@ func TestSelfHostedGitLabMergeRequestsWorkThroughItsAPI(t *testing.T) {
 		!pr.IsDraft || pr.HeadSHA != fakeHeadSHA || pr.Mergeability != "conflicting" || pr.ReviewDecision != "CHANGES_REQUESTED" {
 		t.Fatalf("merge request read as %+v", pr)
 	}
-	if pr.ChecksPassed != 2 || pr.ChecksPending != 2 || !slices.Equal(pr.ChecksFailed, []string{"lint"}) {
+	if pr.ChecksPassed != 2 || pr.ChecksPending != 2 || !slices.Equal(pr.ChecksFailed, []string{"lint", "downstream"}) {
 		t.Fatalf("checks read as passed=%d pending=%d failed=%v", pr.ChecksPassed, pr.ChecksPending, pr.ChecksFailed)
 	}
 	if pr.UnresolvedThreads != 1 || len(pr.ReviewThreads) != 1 || pr.ReviewThreads[0].Path != "search.go" || *pr.ReviewThreads[0].Line != 12 ||
@@ -164,10 +168,11 @@ func TestSelfHostedGitLabMergeRequestsWorkThroughItsAPI(t *testing.T) {
 	}
 
 	logs, err := router.CILogs(ctx, repo, PullRequestIdentity{URL: pr.URL}, "", 1)
-	if err != nil || len(logs) != 1 || logs[0].Name != "lint" || *logs[0].Log != "lint failed: unused variable" || !logs[0].Truncated {
+	if err != nil || len(logs) != 2 || logs[0].Name != "lint" || *logs[0].Log != "lint failed: unused variable" || !logs[0].Truncated ||
+		logs[1].Name != "downstream" || logs[1].Log != nil || !strings.Contains(*logs[1].Detail, "/team/deploy/-/pipelines/91") {
 		t.Fatalf("CILogs = %+v, %v", logs, err)
 	}
-	reruns, err := router.CIRerun(ctx, repo, PullRequestIdentity{URL: pr.URL}, "")
+	reruns, err := router.CIRerun(ctx, repo, PullRequestIdentity{URL: pr.URL}, "lint")
 	if err != nil || len(reruns) != 1 || reruns[0].Name != "lint" || !reruns[0].Rerun {
 		t.Fatalf("CIRerun = %+v, %v", reruns, err)
 	}

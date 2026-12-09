@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const restTimeout = 30 * time.Second
+const (
+	restTimeout      = 30 * time.Second
+	maxResponseBytes = 32 << 20
+)
 
 var ErrUnsupported = errors.New("not supported by this host")
 
@@ -57,9 +60,12 @@ func (a restAPI) do(ctx context.Context, method, path string, in, out any) (rest
 		return restResponse{}, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return restResponse{}, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+	if len(raw) > maxResponseBytes {
+		return restResponse{}, fmt.Errorf("%s %s: response is larger than %d MiB", method, path, maxResponseBytes>>20)
 	}
 	if resp.StatusCode >= 300 {
 		return restResponse{}, fmt.Errorf("%s %s: %s API returned %s: %s", method, path, a.kind.Name(), resp.Status, errorDetail(raw))

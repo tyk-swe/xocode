@@ -86,6 +86,9 @@ type gitLabJob struct {
 	Pipeline     struct {
 		ProjectID int `json:"project_id"`
 	} `json:"pipeline"`
+	DownstreamPipeline *struct {
+		WebURL string `json:"web_url"`
+	} `json:"downstream_pipeline"`
 }
 
 type gitLabIssue struct {
@@ -200,7 +203,13 @@ func (g *gitLabClient) jobs(ctx context.Context, mr gitLabMR) ([]gitLabJob, erro
 	if mr.HeadPipeline == nil {
 		return nil, nil
 	}
-	return gitLabPages[gitLabJob](ctx, g.api, fmt.Sprintf("/projects/%d/pipelines/%d/jobs", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID))
+	pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
+	jobs, err := gitLabPages[gitLabJob](ctx, g.api, pipeline+"/jobs")
+	if err != nil {
+		return nil, err
+	}
+	triggers, err := gitLabPages[gitLabJob](ctx, g.api, pipeline+"/bridges")
+	return append(jobs, triggers...), err
 }
 
 func jobPath(job gitLabJob, action string) string {
@@ -630,7 +639,14 @@ func (g *gitLabClient) CILogs(ctx context.Context, cwd string, target PullReques
 	entries := make([]CheckLogEntry, 0, len(jobs))
 	for _, job := range jobs {
 		jobURL, detail := job.WebURL, job.Status
+		if job.DownstreamPipeline != nil {
+			detail = job.Status + ", the logs are in the downstream pipeline " + job.DownstreamPipeline.WebURL
+		}
 		entry := CheckLogEntry{Name: job.Name, URL: &jobURL, Detail: &detail}
+		if job.DownstreamPipeline != nil {
+			entries = append(entries, entry)
+			continue
+		}
 		if raw, err := g.api.do(ctx, http.MethodGet, jobPath(job, "trace"), nil, nil); err == nil {
 			log, truncated := tailLog(string(raw.body), tailLines)
 			entry.Log, entry.Truncated = &log, truncated
