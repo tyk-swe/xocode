@@ -693,6 +693,119 @@ func TestStartingAWorkflowKeepsWhatTheUserDidMeanwhile(t *testing.T) {
 	}
 }
 
+func TestAPostToAWorkflowHookStartsARunWithTheRequestAsInput(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, backend *mcpserver.Backend) {
+		backend.Config = func() config.Config { return config.Config{HomeDir: home} }
+	})
+	workflows := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	if err := os.MkdirAll(workflows, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, definition := range map[string]string{
+		"deploy.yaml": `name: deploy
+hooks: [ci]
+steps:
+  - id: received
+    type: shell
+    cmd: "printf '%s|%s|%s' {{shellQuote .Inputs.body}} {{shellQuote (index .Inputs.headers \"x-event\")}} {{shellQuote .Inputs.query}}"
+`,
+		"release.yaml": `name: release
+hooks: [ci]
+inputs:
+  target:
+    required: true
+steps:
+  - id: tag
+    type: shell
+    cmd: "echo {{shellQuote .Inputs.target}}"
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(workflows, name), []byte(definition), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listHooks := map[string]any{"action": "hooks"}
+
+	_, auto := runningThread(t, h, "Auto", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(auto)), "xo_workflow", listHooks); !failed {
+		t.Fatalf("an agent outside full access read the hook URLs: %s", text)
+	}
+	_, tools := runningThread(t, h, "Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	listed := reply[struct {
+		Hooks []struct{ Workflow, Name, Path, URL string }
+	}](t, agent(t, overHTTP(tools)), "xo_workflow", listHooks)
+	if len(listed.Hooks) != 2 || listed.Hooks[0].Workflow != "deploy" || listed.Hooks[1].Workflow != "release" ||
+		listed.Hooks[0].Name != "ci" || !strings.HasSuffix(listed.Hooks[0].URL, listed.Hooks[0].Path) ||
+		listed.Hooks[0].URL == listed.Hooks[1].URL {
+		t.Fatalf("expected a URL for the ci hook of deploy and of release, got %+v", listed.Hooks)
+	}
+	hook := listed.Hooks[0].URL
+	send := func(method, target, body string, header map[string]string) (int, string) {
+		t.Helper()
+		request, err := http.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range header {
+			request.Header.Set(name, value)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		answer, _ := io.ReadAll(response.Body)
+		return response.StatusCode, string(answer)
+	}
+
+	for _, attempt := range []struct {
+		name, method, target, body string
+		header                     map[string]string
+		want                       int
+	}{
+		{"a guessed token", http.MethodPost, strings.TrimSuffix(hook, listed.Hooks[0].Path) + "/hooks/guessed", "", nil, http.StatusNotFound},
+		{"a GET a web page can send", http.MethodGet, hook, "", nil, http.StatusMethodNotAllowed},
+		{"a cross-site POST from a browser", http.MethodPost, hook, "", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"a body over 1 MiB", http.MethodPost, hook, strings.Repeat("x", 1<<20+1), nil, http.StatusRequestEntityTooLarge},
+		{"a request without the input release needs", http.MethodPost, listed.Hooks[1].URL, "", nil, http.StatusBadRequest},
+	} {
+		if status, answer := send(attempt.method, attempt.target, attempt.body, attempt.header); status != attempt.want {
+			t.Errorf("%s got %d instead of %d: %s", attempt.name, status, attempt.want, answer)
+		}
+	}
+	if runs, err := h.Store.Workflows().ListRuns(ctx, store.WorkflowRunFilter{}); err != nil || len(runs) > 0 {
+		t.Fatalf("refused requests started runs: %+v (err=%v)", runs, err)
+	}
+
+	status, answer := send(http.MethodPost, hook+"?env=prod", `{"ref":"main"}`, map[string]string{"X-Event": "push"})
+	var accepted struct {
+		RunID domain.WorkflowRunID `json:"runId"`
+	}
+	if err := json.Unmarshal([]byte(answer), &accepted); status != http.StatusAccepted || err != nil || accepted.RunID == "" {
+		t.Fatalf("expected the hook to accept the request with a run id, got %d %s", status, answer)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		detail, ok, err := workflow.NewRunner(h.Store, nil).GetRun(ctx, accepted.RunID)
+		if err != nil || !ok {
+			t.Fatalf("GetRun: ok=%v err=%v", ok, err)
+		}
+		if detail.Run.Status == domain.WorkflowRunCompleted {
+			if got := detail.Steps[0].Output; got != `{"ref":"main"}|push|env=prod` {
+				t.Fatalf("the run did not get the request as its input, step printed %q", got)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the run the hook started did not complete: %+v", detail.Run)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestTheBridgeServesTheToolsOverStdio(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))

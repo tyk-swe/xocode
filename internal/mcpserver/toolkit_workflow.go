@@ -15,7 +15,7 @@ import (
 func (b *toolkitBuilder) registerWorkflowTools() {
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_workflow",
-		Description: "Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. Agents may signal wait steps, but only the user answers or withdraws questions.",
+		Description: "Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. hooks lists the URLs that start a run of a workflow declaring `hooks` when POSTed to, with the request's headers, query and body as inputs, and needs a full-access caller outside plan mode. Agents may signal wait steps, but only the user answers or withdraws questions.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleWorkflow)
 }
@@ -66,7 +66,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		}
 		return map[string]any{"questions": asks}, nil
 	case "hooks":
-		return map[string]any{"hooks": []any{}}, nil
+		return b.listHooks(ctx)
 	case "store":
 		entries, err := wfStore.ListKV(ctx, input.Key)
 		if err != nil {
@@ -140,11 +140,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err != nil || !ok {
 			return nil, fail(ErrCodeOrchestrationError, "project not found for workflow start")
 		}
-		homeDir := ""
-		if b.backend.Config != nil {
-			homeDir = b.backend.Config().HomeDir
-		}
-		def, found, err := workflow.FindByNameOrPath(homeDir, proj.WorkspaceRoot, input.Workflow)
+		def, found, err := workflow.FindByNameOrPath(b.backend.homeDir(), proj.WorkspaceRoot, input.Workflow)
 		if err != nil {
 			return nil, fail(ErrCodeInvalidRequest, err.Error())
 		}
@@ -193,6 +189,35 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
 	}
+}
+
+func (b *toolkitBuilder) listHooks(ctx context.Context) (any, error) {
+	const op = "xo_workflow hooks"
+	if _, err := b.workflowRunner(op); err != nil {
+		return nil, err
+	}
+	if err := requireHostAccessCaller(ctx, b.backend, b.scope, op); err != nil {
+		return nil, err
+	}
+	proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, b.scope.ProjectID, false)
+	if err != nil || !ok {
+		return nil, fail(ErrCodeOrchestrationError, "project not found for workflow hooks")
+	}
+	defs, err := workflow.Discover(b.backend.homeDir(), proj.WorkspaceRoot)
+	if err != nil {
+		return nil, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	hooks := []workflowHook{}
+	for _, def := range defs {
+		for _, name := range def.Hooks {
+			hook, ok := b.hooks.publish(hookAddress{project: proj.ID, workflow: def.Name, name: name})
+			if !ok {
+				return nil, fail(ErrCodeCapabilityDenied, "workflow hooks are unavailable")
+			}
+			hooks = append(hooks, hook)
+		}
+	}
+	return map[string]any{"hooks": hooks}, nil
 }
 
 func (b *toolkitBuilder) workflowRunner(op string) (*workflow.Runner, error) {

@@ -47,6 +47,7 @@ type Definition struct {
 	Title       string               `yaml:"title,omitempty" json:"title,omitempty"`
 	Concurrency int                  `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
 	Inputs      map[string]InputSpec `yaml:"inputs,omitempty" json:"inputs,omitempty"`
+	Hooks       []string             `yaml:"hooks,omitempty" json:"hooks,omitempty"`
 	Steps       []StepSpec           `yaml:"steps" json:"steps"`
 
 	SourcePath string `yaml:"-" json:"sourcePath,omitempty"`
@@ -211,6 +212,15 @@ func validateDefinitionBody(def Definition) error {
 			if _, err := coerceInputValue(inputName, t, spec.Default); err != nil {
 				return fmt.Errorf("input %q default: %w", inputName, err)
 			}
+		}
+	}
+
+	for i, hook := range def.Hooks {
+		if strings.TrimSpace(hook) == "" {
+			return fmt.Errorf("hook[%d] needs a name", i)
+		}
+		if slices.Contains(def.Hooks[:i], hook) {
+			return fmt.Errorf("duplicate hook %q", hook)
 		}
 	}
 

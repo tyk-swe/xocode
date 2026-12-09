@@ -22,6 +22,7 @@ var (
 	ErrAskNotFound      = errors.New("workflow ask not found")
 	ErrAskNotPending    = errors.New("workflow ask is not pending")
 	ErrConcurrencyLimit = errors.New("workflow concurrency limit reached")
+	ErrInvalidInput     = errors.New("invalid workflow input")
 	ErrNoAgentRunner    = errors.New("workflow agent runner is not configured")
 )
 
@@ -238,24 +239,54 @@ func (r *Runner) Start(
 	inputs map[string]any,
 	dedupeKey string,
 ) (domain.WorkflowRun, error) {
+	prep, run, err := r.begin(ctx, def, projectID, workDir, inputs, dedupeKey)
+	if err != nil || prep == nil {
+		return run, err
+	}
+	return r.executeRun(prep)
+}
+
+func (r *Runner) StartInBackground(
+	ctx context.Context,
+	def Definition,
+	projectID domain.ProjectID,
+	workDir string,
+	inputs map[string]any,
+) (domain.WorkflowRun, error) {
+	prep, run, err := r.begin(context.WithoutCancel(ctx), def, projectID, workDir, inputs, "")
+	if err != nil || prep == nil {
+		return run, err
+	}
+	go func() { _, _ = r.executeRun(prep) }()
+	return run, nil
+}
+
+func (r *Runner) begin(
+	ctx context.Context,
+	def Definition,
+	projectID domain.ProjectID,
+	workDir string,
+	inputs map[string]any,
+	dedupeKey string,
+) (*preparedRun, domain.WorkflowRun, error) {
 	normalizeDefinition(&def)
 	if err := Validate(def); err != nil {
-		return domain.WorkflowRun{}, err
+		return nil, domain.WorkflowRun{}, err
 	}
 	resolvedInputs, err := ResolveInputs(def, inputs)
 	if err != nil {
-		return domain.WorkflowRun{}, err
+		return nil, domain.WorkflowRun{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
 	prep, existing, err := r.prepareStart(ctx, def, projectID, workDir, resolvedInputs, dedupeKey)
 	if err != nil {
-		return domain.WorkflowRun{}, err
+		return nil, domain.WorkflowRun{}, err
 	}
 	if existing != nil {
-		return *existing, nil
+		return nil, *existing, nil
 	}
 	r.emit(EventRunStarted, prep.run, nil, nil)
-	return r.executeRun(prep)
+	return prep, prep.run, nil
 }
 
 func (r *Runner) prepareStart(

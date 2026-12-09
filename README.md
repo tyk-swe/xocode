@@ -47,7 +47,7 @@
 - **Subagents & Durable Workflows**
   - Claude Code, Codex and ACP agents get the `orchestrator_capabilities`, `delegate_task`, `task_status` and `task_cancel` tools from an MCP server that xocode runs on `127.0.0.1`. Agents can call them without asking for approval. Delegated threads do not get these tools.
   - Each provider session has its own token, which stops working when the session ends. Claude Code reads it from a private file in `~/.xocode/run`, Codex receives it in its thread settings, and ACP agents start `xocode mcp-bridge` with it in the environment. Any program running as your user that can read the token can call these tools for that thread.
-  - Tools that act as you outside the agent's sandbox without an approval prompt only work for threads in Full access outside Plan mode. That covers opening, editing, reviewing and merging pull requests, rerunning checks, filing and changing issues, cloning a repository, registering a project folder, saving project scripts, adding or changing MCP servers, changing the custom instructions every agent gets, and starting a thread in an existing folder. A worktree handoff from any other thread skips the project's setup scripts, and Plan mode threads cannot hand off at all.
+  - Tools that act as you outside the agent's sandbox without an approval prompt only work for threads in Full access outside Plan mode. That covers opening, editing, reviewing and merging pull requests, rerunning checks, filing and changing issues, cloning a repository, registering a project folder, saving project scripts, adding or changing MCP servers, changing the custom instructions every agent gets, reading the URLs that start workflow runs, and starting a thread in an existing folder. A worktree handoff from any other thread skips the project's setup scripts, and Plan mode threads cannot hand off at all.
   - When a scheduled task fires in a thread that has since been given more permissions than the task was saved with, that run fails with a note instead of starting. A prompt that waits behind a turn already running is checked again when it starts or is moved into the running turn, so raising the thread's permissions while it waits makes it fail the same way. If you raise the thread's permissions while a scheduled run is going, your own messages to that run are still delivered. Only a thread with at least the task's permissions can run, change or delete a task, and a run that xocode was starting when it stopped shows as failed after the restart.
   - An agent can only send a message to, edit a queued message in, or answer a question in another thread that has no more permissions than its own. A message it queues there is checked again when it starts, the same way as a scheduled prompt. Picking a model option that sets the provider's own permission mode, such as an ACP agent's mode, also needs a thread in Full access outside Plan mode.
   - A delegated task runs in its own child thread, in the parent's checkout or in a worktree created from the parent's last commit. It never has more permissions than its parent and cannot delegate further. A thread can have 8 tasks running at a time.
@@ -437,6 +437,19 @@ xocode workflow withdraw <run-id> gate --reason "release window passed"
 ```
 
 A signal wakes the step it names, or the oldest wait on that workflow and channel, and resumes the run. It fails when nothing is waiting. A wait step takes any JSON value, and an ask step takes `{"choice":"approve","reason":"optional"}`. Withdrawing an ask ends it with an empty choice and the given reason, and the run carries on.
+
+A workflow that lists `hooks` can also be started over HTTP:
+
+```yaml
+name: on-push
+hooks: [github]
+steps:
+  - id: triage
+    type: agent
+    prompt: 'Look at this {{index .Inputs.headers "x-github-event"}} event: {{.Inputs.body}}'
+```
+
+Ask an agent for the workflow's hooks, which it reads with the `hooks` action of the `xo_workflow` tool, to get one URL per hook on the MCP server xocode runs on `127.0.0.1`. A `POST` to that URL starts a run with the request's `headers` (names in lower case), raw `query` string and `body` as inputs, and answers `202` with the `runId` once the run is stored. Each URL holds a random secret that only the running xocode process knows, so the URLs change when xocode restarts. Only agents in Full access outside Plan mode can list them, but a URL starts runs for anyone who has it, including an agent that reads it in another thread's transcript, so treat it like a password. Requests a web page sends from another site are refused, and bodies are limited to 1 MiB.
 
 ## Architecture Overview
 

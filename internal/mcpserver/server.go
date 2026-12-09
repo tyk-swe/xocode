@@ -123,6 +123,7 @@ type Server struct {
 	cfg      Config
 	exposure *exposureTracker
 	uploads  *uploadStore
+	hooks    *hookStore
 
 	mu        sync.Mutex
 	url       string
@@ -137,6 +138,7 @@ func New(cfg Config) *Server {
 		cfg:      cfg,
 		exposure: newExposureTracker(),
 		uploads:  newUploadStore(),
+		hooks:    newHookStore(),
 		callers:  map[[sha256.Size]byte]InvocationScope{},
 	}
 }
@@ -153,6 +155,7 @@ func (s *Server) Serve(backend Backend) error {
 	}
 	baseURL := "http://" + listener.Addr().String()
 	s.uploads.configure(baseURL, configDir)
+	s.hooks.configure(baseURL)
 
 	schemas := mcp.NewSchemaCache()
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
@@ -163,12 +166,14 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, schemas, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, schemas, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
+	sameOrigin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
-	mux.Handle(endpointPath, http.NewCrossOriginProtection().Handler(s.authenticated(tools)))
-	mux.Handle(uploadPathPrefix, http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.handleUpload)))
+	mux.Handle(endpointPath, sameOrigin.Handler(s.authenticated(tools)))
+	mux.Handle(uploadPathPrefix, sameOrigin.Handler(http.HandlerFunc(s.handleUpload)))
+	mux.Handle("POST "+hookPathPrefix+"{token}", sameOrigin.Handler(hookEndpoint{backend: backend, hooks: s.hooks}))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 
 	s.mu.Lock()
@@ -363,6 +368,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	clear(s.callers)
 	s.mu.Unlock()
 	s.uploads.clear()
+	s.hooks.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
@@ -386,6 +392,7 @@ func (s *Server) Close() error {
 	clear(s.callers)
 	s.mu.Unlock()
 	s.uploads.clear()
+	s.hooks.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}

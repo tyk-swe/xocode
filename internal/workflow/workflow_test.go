@@ -187,6 +187,21 @@ steps:
 		}
 	})
 
+	t.Run("duplicate hook", func(t *testing.T) {
+		raw := `
+name: dup-hook
+hooks: [ci, ci]
+steps:
+  - id: check
+    type: shell
+    cmd: echo 1
+`
+		_, err := workflow.Parse([]byte(raw), "")
+		if err == nil || !strings.Contains(err.Error(), "duplicate hook") {
+			t.Fatalf("expected duplicate hook error, got: %v", err)
+		}
+	})
+
 	t.Run("invalid runtime_mode and template syntax", func(t *testing.T) {
 		badMode := `
 name: bad-mode
@@ -1377,6 +1392,65 @@ steps:
 	}
 	if detail.Steps[1].Output != "after:resumed-ok" {
 		t.Fatalf("unexpected step2 output: %q", detail.Steps[1].Output)
+	}
+}
+
+func TestStartInBackgroundReturnsOnceStoredAndOutlivesItsCaller(t *testing.T) {
+	t.Parallel()
+	st, _ := openTestStore(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			close(started)
+			<-release
+			return workflow.AgentStepResult{ThreadID: req.ThreadID, Output: "done"}, ctx.Err()
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	events, unsubscribe := runner.Subscribe(16)
+	defer unsubscribe()
+	def, err := workflow.Parse([]byte(`
+name: from-a-hook
+steps:
+  - id: work
+    type: agent
+    prompt: "handle {{.Inputs.body}}"
+`), "from-a-hook.yaml")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	caller, hangUp := context.WithCancel(context.Background())
+	run, err := runner.StartInBackground(caller, def, domain.NewProjectID(), t.TempDir(), map[string]any{"body": "push"})
+	if err != nil {
+		t.Fatalf("StartInBackground: %v", err)
+	}
+	stored, ok, err := st.Workflows().GetRun(context.Background(), run.ID)
+	if err != nil || !ok || stored.Status != domain.WorkflowRunRunning {
+		t.Fatalf("expected the run stored as running when StartInBackground returns, got %+v (ok=%v err=%v)", stored, ok, err)
+	}
+	<-started
+	hangUp()
+	close(release)
+
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.Run.ID != run.ID || (event.Type != workflow.EventRunCompleted && event.Type != workflow.EventRunPaused) {
+				continue
+			}
+			if event.Type != workflow.EventRunCompleted {
+				t.Fatalf("the run stopped with its caller: %s", event.Type)
+			}
+			if prompt := agent.Calls()[0].Prompt; prompt != "handle push" {
+				t.Fatalf("the run did not get its inputs, prompt %q", prompt)
+			}
+			return
+		case <-timeout:
+			t.Fatal("timed out waiting for the run to finish")
+		}
 	}
 }
 

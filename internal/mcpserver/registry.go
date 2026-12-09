@@ -33,6 +33,13 @@ type Backend struct {
 	UpdateConfig func(func(*config.Config) error) (config.Config, error)
 }
 
+func (b Backend) homeDir() string {
+	if b.Config == nil {
+		return ""
+	}
+	return b.Config().HomeDir
+}
+
 type pendingUpload struct {
 	ID        string
 	Name      string
@@ -58,6 +65,7 @@ type toolkitBuilder struct {
 	scope    InvocationScope
 	exposure *exposureTracker
 	uploads  *uploadStore
+	hooks    *hookStore
 	tools    []registeredTool
 }
 
@@ -165,7 +173,7 @@ type toolCallInput struct {
 	Arguments any    `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
 	server := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemas,
@@ -175,6 +183,7 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		scope:    scope,
 		exposure: exposure,
 		uploads:  uploads,
+		hooks:    hooks,
 	}
 	b.buildAll()
 
