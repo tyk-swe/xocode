@@ -526,6 +526,27 @@ func TestACompactionStoppedByAUsageLimitIsNotContinuedAfterTheReset(t *testing.T
 	}
 }
 
+func TestAnIdleCompactionUsesTheModelSettingsItsCacheWasWrittenWith(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+	next := domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-2"}
+	if _, err := h.Engine.Dispatch(t.Context(), domain.ThreadModelSelectionSetCommand{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadModelSelectionSet), ModelSelection: next}); err != nil {
+		t.Fatalf("pick the next model: %v", err)
+	}
+	schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(compactable)).tick(t.Context())
+	proj := h.WaitFor(threadID, "compaction completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	starts := h.Mock.StartCalls()
+	if len(starts) != 2 || starts[1].ModelSelection.Model != starts[0].ModelSelection.Model {
+		t.Fatalf("the compaction must reuse the cached turn's model, provider starts = %+v", starts)
+	}
+	if proj.Thread.ModelSelection.Model != next.Model {
+		t.Fatalf("the compaction replaced the model picked for the next message: %+v", proj.Thread.ModelSelection)
+	}
+}
+
 func TestIdleCompactionOnlyGoesToProvidersThatCanCompact(t *testing.T) {
 	t.Parallel()
 	expiresAt := time.Now().UTC().Add(time.Hour)
@@ -576,6 +597,9 @@ func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
 		}},
 		{"with a pending request", due, func(p *domain.ThreadProjection) {
 			p.RuntimeRequests = []domain.RuntimeRequest{{ID: domain.NewRuntimeRequestID(), Status: domain.RuntimeRequestPending}}
+		}},
+		{"with a plan awaiting review", due, func(p *domain.ThreadProjection) {
+			p.TurnItems = []domain.TurnItem{{ID: domain.NewTurnItemID(), Type: domain.TurnItemProposedPlan, RunID: &p.Runs[0].ID, Status: domain.TurnItemStatusCompleted}}
 		}},
 		{"right after a compaction", due, func(p *domain.ThreadProjection) { p.Messages[0].Text = domain.CompactCommand }},
 		{"after switching provider", due, func(p *domain.ThreadProjection) { p.Thread.ProviderInstanceID = "codex" }},

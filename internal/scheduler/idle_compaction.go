@@ -48,6 +48,7 @@ func (s *Scheduler) compactIdleThreads(ctx context.Context, now time.Time) {
 			},
 			MessageID:      domain.MessageID("msg_idle_compact_" + string(run.ID)),
 			Text:           domain.CompactCommand,
+			ModelSelection: &run.ModelSelection,
 			DispatchMode:   domain.DispatchMode{Type: domain.DispatchStartImmediately},
 			CreatedBy:      domain.ActorSystem,
 			CreationSource: domain.CreationSourceSystem,
@@ -75,6 +76,9 @@ func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run,
 	busy := slices.ContainsFunc(proj.Runs, func(r domain.Run) bool { return domain.IsRunActive(r.Status) || r.Status == domain.RunStatusQueued }) ||
 		slices.ContainsFunc(proj.RuntimeRequests, func(req domain.RuntimeRequest) bool { return req.Status == domain.RuntimeRequestPending }) ||
 		slices.ContainsFunc(thread.BackgroundWaits, func(wait domain.BackgroundWaitTask) bool { return wait.Awaited }) ||
+		slices.ContainsFunc(proj.TurnItems, func(item domain.TurnItem) bool {
+			return item.Type == domain.TurnItemProposedPlan && item.Status != domain.TurnItemStatusCancelled && item.RunID != nil && *item.RunID == run.ID
+		}) ||
 		len(proj.RunningSubagents()) > 0
 	usage := proj.ActiveContextUsage()
 	return run, !busy && usage.UsedTokens >= idleCompactionMinTokens &&
