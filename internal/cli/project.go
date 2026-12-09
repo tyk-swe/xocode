@@ -98,7 +98,7 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := errors.Join(a.Engine().RemoveProject(ctx, proj.ID), a.Drain(ctx)); err != nil {
+				if err := errors.Join(a.RemoveProject(ctx, proj), a.Drain(ctx)); err != nil {
 					return err
 				}
 				return st.writeResult(cmd, map[string]any{"removed": true, "project": proj},

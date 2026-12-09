@@ -44,12 +44,16 @@ func jiraIssueJSON(key, status, category string) map[string]any {
 func newFakeJira(t *testing.T) *trackerFake {
 	t.Helper()
 	f := &trackerFake{}
+	resolved := jiraIssueJSON("WEB-6", "Done", "done")
+	resolved["transitions"] = []map[string]any{{"id": "41", "name": "Reopen", "to": map[string]any{"name": "In Progress", "statusCategory": map[string]any{"key": "indeterminate"}}}}
 	routes := map[string]any{
 		"GET /rest/api/3/myself":                          map[string]any{"accountId": "5b12"},
 		"GET /rest/api/3/project/WEB":                     map[string]any{"key": "WEB"},
 		"POST /rest/api/3/search/jql":                     map[string]any{"issues": []any{jiraIssueJSON("WEB-7", "In Progress", "indeterminate")}},
 		"GET /rest/api/3/issue/WEB-7":                     jiraIssueJSON("WEB-7", "In Progress", "indeterminate"),
 		"GET /rest/api/3/issue/WEB-8":                     jiraIssueJSON("WEB-8", "To Do", "new"),
+		"GET /rest/api/3/issue/WEB-6":                     resolved,
+		"POST /rest/api/3/issue/WEB-6/transitions":        nil,
 		"GET /rest/api/3/issue/createmeta/WEB/issuetypes": map[string]any{"issueTypes": []map[string]any{{"id": "10003", "name": "Sub-task", "subtask": true}, {"id": "10002", "name": "Bug"}, {"id": "10001", "name": "Task"}}},
 		"GET /rest/api/3/user/assignable/search":          []map[string]any{{"accountId": "5b10", "displayName": "Ana Lima", "emailAddress": "ana@example.com"}, {"accountId": "5b11", "displayName": "Anabel Ruiz"}},
 		"POST /rest/api/3/issue":                          map[string]any{"id": "10008", "key": "WEB-8"},
@@ -61,6 +65,10 @@ func newFakeJira(t *testing.T) *trackerFake {
 		f.record(strings.TrimSpace(r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery + " " + string(body)))
 		if user, pass, ok := r.BasicAuth(); r.Host != "team.atlassian.net" || !ok || user != "me@example.com" || pass != "jira-token" {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/rest/api/3/issue" && strings.Contains(string(body), "Flaky") {
+			_, _ = io.WriteString(w, `{"id":"10009","key":"WEB-9"}`)
 			return
 		}
 		reply, ok := routes[r.Method+" "+r.URL.EscapedPath()]
@@ -126,7 +134,16 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 		t.Fatalf("Verify with a rejected token returned %v", err)
 	}
 
-	listed, err := client.ListIssues(ctx, "", "closed", `crash "empty"`, 10)
+	html := &trackerFake{Server: httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html>Log in</html>")
+	}))}
+	t.Cleanup(html.Close)
+	if err := newJiraForTest(t, html, "team", "web").Verify(ctx); err == nil {
+		t.Fatal("Verify accepted a login page")
+	}
+
+	listed, err := client.ListIssues(ctx, "", "closed", `crash "empty" (timeout`, 10)
 	if err != nil || len(listed) != 1 || listed[0].Key != "WEB-7" || listed[0].Host != "team.atlassian.net" || listed[0].Scope != "WEB" ||
 		listed[0].URL != "https://team.atlassian.net/browse/WEB-7" || !slices.Equal(listed[0].Assignees, []string{"Ana Lima"}) {
 		t.Fatalf("ListIssues = %+v, %v", listed, err)
@@ -167,10 +184,22 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if _, err := client.SetIssueState(ctx, "", "WEB-7", "closed"); err != nil {
 		t.Fatalf("SetIssueState closed: %v", err)
 	}
+	for key, state := range map[string]string{"WEB-7": "open", "WEB-8": "reopen", "WEB-6": "closed"} {
+		if item, err := client.SetIssueState(ctx, "", key, state); err != nil || item.Key != key {
+			t.Fatalf("SetIssueState %s %s = %+v, %v", key, state, item, err)
+		}
+	}
+	if reopened, err := client.SetIssueState(ctx, "", "WEB-6", "open"); err != nil || reopened.Key != "WEB-6" {
+		t.Fatalf("reopening a resolved issue = %+v, %v", reopened, err)
+	}
+	flaky, err := client.CreateIssue(ctx, "", "Flaky test", "", nil, nil)
+	if err != nil || flaky.Key != "WEB-9" || flaky.URL != "https://team.atlassian.net/browse/WEB-9" {
+		t.Fatalf("an issue Jira created but could not read back = %+v, %v", flaky, err)
+	}
 
 	calls := jira.recorded()
 	for prefix, want := range map[string]string{
-		"POST /rest/api/3/search/jql?": `{"jql":"project = \"WEB\" AND statusCategory = Done AND text ~ \"crash \\\"empty\\\"\" ORDER BY updated DESC","maxResults":10,"fields":["summary","status","labels","assignee","updated"]}`,
+		"POST /rest/api/3/search/jql?": `{"jql":"project = \"WEB\" AND statusCategory = Done AND text ~ \"crash \\\"empty\\\" \\\\(timeout\" ORDER BY updated DESC","maxResults":10,"fields":["summary","status","labels","assignee","updated"]}`,
 		"POST /rest/api/3/issue?": `{"fields":{"project":{"key":"WEB"},"issuetype":{"id":"10001"},"summary":"Crash on empty input","labels":["bug"],"assignee":{"accountId":"5b10"},
 			"description":{"type":"doc","version":1,"content":[
 				{"type":"paragraph","content":[{"type":"text","text":"Steps:"}]},
@@ -181,6 +210,7 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 					{"type":"text","text":" for List"},{"type":"text","text":"<String>"}]}]}}}`,
 		"POST /rest/api/3/issue/WEB-7/comment?":     `{"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Reproduced"}]}]}}`,
 		"POST /rest/api/3/issue/WEB-7/transitions?": `{"transition":{"id":"31"}}`,
+		"POST /rest/api/3/issue/WEB-6/transitions?": `{"transition":{"id":"41"}}`,
 	} {
 		if got, ok := jiraCall(calls, strings.TrimSuffix(prefix, " ")); !ok || !sameJSON(got, want) {
 			t.Errorf("Jira received %s %s, want %s", prefix, got, want)
@@ -189,7 +219,7 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if !slices.Contains(calls, "GET /rest/api/3/user/assignable/search?project=WEB&query=ana%40example.com") {
 		t.Errorf("the assignee was not looked up among the project's assignable people:\n%s", strings.Join(calls, "\n"))
 	}
-	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 1 {
+	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 2 {
 		t.Errorf("a refused state change was still sent:\n%s", strings.Join(calls, "\n"))
 	}
 }
@@ -210,5 +240,34 @@ func TestJiraTrackerOnlyTalksToAJiraCloudSiteOverHTTPS(t *testing.T) {
 		if tracker, err := JiraTracker(site, "WEB", "me@example.com"); err != nil || tracker.Site != want {
 			t.Errorf("JiraTracker(%q) = %+v, %v, want site %s", site, tracker, err, want)
 		}
+	}
+}
+
+func TestJiraBodiesStayValidADFAndReadBackIntact(t *testing.T) {
+	t.Parallel()
+	written, err := json.Marshal(markdownToADF("- # Reproduction\n- > quoted\n\n  ***\n\n> ---\n> # Note\n\n![](https://ci.example/shot.png) and ![screenshot](https://ci.example/2.png)"))
+	want := `{"type":"doc","version":1,"content":[
+		{"type":"bulletList","content":[
+			{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Reproduction"}]}]},
+			{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"quoted"}]}]}]},
+		{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"Note"}]}]},
+		{"type":"paragraph","content":[
+			{"type":"text","text":"https://ci.example/shot.png","marks":[{"type":"link","attrs":{"href":"https://ci.example/shot.png"}}]},
+			{"type":"text","text":" and "},
+			{"type":"text","text":"screenshot","marks":[{"type":"link","attrs":{"href":"https://ci.example/2.png"}}]}]}]}`
+	if err != nil || !sameJSON(string(written), want) {
+		t.Fatalf("markdownToADF wrote %s, %v", written, err)
+	}
+
+	stored := `{"type":"doc","version":1,"content":[
+		{"type":"paragraph","content":[{"type":"text","text":"run "},{"type":"text","text":"a ` + "`b`" + ` c","marks":[{"type":"code"}]},{"type":"text","text":" then "},{"type":"text","text":"` + "`x" + `","marks":[{"type":"code"}]}]},
+		{"type":"codeBlock","content":[{"type":"text","text":"` + "```\\nnested\\n```" + `"}]}]}`
+	markdown := adfToMarkdown(json.RawMessage(stored))
+	if back, err := json.Marshal(markdownToADF(markdown)); err != nil || !sameJSON(string(back), stored) {
+		t.Fatalf("code with backticks read back as %q, which writes %s", markdown, back)
+	}
+	due := adfToMarkdown(json.RawMessage(`{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Due "},{"type":"date","attrs":{"timestamp":"1767225600000"}}]}]}`))
+	if due != "Due 2026-01-01" {
+		t.Fatalf("a date read back as %q", due)
 	}
 }

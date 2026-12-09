@@ -155,6 +155,9 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 	if _, err := client.ReadIssue(ctx, "", "eng-404"); err == nil || !strings.Contains(err.Error(), "Entity not found") {
 		t.Fatalf("reading a missing issue returned %v", err)
 	}
+	if _, err := client.ReadIssue(ctx, "", "https://linear.app/other/issue/ENG-2/filter-crashes"); err == nil || !strings.Contains(err.Error(), "other") {
+		t.Fatalf("an issue URL from another Linear workspace returned %v", err)
+	}
 
 	before := len(linear.recorded())
 	if _, err := client.CreateIssue(ctx, "", "Two owners", "", nil, []string{"ana", "bo"}); !errors.Is(err, ErrUnsupported) {
@@ -178,6 +181,9 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 	}
 	if _, err := client.SetIssueState(ctx, "", "ENG-2", "Shipping"); err == nil || !strings.Contains(err.Error(), "Backlog, Todo, In Progress, Done, Canceled") {
 		t.Fatalf("an unknown state returned %v", err)
+	}
+	if still, err := client.SetIssueState(ctx, "", "ENG-2", "open"); err != nil || still.State != "In Progress" {
+		t.Fatalf("SetIssueState open on a started issue = %+v, %v", still, err)
 	}
 	moved, err := client.SetIssueState(ctx, "", "ENG-2", "closed")
 	if err != nil || moved.State != "Done" {

@@ -3238,8 +3238,14 @@ func runWithStdin(t *testing.T, homeDir, stdin string, args ...string) (string, 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
+	linear := linearAPI(func(r *http.Request) (*http.Response, error) {
+		if held := filesHolding(t, homeDir, r.Header.Get("Authorization")); len(held) != 0 {
+			t.Errorf("the API key was written to %v before Linear accepted it", held)
+		}
+		return fakeLinearTeam(r)
+	})
 	root := cli.NewRootCommand(
-		cli.WithAppOptions(app.WithHTTPClient(&http.Client{Transport: linearAPI(fakeLinearTeam)})),
+		cli.WithAppOptions(app.WithHTTPClient(&http.Client{Transport: linear})),
 		cli.WithStreams(&stdout, &stderr),
 	)
 	root.SetIn(strings.NewReader(stdin))
@@ -3310,5 +3316,15 @@ func TestProjectTrackerKeepsItsTokenInTheSecretsStoreOnly(t *testing.T) {
 	}
 	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 0 || trackerOf() != nil {
 		t.Fatalf("after clearing, the API key is still in %v and the tracker is %+v", held, trackerOf())
+	}
+
+	if _, err := runWithStdin(t, homeDir, "lin_api_good\n", "project", "tracker", "linear", repoDir, "--team", "eng"); err != nil {
+		t.Fatalf("project tracker linear again: %v", err)
+	}
+	if _, err := runWithStdin(t, homeDir, "", "project", "remove", repoDir); err != nil {
+		t.Fatalf("project remove: %v", err)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 0 {
+		t.Fatalf("the API key outlived its project in %v", held)
 	}
 }

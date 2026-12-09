@@ -3,9 +3,11 @@ package forge
 import (
 	"cmp"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -70,8 +72,23 @@ func adfCodeBlock(n ast.Node, source []byte, language string) adfNode {
 	return adfNode{Type: block.Type, Attrs: map[string]any{"language": language}, Content: block.Content}
 }
 
+func adfNestedBlocks(parent ast.Node, source []byte) []adfNode {
+	return adfEach(parent, func(n ast.Node) []adfNode {
+		switch n := n.(type) {
+		case *ast.Heading:
+			return []adfNode{{Type: "paragraph", Content: adfInlines(n, source, nil)}}
+		case *ast.Blockquote:
+			return adfNestedBlocks(n, source)
+		case *ast.ThematicBreak:
+			return nil
+		default:
+			return adfBlock(n, source)
+		}
+	})
+}
+
 func adfListItem(item ast.Node, source []byte) []adfNode {
-	content := adfBlocks(item, source)
+	content := adfNestedBlocks(item, source)
 	if len(content) == 0 {
 		return []adfNode{{Type: "listItem", Content: []adfNode{{Type: "paragraph"}}}}
 	}
@@ -95,7 +112,11 @@ func adfBlock(n ast.Node, source []byte) []adfNode {
 	case *ast.CodeBlock:
 		return []adfNode{adfCodeBlock(n, source, "")}
 	case *ast.Blockquote:
-		return []adfNode{{Type: "blockquote", Content: adfBlocks(n, source)}}
+		content := adfNestedBlocks(n, source)
+		if len(content) == 0 {
+			return nil
+		}
+		return []adfNode{{Type: "blockquote", Content: content}}
 	case *ast.ThematicBreak:
 		return []adfNode{{Type: "rule"}}
 	case *ast.HTMLBlock:
@@ -111,6 +132,11 @@ func adfInlines(parent ast.Node, source []byte, marks []adfMark) []adfNode {
 
 func withMark(marks []adfMark, mark adfMark) []adfMark {
 	return append(marks[:len(marks):len(marks)], mark)
+}
+
+func withLink(marks []adfMark, href string) []adfMark {
+	others := slices.DeleteFunc(slices.Clone(marks), func(m adfMark) bool { return m.Type == "link" })
+	return withMark(others, adfMark{Type: "link", Attrs: map[string]any{"href": href}})
 }
 
 func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
@@ -134,7 +160,13 @@ func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 	case *ast.Emphasis:
 		return adfInlines(n, source, withMark(marks, adfMark{Type: map[bool]string{true: "em", false: "strong"}[n.Level == 1]}))
 	case *ast.Link:
-		return adfInlines(n, source, withMark(marks, adfMark{Type: "link", Attrs: map[string]any{"href": string(n.Destination)}}))
+		return adfInlines(n, source, withLink(marks, string(n.Destination)))
+	case *ast.Image:
+		linked := withLink(marks, string(n.Destination))
+		if alt := adfInlines(n, source, linked); len(alt) > 0 {
+			return alt
+		}
+		return adfText(string(n.Destination), linked)
 	case *ast.RawHTML:
 		var raw strings.Builder
 		for i := range n.Segments.Len() {
@@ -143,7 +175,7 @@ func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 		}
 		return adfText(raw.String(), marks)
 	case *ast.AutoLink:
-		return adfText(string(n.Label(source)), withMark(marks, adfMark{Type: "link", Attrs: map[string]any{"href": string(n.URL(source))}}))
+		return adfText(string(n.Label(source)), withLink(marks, string(n.URL(source))))
 	default:
 		return adfInlines(n, source, marks)
 	}
@@ -211,7 +243,9 @@ func markdownBlock(n adfNode) string {
 		start, _ := strconv.Atoi(adfAttr(n, "order"))
 		return markdownList(n, func(i int) string { return strconv.Itoa(max(start, 1)+i) + ". " })
 	case "codeBlock":
-		return "```" + adfAttr(n, "language") + "\n" + markdownInlines(n.Content) + "\n```"
+		code := markdownInlines(n.Content)
+		fence := markdownFence(code, 3)
+		return fence + adfAttr(n, "language") + "\n" + code + "\n" + fence
 	case "blockquote":
 		return "> " + strings.ReplaceAll(markdownBlocks(n.Content), "\n", "\n> ")
 	case "rule":
@@ -237,7 +271,13 @@ func markdownInline(n adfNode) string {
 		return markdownMarked(n.Text, n.Marks)
 	case "hardBreak":
 		return "\n"
-	case "mention", "emoji", "date", "status":
+	case "date":
+		ms, err := strconv.ParseInt(adfAttr(n, "timestamp"), 10, 64)
+		if err != nil {
+			return adfAttr(n, "timestamp")
+		}
+		return time.UnixMilli(ms).UTC().Format(time.DateOnly)
+	case "mention", "emoji", "status":
 		return cmp.Or(adfAttr(n, "text"), adfAttr(n, "shortName"))
 	case "inlineCard":
 		return adfAttr(n, "url")
@@ -247,6 +287,16 @@ func markdownInline(n adfNode) string {
 		return markdownInlines(n.Content)
 	}
 }
+
+func markdownFence(code string, least int) string {
+	longest := 0
+	for _, run := range backtickRuns.FindAllString(code, -1) {
+		longest = max(longest, len(run))
+	}
+	return strings.Repeat("`", max(least, longest+1))
+}
+
+var backtickRuns = regexp.MustCompile("`+")
 
 var markdownMarkRank = map[string]int{"link": 0, "code": 2}
 
@@ -266,7 +316,11 @@ func markdownWrap(value string, marks []adfMark) string {
 	case "link":
 		return "[" + inner + "](" + adfAttr(adfNode{Attrs: marks[0].Attrs}, "href") + ")"
 	case "code":
-		return "`" + inner + "`"
+		fence := markdownFence(inner, 1)
+		if strings.HasPrefix(inner, "`") || strings.HasSuffix(inner, "`") || strings.HasPrefix(inner, " ") && strings.HasSuffix(inner, " ") {
+			return fence + " " + inner + " " + fence
+		}
+		return fence + inner + fence
 	case "strong":
 		return "**" + inner + "**"
 	case "em":

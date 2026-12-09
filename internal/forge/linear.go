@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -111,7 +112,7 @@ func (c *linearClient) teamDetail(ctx context.Context) (linearTeam, []linearName
 		} `json:"issueLabels"`
 	}
 	gql := `query XoTeam($key: String!) {
-	teams(filter: { key: { eq: $key } }) { nodes { id labels(first: 250) { nodes { id name } } members(first: 250) { nodes { id name displayName email } } } }
+	teams(first: 1, filter: { key: { eq: $key } }) { nodes { id labels(first: 250) { nodes { id name } } members(first: 250) { nodes { id name displayName email } } } }
 	issueLabels(first: 250, filter: { team: { null: true } }) { nodes { id name } }
 }`
 	if err := c.query(ctx, gql, map[string]any{"key": c.team}, &data); err != nil {
@@ -203,32 +204,52 @@ func (c *linearClient) ListIssues(ctx context.Context, _ string, state, query st
 	return items, nil
 }
 
-func linearKey(keyOrURL string) (string, error) {
+func linearWorkspace(issueURL string) string {
+	u, err := url.Parse(issueURL)
+	if err != nil {
+		return ""
+	}
+	workspace, _, _ := strings.Cut(strings.Trim(u.Path, "/"), "/")
+	return strings.ToLower(workspace)
+}
+
+func linearKey(keyOrURL string) (key, workspace string, err error) {
 	ref := strings.TrimSpace(keyOrURL)
 	if host, _, key, err := ParseTrackerIssueURL(ref); err == nil && host == linearHost {
-		return key, nil
+		return key, linearWorkspace(ref), nil
 	}
 	if !trackerKeyPattern.MatchString(ref) {
-		return "", fmt.Errorf("%q is not a Linear issue key like ENG-123 or a linear.app issue URL", ref)
+		return "", "", fmt.Errorf("%q is not a Linear issue key like ENG-123 or a linear.app issue URL", ref)
 	}
-	return strings.ToUpper(ref), nil
+	return strings.ToUpper(ref), "", nil
 }
 
 func (c *linearClient) readIssue(ctx context.Context, keyOrURL string) (linearIssue, error) {
-	key, err := linearKey(keyOrURL)
+	issue, workspace, err := c.lookUp(ctx, keyOrURL)
 	if err != nil {
 		return linearIssue{}, err
+	}
+	if found := linearWorkspace(issue.URL); workspace != "" && found != workspace {
+		return linearIssue{}, fmt.Errorf("%s is in the Linear workspace %s, and this API key belongs to %s", keyOrURL, workspace, found)
+	}
+	return issue, nil
+}
+
+func (c *linearClient) lookUp(ctx context.Context, keyOrURL string) (linearIssue, string, error) {
+	key, workspace, err := linearKey(keyOrURL)
+	if err != nil {
+		return linearIssue{}, "", err
 	}
 	var data struct {
 		Issue *linearIssue `json:"issue"`
 	}
 	if err := c.query(ctx, `query XoIssue($id: String!) { issue(id: $id) { `+linearIssueDetail+` } }`, map[string]any{"id": key}, &data); err != nil {
-		return linearIssue{}, err
+		return linearIssue{}, "", err
 	}
 	if data.Issue == nil {
-		return linearIssue{}, fmt.Errorf("Linear has no issue %s that this API key can see", key)
+		return linearIssue{}, "", fmt.Errorf("Linear has no issue %s that this API key can see", key)
 	}
-	return *data.Issue, nil
+	return *data.Issue, workspace, nil
 }
 
 func (c *linearClient) ReadIssue(ctx context.Context, _ string, keyOrURL string) (IssueItem, error) {
@@ -328,13 +349,19 @@ func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, bod
 	return linearItem(issue), nil
 }
 
-func linearPickState(states []linearState, want string) (linearState, bool) {
+func linearPickState(states []linearState, current linearState, want string) (linearState, bool) {
 	name := strings.TrimSpace(want)
 	if i := slices.IndexFunc(states, func(s linearState) bool { return strings.EqualFold(s.Name, name) }); i >= 0 {
 		return states[i], true
 	}
-	opened := []string{"unstarted", "backlog"}
-	types := map[string][]string{"open": opened, "reopen": opened, "closed": {"completed"}, "close": {"completed"}}[strings.ToLower(name)]
+	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
+	if !alias {
+		return linearState{}, false
+	}
+	if wantOpen != slices.Contains(linearClosedTypes, current.Type) {
+		return current, true
+	}
+	types := map[bool][]string{true: {"unstarted", "backlog"}, false: {"completed"}}[wantOpen]
 	for _, t := range types {
 		ofType := slices.DeleteFunc(slices.Clone(states), func(s linearState) bool { return s.Type != t })
 		if len(ofType) > 0 {
@@ -349,9 +376,12 @@ func (c *linearClient) SetIssueState(ctx context.Context, _ string, keyOrURL, st
 	if err != nil {
 		return IssueItem{}, err
 	}
-	target, ok := linearPickState(issue.Team.States.Nodes, state)
+	target, ok := linearPickState(issue.Team.States.Nodes, issue.State, state)
 	if !ok {
 		return IssueItem{}, fmt.Errorf("%s has no %q state, use open, closed, or one of: %s", issue.Identifier, state, strings.Join(linearStateNames(issue.Team.States.Nodes), ", "))
+	}
+	if target.Name == issue.State.Name {
+		return linearItem(issue), nil
 	}
 	var data struct {
 		IssueUpdate struct {

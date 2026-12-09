@@ -20,23 +20,23 @@ func (a *App) openTracker(ctx context.Context, tracker domain.IssueTracker) (for
 	return forge.NewTracker(a.http, tracker, token)
 }
 
-func (a *App) verifyTracker(ctx context.Context, tracker domain.IssueTracker) error {
-	client, err := a.openTracker(ctx, tracker)
-	if err != nil {
-		return err
-	}
-	return client.Verify(ctx)
-}
-
 func (a *App) SetIssueTracker(ctx context.Context, project domain.Project, tracker domain.IssueTracker, token string) (domain.Project, error) {
+	value, err := a.secrets.Reveal(ctx, token)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	client, err := forge.NewTracker(a.http, tracker, value)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	if err := client.Verify(ctx); err != nil {
+		return domain.Project{}, err
+	}
 	ref, err := a.secrets.Put(ctx, token)
 	if err != nil {
 		return domain.Project{}, err
 	}
 	linked := domain.IssueTracker{Kind: tracker.Kind, Scope: tracker.Scope, Site: tracker.Site, Email: tracker.Email, TokenRef: ref}
-	if err := a.verifyTracker(ctx, linked); err != nil {
-		return domain.Project{}, errors.Join(err, a.secrets.Delete(ref))
-	}
 	next := project
 	next.IssueTracker = &linked
 	if err := a.engine.UpdateProject(ctx, next); err != nil {
@@ -52,6 +52,13 @@ func (a *App) ClearIssueTracker(ctx context.Context, project domain.Project) (do
 		return domain.Project{}, err
 	}
 	return next, a.forgetTrackerToken(project)
+}
+
+func (a *App) RemoveProject(ctx context.Context, project domain.Project) error {
+	if err := a.engine.RemoveProject(ctx, project.ID); err != nil {
+		return err
+	}
+	return a.forgetTrackerToken(project)
 }
 
 func (a *App) forgetTrackerToken(project domain.Project) error {

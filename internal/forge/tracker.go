@@ -17,6 +17,8 @@ var (
 	jiraSiteName        = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 )
 
+var issueStateAliases = map[string]bool{"open": true, "reopen": true, "closed": false, "close": false}
+
 type IssueTracker interface {
 	ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error)
 	ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error)

@@ -78,7 +78,20 @@ func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectLis
 	if end < len(projects) {
 		next = &end
 	}
-	return map[string]any{"projects": projects[start:end], "nextCursor": next}, nil
+	page := make([]domain.Project, end-start)
+	for i, p := range projects[start:end] {
+		page[i] = withoutTrackerToken(p)
+	}
+	return map[string]any{"projects": page, "nextCursor": next}, nil
+}
+
+func withoutTrackerToken(p domain.Project) domain.Project {
+	if p.IssueTracker == nil {
+		return p
+	}
+	view := p
+	view.IssueTracker = &domain.IssueTracker{Kind: p.IssueTracker.Kind, Scope: p.IssueTracker.Scope, Site: p.IssueTracker.Site, Email: p.IssueTracker.Email}
+	return view
 }
 
 type projectIDInput struct {
@@ -94,7 +107,7 @@ func (b *toolkitBuilder) handleProjectRead(ctx context.Context, input projectIDI
 	if !ok {
 		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
 	}
-	return p, nil
+	return withoutTrackerToken(p), nil
 }
 
 type projectCreateInput struct {
@@ -139,7 +152,7 @@ func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectC
 	if err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
-	return p, nil
+	return withoutTrackerToken(p), nil
 }
 
 type projectUpdateInput struct {
@@ -178,12 +191,21 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	if err := b.backend.Engine.UpdateProject(ctx, p); err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
-	return p, nil
+	return withoutTrackerToken(p), nil
 }
 
 func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectIDInput) (map[string]any, error) {
+	p, _, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
 	if err := b.backend.Engine.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
 		return nil, mapOrchestratorError(err)
+	}
+	if p.IssueTracker != nil && b.backend.Secrets != nil {
+		if err := b.backend.Secrets.Delete(p.IssueTracker.TokenRef); err != nil {
+			return nil, fail(ErrCodeOrchestrationError, err.Error())
+		}
 	}
 	return map[string]any{"projectId": input.ProjectID, "deleted": true}, nil
 }

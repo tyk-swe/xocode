@@ -74,11 +74,21 @@ func newJiraClient(httpClient *http.Client, site *url.URL, project, email, token
 }
 
 func (c *jiraClient) Verify(ctx context.Context) error {
-	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/myself", nil, nil); err != nil {
+	var me jiraUser
+	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/myself", nil, &me); err != nil {
 		return err
 	}
-	_, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(c.project), nil, nil)
-	return err
+	if me.AccountID == "" {
+		return fmt.Errorf("%s did not answer as Jira Cloud, check the site", c.site)
+	}
+	var project jiraRef
+	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(c.project), nil, &project); err != nil {
+		return err
+	}
+	if !strings.EqualFold(project.Key, c.project) {
+		return fmt.Errorf("Jira project %s was not found on %s", c.project, c.site)
+	}
+	return nil
 }
 
 func (c *jiraClient) key(keyOrURL string) (string, error) {
@@ -123,6 +133,9 @@ func jqlQuote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
+var jiraTextSpecials = strings.NewReplacer(`\`, `\\`, "+", `\+`, "-", `\-`, "&", `\&`, "|", `\|`, "!", `\!`, "(", `\(`, ")", `\)`,
+	"{", `\{`, "}", `\}`, "[", `\[`, "]", `\]`, "^", `\^`, "~", `\~`, "*", `\*`, "?", `\?`, ":", `\:`, "/", `\/`)
+
 func jiraStateClause(state string) ([]string, error) {
 	switch state {
 	case "", "open":
@@ -138,7 +151,7 @@ func jiraStateClause(state string) ([]string, error) {
 
 func jiraTextClause(query string) []string {
 	if q := strings.TrimSpace(query); q != "" {
-		return []string{"text ~ " + jqlQuote(q)}
+		return []string{"text ~ " + jqlQuote(jiraTextSpecials.Replace(q))}
 	}
 	return nil
 }
@@ -254,7 +267,16 @@ func (c *jiraClient) CreateIssue(ctx context.Context, _ string, title, body stri
 	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue", map[string]any{"fields": fields}, &created); err != nil {
 		return IssueItem{}, err
 	}
-	return c.ReadIssue(ctx, "", created.Key)
+	return c.written(ctx, created.Key), nil
+}
+
+func (c *jiraClient) written(ctx context.Context, key string) IssueItem {
+	issue, err := c.readIssue(ctx, key)
+	if err != nil {
+		project, _, _ := strings.Cut(key, "-")
+		return IssueItem{Host: c.host, Scope: project, Key: key, URL: c.site + "/browse/" + key}
+	}
+	return c.item(issue)
 }
 
 func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body string, internal bool) (IssueItem, error) {
@@ -268,22 +290,38 @@ func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body 
 	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", map[string]any{"body": markdownToADF(body)}, nil); err != nil {
 		return IssueItem{}, err
 	}
-	return c.ReadIssue(ctx, "", key)
+	return c.written(ctx, key), nil
 }
 
-func jiraPickTransition(transitions []jiraTransition, want string) (jiraTransition, bool) {
+func jiraNamed(t jiraTransition, name string) bool {
+	return strings.EqualFold(t.To.Name, name) || strings.EqualFold(t.Name, name)
+}
+
+func jiraPickTransition(issue jiraIssue, want string) (jiraTransition, bool) {
 	name := strings.TrimSpace(want)
-	category := map[string]string{"open": "new", "reopen": "new", "closed": "done", "close": "done"}[strings.ToLower(name)]
-	for _, match := range []func(jiraTransition) bool{
-		func(t jiraTransition) bool { return strings.EqualFold(t.To.Name, name) },
-		func(t jiraTransition) bool { return strings.EqualFold(t.Name, name) },
-		func(t jiraTransition) bool { return category != "" && t.To.StatusCategory.Key == category },
-	} {
-		if i := slices.IndexFunc(transitions, match); i >= 0 {
-			return transitions[i], true
+	if i := slices.IndexFunc(issue.Transitions, func(t jiraTransition) bool { return jiraNamed(t, name) }); i >= 0 {
+		return issue.Transitions[i], true
+	}
+	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
+	if !alias {
+		return jiraTransition{}, false
+	}
+	for _, category := range map[bool][]string{true: {"new", "indeterminate"}, false: {"done"}}[wantOpen] {
+		if i := slices.IndexFunc(issue.Transitions, func(t jiraTransition) bool { return t.To.StatusCategory.Key == category }); i >= 0 {
+			return issue.Transitions[i], true
 		}
 	}
 	return jiraTransition{}, false
+}
+
+func jiraAlreadyIn(issue jiraIssue, want string) bool {
+	name := strings.TrimSpace(want)
+	if strings.EqualFold(issue.Fields.Status.Name, name) {
+		return true
+	}
+	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
+	named := slices.ContainsFunc(issue.Transitions, func(t jiraTransition) bool { return jiraNamed(t, name) })
+	return alias && !named && wantOpen == (issue.Fields.Status.StatusCategory.Key != "done")
 }
 
 func (c *jiraClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
@@ -291,15 +329,15 @@ func (c *jiraClient) SetIssueState(ctx context.Context, _ string, keyOrURL, stat
 	if err != nil {
 		return IssueItem{}, err
 	}
-	if strings.EqualFold(issue.Fields.Status.Name, strings.TrimSpace(state)) {
+	if jiraAlreadyIn(issue, state) {
 		return c.item(issue), nil
 	}
-	move, ok := jiraPickTransition(issue.Transitions, state)
+	move, ok := jiraPickTransition(issue, state)
 	if !ok {
 		return IssueItem{}, fmt.Errorf("%s cannot move from %s to %q, use open, closed, or one of: %s", issue.Key, issue.Fields.Status.Name, state, strings.Join(jiraStates(issue)[1:], ", "))
 	}
 	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(issue.Key)+"/transitions", map[string]any{"transition": map[string]string{"id": move.ID}}, nil); err != nil {
 		return IssueItem{}, err
 	}
-	return c.ReadIssue(ctx, "", issue.Key)
+	return c.written(ctx, issue.Key), nil
 }

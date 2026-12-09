@@ -35,7 +35,7 @@ type IssueTracker struct {
 	Scope    string           `json:"scope"`
 	Site     string           `json:"site,omitempty"`
 	Email    string           `json:"email,omitempty"`
-	TokenRef SecretRef        `json:"tokenRef"`
+	TokenRef SecretRef        `json:"tokenRef,omitempty"`
 }
 
 type ThreadRelationship string

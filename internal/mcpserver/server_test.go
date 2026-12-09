@@ -1544,7 +1544,16 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	tracker := &linearIssues{}
 	var opened []domain.IssueTracker
 	var mu sync.Mutex
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenRef, err := vault.Put(context.Background(), "lin_api_key")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Secrets = vault
 		b.Trackers = func(_ context.Context, config domain.IssueTracker) (forge.IssueTracker, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -1553,7 +1562,7 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 		}
 	})
 	project := h.Project
-	project.IssueTracker = &domain.IssueTracker{Kind: domain.IssueTrackerLinear, Scope: "ENG", TokenRef: "linear-key"}
+	project.IssueTracker = &domain.IssueTracker{Kind: domain.IssueTrackerLinear, Scope: "ENG", TokenRef: tokenRef}
 	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
 		t.Fatal(err)
 	}
@@ -1599,8 +1608,25 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(opened) == 0 || opened[0].Scope != "ENG" || opened[0].TokenRef != "linear-key" {
+	if len(opened) == 0 || opened[0].Scope != "ENG" || opened[0].TokenRef != tokenRef {
 		t.Errorf("the tracker was opened with %+v", opened)
+	}
+
+	for tool, arguments := range map[string]map[string]any{
+		"xo_project_list":   {},
+		"xo_project_read":   {"projectId": string(h.Project.ID)},
+		"xo_project_update": {"projectId": string(h.Project.ID), "title": "Web"},
+	} {
+		text, failed := call(t, session, tool, arguments)
+		if failed || !strings.Contains(text, `"scope":"ENG"`) || strings.Contains(text, string(tokenRef)) {
+			t.Errorf("%s showed the agent %s", tool, text)
+		}
+	}
+	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {
+		t.Fatalf("xo_project_delete: %s", text)
+	}
+	if _, found, err := vault.Get(context.Background(), tokenRef); err != nil || found {
+		t.Errorf("the Linear key outlived its project: found=%v err=%v", found, err)
 	}
 }
 
