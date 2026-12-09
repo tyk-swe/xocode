@@ -131,12 +131,23 @@ type issueTargetInput struct {
 	ThreadID  string `json:"threadId,omitempty"`
 }
 
+func (b *toolkitBuilder) targetIssues(ctx context.Context, input issueTargetInput) (forge.IssueTracker, string, error) {
+	if strings.TrimSpace(input.ProjectID) != "" || input.ThreadID == "" {
+		return b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	}
+	tid, err := b.targetThreadID(input.ThreadID)
+	if err != nil {
+		return nil, "", err
+	}
+	return b.issues(ctx, tid, "")
+}
+
 func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetInput) (forge.IssueItem, error) {
 	ref := cmp.Or(input.URL, input.Key)
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	issues, cwd, err := b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	issues, cwd, err := b.targetIssues(ctx, input)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -179,7 +190,7 @@ func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input comment
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
 	internal := strings.EqualFold(strings.TrimSpace(input.Audience), string(domain.IssueAudienceInternal))
-	issues, cwd, err := b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -200,7 +211,7 @@ func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssue
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	issues, cwd, err := b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}

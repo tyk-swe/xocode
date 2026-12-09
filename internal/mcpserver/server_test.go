@@ -1606,10 +1606,13 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	if got := tracker.recorded(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
 		t.Errorf("the project's tracker received %v, want %v", got, want)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(opened) == 0 || opened[0].Scope != "ENG" || opened[0].TokenRef != tokenRef {
-		t.Errorf("the tracker was opened with %+v", opened)
+	openedTrackers := func() []domain.IssueTracker {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(opened)
+	}
+	if first := openedTrackers(); len(first) == 0 || first[0].Scope != "ENG" || first[0].TokenRef != tokenRef {
+		t.Errorf("the tracker was opened with %+v", first)
 	}
 
 	for tool, arguments := range map[string]map[string]any{
@@ -1622,6 +1625,22 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 			t.Errorf("%s showed the agent %s", tool, text)
 		}
 	}
+	ops, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "ops", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops.IssueTracker = &domain.IssueTracker{Kind: domain.IssueTrackerJira, Scope: "OPS", Site: "https://team.atlassian.net", Email: "me@example.com", TokenRef: "jira-token"}
+	if err := h.Store.Projects().Upsert(context.Background(), ops); err != nil {
+		t.Fatal(err)
+	}
+	opsThread := h.CreateThread("Ops work", func(in *orchestrator.CreateThreadInput) { in.ProjectID = ops.ID }).Thread.ID
+	if text, failed := call(t, session, "comment_on_issue", map[string]any{"key": "OPS-1", "body": "Seen here too", "threadId": string(opsThread)}); failed {
+		t.Fatalf("comment_on_issue for another thread: %s", text)
+	}
+	if all := openedTrackers(); all[len(all)-1].Kind != domain.IssueTrackerJira || all[len(all)-1].Scope != "OPS" {
+		t.Errorf("a comment for a thread in the ops project went to %+v", all[len(all)-1])
+	}
+
 	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {
 		t.Fatalf("xo_project_delete: %s", text)
 	}

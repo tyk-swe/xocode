@@ -100,6 +100,21 @@ func newFakeLinear(t *testing.T) *trackerFake {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"teams": map[string]any{"nodes": []any{}}, "issueLabels": map[string]any{"nodes": []any{}}}})
 			return
 		}
+		if operation[1] == "XoIssue" && req.Variables["id"] == "OPS-3" {
+			ops := linearIssueJSON("i-3", "OPS-3", "Pager noise", "Todo", "unstarted")
+			ops["team"] = map[string]any{"key": "OPS", "states": map[string]any{"nodes": []any{}}}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issue": ops}})
+			return
+		}
+		if operation[1] == "XoIssue" && req.Variables["id"] == "ENG-5" {
+			named := linearIssueJSON("i-5", "ENG-5", "Search", "In Progress", "started")
+			named["team"] = map[string]any{"key": "ENG", "states": map[string]any{"nodes": []map[string]any{
+				{"id": "s-open", "name": "Open", "type": "unstarted", "position": 0},
+				{"id": "s-progress", "name": "In Progress", "type": "started", "position": 3},
+			}}}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issue": named}})
+			return
+		}
 		if operation[1] == "XoIssue" && req.Variables["id"] == "ENG-404" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Entity not found: Issue"}}})
 			return
@@ -182,8 +197,19 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 	if _, err := client.SetIssueState(ctx, "", "ENG-2", "Shipping"); err == nil || !strings.Contains(err.Error(), "Backlog, Todo, In Progress, Done, Canceled") {
 		t.Fatalf("an unknown state returned %v", err)
 	}
-	if still, err := client.SetIssueState(ctx, "", "ENG-2", "open"); err != nil || still.State != "In Progress" {
-		t.Fatalf("SetIssueState open on a started issue = %+v, %v", still, err)
+	for _, key := range []string{"ENG-2", "ENG-5"} {
+		if still, err := client.SetIssueState(ctx, "", key, "open"); err != nil || still.State != "In Progress" {
+			t.Fatalf("SetIssueState open on the started issue %s = %+v, %v", key, still, err)
+		}
+	}
+	if read, err := client.ReadIssue(ctx, "", "OPS-3"); err != nil || read.Scope != "OPS" {
+		t.Fatalf("reading another team's issue = %+v, %v", read, err)
+	}
+	if _, err := client.CommentIssue(ctx, "", "OPS-3", "Mine now", false); err == nil || !strings.Contains(err.Error(), "OPS") {
+		t.Fatalf("commenting on another team's issue returned %v", err)
+	}
+	if _, err := client.SetIssueState(ctx, "", "OPS-3", "closed"); err == nil || !strings.Contains(err.Error(), "OPS") {
+		t.Fatalf("closing another team's issue returned %v", err)
 	}
 	moved, err := client.SetIssueState(ctx, "", "ENG-2", "closed")
 	if err != nil || moved.State != "Done" {
@@ -202,7 +228,7 @@ func TestLinearTrackerListsReadsFilesCommentsAndMovesTeamIssues(t *testing.T) {
 			t.Errorf("Linear never received %s, got:\n%s", want, calls)
 		}
 	}
-	if strings.Count(calls, "XoIssueCreate") != 1 || strings.Count(calls, "XoIssueUpdate") != 1 {
+	if strings.Count(calls, "XoIssueCreate") != 1 || strings.Count(calls, "XoIssueUpdate") != 1 || strings.Count(calls, "XoCommentCreate") != 1 {
 		t.Errorf("a refused create or state change was still sent:\n%s", calls)
 	}
 }

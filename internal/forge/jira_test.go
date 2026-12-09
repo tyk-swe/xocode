@@ -46,7 +46,15 @@ func newFakeJira(t *testing.T) *trackerFake {
 	f := &trackerFake{}
 	resolved := jiraIssueJSON("WEB-6", "Done", "done")
 	resolved["transitions"] = []map[string]any{{"id": "41", "name": "Reopen", "to": map[string]any{"name": "In Progress", "statusCategory": map[string]any{"key": "indeterminate"}}}}
+	inProgress := jiraIssueJSON("WEB-5", "In Progress", "indeterminate")
+	inProgress["transitions"] = []map[string]any{
+		{"id": "51", "name": "Open", "to": map[string]any{"name": "Open", "statusCategory": map[string]any{"key": "new"}}},
+		{"id": "52", "name": "Review", "to": map[string]any{"name": "Done", "statusCategory": map[string]any{"key": "done"}}},
+		{"id": "53", "name": "Request review", "to": map[string]any{"name": "Review", "statusCategory": map[string]any{"key": "indeterminate"}}},
+	}
 	routes := map[string]any{
+		"GET /rest/api/3/issue/WEB-5":                     inProgress,
+		"POST /rest/api/3/issue/WEB-5/transitions":        nil,
 		"GET /rest/api/3/myself":                          map[string]any{"accountId": "5b12"},
 		"GET /rest/api/3/project/WEB":                     map[string]any{"key": "WEB"},
 		"POST /rest/api/3/search/jql":                     map[string]any{"issues": []any{jiraIssueJSON("WEB-7", "In Progress", "indeterminate")}},
@@ -65,6 +73,10 @@ func newFakeJira(t *testing.T) *trackerFake {
 		f.record(strings.TrimSpace(r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery + " " + string(body)))
 		if user, pass, ok := r.BasicAuth(); r.Host != "team.atlassian.net" || !ok || user != "me@example.com" || pass != "jira-token" {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/rest/api/3/user/assignable/search" && r.URL.Query().Has("accountId") {
+			_, _ = io.WriteString(w, `[{"accountId":"5b13","displayName":"Bo Park"}]`)
 			return
 		}
 		if r.URL.Path == "/rest/api/3/issue" && strings.Contains(string(body), "Flaky") {
@@ -142,6 +154,9 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if err := newJiraForTest(t, html, "team", "web").Verify(ctx); err == nil {
 		t.Fatal("Verify accepted a login page")
 	}
+	if _, err := newJiraForTest(t, html, "team", "web").CommentIssue(ctx, "", "WEB-7", "Seen", false); err == nil {
+		t.Fatal("a comment answered by a login page was reported as posted")
+	}
 
 	listed, err := client.ListIssues(ctx, "", "closed", `crash "empty" (timeout`, 10)
 	if err != nil || len(listed) != 1 || listed[0].Key != "WEB-7" || listed[0].Host != "team.atlassian.net" || listed[0].Scope != "WEB" ||
@@ -192,6 +207,23 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if reopened, err := client.SetIssueState(ctx, "", "WEB-6", "open"); err != nil || reopened.Key != "WEB-6" {
 		t.Fatalf("reopening a resolved issue = %+v, %v", reopened, err)
 	}
+	if _, err := client.SetIssueState(ctx, "", "WEB-5", "open"); err != nil {
+		t.Fatalf("SetIssueState open on an issue in progress: %v", err)
+	}
+	if _, err := client.SetIssueState(ctx, "", "WEB-5", "Review"); err != nil {
+		t.Fatalf("SetIssueState Review: %v", err)
+	}
+	for _, refused := range []func() error{
+		func() error { _, err := client.CommentIssue(ctx, "", "OPS-2", "Mine now", false); return err },
+		func() error { _, err := client.SetIssueState(ctx, "", "OPS-2", "closed"); return err },
+	} {
+		if err := refused(); err == nil || !strings.Contains(err.Error(), "WEB") {
+			t.Fatalf("a change to an issue outside the project returned %v", err)
+		}
+	}
+	if _, err := client.CreateIssue(ctx, "", "Hand over", "", nil, []string{"5b13"}); err != nil {
+		t.Fatalf("CreateIssue for an account ID: %v", err)
+	}
 	flaky, err := client.CreateIssue(ctx, "", "Flaky test", "", nil, nil)
 	if err != nil || flaky.Key != "WEB-9" || flaky.URL != "https://team.atlassian.net/browse/WEB-9" {
 		t.Fatalf("an issue Jira created but could not read back = %+v, %v", flaky, err)
@@ -199,7 +231,7 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 
 	calls := jira.recorded()
 	for prefix, want := range map[string]string{
-		"POST /rest/api/3/search/jql?": `{"jql":"project = \"WEB\" AND statusCategory = Done AND text ~ \"crash \\\"empty\\\" \\\\(timeout\" ORDER BY updated DESC","maxResults":10,"fields":["summary","status","labels","assignee","updated"]}`,
+		"POST /rest/api/3/search/jql?": `{"jql":"project = \"WEB\" AND statusCategory = Done AND text ~ \"crash \\\\\\\"empty\\\\\\\" \\\\(timeout\" ORDER BY updated DESC","maxResults":10,"fields":["summary","status","labels","assignee","updated"]}`,
 		"POST /rest/api/3/issue?": `{"fields":{"project":{"key":"WEB"},"issuetype":{"id":"10001"},"summary":"Crash on empty input","labels":["bug"],"assignee":{"accountId":"5b10"},
 			"description":{"type":"doc","version":1,"content":[
 				{"type":"paragraph","content":[{"type":"text","text":"Steps:"}]},
@@ -211,6 +243,7 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 		"POST /rest/api/3/issue/WEB-7/comment?":     `{"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Reproduced"}]}]}}`,
 		"POST /rest/api/3/issue/WEB-7/transitions?": `{"transition":{"id":"31"}}`,
 		"POST /rest/api/3/issue/WEB-6/transitions?": `{"transition":{"id":"41"}}`,
+		"POST /rest/api/3/issue/WEB-5/transitions?": `{"transition":{"id":"53"}}`,
 	} {
 		if got, ok := jiraCall(calls, strings.TrimSuffix(prefix, " ")); !ok || !sameJSON(got, want) {
 			t.Errorf("Jira received %s %s, want %s", prefix, got, want)
@@ -219,7 +252,10 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	if !slices.Contains(calls, "GET /rest/api/3/user/assignable/search?project=WEB&query=ana%40example.com") {
 		t.Errorf("the assignee was not looked up among the project's assignable people:\n%s", strings.Join(calls, "\n"))
 	}
-	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 2 {
+	if !slices.ContainsFunc(calls, func(c string) bool { return strings.Contains(c, `"assignee":{"accountId":"5b13"}`) }) {
+		t.Errorf("an assignee given by account ID was not looked up by it:\n%s", strings.Join(calls, "\n"))
+	}
+	if strings.Count(strings.Join(calls, "\n"), "/transitions") != 3 {
 		t.Errorf("a refused state change was still sent:\n%s", strings.Join(calls, "\n"))
 	}
 }
@@ -269,5 +305,22 @@ func TestJiraBodiesStayValidADFAndReadBackIntact(t *testing.T) {
 	due := adfToMarkdown(json.RawMessage(`{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Due "},{"type":"date","attrs":{"timestamp":"1767225600000"}}]}]}`))
 	if due != "Due 2026-01-01" {
 		t.Fatalf("a date read back as %q", due)
+	}
+	checklist := adfToMarkdown(json.RawMessage(`{"type":"doc","version":1,"content":[
+		{"type":"taskList","attrs":{"localId":"l"},"content":[
+			{"type":"taskItem","attrs":{"localId":"a","state":"DONE"},"content":[{"type":"text","text":"Write tests"}]},
+			{"type":"taskItem","attrs":{"localId":"b","state":"TODO"},"content":[{"type":"text","text":"Ship"}]}]},
+		{"type":"blockCard","attrs":{"url":"https://ci.example/run/1"}}]}`))
+	if checklist != "- [x] Write tests\n- [ ] Ship\n\nhttps://ci.example/run/1" {
+		t.Fatalf("a checklist and a card read back as %q", checklist)
+	}
+
+	for markdown, want := range map[string]string{
+		`Use \*literal\* &amp; AT&amp;T`: `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Use *literal* & AT&T"}]}]}`,
+		"> ---":                          `{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"> ---"}]}]}`,
+	} {
+		if got, err := json.Marshal(markdownToADF(markdown)); err != nil || !sameJSON(string(got), want) {
+			t.Errorf("markdownToADF(%q) wrote %s, want %s", markdown, got, want)
+		}
 	}
 }

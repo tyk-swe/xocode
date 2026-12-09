@@ -330,7 +330,7 @@ func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, bod
 	if internal {
 		return IssueItem{}, fmt.Errorf("Linear has no internal comments: %w", ErrUnsupported)
 	}
-	issue, err := c.readIssue(ctx, keyOrURL)
+	issue, err := c.teamIssue(ctx, keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}
@@ -351,15 +351,15 @@ func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, bod
 
 func linearPickState(states []linearState, current linearState, want string) (linearState, bool) {
 	name := strings.TrimSpace(want)
+	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
+	if alias && wantOpen != slices.Contains(linearClosedTypes, current.Type) {
+		return current, true
+	}
 	if i := slices.IndexFunc(states, func(s linearState) bool { return strings.EqualFold(s.Name, name) }); i >= 0 {
 		return states[i], true
 	}
-	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
 	if !alias {
 		return linearState{}, false
-	}
-	if wantOpen != slices.Contains(linearClosedTypes, current.Type) {
-		return current, true
 	}
 	types := map[bool][]string{true: {"unstarted", "backlog"}, false: {"completed"}}[wantOpen]
 	for _, t := range types {
@@ -371,8 +371,19 @@ func linearPickState(states []linearState, current linearState, want string) (li
 	return linearState{}, false
 }
 
-func (c *linearClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
+func (c *linearClient) teamIssue(ctx context.Context, keyOrURL string) (linearIssue, error) {
 	issue, err := c.readIssue(ctx, keyOrURL)
+	if err != nil {
+		return linearIssue{}, err
+	}
+	if issue.Team.Key != c.team {
+		return linearIssue{}, fmt.Errorf("%s belongs to Linear team %s, and this project only changes issues in %s", issue.Identifier, issue.Team.Key, c.team)
+	}
+	return issue, nil
+}
+
+func (c *linearClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
+	issue, err := c.teamIssue(ctx, keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}

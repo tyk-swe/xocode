@@ -12,6 +12,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 const adfAttachment = "(attachment, open the issue in Jira to see it)"
@@ -32,8 +33,11 @@ type adfNode struct {
 
 func markdownToADF(markdown string) adfNode {
 	source := []byte(markdown)
-	doc := goldmark.DefaultParser().Parse(text.NewReader(source))
-	return adfNode{Type: "doc", Version: 1, Content: adfBlocks(doc, source)}
+	content := adfBlocks(goldmark.DefaultParser().Parse(text.NewReader(source)), source)
+	if len(content) == 0 {
+		return adfNode{Type: "doc", Version: 1, Content: []adfNode{{Type: "paragraph", Content: adfText(strings.TrimSpace(markdown), nil)}}}
+	}
+	return adfNode{Type: "doc", Version: 1, Content: content}
 }
 
 func adfEach(parent ast.Node, convert func(ast.Node) []adfNode) []adfNode {
@@ -142,7 +146,7 @@ func withLink(marks []adfMark, href string) []adfMark {
 func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 	switch n := n.(type) {
 	case *ast.Text:
-		value := adfText(string(n.Segment.Value(source)), marks)
+		value := adfText(adfPlain(n, source), marks)
 		if n.SoftLineBreak() || n.HardLineBreak() {
 			return append(value, adfNode{Type: "hardBreak"})
 		}
@@ -179,6 +183,14 @@ func adfInline(n ast.Node, source []byte, marks []adfMark) []adfNode {
 	default:
 		return adfInlines(n, source, marks)
 	}
+}
+
+func adfPlain(n *ast.Text, source []byte) string {
+	raw := n.Segment.Value(source)
+	if n.IsRaw() {
+		return string(raw)
+	}
+	return string(util.ResolveEntityNames(util.ResolveNumericReferences(util.UnescapePunctuations(raw))))
 }
 
 func linkMarks(marks []adfMark) []adfMark {
@@ -224,7 +236,7 @@ func markdownList(n adfNode, marker func(int) string) string {
 	items := make([]string, len(n.Content))
 	for i, item := range n.Content {
 		lead := marker(i)
-		body := strings.ReplaceAll(markdownBlocks(item.Content), "\n", "\n"+strings.Repeat(" ", len(lead)))
+		body := strings.ReplaceAll(markdownBlock(item), "\n", "\n"+strings.Repeat(" ", len(lead)))
 		items[i] = lead + body
 	}
 	return strings.Join(items, "\n")
@@ -252,6 +264,19 @@ func markdownBlock(n adfNode) string {
 		return "---"
 	case "mediaSingle", "mediaGroup":
 		return adfAttachment
+	case "taskList":
+		return markdownList(n, func(i int) string {
+			if adfAttr(n.Content[i], "state") == "DONE" {
+				return "- [x] "
+			}
+			return "- [ ] "
+		})
+	case "decisionList":
+		return markdownList(n, func(int) string { return "- " })
+	case "taskItem", "decisionItem":
+		return markdownInlines(n.Content)
+	case "blockCard", "embedCard":
+		return adfAttr(n, "url")
 	default:
 		return markdownBlocks(n.Content)
 	}

@@ -133,7 +133,7 @@ func jqlQuote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-var jiraTextSpecials = strings.NewReplacer(`\`, `\\`, "+", `\+`, "-", `\-`, "&", `\&`, "|", `\|`, "!", `\!`, "(", `\(`, ")", `\)`,
+var jiraTextSpecials = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "+", `\+`, "-", `\-`, "&", `\&`, "|", `\|`, "!", `\!`, "(", `\(`, ")", `\)`,
 	"{", `\{`, "}", `\}`, "[", `\[`, "]", `\]`, "^", `\^`, "~", `\~`, "*", `\*`, "?", `\?`, ":", `\:`, "/", `\/`)
 
 func jiraStateClause(state string) ([]string, error) {
@@ -205,7 +205,7 @@ func (c *jiraClient) issueTypeID(ctx context.Context) (string, error) {
 	var meta struct {
 		IssueTypes []jiraIssueType `json:"issueTypes"`
 	}
-	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/issue/createmeta/"+url.PathEscape(c.project)+"/issuetypes", nil, &meta); err != nil {
+	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/issue/createmeta/"+url.PathEscape(c.project)+"/issuetypes?maxResults=200", nil, &meta); err != nil {
 		return "", err
 	}
 	types := slices.DeleteFunc(meta.IssueTypes, func(t jiraIssueType) bool { return t.Subtask })
@@ -218,19 +218,34 @@ func (c *jiraClient) issueTypeID(ctx context.Context) (string, error) {
 	return types[0].ID, nil
 }
 
+func (c *jiraClient) assignable(ctx context.Context, by, who string) ([]jiraUser, error) {
+	params := url.Values{"project": {c.project}, by: {who}}
+	var users []jiraUser
+	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/user/assignable/search?"+params.Encode(), nil, &users); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(users, func(u jiraUser) bool {
+		return u.AccountID != who && !strings.EqualFold(u.EmailAddress, who) && !strings.EqualFold(u.DisplayName, who)
+	}), nil
+}
+
 func (c *jiraClient) assignee(ctx context.Context, assignees []string) (*jiraRef, error) {
 	if len(assignees) == 0 {
 		return nil, nil
 	}
 	who := strings.TrimSpace(assignees[0])
-	params := url.Values{"project": {c.project}, "query": {who}}
-	var users []jiraUser
-	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/user/assignable/search?"+params.Encode(), nil, &users); err != nil {
+	byName, err := c.assignable(ctx, "query", who)
+	if err != nil || len(byName) > 0 || strings.ContainsAny(who, " @") {
+		return c.oneAssignee(byName, who, err)
+	}
+	byID, err := c.assignable(ctx, "accountId", who)
+	return c.oneAssignee(byID, who, err)
+}
+
+func (c *jiraClient) oneAssignee(matches []jiraUser, who string, err error) (*jiraRef, error) {
+	if err != nil {
 		return nil, err
 	}
-	matches := slices.DeleteFunc(users, func(u jiraUser) bool {
-		return u.AccountID != who && !strings.EqualFold(u.EmailAddress, who) && !strings.EqualFold(u.DisplayName, who)
-	})
 	if len(matches) != 1 {
 		return nil, fmt.Errorf("%d people who can take issues in Jira project %s go by %q, pass their account ID", len(matches), c.project, who)
 	}
@@ -283,49 +298,79 @@ func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body 
 	if internal {
 		return IssueItem{}, fmt.Errorf("Jira internal notes are not supported in xocode yet: %w", ErrUnsupported)
 	}
-	key, err := c.key(keyOrURL)
+	key, err := c.projectKey(keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}
-	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", map[string]any{"body": markdownToADF(body)}, nil); err != nil {
+	var comment struct {
+		ID string `json:"id"`
+	}
+	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", map[string]any{"body": markdownToADF(body)}, &comment); err != nil {
 		return IssueItem{}, err
+	}
+	if comment.ID == "" {
+		return IssueItem{}, fmt.Errorf("%s did not confirm the comment on %s", c.site, key)
 	}
 	return c.written(ctx, key), nil
 }
 
-func jiraNamed(t jiraTransition, name string) bool {
-	return strings.EqualFold(t.To.Name, name) || strings.EqualFold(t.Name, name)
-}
-
-func jiraPickTransition(issue jiraIssue, want string) (jiraTransition, bool) {
-	name := strings.TrimSpace(want)
-	if i := slices.IndexFunc(issue.Transitions, func(t jiraTransition) bool { return jiraNamed(t, name) }); i >= 0 {
-		return issue.Transitions[i], true
-	}
-	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
-	if !alias {
-		return jiraTransition{}, false
-	}
-	for _, category := range map[bool][]string{true: {"new", "indeterminate"}, false: {"done"}}[wantOpen] {
-		if i := slices.IndexFunc(issue.Transitions, func(t jiraTransition) bool { return t.To.StatusCategory.Key == category }); i >= 0 {
-			return issue.Transitions[i], true
+func jiraFirst(transitions []jiraTransition, matches ...func(jiraTransition) bool) (jiraTransition, bool) {
+	for _, match := range matches {
+		if i := slices.IndexFunc(transitions, match); i >= 0 {
+			return transitions[i], true
 		}
 	}
 	return jiraTransition{}, false
 }
 
-func jiraAlreadyIn(issue jiraIssue, want string) bool {
+func jiraToCategory(key string) func(jiraTransition) bool {
+	return func(t jiraTransition) bool { return t.To.StatusCategory.Key == key }
+}
+
+func jiraPickTransition(issue jiraIssue, want string) (jiraTransition, bool) {
 	name := strings.TrimSpace(want)
-	if strings.EqualFold(issue.Fields.Status.Name, name) {
-		return true
+	if move, ok := jiraFirst(issue.Transitions,
+		func(t jiraTransition) bool { return strings.EqualFold(t.To.Name, name) },
+		func(t jiraTransition) bool { return strings.EqualFold(t.Name, name) },
+	); ok {
+		return move, true
 	}
 	wantOpen, alias := issueStateAliases[strings.ToLower(name)]
-	named := slices.ContainsFunc(issue.Transitions, func(t jiraTransition) bool { return jiraNamed(t, name) })
-	return alias && !named && wantOpen == (issue.Fields.Status.StatusCategory.Key != "done")
+	switch {
+	case !alias:
+		return jiraTransition{}, false
+	case wantOpen:
+		return jiraFirst(issue.Transitions, jiraToCategory("new"), jiraToCategory("indeterminate"))
+	default:
+		return jiraFirst(issue.Transitions, jiraToCategory("done"))
+	}
+}
+
+func jiraAlreadyIn(issue jiraIssue, want string) bool {
+	name := strings.TrimSpace(want)
+	if wantOpen, alias := issueStateAliases[strings.ToLower(name)]; alias {
+		return wantOpen == (issue.Fields.Status.StatusCategory.Key != "done")
+	}
+	return strings.EqualFold(issue.Fields.Status.Name, name)
+}
+
+func (c *jiraClient) projectKey(keyOrURL string) (string, error) {
+	key, err := c.key(keyOrURL)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(key, c.project+"-") {
+		return "", fmt.Errorf("%s is not in Jira project %s, the only one this project changes issues in", key, c.project)
+	}
+	return key, nil
 }
 
 func (c *jiraClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
-	issue, err := c.readIssue(ctx, keyOrURL)
+	key, err := c.projectKey(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	issue, err := c.readIssue(ctx, key)
 	if err != nil {
 		return IssueItem{}, err
 	}
@@ -336,7 +381,7 @@ func (c *jiraClient) SetIssueState(ctx context.Context, _ string, keyOrURL, stat
 	if !ok {
 		return IssueItem{}, fmt.Errorf("%s cannot move from %s to %q, use open, closed, or one of: %s", issue.Key, issue.Fields.Status.Name, state, strings.Join(jiraStates(issue)[1:], ", "))
 	}
-	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(issue.Key)+"/transitions", map[string]any{"transition": map[string]string{"id": move.ID}}, nil); err != nil {
+	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/issue/"+url.PathEscape(issue.Key)+"/transitions", map[string]any{"transition": map[string]string{"id": move.ID}}, &struct{}{}); err != nil {
 		return IssueItem{}, err
 	}
 	return c.written(ctx, issue.Key), nil
