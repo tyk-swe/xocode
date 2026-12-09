@@ -26,6 +26,7 @@ const (
 	CmdThreadToolOverridesSet   CommandType = "thread.tool-overrides.set"
 	CmdThreadBackgroundWaitSet  CommandType = "thread.background-wait.set"
 	CmdThreadWorktreeAttach     CommandType = "thread.worktree.attach"
+	CmdThreadBranchSync         CommandType = "thread.branch.sync"
 	CmdThreadPullRequestLink    CommandType = "thread.pull-request.link"
 	CmdThreadPullRequestUnlink  CommandType = "thread.pull-request.unlink"
 	CmdThreadPullRequestWatch   CommandType = "thread.pull-request.watch"

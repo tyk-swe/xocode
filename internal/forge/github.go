@@ -2,10 +2,13 @@ package forge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +54,7 @@ func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []b
 		if msg == "" {
 			msg = err.Error()
 		}
-		return nil, fmt.Errorf("gh %s: %s", strings.Join(args, " "), msg)
+		return stdout.Bytes(), fmt.Errorf("gh %s: %s", strings.Join(args, " "), msg)
 	}
 	return stdout.Bytes(), nil
 }
@@ -109,6 +112,46 @@ func parseActionsRunJob(rawLink string) (runID, jobID string) {
 	return runID, jobID
 }
 
+type ghCheck struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	DetailsURL string `json:"detailsUrl"`
+	Context    string `json:"context"`
+	State      string `json:"state"`
+	TargetURL  string `json:"targetUrl"`
+}
+
+func (c ghCheck) run() PullRequestCheck {
+	name, link := cmp.Or(c.Name, c.Context), cmp.Or(c.DetailsURL, c.TargetURL)
+	if c.Status != "" || c.Conclusion != "" {
+		return PullRequestCheck{Name: name, Status: strings.ToLower(c.Status), Conclusion: strings.ToLower(c.Conclusion), URL: link}
+	}
+	switch state := strings.ToLower(c.State); state {
+	case "", "pending", "expected":
+		return PullRequestCheck{Name: name, Status: "pending", URL: link}
+	default:
+		return PullRequestCheck{Name: name, Status: "completed", Conclusion: state, URL: link}
+	}
+}
+
+func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, runs []PullRequestCheck) {
+	failed = []string{}
+	for _, c := range checks {
+		run := c.run()
+		runs = append(runs, run)
+		switch {
+		case run.Conclusion == "success" || run.Conclusion == "neutral" || run.Conclusion == "skipped":
+			passed++
+		case run.Conclusion == "" || run.Status != "completed":
+			pending++
+		default:
+			failed = append(failed, run.Name)
+		}
+	}
+	return passed, pending, failed, runs
+}
+
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
 	args := []string{"pr", "view"}
 	if ref := prRefArg(target); ref != "" {
@@ -134,16 +177,8 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		HeadRefOid  string                 `json:"headRefOid"`
 		Mergeable   string                 `json:"mergeable"`
 		Body        string                 `json:"body"`
-		Checks      []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-			DetailsURL string `json:"detailsUrl"`
-			Context    string `json:"context"`
-			State      string `json:"state"`
-			TargetURL  string `json:"targetUrl"`
-		} `json:"statusCheckRollup"`
-		Comments []struct {
+		Checks      []ghCheck              `json:"statusCheckRollup"`
+		Comments    []struct {
 			ID        string                 `json:"id"`
 			Author    struct{ Login string } `json:"author"`
 			Body      string                 `json:"body"`
@@ -166,6 +201,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		id.Number = raw.Number
 		id.URL = raw.URL
 	}
+	passed, pending, failed, runs := summarizeChecks(raw.Checks)
 	res := PullRequestReadResult{
 		PullRequestIdentity: id,
 		Title:               raw.Title,
@@ -176,58 +212,15 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		BaseBranch:          raw.BaseRefName,
 		HeadSHA:             raw.HeadRefOid,
 		Mergeability:        strings.ToLower(raw.Mergeable),
-		ChecksFailed:        []string{},
+		ChecksPassed:        passed,
+		ChecksPending:       pending,
+		ChecksFailed:        failed,
+		CheckRuns:           runs,
 		CommentCount:        len(raw.Comments),
 		ReviewCount:         len(raw.Reviews),
 		ReviewDecision:      raw.ReviewDecision,
 		ClosedAt:            parseGitHubTime(raw.ClosedAt),
 		MergedAt:            parseGitHubTime(raw.MergedAt),
-	}
-	for _, c := range raw.Checks {
-		name := c.Name
-		if name == "" {
-			name = c.Context
-		}
-		checkURL := c.DetailsURL
-		if checkURL == "" {
-			checkURL = c.TargetURL
-		}
-		if c.Status != "" || c.Conclusion != "" {
-			conc := strings.ToUpper(c.Conclusion)
-			switch {
-			case conc == "SUCCESS" || conc == "NEUTRAL" || conc == "SKIPPED":
-				res.ChecksPassed++
-			case conc == "" || strings.ToUpper(c.Status) != "COMPLETED":
-				res.ChecksPending++
-			default:
-				res.ChecksFailed = append(res.ChecksFailed, name)
-			}
-			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
-				Name:       name,
-				Status:     strings.ToLower(c.Status),
-				Conclusion: strings.ToLower(c.Conclusion),
-				URL:        checkURL,
-			})
-			continue
-		}
-		state := strings.ToUpper(c.State)
-		switch state {
-		case "SUCCESS", "NEUTRAL", "SKIPPED":
-			res.ChecksPassed++
-			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
-				Name: name, Status: "completed", Conclusion: strings.ToLower(state), URL: checkURL,
-			})
-		case "", "PENDING", "EXPECTED":
-			res.ChecksPending++
-			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
-				Name: name, Status: "pending", URL: checkURL,
-			})
-		default:
-			res.ChecksFailed = append(res.ChecksFailed, name)
-			res.CheckRuns = append(res.CheckRuns, PullRequestCheck{
-				Name: name, Status: "completed", Conclusion: strings.ToLower(state), URL: checkURL,
-			})
-		}
 	}
 	for _, inc := range include {
 		switch inc {
@@ -345,6 +338,149 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		}
 	}
 	return res, nil
+}
+
+const pullRequestFragment = `fragment pr on PullRequest {
+	number url title state isDraft headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
+	author { login }
+	comments { totalCount }
+	reviews { totalCount }
+	commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
+		... on CheckRun { name status conclusion detailsUrl }
+		... on StatusContext { context state targetUrl }
+	} } } } } }
+}`
+
+type ghPullRequest struct {
+	Number         int                      `json:"number"`
+	URL            string                   `json:"url"`
+	Title          string                   `json:"title"`
+	State          string                   `json:"state"`
+	IsDraft        bool                     `json:"isDraft"`
+	HeadRefName    string                   `json:"headRefName"`
+	BaseRefName    string                   `json:"baseRefName"`
+	HeadRefOid     string                   `json:"headRefOid"`
+	Mergeable      string                   `json:"mergeable"`
+	ReviewDecision string                   `json:"reviewDecision"`
+	ClosedAt       string                   `json:"closedAt"`
+	MergedAt       string                   `json:"mergedAt"`
+	Author         struct{ Login string }   `json:"author"`
+	Comments       struct{ TotalCount int } `json:"comments"`
+	Reviews        struct{ TotalCount int } `json:"reviews"`
+	Commits        struct {
+		Nodes []struct {
+			Commit struct {
+				StatusCheckRollup struct {
+					Contexts struct {
+						PageInfo struct{ HasNextPage bool } `json:"pageInfo"`
+						Nodes    []ghCheck                  `json:"nodes"`
+					} `json:"contexts"`
+				} `json:"statusCheckRollup"`
+			} `json:"commit"`
+		} `json:"nodes"`
+	} `json:"commits"`
+}
+
+func (p ghPullRequest) result(host, repository string) PullRequestReadResult {
+	id, err := ParsePullRequestURL(p.URL)
+	if err != nil {
+		id = PullRequestIdentity{Host: host, Repository: repository, Number: p.Number, URL: p.URL}
+	}
+	checks := []ghCheck{}
+	for _, node := range p.Commits.Nodes {
+		checks = append(checks, node.Commit.StatusCheckRollup.Contexts.Nodes...)
+	}
+	passed, pending, failed, runs := summarizeChecks(checks)
+	return PullRequestReadResult{
+		PullRequestIdentity: id,
+		Title:               p.Title,
+		State:               domain.PullRequestState(strings.ToLower(p.State)),
+		IsDraft:             p.IsDraft,
+		Author:              p.Author.Login,
+		HeadBranch:          p.HeadRefName,
+		BaseBranch:          p.BaseRefName,
+		HeadSHA:             p.HeadRefOid,
+		Mergeability:        strings.ToLower(p.Mergeable),
+		ChecksPassed:        passed,
+		ChecksPending:       pending,
+		ChecksFailed:        failed,
+		CheckRuns:           runs,
+		CommentCount:        p.Comments.TotalCount,
+		ReviewCount:         p.Reviews.TotalCount,
+		ReviewDecision:      p.ReviewDecision,
+		ClosedAt:            parseGitHubTime(p.ClosedAt),
+		MergedAt:            parseGitHubTime(p.MergedAt),
+	}
+}
+
+func (p ghPullRequest) hasMoreChecks() bool {
+	for _, node := range p.Commits.Nodes {
+		if node.Commit.StatusCheckRollup.Contexts.PageInfo.HasNextPage {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	owner, name, _ := strings.Cut(batch.Repository, "/")
+	variables := []string{"$owner: String!", "$name: String!"}
+	fields := make([]string, 0, len(batch.Numbers)+len(batch.HeadBranches))
+	headArgs := make([]string, 0, 2*len(batch.HeadBranches))
+	for i, number := range batch.Numbers {
+		fields = append(fields, fmt.Sprintf("n%d: pullRequest(number: %d) { ...pr }", i, number))
+	}
+	for i, branch := range batch.HeadBranches {
+		variables = append(variables, fmt.Sprintf("$h%d: String!", i))
+		fields = append(fields, fmt.Sprintf("h%d: ref(qualifiedName: $h%d) { associatedPullRequests(states: [OPEN], first: 5) { nodes { ...pr } } }", i, i))
+		headArgs = append(headArgs, "-f", fmt.Sprintf("h%d=refs/heads/%s", i, branch))
+	}
+	query := fmt.Sprintf("query(%s) { repository(owner: $owner, name: $name) { %s } }\n%s",
+		strings.Join(variables, ", "), strings.Join(fields, " "), pullRequestFragment)
+	host := []string{}
+	if batch.Host != "" {
+		host = []string{"--hostname", batch.Host}
+	}
+	args := slices.Concat([]string{"api", "graphql"}, host, []string{"-f", "owner=" + owner, "-f", "name=" + name}, headArgs, []string{"-f", "query=" + query})
+	out, runErr := g.runGH(ctx, cwd, args...)
+	var raw struct {
+		Data struct {
+			Repository map[string]json.RawMessage `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil || raw.Data.Repository == nil {
+		return nil, cmp.Or(runErr, err, errors.New("gh api graphql: repository not found"))
+	}
+	read := func(pr ghPullRequest) (PullRequestReadResult, bool) {
+		result := pr.result(batch.Host, batch.Repository)
+		if !pr.hasMoreChecks() {
+			return result, true
+		}
+		full, err := g.ReadPR(ctx, cwd, result.PullRequestIdentity, nil)
+		return full, err == nil
+	}
+	results := []PullRequestReadResult{}
+	for i := range batch.Numbers {
+		var pr *ghPullRequest
+		if json.Unmarshal(raw.Data.Repository[fmt.Sprintf("n%d", i)], &pr) != nil || pr == nil {
+			continue
+		}
+		if result, ok := read(*pr); ok {
+			results = append(results, result)
+		}
+	}
+	for i := range batch.HeadBranches {
+		var ref struct {
+			AssociatedPullRequests struct{ Nodes []ghPullRequest } `json:"associatedPullRequests"`
+		}
+		_ = json.Unmarshal(raw.Data.Repository[fmt.Sprintf("h%d", i)], &ref)
+		for _, pr := range ref.AssociatedPullRequests.Nodes {
+			if result, ok := read(pr); ok {
+				results = append(results, result)
+			}
+		}
+	}
+	return results, nil
 }
 
 func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error) {

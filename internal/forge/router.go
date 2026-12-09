@@ -217,6 +217,22 @@ func (r *Router) ReadPR(ctx context.Context, cwd string, target PullRequestIdent
 	return c.ReadPR(ctx, cwd, id, include)
 }
 
+func (r *Router) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	remote, _, err := r.prRemote(ctx, cwd, batch.PullRequestIdentity)
+	if err != nil {
+		return nil, err
+	}
+	if remote.Repository == "" {
+		return nil, errors.New("no repository to read pull requests from")
+	}
+	c, err := r.client(ctx, cwd, remote)
+	if err != nil {
+		return nil, err
+	}
+	repository := PullRequestIdentity{Host: remote.Host, Repository: remote.Repository}
+	return c.ReadPRs(ctx, cwd, PullRequestBatch{PullRequestIdentity: repository, Numbers: batch.Numbers, HeadBranches: batch.HeadBranches})
+}
+
 func (r *Router) ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error) {
 	c, err := r.forCwd(ctx, cwd)
 	if err != nil {

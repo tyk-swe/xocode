@@ -321,6 +321,29 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	return res, nil
 }
 
+func (g *gitLabClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	numbers := slices.Clone(batch.Numbers)
+	for _, branch := range batch.HeadBranches {
+		var mrs []gitLabMR
+		if _, err := g.api.do(ctx, http.MethodGet, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs); err != nil {
+			return nil, err
+		}
+		for _, mr := range mrs {
+			if mr.SourceProjectID == mr.ProjectID {
+				numbers = append(numbers, mr.IID)
+			}
+		}
+	}
+	slices.Sort(numbers)
+	results := []PullRequestReadResult{}
+	for _, number := range slices.Compact(numbers) {
+		if pr, err := g.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil); err == nil {
+			results = append(results, pr)
+		}
+	}
+	return results, nil
+}
+
 func gitLabComment(n gitLabNote, kind, path string) PullRequestReadComment {
 	return PullRequestReadComment{ID: strconv.Itoa(n.ID), Author: n.Author.Username, Body: n.Body, CreatedAt: n.CreatedAt, Kind: kind, Path: path}
 }

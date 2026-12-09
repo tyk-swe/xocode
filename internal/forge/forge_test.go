@@ -3,10 +3,12 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -210,5 +212,57 @@ func TestGitLabCredentialsComeFromGlabsEnvironmentOrGitsHelper(t *testing.T) {
 	plaintext := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "http://gitlab.corp.example"}
 	if cred, err := lookup(context.Background(), repo, plaintext); !errors.Is(err, ErrNoCredential) {
 		t.Fatalf("GITLAB_TOKEN for an https host was sent over plain http: %+v, %v", cred, err)
+	}
+}
+
+func TestGitHubClientReadsARepositorysPullRequestsInOneRequest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	graphql := `{"data":{"repository":{
+"n0":{"number":7,"url":"https://github.com/owner/repo/pull/7","state":"OPEN","headRefName":"feature","headRefOid":"abc",
+ "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":true},"nodes":[{"context":"lint","state":"SUCCESS"}]}}}}]}},
+"n1":null,
+"h0":{"associatedPullRequests":{"nodes":[{"number":8,"url":"https://github.com/owner/repo/pull/8","state":"OPEN","headRefName":"feature"}]}}}},
+"errors":[{"type":"NOT_FOUND","path":["repository","n1"]}]}`
+	prView := `{"number":7,"url":"https://github.com/owner/repo/pull/7","state":"OPEN","headRefName":"feature","headRefOid":"abc",
+"statusCheckRollup":[{"context":"lint","state":"SUCCESS"},{"name":"ci","status":"COMPLETED","conclusion":"FAILURE"}]}`
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$1 $2" >> '%s'
+case "$1 $2" in
+'pr view') cat <<'JSON'
+%s
+JSON
+;;
+'api graphql')
+  case " $* " in *' --hostname github.com '*) ;; *) echo 'not the repository host' >&2; exit 1 ;; esac
+  case " $* " in *' h0=refs/heads/feature '*) ;; *) echo 'no such ref' >&2; exit 1 ;; esac
+  cat <<'JSON'
+%s
+JSON
+  exit 1 ;;
+esac
+`, calls, prView, graphql)
+	ghBin := filepath.Join(dir, "gh")
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	prs, err := (&GitHubClient{Binary: ghBin}).ReadPRs(context.Background(), dir, PullRequestBatch{
+		PullRequestIdentity: PullRequestIdentity{Host: "github.com", Repository: "owner/repo"}, Numbers: []int{7, 404}, HeadBranches: []string{"feature"},
+	})
+	if err != nil {
+		t.Fatalf("ReadPRs: %v", err)
+	}
+	if len(prs) != 2 || prs[0].Number != 7 || prs[1].Number != 8 {
+		t.Fatalf("expected #7 by number and same-repository #8 by branch, got %+v", prs)
+	}
+	if got := prs[0]; got.Host != "github.com" || got.Repository != "owner/repo" || got.ChecksPassed != 1 || !slices.Equal(got.ChecksFailed, []string{"ci"}) {
+		t.Fatalf("#7 has more checks than one page, so all of them must be read: %+v", got)
+	}
+	if raw, err := os.ReadFile(calls); err != nil || strings.Count(string(raw), "api graphql") != 1 {
+		t.Fatalf("expected one GraphQL request for the repository, got %q (err %v)", raw, err)
 	}
 }

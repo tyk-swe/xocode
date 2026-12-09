@@ -64,6 +64,17 @@ func (e *Engine) MarkThreadUnread(ctx context.Context, threadID domain.ThreadID)
 	})
 }
 
+func (e *Engine) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID, worktreePath, from, to string) error {
+	_, err := e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBranchSync, func(change *threadChange) error {
+		thread := change.proj.Thread
+		if thread.DeletedAt != nil || thread.WorktreePath != worktreePath || thread.Branch != from {
+			return nil
+		}
+		return change.emit(domain.EventThreadBranchSynced, ThreadBranchSyncedPayload{Branch: to}, nil, nil)
+	})
+	return err
+}
+
 func (e *Engine) UpdateThreadTags(ctx context.Context, threadID domain.ThreadID, tags []string) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadTagsUpdate, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
