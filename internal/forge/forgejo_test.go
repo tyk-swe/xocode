@@ -88,7 +88,7 @@ func newFakeForgejo(t *testing.T) *fakeForgejo {
 		return map[string]any{
 			"number": number, "html_url": f.URL + "/team/web/pulls/" + strconv.Itoa(number), "title": title, "body": "Adds search",
 			"state": "open", "draft": draft, "merged": false, "mergeable": false, "user": map[string]any{"login": "ana"},
-			"head": branch("search", "team"), "base": branch("main", "team"),
+			"head": branch("search", "team"), "base": branch("main", "team"), "labels": []map[string]any{{"id": 4, "name": "bug"}},
 		}
 	}
 	routes = map[string]any{
@@ -131,12 +131,13 @@ func newFakeForgejo(t *testing.T) *fakeForgejo {
 		"GET " + repo + "/issues/7/comments": []map[string]any{
 			{"id": 31, "body": "Looks close", "user": map[string]any{"login": "bo"}, "created_at": "2026-01-01T09:00:00Z"},
 		},
-		"GET " + repo + "/pulls/7.diff":     "diff --git a/search.go b/search.go\n",
-		"PATCH " + repo + "/pulls/7":        pr(7, "Add search", false),
-		"POST " + repo + "/pulls/7/merge":   "",
-		"GET " + repo:                       map[string]any{"default_branch": "trunk", "default_merge_style": "rebase"},
-		"POST " + repo + "/pulls":           pr(8, "WIP: Add search", true),
-		"POST " + repo + "/issues/8/labels": []map[string]any{{"name": "search"}},
+		"GET " + repo + "/pulls/7.diff":         "diff --git a/search.go b/search.go\n",
+		"PATCH " + repo + "/pulls/7":            pr(7, "Add search", false),
+		"POST " + repo + "/pulls/7/merge":       "",
+		"GET " + repo:                           map[string]any{"default_branch": "trunk", "default_merge_style": "rebase"},
+		"POST " + repo + "/pulls":               pr(8, "WIP: Add search", true),
+		"POST " + repo + "/issues/8/labels":     []map[string]any{{"name": "search"}},
+		"DELETE " + repo + "/issues/7/labels/4": "",
 		"GET " + repo + "/issues": func(q url.Values) any {
 			rows := []map[string]any{{"number": 2, "title": "Search is slow", "state": "open", "labels": []map[string]any{{"name": "bug"}}}}
 			if q.Get("type") != "issues" {
@@ -202,11 +203,15 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 	if out, err := exec.Command("git", "-C", origin, "rev-parse", "--verify", "refs/heads/search").CombinedOutput(); err != nil {
 		t.Fatalf("CreatePR did not push the branch: %s", out)
 	}
-	if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: repo, Target: PullRequestIdentity{Number: 7}, Ready: new(true)}); err != nil {
+	if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: repo, Target: PullRequestIdentity{Number: 7}, Ready: new(true), RemoveLabels: []string{"bug", "search"}}); err != nil {
 		t.Fatalf("UpdatePR: %v", err)
 	}
 	if replied, _, err := client.RespondPR(ctx, repo, PullRequestIdentity{Number: 7}, pr.ReviewThreads[0].ID, "Done", nil); err != nil || !replied {
 		t.Fatalf("RespondPR to a thread = %v, %v", replied, err)
+	}
+	stale := strings.Repeat("0", len(fakeHeadSHA))
+	if _, _, err := client.MergePR(ctx, MergePRInput{Cwd: repo, Target: PullRequestIdentity{Number: 7}, ExpectedHeadSHA: stale, Method: "squash", Auto: true}); err == nil {
+		t.Fatal("a merge was scheduled for a head the caller had not seen")
 	}
 	_, state, err := client.MergePR(ctx, MergePRInput{Cwd: repo, Target: PullRequestIdentity{Number: 7}, ExpectedHeadSHA: fakeHeadSHA, Method: "squash", Auto: true})
 	if err != nil || *state != domain.PullRequestStateOpen {
@@ -252,6 +257,7 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 		`POST /api/v1/repos/team/web/pulls {"base":"trunk","body":"Adds search","head":"search","title":"WIP: Add search"}`,
 		`POST /api/v1/repos/team/web/issues/8/labels {"labels":["search","speed"]}`,
 		`PATCH /api/v1/repos/team/web/pulls/7 {"title":"Add search"}`,
+		`DELETE /api/v1/repos/team/web/issues/7/labels/4 `,
 		`POST /api/v1/repos/team/web/pulls/7/reviews/11/comments {"body":"Done","new_position":12,"old_position":0,"path":"search.go"}`,
 		`POST /api/v1/repos/team/web/pulls/7/merge {"Do":"squash","head_commit_id":"` + fakeHeadSHA + `","merge_when_checks_succeed":true}`,
 		`POST /api/v1/repos/team/web/pulls/7/merge {"Do":"rebase"}`,

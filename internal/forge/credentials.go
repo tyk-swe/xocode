@@ -58,13 +58,24 @@ func tokenForHost(remote Remote, host, token string) string {
 	return token
 }
 
+func credentialPath(remote Remote) string {
+	if remote.Kind != KindAzureDevOps {
+		return ""
+	}
+	if strings.Count(remote.Repository, "/") < 2 {
+		return "path=" + remote.Repository + "\n"
+	}
+	at := strings.LastIndex(remote.Repository, "/")
+	return "path=" + remote.Repository[:at] + "/_git/" + remote.Repository[at+1:] + "\n"
+}
+
 func gitCredential(ctx context.Context, dir string, remote Remote) (Credential, error) {
 	scheme, _, _ := strings.Cut(remote.WebURL, "://")
 	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "git", "credential", "fill")
 	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n\n", scheme, remote.Host))
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("protocol=%s\nhost=%s\n%s\n", scheme, remote.Host, credentialPath(remote)))
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=false", "SSH_ASKPASS=false", "GCM_INTERACTIVE=never")
 	proc.KillGroupOnCancel(cmd)
 	var stdout bytes.Buffer

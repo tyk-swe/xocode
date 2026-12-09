@@ -188,12 +188,17 @@ func TestHostCredentialsComeFromTheHostsCLIEnvironmentOrGitsHelper(t *testing.T)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "no-global-config"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	store := filepath.Join(home, "credentials")
-	if err := os.WriteFile(store, []byte("http://oauth2:glpat-stored@127.0.0.1%3a8929\n"), 0o600); err != nil {
+	stored := "http://oauth2:glpat-stored@127.0.0.1%3a8929\n" +
+		"https://pat:azure-other@dev.azure.com/other/project/_git/web\n" +
+		"https://pat:azure-stored@dev.azure.com/org/project/_git/web\n"
+	if err := os.WriteFile(store, []byte(stored), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	repo := repoWithOrigin(t, "http://127.0.0.1:8929/team/web.git")
-	if out, err := exec.Command("git", "-C", repo, "config", "credential.helper", "store --file="+filepath.ToSlash(store)).CombinedOutput(); err != nil {
-		t.Fatalf("git config: %v\n%s", err, out)
+	for _, setting := range [][]string{{"credential.helper", "store --file=" + filepath.ToSlash(store)}, {"credential.https://dev.azure.com.useHttpPath", "true"}} {
+		if out, err := exec.Command("git", "-C", repo, "config", setting[0], setting[1]).CombinedOutput(); err != nil {
+			t.Fatalf("git config: %v\n%s", err, out)
+		}
 	}
 	env := map[string]string{
 		"GITLAB_HOST": "https://gitlab.corp.example", "GITLAB_TOKEN": "glpat-env",
@@ -217,6 +222,11 @@ func TestHostCredentialsComeFromTheHostsCLIEnvironmentOrGitsHelper(t *testing.T)
 	plaintext := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "http://gitlab.corp.example"}
 	if cred, err := lookup(context.Background(), repo, plaintext); !errors.Is(err, ErrNoCredential) {
 		t.Fatalf("GITLAB_TOKEN for an https host was sent over plain http: %+v, %v", cred, err)
+	}
+
+	azure := Remote{Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/web", WebURL: "https://dev.azure.com"}
+	if cred, err := HostCredentials(func(string) string { return "" })(context.Background(), repo, azure); err != nil || cred.Secret != "azure-stored" {
+		t.Fatalf("credentials Git keeps per Azure DevOps organization = %+v, %v", cred, err)
 	}
 
 	envOnly := map[Remote]string{

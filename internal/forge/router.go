@@ -148,7 +148,7 @@ func (r *Router) issueRemote(ctx context.Context, cwd, keyOrURL string) (Remote,
 	if err != nil {
 		return Remote{}, err
 	}
-	return r.detect(ctx, Remote{Kind: knownKind(host), Host: host, Repository: scope, WebURL: origin}), nil
+	return r.detect(ctx, Remote{Kind: issueKind(host, keyOrURL), Host: host, Repository: scope, WebURL: origin}), nil
 }
 
 func (r *Router) client(ctx context.Context, cwd string, remote Remote) (Client, error) {

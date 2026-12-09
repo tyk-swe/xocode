@@ -28,6 +28,7 @@ type forgejoUser struct {
 }
 
 type forgejoLabel struct {
+	ID   int    `json:"id"`
 	Name string `json:"name"`
 }
 
@@ -41,21 +42,22 @@ type forgejoBranch struct {
 }
 
 type forgejoPR struct {
-	Number    int           `json:"number"`
-	HTMLURL   string        `json:"html_url"`
-	Title     string        `json:"title"`
-	Body      string        `json:"body"`
-	State     string        `json:"state"`
-	Draft     bool          `json:"draft"`
-	Merged    bool          `json:"merged"`
-	Mergeable bool          `json:"mergeable"`
-	Flow      int           `json:"flow"`
-	User      forgejoUser   `json:"user"`
-	Head      forgejoBranch `json:"head"`
-	Base      forgejoBranch `json:"base"`
-	UpdatedAt string        `json:"updated_at"`
-	ClosedAt  *time.Time    `json:"closed_at"`
-	MergedAt  *time.Time    `json:"merged_at"`
+	Number    int            `json:"number"`
+	HTMLURL   string         `json:"html_url"`
+	Title     string         `json:"title"`
+	Body      string         `json:"body"`
+	State     string         `json:"state"`
+	Draft     bool           `json:"draft"`
+	Merged    bool           `json:"merged"`
+	Mergeable bool           `json:"mergeable"`
+	Flow      int            `json:"flow"`
+	User      forgejoUser    `json:"user"`
+	Head      forgejoBranch  `json:"head"`
+	Base      forgejoBranch  `json:"base"`
+	Labels    []forgejoLabel `json:"labels"`
+	UpdatedAt string         `json:"updated_at"`
+	ClosedAt  *time.Time     `json:"closed_at"`
+	MergedAt  *time.Time     `json:"merged_at"`
 }
 
 type forgejoStatus struct {
@@ -604,8 +606,11 @@ func (f *forgejoClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullReq
 			return PullRequestIdentity{}, err
 		}
 	}
-	for _, name := range in.RemoveLabels {
-		if _, err := f.api.do(ctx, http.MethodDelete, f.issuePath(pr.Number)+"/labels/"+url.PathEscape(name), nil, nil); err != nil {
+	for _, label := range pr.Labels {
+		if !slices.Contains(in.RemoveLabels, label.Name) {
+			continue
+		}
+		if _, err := f.api.do(ctx, http.MethodDelete, fmt.Sprintf("%s/labels/%d", f.issuePath(pr.Number), label.ID), nil, nil); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
@@ -706,6 +711,15 @@ func (f *forgejoClient) MergePR(ctx context.Context, in MergePRInput) (PullReque
 	number, err := f.prNumber(ctx, in.Cwd, in.Target)
 	if err != nil {
 		return PullRequestIdentity{}, nil, err
+	}
+	if in.Auto && in.ExpectedHeadSHA != "" {
+		var pr forgejoPR
+		if _, err := f.api.do(ctx, http.MethodGet, f.pullPath(number), nil, &pr); err != nil {
+			return PullRequestIdentity{}, nil, err
+		}
+		if pr.Head.SHA != in.ExpectedHeadSHA {
+			return PullRequestIdentity{}, nil, fmt.Errorf("PR head moved from %s to %s", in.ExpectedHeadSHA, pr.Head.SHA)
+		}
 	}
 	style, err := f.mergeStyle(ctx, in.Method)
 	if err != nil {

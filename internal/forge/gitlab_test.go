@@ -290,6 +290,10 @@ func TestRemotesThatAreNotGitLabStayOnTheirOwnHost(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no GitLab credentials for gitlab.com") {
 		t.Fatalf("a GitLab remote without a stored login returned %v", err)
 	}
+	workItem := unknown.URL + "/DefaultCollection/project/_workitems/edit/12"
+	if _, err := router.ReadIssue(ctx, "", workItem); err == nil || !strings.Contains(err.Error(), "no Azure DevOps credentials") {
+		t.Fatalf("a work item on a self-hosted Azure DevOps Server was not sent to Azure DevOps: %v", err)
+	}
 	dataCenter := "https://bitbucket.corp.example/projects/TEAM/repos/app/pull-requests/3"
 	if _, err := router.ReadPR(ctx, "", PullRequestIdentity{URL: dataCenter}, nil); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("a Bitbucket Data Center pull request returned %v, want ErrUnsupported before its login is sent to Bitbucket Cloud", err)

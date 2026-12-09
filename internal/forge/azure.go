@@ -115,6 +115,7 @@ type azureCheck struct {
 	state        string
 	buildID      int
 	evaluationID string
+	statusPolicy bool
 }
 
 type azurePosition struct {
@@ -415,10 +416,7 @@ func (c *azureClient) policyCheck(e azurePolicyEvaluation, draft bool, posted ma
 		}, true
 	case azureStatusPolicy:
 		name := azureStatusName(config.Settings.StatusGenre, config.Settings.StatusName)
-		if _, isPosted := posted[name]; isPosted {
-			return azureCheck{}, false
-		}
-		return azureCheck{PullRequestCheck: azurePolicyProgress(e, name, ""), state: e.Status}, true
+		return azureCheck{PullRequestCheck: azurePolicyProgress(e, name, posted[name].TargetURL), state: e.Status, statusPolicy: true}, true
 	default:
 		return azureCheck{}, false
 	}
@@ -442,16 +440,19 @@ func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, err
 			latest[name] = s
 		}
 	}
-	checks := make([]azureCheck, 0, len(latest)+len(evaluations))
-	for _, name := range slices.Sorted(maps.Keys(latest)) {
-		checks = append(checks, latest[name].check())
-	}
+	policies := make([]azureCheck, 0, len(evaluations))
 	for _, e := range evaluations {
 		if check, ok := c.policyCheck(e, pr.IsDraft, latest); ok {
-			checks = append(checks, check)
+			policies = append(policies, check)
 		}
 	}
-	return checks, nil
+	checks := make([]azureCheck, 0, len(latest)+len(policies))
+	for _, name := range slices.Sorted(maps.Keys(latest)) {
+		if !slices.ContainsFunc(policies, func(p azureCheck) bool { return p.statusPolicy && p.Name == name }) {
+			checks = append(checks, latest[name].check())
+		}
+	}
+	return append(checks, policies...), nil
 }
 
 func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
@@ -501,11 +502,8 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 			res.ChecksPassed++
 		}
 	}
-	withComments, withThreads := slices.Contains(include, "comments"), slices.Contains(include, "threads")
-	if withComments || withThreads {
-		if err := c.addThreads(ctx, &res, withComments, withThreads); err != nil {
-			return PullRequestReadResult{}, err
-		}
+	if err := c.addThreads(ctx, &res, slices.Contains(include, "comments"), slices.Contains(include, "threads")); err != nil {
+		return PullRequestReadResult{}, err
 	}
 	if slices.Contains(include, "body") {
 		res.Body = pr.Description
@@ -543,12 +541,13 @@ func (c *azureClient) addThreads(ctx context.Context, res *PullRequestReadResult
 		if t.IsDeleted || len(comments) == 0 {
 			continue
 		}
-		if t.Status == "" || t.Status == "unknown" {
-			if withComments {
-				for _, cm := range comments {
-					res.Comments = append(res.Comments, azureReadComment(t.ID, cm, "issue_comment", ""))
-				}
+		res.CommentCount += len(comments)
+		if withComments && t.ThreadContext == nil {
+			for _, cm := range comments {
+				res.Comments = append(res.Comments, azureReadComment(t.ID, cm, "issue_comment", ""))
 			}
+		}
+		if t.Status == "" || t.Status == "unknown" {
 			continue
 		}
 		resolved := t.Status != "active" && t.Status != "pending"

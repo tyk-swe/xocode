@@ -175,8 +175,10 @@ func azurePullRequestRoutes() map[string]any {
 			return azurePullRequest(7, "active", false)
 		},
 		"GET " + repo + "/pullRequests/7/statuses": []map[string]any{
-			{"id": 2, "state": "failed", "description": "2 errors", "targetUrl": "https://ci.example/lint/2", "context": map[string]any{"genre": "ci", "name": "lint"}},
-			{"id": 1, "state": "succeeded", "targetUrl": "https://ci.example/lint/1", "context": map[string]any{"genre": "ci", "name": "lint"}},
+			{"id": 2, "state": "succeeded", "targetUrl": "https://ci.example/lint/2", "context": map[string]any{"genre": "ci", "name": "lint"}},
+			{"id": 1, "state": "failed", "description": "2 errors", "targetUrl": "https://ci.example/lint/1", "context": map[string]any{"genre": "ci", "name": "lint"}},
+			{"id": 3, "state": "succeeded", "targetUrl": "https://ci.example/coverage/3", "context": map[string]any{"genre": "ci", "name": "coverage"}},
+			{"id": 4, "state": "failed", "description": "1 finding", "targetUrl": "https://ci.example/security/4", "context": map[string]any{"genre": "ci", "name": "security"}},
 		},
 		"GET /org/My%20Project/_apis/policy/evaluations": pages{approvals, {
 			azurePolicy("ev-unit", azureBuildPolicy, "rejected", map[string]any{"displayName": "unit"}, map[string]any{"buildId": 42}, true),
@@ -195,6 +197,7 @@ func azurePullRequestRoutes() map[string]any {
 			{"id": 4, "status": "fixed", "threadContext": map[string]any{"filePath": "/README.md", "rightFileStart": map[string]any{"line": 1, "offset": 1}},
 				"comments": []map[string]any{{"id": 1, "content": "Typo", "commentType": "text"}}},
 			{"id": 5, "comments": []map[string]any{{"id": 1, "content": "Looks close", "commentType": "text"}}},
+			{"id": 7, "status": "active", "comments": []map[string]any{{"id": 1, "content": "Can you add a test?", "commentType": "text"}}},
 			{"id": 6, "status": "active", "comments": []map[string]any{{"id": 1, "content": "Bo voted -5", "commentType": "system"}}},
 		},
 		"GET " + repo + "/pullRequests/7/threads/3":           map[string]any{"id": 3, "comments": []map[string]any{{"id": 1, "content": "Handle nil"}}},
@@ -237,13 +240,20 @@ func TestAzureDevOpsPullRequestsWorkThroughItsAPI(t *testing.T) {
 		pr.HeadBranch != "add-filter" || pr.Mergeability != "conflicting" || pr.ReviewDecision != "CHANGES_REQUESTED" || pr.ReviewCount != 1 || pr.Body != "Filters rows" {
 		t.Fatalf("pull request read as %+v", pr)
 	}
-	if pr.ChecksPassed != 2 || pr.ChecksPending != 1 || !slices.Equal(pr.ChecksFailed, []string{"ci/lint", "unit"}) {
+	if pr.ChecksPassed != 3 || pr.ChecksPending != 2 || !slices.Equal(pr.ChecksFailed, []string{"ci/security", "unit"}) {
 		t.Fatalf("checks read as passed=%d pending=%d failed=%v: %+v", pr.ChecksPassed, pr.ChecksPending, pr.ChecksFailed, pr.CheckRuns)
 	}
+	lint := pr.CheckRuns[slices.IndexFunc(pr.CheckRuns, func(c PullRequestCheck) bool { return c.Name == "ci/lint" })]
+	if lint.Status != "pending" || lint.URL != "https://ci.example/lint/2" {
+		t.Fatalf("a status policy still waiting on this iteration read as %+v, from an earlier posted status", lint)
+	}
 	threads := pr.ReviewThreads
-	if pr.UnresolvedThreads != 1 || len(threads) != 2 || threads[0].ID != "3" || threads[0].Path != "src/filter.go" || *threads[0].Line != 12 ||
-		len(threads[0].Comments) != 1 || threads[0].IsResolved || !threads[1].IsResolved || len(pr.Comments) != 1 || pr.Comments[0].Body != "Looks close" {
-		t.Fatalf("threads read as %+v, comments %+v", threads, pr.Comments)
+	if pr.UnresolvedThreads != 2 || len(threads) != 3 || threads[0].ID != "3" || threads[0].Path != "src/filter.go" || *threads[0].Line != 12 ||
+		len(threads[0].Comments) != 1 || threads[0].IsResolved || !threads[1].IsResolved || threads[2].IsResolved {
+		t.Fatalf("threads read as %+v", threads)
+	}
+	if len(pr.Comments) != 2 || pr.Comments[0].Body != "Looks close" || pr.Comments[1].Body != "Can you add a test?" || pr.CommentCount != 4 {
+		t.Fatalf("conversation read as %+v, count %d", pr.Comments, pr.CommentCount)
 	}
 
 	before := len(azure.recorded())
@@ -264,7 +274,7 @@ func TestAzureDevOpsPullRequestsWorkThroughItsAPI(t *testing.T) {
 		t.Fatalf("ListPRs: %v", err)
 	}
 	logs, err := client.CILogs(ctx, repo, PullRequestIdentity{Number: 7}, "", 1)
-	if err != nil || len(logs) != 2 || logs[0].Name != "ci/lint" || logs[0].Log != nil || *logs[0].URL != "https://ci.example/lint/2" ||
+	if err != nil || len(logs) != 2 || logs[0].Name != "ci/security" || logs[0].Log != nil || *logs[0].URL != "https://ci.example/security/4" ||
 		logs[1].Name != "unit" || *logs[1].Log != "FAIL" || !logs[1].Truncated {
 		t.Fatalf("CILogs = %+v, %v", logs, err)
 	}
