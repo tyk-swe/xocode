@@ -5189,3 +5189,36 @@ func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
 		}
 	}
 }
+
+func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	saveScripts(t, h, domain.ProjectScript{Name: "install", Command: "until [ -f proceed ]; do sleep 0.05; done", Setup: true})
+
+	launched := launchInNewWorktree(h, "Steer during setup", "main")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	h.WaitFor(tid, "setup phase", func(p domain.ThreadProjection) bool {
+		prep := runByID(p, runID).WorkspacePreparation
+		return prep != nil && prep.Phase == domain.PreparationPhaseSetup
+	})
+	followUp := h.Send(tid, "and then this", steer)
+	promote := domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer),
+		QueuedRunID: *followUp.RunID,
+		TargetRunID: runID,
+	}
+	if _, err := h.Engine.Dispatch(context.Background(), promote); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("steering a run that is still running setup scripts = %v, want rejection", err)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first"}}, mock.TurnScript{TextDeltas: []string{"second"}})
+	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if next := h.WaitForRun(tid, *followUp.RunID); next.Status != domain.RunStatusCompleted {
+		t.Fatalf("queued follow-up ended %s", next.Status)
+	}
+	if got, want := startedTexts(h.Mock), []string{"start working", "and then this"}; !slices.Equal(got, want) {
+		t.Fatalf("started turns = %q, want %q", got, want)
+	}
+}

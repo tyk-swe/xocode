@@ -226,6 +226,9 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	if target.Status == domain.RunStatusWaiting {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is waiting on checkpoint capture and cannot be steered", target.ID))
 	}
+	if target.Status == domain.RunStatusPreparing {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is preparing its workspace and cannot be steered", target.ID))
+	}
 	if isSlashMaintenanceText(msg.Text) && len(msg.Attachments) == 0 {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", "slash maintenance command cannot steer an active turn")
 	}
