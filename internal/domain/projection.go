@@ -165,6 +165,16 @@ func (p ThreadProjection) RunningTasks() []Subagent {
 	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunningTask() })
 }
 
+func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {
+	i := slices.IndexFunc(p.TurnItems, func(item TurnItem) bool {
+		return item.Type == TurnItemRunInterruptRequest && item.RunID != nil && *item.RunID == runID
+	})
+	if i < 0 {
+		return TurnItem{}, false
+	}
+	return p.TurnItems[i], true
+}
+
 func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 	var latest Run
 	found := false

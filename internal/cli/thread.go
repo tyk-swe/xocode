@@ -1282,7 +1282,10 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 }
 
 func newThreadStopCmd(st *rootState) *cobra.Command {
-	var reason string
+	var (
+		reason string
+		force  bool
+	)
 
 	cmd := &cobra.Command{
 		Use:   "stop <thread-id>",
@@ -1295,21 +1298,9 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				tid := proj.Thread.ID
-
-				shell := domain.BuildThreadShell(proj)
-				action := "stopped"
-				var stop domain.Command = domain.ThreadStopCommand{
-					BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
-					Reason:             reason,
-					StopDelegatedTasks: true,
-				}
-				if shell.ActiveRunID != nil {
-					action = "interrupted"
-					stop = domain.RunInterruptCommand{
-						BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
-						RunID:       *shell.ActiveRunID,
-						Reason:      reason,
-					}
+				stop, action, err := threadStopCommand(domain.BuildThreadShell(proj), reason, force)
+				if err != nil {
+					return err
 				}
 				receipt, err := a.Submit(ctx, stop)
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
@@ -1325,7 +1316,33 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&reason, "reason", "", "Optional stop/interrupt reason")
+	cmd.Flags().BoolVar(&force, "force", false, "End the provider process when it does not stop the running turn")
 	return cmd
+}
+
+func threadStopCommand(shell domain.ThreadShell, reason string, force bool) (domain.Command, string, error) {
+	switch {
+	case force && shell.ActiveRunID == nil:
+		return nil, "", fmt.Errorf("thread %s has no running turn to force stop", shell.ID)
+	case force:
+		return domain.RunForceStopCommand{
+			BaseCommand: domain.NewBaseCommand(shell.ID, domain.CmdRunForceStop),
+			RunID:       *shell.ActiveRunID,
+			Reason:      reason,
+		}, "force stopped", nil
+	case shell.ActiveRunID != nil:
+		return domain.RunInterruptCommand{
+			BaseCommand: domain.NewBaseCommand(shell.ID, domain.CmdRunInterrupt),
+			RunID:       *shell.ActiveRunID,
+			Reason:      reason,
+		}, "interrupted", nil
+	default:
+		return domain.ThreadStopCommand{
+			BaseCommand:        domain.NewBaseCommand(shell.ID, domain.CmdThreadStop),
+			Reason:             reason,
+			StopDelegatedTasks: true,
+		}, "stopped", nil
+	}
 }
 
 func newThreadApproveCmd(st *rootState) *cobra.Command {

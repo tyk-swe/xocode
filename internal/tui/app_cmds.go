@@ -247,6 +247,12 @@ func (m Model) renameThreadCmd(threadID domain.ThreadID, title string) tea.Cmd {
 
 func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
 	threadID, runID := m.activeThreadID, m.activeRunID()
+	if m.stopUnresponsive() {
+		return m.dispatchActionCmd("Force stopped", false, domain.RunForceStopCommand{
+			BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunForceStop),
+			RunID:       runID,
+		})
+	}
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		if runID == "" {
 			_, err := b.Dispatch(ctx, domain.ThreadStopCommand{

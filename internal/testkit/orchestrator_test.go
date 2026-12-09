@@ -1797,6 +1797,60 @@ func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) 
 	}
 }
 
+func TestScenario3_AStopTheProviderNeverConfirmsCanBeForced(t *testing.T) {
+	t.Parallel()
+	for name, interrupt := range map[string]func(context.Context) error{
+		"acknowledged without ending the turn": nil,
+		"timed out":                            func(context.Context) error { return provider.ErrInterruptTimeout },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hung := mock.New(mock.WithInstanceID("hung"), mock.WithInterruptHook(interrupt), mock.WithScripts(mock.TurnScript{IgnoreInterrupt: true}))
+			h := NewScenarioHarness(t, WithAdapters(hung), WithDisableCheckpoints(true),
+				WithEngineConfig(func(c *orchestrator.EngineConfig) { c.InterruptTimeout = 100 * time.Millisecond }))
+			ctx := context.Background()
+			tid := h.CreateThread("Hung", onInstance(hung)).Thread.ID
+			stuck := *h.Send(tid, "never stops").RunID
+			waitForRunningRun(h, tid, stuck)
+			if _, err := h.Engine.SetBackgroundWait(ctx, tid, []string{"bg_watch"}, true); err != nil {
+				t.Fatalf("SetBackgroundWait: %v", err)
+			}
+			if _, err := h.Engine.Dispatch(ctx, domain.RunInterruptCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
+				RunID:       stuck,
+			}); err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+			h.WaitFor(tid, "the stop to be reported unresponsive", func(p domain.ThreadProjection) bool {
+				request, found := p.StopRequest(stuck)
+				return found && request.UnresponsiveAt != nil && runByID(p, stuck).Status == domain.RunStatusRunning
+			})
+			next := h.Send(tid, "Try again")
+
+			if _, err := h.Engine.Dispatch(ctx, domain.RunForceStopCommand{
+				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunForceStop},
+				RunID:       stuck,
+			}); err != nil {
+				t.Fatalf("ForceStop: %v", err)
+			}
+			if run := h.WaitForRun(tid, stuck); run.Status != domain.RunStatusInterrupted {
+				t.Fatalf("force stopped run = %s, want interrupted", run.Status)
+			}
+			if run := h.WaitForRun(tid, *next.RunID); run.Status != domain.RunStatusCompleted {
+				t.Fatalf("expected the message sent after the stop to run, got %s", run.Status)
+			}
+			proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+			before, after := activeAttempt(proj, stuck), activeAttempt(proj, *next.RunID)
+			if before.ProviderSessionID == nil || after.ProviderSessionID == nil || *before.ProviderSessionID == *after.ProviderSessionID {
+				t.Fatalf("expected the hung session to be ended, before=%v after=%v", before.ProviderSessionID, after.ProviderSessionID)
+			}
+			if len(proj.Thread.BackgroundWaits) != 0 {
+				t.Fatalf("background work of the ended session is still awaited: %+v", proj.Thread.BackgroundWaits)
+			}
+		})
+	}
+}
+
 func TestScenario3_StoppingATurnTheProviderNeverAcceptedSettlesItAsInterrupted(t *testing.T) {
 	t.Parallel()
 	stalled := stalledStartAdapter{Adapter: mock.New(mock.WithInstanceID("stalled-start")), reached: make(chan struct{}, 1)}

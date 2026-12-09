@@ -96,6 +96,7 @@ func answerRelayed(
 var relayedDecoders = map[domain.CommandType]func([]byte) (domain.Command, error){
 	domain.CmdMessageDispatch:          decodeCommand[domain.MessageDispatchCommand],
 	domain.CmdRunInterrupt:             decodeCommand[domain.RunInterruptCommand],
+	domain.CmdRunForceStop:             decodeCommand[domain.RunForceStopCommand],
 	domain.CmdRuntimeRequestRespond:    decodeCommand[domain.RuntimeRequestRespondCommand],
 	domain.CmdThreadModelSelectionSet:  decodeCommand[domain.ThreadModelSelectionSetCommand],
 	domain.CmdThreadWorkspaceMove:      decodeCommand[domain.ThreadWorkspaceMoveCommand],

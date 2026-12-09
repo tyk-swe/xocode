@@ -1368,6 +1368,12 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	secondTerminal("thread", "stop", string(threadID))
 	wait("the stopped run", runIs(3, domain.RunStatusInterrupted))
 
+	mockAdapter.EnqueueScript(mock.TurnScript{IgnoreInterrupt: true})
+	send("hang")
+	wait("the turn to hang", turnRunning(4))
+	secondTerminal("thread", "stop", "--force", string(threadID))
+	wait("the force stopped run", runIs(4, domain.RunStatusInterrupted))
+
 	workflowDir := filepath.Join(repoDir, ".xocode", "workflows")
 	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
 		t.Fatalf("mkdir workflows: %v", err)

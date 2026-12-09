@@ -933,9 +933,10 @@ type TurnItem struct {
 	Progress           string             `json:"progress,omitempty"`
 	Result             string             `json:"result,omitempty"`
 
-	StartedAt   *time.Time `json:"startedAt,omitempty"`
-	CompletedAt *time.Time `json:"completedAt,omitempty"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
+	UnresponsiveAt *time.Time `json:"unresponsiveAt,omitempty"`
+	StartedAt      *time.Time `json:"startedAt,omitempty"`
+	CompletedAt    *time.Time `json:"completedAt,omitempty"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
 type ProjectedTurnItem struct {

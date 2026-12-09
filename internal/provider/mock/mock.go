@@ -50,6 +50,7 @@ type TurnScript struct {
 	TokenUsage       *domain.TokenUsage
 	DelayPerStep     time.Duration
 	WaitForInterrupt bool
+	IgnoreInterrupt  bool
 	WaitForSteer     bool
 	FailWith         *domain.ProviderFailure
 	SimulateExitCode *int
@@ -826,6 +827,10 @@ func (s *Session) runTurn(
 		case <-s.done:
 			return
 		}
+	}
+	if script.IgnoreInterrupt {
+		<-s.done
+		return
 	}
 
 	if script.FailWith != nil {

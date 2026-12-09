@@ -353,7 +353,9 @@ func (b builder) block(item domain.TurnItem) (Block, bool) {
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:
 		return Failure{Message: ui.SanitizeText(cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error"))}, true
-	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptRequest, domain.TurnItemRunInterruptResult:
+	case domain.TurnItemRunInterruptRequest:
+		return Notice{Text: "The provider did not confirm the stop"}, item.UnresponsiveAt != nil
+	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptResult:
 		return nil, false
 	default:
 		return Notice{Text: ui.SanitizeText(item.Text)}, item.Text != ""
