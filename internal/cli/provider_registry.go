@@ -15,6 +15,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+var registryDrivers = map[string]domain.ProviderDriverKind{
+	"antigravity-acp": domain.DriverAntigravity,
+	"pi-acp":          domain.DriverPi,
+}
+
 type registryAgentEntry struct {
 	ID          string           `json:"id"`
 	Name        string           `json:"name"`
@@ -87,10 +92,11 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}
 			id := domain.ProviderInstanceID(agent.ID)
 			existing := cfg.Providers[id]
-			if existing.Driver != "" && existing.Driver != domain.DriverACP {
+			driver := cmp.Or(registryDrivers[agent.ID], domain.DriverACP)
+			if existing.Driver != "" && existing.Driver != domain.DriverACP && existing.Driver != driver {
 				return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
 			}
-			entry := registryProvider(existing, agent, launch)
+			entry := registryProvider(existing, agent, driver, launch)
 			cfg.Providers[id] = entry
 			if err := config.Save(cfg); err != nil {
 				return err
@@ -108,15 +114,15 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 				"installsAs": launch.Kind,
 				"installDir": launch.Dir,
 				"provider":   entry,
-			}, "%s\nSaved ACP provider %q to %s\n", installed, id, path)
+			}, "%s\nSaved provider %q with the %s driver to %s\n", installed, id, entry.Driver, path)
 		},
 	}
 }
 
-func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, launch acpregistry.Launch) config.ProviderInstanceConfig {
+func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
 	return config.ProviderInstanceConfig{
-		Driver:       domain.DriverACP,
+		Driver:       driver,
 		DisplayName:  cmp.Or(existing.DisplayName, agent.Name),
 		Enabled:      cmp.Or(existing.Enabled, &enabled),
 		Command:      launch.Command,
@@ -125,6 +131,7 @@ func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.
 		DefaultModel: existing.DefaultModel,
 		Models:       existing.Models,
 		Workdir:      existing.Workdir,
+		AuthMethod:   existing.AuthMethod,
 	}
 }
 

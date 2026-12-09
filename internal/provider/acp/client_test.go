@@ -581,6 +581,39 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 	}
 }
 
+var fakeAgentModes = map[string][]string{
+	"fx_modes":          {"auto", "ask", "full-access"},
+	"fx_modes_no_flag":  {"auto", "ask", "full-access"},
+	"antigravity_modes": {"default", "auto_edit", "yolo"},
+}
+
+func fakeModeOptions(modes []string, mode string) []map[string]any {
+	choices := make([]map[string]any, len(modes))
+	for i, m := range modes {
+		choices[i] = map[string]any{"value": m, "name": m}
+	}
+	return []map[string]any{
+		{
+			"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "acp-model-a",
+			"options": []map[string]any{{"value": "acp-model-a", "name": "ACP Model A"}},
+		},
+		{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": choices},
+	}
+}
+
+func fakeStartMode(scenario string) string {
+	if !strings.HasPrefix(scenario, "fx_modes") {
+		return fakeAgentModes[scenario][0]
+	}
+	if i := slices.Index(os.Args, "--permission-mode"); scenario == "fx_modes" && i >= 0 && i+1 < len(os.Args) {
+		return os.Args[i+1]
+	}
+	if saved, err := os.ReadFile(os.Getenv("ACP_HELPER_SAVED_MODE")); err == nil {
+		return string(saved)
+	}
+	return fakeAgentModes[scenario][0]
+}
+
 func runFakeACPAgent(scenario string) {
 	reader := bufio.NewScanner(os.Stdin)
 	reader.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -633,6 +666,9 @@ func runFakeACPAgent(scenario string) {
 	var cancelMu sync.Mutex
 	var cancelCh chan struct{}
 	var offeredServers json.RawMessage
+	authenticated := false
+	modes := fakeAgentModes[scenario]
+	agentMode := ""
 
 	for reader.Scan() {
 		line := strings.TrimSpace(reader.Text())
@@ -686,6 +722,16 @@ func runFakeACPAgent(scenario string) {
 					"info":            map[string]any{"name": "fake-v2", "version": "2.0.0"},
 					"capabilities":    map[string]any{},
 				}
+			} else if scenario == "auth_required" {
+				result = map[string]any{
+					"protocolVersion":   1,
+					"agentInfo":         map[string]any{"name": "fake-auth", "version": "1.0.0"},
+					"agentCapabilities": map[string]any{},
+					"authMethods": []map[string]any{
+						{"id": "agent-login", "name": "Agent login"},
+						{"id": "api-key", "name": "API key"},
+					},
+				}
 			} else if scenario == "resume_only" {
 				result = map[string]any{
 					"protocolVersion": 1,
@@ -716,7 +762,24 @@ func runFakeACPAgent(scenario string) {
 			resRaw, _ := json.Marshal(result)
 			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
 
+		case MethodAuthenticate:
+			var req AuthenticateRequest
+			_ = json.Unmarshal(msg.Params, &req)
+			authenticated = req.MethodID == "agent-login"
+			resRaw, _ := json.Marshal(map[string]any{})
+			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+
 		case MethodSessionNew:
+			if scenario == "auth_required" && !authenticated {
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: ErrCodeAuthRequired, Message: "Authentication required"}})
+				continue
+			}
+			if len(modes) > 0 {
+				agentMode = fakeStartMode(scenario)
+				resRaw, _ := json.Marshal(map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)})
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+				continue
+			}
 			var res map[string]any
 			if scenario == "config_options" {
 				res = map[string]any{
@@ -812,6 +875,20 @@ func runFakeACPAgent(scenario string) {
 		case MethodSessionSetConfigOption:
 			var req SetSessionConfigOptionRequest
 			_ = json.Unmarshal(msg.Params, &req)
+			if len(modes) > 0 {
+				value, _ := req.Value.(string)
+				if req.ConfigID != "mode" || !slices.Contains(modes, value) {
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32602, Message: "unknown mode " + value}})
+					continue
+				}
+				agentMode = value
+				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); strings.HasPrefix(scenario, "fx_modes") && saved != "" {
+					_ = os.WriteFile(saved, []byte(value), 0o600)
+				}
+				resRaw, _ := json.Marshal(map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+				continue
+			}
 			valRaw, _ := json.Marshal(req.Value)
 			var res map[string]any
 			if scenario == "config_options_bool_thinking" {
@@ -906,6 +983,7 @@ func runFakeACPAgent(scenario string) {
 
 		case MethodSessionPrompt:
 			offered := slices.Clone(offeredServers)
+			mode := agentMode
 			// Handle prompt asynchronously so we keep reading client responses and session/cancel!
 			idCopy := append(json.RawMessage(nil), msg.ID...)
 			paramsCopy := append(json.RawMessage(nil), msg.Params...)
@@ -921,6 +999,19 @@ func runFakeACPAgent(scenario string) {
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": string(offered)},
+					})
+					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
+					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					return
+				}
+
+				if len(modes) > 0 {
+					if strings.Contains(text, "switch to auto") {
+						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})
+					}
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "mode=" + mode},
 					})
 					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})

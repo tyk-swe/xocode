@@ -295,7 +295,7 @@ func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) t
 	})
 }
 
-func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, switchProvider bool, mode domain.RuntimeMode, notice string) tea.Cmd {
+func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, switchProvider bool, mode, previousMode domain.RuntimeMode, notice string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		if mode != "" {
 			if _, err := b.Dispatch(ctx, domain.ThreadRuntimeModeSetCommand{
@@ -309,6 +309,13 @@ func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelec
 		defaultNotice := "Model set to " + sel.Model
 		if switchProvider {
 			err = b.SwitchProvider(ctx, threadID, sel)
+			if err != nil && mode != "" {
+				_, revertErr := b.Dispatch(ctx, domain.ThreadRuntimeModeSetCommand{
+					BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadRuntimeModeSet),
+					RuntimeMode: previousMode,
+				})
+				err = errors.Join(err, revertErr)
+			}
 			defaultNotice = fmt.Sprintf("Switched provider to %s", sel.InstanceID)
 		} else {
 			_, err = b.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{

@@ -34,6 +34,8 @@ type Config struct {
 	Workdir        string
 	EnableClientFS bool
 	FlushInterval  time.Duration
+	Driver         domain.ProviderDriverKind
+	AuthMethod     string
 }
 
 type Adapter struct {
@@ -47,7 +49,8 @@ type Adapter struct {
 }
 
 func NewAdapter(cfg Config) *Adapter {
-	cfg.InstanceID = cmp.Or(cfg.InstanceID, domain.DefaultInstanceIDForDriver(domain.DriverACP))
+	cfg.Driver = cmp.Or(cfg.Driver, domain.DriverACP)
+	cfg.InstanceID = cmp.Or(cfg.InstanceID, domain.DefaultInstanceIDForDriver(cfg.Driver))
 	if strings.TrimSpace(cfg.DisplayName) == "" {
 		cfg.DisplayName = string(cfg.InstanceID)
 	}
@@ -67,11 +70,13 @@ func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.Provi
 		DefaultModel: cfg.DefaultModel,
 		Models:       slices.Clone(cfg.Models),
 		Workdir:      cfg.Workdir,
+		Driver:       cfg.Driver,
+		AuthMethod:   cfg.AuthMethod,
 	})
 }
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
-func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
+func (a *Adapter) Driver() domain.ProviderDriverKind     { return a.cfg.Driver }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
@@ -79,9 +84,13 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	caps := a.discoveredCaps
 	a.catalogMu.RUnlock()
 	if caps != nil {
-		return buildCapabilities(*caps)
+		return buildCapabilities(*caps, a.profile())
 	}
-	return buildCapabilities(AgentCapabilities{})
+	return buildCapabilities(AgentCapabilities{}, a.profile())
+}
+
+func (a *Adapter) profile() profile {
+	return profiles[a.cfg.Driver]
 }
 
 func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
@@ -91,9 +100,10 @@ func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
 	a.catalogMu.Unlock()
 }
 
-func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities {
+func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
+	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -125,13 +135,13 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 			EmitsToolStarted:   true,
 			EmitsToolCompleted: true,
 			EmitsToolOutput:    true,
-			SupportsMCPTools:   true,
+			SupportsMCPTools:   !p.noTools,
 		},
 		Approvals: domain.ApprovalCapabilities{
-			SupportsCommandApproval:       true,
-			SupportsFileReadApproval:      true,
-			SupportsFileChangeApproval:    true,
-			SupportsApplyPatchApproval:    true,
+			SupportsCommandApproval:       asks,
+			SupportsFileReadApproval:      asks,
+			SupportsFileChangeApproval:    asks,
+			SupportsApplyPatchApproval:    asks,
 			ApprovalsHaveNativeRequestIDs: true,
 			ApprovalCallbacksAreLiveOnly:  true,
 		},
@@ -155,8 +165,8 @@ func buildCapabilities(agentCaps AgentCapabilities) domain.ProviderCapabilities 
 			NativeRequestIDs: domain.NativeRefStrong,
 		},
 		RuntimePolicy: domain.RuntimePolicyCapabilities{
-			Enforcement:               domain.RuntimePolicyClientBoundary,
-			SupportedRuntimeModes:     []domain.RuntimeMode{domain.RuntimeModeApprovalRequired},
+			Enforcement:               p.enforcement(),
+			SupportedRuntimeModes:     p.runtimeModes(),
 			SupportedInteractionModes: []domain.InteractionMode{domain.InteractionModeDefault},
 		},
 	}
@@ -167,7 +177,7 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	models, defModel := a.cachedModelsAndDefault()
 	out := provider.ProbeResult{
 		InstanceID:     a.cfg.InstanceID,
-		Driver:         domain.DriverACP,
+		Driver:         a.cfg.Driver,
 		DisplayName:    a.cfg.DisplayName,
 		Installed:      res.Available,
 		Available:      res.Available,
@@ -189,13 +199,13 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command: a.cfg.Command,
-		Args:    a.cfg.Args,
+		Args:    a.profile().launchArgs(a.cfg.Args, cmp.Or(input.RuntimePolicy.RuntimeMode, domain.RuntimeModeApprovalRequired)),
 		Cwd:     cwd,
 		Env:     a.cfg.Env,
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  a.cfg.Driver,
 			Class:   domain.FailureClassTransportError,
 			Message: fmt.Sprintf("failed to launch ACP command %q", a.cfg.Command),
 			Err:     err,
@@ -206,14 +216,17 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	now := time.Now().UTC()
 	s := &Session{
 		adapter:      a,
+		driver:       a.cfg.Driver,
+		profile:      a.profile(),
+		runtimeMode:  cmp.Or(input.RuntimePolicy.RuntimeMode, domain.RuntimeModeApprovalRequired),
 		id:           sessID,
 		instanceID:   a.cfg.InstanceID,
 		cwd:          cwd,
 		threadID:     input.ThreadID,
-		emitter:      provider.NewEventEmitter(domain.DriverACP, sessID, 256),
+		emitter:      provider.NewEventEmitter(a.cfg.Driver, sessID, 256),
 		done:         make(chan struct{}),
 		turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-		session:      provider.NewProviderSession(sessID, domain.DriverACP, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, input.ModelSelection.Model, a.Capabilities(), now),
+		session:      provider.NewProviderSession(sessID, a.cfg.Driver, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, input.ModelSelection.Model, a.Capabilities(), now),
 		pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
 	}
 	s.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, s.onCoalescedDelta)
@@ -232,17 +245,17 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	s.client = client
 	client.Start()
 
-	initResp, err := client.Initialize(ctx)
+	initResp, err := a.handshake(ctx, client)
 	if err != nil {
 		s.coalescer.Close()
 		_ = client.Close()
 		s.emitter.Close()
-		return nil, classifyACPError(err, true)
+		return nil, classifyACPError(a.cfg.Driver, err, true)
 	}
 
 	agentCaps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(agentCaps)
-	negotiatedCaps := buildCapabilities(agentCaps)
+	negotiatedCaps := buildCapabilities(agentCaps, a.profile())
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -256,13 +269,30 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	return s, nil
 }
 
+func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeResponse, error) {
+	initResp, err := client.Initialize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if a.cfg.AuthMethod == "" {
+		return initResp, nil
+	}
+	if err := client.Authenticate(ctx, a.cfg.AuthMethod); err != nil {
+		return nil, err
+	}
+	return initResp, nil
+}
+
 type Session struct {
-	adapter    *Adapter
-	id         domain.ProviderSessionID
-	instanceID domain.ProviderInstanceID
-	cwd        string
-	threadID   domain.ThreadID
-	client     *Client
+	adapter     *Adapter
+	driver      domain.ProviderDriverKind
+	profile     profile
+	runtimeMode domain.RuntimeMode
+	id          domain.ProviderSessionID
+	instanceID  domain.ProviderInstanceID
+	cwd         string
+	threadID    domain.ThreadID
+	client      *Client
 
 	mu               sync.Mutex
 	initResp         *InitializeResponse
@@ -332,7 +362,7 @@ type pendingPermission struct {
 
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.id }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.instanceID }
-func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverACP }
+func (s *Session) Driver() domain.ProviderDriverKind     { return s.driver }
 func (s *Session) Events() <-chan provider.ProviderEvent { return s.emitter.Channel() }
 func (s *Session) Client() *Client                       { return s.client }
 func (s *Session) emit(ev provider.ProviderEvent)        { s.emitter.Emit(ev) }
@@ -353,8 +383,15 @@ func (s *Session) emitSessionUpdated(threadID domain.ThreadID, runID *domain.Run
 	})
 }
 
+func (s *Session) offeredTools(tools *provider.ToolServer) *provider.ToolServer {
+	if s.profile.noTools {
+		return nil
+	}
+	return tools
+}
+
 func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeSessionID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
-	pt := provider.NewProviderThread(domain.DriverACP, s.instanceID, s.id, appThreadID, nativeSessionID, fork, s.buildThreadMetadata())
+	pt := provider.NewProviderThread(s.driver, s.instanceID, s.id, appThreadID, nativeSessionID, fork, s.buildThreadMetadata())
 	s.setProviderThread(pt, nativeSessionID)
 	return pt
 }
@@ -364,15 +401,16 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		return domain.ProviderThread{}, err
 	}
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.cwd)
-	resp, err := s.client.NewSession(ctx, cwd, mcpServers(input.Tools))
-	if input.Tools != nil {
-		cp := *input.Tools
+	tools := s.offeredTools(input.Tools)
+	resp, err := s.client.NewSession(ctx, cwd, mcpServers(tools))
+	if tools != nil {
+		cp := *tools
 		s.mu.Lock()
 		s.tools = &cp
 		s.mu.Unlock()
 	}
 	if err != nil {
-		return domain.ProviderThread{}, classifyACPError(err, true)
+		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
 	s.syncDiscoveredCatalog()
 	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
@@ -385,7 +423,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 	if input.ProviderThread.NativeThreadRef == nil || input.ProviderThread.NativeThreadRef.NativeID == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.driver,
 			Class:   domain.FailureClassValidationError,
 			Message: "cannot resume ACP thread without native sessionId",
 			Err:     provider.ErrUnsupported,
@@ -400,7 +438,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	if !alreadyAttached {
 		if !s.client.CanLoadSession() {
 			return domain.ProviderThread{}, &provider.AdapterError{
-				Driver:  domain.DriverACP,
+				Driver:  s.driver,
 				Class:   domain.FailureClassValidationError,
 				Message: "ACP agent does not advertise loadSession capability",
 				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
@@ -410,8 +448,8 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 			cwd = input.RuntimePolicy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(input.Tools)); err != nil {
-			return domain.ProviderThread{}, classifyResumeError(err)
+		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(s.offeredTools(input.Tools))); err != nil {
+			return domain.ProviderThread{}, classifyResumeError(s.driver, err)
 		}
 		s.syncDiscoveredCatalog()
 	}
@@ -450,15 +488,25 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 	if nativeID == "" {
 		return &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.driver,
 			Class:   domain.FailureClassValidationError,
 			Message: "ACP session has no native sessionId; call EnsureThread first",
 		}
 	}
 
+	if err := s.applyRuntimeMode(ctx, nativeID); err != nil {
+		return &provider.AdapterError{
+			Driver:              s.driver,
+			Class:               domain.FailureClassProviderError,
+			Message:             fmt.Sprintf("the agent refused the %s runtime mode: %v", s.runtimeMode, err),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+
 	if err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection); err != nil {
 		return &provider.AdapterError{
-			Driver:              domain.DriverACP,
+			Driver:              s.driver,
 			Class:               domain.FailureClassProviderError,
 			Message:             fmt.Sprintf("the ACP agent rejected the model settings: %v", err),
 			RefusedBeforePrompt: true,
@@ -469,7 +517,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	blocks, err := s.buildPromptBlocks(input)
 	if err != nil {
 		return &provider.AdapterError{
-			Driver:              domain.DriverACP,
+			Driver:              s.driver,
 			Class:               domain.FailureClassValidationError,
 			Message:             err.Error(),
 			RefusedBeforePrompt: true,
@@ -481,7 +529,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
 	ts := &turnState{
-		scope:        provider.NewTurnScope(domain.DriverACP, input, turnID, now),
+		scope:        provider.NewTurnScope(s.driver, input, turnID, now),
 		model:        input.ModelSelection.Model,
 		cancelFunc:   turnCancel,
 		settleDone:   make(chan struct{}),
@@ -526,7 +574,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 
 func (s *Session) SteerTurn(_ context.Context, _ provider.SteerTurnInput) error {
 	return &provider.AdapterError{
-		Driver:  domain.DriverACP,
+		Driver:  s.driver,
 		Class:   domain.FailureClassValidationError,
 		Message: "strict ACP does not support active-run steering",
 		Err:     provider.ErrSteerUnsupported,
@@ -554,7 +602,7 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 		if errors.As(err, &exitErr) {
 			return nil
 		}
-		return classifyACPError(err, false)
+		return classifyACPError(s.driver, err, false)
 	}
 	return nil
 }
@@ -568,7 +616,7 @@ func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.Resp
 	s.permMu.Unlock()
 	if !ok {
 		return &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.driver,
 			Class:   domain.FailureClassValidationError,
 			Message: fmt.Sprintf("runtime request %s is not pending", input.RequestID),
 		}
@@ -586,7 +634,7 @@ func (s *Session) ApplyRuntimePolicy(_ context.Context, _ provider.RuntimePolicy
 
 func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) error {
 	return &provider.AdapterError{
-		Driver:  domain.DriverACP,
+		Driver:  s.driver,
 		Class:   domain.FailureClassValidationError,
 		Message: "strict ACP does not support conversation rollback",
 		Err:     provider.ErrRollbackUnsupported,
@@ -599,7 +647,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if !s.client.CanForkSession() {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.driver,
 			Class:   domain.FailureClassValidationError,
 			Message: "ACP agent does not advertise session/fork capability",
 			Err:     provider.ErrForkUnsupported,
@@ -607,7 +655,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	if input.SourceProviderThread.NativeThreadRef == nil || input.SourceProviderThread.NativeThreadRef.NativeID == "" {
 		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverACP,
+			Driver:  s.driver,
 			Class:   domain.FailureClassValidationError,
 			Message: "source ACP thread missing native sessionId",
 			Err:     provider.ErrForkUnsupported,
@@ -619,9 +667,9 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		cwd = input.RuntimePolicy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(input.Tools))
+	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(s.offeredTools(input.Tools)))
 	if err != nil {
-		return domain.ProviderThread{}, classifyACPError(err, true)
+		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
 	s.syncDiscoveredCatalog()
 	if input.ModelSelection != nil {
@@ -670,7 +718,7 @@ func (s *Session) ensureOpen() error {
 		return provider.ErrSessionStopped
 	}
 	if termErr := s.client.transport.TerminationError(); termErr != nil {
-		return classifyACPError(termErr, true)
+		return classifyACPError(s.driver, termErr, true)
 	}
 	return nil
 }
@@ -695,6 +743,36 @@ func optionStringOrBool(opts map[string]any, keys ...string) string {
 	return ""
 }
 
+func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) error {
+	if len(s.profile.modes) == 0 {
+		return nil
+	}
+	mode, ok := s.profile.agentModeFor(s.runtimeMode)
+	if !ok {
+		return fmt.Errorf("%s has no %s mode", s.driver, s.runtimeMode)
+	}
+	if s.profile.modeOption == "" {
+		return nil
+	}
+	current := s.currentOptionValue(s.profile.modeOption)
+	if current == mode {
+		return nil
+	}
+	if s.profile.modeFlag != "" {
+		return fmt.Errorf("%s is in %q mode instead of %q", s.driver, current, mode)
+	}
+	return s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode)
+}
+
+func (s *Session) currentOptionValue(id string) string {
+	opts := s.client.CurrentConfigOptions()
+	i := slices.IndexFunc(opts, func(o SessionConfigOption) bool { return o.EffectiveID() == id })
+	if i < 0 {
+		return ""
+	}
+	return opts[i].CurrentStringValue()
+}
+
 func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
 	if _, err := s.client.SetModel(ctx, nativeSessionID, sel.Model); err != nil {
 		return err
@@ -709,7 +787,7 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 
 	for _, k := range slices.Sorted(maps.Keys(sel.Options)) {
-		if k == "effort" || k == "reasoningEffort" {
+		if k == "effort" || k == "reasoningEffort" || strings.TrimSpace(k) == s.profile.modeOption {
 			continue
 		}
 		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
@@ -1033,7 +1111,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 		NodeID:         nodeID,
 		ProviderTurnID: turnID,
 		NativeRequestRef: &domain.ProviderRef{
-			Driver:   domain.DriverACP,
+			Driver:   s.driver,
 			NativeID: req.ToolCall.ToolCallID,
 			Strength: domain.NativeRefStrong,
 		},
@@ -1299,7 +1377,7 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 
 	setFailed := func(err error, msg string) {
 		termStatus, turnStatus, toolSettleStatus = domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed
-		ae := classifyACPError(err, false)
+		ae := classifyACPError(s.driver, err, false)
 		f := ae.ToProviderFailure()
 		failure = &f
 		reason = cmp.Or(msg, ae.Error())
@@ -1464,14 +1542,14 @@ func (s *Session) emitSessionExited(err error) {
 			exitCode, reason = &code, exitErr.Error()
 			if exitErr.ExitCode != 0 || exitErr.Signal != "" {
 				s.session.Status, s.session.LastError = domain.ProviderSessionError, exitErr.Error()
-				f := classifyACPError(err, false).ToProviderFailure()
+				f := classifyACPError(s.driver, err, false).ToProviderFailure()
 				failure = &f
 			} else {
 				s.session.Status = domain.ProviderSessionStopped
 			}
 		} else {
 			s.session.Status, s.session.LastError, reason = domain.ProviderSessionError, err.Error(), err.Error()
-			f := classifyACPError(err, false).ToProviderFailure()
+			f := classifyACPError(s.driver, err, false).ToProviderFailure()
 			failure = &f
 		}
 	} else {
@@ -1698,8 +1776,8 @@ func buildPlanEvents(upd *SessionUpdateEnvelope, planID domain.PlanID, itemID do
 	return artifact, &item
 }
 
-func classifyResumeError(err error) error {
-	failure := classifyACPError(err, true)
+func classifyResumeError(driver domain.ProviderDriverKind, err error) error {
+	failure := classifyACPError(driver, err, true)
 	var rpcErr *RPCError
 	if errors.As(err, &rpcErr) && failure.Class == domain.FailureClassProviderError {
 		failure.Err = fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err)
@@ -1707,7 +1785,7 @@ func classifyResumeError(err error) error {
 	return failure
 }
 
-func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {
+func classifyACPError(driver domain.ProviderDriverKind, err error, beforePrompt bool) *provider.AdapterError {
 	if err == nil {
 		return nil
 	}
@@ -1717,7 +1795,7 @@ func classifyACPError(err error, beforePrompt bool) *provider.AdapterError {
 	}
 
 	out := &provider.AdapterError{
-		Driver:              domain.DriverACP,
+		Driver:              driver,
 		Class:               domain.FailureClassProviderError,
 		Message:             err.Error(),
 		RefusedBeforePrompt: beforePrompt,

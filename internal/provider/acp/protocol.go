@@ -141,6 +141,14 @@ type AuthMethod struct {
 	Meta        map[string]any `json:"_meta,omitempty"`
 }
 
+func (m AuthMethod) EffectiveID() string {
+	return cmp.Or(m.ID, m.MethodID)
+}
+
+type AuthenticateRequest struct {
+	MethodID string `json:"methodId"`
+}
+
 type InitializeResponse struct {
 	ProtocolVersion    int                `json:"protocolVersion"`
 	AgentCapabilities  *AgentCapabilities `json:"agentCapabilities,omitempty"`

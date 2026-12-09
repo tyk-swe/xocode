@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,27 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
 	c.initResp = resp
 	c.mu.Unlock()
 	return resp, nil
+}
+
+func (c *Client) Authenticate(ctx context.Context, methodID string) error {
+	c.mu.RLock()
+	var methods []AuthMethod
+	if c.initResp != nil {
+		methods = c.initResp.AuthMethods
+	}
+	c.mu.RUnlock()
+	if !slices.ContainsFunc(methods, func(m AuthMethod) bool { return m.EffectiveID() == methodID }) {
+		ids := make([]string, len(methods))
+		for i, m := range methods {
+			ids[i] = m.EffectiveID()
+		}
+		return fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, cmp.Or(strings.Join(ids, ", "), "none"))
+	}
+	var raw json.RawMessage
+	if err := c.transport.Call(ctx, MethodAuthenticate, AuthenticateRequest{MethodID: methodID}, &raw); err != nil {
+		return fmt.Errorf("acp authenticate %s: %w", methodID, err)
+	}
+	return nil
 }
 
 func (c *Client) advertisedClientCapabilities() *ClientCapabilities {

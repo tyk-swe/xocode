@@ -141,7 +141,7 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 }
 
 func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState) {
-	built, defSlug := buildModelsFromACP(configOptions, models, nil)
+	built, defSlug := buildModelsFromACP(a.profile().visibleOptions(configOptions), models, nil)
 	if len(built) == 0 {
 		return
 	}
@@ -201,7 +201,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	client.Start()
 	defer func() { _ = client.Close() }()
 
-	if _, err := client.Initialize(discoverCtx); err != nil {
+	if _, err := a.handshake(discoverCtx, client); err != nil {
 		return fallback(), nil
 	}
 	a.cacheDiscoveredCapabilities(client.AgentCapabilities())
