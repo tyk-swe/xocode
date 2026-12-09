@@ -244,7 +244,7 @@ func (p ThreadProjection) taskSpawnerOfReport(run Run) (RunID, bool) {
 
 func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
 	return slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
-		return run.Ordinal <= sent.Ordinal || !IsRunTerminal(run.Status) || !p.reportsTaskResult(run)
+		return run.Ordinal <= sent.Ordinal || !run.Started() || !IsRunTerminal(run.Status) || !p.reportsTaskResult(run)
 	})
 }
 

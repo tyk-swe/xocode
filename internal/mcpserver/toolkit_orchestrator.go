@@ -32,21 +32,27 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "delegate_task",
-		Description: "Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status and task_cancel. No secrets in task.",
+		Description: "Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.",
 		Annotations: openWorldAnnotations(false, true),
 	}, !b.scope.IsSubagent, b.handleDelegateTask)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "task_status",
-		Description: "Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result marks it delivered.",
+		Description: "Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result acknowledges it, which cancels a settled_only task's wake that has not started.",
 		Annotations: readOnlyAnnotations(),
 	}, true, b.handleTaskStatus)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "task_cancel",
-		Description: "Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result.",
+		Description: "Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result, and its wake is cancelled if it has not started.",
 		Annotations: writeAnnotations(true),
 	}, true, b.handleTaskCancel)
+
+	addTypedTool(b, &mcp.Tool{
+		Name:        "task_wake_policy",
+		Description: "Change completionWake of one delegated task you started. settled_only: reading its result with task_status cancels its wake. always: it wakes this thread even then.",
+		Annotations: writeAnnotations(false),
+	}, true, b.handleTaskWakePolicy)
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "create_threads",
@@ -267,6 +273,7 @@ type delegateTaskInput struct {
 	ClientRequestID string `json:"clientRequestId,omitempty"`
 	RuntimeMode     string `json:"runtimeMode,omitempty"`
 	InteractionMode string `json:"interactionMode,omitempty"`
+	CompletionWake  string `json:"completionWake,omitempty" jsonschema:"settled_only (default): its completion wakes this thread unless you read the result with task_status before that wake starts. always: it wakes this thread even then."`
 }
 
 type pendingApprovalSummary struct {
@@ -282,6 +289,7 @@ type delegateTaskResult struct {
 	ChildRunID            *domain.RunID             `json:"childRunId"`
 	ChildNodeID           domain.NodeID             `json:"childNodeId"`
 	Status                domain.SubagentStatus     `json:"status"`
+	CompletionWake        domain.CompletionWake     `json:"completionWake"`
 	WorkState             domain.SubagentWorkState  `json:"workState"`
 	HasPendingChildRuns   bool                      `json:"hasPendingChildRuns"`
 	LatestTerminalRunID   *domain.RunID             `json:"latestTerminalRunId"`
@@ -449,6 +457,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 		RuntimeMode:     rm,
 		InteractionMode: im,
 		Workspace:       ws,
+		CompletionWake:  domain.CompletionWake(input.CompletionWake),
 		CreatedBy:       domain.ActorAgent,
 		CreationSource:  domain.CreationSourceProvider,
 	})
@@ -460,11 +469,10 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 		timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond
 		timedOut, _ = b.backend.Engine.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
 	}
-	res, err := b.buildTaskResult(ctx, spawned.SubagentID, timedOut, false)
-	return res, err
+	return b.buildTaskResult(ctx, spawned.SubagentID, timedOut)
 }
 
-func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.NodeID, timedOut, markDelivered bool) (delegateTaskResult, error) {
+func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.NodeID, timedOut bool) (delegateTaskResult, error) {
 	parent, err := b.projection(ctx, b.scope.ThreadID)
 	if err != nil {
 		return delegateTaskResult{}, err
@@ -481,8 +489,13 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		return delegateTaskResult{}, err
 	}
 	workState, hasPendingChildren := orchestrator.ComputeSubagentWorkState(task, &child)
-	if markDelivered && workState == domain.SubagentWorkResultAvailable {
-		_ = b.backend.Engine.MarkSubagentDelivered(ctx, b.scope.ThreadID, task.ID)
+	if !task.IsRunningTask() {
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.DelegatedTaskAcknowledgeCommand{
+			BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdDelegatedTaskAcknowledge),
+			SubagentID:  task.ID,
+		}); err != nil {
+			return delegateTaskResult{}, mapOrchestratorError(err)
+		}
 	}
 	childID := child.Thread.ID
 	model := child.Thread.ModelSelection.Model
@@ -492,6 +505,7 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		Link:                formatThreadLink(childID),
 		ChildNodeID:         task.ID,
 		Status:              task.Status,
+		CompletionWake:      task.CompletionWake,
 		WorkState:           workState,
 		HasPendingChildRuns: hasPendingChildren,
 		ProviderInstanceID:  child.Thread.ProviderInstanceID,
@@ -537,7 +551,29 @@ type taskStatusInput struct {
 }
 
 func (b *toolkitBuilder) handleTaskStatus(ctx context.Context, input taskStatusInput) (delegateTaskResult, error) {
-	return b.buildTaskResult(ctx, domain.NodeID(input.TaskID), false, true)
+	return b.buildTaskResult(ctx, domain.NodeID(input.TaskID), false)
+}
+
+type taskWakePolicyInput struct {
+	TaskID         string `json:"taskId"`
+	CompletionWake string `json:"completionWake" jsonschema:"settled_only or always"`
+}
+
+type taskWakePolicyOutput struct {
+	TaskID         domain.NodeID         `json:"taskId"`
+	CompletionWake domain.CompletionWake `json:"completionWake"`
+}
+
+func (b *toolkitBuilder) handleTaskWakePolicy(ctx context.Context, input taskWakePolicyInput) (taskWakePolicyOutput, error) {
+	wake := domain.CompletionWake(input.CompletionWake)
+	if _, err := b.backend.Engine.Dispatch(ctx, domain.DelegatedTaskWakePolicyCommand{
+		BaseCommand:    domain.NewBaseCommand(b.scope.ThreadID, domain.CmdDelegatedTaskWakePolicy),
+		SubagentID:     domain.NodeID(input.TaskID),
+		CompletionWake: wake,
+	}); err != nil {
+		return taskWakePolicyOutput{}, mapOrchestratorError(err)
+	}
+	return taskWakePolicyOutput{TaskID: domain.NodeID(input.TaskID), CompletionWake: wake}, nil
 }
 
 type taskCancelInput struct {
@@ -564,6 +600,12 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 	}
 	task := parent.Subagents[idx]
 	if !task.IsRunningTask() {
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.DelegatedTaskDisposeCommand{
+			BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdDelegatedTaskDispose),
+			SubagentID:  task.ID,
+		}); err != nil {
+			return taskCancelOutput{}, mapOrchestratorError(err)
+		}
 		return taskCancelOutput{TaskID: task.ID, Status: string(task.Status)}, nil
 	}
 	if task.ChildThreadID != nil {

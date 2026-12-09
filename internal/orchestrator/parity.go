@@ -193,21 +193,6 @@ func (e *Engine) SubmitValidatedRunOutput(ctx context.Context, threadID domain.T
 	return active.ID, nil
 }
 
-func (e *Engine) MarkSubagentDelivered(ctx context.Context, parentThreadID domain.ThreadID, subagentID domain.NodeID) error {
-	_, err := e.amendThread(ctx, parentThreadID, domain.NewCommandID(), domain.CmdSubagentMarkDelivered, func(change *threadChange) error {
-		sub := findByID(change.proj.Subagents, subagentID, func(s domain.Subagent) domain.NodeID { return s.ID })
-		if sub == nil || sub.DeliveryState == domain.SubagentDeliveryDelivered {
-			return nil
-		}
-		now := change.now
-		sub.DeliveryState = domain.SubagentDeliveryDelivered
-		sub.DeliveredAt = &now
-		sub.UpdatedAt = now
-		return change.emit(domain.EventSubagentUpdated, *sub, sub.RunID, &sub.ID)
-	})
-	return err
-}
-
 func ComputeSubagentWorkState(task domain.Subagent, child *domain.ThreadProjection) (domain.SubagentWorkState, bool) {
 	if child == nil {
 		if task.IsRunningTask() {

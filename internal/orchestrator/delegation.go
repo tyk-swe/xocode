@@ -146,6 +146,8 @@ func (e *Engine) delegatingRun(parent *domain.ThreadProjection, cmd domain.Deleg
 		return domain.Run{}, ErrThreadArchived
 	case strings.TrimSpace(cmd.Task) == "":
 		return reject("a delegated task needs a description")
+	case cmd.CompletionWake != "" && !cmd.CompletionWake.Valid():
+		return reject(fmt.Sprintf("completion wake must be %s or %s", domain.CompletionWakeSettledOnly, domain.CompletionWakeAlways))
 	case parent.Thread.Lineage.IsDelegatedTask():
 		return reject("a delegated task cannot delegate further work")
 	case len(parent.RunningTasks()) >= MaxRunningDelegatedTasks:
@@ -321,6 +323,7 @@ func (e *Engine) commitDelegation(
 		Model:              d.settings.model.Model,
 		ModelSelection:     &d.settings.model,
 		Status:             domain.SubagentStatusRunning,
+		CompletionWake:     cmp.Or(cmd.CompletionWake, domain.CompletionWakeSettledOnly),
 		StartedAt:          &now,
 		UpdatedAt:          now,
 	}, &runID, &nodeID); err != nil {
@@ -502,6 +505,9 @@ func (e *Engine) finishTask(ctx context.Context, change *threadChange, cmd domai
 	sub.Result = cmd.Result
 	sub.CompletedAt = &change.now
 	sub.UpdatedAt = change.now
+	if sub.StopRequested || change.proj.Thread.ArchivedAt != nil || sub.ChildThreadID == nil {
+		sub.DeliveryState = domain.SubagentDeliveryDisposed
+	}
 	if err := change.emit(domain.EventSubagentUpdated, *sub, sub.RunID, &sub.ID); err != nil {
 		return err
 	}
@@ -524,10 +530,14 @@ func (e *Engine) finishTask(ctx context.Context, change *threadChange, cmd domai
 			return err
 		}
 	}
-	if sub.StopRequested || change.proj.Thread.ArchivedAt != nil || sub.ChildThreadID == nil {
+	if sub.DeliveryState == domain.SubagentDeliveryDisposed {
 		return nil
 	}
 	return e.wakeParent(ctx, change, cmd.CommandID, *sub)
+}
+
+func taskWakeMessageID(parentID domain.ThreadID, taskID domain.NodeID) domain.MessageID {
+	return domain.MessageID(deterministicPrefixedID("msg", "", parentID, "task-result:"+string(taskID)))
 }
 
 func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID domain.CommandID, sub domain.Subagent) error {
@@ -540,7 +550,7 @@ func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID dom
 	interrupted := started && last.CompletedAt != nil && !last.CompletedAt.After(recoveredAt)
 	return e.buildFollowUp(change, cmdID, queuedMessage{
 		message: domain.ConversationMessage{
-			ID: domain.MessageID(deterministicPrefixedID("msg", cmdID, change.proj.Thread.ID, "task-result")),
+			ID: taskWakeMessageID(change.proj.Thread.ID, sub.ID),
 			Text: fmt.Sprintf(
 				"Delegated task %s reached a terminal state. Use task_status with taskId %s to read the result.",
 				sub.ID, sub.ID,
@@ -552,6 +562,80 @@ func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID dom
 		model: change.proj.Thread.ModelSelection,
 		hold:  interrupted,
 	})
+}
+
+func (e *Engine) setTaskCompletionWake(ctx context.Context, cmd domain.DelegatedTaskWakePolicyCommand) (domain.CommandReceipt, error) {
+	if !cmd.CompletionWake.Valid() {
+		return domain.CommandReceipt{}, fmt.Errorf("%w: completion wake must be %s or %s",
+			ErrCommandRejected, domain.CompletionWakeSettledOnly, domain.CompletionWakeAlways)
+	}
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskWakePolicy, func(change *threadChange) error {
+		sub, err := delegatedTask(change, cmd.SubagentID)
+		if err != nil || sub.CompletionWake == cmd.CompletionWake {
+			return err
+		}
+		sub.CompletionWake = cmd.CompletionWake
+		return recordTaskDelivery(change, cmd.CommandID, sub)
+	})
+}
+
+func (e *Engine) acknowledgeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskAcknowledgeCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskAcknowledge, func(change *threadChange) error {
+		sub, err := delegatedTask(change, cmd.SubagentID)
+		if err != nil || sub.IsRunningTask() || sub.DeliveryState != "" {
+			return err
+		}
+		sub.DeliveryState = domain.SubagentDeliveryAcknowledged
+		if active := e.policy.ActiveRun(change.proj); active != nil {
+			sub.ObservedByRunID = &active.ID
+		}
+		return recordTaskDelivery(change, cmd.CommandID, sub)
+	})
+}
+
+func (e *Engine) disposeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskDisposeCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskDispose, func(change *threadChange) error {
+		sub, err := delegatedTask(change, cmd.SubagentID)
+		if err != nil || sub.DeliveryState == domain.SubagentDeliveryDisposed {
+			return err
+		}
+		sub.DeliveryState = domain.SubagentDeliveryDisposed
+		return recordTaskDelivery(change, cmd.CommandID, sub)
+	})
+}
+
+func delegatedTask(change *threadChange, id domain.NodeID) (*domain.Subagent, error) {
+	if change.proj.Thread.DeletedAt != nil {
+		return nil, ErrThreadDeleted
+	}
+	sub := findByID(change.proj.Subagents, id, func(s domain.Subagent) domain.NodeID { return s.ID })
+	if sub == nil || sub.Origin != domain.SubagentOriginAppOwned {
+		return nil, fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, change.proj.Thread.ID, id)
+	}
+	return sub, nil
+}
+
+func recordTaskDelivery(change *threadChange, cmdID domain.CommandID, sub *domain.Subagent) error {
+	sub.UpdatedAt = change.now
+	if err := change.emit(domain.EventSubagentUpdated, *sub, sub.RunID, &sub.ID); err != nil {
+		return err
+	}
+	if !dropsWake(*sub) {
+		return nil
+	}
+	wake := taskWakeMessageID(change.proj.Thread.ID, sub.ID)
+	return cancelQueuedRuns(change, cmdID, func(run domain.Run) bool { return run.UserMessageID == wake })
+}
+
+func dropsWake(sub domain.Subagent) bool {
+	switch sub.DeliveryState {
+	case domain.SubagentDeliveryDisposed:
+		return true
+	case domain.SubagentDeliveryAcknowledged:
+		return sub.CompletionWake != domain.CompletionWakeAlways
+	default:
+		return false
+	}
 }
 
 func (w *EffectWorker) handleTaskDelivery(ctx context.Context, eff domain.OutboxEffect) error {
