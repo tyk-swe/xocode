@@ -294,20 +294,19 @@ type Session struct {
 	threadID    domain.ThreadID
 	client      *Client
 
-	mu                 sync.Mutex
-	initResp           *InitializeResponse
-	session            domain.ProviderSession
-	providerThread     *domain.ProviderThread
-	nativeSessionID    string
-	runtimeModeSession string
-	tools              *provider.ToolServer
-	instructionState   *provider.ACPInstructionState
-	activeTurn         *turnState
-	lastTurn           *turnState
-	turnsByID          map[domain.ProviderTurnID]*turnState
-	contextReport      *domain.TokenUsage
-	closed             bool
-	exitedEmitted      bool
+	mu               sync.Mutex
+	initResp         *InitializeResponse
+	session          domain.ProviderSession
+	providerThread   *domain.ProviderThread
+	nativeSessionID  string
+	tools            *provider.ToolServer
+	instructionState *provider.ACPInstructionState
+	activeTurn       *turnState
+	lastTurn         *turnState
+	turnsByID        map[domain.ProviderTurnID]*turnState
+	contextReport    *domain.TokenUsage
+	closed           bool
+	exitedEmitted    bool
 
 	permMu       sync.Mutex
 	pendingPerms map[domain.RuntimeRequestID]*pendingPermission
@@ -755,25 +754,14 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 	if s.profile.modeOption == "" {
 		return nil
 	}
-	s.mu.Lock()
-	applied := s.runtimeModeSession == nativeSessionID
-	s.mu.Unlock()
-	if applied {
+	current := s.currentOptionValue(s.profile.modeOption)
+	if current == mode {
 		return nil
 	}
-	current := s.currentOptionValue(s.profile.modeOption)
-	if current != mode && s.profile.modeFlag != "" {
-		return fmt.Errorf("%s started in %q mode instead of %q", s.driver, current, mode)
+	if s.profile.modeFlag != "" {
+		return fmt.Errorf("%s is in %q mode instead of %q", s.driver, current, mode)
 	}
-	if current != mode {
-		if err := s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode); err != nil {
-			return err
-		}
-	}
-	s.mu.Lock()
-	s.runtimeModeSession = nativeSessionID
-	s.mu.Unlock()
-	return nil
+	return s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode)
 }
 
 func (s *Session) currentOptionValue(id string) string {

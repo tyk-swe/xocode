@@ -1006,6 +1006,9 @@ func runFakeACPAgent(scenario string) {
 				}
 
 				if len(modes) > 0 {
+					if strings.Contains(text, "switch to auto") {
+						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})
+					}
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
 						"content":       map[string]any{"type": "text", "text": "mode=" + mode},

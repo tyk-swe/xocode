@@ -1137,6 +1137,26 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 	if saved, err := os.ReadFile(fxSavedMode); err == nil {
 		t.Fatalf("an fx that ignored the launch mode had its own default mode changed to %q", saved)
 	}
+
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
+	sess, err := fx.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "switch to auto")); err != nil {
+		t.Fatal(err)
+	}
+	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool { return ev.Type == provider.EventTurnTerminal })
+	var refused *provider.AdapterError
+	if err := sess.StartTurn(ctx, startInput(threadID, pt, "which mode")); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an fx that left the thread's mode during a session should refuse the next prompt, got %v", err)
+	}
 }
 
 func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
