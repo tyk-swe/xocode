@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 const jiraDescription = `{"type":"doc","version":1,"content":[
@@ -43,6 +45,7 @@ func newFakeJira(t *testing.T) *trackerFake {
 	t.Helper()
 	f := &trackerFake{}
 	routes := map[string]any{
+		"GET /rest/api/3/myself":                          map[string]any{"accountId": "5b12"},
 		"GET /rest/api/3/project/WEB":                     map[string]any{"key": "WEB"},
 		"POST /rest/api/3/search/jql":                     map[string]any{"issues": []any{jiraIssueJSON("WEB-7", "In Progress", "indeterminate")}},
 		"GET /rest/api/3/issue/WEB-7":                     jiraIssueJSON("WEB-7", "In Progress", "indeterminate"),
@@ -113,6 +116,14 @@ func TestJiraTrackerListsReadsFilesCommentsAndMovesProjectIssues(t *testing.T) {
 	}
 	if err := newJiraForTest(t, jira, "https://team.atlassian.net/jira/your-work", "OPS").Verify(ctx); err == nil || !strings.Contains(err.Error(), "No project could be found with key 'OPS'.") {
 		t.Fatalf("Verify for a project the account cannot see returned %v", err)
+	}
+
+	stale, err := NewTracker(jira.client(), domain.IssueTracker{Kind: domain.IssueTrackerJira, Scope: "WEB", Site: "https://team.atlassian.net", Email: "me@example.com"}, "stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.Verify(ctx); err == nil || !strings.Contains(err.Error(), "/rest/api/3/myself") || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("Verify with a rejected token returned %v", err)
 	}
 
 	listed, err := client.ListIssues(ctx, "", "closed", `crash "empty"`, 10)

@@ -74,6 +74,9 @@ func newJiraClient(httpClient *http.Client, site *url.URL, project, email, token
 }
 
 func (c *jiraClient) Verify(ctx context.Context) error {
+	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/myself", nil, nil); err != nil {
+		return err
+	}
 	_, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(c.project), nil, nil)
 	return err
 }
