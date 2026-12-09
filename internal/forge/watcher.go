@@ -192,7 +192,8 @@ func (w *Watcher) refreshPullRequests(ctx context.Context, shells []domain.Threa
 			numbers = append(numbers, l.PR.Number)
 		}
 		slices.Sort(numbers)
-		prs, err := w.client.ReadPRs(ctx, "", PullRequestBatch{Host: repo.host, Repository: repo.name, Numbers: slices.Compact(numbers)})
+		known := PullRequestIdentity{Host: repo.host, Repository: repo.name, URL: group[0].PR.URL}
+		prs, err := w.client.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: known, Numbers: slices.Compact(numbers)})
 		if err != nil {
 			continue
 		}

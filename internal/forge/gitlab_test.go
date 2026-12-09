@@ -171,6 +171,10 @@ func TestSelfHostedGitLabMergeRequestsWorkThroughItsAPI(t *testing.T) {
 	if err != nil || len(prs) != 1 || prs[0].Number != 7 || prs[0].State != domain.PullRequestStateOpen || !slices.Equal(prs[0].ChecksFailed, []string{"lint", "downstream"}) {
 		t.Fatalf("ReadPRs of #7 and the branch it and a fork's !8 come from = %+v, %v", prs, err)
 	}
+	linked := PullRequestIdentity{Host: pr.Host, Repository: pr.Repository, URL: pr.URL}
+	if prs, err := router.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: linked, Numbers: []int{7}}); err != nil || len(prs) != 1 {
+		t.Fatalf("ReadPRs of a linked merge request on a plain http host, away from any checkout = %+v, %v", prs, err)
+	}
 
 	logs, err := router.CILogs(ctx, repo, PullRequestIdentity{URL: pr.URL}, "", 1)
 	if err != nil || len(logs) != 2 || logs[0].Name != "lint" || *logs[0].Log != "lint failed: unused variable" || !logs[0].Truncated ||

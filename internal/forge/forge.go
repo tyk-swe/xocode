@@ -83,8 +83,7 @@ type PullRequestSummary struct {
 }
 
 type PullRequestBatch struct {
-	Host         string
-	Repository   string
+	PullRequestIdentity
 	Numbers      []int
 	HeadBranches []string
 }

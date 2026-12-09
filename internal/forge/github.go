@@ -341,7 +341,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 }
 
 const pullRequestFragment = `fragment pr on PullRequest {
-	number url title state isDraft isCrossRepository headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
+	number url title state isDraft headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
 	author { login }
 	comments { totalCount }
 	reviews { totalCount }
@@ -352,23 +352,22 @@ const pullRequestFragment = `fragment pr on PullRequest {
 }`
 
 type ghPullRequest struct {
-	Number            int                      `json:"number"`
-	URL               string                   `json:"url"`
-	Title             string                   `json:"title"`
-	State             string                   `json:"state"`
-	IsDraft           bool                     `json:"isDraft"`
-	IsCrossRepository bool                     `json:"isCrossRepository"`
-	HeadRefName       string                   `json:"headRefName"`
-	BaseRefName       string                   `json:"baseRefName"`
-	HeadRefOid        string                   `json:"headRefOid"`
-	Mergeable         string                   `json:"mergeable"`
-	ReviewDecision    string                   `json:"reviewDecision"`
-	ClosedAt          string                   `json:"closedAt"`
-	MergedAt          string                   `json:"mergedAt"`
-	Author            struct{ Login string }   `json:"author"`
-	Comments          struct{ TotalCount int } `json:"comments"`
-	Reviews           struct{ TotalCount int } `json:"reviews"`
-	Commits           struct {
+	Number         int                      `json:"number"`
+	URL            string                   `json:"url"`
+	Title          string                   `json:"title"`
+	State          string                   `json:"state"`
+	IsDraft        bool                     `json:"isDraft"`
+	HeadRefName    string                   `json:"headRefName"`
+	BaseRefName    string                   `json:"baseRefName"`
+	HeadRefOid     string                   `json:"headRefOid"`
+	Mergeable      string                   `json:"mergeable"`
+	ReviewDecision string                   `json:"reviewDecision"`
+	ClosedAt       string                   `json:"closedAt"`
+	MergedAt       string                   `json:"mergedAt"`
+	Author         struct{ Login string }   `json:"author"`
+	Comments       struct{ TotalCount int } `json:"comments"`
+	Reviews        struct{ TotalCount int } `json:"reviews"`
+	Commits        struct {
 		Nodes []struct {
 			Commit struct {
 				StatusCheckRollup struct {
@@ -433,12 +432,16 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 	}
 	for i, branch := range batch.HeadBranches {
 		variables = append(variables, fmt.Sprintf("$h%d: String!", i))
-		fields = append(fields, fmt.Sprintf("h%d: pullRequests(headRefName: $h%d, states: [OPEN], first: 5) { nodes { ...pr } }", i, i))
-		headArgs = append(headArgs, "-f", fmt.Sprintf("h%d=%s", i, branch))
+		fields = append(fields, fmt.Sprintf("h%d: ref(qualifiedName: $h%d) { associatedPullRequests(states: [OPEN], first: 5) { nodes { ...pr } } }", i, i))
+		headArgs = append(headArgs, "-f", fmt.Sprintf("h%d=refs/heads/%s", i, branch))
 	}
 	query := fmt.Sprintf("query(%s) { repository(owner: $owner, name: $name) { %s } }\n%s",
 		strings.Join(variables, ", "), strings.Join(fields, " "), pullRequestFragment)
-	args := slices.Concat(appendGHHostArg([]string{"api", "graphql"}, batch.Host), []string{"-f", "owner=" + owner, "-f", "name=" + name}, headArgs, []string{"-f", "query=" + query})
+	host := []string{}
+	if batch.Host != "" {
+		host = []string{"--hostname", batch.Host}
+	}
+	args := slices.Concat([]string{"api", "graphql"}, host, []string{"-f", "owner=" + owner, "-f", "name=" + name}, headArgs, []string{"-f", "query=" + query})
 	out, runErr := g.runGH(ctx, cwd, args...)
 	var raw struct {
 		Data struct {
@@ -467,12 +470,11 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 		}
 	}
 	for i := range batch.HeadBranches {
-		var open struct{ Nodes []ghPullRequest }
-		_ = json.Unmarshal(raw.Data.Repository[fmt.Sprintf("h%d", i)], &open)
-		for _, pr := range open.Nodes {
-			if pr.IsCrossRepository {
-				continue
-			}
+		var ref struct {
+			AssociatedPullRequests struct{ Nodes []ghPullRequest } `json:"associatedPullRequests"`
+		}
+		_ = json.Unmarshal(raw.Data.Repository[fmt.Sprintf("h%d", i)], &ref)
+		for _, pr := range ref.AssociatedPullRequests.Nodes {
 			if result, ok := read(pr); ok {
 				results = append(results, result)
 			}
