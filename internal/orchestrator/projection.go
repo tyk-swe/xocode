@@ -10,6 +10,12 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+var eventsWithoutActivity = []domain.EventType{
+	domain.EventThreadReadMarked,
+	domain.EventThreadOrderUpdated,
+	domain.EventThreadTitleGenerated,
+}
+
 type ThreadArchivedPayload struct {
 	ArchivedAt time.Time `json:"archivedAt"`
 }
@@ -26,6 +32,10 @@ type ThreadMetadataUpdatedPayload struct {
 	WorktreeOwned bool              `json:"worktreeOwned,omitempty"`
 
 	StaleCheckpointIDs []domain.CheckpointID `json:"staleCheckpointIds,omitempty"`
+}
+
+type ThreadTitleGeneratedPayload struct {
+	Title string `json:"title"`
 }
 
 type ThreadPinnedUpdatedPayload struct {
@@ -234,6 +244,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		}
 		if p.Title != nil {
 			proj.Thread.Title = *p.Title
+			proj.Thread.GenerateTitle = false
 		}
 		if p.Branch != nil {
 			proj.Thread.Branch = *p.Branch
@@ -243,6 +254,14 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			proj.Thread.WorktreeOwned = p.WorktreeOwned
 		}
 		proj.Thread.UpdatedAt = ev.OccurredAt
+
+	case domain.EventThreadTitleGenerated:
+		p, err := decodePayload[ThreadTitleGeneratedPayload](ev)
+		if err != nil {
+			return err
+		}
+		proj.Thread.Title = p.Title
+		proj.Thread.GenerateTitle = false
 
 	case domain.EventThreadPinnedUpdated:
 		p, err := decodePayload[ThreadPinnedUpdatedPayload](ev)
@@ -609,7 +628,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		return fmt.Errorf("apply event: unknown event type %q", ev.Type)
 	}
 
-	if ev.Type != domain.EventThreadReadMarked && ev.Type != domain.EventThreadOrderUpdated && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
+	if !slices.Contains(eventsWithoutActivity, ev.Type) && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
 		proj.UpdatedAt = ev.OccurredAt
 	}
 	if needsVisibleRebuild {

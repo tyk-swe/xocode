@@ -12,6 +12,7 @@ const (
 	ThreadNew        ID = "thread.new"
 	ThreadWorktree   ID = "thread.new_worktree"
 	ThreadRename     ID = "thread.rename"
+	ThreadRetitle    ID = "thread.retitle"
 	ThreadPin        ID = "thread.pin"
 	ThreadSettle     ID = "thread.settle"
 	ThreadAutoSettle ID = "thread.auto-settle"
@@ -125,6 +126,7 @@ var commands = []Command{
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
+	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
 	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle"},

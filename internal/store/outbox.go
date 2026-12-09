@@ -24,14 +24,21 @@ type ProcessLossReconcileResult struct {
 const (
 	outboxColumns = `effect_id, command_id, thread_id, payload_json, status,
 		attempt_count, available_at, lease_owner, created_at, updated_at, completed_at, last_error`
+	outboxTitleEffectSQL   = `'` + string(domain.EffectThreadTitleGenerate) + `'`
+	outboxAheadSQL         = `(active.status = 'running' OR (active.status = 'pending' AND active.seq < candidate.seq))`
 	outboxLaneUnblockedSQL = `NOT EXISTS (
 		SELECT 1
 		FROM outbox_effects AS active
-		WHERE active.thread_id = candidate.thread_id
-			AND (
-				active.status = 'running'
-				OR (active.status = 'pending' AND active.seq < candidate.seq)
-			)
+		WHERE candidate.effect_type != ` + outboxTitleEffectSQL + `
+			AND active.thread_id = candidate.thread_id
+			AND active.effect_type != ` + outboxTitleEffectSQL + `
+			AND ` + outboxAheadSQL + `
+	) AND NOT EXISTS (
+		SELECT 1
+		FROM outbox_effects AS active
+		WHERE candidate.effect_type = ` + outboxTitleEffectSQL + `
+			AND active.effect_type = ` + outboxTitleEffectSQL + `
+			AND ` + outboxAheadSQL + `
 	)`
 )
 

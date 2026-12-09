@@ -74,7 +74,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 
 	addTypedTool(b, &mcp.Tool{
 		Name:        "xo_thread_update",
-		Description: "Update a thread's title or tags. Omit threadId for this thread.",
+		Description: "Update a thread's title or tags, or set regenerateTitle to have its provider name it again from the conversation. Omit threadId for this thread.",
 		Annotations: writeAnnotations(false),
 	}, true, b.handleThreadUpdate)
 
@@ -698,6 +698,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			CommandID:       cmdID,
 			ProjectID:       caller.Thread.ProjectID,
 			Title:           cmp.Or(strings.TrimSpace(item.Title), "New thread"),
+			GenerateTitle:   strings.TrimSpace(item.Title) == "",
 			ModelSelection:  model,
 			RuntimeMode:     rm,
 			InteractionMode: im,
@@ -964,9 +965,10 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 }
 
 type threadUpdateInput struct {
-	ThreadID string   `json:"threadId,omitempty"`
-	Title    *string  `json:"title,omitempty"`
-	Tags     []string `json:"tags,omitempty"`
+	ThreadID        string   `json:"threadId,omitempty"`
+	Title           *string  `json:"title,omitempty"`
+	RegenerateTitle bool     `json:"regenerateTitle,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
 }
 
 type threadUpdateOutput struct {
@@ -976,9 +978,21 @@ type threadUpdateOutput struct {
 }
 
 func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpdateInput) (threadUpdateOutput, error) {
+	if input.Title != nil && input.RegenerateTitle {
+		return threadUpdateOutput{}, fail(ErrCodeInvalidRequest, "set title or regenerateTitle, not both")
+	}
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
 		return threadUpdateOutput{}, err
+	}
+	if input.RegenerateTitle {
+		regenerate := domain.ThreadTitleRegenerateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTitleRegenerate)}
+		if _, err := b.backend.Engine.Dispatch(ctx, regenerate); err != nil {
+			return threadUpdateOutput{}, mapOrchestratorError(err)
+		}
+		if err := b.backend.Engine.WaitForCommandEffects(ctx, regenerate.CommandID); err != nil {
+			return threadUpdateOutput{}, err
+		}
 	}
 	if input.Title != nil {
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{

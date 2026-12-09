@@ -253,6 +253,7 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 		return m, m.createThreadCmd(CreateThreadInput{
 			ProjectID:       m.activeProjectID(),
 			Title:           deriveTitleFromPrompt("Implement plan: " + firstLinePreview(markdown, 40)),
+			GenerateTitle:   true,
 			ModelSelection:  thread.ModelSelection,
 			RuntimeMode:     thread.RuntimeMode,
 			InteractionMode: domain.InteractionModeDefault,

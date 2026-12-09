@@ -93,6 +93,7 @@ type AppThread struct {
 	ID                     ThreadID                  `json:"id"`
 	ProjectID              ProjectID                 `json:"projectId"`
 	Title                  string                    `json:"title"`
+	GenerateTitle          bool                      `json:"generateTitle,omitempty"`
 	ProviderInstanceID     ProviderInstanceID        `json:"providerInstanceId"`
 	ModelSelection         ModelSelection            `json:"modelSelection"`
 	RuntimeMode            RuntimeMode               `json:"runtimeMode"`

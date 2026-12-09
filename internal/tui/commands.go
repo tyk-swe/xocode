@@ -26,7 +26,7 @@ const helpKeyColumn = 24
 
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
-	case keymap.ThreadRename, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
+	case keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
 		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.ThreadMergeBack:
@@ -260,6 +260,14 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.renameThreadCmd(m.activeThreadID, sc.Raw)
 		}
 		return m.openRename(m.activeThreadID)
+	case keymap.ThreadRetitle:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to retitle")
+		}
+		threadID := m.activeThreadID
+		return m, tea.Batch(m.setToast(toastInfo, "Generating a title..."), m.mutateCmd("Generated a new title", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
+			return b.RegenerateThreadTitle(ctx, threadID)
+		}))
 	case keymap.ThreadPin:
 		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 	case keymap.ThreadSettle:

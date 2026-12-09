@@ -55,6 +55,7 @@ type Event struct {
 type CreateThreadInput struct {
 	ProjectID       domain.ProjectID
 	Title           string
+	GenerateTitle   bool
 	ModelSelection  domain.ModelSelection
 	RuntimeMode     domain.RuntimeMode
 	InteractionMode domain.InteractionMode
@@ -144,6 +145,7 @@ type Backend interface {
 	SendMessage(ctx context.Context, input SendMessageInput) error
 	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
 	Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error)
+	RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 
 	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error)
 	DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error)

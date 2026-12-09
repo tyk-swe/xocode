@@ -71,6 +71,7 @@ type fakeBackend struct {
 	archivedThreads     []domain.ThreadID
 	deletedThreads      []domain.ThreadID
 	renamedThreads      map[domain.ThreadID]string
+	retitledThreads     []domain.ThreadID
 	pinnedCalls         []domain.ThreadID
 	settledCalls        []domain.ThreadID
 	readThreads         []domain.ThreadID
@@ -819,6 +820,18 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 	default:
 		return domain.ThreadProjection{}, fmt.Errorf("unsupported command %T", cmd)
 	}
+}
+
+func (f *fakeBackend) RegenerateThreadTitle(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.threads[threadID]
+	if !ok {
+		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
+	}
+	f.retitledThreads = append(f.retitledThreads, threadID)
+	p.Thread.Title = "Tidy layout"
+	return *p, nil
 }
 
 func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (domain.ThreadProjection, error) {
@@ -2617,6 +2630,19 @@ func TestCommandsDialogOffersAvailableActionsAndHandlesTheMouse(t *testing.T) {
 	}
 }
 
+func TestRetitleShowsTheTitleTheProviderGenerated(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/retitle")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.retitledThreads, []domain.ThreadID{"thr_1"}) || !strings.Contains(screen(m), "Tidy layout") {
+		t.Fatalf("expected thr_1 retitled on screen, got %v:\n%s", fb.retitledThreads, screen(m))
+	}
+}
+
 func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -2730,8 +2756,8 @@ func TestDraftThreadInstantSendAndWorktreeToggle(t *testing.T) {
 	if in.InitialMessage != "Audit SQLite migrations for locking issues" {
 		t.Fatalf("expected InitialMessage preserved, got %q", in.InitialMessage)
 	}
-	if !in.UseWorktree || in.InteractionMode != domain.InteractionModePlan {
-		t.Fatalf("expected draft worktree=true and interaction=plan, got %+v", in)
+	if !in.UseWorktree || in.InteractionMode != domain.InteractionModePlan || !in.GenerateTitle {
+		t.Fatalf("expected draft worktree=true, interaction=plan, and a generated title, got %+v", in)
 	}
 	if m.IsDraftMode() || m.ActiveThreadID() != "thr_new_1" {
 		t.Fatalf("expected transition out of draft mode to thr_new_1, got draft=%v id=%q", m.IsDraftMode(), m.ActiveThreadID())

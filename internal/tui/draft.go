@@ -214,8 +214,9 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	}
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
-		ProjectID: projectID,
-		Title:     cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
+		ProjectID:     projectID,
+		Title:         cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
+		GenerateTitle: m.draft.Title == "",
 		ModelSelection: domain.ModelSelection{
 			InstanceID: m.draft.ProviderID,
 			Model:      m.draft.Model,

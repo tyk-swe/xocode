@@ -14,6 +14,7 @@ const (
 	EventThreadUnarchived             EventType = "thread.unarchived"
 	EventThreadDeleted                EventType = "thread.deleted"
 	EventThreadMetadataUpdated        EventType = "thread.metadata-updated"
+	EventThreadTitleGenerated         EventType = "thread.title-generated"
 	EventThreadPinnedUpdated          EventType = "thread.pinned-updated"
 	EventThreadOrderUpdated           EventType = "thread.order-updated"
 	EventThreadSettledUpdated         EventType = "thread.settled-updated"
@@ -115,6 +116,7 @@ const (
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
 	EffectProjectSettleScripts        OutboxEffectType = "project-settle-scripts.run"
 	EffectWorkspacePrepare            OutboxEffectType = "workspace.prepare"
+	EffectThreadTitleGenerate         OutboxEffectType = "thread-title.generate"
 	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
 	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
 	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
@@ -143,6 +145,7 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectWorktreeCleanup,
 	EffectProjectSettleScripts,
 	EffectWorkspacePrepare,
+	EffectThreadTitleGenerate,
 }
 
 func IsProcessBoundEffect(effectType OutboxEffectType) bool {
