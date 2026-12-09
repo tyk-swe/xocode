@@ -296,9 +296,9 @@ func TestAgentsChooseWhetherAFinishedTaskStillWakesThem(t *testing.T) {
 		t.Fatalf("a read result should stop waking the parent once it is settled_only, got %q", wakes)
 	}
 
-	dropped := finish(map[string]any{"task": "report back later"})
+	dropped := finish(map[string]any{"task": "report back later", "completionWake": "always"})
 	if wakes := queuedWakes(); len(wakes) != 1 || !strings.Contains(wakes[0], string(dropped)) {
-		t.Fatalf("an unread result should wake the parent, got %q", wakes)
+		t.Fatalf("a finished always task should wake the parent, got %q", wakes)
 	}
 	reply[map[string]any](t, session, "task_cancel", map[string]any{"taskId": string(dropped)})
 	if wakes := queuedWakes(); len(wakes) != 0 {
