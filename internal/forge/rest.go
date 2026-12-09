@@ -1,0 +1,111 @@
+package forge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const restTimeout = 30 * time.Second
+
+var ErrUnsupported = errors.New("not supported by this host")
+
+func unsupported(kind Kind, what string) error {
+	return fmt.Errorf("%s does not support %s: %w", kind.Name(), what, ErrUnsupported)
+}
+
+type restAPI struct {
+	http      *http.Client
+	base      string
+	authorize func(*http.Request)
+	kind      Kind
+}
+
+type restResponse struct {
+	body   []byte
+	header http.Header
+}
+
+func (a restAPI) do(ctx context.Context, method, path string, in, out any) (restResponse, error) {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return restResponse{}, err
+		}
+		body = bytes.NewReader(raw)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, restTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(runCtx, method, a.base+path, body)
+	if err != nil {
+		return restResponse{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	a.authorize(req)
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return restResponse{}, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return restResponse{}, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+	if resp.StatusCode >= 300 {
+		return restResponse{}, fmt.Errorf("%s %s: %s API returned %s: %s", method, path, a.kind.Name(), resp.Status, errorDetail(raw))
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return restResponse{}, fmt.Errorf("%s %s: parse response: %w", method, path, err)
+		}
+	}
+	return restResponse{body: raw, header: resp.Header}, nil
+}
+
+func errorDetail(raw []byte) string {
+	var shaped struct {
+		Message any    `json:"message"`
+		Error   any    `json:"error"`
+		Detail  string `json:"error_description"`
+	}
+	if json.Unmarshal(raw, &shaped) == nil {
+		for _, v := range []any{shaped.Message, shaped.Error, shaped.Detail} {
+			if s := flattenMessage(v); s != "" {
+				return s
+			}
+		}
+	}
+	text := strings.TrimSpace(string(raw))
+	if len(text) > 300 {
+		text = text[:300] + "..."
+	}
+	return text
+}
+
+func flattenMessage(v any) string {
+	switch m := v.(type) {
+	case string:
+		return m
+	case map[string]any:
+		if s, ok := m["message"].(string); ok {
+			return s
+		}
+		raw, _ := json.Marshal(m)
+		return string(raw)
+	case []any:
+		raw, _ := json.Marshal(m)
+		return string(raw)
+	default:
+		return ""
+	}
+}

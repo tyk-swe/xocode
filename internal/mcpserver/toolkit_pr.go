@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"time"
 
@@ -139,19 +138,45 @@ func resolvePRIdentity(in prTargetInput) (forge.PullRequestIdentity, error) {
 	if in.URL != "" {
 		return forge.ParsePullRequestURL(in.URL)
 	}
-	if in.Repository != "" && in.Number > 0 {
-		host := cmp.Or(in.Host, "github.com")
-		return forge.PullRequestIdentity{
-			Host:       host,
-			Repository: in.Repository,
-			Number:     in.Number,
-			URL:        fmt.Sprintf("https://%s/%s/pull/%d", host, in.Repository, in.Number),
-		}, nil
+	return forge.PullRequestIdentity{Host: in.Host, Repository: in.Repository, Number: in.Number}, nil
+}
+
+func (b *toolkitBuilder) linkedPRIdentity(ctx context.Context, tid domain.ThreadID, in prTargetInput) (forge.PullRequestIdentity, error) {
+	id, err := resolvePRIdentity(in)
+	if err != nil || id.Number == 0 {
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
 	}
-	if in.Number > 0 {
-		return forge.PullRequestIdentity{Number: in.Number, Host: cmp.Or(in.Host, "github.com")}, nil
+	if id.URL != "" {
+		return id, nil
 	}
-	return forge.PullRequestIdentity{}, nil
+	if b.backend.Forge == nil {
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass the pull request's full url")
+	}
+	cwd, _ := b.threadCwd(ctx, tid)
+	pr, err := b.backend.Forge.ReadPR(ctx, cwd, id, nil)
+	if err != nil {
+		return forge.PullRequestIdentity{}, forgeFailure(err)
+	}
+	return pr.PullRequestIdentity, nil
+}
+
+func (b *toolkitBuilder) storedPRIdentity(ctx context.Context, tid domain.ThreadID, in prTargetInput) (forge.PullRequestIdentity, error) {
+	id, err := resolvePRIdentity(in)
+	if err != nil || id.Number == 0 {
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
+	}
+	prs, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	matches := slices.DeleteFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
+		return pr.Number != id.Number || cmp.Or(id.Repository, pr.Repository) != pr.Repository || cmp.Or(id.Host, pr.Host) != pr.Host
+	})
+	switch len(matches) {
+	case 0:
+		return id, nil
+	case 1:
+		return forge.PullRequestIdentity{Host: matches[0].Host, Repository: matches[0].Repository, Number: matches[0].Number, URL: matches[0].URL}, nil
+	default:
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "several linked pull requests have that number, pass the repository or full url")
+	}
 }
 
 func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) (any, error) {
@@ -159,9 +184,9 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 	if err != nil {
 		return nil, err
 	}
-	id, err := resolvePRIdentity(input)
-	if err != nil || id.Number == 0 {
-		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
+	id, err := b.linkedPRIdentity(ctx, tid, input)
+	if err != nil {
+		return nil, err
 	}
 	existing, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
 	var rec domain.ThreadLinkedPullRequest
@@ -249,9 +274,9 @@ func (b *toolkitBuilder) handleUnlinkPR(ctx context.Context, input prTargetInput
 	if err != nil {
 		return nil, err
 	}
-	id, err := resolvePRIdentity(input)
-	if err != nil || id.Number == 0 {
-		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
+	id, err := b.storedPRIdentity(ctx, tid, input)
+	if err != nil {
+		return nil, err
 	}
 	deleted, err := b.backend.Engine.Store().ThreadLinks().DeletePullRequest(ctx, tid, id.Host, id.Repository, id.Number)
 	if err != nil {
@@ -322,20 +347,9 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if err != nil {
 		return nil, err
 	}
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil || id.Number == 0 {
-		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
-	}
-	if id.Repository == "" && b.backend.Forge != nil {
-		cwd, _ := b.threadCwd(ctx, tid)
-		pr, rerr := b.backend.Forge.ReadPR(ctx, cwd, id, nil)
-		if rerr != nil {
-			return nil, fail(ErrCodeOrchestrationError, rerr.Error())
-		}
-		id = pr.PullRequestIdentity
-	}
-	if id.Repository == "" {
-		return nil, fail(ErrCodeInvalidRequest, "repository could not be resolved; pass url or repository+number")
+	id, err := b.linkedPRIdentity(ctx, tid, input.prTargetInput)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
 	until := cmp.Or(input.Until, domain.PullRequestWatchUntilChecks)
@@ -366,9 +380,9 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	if err != nil {
 		return nil, err
 	}
-	id, err := resolvePRIdentity(input)
-	if err != nil || id.Number == 0 {
-		return nil, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
+	id, err := b.storedPRIdentity(ctx, tid, input)
+	if err != nil {
+		return nil, err
 	}
 	prs, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
 	wasWatching := false
@@ -422,7 +436,7 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	rec, headSHA, stale, err := b.backend.PRGuides.ReadGuide(ctx, cwd, id)
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{
 		"host": rec.Host, "repository": rec.Repository, "number": rec.Number, "url": id.URL,
@@ -443,7 +457,7 @@ func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (f
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	res, err := b.backend.Forge.ReadPR(ctx, cwd, id, input.Include)
 	if err != nil {
-		return forge.PullRequestReadResult{}, fail(ErrCodeOrchestrationError, err.Error())
+		return forge.PullRequestReadResult{}, forgeFailure(err)
 	}
 	return res, nil
 }
@@ -458,7 +472,7 @@ func (b *toolkitBuilder) handlePRList(ctx context.Context, input prListInput) (a
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	prs, err := b.backend.Forge.ListPRs(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{"pullRequests": prs, "truncated": false, "nextCursor": nil}, nil
 }
@@ -478,7 +492,7 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	if b.scope.ThreadID != "" {
 		_ = b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, b.scope.ThreadID, domain.ThreadLinkedPullRequest{
@@ -517,7 +531,7 @@ func (b *toolkitBuilder) handlePRUpdate(ctx context.Context, input prUpdateInput
 		State: input.State, AddLabels: input.AddLabels, RemoveLabels: input.RemoveLabels, RequestReviewers: input.RequestReviewers,
 	})
 	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeOrchestrationError, err.Error())
+		return forge.PullRequestIdentity{}, forgeFailure(err)
 	}
 	return out, nil
 }
@@ -537,7 +551,7 @@ func (b *toolkitBuilder) handlePRRespond(ctx context.Context, input prRespondInp
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	replied, resolved, err := b.backend.Forge.RespondPR(ctx, cwd, id, input.ReviewThreadID, input.Body, input.Resolved)
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{
 		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
@@ -563,7 +577,7 @@ func (b *toolkitBuilder) handlePRReview(ctx context.Context, input prReviewInput
 		Cwd: cwd, Target: id, Verdict: input.Verdict, ExpectedHeadSHA: input.ExpectedHeadSHA, Body: input.Body, Comments: input.Comments,
 	})
 	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeOrchestrationError, err.Error())
+		return forge.PullRequestIdentity{}, forgeFailure(err)
 	}
 	return out, nil
 }
@@ -576,6 +590,9 @@ type prMergeInput struct {
 }
 
 func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) (any, error) {
+	if !slices.Contains([]string{"", "merge", "squash", "rebase"}, input.Method) {
+		return nil, fail(ErrCodeInvalidRequest, "method must be merge, squash or rebase")
+	}
 	id, err := resolvePRIdentity(input.prTargetInput)
 	if err != nil {
 		return nil, fail(ErrCodeInvalidRequest, err.Error())
@@ -585,7 +602,7 @@ func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) 
 		Cwd: cwd, Target: id, ExpectedHeadSHA: input.ExpectedHeadSHA, Method: input.Method, Auto: input.Auto,
 	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{
 		"host": out.Host, "repository": out.Repository, "number": out.Number, "url": out.URL,
@@ -607,7 +624,7 @@ func (b *toolkitBuilder) handleCILogs(ctx context.Context, input ciLogsInput) (a
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CILogs(ctx, cwd, id, input.Check, clampPositiveInt(input.TailLines, 200, 2000))
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
 }
@@ -625,7 +642,7 @@ func (b *toolkitBuilder) handleCIRerun(ctx context.Context, input ciRerunInput) 
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CIRerun(ctx, cwd, id, input.Check)
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, forgeFailure(err)
 	}
 	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
 }

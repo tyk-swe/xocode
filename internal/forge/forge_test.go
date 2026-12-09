@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,35 @@ func TestParsePullRequestAndIssueURLs(t *testing.T) {
 	host, scope, key, err := ParseIssueURL("https://github.com/tyk-swe/xocode/issues/99")
 	if err != nil || host != "github.com" || scope != "tyk-swe/xocode" || key != "99" {
 		t.Fatalf("unexpected issue parse: host=%q scope=%q key=%q err=%v", host, scope, key, err)
+	}
+
+	mr, err := ParsePullRequestURL("http://git.corp.example:8080/team/apps/web/-/merge_requests/12/diffs")
+	if err != nil || mr.Host != "git.corp.example:8080" || mr.Repository != "team/apps/web" || mr.Number != 12 ||
+		mr.URL != "http://git.corp.example:8080/team/apps/web/-/merge_requests/12" {
+		t.Fatalf("unexpected GitLab merge request parse: %+v, %v", mr, err)
+	}
+	host, scope, key, err = ParseIssueURL("https://gitlab.com/team/apps/web/-/issues/5")
+	if err != nil || host != "gitlab.com" || scope != "team/apps/web" || key != "5" {
+		t.Fatalf("unexpected GitLab issue parse: host=%q scope=%q key=%q err=%v", host, scope, key, err)
+	}
+	if pr, err := ParsePullRequestURL("https://github.com/team/pull/pull/7/files"); err != nil || pr.Repository != "team/pull" || pr.Number != 7 {
+		t.Fatalf("a repository named like a route marker parsed as %+v, %v", pr, err)
+	}
+}
+
+func TestParseRemoteFindsTheHostAndRepository(t *testing.T) {
+	for raw, want := range map[string]Remote{
+		"git@gitlab.com:team/apps/web.git":                {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/apps/web", WebURL: "https://gitlab.com"},
+		"ssh://git@gitlab.com:2222/team/web.git":          {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/web", WebURL: "https://gitlab.com"},
+		"http://127.0.0.1:8929/team/web.git":              {Host: "127.0.0.1:8929", Repository: "team/web", WebURL: "http://127.0.0.1:8929"},
+		"https://ana@github.com/tyk-swe/xocode":           {Kind: KindGitHub, Host: "github.com", Repository: "tyk-swe/xocode", WebURL: "https://github.com"},
+		"git@ssh.dev.azure.com:v3/org/project/repo":       {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
+		"https://org@dev.azure.com/org/project/_git/repo": {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
+	} {
+		got, err := ParseRemote(raw)
+		if err != nil || got != want {
+			t.Errorf("ParseRemote(%q) = %+v, %v, want %+v", raw, got, err, want)
+		}
 	}
 }
 
@@ -146,5 +176,39 @@ func TestCreatePRPublishesOnlyTheNamedLocalBranch(t *testing.T) {
 	}
 	if refs, upstream := published(), git(repo, "rev-parse", "--abbrev-ref", "feature@{upstream}"); refs != "refs/heads/feature" || upstream != "origin/feature" {
 		t.Fatalf("pushing feature published %q with upstream %q", refs, upstream)
+	}
+}
+
+func TestGitLabCredentialsComeFromGlabsEnvironmentOrGitsHelper(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "no-global-config"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	store := filepath.Join(home, "credentials")
+	if err := os.WriteFile(store, []byte("http://oauth2:glpat-stored@127.0.0.1%3a8929\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := repoWithOrigin(t, "http://127.0.0.1:8929/team/web.git")
+	if out, err := exec.Command("git", "-C", repo, "config", "credential.helper", "store --file="+filepath.ToSlash(store)).CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v\n%s", err, out)
+	}
+	env := map[string]string{"GITLAB_HOST": "https://gitlab.corp.example", "GITLAB_TOKEN": "glpat-env"}
+	lookup := HostCredentials(func(key string) string { return env[key] })
+	selfHosted := Remote{Kind: KindGitLab, Host: "127.0.0.1:8929", WebURL: "http://127.0.0.1:8929"}
+	corp := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "https://gitlab.corp.example"}
+	public := Remote{Kind: KindGitLab, Host: "gitlab.com", WebURL: "https://gitlab.com"}
+
+	if cred, err := lookup(context.Background(), repo, selfHosted); err != nil || cred.Secret != "glpat-stored" {
+		t.Fatalf("credentials for the host git stored a login for = %+v, %v", cred, err)
+	}
+	if cred, err := lookup(context.Background(), repo, corp); err != nil || cred.Secret != "glpat-env" {
+		t.Fatalf("credentials for GITLAB_HOST = %+v, %v", cred, err)
+	}
+	if cred, err := lookup(context.Background(), repo, public); !errors.Is(err, ErrNoCredential) {
+		t.Fatalf("GITLAB_TOKEN leaked to a host other than GITLAB_HOST: %+v, %v", cred, err)
+	}
+	plaintext := Remote{Kind: KindGitLab, Host: "gitlab.corp.example", WebURL: "http://gitlab.corp.example"}
+	if cred, err := lookup(context.Background(), repo, plaintext); !errors.Is(err, ErrNoCredential) {
+		t.Fatalf("GITLAB_TOKEN for an https host was sent over plain http: %+v, %v", cred, err)
 	}
 }

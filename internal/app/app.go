@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -187,7 +188,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	a.forgeClient = forge.NewGitHubClient()
+	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), http.DefaultClient, forge.HostCredentials(os.Getenv))
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	if a.tools, err = newToolServer(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)

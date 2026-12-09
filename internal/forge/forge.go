@@ -2,10 +2,6 @@ package forge
 
 import (
 	"context"
-	"fmt"
-	"net/url"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -175,39 +171,6 @@ type Client interface {
 	ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error)
 	ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error)
 	CreateIssue(ctx context.Context, cwd, title, body string, labels, assignees []string) (IssueItem, error)
-	CommentIssue(ctx context.Context, cwd, keyOrURL, body string) (IssueItem, error)
+	CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error)
 	SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error)
-}
-
-func ParsePullRequestURL(rawURL string) (PullRequestIdentity, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return PullRequestIdentity{}, fmt.Errorf("invalid pull request URL %q", rawURL)
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 4 || (parts[2] != "pull" && parts[2] != "pulls") {
-		return PullRequestIdentity{}, fmt.Errorf("URL %q is not a pull request", rawURL)
-	}
-	num, err := strconv.Atoi(parts[3])
-	if err != nil || num <= 0 {
-		return PullRequestIdentity{}, fmt.Errorf("invalid pull request number in %q", rawURL)
-	}
-	return PullRequestIdentity{
-		Host:       u.Host,
-		Repository: parts[0] + "/" + parts[1],
-		Number:     num,
-		URL:        fmt.Sprintf("https://%s/%s/%s/pull/%d", u.Host, parts[0], parts[1], num),
-	}, nil
-}
-
-func ParseIssueURL(rawURL string) (host, scope, key string, err error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return "", "", "", fmt.Errorf("invalid issue URL %q", rawURL)
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 4 || parts[2] != "issues" {
-		return "", "", "", fmt.Errorf("URL %q is not a GitHub issue", rawURL)
-	}
-	return u.Host, parts[0] + "/" + parts[1], parts[3], nil
 }

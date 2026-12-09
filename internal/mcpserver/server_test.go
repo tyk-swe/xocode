@@ -1242,7 +1242,7 @@ func (f *recordingForge) CreateIssue(context.Context, string, string, string, []
 	return forge.IssueItem{}, nil
 }
 
-func (f *recordingForge) CommentIssue(context.Context, string, string, string) (forge.IssueItem, error) {
+func (f *recordingForge) CommentIssue(context.Context, string, string, string, bool) (forge.IssueItem, error) {
 	f.record("CommentIssue")
 	return forge.IssueItem{}, nil
 }
@@ -1346,6 +1346,90 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 		if text, failed := call(t, session, tool, arguments); failed {
 			t.Errorf("a full-access agent could not run %s: %s", tool, text)
 		}
+	}
+}
+
+type gitLabForge struct {
+	forge.Client
+}
+
+var gitLabMR = forge.PullRequestIdentity{Host: "gitlab.example", Repository: "team/web", Number: 4, URL: "https://gitlab.example/team/web/-/merge_requests/4"}
+
+func (gitLabForge) Available(context.Context, string) bool { return true }
+
+func (gitLabForge) ReadPR(_ context.Context, _ string, target forge.PullRequestIdentity, _ []string) (forge.PullRequestReadResult, error) {
+	if target.Repository != gitLabMR.Repository || target.Number != gitLabMR.Number {
+		return forge.PullRequestReadResult{}, fmt.Errorf("no merge request %+v", target)
+	}
+	return forge.PullRequestReadResult{PullRequestIdentity: gitLabMR}, nil
+}
+
+func (gitLabForge) ReadIssue(_ context.Context, _ string, key string) (forge.IssueItem, error) {
+	iid := strings.TrimPrefix(key, "#")
+	return forge.IssueItem{Host: gitLabMR.Host, Scope: gitLabMR.Repository, Key: iid, URL: "https://gitlab.example/team/web/-/issues/" + iid}, nil
+}
+
+func (gitLabForge) MergePR(context.Context, forge.MergePRInput) (forge.PullRequestIdentity, *domain.PullRequestState, error) {
+	return forge.PullRequestIdentity{}, nil, fmt.Errorf("GitLab does not support choosing a rebase merge: %w", forge.ErrUnsupported)
+}
+
+func TestPullRequestAndIssueToolsFollowTheThreadsHost(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = gitLabForge{}
+	})
+	_, granted := runningThread(t, h, "GitLab work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	if text, failed := call(t, session, "link_pull_request", map[string]any{"repository": "team/web", "number": 4}); failed {
+		t.Fatalf("link_pull_request: %s", text)
+	}
+	text, _ := call(t, session, "list_thread_pull_requests", map[string]any{})
+	var linked struct {
+		PullRequests []domain.ThreadLinkedPullRequest `json:"pullRequests"`
+	}
+	if err := json.Unmarshal([]byte(text), &linked); err != nil || len(linked.PullRequests) != 1 ||
+		linked.PullRequests[0].Host != gitLabMR.Host || linked.PullRequests[0].URL != gitLabMR.URL {
+		t.Fatalf("a merge request linked by number was stored as %s (%v)", text, err)
+	}
+	if text, failed := call(t, session, "link_pull_request", map[string]any{"url": "https://gitlab.example/team/api/-/merge_requests/4"}); failed {
+		t.Fatalf("link_pull_request: %s", text)
+	}
+	if text, failed := call(t, session, "unlink_pull_request", map[string]any{"number": 4}); !failed {
+		t.Fatalf("a number shared by two linked merge requests unlinked one of them: %s", text)
+	}
+	var unlinked struct {
+		WasLinked bool `json:"wasLinked"`
+	}
+	text, _ = call(t, session, "unlink_pull_request", map[string]any{"repository": "team/web", "number": 4})
+	if err := json.Unmarshal([]byte(text), &unlinked); err != nil || !unlinked.WasLinked {
+		t.Fatalf("unlinking the merge request by number left it linked: %s (%v)", text, err)
+	}
+
+	if text, failed := call(t, session, "link_issue", map[string]any{"key": "#5"}); failed {
+		t.Fatalf("link_issue: %s", text)
+	}
+	text, _ = call(t, session, "list_thread_issues", map[string]any{})
+	var issues struct {
+		Issues []domain.ThreadLinkedIssue `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(text), &issues); err != nil || len(issues.Issues) != 1 ||
+		issues.Issues[0].Host != gitLabMR.Host || issues.Issues[0].Scope != gitLabMR.Repository {
+		t.Fatalf("an issue linked by key was stored as %s (%v)", text, err)
+	}
+	text, _ = call(t, session, "unlink_issue", map[string]any{"key": "#5"})
+	if err := json.Unmarshal([]byte(text), &unlinked); err != nil || !unlinked.WasLinked {
+		t.Fatalf("unlinking the issue by key left it linked: %s (%v)", text, err)
+	}
+
+	var refusal mcpserver.Failure
+	text, failed := call(t, session, "pull_request_merge", map[string]any{"url": gitLabMR.URL, "expectedHeadSha": strings.Repeat("a", 40), "method": "fast-forward"})
+	if !failed || json.Unmarshal([]byte(text), &refusal) != nil || refusal.Code != mcpserver.ErrCodeInvalidRequest {
+		t.Fatalf("an unknown merge method returned failed=%v %s", failed, text)
+	}
+	text, failed = call(t, session, "pull_request_merge", map[string]any{"url": gitLabMR.URL, "expectedHeadSha": strings.Repeat("a", 40), "method": "rebase"})
+	if !failed || json.Unmarshal([]byte(text), &refusal) != nil || refusal.Code != mcpserver.ErrCodeCapabilityDenied {
+		t.Fatalf("an operation the host cannot do returned failed=%v %s", failed, text)
 	}
 }
 
