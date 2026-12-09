@@ -177,9 +177,11 @@ func azurePullRequestRoutes() map[string]any {
 		"GET " + repo + "/pullRequests/7/statuses": []map[string]any{
 			{"id": 2, "state": "succeeded", "targetUrl": "https://ci.example/lint/2", "context": map[string]any{"genre": "ci", "name": "lint"}},
 			{"id": 1, "state": "failed", "description": "2 errors", "targetUrl": "https://ci.example/lint/1", "context": map[string]any{"genre": "ci", "name": "lint"}},
-			{"id": 3, "state": "succeeded", "targetUrl": "https://ci.example/coverage/3", "context": map[string]any{"genre": "ci", "name": "coverage"}},
+			{"id": 3, "iterationId": 2, "state": "succeeded", "targetUrl": "https://ci.example/coverage/3", "context": map[string]any{"genre": "ci", "name": "coverage"}},
+			{"id": 5, "iterationId": 1, "state": "failed", "targetUrl": "https://ci.example/smoke/5", "context": map[string]any{"genre": "ci", "name": "smoke"}},
 			{"id": 4, "state": "failed", "description": "1 finding", "targetUrl": "https://ci.example/security/4", "context": map[string]any{"genre": "ci", "name": "security"}},
 		},
+		"GET " + repo + "/pullRequests/7/iterations": []map[string]any{{"id": 1}, {"id": 2}},
 		"GET /org/My%20Project/_apis/policy/evaluations": pages{approvals, {
 			azurePolicy("ev-unit", azureBuildPolicy, "rejected", map[string]any{"displayName": "unit"}, map[string]any{"buildId": 42}, true),
 			azurePolicy("ev-e2e", azureBuildPolicy, "approved", map[string]any{}, map[string]any{"buildId": 41, "buildDefinitionName": "e2e"}, true),

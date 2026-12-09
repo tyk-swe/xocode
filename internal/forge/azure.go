@@ -76,6 +76,7 @@ type azurePR struct {
 
 type azureStatus struct {
 	ID          int    `json:"id"`
+	IterationID int    `json:"iterationId"`
 	State       string `json:"state"`
 	Description string `json:"description"`
 	TargetURL   string `json:"targetUrl"`
@@ -435,6 +436,16 @@ func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, err
 	if err != nil {
 		return nil, err
 	}
+	iterations, err := azureList[struct {
+		ID int `json:"id"`
+	}](ctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "iterations")))
+	if err != nil {
+		return nil, err
+	}
+	current := 0
+	for _, it := range iterations {
+		current = max(current, it.ID)
+	}
 	evaluations, err := azurePaged[azurePolicyEvaluation](ctx, c.api, c.project()+"/_apis/policy/evaluations", azurePreviewVersion, url.Values{
 		"artifactId": {fmt.Sprintf("vstfs:///CodeReview/CodeReviewId/%s/%d", pr.Repository.Project.ID, pr.PullRequestID)},
 	})
@@ -444,6 +455,9 @@ func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, err
 	latest := map[string]azureStatus{}
 	for _, s := range statuses {
 		name := azureStatusName(s.Context.Genre, s.Context.Name)
+		if s.IterationID != 0 && s.IterationID != current {
+			continue
+		}
 		if prev, seen := latest[name]; !seen || s.ID > prev.ID {
 			latest[name] = s
 		}
