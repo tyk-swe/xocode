@@ -5190,6 +5190,39 @@ func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
 	}
 }
 
+func TestSetupInterruptedByTheUserCanBeRetried(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	saveScripts(t, h, domain.ProjectScript{Name: "install", Command: "until [ -f proceed ]; do sleep 0.05; done", Setup: true})
+
+	launched := launchInNewWorktree(h, "Interrupted setup", "main")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	h.WaitFor(tid, "setup phase", func(p domain.ThreadProjection) bool {
+		prep := runByID(p, runID).WorkspacePreparation
+		return prep != nil && prep.Phase == domain.PreparationPhaseSetup
+	})
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       runID,
+	}); err != nil {
+		t.Fatalf("interrupt setup: %v", err)
+	}
+	if stopped := h.WaitForRun(tid, runID); stopped.Status != domain.RunStatusInterrupted {
+		t.Fatalf("interrupted setup ended %s", stopped.Status)
+	}
+
+	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done after retry"}})
+	if err := retryPreparation(h, tid); err != nil {
+		t.Fatalf("retry workspace preparation: %v", err)
+	}
+	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
+		t.Fatalf("retried run ended %s", retried.Status)
+	}
+}
+
 func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
