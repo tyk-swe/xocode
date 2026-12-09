@@ -1,16 +1,21 @@
 package cli_test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -21,6 +26,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -878,6 +884,132 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 	}
 	if got := cfg.Providers["vault-acp"].Env["API_TOKEN"]; got != token {
 		t.Fatalf("the provider should still launch with its environment, got %q", got)
+	}
+}
+
+func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake agent is a shell script")
+	}
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	const homeDir = "state"
+	agentArchive := func(version string) []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		body := "#!/bin/sh\necho " + version + "\n"
+		if err := tw.WriteHeader(&tar.Header{Name: "dist/agent", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	index := func(base, version string) []byte {
+		body, err := json.Marshal(acpregistry.Index{Version: "1.0.0", Agents: []acpregistry.Agent{{
+			ID: "demo", Name: "Demo Agent", Version: version,
+			Distribution: acpregistry.Distribution{Binary: map[acpregistry.Platform]acpregistry.BinaryTarget{
+				acpregistry.HostPlatform(): {Archive: base + "/demo-" + version + ".tar.gz", Cmd: "./dist/agent", Args: []string{"acp"}, Env: map[string]string{"DEMO_CHANNEL": version}},
+			}},
+		}}})
+		if err != nil {
+			t.Error(err)
+		}
+		return body
+	}
+	editWhileDownloading := func() {
+		cfg, err := config.LoadFromDir(homeDir)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		edited := cfg.Providers["demo"]
+		edited.DefaultModel = "demo-model"
+		edited.Env = map[string]string{"MY_TOKEN": "kept", "DEMO_CHANNEL": "mine"}
+		cfg.Providers["demo"] = edited
+		if err := config.Save(cfg); err != nil {
+			t.Error(err)
+		}
+	}
+	archives := map[string][]byte{"/demo-1.0.0.tar.gz": agentArchive("1.0.0"), "/demo-2.0.0.tar.gz": agentArchive("2.0.0")}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if version, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v"), ".json"); ok {
+			_, _ = w.Write(index("https://"+r.Host, version))
+			return
+		}
+		if r.URL.Path == "/demo-2.0.0.tar.gz" {
+			editWhileDownloading()
+		}
+		_, _ = w.Write(archives[r.URL.Path])
+	}))
+	t.Cleanup(srv.Close)
+	install := func(indexPath string, args ...string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithACPRegistry(acpregistry.Client{HTTP: srv.Client(), IndexURL: srv.URL + indexPath}),
+		)
+		root.SetArgs(append([]string{"--home", homeDir, "provider"}, args...))
+		err := root.ExecuteContext(context.Background())
+		return stdout.String(), err
+	}
+
+	out, err := install("/v1.0.0.json", "install", "demo")
+	if err != nil {
+		t.Fatalf("install: %v\n%s", err, out)
+	}
+	if info, err := os.Stat(homeDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("install created the xocode home as %v (err %v), want it private to you", info.Mode().Perm(), err)
+	}
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(workDir, homeDir, config.DefaultDBFileName); cfg.DBPath != want {
+		t.Fatalf("install saved db_path %q, want %q so the home opens the same database from any directory", cfg.DBPath, want)
+	}
+	installed := cfg.Providers["demo"]
+	wantCommand := filepath.Join(workDir, homeDir, config.AgentsDirName, "demo", "1.0.0", "dist", "agent")
+	if installed.Driver != domain.DriverACP || installed.Command != wantCommand || !slices.Equal(installed.Args, []string{"acp"}) || installed.Env["DEMO_CHANNEL"] != "1.0.0" {
+		t.Fatalf("installed provider = %+v, want an ACP provider launching %s acp", installed, wantCommand)
+	}
+	statusOut, _, err := runCLI(t, homeDir, nil, "provider", "status", "--json")
+	if err != nil {
+		t.Fatalf("provider status: %v", err)
+	}
+	var probes []provider.ProbeResult
+	if err := json.Unmarshal([]byte(statusOut), &probes); err != nil {
+		t.Fatalf("decode status: %v\n%s", err, statusOut)
+	}
+	if i := slices.IndexFunc(probes, func(p provider.ProbeResult) bool { return p.InstanceID == "demo" }); i < 0 || !probes[i].Available || probes[i].ExecutablePath != wantCommand {
+		t.Fatalf("provider status does not find the installed agent: %s", statusOut)
+	}
+
+	if out, err := install("/v2.0.0.json", "install", "demo"); err != nil {
+		t.Fatalf("update: %v\n%s", err, out)
+	}
+	updatedCfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := updatedCfg.Providers["demo"]
+	if updated.Command != filepath.Join(workDir, homeDir, config.AgentsDirName, "demo", "2.0.0", "dist", "agent") {
+		t.Fatalf("update did not switch to the new version: %+v", updated)
+	}
+	if updated.DefaultModel != "demo-model" || updated.Env["MY_TOKEN"] != "kept" || updated.Env["DEMO_CHANNEL"] != "mine" {
+		t.Fatalf("update dropped settings you made while it downloaded: %+v", updated)
+	}
+
+	if _, err := install("/v2.0.0.json", "install", "unknown-agent"); err == nil || !strings.Contains(err.Error(), "unknown-agent") {
+		t.Fatalf("installing an agent the registry lacks = %v, want an error naming it", err)
 	}
 }
 
