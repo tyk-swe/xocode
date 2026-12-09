@@ -362,6 +362,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleWorktreeCleanup(ctx, eff)
 	case domain.EffectProjectSettleScripts:
 		return w.handleProjectSettleScripts(ctx, eff)
+	case domain.EffectWorkspacePrepare:
+		return w.handleWorkspacePrepare(ctx, eff)
 	default:
 		return fmt.Errorf("effect worker: unsupported effect type %q", eff.Request.Type)
 	}
@@ -782,6 +784,9 @@ func (w *EffectWorker) handleProviderTurnInterrupt(ctx context.Context, eff doma
 	}
 	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
 		return w.handleProviderSubagentsStop(ctx, eff)
+	}
+	if _, requested := proj.StopRequest(run.ID); !requested {
+		return nil
 	}
 	handle, live := w.engine.sessions.GetByThread(eff.ThreadID)
 	if !live {

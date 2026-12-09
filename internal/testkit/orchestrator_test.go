@@ -5022,3 +5022,269 @@ func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
 		t.Fatalf("settle scripts ran later for a settle that skipped them: %v", err)
 	}
 }
+
+func launchInNewWorktree(h *ScenarioHarness, title, base string) domain.ThreadProjection {
+	h.T.Helper()
+	return h.CreateThread(title, func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.BaseBranch = base
+		in.RunSetupScripts = true
+		in.InitialMessage = &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start working"}
+	})
+}
+
+func saveScripts(t *testing.T, h *ScenarioHarness, scripts ...domain.ProjectScript) {
+	t.Helper()
+	project := h.Project
+	project.Scripts = scripts
+	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
+		t.Fatalf("save project scripts: %v", err)
+	}
+}
+
+func retryPreparation(h *ScenarioHarness, threadID domain.ThreadID) error {
+	_, err := h.Engine.Dispatch(context.Background(), domain.PreparedRunRetryCommand{
+		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdPreparedRunRetry),
+	})
+	return err
+}
+
+func runFailure(proj domain.ThreadProjection, runID domain.RunID) string {
+	for _, item := range slices.Backward(proj.TurnItems) {
+		if item.Type == domain.TurnItemError && item.RunID != nil && *item.RunID == runID && item.Failure != nil {
+			return item.Failure.Message
+		}
+	}
+	return ""
+}
+
+func TestWorktreeLaunchRunsSetupScriptsBeforeTheFirstTurn(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	setup := "pwd > setup-ran"
+	saveScripts(t, h,
+		domain.ProjectScript{Name: "install", Command: setup, Setup: true},
+		domain.ProjectScript{Name: "ordinary", Command: "exit 9"},
+	)
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	launched := launchInNewWorktree(h, "Prepared launch", "main")
+	run := launched.Runs[0]
+	if run.Status != domain.RunStatusPreparing || run.WorkspacePreparation == nil || run.WorkspacePreparation.Phase != domain.PreparationPhaseWorktree {
+		t.Fatalf("a worktree launch must start by preparing its worktree, got %+v", run)
+	}
+	if finished := h.WaitForRun(launched.Thread.ID, run.ID); finished.Status != domain.RunStatusCompleted {
+		t.Fatalf("prepared run ended %s", finished.Status)
+	}
+
+	proj, _, err := h.Store.Projections().Get(context.Background(), launched.Thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := proj.Thread.WorktreePath
+	ran, err := os.ReadFile(filepath.Join(worktree, "setup-ran"))
+	if err != nil || strings.TrimSpace(string(ran)) != worktree {
+		t.Fatalf("setup script did not run inside the new worktree %q: %q, %v", worktree, ran, err)
+	}
+	if len(proj.ProviderSessions) != 1 || proj.ProviderSessions[0].Cwd != worktree {
+		t.Fatalf("provider session did not open in the new worktree %q: %+v", worktree, proj.ProviderSessions)
+	}
+	order := map[string]int{}
+	for _, item := range proj.TurnItems {
+		switch {
+		case item.Title == "Create worktree" && item.Status == domain.TurnItemStatusCompleted:
+			order["worktree"] = item.Ordinal
+		case item.Command == setup && item.Status == domain.TurnItemStatusCompleted:
+			order["setup"] = item.Ordinal
+		case item.Command == "exit 9":
+			t.Fatalf("a script without setup=true ran at launch: %+v", item)
+		case item.Type == domain.TurnItemAssistantMessage && order["reply"] == 0:
+			order["reply"] = item.Ordinal
+		}
+	}
+	if order["worktree"] == 0 || order["setup"] <= order["worktree"] || order["reply"] <= order["setup"] {
+		t.Fatalf("expected worktree, then setup, then the first turn, got ordinals %v", order)
+	}
+}
+
+func TestFailedSetupScriptFailsTheRunUntilRetried(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	saveScripts(t, h, domain.ProjectScript{Name: "install", Command: "test -f ready || { echo dependencies missing; exit 3; }", Setup: true})
+
+	launched := launchInNewWorktree(h, "Broken setup", "main")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	failed := h.WaitForRun(tid, runID)
+	proj := h.WaitFor(tid, "setup failure", func(p domain.ThreadProjection) bool { return runFailure(p, runID) != "" })
+	if failed.Status != domain.RunStatusFailed || !strings.Contains(runFailure(proj, runID), `setup script "install" exited with status 3: dependencies missing`) {
+		t.Fatalf("expected the run to fail with the setup script's exit status, got %s: %q", failed.Status, runFailure(proj, runID))
+	}
+	if calls := h.Mock.StartCalls(); len(calls) != 0 {
+		t.Fatalf("the provider turn started although setup failed: %+v", calls)
+	}
+
+	if err := os.WriteFile(filepath.Join(proj.Thread.WorktreePath, "ready"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done after retry"}})
+	if err := retryPreparation(h, tid); err != nil {
+		t.Fatalf("retry workspace preparation: %v", err)
+	}
+	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
+		t.Fatalf("retried run ended %s", retried.Status)
+	}
+	if calls := h.Mock.StartCalls(); len(calls) != 1 {
+		t.Fatalf("expected one provider turn after the retry, got %d", len(calls))
+	}
+	if err := retryPreparation(h, tid); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("retrying a prepared run that already started must be rejected, got %v", err)
+	}
+}
+
+func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+
+	launched := launchInNewWorktree(h, "Missing base", "release")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	if failed := h.WaitForRun(tid, runID); failed.Status != domain.RunStatusFailed {
+		t.Fatalf("expected worktree creation from a missing base to fail the run, got %s", failed.Status)
+	}
+	if _, err := os.Stat(launched.Thread.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no worktree after a failed creation, stat err=%v", err)
+	}
+
+	followUp := h.Send(tid, "and then this")
+	proj, _, err := h.Store.Projections().Get(context.Background(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *followUp.RunID }); i < 0 || proj.Runs[i].Status != domain.RunStatusQueued || !proj.Runs[i].QueueHeld {
+		t.Fatalf("a message sent before the worktree exists must be held until it does, got %+v", proj.Runs)
+	}
+
+	if out, err := exec.Command("git", "-C", h.RepoDir, "branch", "release", "main").CombinedOutput(); err != nil {
+		t.Fatalf("create base branch: %v: %s", err, out)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first"}}, mock.TurnScript{TextDeltas: []string{"second"}})
+	if err := retryPreparation(h, tid); err != nil {
+		t.Fatalf("retry workspace preparation: %v", err)
+	}
+	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
+		t.Fatalf("retried run ended %s", retried.Status)
+	}
+	if next := h.WaitForRun(tid, *followUp.RunID); next.Status != domain.RunStatusCompleted {
+		t.Fatalf("held follow-up ended %s", next.Status)
+	}
+	settled, _, err := h.Store.Projections().Get(context.Background(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(settled.ProviderSessions) == 0 {
+		t.Fatal("expected the turns to record their provider session")
+	}
+	for _, session := range settled.ProviderSessions {
+		if session.Cwd != launched.Thread.WorktreePath {
+			t.Fatalf("a turn ran outside the thread's worktree %q: %+v", launched.Thread.WorktreePath, session)
+		}
+	}
+}
+
+func TestSetupInterruptedByTheUserCanBeRetried(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	saveScripts(t, h, domain.ProjectScript{Name: "install", Command: "until [ -f proceed ]; do sleep 0.05; done", Setup: true})
+
+	launched := launchInNewWorktree(h, "Interrupted setup", "main")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	h.WaitFor(tid, "setup phase", func(p domain.ThreadProjection) bool {
+		prep := runByID(p, runID).WorkspacePreparation
+		return prep != nil && prep.Phase == domain.PreparationPhaseSetup
+	})
+	if _, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       runID,
+	}); err != nil {
+		t.Fatalf("interrupt setup: %v", err)
+	}
+	if stopped := h.WaitForRun(tid, runID); stopped.Status != domain.RunStatusInterrupted {
+		t.Fatalf("interrupted setup ended %s", stopped.Status)
+	}
+
+	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done after retry"}})
+	if err := retryPreparation(h, tid); err != nil {
+		t.Fatalf("retry workspace preparation: %v", err)
+	}
+	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
+		t.Fatalf("retried run ended %s", retried.Status)
+	}
+}
+
+func TestDeletingAThreadWhoseWorktreeCreationFailedKeepsTheExistingWorktree(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	existing := filepath.Join(t.TempDir(), "mine")
+	if out, err := exec.Command("git", "-C", h.RepoDir, "worktree", "add", "-b", "mine", existing, "main").CombinedOutput(); err != nil {
+		t.Fatalf("add user worktree: %v: %s", err, out)
+	}
+	work := filepath.Join(existing, "unsaved.txt")
+	if err := os.WriteFile(work, []byte("work in progress"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	launched := h.CreateThread("Taken path", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.WorktreePath = existing
+		in.BaseBranch = "main"
+		in.InitialMessage = &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start working"}
+	})
+	tid := launched.Thread.ID
+	if failed := h.WaitForRun(tid, launched.Runs[0].ID); failed.Status != domain.RunStatusFailed {
+		t.Fatalf("creating a worktree over an existing one ended %s", failed.Status)
+	}
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadDelete),
+	}); err != nil {
+		t.Fatalf("delete thread: %v", err)
+	}
+	waitForSettledEffects(t, h, tid)
+	if _, err := os.Stat(work); err != nil {
+		t.Fatalf("deleting the thread removed a worktree it never created: %v", err)
+	}
+}
+
+func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	saveScripts(t, h, domain.ProjectScript{Name: "install", Command: "until [ -f proceed ]; do sleep 0.05; done", Setup: true})
+
+	launched := launchInNewWorktree(h, "Steer during setup", "main")
+	tid, runID := launched.Thread.ID, launched.Runs[0].ID
+	h.WaitFor(tid, "setup phase", func(p domain.ThreadProjection) bool {
+		prep := runByID(p, runID).WorkspacePreparation
+		return prep != nil && prep.Phase == domain.PreparationPhaseSetup
+	})
+	followUp := h.Send(tid, "and then this", steer)
+	promote := domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer),
+		QueuedRunID: *followUp.RunID,
+		TargetRunID: runID,
+	}
+	if _, err := h.Engine.Dispatch(context.Background(), promote); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("steering a run that is still running setup scripts = %v, want rejection", err)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first"}}, mock.TurnScript{TextDeltas: []string{"second"}})
+	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if next := h.WaitForRun(tid, *followUp.RunID); next.Status != domain.RunStatusCompleted {
+		t.Fatalf("queued follow-up ended %s", next.Status)
+	}
+	if got, want := startedTexts(h.Mock), []string{"start working", "and then this"}; !slices.Equal(got, want) {
+		t.Fatalf("started turns = %q, want %q", got, want)
+	}
+}

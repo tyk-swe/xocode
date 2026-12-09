@@ -114,6 +114,7 @@ const (
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
 	EffectProjectSettleScripts        OutboxEffectType = "project-settle-scripts.run"
+	EffectWorkspacePrepare            OutboxEffectType = "workspace.prepare"
 	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
 	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
 	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
@@ -141,6 +142,7 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectThreadContentPurge,
 	EffectWorktreeCleanup,
 	EffectProjectSettleScripts,
+	EffectWorkspacePrepare,
 }
 
 func IsProcessBoundEffect(effectType OutboxEffectType) bool {

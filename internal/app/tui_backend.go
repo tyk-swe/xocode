@@ -128,6 +128,7 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 			Branch:          input.Branch,
 			BaseBranch:      input.BaseRef,
 			CreateWorktree:  input.UseWorktree,
+			RunSetupScripts: true,
 			CreatedBy:       domain.ActorUser,
 			CreationSource:  domain.CreationSourceTUI,
 			InitialMessage:  initMsg,

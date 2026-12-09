@@ -137,7 +137,11 @@ func (m Model) statusLeft(room int) string {
 	muted := ui.Fg(palette.Muted)
 	switch {
 	case m.prompt == nil && m.activeRunInProgress():
-		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+m.stopHint(), room)
+		hint := m.stopHint()
+		if phase := m.preparationPhase(); phase != "" {
+			hint = muted.Render(phase) + "  " + hint
+		}
+		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+hint, room)
 	case m.sidebarVisible():
 		return ""
 	case m.activeThreadID == "":
@@ -158,6 +162,24 @@ func (m Model) stopHint() string {
 		return warning.Render("esc again to interrupt")
 	default:
 		return keyHint(m.palette, "esc", "interrupt")
+	}
+}
+
+func (m Model) preparationPhase() string {
+	if m.activeProj == nil {
+		return ""
+	}
+	activeID := m.activeRunID()
+	at := slices.IndexFunc(m.activeProj.Runs, func(run domain.Run) bool {
+		return run.ID == activeID && run.Status == domain.RunStatusPreparing && run.WorkspacePreparation != nil
+	})
+	switch {
+	case at < 0:
+		return ""
+	case m.activeProj.Runs[at].WorkspacePreparation.Phase == domain.PreparationPhaseWorktree:
+		return "creating worktree"
+	default:
+		return "running setup scripts"
 	}
 }
 

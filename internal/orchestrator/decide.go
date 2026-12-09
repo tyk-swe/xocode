@@ -226,6 +226,9 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	if target.Status == domain.RunStatusWaiting {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is waiting on checkpoint capture and cannot be steered", target.ID))
 	}
+	if target.Status == domain.RunStatusPreparing {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is preparing its workspace and cannot be steered", target.ID))
+	}
 	if isSlashMaintenanceText(msg.Text) && len(msg.Attachments) == 0 {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", "slash maintenance command cannot steer an active turn")
 	}
@@ -312,6 +315,9 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 ) (CommandDecision, error) {
 	if p.HasPendingCheckpoint(&next) {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run while checkpoint capture or rollback is pending")
+	}
+	if next.AwaitsWorktree() {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run before the thread's worktree exists, retry its workspace preparation first")
 	}
 
 	b := &decisionBuilder{cmdID: cmdID, now: now, proj: &next}

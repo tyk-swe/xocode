@@ -175,7 +175,7 @@ func (b *toolkitBuilder) handleWorktreeHandoff(ctx context.Context, input worktr
 		"branch":            res.Branch,
 		"baseRef":           res.BaseRef,
 		"startedFromOrigin": res.StartedFromOrigin,
-		"setupScript":       map[string]any{"status": res.SetupScriptStatus},
+		"setupScript":       map[string]any{"status": res.SetupScriptStatus, "detail": res.SetupScriptDetail},
 		"continuation":      map[string]any{"status": res.Continuation, "delivery": res.Delivery},
 		"note":              "Thread moved to worktree. End your turn now.",
 	}, nil

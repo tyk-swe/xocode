@@ -26,6 +26,7 @@ const (
 	RunStop          ID = "run.stop"
 	RunSteer         ID = "run.steer"
 	RunQueue         ID = "run.queue"
+	RunRetry         ID = "run.retry"
 	QueuePromote     ID = "queue.promote"
 	QueueEdit        ID = "queue.edit"
 	QueueCancel      ID = "queue.cancel"
@@ -141,6 +142,7 @@ var commands = []Command{
 	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
 	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
+	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},

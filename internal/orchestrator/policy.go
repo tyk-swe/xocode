@@ -92,6 +92,9 @@ func (p CommandPolicy) ResolveMessageDispatch(
 	}
 
 	active := p.ActiveRun(proj)
+	if active == nil && proj.AwaitsWorktree() {
+		return p.ensureQueuedMode(proj, cmd, caps)
+	}
 	pendingCheckpoint := p.HasPendingCheckpoint(proj)
 	mustWait := slices.ContainsFunc(proj.Runs, isQueued) ||
 		cmd.CreatedBy != domain.ActorUser && !cmd.ResumesUsageLimit && queueIsHeld(proj)
@@ -111,7 +114,7 @@ func (p CommandPolicy) ResolveMessageDispatch(
 
 	wantsRestart := cmd.DispatchMode.Type == domain.DispatchRestartActive || cmd.DeliveryIntent == "restart"
 	if wantsRestart || cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer" {
-		if active == nil || active.Status == domain.RunStatusWaiting || (isSlashMaintenanceText(cmd.Text) && len(cmd.Attachments) == 0) {
+		if active == nil || active.Status == domain.RunStatusWaiting || active.Status == domain.RunStatusPreparing || (isSlashMaintenanceText(cmd.Text) && len(cmd.Attachments) == 0) {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
 		if caps.Turns.SupportsActiveSteering && !wantsRestart {

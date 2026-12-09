@@ -80,13 +80,63 @@ func (s *rootState) runFailure(proj domain.ThreadProjection, run domain.Run) err
 	case domain.RunStatusCompleted:
 		return nil
 	case domain.RunStatusQueued:
+		if proj.AwaitsWorktree() {
+			return fmt.Errorf("run %s waits for the thread's worktree, retry its preparation with `%s thread retry %s`",
+				run.ID, s.invocation(), proj.Thread.ID)
+		}
 		return fmt.Errorf("run %s is held in the queue, resume it with `%s thread queue resume %s`",
 			run.ID, s.invocation(), proj.Thread.ID)
 	}
+	failure := fmt.Errorf("run %s ended with status %s", run.ID, run.Status)
 	if detail := app.RunFailureDetail(proj, run); detail != "" {
-		return fmt.Errorf("run %s ended with status %s: %s", run.ID, run.Status, detail)
+		failure = fmt.Errorf("%w: %s", failure, detail)
 	}
-	return fmt.Errorf("run %s ended with status %s", run.ID, run.Status)
+	if retry, retriable := proj.PreparationToRetry(); retriable && retry.ID == run.ID {
+		return fmt.Errorf("%w, retry it with `%s thread retry %s`", failure, s.invocation(), proj.Thread.ID)
+	}
+	return failure
+}
+
+func newThreadRetryCmd(st *rootState) *cobra.Command {
+	var outputOnly, quiet bool
+	cmd := &cobra.Command{
+		Use:   "retry <thread-id>",
+		Short: "Retry the worktree creation or setup scripts that failed a thread's first run",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateWaitOutputFlags(st.asJSON, true, outputOnly); err != nil {
+				return err
+			}
+			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
+				proj, err := resolveThreadProjection(ctx, a, args[0])
+				if err != nil {
+					return err
+				}
+				run, retriable := proj.PreparationToRetry()
+				if !retriable {
+					return fmt.Errorf("thread %s has no failed worktree or setup step to retry", proj.Thread.ID)
+				}
+				if _, err := a.Submit(ctx, domain.PreparedRunRetryCommand{
+					BaseCommand: domain.NewBaseCommand(proj.Thread.ID, domain.CmdPreparedRunRetry),
+				}); err != nil {
+					return err
+				}
+				if !st.asJSON && !quiet && !outputOnly {
+					fmt.Fprintf(cmd.OutOrStdout(), "Retrying run %s\n", run.ID)
+				}
+				return st.finishAwaitedMessage(cmd, a, proj.Thread.ID, run.UserMessageID, waitOutputOptions{
+					quiet:       quiet,
+					outputOnly:  outputOnly,
+					initialSeen: snapshotSeenItems(proj),
+				}, func(run domain.Run, finalProj domain.ThreadProjection) map[string]any {
+					return map[string]any{"thread": finalProj.Thread, "run": run}
+				})
+			})
+		},
+	}
+	cmd.Flags().BoolVar(&outputOnly, "output-only", false, "Print only the final assistant reply to stdout")
+	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress updates and status banners")
+	return cmd
 }
 
 func waitedRuns(proj domain.ThreadProjection, asked []domain.Run) []domain.Run {

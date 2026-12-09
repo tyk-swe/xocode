@@ -48,6 +48,7 @@ const (
 	CmdQueuedRunReorder        CommandType = "queued-run.reorder"
 	CmdQueuedRunCancel         CommandType = "queued-run.cancel"
 	CmdQueuedRunEdit           CommandType = "queued-run.edit"
+	CmdPreparedRunRetry        CommandType = "prepared-run.retry"
 
 	CmdRuntimeRequestRespond CommandType = "runtime-request.respond"
 
@@ -67,6 +68,7 @@ const (
 	CmdProviderTurnFailed          CommandType = "provider-turn.failed"
 	CmdRunOutputSubmit             CommandType = "run.output.submit"
 	CmdProjectSettleScriptComplete CommandType = "project-settle-script.complete"
+	CmdWorkspacePrepare            CommandType = "workspace.prepare"
 )
 
 type DispatchModeType string
@@ -305,6 +307,10 @@ type QueuedRunPromoteToSteerCommand struct {
 }
 
 type QueueResumeCommand struct {
+	BaseCommand
+}
+
+type PreparedRunRetryCommand struct {
 	BaseCommand
 }
 

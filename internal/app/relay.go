@@ -107,6 +107,7 @@ var relayedDecoders = map[domain.CommandType]func([]byte) (domain.Command, error
 	domain.CmdThreadStop:               decodeCommand[domain.ThreadStopCommand],
 	domain.CmdWorkflowCancel:           decodeCommand[domain.WorkflowCancelCommand],
 	domain.CmdQueueResume:              decodeCommand[domain.QueueResumeCommand],
+	domain.CmdPreparedRunRetry:         decodeCommand[domain.PreparedRunRetryCommand],
 	domain.CmdQueuedRunStart:           decodeCommand[domain.QueuedRunStartCommand],
 	domain.CmdQueuedRunReorder:         decodeCommand[domain.QueuedRunReorderCommand],
 	domain.CmdQueuedRunCancel:          decodeCommand[domain.QueuedRunCancelCommand],
