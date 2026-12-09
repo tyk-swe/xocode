@@ -388,6 +388,9 @@ func TestAzureDevOpsWorkItemsActAsIssues(t *testing.T) {
 	if _, err := fromURL.SetIssueState(ctx, "", issueURL, "Blocked"); err == nil || !strings.Contains(err.Error(), "To Do, Done, Won't fix") {
 		t.Fatalf("a state the work item type lacks returned %v", err)
 	}
+	if state, ok := azurePickState([]azureState{{Name: "Active", Category: "InProgress"}, {Name: "Closed", Category: "Completed"}}, "open"); !ok || state != "Active" {
+		t.Fatalf("reopening an Agile issue, which has no Proposed state, picked %q", state)
+	}
 	if _, err := fromURL.CommentIssue(ctx, "", issueURL, "Reproduced", false); err != nil {
 		t.Fatalf("CommentIssue: %v", err)
 	}

@@ -564,7 +564,7 @@ func (f *forgejoClient) CreatePR(ctx context.Context, in CreatePRInput) (PullReq
 	}
 	if len(in.Labels) > 0 {
 		if err := f.addLabels(ctx, pr.Number, in.Labels); err != nil {
-			return f.identity(pr), true, fmt.Errorf("created %s but could not label it: %w", pr.HTMLURL, err)
+			return f.identity(pr), true, fmt.Errorf("could not label it: %w", err)
 		}
 	}
 	return f.identity(pr), true, nil

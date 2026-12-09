@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -491,13 +492,16 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 	id, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
-	if err != nil {
-		return nil, forgeFailure(err)
-	}
-	if b.scope.ThreadID != "" {
+	if created && b.scope.ThreadID != "" {
 		_ = b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, b.scope.ThreadID, domain.ThreadLinkedPullRequest{
 			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
 		})
+	}
+	if err != nil && created {
+		return nil, forgeFailure(fmt.Errorf("created and linked %s, then %w", id.URL, err))
+	}
+	if err != nil {
+		return nil, forgeFailure(err)
 	}
 	res := map[string]any{
 		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,

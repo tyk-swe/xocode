@@ -280,9 +280,12 @@ func azurePickState(states []azureState, want string) (string, bool) {
 	if i := slices.IndexFunc(states, func(s azureState) bool { return strings.EqualFold(s.Name, name) }); i >= 0 {
 		return states[i].Name, true
 	}
-	category := map[string]string{"open": "Proposed", "reopen": "Proposed", "closed": "Completed", "close": "Completed"}[strings.ToLower(name)]
-	if i := slices.IndexFunc(states, func(s azureState) bool { return category != "" && s.Category == category }); i >= 0 {
-		return states[i].Name, true
+	opened := []string{"Proposed", "InProgress"}
+	categories := map[string][]string{"open": opened, "reopen": opened, "closed": {"Completed"}, "close": {"Completed"}}[strings.ToLower(name)]
+	for _, category := range categories {
+		if i := slices.IndexFunc(states, func(s azureState) bool { return s.Category == category }); i >= 0 {
+			return states[i].Name, true
+		}
 	}
 	return "", false
 }

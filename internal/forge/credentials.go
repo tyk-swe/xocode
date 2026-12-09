@@ -70,6 +70,9 @@ func credentialPath(remote Remote) string {
 }
 
 func gitCredential(ctx context.Context, dir string, remote Remote) (Credential, error) {
+	if strings.ContainsAny(remote.Host+remote.Repository, "\r\n\x00") {
+		return Credential{}, fmt.Errorf("refusing to look up a login for %q, its address has a control character", remote.Host)
+	}
 	scheme, _, _ := strings.Cut(remote.WebURL, "://")
 	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
 	defer cancel()

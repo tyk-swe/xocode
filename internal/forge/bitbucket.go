@@ -466,15 +466,15 @@ func (b *bitbucketClient) reviewerUUIDs(ctx context.Context, names []string) ([]
 	uuids := make([]string, 0, len(names))
 	for _, name := range names {
 		want := strings.TrimPrefix(strings.TrimSpace(name), "@")
-		at := slices.IndexFunc(members, func(m struct {
+		matches := slices.DeleteFunc(slices.Clone(members), func(m struct {
 			User bitbucketAccount `json:"user"`
 		}) bool {
-			return strings.EqualFold(m.User.Nickname, want) || m.User.AccountID == want || strings.EqualFold(m.User.UUID, want)
+			return !strings.EqualFold(m.User.Nickname, want) && m.User.AccountID != want && !strings.EqualFold(m.User.UUID, want)
 		})
-		if at < 0 {
-			return nil, fmt.Errorf("no member of Bitbucket workspace %s goes by %q", workspace, name)
+		if len(matches) != 1 {
+			return nil, fmt.Errorf("%d members of Bitbucket workspace %s go by %q, pass their account ID", len(matches), workspace, name)
 		}
-		uuids = append(uuids, members[at].User.UUID)
+		uuids = append(uuids, matches[0].User.UUID)
 	}
 	return uuids, nil
 }

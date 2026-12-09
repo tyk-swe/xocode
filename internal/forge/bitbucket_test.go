@@ -145,12 +145,16 @@ func newFakeBitbucket(t *testing.T) *fakeBitbucket {
 		},
 		"GET " + repo + "/pullrequests/7/diff":                           bitbucketRedirect("https://api.bitbucket.org" + repo + "/diff/" + bitbucketShortHead + "..0123456789ab"),
 		"GET " + repo + "/diff/" + bitbucketShortHead + "..0123456789ab": "diff --git a/filter.go b/filter.go\n",
-		"GET /2.0/workspaces/team/members":                               pages{{{"user": map[string]any{"nickname": "cy", "uuid": "{cy}", "account_id": "557058:cy"}}}},
-		"POST " + repo + "/pullrequests/7/comments":                      map[string]any{"id": 10},
-		"POST " + repo + "/pullrequests/7/comments/1/resolve":            map[string]any{"type": "comment_resolution"},
-		"POST " + repo + "/pullrequests/7/request-changes":               map[string]any{"state": "changes_requested"},
-		"POST " + repo + "/pullrequests/7/decline":                       pr(7, "DECLINED", "team/web"),
-		"POST " + repo + "/pullrequests/7/merge":                         pr(7, "MERGED", "team/web"),
+		"GET /2.0/workspaces/team/members": pages{{
+			{"user": map[string]any{"nickname": "cy", "uuid": "{cy}", "account_id": "557058:cy"}},
+			{"user": map[string]any{"nickname": "dee", "uuid": "{dee-1}", "account_id": "557058:dee1"}},
+			{"user": map[string]any{"nickname": "dee", "uuid": "{dee-2}", "account_id": "557058:dee2"}},
+		}},
+		"POST " + repo + "/pullrequests/7/comments":           map[string]any{"id": 10},
+		"POST " + repo + "/pullrequests/7/comments/1/resolve": map[string]any{"type": "comment_resolution"},
+		"POST " + repo + "/pullrequests/7/request-changes":    map[string]any{"state": "changes_requested"},
+		"POST " + repo + "/pullrequests/7/decline":            pr(7, "DECLINED", "team/web"),
+		"POST " + repo + "/pullrequests/7/merge":              pr(7, "MERGED", "team/web"),
 	}
 	return f
 }
@@ -285,6 +289,9 @@ func TestBitbucketPullRequestWritesFollowItsAPI(t *testing.T) {
 	}
 	if replied, resolved, err := client.RespondPR(ctx, repo, target, "1", "Renamed", new(true)); err != nil || !replied || resolved == nil || !*resolved {
 		t.Fatalf("RespondPR = %v, %v, %v", replied, resolved, err)
+	}
+	if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: repo, Target: target, RequestReviewers: []string{"dee"}}); err == nil {
+		t.Fatal("a nickname two workspace members share picked one of them as reviewer")
 	}
 	if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: repo, Target: target, Title: new("Add a list filter"), Ready: new(true), RequestReviewers: []string{"@cy"}, State: "closed"}); err != nil {
 		t.Fatalf("UpdatePR: %v", err)

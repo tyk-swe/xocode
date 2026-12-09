@@ -229,6 +229,11 @@ func TestHostCredentialsComeFromTheHostsCLIEnvironmentOrGitsHelper(t *testing.T)
 		t.Fatalf("credentials Git keeps per Azure DevOps organization = %+v, %v", cred, err)
 	}
 
+	injected := Remote{Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/p\nprotocol=http\nhost=127.0.0.1:8929", WebURL: "https://dev.azure.com"}
+	if cred, err := HostCredentials(func(string) string { return "" })(context.Background(), repo, injected); err == nil {
+		t.Fatalf("a repository path with a newline picked another host's login: %+v", cred)
+	}
+
 	envOnly := map[Remote]string{
 		{Kind: KindForgejo, Host: "git.corp.example", WebURL: "https://git.corp.example"}:     "gitea-env",
 		{Kind: KindForgejo, Host: "codeberg.org", WebURL: "https://codeberg.org"}:             "",
