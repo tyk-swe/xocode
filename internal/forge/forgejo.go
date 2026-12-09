@@ -500,9 +500,9 @@ func forgejoDraftMismatch(pr forgejoPR, draft bool) error {
 	case pr.Draft == draft:
 		return nil
 	case draft:
-		return fmt.Errorf("%s is not a draft, this Forgejo server does not treat a WIP: title prefix as work in progress", pr.HTMLURL)
+		return fmt.Errorf("pull request %d is not a draft, this Forgejo server does not treat a WIP: title prefix as work in progress", pr.Number)
 	default:
-		return fmt.Errorf("%s is still a draft, its title keeps a work-in-progress prefix this Forgejo server is configured with, edit the title by hand", pr.HTMLURL)
+		return fmt.Errorf("pull request %d is still a draft, its title keeps a work-in-progress prefix this Forgejo server is configured with, edit the title by hand", pr.Number)
 	}
 }
 

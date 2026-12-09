@@ -498,7 +498,7 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 		})
 	}
 	if err != nil && created {
-		return nil, forgeFailure(fmt.Errorf("created and linked %s, then %w", id.URL, err))
+		return nil, forgeFailure(fmt.Errorf("created %s, then %w", id.URL, err))
 	}
 	if err != nil {
 		return nil, forgeFailure(err)
