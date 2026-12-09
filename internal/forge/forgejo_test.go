@@ -171,7 +171,7 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 		t.Fatalf("ReadPR: %v", err)
 	}
 	if pr.Number != 7 || pr.URL != forgejo.URL+"/team/web/pulls/7" || pr.State != domain.PullRequestStateOpen || !pr.IsDraft ||
-		pr.Mergeability != "unknown" || pr.ReviewDecision != "APPROVED" || pr.ReviewCount != 3 || pr.CommentCount != 2 || pr.DiffPatch == "" {
+		pr.Mergeability != "unknown" || pr.ReviewDecision != "APPROVED" || pr.ReviewCount != 3 || pr.CommentCount != 5 || pr.DiffPatch == "" {
 		t.Fatalf("pull request read as %+v", pr)
 	}
 	if pr.ChecksPassed != 2 || pr.ChecksPending != 1 || !slices.Equal(pr.ChecksFailed, []string{"lint"}) {

@@ -340,6 +340,11 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 		checks = append(checks, f.check(s))
 	}
 	passed, pending, failed := checkTotals(checks)
+	submitted := slices.DeleteFunc(slices.Clone(reviews), func(r forgejoReview) bool { return !forgejoSubmitted(r) })
+	inline := 0
+	for _, r := range submitted {
+		inline += r.CommentsCount
+	}
 	res := PullRequestReadResult{
 		PullRequestIdentity: f.identity(pr),
 		Title:               pr.Title,
@@ -354,8 +359,8 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 		ChecksPassed:        passed,
 		ChecksPending:       pending,
 		ChecksFailed:        failed,
-		CommentCount:        len(conversation),
-		ReviewCount:         len(slices.DeleteFunc(slices.Clone(reviews), func(r forgejoReview) bool { return !forgejoSubmitted(r) })),
+		CommentCount:        len(conversation) + inline,
+		ReviewCount:         len(submitted),
 		ReviewDecision:      forgejoReviewDecision(reviews),
 		ClosedAt:            pr.ClosedAt,
 		MergedAt:            pr.MergedAt,
