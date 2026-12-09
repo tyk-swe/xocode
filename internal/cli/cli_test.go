@@ -888,6 +888,46 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 	}
 }
 
+func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	agent, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %q\n", agent, agent)
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key"); err != nil {
+		t.Fatalf("config set auth_method: %v", err)
+	}
+	if cfg, err := config.LoadFromDir(homeDir); err != nil || cfg.Providers["antigravity"].AuthMethod != "gemini-api-key" {
+		t.Fatalf("auth_method was not saved: %+v (err %v)", cfg.Providers["antigravity"], err)
+	}
+
+	out, _, err := runCLI(t, homeDir, nil, "provider", "status", "--json")
+	if err != nil {
+		t.Fatalf("provider status: %v", err)
+	}
+	var probes []provider.ProbeResult
+	if err := json.Unmarshal([]byte(out), &probes); err != nil {
+		t.Fatalf("decode status: %v\n%s", err, out)
+	}
+	for _, want := range []struct {
+		id    domain.ProviderInstanceID
+		modes []domain.RuntimeMode
+	}{
+		{"fx", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}},
+		{"antigravity", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeFullAccess}},
+	} {
+		i := slices.IndexFunc(probes, func(p provider.ProbeResult) bool { return p.InstanceID == want.id })
+		if i < 0 || !probes[i].Available || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) {
+			t.Fatalf("provider status should list %s with runtime modes %v, got:\n%s", want.id, want.modes, out)
+		}
+	}
+}
+
 func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake agent is a shell script")
@@ -934,6 +974,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 		}
 		edited := cfg.Providers["demo"]
 		edited.DefaultModel = "demo-model"
+		edited.AuthMethod = "agent-login"
 		edited.Env = map[string]string{"MY_TOKEN": "kept", "DEMO_CHANNEL": "mine"}
 		cfg.Providers["demo"] = edited
 		if err := config.Save(cfg); err != nil {
@@ -1005,7 +1046,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 	if updated.Command != filepath.Join(workDir, homeDir, config.AgentsDirName, "demo", "2.0.0", "dist", "agent") {
 		t.Fatalf("update did not switch to the new version: %+v", updated)
 	}
-	if updated.DefaultModel != "demo-model" || updated.Env["MY_TOKEN"] != "kept" || updated.Env["DEMO_CHANNEL"] != "mine" {
+	if updated.DefaultModel != "demo-model" || updated.AuthMethod != "agent-login" || updated.Env["MY_TOKEN"] != "kept" || updated.Env["DEMO_CHANNEL"] != "mine" {
 		t.Fatalf("update dropped settings you made while it downloaded: %+v", updated)
 	}
 

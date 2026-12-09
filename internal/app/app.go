@@ -707,7 +707,7 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
-		case domain.DriverACP:
+		case domain.DriverACP, domain.DriverFx, domain.DriverAntigravity:
 			adapter = acp.NewAdapterFromConfig(id, p)
 		default:
 			return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)

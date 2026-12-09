@@ -16,6 +16,7 @@
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
   - **Generic Strict ACP** (any ACP-compliant CLI agent configured in `~/.xocode/config.toml` or installed from the [ACP registry](https://agentclientprotocol.com/get-started/registry))
+  - **fx** and **Google Antigravity** (ACP agents whose permission modes xocode switches to match the thread)
   - Live model discovery queries installed provider CLIs (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models.
   - Honest degradation never fakes missing permission modes, rejects coordinated rollback before touching files if a provider cannot roll back its conversation, and falls back to bounded portable context handoffs across drivers.
   - A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.
@@ -378,6 +379,31 @@ enabled = true
 MY_AGENT_LOG = "warn"
 ```
 
+### Coding agents over ACP
+
+Most coding agents speak ACP and run through the `acp` driver. Install one with `xocode provider install <agent-id>` or add it to `config.toml` yourself, then check it with `xocode provider status` and `xocode provider models <id>`. An agent that needs the client to sign it in takes `auth_method`, the ID of one of the sign-in methods it lists, which xocode sends right after the handshake. If the agent does not list that ID, the session fails with the IDs it does list. The generic `acp` driver offers only Supervised and leaves the agent in whatever permission mode it starts in, because ACP has no standard permission modes. The `fx` and `antigravity` drivers know their agent's modes, so they offer them and switch the agent's own mode to match the thread before its first turn, and the agent's mode setting is no longer shown as a model option. ACP has no conversation rollback, so for all of these agents a rollback can restore files but not the agent's conversation.
+
+OpenCode installs with `xocode provider install opencode` and lists its models and its build and plan modes without signing in. Models from providers you set up in OpenCode need its own login.
+
+Pi runs through the pi-acp bridge. `xocode provider install pi-acp` starts it with `npx`, and the bridge starts the `pi` coding agent, which must be on `PATH` (`npm install -g @earendil-works/pi-coding-agent`). Pi has no approvals, so it runs tools without asking.
+
+Muse Code installs with `xocode provider install muse-code`, which also sets `MUSE_EXPERIMENTAL_ACP = "on"`. Sign in with `muse login` first, or it refuses to start a session.
+
+Kiro installs with `xocode provider install kiro`. Sign in with `kiro-cli login` first, or it refuses to start a session. Kiro decides on its own which tools it runs without asking, and xocode cannot see or change that setting over ACP, so check it in Kiro before you rely on Supervised.
+
+Cursor installs with `xocode provider install cursor`. Sign in with Cursor's `agent login`, then run `xocode config set providers.cursor.auth_method cursor_login` so xocode asks Cursor to use that login.
+
+Google Antigravity installs with `xocode provider install antigravity-acp`, which saves it with the `antigravity` driver. Supervised runs its default mode, Auto-accept edits its `auto_edit` mode, and Full access its `yolo` mode. To use a Gemini API key, set `auth_method = "gemini-api-key"` and put `GEMINI_API_KEY` in the provider's `env`.
+
+fx is not in the ACP registry. Install it with the script at <https://fx.sh/setup.sh> and add it with the `fx` driver. Supervised runs its `ask` mode, Auto its `auto` mode, which checks actions with fx's automatic safety review and asks only about what that review refuses, and Full access its `full-access` mode.
+
+```toml
+[providers.fx]
+driver = "fx"
+command = "fx"
+args = ["acp"]
+```
+
 When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model, permissions and output schema as the failed run. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
 
 ## Example Durable Workflow YAML
@@ -478,7 +504,7 @@ internal/store/             Pure-Go SQLite WAL storage (events, projections, rec
 internal/checkpoint/        Hidden-ref Git checkpoints (refs/xocode/checkpoints/...), diffs, rollback, worktrees
 internal/handoff/           Fork & provider-switch strategy resolver and bounded portable context handoff
 internal/workflow/          YAML workflow loader, template interpolation, durable step runner & ask gates
-internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp, mock)
+internal/provider/          ProviderAdapter interface, Registry, passive probes (claude, codex, acp with fx and antigravity, mock)
 internal/acpregistry/       ACP registry index, platform matching, and agent installs
 internal/mcpserver/         Loopback MCP server and stdio bridge that give agents the delegation tools
 internal/attachment/        Private copies of files and images attached to prompts

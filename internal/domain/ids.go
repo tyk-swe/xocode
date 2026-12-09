@@ -32,11 +32,17 @@ type SecretRef string
 type EnvironmentID string
 
 const (
-	DriverClaude ProviderDriverKind = "claude"
-	DriverCodex  ProviderDriverKind = "codex"
-	DriverACP    ProviderDriverKind = "acp"
-	DriverMock   ProviderDriverKind = "mock"
+	DriverClaude      ProviderDriverKind = "claude"
+	DriverCodex       ProviderDriverKind = "codex"
+	DriverACP         ProviderDriverKind = "acp"
+	DriverFx          ProviderDriverKind = "fx"
+	DriverAntigravity ProviderDriverKind = "antigravity"
+	DriverMock        ProviderDriverKind = "mock"
 )
+
+func (k ProviderDriverKind) SpeaksACP() bool {
+	return k == DriverACP || k == DriverFx || k == DriverAntigravity
+}
 
 func newPrefixedID(prefix string) string {
 	return prefix + "_" + uuid.NewString()

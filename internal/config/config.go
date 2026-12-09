@@ -48,6 +48,7 @@ type ProviderInstanceConfig struct {
 	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
 	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
+	AuthMethod   string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -108,7 +109,7 @@ type Config struct {
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
 	switch d {
-	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverMock:
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverMock:
 		return true
 	default:
 		return false
@@ -277,8 +278,8 @@ func LoadFromDir(homeDir string) (Config, error) {
 			if !ValidDriver(merged.Driver) {
 				return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, merged.Driver)
 			}
-			if merged.Driver == domain.DriverACP && strings.TrimSpace(merged.Command) == "" {
-				return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
+			if merged.Driver.SpeaksACP() && strings.TrimSpace(merged.Command) == "" {
+				return Config{}, fmt.Errorf("%s provider %q requires a non-empty command", merged.Driver, id)
 			}
 			cfg.Providers[id] = merged
 			continue
@@ -289,8 +290,8 @@ func LoadFromDir(homeDir string) (Config, error) {
 		if !ValidDriver(inst.Driver) {
 			return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
 		}
-		if inst.Driver == domain.DriverACP && strings.TrimSpace(inst.Command) == "" {
-			return Config{}, fmt.Errorf("acp provider %q requires a non-empty command", id)
+		if inst.Driver.SpeaksACP() && strings.TrimSpace(inst.Command) == "" {
+			return Config{}, fmt.Errorf("%s provider %q requires a non-empty command", inst.Driver, id)
 		}
 		inst.DisplayName = cmp.Or(inst.DisplayName, string(id))
 		cfg.Providers[id] = inst
@@ -352,6 +353,7 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		DefaultModel: cmp.Or(override.DefaultModel, base.DefaultModel),
 		Models:       base.Models,
 		Workdir:      cmp.Or(override.Workdir, base.Workdir),
+		AuthMethod:   cmp.Or(override.AuthMethod, base.AuthMethod),
 	}
 	if len(override.Args) > 0 {
 		merged.Args = override.Args
@@ -400,8 +402,8 @@ func Validate(cfg Config) error {
 		if !ValidDriver(inst.Driver) {
 			return fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
 		}
-		if inst.Driver == domain.DriverACP && strings.TrimSpace(inst.Command) == "" {
-			return fmt.Errorf("acp provider %q requires a non-empty command", id)
+		if inst.Driver.SpeaksACP() && strings.TrimSpace(inst.Command) == "" {
+			return fmt.Errorf("%s provider %q requires a non-empty command", inst.Driver, id)
 		}
 	}
 	if cfg.Defaults.Provider != "" && len(cfg.Providers) > 0 {

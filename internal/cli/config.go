@@ -155,7 +155,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days,
   settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
-  providers.<id>.enabled, providers.<id>.workdir`,
+  providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			homeDir, err := st.effectiveHomeDir()
@@ -323,8 +323,10 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 				return nil
 			case "workdir":
 				p.Workdir = value
+			case "auth_method":
+				p.AuthMethod = value
 			default:
-				return fmt.Errorf("unsupported provider config field %q (expected default_model, command, display_name, enabled, or workdir)", field)
+				return fmt.Errorf("unsupported provider config field %q (expected default_model, command, display_name, enabled, workdir, or auth_method)", field)
 			}
 			cfg.Providers[id] = p
 			return nil

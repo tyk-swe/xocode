@@ -1005,6 +1005,114 @@ func TestAdapterRejectedModelChangeStopsTheTurn(t *testing.T) {
 	})
 }
 
+func newFakeAgentAdapter(scenario string, driver domain.ProviderDriverKind, authMethod string) *Adapter {
+	return NewAdapter(Config{
+		InstanceID: "acp-test",
+		Command:    os.Args[0],
+		Args:       []string{"-test.run=^TestHelperProcess$"},
+		Env:        map[string]string{"GO_WANT_ACP_HELPER": "1", "ACP_HELPER_SCENARIO": scenario},
+		Driver:     driver,
+		AuthMethod: authMethod,
+	})
+}
+
+func TestAdapterSignsInWithTheConfiguredAuthMethod(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := func(authMethod string) (provider.SessionHandle, error) {
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+		sess, err := newFakeAgentAdapter("auth_required", domain.DriverACP, authMethod).OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = sess.Close(context.Background()) })
+		_, err = sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy})
+		return sess, err
+	}
+
+	if _, err := start("agent-login"); err != nil {
+		t.Fatalf("a session with the agent's sign-in method should start, got %v", err)
+	}
+	if _, err := start(""); !errors.Is(err, provider.ErrRequiresSignIn) {
+		t.Fatalf("without a sign-in method the agent should ask for one, got %v", err)
+	}
+	if _, err := start("browser"); err == nil || !strings.Contains(err.Error(), "agent-login, api-key") {
+		t.Fatalf("an unknown sign-in method should name the ones the agent offers, got %v", err)
+	}
+	cat, err := newFakeAgentAdapter("auth_required", domain.DriverACP, "agent-login").DiscoverModels(ctx)
+	if err != nil || cat.Source != "live" {
+		t.Fatalf("model discovery should sign in too, got source %q err %v", cat.Source, err)
+	}
+}
+
+func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	selection := domain.ModelSelection{InstanceID: "acp-test", Model: "acp-model-a", Options: map[string]any{"mode": "full-access"}}
+	run := func(adapter *Adapter, mode domain.RuntimeMode) (string, error) {
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{RuntimeMode: mode, Cwd: t.TempDir()}
+		sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy, ModelSelection: selection})
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, ModelSelection: selection})
+		if err != nil {
+			return "", err
+		}
+		in := startInput(threadID, pt, "which mode")
+		in.ModelSelection = selection
+		if err := sess.StartTurn(ctx, in); err != nil {
+			return "", err
+		}
+		var reply strings.Builder
+		for _, ev := range collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+			return ev.Type == provider.EventTurnTerminal
+		}) {
+			if ev.Type == provider.EventTextDelta {
+				reply.WriteString(ev.Delta)
+			}
+		}
+		return reply.String(), nil
+	}
+
+	fx := newFakeAgentAdapter("agent_modes", domain.DriverFx, "")
+	if got, want := fx.Capabilities().RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
+		t.Fatalf("fx runtime modes = %v, want %v", got, want)
+	}
+	for _, tc := range []struct {
+		mode domain.RuntimeMode
+		want string
+	}{
+		{domain.RuntimeModeApprovalRequired, "mode=ask"},
+		{domain.RuntimeModeAuto, "mode=auto"},
+		{domain.RuntimeModeFullAccess, "mode=full-access"},
+	} {
+		got, err := run(fx, tc.mode)
+		if err != nil || got != tc.want {
+			t.Fatalf("an fx thread in %s ran the agent with %q (err %v), want %q", tc.mode, got, err, tc.want)
+		}
+	}
+	cat, err := fx.DiscoverModels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range cat.Models {
+		if slices.ContainsFunc(model.Options, func(o provider.ModelOptionDescriptor) bool { return o.ID == "mode" }) {
+			t.Fatalf("fx's mode should follow the runtime mode, not be a model option: %+v", model.Options)
+		}
+	}
+
+	var refused *provider.AdapterError
+	if _, err := run(newFakeAgentAdapter("agent_modes", domain.DriverAntigravity, ""), domain.RuntimeModeApprovalRequired); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+		t.Fatalf("an agent that rejects the runtime mode should refuse the prompt, got %v", err)
+	}
+}
+
 func TestAdapterSendsImagesInlineAndOtherAttachmentsByPath(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

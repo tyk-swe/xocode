@@ -15,6 +15,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+var registryDrivers = map[string]domain.ProviderDriverKind{
+	"antigravity-acp": domain.DriverAntigravity,
+}
+
 type registryAgentEntry struct {
 	ID          string           `json:"id"`
 	Name        string           `json:"name"`
@@ -87,7 +91,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}
 			id := domain.ProviderInstanceID(agent.ID)
 			existing := cfg.Providers[id]
-			if existing.Driver != "" && existing.Driver != domain.DriverACP {
+			if existing.Driver != "" && !existing.Driver.SpeaksACP() {
 				return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
 			}
 			entry := registryProvider(existing, agent, launch)
@@ -108,7 +112,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 				"installsAs": launch.Kind,
 				"installDir": launch.Dir,
 				"provider":   entry,
-			}, "%s\nSaved ACP provider %q to %s\n", installed, id, path)
+			}, "%s\nSaved provider %q with the %s driver to %s\n", installed, id, entry.Driver, path)
 		},
 	}
 }
@@ -116,7 +120,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
 	return config.ProviderInstanceConfig{
-		Driver:       domain.DriverACP,
+		Driver:       cmp.Or(registryDrivers[agent.ID], domain.DriverACP),
 		DisplayName:  cmp.Or(existing.DisplayName, agent.Name),
 		Enabled:      cmp.Or(existing.Enabled, &enabled),
 		Command:      launch.Command,
@@ -125,6 +129,7 @@ func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.
 		DefaultModel: existing.DefaultModel,
 		Models:       existing.Models,
 		Workdir:      existing.Workdir,
+		AuthMethod:   existing.AuthMethod,
 	}
 }
 
