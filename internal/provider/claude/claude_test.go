@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -997,6 +998,20 @@ func TestHelperProcess(t *testing.T) {
 			},
 		})
 
+	case "one_shot":
+		tools := slices.Index(args, "--tools")
+		if tools < 0 || tools+1 >= len(args) || args[tools+1] != "" || !slices.Contains(args, "--no-session-persistence") || !slices.Contains(args, "--strict-mcp-config") {
+			writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": true, "result": fmt.Sprintf("not isolated: %v", args)})
+			return
+		}
+		prompt, _ := io.ReadAll(os.Stdin)
+		model := args[slices.Index(args, "--model")+1]
+		writeLine(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": fmt.Sprintf("%s via %s", prompt, model)})
+
+	case "one_shot_refused":
+		writeLine(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": []string{"usage limit reached"}})
+		os.Exit(1)
+
 	case "discover_error":
 		fmt.Fprintln(os.Stderr, "not authenticated")
 		os.Exit(1)
@@ -1103,6 +1118,18 @@ func makeTurnInput(threadID domain.ThreadID, pt domain.ProviderThread, text stri
 			Model:      model,
 		},
 		RuntimePolicy: policy,
+	}
+}
+
+func TestOneShotTextLeavesNoSessionBehind(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	reply, err := newFakeClaudeAdapter(t, "one_shot").GenerateText(ctx, provider.TextRequest{Prompt: "name this thread", Model: "haiku"})
+	if err != nil || reply != "name this thread via haiku" {
+		t.Fatalf("GenerateText = %q, %v", reply, err)
+	}
+	if _, err := newFakeClaudeAdapter(t, "one_shot_refused").GenerateText(ctx, provider.TextRequest{Prompt: "name this thread"}); err == nil || !strings.Contains(err.Error(), "usage limit reached") {
+		t.Fatalf("a refused request was not reported with its reason: %v", err)
 	}
 }
 

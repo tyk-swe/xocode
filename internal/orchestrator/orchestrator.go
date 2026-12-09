@@ -49,6 +49,7 @@ type CreateThreadInput struct {
 	ThreadID        domain.ThreadID
 	ProjectID       domain.ProjectID
 	Title           string
+	GenerateTitle   bool
 	ModelSelection  domain.ModelSelection
 	RuntimeMode     domain.RuntimeMode
 	InteractionMode domain.InteractionMode
@@ -660,6 +661,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return domain.CommandReceipt{CommandID: c.CommandID, CommandType: c.Type, Status: domain.ReceiptAccepted}, nil
 	case domain.ThreadMetadataUpdateCommand:
 		return e.updateThreadMetadata(ctx, c)
+	case domain.ThreadTitleRegenerateCommand:
+		return e.regenerateThreadTitle(ctx, c)
 	case domain.ThreadWorkspaceMoveCommand:
 		return e.moveThreadWorkspace(ctx, c)
 	case domain.ThreadPinSetCommand:
@@ -809,6 +812,7 @@ func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (dom
 		ID:                 threadID,
 		ProjectID:          project.ID,
 		Title:              cmp.Or(strings.TrimSpace(input.Title), "New Thread"),
+		GenerateTitle:      input.GenerateTitle,
 		ProviderInstanceID: modelSel.InstanceID,
 		ModelSelection:     modelSel,
 		RuntimeMode:        runtimeMode,
@@ -2227,6 +2231,7 @@ func (e *Engine) handleCheckpointCaptureComplete(ctx context.Context, cmd domain
 				if err := change.emit(domain.EventRunUpdated, *run, &run.ID, nil); err != nil {
 					return err
 				}
+				queueFirstTitle(change)
 				return e.promoteQueue(change)
 			}
 		}

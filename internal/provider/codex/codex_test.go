@@ -77,6 +77,7 @@ func TestHelperProcess(t *testing.T) {
 	threadSeq := 0
 	turnSeq := 0
 	threadSandbox := ""
+	threadEphemeral := false
 	loaded := make(map[string]bool)
 	nativeHistory := []string{"codex_turn_1", "codex_turn_2", "codex_turn_3"}
 	var offered []string
@@ -190,6 +191,7 @@ func TestHelperProcess(t *testing.T) {
 			var p ThreadStartParams
 			_ = json.Unmarshal(msg.Params, &p)
 			threadSandbox = p.Sandbox
+			threadEphemeral = p.Ephemeral != nil && *p.Ephemeral
 			if strings.EqualFold(p.Model, "default") {
 				sendError(id, -32602, "Default sentinel must never be sent as model")
 				continue
@@ -349,6 +351,25 @@ func TestHelperProcess(t *testing.T) {
 			nativeTurnID := fmt.Sprintf("codex_turn_%d", turnSeq)
 
 			switch mode {
+			case "one_shot", "one_shot_failed", "one_shot_interrupted":
+				sendResult(id, map[string]any{"turn": map[string]any{"id": nativeTurnID, "status": "inProgress"}})
+				text := fmt.Sprintf("%s via %s", p.Input[0].Text, p.Model)
+				if !threadEphemeral || threadSandbox != "read-only" {
+					text = fmt.Sprintf("not isolated: ephemeral=%v sandbox=%s", threadEphemeral, threadSandbox)
+				}
+				sendNotif("item/completed", map[string]any{
+					"threadId": p.ThreadID, "turnId": nativeTurnID,
+					"item": map[string]any{"id": "itm_msg1", "type": "agentMessage", "text": text},
+				})
+				turn := map[string]any{"id": nativeTurnID, "status": "completed"}
+				switch mode {
+				case "one_shot_failed":
+					turn = map[string]any{"id": nativeTurnID, "status": "failed", "error": map[string]any{"message": "usage limit reached"}}
+				case "one_shot_interrupted":
+					turn = map[string]any{"id": nativeTurnID, "status": "interrupted"}
+				}
+				sendNotif("turn/completed", map[string]any{"threadId": p.ThreadID, "turn": turn})
+
 			case "stream_tools_plan":
 				nowSec := time.Now().Unix()
 				sendResult(id, map[string]any{
@@ -1108,6 +1129,22 @@ func TestHelperProcess(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestOneShotTextRunsInAThrowawayReadOnlyThread(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	reply, err := newFakeCodexAdapter(t, "one_shot").GenerateText(ctx, provider.TextRequest{Prompt: "name this thread", Model: "synth-codex-1"})
+	if err != nil || reply != "name this thread via synth-codex-1" {
+		t.Fatalf("GenerateText = %q, %v", reply, err)
+	}
+	if _, err := newFakeCodexAdapter(t, "one_shot_failed").GenerateText(ctx, provider.TextRequest{Prompt: "name this thread"}); err == nil || !strings.Contains(err.Error(), "usage limit reached") {
+		t.Fatalf("a failed turn was not reported with its reason: %v", err)
+	}
+	if reply, err := newFakeCodexAdapter(t, "one_shot_interrupted").GenerateText(ctx, provider.TextRequest{Prompt: "name this thread"}); err == nil {
+		t.Fatalf("an interrupted turn passed off %q as its reply", reply)
 	}
 }
 

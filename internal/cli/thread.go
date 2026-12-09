@@ -197,6 +197,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 						CommandID:       commandID,
 						ProjectID:       project.ID,
 						Title:           title,
+						GenerateTitle:   strings.TrimSpace(titleFlag) == "",
 						ModelSelection:  modelSel,
 						RuntimeMode:     runtimeMode,
 						InteractionMode: interactionMode,

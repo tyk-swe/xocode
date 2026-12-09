@@ -21,6 +21,8 @@ const (
 	CmdThreadReadMark           CommandType = "thread.read.mark"
 	CmdThreadMarkUnread         CommandType = "thread.mark-unread"
 	CmdThreadTagsUpdate         CommandType = "thread.tags.update"
+	CmdThreadTitleRegenerate    CommandType = "thread.title.regenerate"
+	CmdThreadTitleGenerated     CommandType = "thread.title.generated"
 	CmdThreadToolOverridesSet   CommandType = "thread.tool-overrides.set"
 	CmdThreadBackgroundWaitSet  CommandType = "thread.background-wait.set"
 	CmdThreadWorktreeAttach     CommandType = "thread.worktree.attach"
@@ -162,6 +164,16 @@ type ThreadWorkspaceMoveCommand struct {
 	WorktreePath         string    `json:"worktreePath,omitempty"`
 	ExpectedProjectID    ProjectID `json:"expectedProjectId"`
 	ExpectedWorktreePath string    `json:"expectedWorktreePath,omitempty"`
+}
+
+type ThreadTitleRegenerateCommand struct {
+	BaseCommand
+}
+
+type ThreadTitleGeneratedCommand struct {
+	BaseCommand
+	Title    string `json:"title"`
+	Replaces string `json:"replaces"`
 }
 
 type ThreadPinSetCommand struct {

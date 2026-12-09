@@ -286,6 +286,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		CommandID:       cmdID,
 		ProjectID:       pid,
 		Title:           cmp.Or(strings.TrimSpace(input.Title), "New thread"),
+		GenerateTitle:   strings.TrimSpace(input.Title) == "",
 		ModelSelection:  model,
 		RuntimeMode:     rm,
 		InteractionMode: im,

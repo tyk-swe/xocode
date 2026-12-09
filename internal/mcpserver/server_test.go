@@ -1584,6 +1584,22 @@ func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
 	}
 }
 
+func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	h.Mock.SetTextGenerator(func(context.Context, provider.TextRequest) (string, error) {
+		return "Flaky Login Test", nil
+	})
+	_, tools := runningThread(t, h, "New thread")
+
+	updated := reply[struct {
+		Title string `json:"title"`
+	}](t, agent(t, overHTTP(tools)), "xo_thread_update", map[string]any{"regenerateTitle": true})
+	if updated.Title != "Flaky Login Test" {
+		t.Fatalf("xo_thread_update returned title %q, want the generated one", updated.Title)
+	}
+}
+
 func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {

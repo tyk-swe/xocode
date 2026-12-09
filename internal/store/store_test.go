@@ -852,6 +852,32 @@ func TestOutboxClaimNextOfTypesRespectsLaneFIFO(t *testing.T) {
 	}
 }
 
+func TestOutboxTitleGenerationRunsBesideTheThreadsOtherEffects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	thread := domain.NewThreadID()
+	title, retitle, start := domain.NewEffectID(), domain.NewEffectID(), domain.NewEffectID()
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{
+		{ID: title, CommandID: domain.NewCommandID(), ThreadID: thread, Request: domain.OutboxEffectRequest{Type: domain.EffectThreadTitleGenerate}, AvailableAt: &now},
+		{ID: retitle, CommandID: domain.NewCommandID(), ThreadID: domain.NewThreadID(), Request: domain.OutboxEffectRequest{Type: domain.EffectThreadTitleGenerate}, AvailableAt: &now},
+		{ID: start, CommandID: domain.NewCommandID(), ThreadID: thread, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnStart}, AvailableAt: &now},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	for _, want := range []domain.EffectID{title, start} {
+		claimed, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now)
+		if err != nil || !ok || claimed.ID != want {
+			t.Fatalf("expected to claim %s, got id=%s ok=%v err=%v", want, claimed.ID, ok, err)
+		}
+	}
+	if claimed, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
+		t.Fatalf("a second thread's title request took another worker: id=%s ok=%v err=%v", claimed.ID, ok, err)
+	}
+}
+
 func TestRelayTransitionRejectsEmptyFromAndWorkflowAnswerAskIsConditional(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -94,6 +94,7 @@ type Adapter struct {
 	permissionErr   error
 	appliedPolicies []provider.RuntimePolicy
 	toolServers     map[domain.ThreadID]provider.ToolServer
+	generateText    func(context.Context, provider.TextRequest) (string, error)
 }
 
 func (a *Adapter) ToolServer(threadID domain.ThreadID) (provider.ToolServer, bool) {
@@ -315,6 +316,22 @@ func (a *Adapter) nextScript() TurnScript {
 }
 
 var _ provider.ProviderAdapter = (*Adapter)(nil)
+
+func (a *Adapter) SetTextGenerator(generate func(context.Context, provider.TextRequest) (string, error)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.generateText = generate
+}
+
+func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (string, error) {
+	a.mu.Lock()
+	generate := a.generateText
+	a.mu.Unlock()
+	if generate == nil {
+		return "Mock thread title", nil
+	}
+	return generate(ctx, req)
+}
 
 func defaultMockOptions() []provider.ModelOptionDescriptor {
 	return []provider.ModelOptionDescriptor{

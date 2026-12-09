@@ -33,6 +33,36 @@ func (e *Engine) WaitThreadSettled(ctx context.Context, threadID domain.ThreadID
 	return e.waitWhileWorking(ctx, &threadID)
 }
 
+func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.CommandID) error {
+	ticker := time.NewTicker(idlePollInterval)
+	defer ticker.Stop()
+	for {
+		effects, err := e.store.Outbox().ListByCommandID(ctx, cmdID)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(effects, effectUnsettled) {
+			if i := slices.IndexFunc(effects, effectFailed); i >= 0 {
+				return errors.New(effects[i].LastError)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func effectUnsettled(effect domain.OutboxEffect) bool {
+	return effect.Status == domain.OutboxStatusPending || effect.Status == domain.OutboxStatusRunning
+}
+
+func effectFailed(effect domain.OutboxEffect) bool {
+	return effect.Status == domain.OutboxStatusFailed
+}
+
 func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
 	work, err := e.pendingWork(ctx, nil)
 	if err != nil {

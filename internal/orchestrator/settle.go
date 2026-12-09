@@ -283,6 +283,9 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 	if err := settleRun(change, runID, outcome); err != nil {
 		return err
 	}
+	if outcome.status == domain.RunStatusCompleted {
+		queueFirstTitle(change)
+	}
 	if holds {
 		if err := holdQueue(change); err != nil {
 			return err

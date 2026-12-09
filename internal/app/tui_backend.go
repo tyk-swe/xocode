@@ -122,6 +122,7 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 			CommandID:       commandID,
 			ProjectID:       input.ProjectID,
 			Title:           input.Title,
+			GenerateTitle:   input.GenerateTitle,
 			ModelSelection:  modelSel,
 			RuntimeMode:     runtimeMode,
 			InteractionMode: interactionMode,
@@ -148,6 +149,17 @@ func (b *TUIBackend) Dispatch(ctx context.Context, cmd domain.Command) (domain.T
 		return domain.ThreadProjection{}, nil
 	}
 	return b.app.loadThreadProjection(ctx, cmd.GetThreadID())
+}
+
+func (b *TUIBackend) RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	cmd := domain.ThreadTitleRegenerateCommand{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadTitleRegenerate)}
+	if _, err := b.app.Submit(ctx, cmd); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if err := b.app.engine.WaitForCommandEffects(ctx, cmd.CommandID); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return b.app.loadThreadProjection(ctx, threadID)
 }
 
 func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) (domain.ThreadProjection, error) {

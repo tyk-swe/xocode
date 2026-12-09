@@ -274,7 +274,8 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 		domain.EffectProviderTurnSteer,
 		domain.EffectProviderTurnInterrupt,
 		domain.EffectRuntimeRequestRespond,
-		domain.EffectProviderThreadRollback:
+		domain.EffectProviderThreadRollback,
+		domain.EffectThreadTitleGenerate:
 		return false
 	default:
 		return true
@@ -364,6 +365,8 @@ func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffec
 		return w.handleProjectSettleScripts(ctx, eff)
 	case domain.EffectWorkspacePrepare:
 		return w.handleWorkspacePrepare(ctx, eff)
+	case domain.EffectThreadTitleGenerate:
+		return w.handleThreadTitleGenerate(ctx, eff)
 	default:
 		return fmt.Errorf("effect worker: unsupported effect type %q", eff.Request.Type)
 	}
