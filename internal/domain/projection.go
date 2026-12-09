@@ -112,6 +112,8 @@ type ThreadShell struct {
 	RunningTaskCount          int                           `json:"runningTaskCount,omitempty"`
 	RunningNativeCount        int                           `json:"runningNativeCount,omitempty"`
 	ActiveBackgroundWaitCount int                           `json:"activeBackgroundWaitCount,omitempty"`
+	PromptCacheExpiresAt      *time.Time                    `json:"promptCacheExpiresAt,omitempty"`
+	ActivityAt                time.Time                     `json:"activityAt"`
 	CreatedAt                 time.Time                     `json:"createdAt"`
 	UpdatedAt                 time.Time                     `json:"updatedAt"`
 	ArchivedAt                *time.Time                    `json:"archivedAt,omitempty"`
@@ -173,6 +175,68 @@ func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {
 		return TurnItem{}, false
 	}
 	return p.TurnItems[i], true
+}
+
+const CompactCommand = "/compact"
+
+func (m ConversationMessage) IsCompactCommand() bool {
+	return m.Role == MessageRoleUser && len(m.Attachments) == 0 && strings.EqualFold(strings.TrimSpace(m.Text), CompactCommand)
+}
+
+func (p ThreadProjection) runPrompt(run Run) (ConversationMessage, bool) {
+	i := slices.IndexFunc(p.Messages, func(m ConversationMessage) bool { return m.ID == run.UserMessageID })
+	if i < 0 {
+		return ConversationMessage{}, false
+	}
+	return p.Messages[i], true
+}
+
+func (p ThreadProjection) CompactsContext(run Run) bool {
+	prompt, ok := p.runPrompt(run)
+	return ok && prompt.IsCompactCommand()
+}
+
+func (p ThreadProjection) UserActivityAt() time.Time {
+	times := []time.Time{p.Thread.CreatedAt, p.Thread.UpdatedAt}
+	for _, message := range p.Messages {
+		if message.Role == MessageRoleUser && message.CreationSource != CreationSourceSystem {
+			times = append(times, message.CreatedAt, message.UpdatedAt)
+		}
+	}
+	return slices.MaxFunc(times, time.Time.Compare)
+}
+
+func (p ThreadProjection) ActivityAt() time.Time {
+	times := []time.Time{p.UserActivityAt()}
+	if p.Thread.SnoozedUntil != nil {
+		times = append(times, *p.Thread.SnoozedUntil)
+	}
+	systemCompactions := make(map[MessageID]bool)
+	for _, message := range p.Messages {
+		if message.CreationSource == CreationSourceSystem && message.IsCompactCommand() {
+			systemCompactions[message.ID] = true
+		}
+	}
+	for _, run := range p.Runs {
+		if systemCompactions[run.UserMessageID] {
+			continue
+		}
+		times = append(times, run.RequestedAt)
+		if run.CompletedAt != nil {
+			times = append(times, *run.CompletedAt)
+		}
+	}
+	return slices.MaxFunc(times, time.Time.Compare)
+}
+
+func (p ThreadProjection) ActiveContextUsage() TokenUsage {
+	i := slices.IndexFunc(p.ProviderThreads, func(pt ProviderThread) bool {
+		return p.Thread.ActiveProviderThreadID != nil && pt.ID == *p.Thread.ActiveProviderThreadID && pt.ContextUsage != nil
+	})
+	if i < 0 {
+		return TokenUsage{}
+	}
+	return *p.ProviderThreads[i].ContextUsage
 }
 
 func (p ThreadProjection) LatestStartedRun() (Run, bool) {
@@ -321,6 +385,8 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		RunningTaskCount:          runningTasks,
 		RunningNativeCount:        runningNative,
 		ActiveBackgroundWaitCount: activeWaits,
+		PromptCacheExpiresAt:      p.ActiveContextUsage().PromptCacheExpiresAt,
+		ActivityAt:                p.ActivityAt(),
 		CreatedAt:                 p.Thread.CreatedAt,
 		UpdatedAt:                 p.UpdatedAt,
 		ArchivedAt:                p.Thread.ArchivedAt,

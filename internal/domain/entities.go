@@ -483,14 +483,15 @@ const (
 )
 
 type TokenUsage struct {
-	UsedTokens            int       `json:"usedTokens"`
-	MaxTokens             *int      `json:"maxTokens,omitempty"`
-	InputTokens           int       `json:"inputTokens,omitempty"`
-	CachedInputTokens     int       `json:"cachedInputTokens,omitempty"`
-	OutputTokens          int       `json:"outputTokens,omitempty"`
-	ReasoningOutputTokens int       `json:"reasoningOutputTokens,omitempty"`
-	TotalCostUSD          *float64  `json:"totalCostUsd,omitempty"`
-	UpdatedAt             time.Time `json:"updatedAt"`
+	UsedTokens            int        `json:"usedTokens"`
+	MaxTokens             *int       `json:"maxTokens,omitempty"`
+	InputTokens           int        `json:"inputTokens,omitempty"`
+	CachedInputTokens     int        `json:"cachedInputTokens,omitempty"`
+	OutputTokens          int        `json:"outputTokens,omitempty"`
+	ReasoningOutputTokens int        `json:"reasoningOutputTokens,omitempty"`
+	TotalCostUSD          *float64   `json:"totalCostUsd,omitempty"`
+	PromptCacheExpiresAt  *time.Time `json:"promptCacheExpiresAt,omitempty"`
+	UpdatedAt             time.Time  `json:"updatedAt"`
 }
 
 type ProviderThreadForkOrigin struct {

@@ -128,6 +128,7 @@ type ContextCapabilities struct {
 	SupportsDeltaHandoff        bool `json:"supportsDeltaHandoff"`
 	SupportsFullThreadHandoff   bool `json:"supportsFullThreadHandoff"`
 	MaxRecommendedHandoffChars  *int `json:"maxRecommendedHandoffChars,omitempty"`
+	CanCompactContext           bool `json:"canCompactContext,omitempty"`
 }
 
 type CheckpointCapabilities struct {

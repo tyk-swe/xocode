@@ -84,7 +84,7 @@ func (s *settlementSweeper) sweepOnce(ctx context.Context) {
 			return
 		}
 		prs := prsByThread[shell.ID]
-		if shell.Settled || shell.PinnedAt != nil || shell.AutoSettleDisabled || (len(prs) == 0 && shell.UpdatedAt.After(inactiveBefore)) {
+		if shell.Settled || shell.PinnedAt != nil || shell.AutoSettleDisabled || (len(prs) == 0 && shell.ActivityAt.After(inactiveBefore)) {
 			continue
 		}
 		proj, found, err := s.store.Projections().Get(ctx, shell.ID)

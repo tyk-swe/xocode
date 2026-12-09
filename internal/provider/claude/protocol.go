@@ -113,6 +113,7 @@ type Frame struct {
 
 	SystemInit      *SystemInitMessage      `json:"-"`
 	SystemStatus    *SystemStatusMessage    `json:"-"`
+	CompactBoundary bool                    `json:"-"`
 	StreamEvent     *StreamEventMessage     `json:"-"`
 	Assistant       *AssistantMessage       `json:"-"`
 	User            *UserMessage            `json:"-"`
@@ -225,10 +226,16 @@ type ContentBlock struct {
 }
 
 type Usage struct {
-	InputTokens              *int64 `json:"input_tokens,omitempty"`
-	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens,omitempty"`
-	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens,omitempty"`
-	OutputTokens             *int64 `json:"output_tokens,omitempty"`
+	InputTokens              *int64         `json:"input_tokens,omitempty"`
+	CacheCreationInputTokens *int64         `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     *int64         `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            *CacheCreation `json:"cache_creation,omitempty"`
+	OutputTokens             *int64         `json:"output_tokens,omitempty"`
+}
+
+type CacheCreation struct {
+	Ephemeral5mInputTokens *int64 `json:"ephemeral_5m_input_tokens,omitempty"`
+	Ephemeral1hInputTokens *int64 `json:"ephemeral_1h_input_tokens,omitempty"`
 }
 
 func positiveInt64(p *int64) int64 {
@@ -245,6 +252,19 @@ func (u Usage) TotalInputTokens() int64 {
 func (u Usage) CachedInputTokens() int64 { return positiveInt64(u.CacheReadInputTokens) }
 func (u Usage) OutputTokenCount() int64  { return positiveInt64(u.OutputTokens) }
 
+func (u Usage) PromptCacheTTL() time.Duration {
+	switch {
+	case u.CacheCreation == nil:
+		return 0
+	case positiveInt64(u.CacheCreation.Ephemeral5mInputTokens) > 0:
+		return 5 * time.Minute
+	case positiveInt64(u.CacheCreation.Ephemeral1hInputTokens) > 0:
+		return time.Hour
+	default:
+		return 0
+	}
+}
+
 func overrideInt64Ptr(dst **int64, src *int64) {
 	if src != nil {
 		v := *src
@@ -258,6 +278,9 @@ func MergeStreamUsage(current, delta Usage) Usage {
 	overrideInt64Ptr(&out.CacheCreationInputTokens, delta.CacheCreationInputTokens)
 	overrideInt64Ptr(&out.CacheReadInputTokens, delta.CacheReadInputTokens)
 	overrideInt64Ptr(&out.OutputTokens, delta.OutputTokens)
+	if delta.CacheCreation != nil {
+		out.CacheCreation = delta.CacheCreation
+	}
 	return out
 }
 
@@ -536,6 +559,8 @@ func ParseFrame(line []byte) (*Frame, error) {
 			err = decodeFrameInto(line, &frame.SystemInit, "system init")
 		case "status":
 			err = decodeFrameInto(line, &frame.SystemStatus, "system status")
+		case "compact_boundary":
+			frame.CompactBoundary = true
 		case "task_started", "task_progress", "task_updated", "task_notification":
 			err = decodeFrameInto(line, &frame.Task, "system "+frame.Subtype)
 		case "background_tasks_changed":
