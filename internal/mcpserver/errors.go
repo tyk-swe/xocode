@@ -7,6 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
@@ -48,6 +49,13 @@ func fail(code FailureCode, msg string) error {
 
 func failf(code FailureCode, format string, args ...any) error {
 	return Failure{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+func forgeFailure(err error) error {
+	if errors.Is(err, forge.ErrUnsupported) {
+		return fail(ErrCodeCapabilityDenied, err.Error())
+	}
+	return fail(ErrCodeOrchestrationError, err.Error())
 }
 
 func mapOrchestratorError(err error) error {

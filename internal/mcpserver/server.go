@@ -293,9 +293,19 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		return provider.ToolServer{}, false
 	}
 
+	var projPtr *domain.Project
+	if backend.Engine != nil && req.ProjectID != "" {
+		if p, ok, err := backend.Engine.Store().Projects().Get(context.Background(), req.ProjectID, false); err == nil && ok {
+			projPtr = &p
+		}
+	}
 	forgeAvailable := false
 	if backend.Forge != nil {
-		forgeAvailable = backend.Forge.Available(context.Background(), "")
+		root := ""
+		if projPtr != nil {
+			root = projPtr.WorkspaceRoot
+		}
+		forgeAvailable = backend.Forge.Available(context.Background(), root)
 	}
 
 	var resolved secrets.ResolvedAgentTools
@@ -303,12 +313,6 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	if backend.Config != nil {
 		cfg := backend.Config()
 		customInstructions = cfg.CustomInstructions
-		var projPtr *domain.Project
-		if backend.Engine != nil && req.ProjectID != "" {
-			if p, ok, err := backend.Engine.Store().Projects().Get(context.Background(), req.ProjectID, false); err == nil && ok {
-				projPtr = &p
-			}
-		}
 		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
 	}
 
