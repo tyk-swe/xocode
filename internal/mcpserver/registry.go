@@ -70,6 +70,10 @@ type toolkitBuilder struct {
 	tools    []registeredTool
 }
 
+func addTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
+	addTypedTool(b, &mcp.Tool{Name: name, Description: description, Annotations: annotations}, enabled, fn)
+}
+
 func addTypedTool[In, Out any](
 	b *toolkitBuilder,
 	tool *mcp.Tool,
@@ -254,6 +258,14 @@ func (b *toolkitBuilder) projection(ctx context.Context, threadID domain.ThreadI
 	return proj, nil
 }
 
+func (b *toolkitBuilder) targetProjection(ctx context.Context, requested string) (domain.ThreadProjection, error) {
+	id, err := b.targetThreadID(requested)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return b.projection(ctx, id)
+}
+
 func (b *toolkitBuilder) targetThreadID(requested string) (domain.ThreadID, error) {
 	if b.scope.IsSubagent {
 		return b.ownThreadID(requested, "delegated child tasks")
@@ -293,6 +305,13 @@ func (b *toolkitBuilder) threadCwd(ctx context.Context, threadID domain.ThreadID
 		return "", failf(ErrCodeOrchestrationError, "project %s not found", proj.Thread.ProjectID)
 	}
 	return project.WorkspaceRoot, nil
+}
+
+func optionalString[S ~string](value S) *S {
+	if value == "" {
+		return nil
+	}
+	return &value
 }
 
 func formatThreadLink(id domain.ThreadID) string {

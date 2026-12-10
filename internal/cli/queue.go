@@ -56,11 +56,7 @@ func newQueueListCmd(st *rootState) *cobra.Command {
 		Short: "List queued messages in the order they will run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				proj, err := resolveThreadProjection(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withReader, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
 				return writeList(st, cmd, queuedEntries(proj), "No queued messages.", "RUN\tSTATE\tMESSAGE",
 					func(w io.Writer, entry queuedEntry) {
 						state := "waiting"
@@ -177,11 +173,7 @@ func (s *rootState) editQueue(
 	rawThreadID string,
 	build func(domain.ThreadProjection) (string, domain.Command, error),
 ) error {
-	return s.withController(cmd, func(ctx context.Context, a *app.App) error {
-		proj, err := resolveThreadProjection(ctx, a, rawThreadID)
-		if err != nil {
-			return err
-		}
+	return withResolved(cmd, s.withController, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
 		done, command, err := build(proj)
 		if err != nil {
 			return err
@@ -199,11 +191,7 @@ func (s *rootState) runQueued(
 	rawThreadID string,
 	build func(domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error),
 ) error {
-	return s.withController(cmd, func(ctx context.Context, a *app.App) error {
-		before, err := resolveThreadProjection(ctx, a, rawThreadID)
-		if err != nil {
-			return err
-		}
+	return withResolved(cmd, s.withController, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *app.App, before domain.ThreadProjection) error {
 		threadID := before.Thread.ID
 		started, command, selected, err := build(before)
 		if err != nil {

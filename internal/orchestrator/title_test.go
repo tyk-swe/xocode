@@ -11,6 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 type titleProvider struct {
@@ -64,12 +65,10 @@ func (env *orchestratorTestEnv) projection(ctx context.Context, threadID domain.
 
 func (env *orchestratorTestEnv) rename(ctx context.Context, threadID domain.ThreadID, title string) {
 	env.t.Helper()
-	if _, err := env.engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
+	env.dispatch(ctx, domain.ThreadMetadataUpdateCommand{
 		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadMetadataUpdate),
 		Title:       &title,
-	}); err != nil {
-		env.t.Fatalf("rename: %v", err)
-	}
+	})
 }
 
 func receive(t *testing.T, ctx context.Context, prompts <-chan string) string {
@@ -101,9 +100,7 @@ func TestTheFirstTurnNamesAThreadWithoutCountingAsActivity(t *testing.T) {
 	named, err := env.engine.WaitForCondition(ctx, thread, func(p domain.ThreadProjection) bool {
 		return p.Thread.Title == "Login Redirect Fix"
 	})
-	if err != nil {
-		t.Fatalf("wait for the generated title: %v", err)
-	}
+	check.NoError(t, err, "wait for the generated title")
 	if !named.UpdatedAt.Equal(before.UpdatedAt) || !named.Thread.UpdatedAt.Equal(before.Thread.UpdatedAt) {
 		t.Fatalf("a generated title counted as activity: updated %s -> %s, thread %s -> %s",
 			before.UpdatedAt, named.UpdatedAt, before.Thread.UpdatedAt, named.Thread.UpdatedAt)
@@ -113,9 +110,7 @@ func TestTheFirstTurnNamesAThreadWithoutCountingAsActivity(t *testing.T) {
 	if _, err := env.engine.WaitForRun(ctx, thread, run); err != nil {
 		t.Fatalf("second turn: %v", err)
 	}
-	if err := env.engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, env.engine.WaitIdle(ctx), "WaitIdle")
 	if calls := titles.calls.Load(); calls != 1 {
 		t.Fatalf("expected one title request after the first turn only, got %d", calls)
 	}
@@ -139,9 +134,7 @@ func TestATitleTheUserChoseIsNeverReplaced(t *testing.T) {
 	receive(t, ctx, titles.prompts)
 	env.rename(ctx, renamedLate, "Mine while you were thinking")
 	close(titles.release)
-	if err := env.engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, env.engine.WaitIdle(ctx), "WaitIdle")
 
 	for thread, want := range map[domain.ThreadID]string{renamedEarly: "Mine from the start", renamedLate: "Mine while you were thinking"} {
 		if got := env.projection(ctx, thread).Thread.Title; got != want {
@@ -174,9 +167,7 @@ func TestRegeneratingATitleReportsTheOutcome(t *testing.T) {
 	env.mockAdapter.SetTextGenerator(func(context.Context, provider.TextRequest) (string, error) {
 		return "\"Billing Table Migration.\"\n", nil
 	})
-	if err := regenerate(thread); err != nil {
-		t.Fatalf("regenerate: %v", err)
-	}
+	check.NoError(t, regenerate(thread), "regenerate")
 	if got := env.projection(ctx, thread).Thread.Title; got != "Billing Table Migration" {
 		t.Fatalf("title after regenerating = %q", got)
 	}
@@ -189,17 +180,13 @@ func TestRegeneratingATitleReportsTheOutcome(t *testing.T) {
 	}
 
 	plain := mock.New(mock.WithInstanceID("plain"))
-	if err := env.engine.Registry().Register(struct{ provider.ProviderAdapter }{plain}); err != nil {
-		t.Fatalf("register: %v", err)
-	}
+	check.NoError(t, env.engine.Registry().Register(struct{ provider.ProviderAdapter }{plain}), "register")
 	other, err := env.engine.CreateThread(ctx, CreateThreadInput{
 		ProjectID:      env.project.ID,
 		Title:          "No titles here",
 		ModelSelection: domain.ModelSelection{InstanceID: "plain", Model: "mock-v1"},
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	if err := regenerate(other.Thread.ID); !errors.Is(err, ErrCapabilityUnsupported) {
 		t.Fatalf("a provider that cannot generate text was asked for a title: %v", err)
 	}

@@ -226,11 +226,7 @@ func (w *Watcher) apply(ctx context.Context, l store.ThreadPullRequestLink, cur 
 		cur.Mergeability, cur.CommentCount, cur.ReviewCount, cur.ReviewDecision,
 	)
 	_, _ = w.engine.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  l.ThreadID,
-			Type:      domain.CmdMessageDispatch,
-		},
+		BaseCommand:    domain.NewBaseCommand(l.ThreadID, domain.CmdMessageDispatch),
 		MessageID:      domain.NewMessageID(),
 		Text:           notice,
 		DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},

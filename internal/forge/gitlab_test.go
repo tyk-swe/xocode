@@ -21,25 +21,33 @@ const fakeHeadSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 type pages [][]map[string]any
 
-type fakeGitLab struct {
-	*httptest.Server
+type requestLog struct {
 	mu    sync.Mutex
 	calls []string
+}
+
+func (l *requestLog) append(entry string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, entry)
+	return entry
+}
+
+func (l *requestLog) recorded() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
+type fakeGitLab struct {
+	*httptest.Server
+	requestLog
 }
 
 func (f *fakeGitLab) record(r *http.Request) string {
 	body, _ := io.ReadAll(r.Body)
 	entry := r.Method + " " + r.URL.EscapedPath() + " " + strings.TrimSpace(string(body))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, entry)
-	return entry
-}
-
-func (f *fakeGitLab) recorded() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls)
+	return f.append(entry)
 }
 
 func newFakeGitLab(t *testing.T) *fakeGitLab {

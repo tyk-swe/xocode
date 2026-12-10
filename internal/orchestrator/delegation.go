@@ -72,12 +72,9 @@ func (e *Engine) SpawnSubagent(ctx context.Context, cmd domain.DelegatedTaskRequ
 	if found {
 		return e.spawnedTask(ctx, existing, parentID, ids.node)
 	}
-	parent, ok, err := e.store.Projections().Get(ctx, parentID)
+	parent, err := e.requireThread(ctx, parentID)
 	if err != nil {
 		return SpawnSubagentResult{}, err
-	}
-	if !ok {
-		return SpawnSubagentResult{}, ErrThreadNotFound
 	}
 	run, err := e.delegatingRun(&parent, cmd)
 	if err != nil {
@@ -370,10 +367,7 @@ func (e *Engine) commitDelegation(
 
 func (e *Engine) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
 		known := slices.ContainsFunc(change.proj.Subagents, func(sub domain.Subagent) bool {
 			return sub.ID == cmd.SubagentID && sub.Origin == domain.SubagentOriginAppOwned
 		})

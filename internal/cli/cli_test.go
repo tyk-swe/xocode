@@ -35,20 +35,24 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
+func newCLIRepo(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	initCLITestRepo(t, dir)
+	return dir
+}
+
 func initCLITestRepo(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir repo: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(dir, 0o755), "mkdir repo")
 	execGit(t, dir, "init")
 	execGit(t, dir, "config", "user.name", "CLI Test")
 	execGit(t, dir, "config", "user.email", "cli@test.local")
-	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("version 0\n"), 0o644); err != nil {
-		t.Fatalf("write app.txt: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(dir, "app.txt"), []byte("version 0\n"), 0o644), "write app.txt")
 	execGit(t, dir, "add", ".")
 	execGit(t, dir, "commit", "-m", "initial")
 }
@@ -143,20 +147,15 @@ func printedCommand(t *testing.T, ctx context.Context, output *lockedBuffer, don
 
 func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "ordered-repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "ordered-repo")
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
-	if err != nil {
-		t.Fatalf("app.Open: %v", err)
-	}
+	check.NoError(t, err, "app.Open")
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	for _, title := range []string{"first", "second"} {
 		if _, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
@@ -184,9 +183,7 @@ func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
 	if len(before) != 2 {
 		t.Fatalf("expected two listed threads, got %v", before)
 	}
-	if err := a.MoveThread(ctx, before[0], domain.ThreadMoveDown); err != nil {
-		t.Fatalf("MoveThread: %v", err)
-	}
+	check.NoError(t, a.MoveThread(ctx, before[0], domain.ThreadMoveDown), "MoveThread")
 	if after := listed(); !slices.Equal(after, []domain.ThreadID{before[1], before[0]}) {
 		t.Fatalf("thread list order got %v want %v", after, []domain.ThreadID{before[1], before[0]})
 	}
@@ -196,8 +193,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", homeDir)
 
-	repoDir := filepath.Join(t.TempDir(), "myrepo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "myrepo")
 
 	mock1 := mock.New(mock.WithInstanceID("mock"))
 	mock2 := mock.New(mock.WithInstanceID("mock2"), mock.WithDriver(domain.DriverACP))
@@ -252,9 +248,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected baseline + turn 1 checkpoints, got %d", len(startResp.Projection.Checkpoints))
 	}
 
-	if err := os.WriteFile(filepath.Join(repoDir, "app.txt"), []byte("version 2\nadded line\n"), 0o644); err != nil {
-		t.Fatalf("write app.txt: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(repoDir, "app.txt"), []byte("version 2\nadded line\n"), 0o644), "write app.txt")
 	mock1.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"Second turn done."},
 		DelayPerStep: 5 * time.Millisecond,
@@ -283,9 +277,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 
 	mustRunCLI(t, homeDir, adapters, "checkpoint", "rollback", tid, "1", "--force", "--json")
 	restoredBytes, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
-	if err != nil {
-		t.Fatalf("read restored app.txt: %v", err)
-	}
+	check.NoError(t, err, "read restored app.txt")
 	if string(restoredBytes) != "version 0\n" {
 		t.Fatalf("expected app.txt restored to 'version 0\\n', got %q", string(restoredBytes))
 	}
@@ -315,9 +307,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "thread", "delete", string(forkResp.ThreadID), "--force", "--json")
 
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
-	if err := os.MkdirAll(wfDir, 0o755); err != nil {
-		t.Fatalf("mkdir workflows dir: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows dir")
 	wfContent := `
 name: cli-demo
 version: 1
@@ -350,9 +340,7 @@ steps:
     type: shell
     cmd: "echo completed-{{.Steps.confirm.Choice}}"
 `
-	if err := os.WriteFile(filepath.Join(wfDir, "cli-demo.yaml"), []byte(wfContent), 0o644); err != nil {
-		t.Fatalf("write workflow yaml: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "cli-demo.yaml"), []byte(wfContent), 0o644), "write workflow yaml")
 
 	out = mustRunCLI(t, homeDir, adapters, "workflow", "defs", "--project", repoDir, "--json")
 	if !strings.Contains(out, `"name": "cli-demo"`) {
@@ -406,9 +394,7 @@ steps:
     type: shell
     cmd: "printf '%s|%s|%s' {{shellQuote .Steps.external.Value}} {{shellQuote .Steps.confirm.Choice}} {{shellQuote .Steps.confirm.Reason}}"
 `
-	if err := os.WriteFile(filepath.Join(wfDir, "cli-signal.yaml"), []byte(signalContent), 0o644); err != nil {
-		t.Fatalf("write signal workflow yaml: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "cli-signal.yaml"), []byte(signalContent), 0o644), "write signal workflow yaml")
 	out = mustRunCLI(t, homeDir, adapters, "workflow", "run", "cli-signal", "--project", repoDir, "--json")
 	var signalRunResp struct {
 		Run domain.WorkflowRun `json:"run"`
@@ -482,9 +468,7 @@ steps:
 		}),
 	)
 	root.SetArgs([]string{"--home", homeDir, repoDir})
-	if err := root.ExecuteContext(context.Background()); err != nil {
-		t.Fatalf("root TUI launch: %v", err)
-	}
+	check.NoError(t, root.ExecuteContext(context.Background()), "root TUI launch")
 	if !tuiCalled {
 		t.Fatalf("expected root command to invoke TUI runner")
 	}
@@ -494,8 +478,7 @@ func TestCLIHumanOutputWorkflowCancelAndProjectRemove(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", homeDir)
 
-	repoDir := filepath.Join(t.TempDir(), "repo2")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "repo2")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -514,9 +497,7 @@ func TestCLIHumanOutputWorkflowCancelAndProjectRemove(t *testing.T) {
 	}
 
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
-	if err := os.MkdirAll(wfDir, 0o755); err != nil {
-		t.Fatalf("mkdir workflows dir: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows dir")
 	wfYAML := `
 name: pause-gate
 version: 1
@@ -531,17 +512,13 @@ steps:
     type: shell
     cmd: "echo after-{{.Steps.gate.Choice}}"
 `
-	if err := os.WriteFile(filepath.Join(wfDir, "pause-gate.yaml"), []byte(wfYAML), 0o644); err != nil {
-		t.Fatalf("write yaml: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "pause-gate.yaml"), []byte(wfYAML), 0o644), "write yaml")
 
 	out := mustRunCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
 	var run1 struct {
 		Run domain.WorkflowRun `json:"run"`
 	}
-	if err := json.Unmarshal([]byte(out), &run1); err != nil {
-		t.Fatalf("unmarshal run 1: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &run1), "unmarshal run 1")
 	out, _, err := runCLI(t, homeDir, adapters, "workflow", "cancel", string(run1.Run.ID), "--reason", "not needed")
 	if err != nil || !strings.Contains(out, "Cancelled workflow run") {
 		t.Fatalf("workflow cancel: out=%q err=%v", out, err)
@@ -570,16 +547,13 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", homeDir)
 
-	repoDir := filepath.Join(t.TempDir(), "repo-opts")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "repo-opts")
 
 	cfg := config.DefaultConfig(homeDir)
 	cfg.Defaults.Effort = "medium"
 	cfg.Defaults.FastMode = false
 	cfg.Defaults.FollowUpBehavior = config.FollowUpBehaviorQueue
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("save config: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "save config")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -770,9 +744,7 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 		}
 	}
 	cfg, err := config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatalf("load config: %v", err)
-	}
+	check.NoError(t, err, "load config")
 	if got := cfg.Providers["vault-acp"].Env["API_TOKEN"]; got != token {
 		t.Fatalf("the provider should still launch with its environment, got %q", got)
 	}
@@ -782,13 +754,9 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
 	agent, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %[1]q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %[1]q\n\n[providers.pi]\ndriver = \"pi\"\ncommand = %[1]q\n", agent)
-	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600))
 	mustRunCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key")
 	if cfg, err := config.LoadFromDir(homeDir); err != nil || cfg.Providers["antigravity"].AuthMethod != "gemini-api-key" {
 		t.Fatalf("auth_method was not saved: %+v (err %v)", cfg.Providers["antigravity"], err)
@@ -827,18 +795,12 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 		gz := gzip.NewWriter(&buf)
 		tw := tar.NewWriter(gz)
 		body := "#!/bin/sh\necho " + version + "\n"
-		if err := tw.WriteHeader(&tar.Header{Name: "dist/agent", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
-			t.Fatal(err)
-		}
+		check.NoError(t, tw.WriteHeader(&tar.Header{Name: "dist/agent", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}))
 		if _, err := tw.Write([]byte(body)); err != nil {
 			t.Fatal(err)
 		}
-		if err := tw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := gz.Close(); err != nil {
-			t.Fatal(err)
-		}
+		check.NoError(t, tw.Close())
+		check.NoError(t, gz.Close())
 		return buf.Bytes()
 	}
 	index := func(base, version string) []byte {
@@ -899,9 +861,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 		t.Fatalf("install created the xocode home as %v (err %v), want it private to you", info.Mode().Perm(), err)
 	}
 	cfg, err := config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	if want := filepath.Join(workDir, homeDir, config.DefaultDBFileName); cfg.DBPath != want {
 		t.Fatalf("install saved db_path %q, want %q so the home opens the same database from any directory", cfg.DBPath, want)
 	}
@@ -923,9 +883,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 		t.Fatalf("update: %v\n%s", err, out)
 	}
 	updatedCfg, err := config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	updated := updatedCfg.Providers["demo"]
 	if updated.Command != filepath.Join(workDir, homeDir, config.AgentsDirName, "demo", "2.0.0", "dist", "agent") {
 		t.Fatalf("update did not switch to the new version: %+v", updated)
@@ -937,9 +895,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 	dedicated := updated
 	dedicated.Driver = domain.DriverFx
 	updatedCfg.Providers["demo"] = dedicated
-	if err := config.Save(updatedCfg); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, config.Save(updatedCfg))
 	if _, err := install("/v2.0.0.json", "install", "demo"); err == nil || !strings.Contains(err.Error(), "fx driver") {
 		t.Fatalf("installing over a provider that runs another agent's driver = %v, want it refused", err)
 	}
@@ -952,8 +908,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "repo")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -970,15 +925,11 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	var startResp struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(out), &startResp); err != nil {
-		t.Fatalf("unmarshal startResp: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &startResp), "unmarshal startResp")
 
 	ctx := context.Background()
 	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
-	if err != nil {
-		t.Fatalf("app.Open: %v", err)
-	}
+	check.NoError(t, err, "app.Open")
 	if _, err := a.TUIBackend().Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
 		BaseCommand: domain.NewBaseCommand(startResp.Thread.ID, domain.CmdThreadModelSelectionSet),
 		ModelSelection: domain.ModelSelection{
@@ -999,9 +950,7 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	var sendResp struct {
 		Projection domain.ThreadProjection `json:"projection"`
 	}
-	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
-		t.Fatalf("unmarshal sendResp: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &sendResp), "unmarshal sendResp")
 	opts := sendResp.Projection.Thread.ModelSelection.Options
 	if opts["fastMode"] != true {
 		t.Fatalf("expected fastMode=true, got %+v", opts)
@@ -1011,9 +960,7 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	}
 
 	a, err = app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
-	if err != nil {
-		t.Fatalf("app.Open 2: %v", err)
-	}
+	check.NoError(t, err, "app.Open 2")
 	if _, err := a.TUIBackend().Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
 		BaseCommand: domain.NewBaseCommand(startResp.Thread.ID, domain.CmdThreadModelSelectionSet),
 		ModelSelection: domain.ModelSelection{
@@ -1031,9 +978,7 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 		"thread", "send", string(startResp.Thread.ID), "Disable fast",
 		"--fast=false", "--wait", "--json",
 	)
-	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
-		t.Fatalf("unmarshal sendResp 2: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &sendResp), "unmarshal sendResp 2")
 	opts = sendResp.Projection.Thread.ModelSelection.Options
 	if opts["fastMode"] != false {
 		t.Fatalf("expected fastMode=false, got %+v", opts)
@@ -1046,8 +991,7 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", homeDir)
-	repoDir := filepath.Join(t.TempDir(), "owned")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "owned")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
 		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
 		TextDeltas: []string{"Done."},
@@ -1064,14 +1008,10 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	}
 
 	owner, err := open()
-	if err != nil {
-		t.Fatalf("open owner: %v", err)
-	}
+	check.NoError(t, err, "open owner")
 	defer func() { _ = owner.Close(context.Background()) }()
 	project, _, err := owner.EnsureProject(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("add project: %v", err)
-	}
+	check.NoError(t, err, "add project")
 	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		Title:          "Owned",
@@ -1079,16 +1019,12 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 		RuntimeMode:    domain.RuntimeModeApprovalRequired,
 		InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "run the tests"},
 	})
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
+	check.NoError(t, err, "create thread")
 	threadID := created.Thread.ID
 	waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
-	if err != nil {
-		t.Fatalf("wait for approval request: %v", err)
-	}
+	check.NoError(t, err, "wait for approval request")
 	requestID, runID := waiting.RuntimeRequests[0].ID, waiting.Runs[0].ID
 
 	for _, args := range [][]string{
@@ -1128,9 +1064,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	}
 
 	live, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
-	if err != nil {
-		t.Fatalf("read live thread: %v", err)
-	}
+	check.NoError(t, err, "read live thread")
 	if !domain.IsRunActive(live.Runs[0].Status) || live.RuntimeRequests[0].Status != domain.RuntimeRequestPending {
 		t.Fatalf("other commands disturbed the live run: run=%s request=%s", live.Runs[0].Status, live.RuntimeRequests[0].Status)
 	}
@@ -1158,34 +1092,25 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("wait for the second request: %v", err)
 	}
-	if err := owner.Close(context.Background()); err != nil {
-		t.Fatalf("close owner: %v", err)
-	}
+	check.NoError(t, owner.Close(context.Background()), "close owner")
 
 	reader, err := open(app.WithSharedRead())
-	if err != nil {
-		t.Fatalf("open reader: %v", err)
-	}
+	check.NoError(t, err, "open reader")
 	defer func() { _ = reader.Close(context.Background()) }()
 	settled, _, err := reader.Engine().GetThreadProjection(ctx, threadID)
-	if err != nil {
-		t.Fatalf("read settled thread: %v", err)
-	}
+	check.NoError(t, err, "read settled thread")
 	if domain.IsRunActive(settled.Runs[1].Status) || settled.RuntimeRequests[1].Status == domain.RuntimeRequestPending {
 		t.Fatalf("a read should settle what the exited process left open: run=%s request=%s", settled.Runs[1].Status, settled.RuntimeRequests[1].Status)
 	}
 	next, err := open()
-	if err != nil {
-		t.Fatalf("an open reader should not keep the home from being used: %v", err)
-	}
+	check.NoError(t, err, "an open reader should not keep the home from being used")
 	_ = next.Close(context.Background())
 }
 
 func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "relayed")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "relayed")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1195,14 +1120,10 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 		app.WithExtraAdapters(mockAdapter),
 		app.WithWorkerPollInterval(10*time.Millisecond),
 	)
-	if err != nil {
-		t.Fatalf("open owner: %v", err)
-	}
+	check.NoError(t, err, "open owner")
 	defer func() { _ = owner.Close(context.Background()) }()
 	project, _, err := owner.EnsureProject(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("add project: %v", err)
-	}
+	check.NoError(t, err, "add project")
 	mockAdapter.EnqueueScript(mock.TurnScript{
 		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
 		TextDeltas: []string{"Tests passed."},
@@ -1214,9 +1135,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 		RuntimeMode:    domain.RuntimeModeApprovalRequired,
 		InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "run the tests"},
 	})
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
+	check.NoError(t, err, "create thread")
 	threadID := created.Thread.ID
 	wait := func(want string, ready func(domain.ThreadProjection) bool) domain.ThreadProjection {
 		t.Helper()
@@ -1260,9 +1179,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	default:
 	}
 	secondTerminal("thread", "approve", string(threadID), string(requestID))
-	if err := <-queuedDone; err != nil {
-		t.Fatalf("queued send: %v", err)
-	}
+	check.NoError(t, <-queuedDone, "queued send")
 	finished := wait("both runs", runIs(1, domain.RunStatusCompleted))
 	if finished.Runs[0].Status != domain.RunStatusCompleted || !strings.Contains(queuedOut.String(), "Done.") {
 		t.Fatalf("want both runs completed and the queued reply printed, got %s and %q", finished.Runs[0].Status, queuedOut.String())
@@ -1300,21 +1217,15 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	wait("the force stopped run", runIs(4, domain.RunStatusInterrupted))
 
 	workflowDir := filepath.Join(repoDir, ".xocode", "workflows")
-	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
-		t.Fatalf("mkdir workflows: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(workflowDir, 0o755), "mkdir workflows")
 	gate := "name: gate\nversion: 1\nsteps:\n  - id: confirm\n    type: ask\n    title: Proceed?\n    prompt: Proceed?\n    choices:\n      - value: approve\n        label: Approve\n    on_choice:\n      approve: continue\n"
-	if err := os.WriteFile(filepath.Join(workflowDir, "gate.yaml"), []byte(gate), 0o644); err != nil {
-		t.Fatalf("write workflow: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(workflowDir, "gate.yaml"), []byte(gate), 0o644), "write workflow")
 	definition, found, err := workflow.FindByName(homeDir, project.WorkspaceRoot, "gate")
 	if err != nil || !found {
 		t.Fatalf("load workflow: found=%v err=%v", found, err)
 	}
 	gated, err := owner.Workflows().Start(ctx, definition, project.ID, project.WorkspaceRoot, nil, "")
-	if err != nil {
-		t.Fatalf("start workflow: %v", err)
-	}
+	check.NoError(t, err, "start workflow")
 	secondTerminal("workflow", "cancel", string(gated.ID))
 	detail, _, err := owner.Workflows().GetRun(ctx, gated.ID)
 	if err != nil || detail.Run.Status != domain.WorkflowRunCancelled {
@@ -1330,24 +1241,17 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithWorkerPollInterval(10*time.Millisecond))
-	if err != nil {
-		t.Fatalf("open owner: %v", err)
-	}
+	check.NoError(t, err, "open owner")
 	defer func() { _ = owner.Close(context.Background()) }()
-	repoDir := filepath.Join(t.TempDir(), "deploy")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "deploy")
 	project, _, err := owner.EnsureProject(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("add project: %v", err)
-	}
+	check.NoError(t, err, "add project")
 	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		Title:          "Deploy",
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
+	check.NoError(t, err, "create thread")
 	threadID := created.Thread.ID
 	const secret = "tok-relayed-8c1f"
 	answered := make(chan orchestrator.SecretResponse, 1)
@@ -1358,9 +1262,7 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 	pending, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
-	if err != nil {
-		t.Fatalf("wait for the secret request: %v", err)
-	}
+	check.NoError(t, err, "wait for the secret request")
 
 	out := mustRunCLI(t, homeDir, adapters, "thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID), "--answer", "value="+secret, "--json")
 	if response := <-answered; response.Status != orchestrator.SecretStatusSaved || response.Value != secret {
@@ -1386,8 +1288,7 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", t.TempDir())
-	repoDir := filepath.Join(t.TempDir(), "headless")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "headless")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
 		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
 		TextDeltas: []string{"Tests passed."},
@@ -1413,9 +1314,7 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 		}
 	}
 	mustRunCLI(t, printed[2], adapters, printed[3:]...)
-	if err := <-done; err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
+	check.NoError(t, <-done, "thread start")
 	if !strings.Contains(stdout.String(), "Tests passed.") {
 		t.Fatalf("the waiting command should finish the run, got %q", stdout.String())
 	}
@@ -1424,8 +1323,7 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "offered")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "offered")
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
 		Approval: &mock.ApprovalScript{Kind: domain.RequestKindFileChange, Prompt: "write notes.txt", Options: []domain.ApprovalOption{
 			{Decision: domain.ApprovalAccept, Label: "deny"},
@@ -1448,9 +1346,7 @@ func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
 		t.Fatal("approving with a decision the request never offered must fail")
 	}
 	mustRunCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "deny")
-	if err := <-done; err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
+	check.NoError(t, <-done, "thread start")
 	request := showThread(t, homeDir, adapters, threadID).RuntimeRequests[0]
 	if request.Decision == nil || *request.Decision != domain.ApprovalDecline {
 		t.Fatalf("--decision deny must decline the request, got %+v", request)
@@ -1460,8 +1356,7 @@ func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
 func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "shared")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "shared")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1508,9 +1403,7 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	printed := printedCommand(t, ctx, &stderr, done, string(pending.RuntimeRequests[0].ID)+" --decision accept")
 	mustRunCLI(t, homeDir, adapters, printed[3:]...)
 	mustRunCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false")
-	if err := <-done; err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
+	check.NoError(t, <-done, "thread start")
 	if !strings.Contains(stdout.String(), "Mine is done.") {
 		t.Fatalf("the waiting command should print its own reply, got %q", stdout.String())
 	}
@@ -1519,14 +1412,10 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 func unsettledEffects(t *testing.T, homeDir string) int {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(homeDir, "state.db")+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatalf("open state database: %v", err)
-	}
+	check.NoError(t, err, "open state database")
 	defer func() { _ = db.Close() }()
 	var count int
-	if err := db.QueryRow("SELECT COUNT(*) FROM outbox_effects WHERE status IN ('pending', 'running')").Scan(&count); err != nil {
-		t.Fatalf("count unfinished effects: %v", err)
-	}
+	check.NoError(t, db.QueryRow("SELECT COUNT(*) FROM outbox_effects WHERE status IN ('pending', 'running')").Scan(&count), "count unfinished effects")
 	return count
 }
 
@@ -1574,8 +1463,7 @@ func providerTurnRunning(runIndex int) func(domain.ThreadProjection) bool {
 func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "drained")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "drained")
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
 		TextDeltas:   []string{"Done."},
 		DelayPerStep: 50 * time.Millisecond,
@@ -1605,9 +1493,7 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	var forked struct {
 		ThreadID string `json:"threadId"`
 	}
-	if err := json.Unmarshal([]byte(run("thread", "fork", threadID, "--json")), &forked); err != nil {
-		t.Fatalf("decode fork: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(run("thread", "fork", threadID, "--json")), &forked), "decode fork")
 	run("thread", "delete", forked.ThreadID)
 	worktree := showThread(t, homeDir, adapters, threadID).Thread.WorktreePath
 	run("thread", "delete", threadID)
@@ -1619,32 +1505,25 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 func TestThreadRetryRecoversAFailedWorktreeSetup(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "setup")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "setup")
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))}
 	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir)
 	st, err := store.Open(context.Background(), filepath.Join(homeDir, "state.db"))
-	if err != nil {
-		t.Fatalf("open state database: %v", err)
-	}
+	check.NoError(t, err, "open state database")
 	projects, err := st.Projects().List(context.Background(), false)
 	if err != nil || len(projects) != 1 {
 		t.Fatalf("expected the added project, got %v: %v", projects, err)
 	}
 	project := projects[0]
 	project.Scripts = []domain.ProjectScript{{Name: "install", Command: "test -f ready || { echo missing; exit 3; }", Setup: true}}
-	if err := errors.Join(st.Projects().Upsert(context.Background(), project), st.Close()); err != nil {
-		t.Fatalf("save setup script: %v", err)
-	}
+	check.NoError(t, errors.Join(st.Projects().Upsert(context.Background(), project), st.Close()), "save setup script")
 
 	started, _, err := runCLI(t, homeDir, adapters, "thread", "start", "go", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree")
 	if err == nil || !strings.Contains(err.Error(), `setup script "install" exited with status 3`) || !strings.Contains(err.Error(), "thread retry") {
 		t.Fatalf("expected the failed setup script and how to retry, got %v\n%s", err, started)
 	}
 	threadID := strings.Fields(started)[1]
-	if err := os.WriteFile(filepath.Join(showThread(t, homeDir, adapters, threadID).Thread.WorktreePath, "ready"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(showThread(t, homeDir, adapters, threadID).Thread.WorktreePath, "ready"), nil, 0o644))
 
 	retried, _, err := runCLI(t, homeDir, adapters, "thread", "retry", threadID)
 	if err != nil || !strings.Contains(retried, "status: completed") || !strings.Contains(retried, "Done.") {
@@ -1655,8 +1534,7 @@ func TestThreadRetryRecoversAFailedWorktreeSetup(t *testing.T) {
 func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "queued")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "queued")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1675,9 +1553,7 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 			Text  string `json:"text"`
 			Held  bool   `json:"held"`
 		}
-		if err := json.Unmarshal([]byte(run("thread", "queue", "list", threadID, "--json")), &entries); err != nil {
-			t.Fatalf("decode queue: %v", err)
-		}
+		check.NoError(t, json.Unmarshal([]byte(run("thread", "queue", "list", threadID, "--json")), &entries), "decode queue")
 		described := make([]string, len(entries))
 		for i, entry := range entries {
 			described[i] = fmt.Sprintf("%s held=%v %s", entry.Text, entry.Held, entry.RunID)
@@ -1784,8 +1660,7 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "interrupted")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "interrupted")
 	adapters := []provider.ProviderAdapter{mock.New(
 		mock.WithInstanceID("mock"),
 		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
@@ -1829,23 +1704,18 @@ func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "attach")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "attach")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	evidence := filepath.Join(t.TempDir(), "evidence.log")
-	if err := os.WriteFile(evidence, []byte("stack trace"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(evidence, []byte("stack trace"), 0o644))
 	run := func(args ...string) string {
 		t.Helper()
 		return mustRunCLI(t, homeDir, adapters, args...)
 	}
 	stored := func() []string {
 		matches, err := filepath.Glob(filepath.Join(homeDir, "attachments", "*", "*"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		check.NoError(t, err)
 		return matches
 	}
 
@@ -1900,8 +1770,7 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "merged")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "merged")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	run := func(args ...string) string {
@@ -1913,9 +1782,7 @@ func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 	var forked struct {
 		ThreadID string `json:"threadId"`
 	}
-	if err := json.Unmarshal([]byte(run("thread", "fork", parent, "--json")), &forked); err != nil {
-		t.Fatalf("decode fork: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(run("thread", "fork", parent, "--json")), &forked), "decode fork")
 	run("thread", "send", forked.ThreadID, "an idea from the fork")
 	run("thread", "send", forked.ThreadID, "a later fork detail")
 	forkRuns := showThread(t, homeDir, adapters, forked.ThreadID).Runs
@@ -1937,8 +1804,7 @@ func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", t.TempDir())
-	repoDir := filepath.Join(t.TempDir(), "delegating")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "delegating")
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
 		mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"Delegated the research."}},
 		mock.TurnScript{TextDeltas: []string{"The child found it."}},
@@ -1981,9 +1847,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	bridged := make(chan error, 1)
 	go func() { bridged <- bridge.ExecuteContext(ctx) }()
 	agent, err := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil).Connect(ctx, &mcp.IOTransport{Reader: agentIn, Writer: agentOut}, nil)
-	if err != nil {
-		t.Fatalf("connect through the bridge: %v", err)
-	}
+	check.NoError(t, err, "connect through the bridge")
 	delegated, err := agent.CallTool(ctx, &mcp.CallToolParams{Name: "delegate_task", Arguments: map[string]any{"task": "find the cause"}})
 	if err != nil || delegated.IsError {
 		t.Fatalf("delegate_task through the bridge: %v %+v", err, delegated)
@@ -2008,9 +1872,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 		}
 	}
 
-	if err := agent.Close(); err != nil {
-		t.Fatalf("close the agent connection: %v", err)
-	}
+	check.NoError(t, agent.Close(), "close the agent connection")
 	select {
 	case <-bridged:
 	case <-ctx.Done():
@@ -2030,8 +1892,7 @@ func TestTheBridgeRefusesToRunWithoutItsServer(t *testing.T) {
 func TestAWaitingCommandCoversBackgroundWorkAndItsContinuation(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "background")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "background")
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
 		mock.TurnScript{BackgroundWork: true, TextDeltas: []string{"Started the build."}},
 		mock.TurnScript{DelayPerStep: 50 * time.Millisecond, TextDeltas: []string{"The build passed."}},
@@ -2111,14 +1972,11 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 	t.Run("thread start honors defaults.use_worktree and --branch/--base", func(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
-		repoDir := filepath.Join(t.TempDir(), "wt-repo")
-		initCLITestRepo(t, repoDir)
+		repoDir := newCLIRepo(t, "wt-repo")
 
 		cfg := config.DefaultConfig(homeDir)
 		cfg.Defaults.UseWorktree = true
-		if err := config.Save(cfg); err != nil {
-			t.Fatalf("config.Save: %v", err)
-		}
+		check.NoError(t, config.Save(cfg), "config.Save")
 		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
 		out := mustRunCLI(t, homeDir, adapters,
@@ -2141,9 +1999,7 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 		var noWT struct {
 			Thread domain.AppThread `json:"thread"`
 		}
-		if err := json.Unmarshal([]byte(out), &noWT); err != nil {
-			t.Fatalf("unmarshal no-worktree thread: %v", err)
-		}
+		check.NoError(t, json.Unmarshal([]byte(out), &noWT), "unmarshal no-worktree thread")
 		if noWT.Thread.WorktreePath != "" {
 			t.Fatalf("expected --worktree=false to override config default, got %q", noWT.Thread.WorktreePath)
 		}
@@ -2159,9 +2015,7 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 		var implied struct {
 			Thread domain.AppThread `json:"thread"`
 		}
-		if err := json.Unmarshal([]byte(out), &implied); err != nil {
-			t.Fatalf("unmarshal implied worktree thread: %v", err)
-		}
+		check.NoError(t, json.Unmarshal([]byte(out), &implied), "unmarshal implied worktree thread")
 		if implied.Thread.WorktreePath == "" || implied.Thread.Branch != "feat-implied-wt" {
 			t.Fatalf("expected --branch to imply worktree, got path=%q branch=%q", implied.Thread.WorktreePath, implied.Thread.Branch)
 		}
@@ -2187,12 +2041,9 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 	t.Run("workflow run and resume print actionable pending ask commands", func(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
-		repoDir := filepath.Join(t.TempDir(), "wf-asks")
-		initCLITestRepo(t, repoDir)
+		repoDir := newCLIRepo(t, "wf-asks")
 		wfPath := filepath.Join(repoDir, ".xocode", "workflows", "two-gates.yaml")
-		if err := os.MkdirAll(filepath.Dir(wfPath), 0o755); err != nil {
-			t.Fatalf("mkdir workflows: %v", err)
-		}
+		check.NoError(t, os.MkdirAll(filepath.Dir(wfPath), 0o755), "mkdir workflows")
 		wfYAML := `name: two-gates
 version: 1
 steps:
@@ -2217,9 +2068,7 @@ steps:
     on_choice:
       ship: continue
 `
-		if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
-			t.Fatalf("write workflow: %v", err)
-		}
+		check.NoError(t, os.WriteFile(wfPath, []byte(wfYAML), 0o644), "write workflow")
 		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
 		out := mustRunCLI(t, homeDir, adapters, "workflow", "run", "two-gates", "--project", repoDir)
@@ -2280,8 +2129,7 @@ steps:
 	t.Run("watchRequests announces a second concurrent pending approval on the same thread", func(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
-		repoDir := filepath.Join(t.TempDir(), "concurrent-approvals")
-		initCLITestRepo(t, repoDir)
+		repoDir := newCLIRepo(t, "concurrent-approvals")
 
 		req1 := domain.NewRuntimeRequestID()
 		req2 := domain.NewRuntimeRequestID()
@@ -2302,15 +2150,11 @@ steps:
 		defer cancel()
 
 		owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
-		if err != nil {
-			t.Fatalf("open owner app: %v", err)
-		}
+		check.NoError(t, err, "open owner app")
 		defer func() { _ = owner.Close(context.Background()) }()
 
 		project, _, err := owner.EnsureProject(ctx, repoDir)
-		if err != nil {
-			t.Fatalf("EnsureProject: %v", err)
-		}
+		check.NoError(t, err, "EnsureProject")
 		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
 			Title:          "Concurrent approvals",
@@ -2318,16 +2162,12 @@ steps:
 			RuntimeMode:    domain.RuntimeModeApprovalRequired,
 			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
 		})
-		if err != nil {
-			t.Fatalf("CreateThread: %v", err)
-		}
+		check.NoError(t, err, "CreateThread")
 		threadID := created.Thread.ID
 		waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 		})
-		if err != nil {
-			t.Fatalf("wait for first approval: %v", err)
-		}
+		check.NoError(t, err, "wait for first approval")
 
 		watchCtx, watchCancel := context.WithCancel(ctx)
 		defer watchCancel()
@@ -2350,9 +2190,7 @@ steps:
 			Prompt:    "Run second command?",
 			CreatedAt: time.Now().UTC(),
 		})
-		if err := owner.Store().Projections().Upsert(ctx, updated, 999); err != nil {
-			t.Fatalf("Projections.Upsert with second pending request: %v", err)
-		}
+		check.NoError(t, owner.Store().Projections().Upsert(ctx, updated, 999), "Projections.Upsert with second pending request")
 
 		printedCommand(t, ctx, &queuedErr, queuedDone, string(req2)+" --decision accept")
 		watchCancel()
@@ -2435,9 +2273,7 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 	t.Run("non-git cwd auto-registers project on root TUI launch", func(t *testing.T) {
 		homeDir := t.TempDir()
 		nonGitDir := filepath.Join(t.TempDir(), "plain-folder")
-		if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
-			t.Fatalf("mkdir nonGitDir: %v", err)
-		}
+		check.NoError(t, os.MkdirAll(nonGitDir, 0o755), "mkdir nonGitDir")
 		t.Chdir(nonGitDir)
 
 		var gotReq cli.TUIRequest
@@ -2451,9 +2287,7 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 			}),
 		)
 		root.SetArgs([]string{"--home", homeDir})
-		if err := root.ExecuteContext(context.Background()); err != nil {
-			t.Fatalf("root launch in non-git dir: %v", err)
-		}
+		check.NoError(t, root.ExecuteContext(context.Background()), "root launch in non-git dir")
 		if gotReq.InitialProject == "" {
 			t.Fatalf("expected InitialProject to be auto-registered for non-git cwd")
 		}
@@ -2463,8 +2297,7 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "prompt-repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "prompt-repo")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -2523,9 +2356,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		}
 
 		promptFile := filepath.Join(t.TempDir(), "prompt.txt")
-		if err := os.WriteFile(promptFile, []byte("Reply concisely from file\n"), 0o644); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		check.NoError(t, os.WriteFile(promptFile, []byte("Reply concisely from file\n"), 0o644), "write prompt file")
 		mockAdapter.EnqueueScript(mock.TurnScript{
 			ToolCalls: []mock.ToolCallScript{
 				{
@@ -2539,9 +2370,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		})
 		outOnly, errOnly, err := runCLI(t, homeDir, adapters,
 			"thread", "start", "--file", promptFile, "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--output-only")
-		if err != nil {
-			t.Fatalf("thread start --file --output-only: %v", err)
-		}
+		check.NoError(t, err, "thread start --file --output-only")
 		if outOnly != "Concise reply.\n" {
 			t.Fatalf("expected only assistant reply on stdout, got: %q", outOnly)
 		}
@@ -2562,8 +2391,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 
 	t.Run("--wait=false rejects standalone turns and returns immediately when relayed", func(t *testing.T) {
 		standaloneHome := t.TempDir()
-		standaloneRepo := filepath.Join(t.TempDir(), "standalone-repo")
-		initCLITestRepo(t, standaloneRepo)
+		standaloneRepo := newCLIRepo(t, "standalone-repo")
 		standaloneAdapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
 		if _, _, err := runCLI(t, standaloneHome, standaloneAdapters,
@@ -2587,16 +2415,13 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		}
 		showAfter := mustRunCLI(t, standaloneHome, standaloneAdapters, "thread", "show", string(idleResp.Thread.ID), "--json")
 		var projAfter domain.ThreadProjection
-		if err := json.Unmarshal([]byte(showAfter), &projAfter); err != nil {
-			t.Fatalf("unmarshal projAfter: %v", err)
-		}
+		check.NoError(t, json.Unmarshal([]byte(showAfter), &projAfter), "unmarshal projAfter")
 		if len(projAfter.Runs) != 0 {
 			t.Fatalf("expected no interrupted runs left behind, got %d runs", len(projAfter.Runs))
 		}
 
 		waitHome := t.TempDir()
-		waitRepo := filepath.Join(t.TempDir(), "wait-repo")
-		initCLITestRepo(t, waitRepo)
+		waitRepo := newCLIRepo(t, "wait-repo")
 
 		blocker := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
 			mock.TurnScript{
@@ -2615,15 +2440,11 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		defer cancel()
 
 		owner, err := app.Open(ctx, app.WithHomeDir(waitHome), app.WithExtraAdapters(blocker), app.WithDisableCheckpoints(true))
-		if err != nil {
-			t.Fatalf("open owner: %v", err)
-		}
+		check.NoError(t, err, "open owner")
 		defer func() { _ = owner.Close(context.Background()) }()
 
 		proj, _, err := owner.EnsureProject(ctx, waitRepo)
-		if err != nil {
-			t.Fatalf("EnsureProject: %v", err)
-		}
+		check.NoError(t, err, "EnsureProject")
 		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      proj.ID,
 			Title:          "Blocking Thread",
@@ -2631,9 +2452,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 			RuntimeMode:    domain.RuntimeModeApprovalRequired,
 			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "block"},
 		})
-		if err != nil {
-			t.Fatalf("CreateThread: %v", err)
-		}
+		check.NoError(t, err, "CreateThread")
 		if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
 			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 		}); err != nil {
@@ -2661,8 +2480,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "prefix-repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "prefix-repo")
 
 	maxTok := 200000
 	cost := 0.0125
@@ -2678,9 +2496,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	var start1 struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(out1), &start1); err != nil {
-		t.Fatalf("unmarshal start1: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out1), &start1), "unmarshal start1")
 	tid1 := string(start1.Thread.ID)
 
 	out2 := mustRunCLI(t, homeDir, adapters,
@@ -2689,9 +2505,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	var start2 struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(out2), &start2); err != nil {
-		t.Fatalf("unmarshal start2: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out2), &start2), "unmarshal start2")
 	tid2 := string(start2.Thread.ID)
 
 	diffOut := mustRunCLI(t, homeDir, adapters, "checkpoint", "diff", tid1[:12])
@@ -2756,9 +2570,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	}
 
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
-	if err := os.MkdirAll(wfDir, 0o755); err != nil {
-		t.Fatalf("mkdir wfDir: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir wfDir")
 	wfYAML := `name: prefix-wf
 version: 1
 steps:
@@ -2768,9 +2580,7 @@ steps:
     choices:
       - yes
 `
-	if err := os.WriteFile(filepath.Join(wfDir, "prefix-wf.yaml"), []byte(wfYAML), 0o644); err != nil {
-		t.Fatalf("write wf: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "prefix-wf.yaml"), []byte(wfYAML), 0o644), "write wf")
 	wfOut := mustRunCLI(t, homeDir, adapters, "workflow", "run", "prefix-wf", "--project", repoDir, "--json")
 	var wfResp struct {
 		Run  domain.WorkflowRun   `json:"run"`
@@ -2791,8 +2601,7 @@ steps:
 func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "mgmt-repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "mgmt-repo")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -2828,9 +2637,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 		t.Fatalf("expected error for invalid runtime_mode")
 	}
 	cfg, err := config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatalf("config.LoadFromDir: %v", err)
-	}
+	check.NoError(t, err, "config.LoadFromDir")
 	if cfg.Defaults.Provider != "codex" || cfg.Defaults.Effort != "high" || !cfg.Defaults.FastMode ||
 		cfg.Defaults.FollowUpBehavior != "queue" || cfg.Defaults.RuntimeMode != domain.RuntimeModeAuto ||
 		cfg.Defaults.InteractionMode != domain.InteractionModePlan || !cfg.Defaults.UseWorktree ||
@@ -2843,9 +2650,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "provider", "add-acp", "temp-acp", "--command", "echo")
 	mustRunCLI(t, homeDir, adapters, "provider", "disable", "codex")
 	cfg, err = config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatalf("config.LoadFromDir after disabling active default provider: %v", err)
-	}
+	check.NoError(t, err, "config.LoadFromDir after disabling active default provider")
 	if cfg.Providers["codex"].IsEnabled() {
 		t.Fatalf("expected codex disabled")
 	}
@@ -2854,18 +2659,14 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	}
 	mustRunCLI(t, homeDir, adapters, "config", "set", "providers.claude.enabled", "false")
 	cfg, err = config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatalf("config.LoadFromDir after disabling claude via config set: %v", err)
-	}
+	check.NoError(t, err, "config.LoadFromDir after disabling claude via config set")
 	if cfg.Defaults.Provider != "temp-acp" {
 		t.Fatalf("expected defaults.provider to fall back to temp-acp, got %q", cfg.Defaults.Provider)
 	}
 	mustRunCLI(t, homeDir, adapters, "provider", "enable", "claude")
 	mustRunCLI(t, homeDir, adapters, "provider", "enable", "codex")
 	cfg, err = config.LoadFromDir(homeDir)
-	if err != nil {
-		t.Fatalf("config.LoadFromDir after re-enabling providers: %v", err)
-	}
+	check.NoError(t, err, "config.LoadFromDir after re-enabling providers")
 	if !cfg.Providers["codex"].IsEnabled() || !cfg.Providers["claude"].IsEnabled() {
 		t.Fatalf("expected codex and claude re-enabled")
 	}
@@ -2884,9 +2685,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	var started struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(out), &started); err != nil {
-		t.Fatalf("unmarshal started: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &started), "unmarshal started")
 	prefix := string(started.Thread.ID)[:12]
 
 	mustRunCLI(t, homeDir, adapters, "thread", "rename", prefix, "Updated", "Title")
@@ -2902,9 +2701,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "thread", "unarchive", prefix)
 	showJSON := mustRunCLI(t, homeDir, adapters, "thread", "show", prefix, "--json")
 	var proj domain.ThreadProjection
-	if err := json.Unmarshal([]byte(showJSON), &proj); err != nil {
-		t.Fatalf("unmarshal projection: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(showJSON), &proj), "unmarshal projection")
 	if proj.Thread.Title != "Updated Title" || proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess ||
 		proj.Thread.InteractionMode != domain.InteractionModeDefault || proj.Thread.ArchivedAt != nil {
 		t.Fatalf("unexpected thread state after rename/mode/unarchive: %+v", proj.Thread)
@@ -2913,8 +2710,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 
 func TestCLIThreadAutoSettle(t *testing.T) {
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "repo")
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
 	out := mustRunCLI(t, homeDir, adapters,
@@ -2923,18 +2719,14 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 	var started struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(out), &started); err != nil {
-		t.Fatalf("unmarshal started: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(out), &started), "unmarshal started")
 	prefix := string(started.Thread.ID)[:12]
 
 	neverOut := mustRunCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "never", "--json")
 	var never struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(neverOut), &never); err != nil {
-		t.Fatalf("unmarshal never result: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(neverOut), &never), "unmarshal never result")
 	if never.Thread.AutoSettleDisabledAt == nil {
 		t.Fatalf("expected never to set AutoSettleDisabledAt: %+v", never.Thread)
 	}
@@ -2943,9 +2735,7 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 	var restored struct {
 		Thread domain.AppThread `json:"thread"`
 	}
-	if err := json.Unmarshal([]byte(defaultOut), &restored); err != nil {
-		t.Fatalf("unmarshal default result: %v", err)
-	}
+	check.NoError(t, json.Unmarshal([]byte(defaultOut), &restored), "unmarshal default result")
 	if restored.Thread.AutoSettleDisabledAt != nil {
 		t.Fatalf("expected default to clear AutoSettleDisabledAt: %+v", restored.Thread)
 	}
@@ -3003,17 +2793,14 @@ func filesHolding(t *testing.T, root, secret string) []string {
 		}
 		return err
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	return holding
 }
 
 func TestProjectTrackerKeepsItsTokenInTheSecretsStoreOnly(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	initCLITestRepo(t, repoDir)
+	repoDir := newCLIRepo(t, "repo")
 	if _, err := runWithStdin(t, homeDir, "", "project", "add", repoDir, "--title", "Web"); err != nil {
 		t.Fatalf("project add: %v", err)
 	}

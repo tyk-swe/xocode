@@ -230,27 +230,16 @@ func (f *forgejoClient) openFromBranch(ctx context.Context, branch string) ([]in
 	return own, nil
 }
 
-func (f *forgejoClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	return branchPRNumber(ctx, cwd, "pull request", f.openFromBranch)
-}
-
 func (f *forgejoClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	return readPRBatch(ctx, batch, f.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
-		return f.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
-	})
+	return readPRBatch(ctx, cwd, batch, f)
 }
 
 func (f *forgejoClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (forgejoPR, error) {
-	number, err := f.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, f.openFromBranch)
 	if err != nil {
 		return forgejoPR{}, err
 	}
-	var pr forgejoPR
-	_, err = f.api.do(ctx, http.MethodGet, f.pullPath(number), nil, &pr)
-	return pr, err
+	return getJSON[forgejoPR](ctx, f.api, f.pullPath(number))
 }
 
 func forgejoConclusion(status string) string {
@@ -646,7 +635,7 @@ func (f *forgejoClient) RespondPR(ctx context.Context, cwd string, target PullRe
 	if body == "" {
 		return false, nil, nil
 	}
-	number, err := f.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, f.openFromBranch)
 	if err != nil {
 		return false, nil, err
 	}
@@ -715,7 +704,7 @@ func (f *forgejoClient) mergeStyle(ctx context.Context, method string) (string, 
 }
 
 func (f *forgejoClient) MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error) {
-	number, err := f.prNumber(ctx, in.Cwd, in.Target)
+	number, err := resolvePRNumber(ctx, in.Cwd, "pull request", in.Target.Number, f.openFromBranch)
 	if err != nil {
 		return PullRequestIdentity{}, nil, err
 	}

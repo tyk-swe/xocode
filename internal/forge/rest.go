@@ -35,6 +35,12 @@ type restResponse struct {
 	header http.Header
 }
 
+func getJSON[T any](ctx context.Context, api restAPI, path string) (T, error) {
+	var out T
+	_, err := api.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
 func (a restAPI) do(ctx context.Context, method, path string, in, out any) (restResponse, error) {
 	return a.send(ctx, method, path, "application/json", in, out)
 }

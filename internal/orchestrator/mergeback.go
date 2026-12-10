@@ -18,12 +18,9 @@ type MergeBackResult struct {
 
 func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBackCommand) (MergeBackResult, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
-	fork, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
+	fork, err := e.requireThread(ctx, cmd.ThreadID)
 	if err != nil {
 		return MergeBackResult{}, err
-	}
-	if !ok {
-		return MergeBackResult{}, ErrThreadNotFound
 	}
 	parentID := forkParentID(fork.Thread)
 	if parentID == "" {
@@ -33,12 +30,9 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 	unlock := e.lockThreads(cmd.ThreadID, parentID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdThreadMergeBack, parentID); err != nil {
 		return MergeBackResult{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdThreadMergeBack, string(parentID)); err != nil {
-			return MergeBackResult{}, err
-		}
 		targetID := domain.ThreadID(existing.AggregateID)
 		proj, _, err := e.store.Projections().Get(ctx, targetID)
 		return MergeBackResult{Receipt: existing, TargetThreadID: targetID, Projection: proj}, err

@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 func openSettlementTestApp(t *testing.T, home string) *App {
@@ -22,9 +23,7 @@ func openSettlementTestApp(t *testing.T, home string) *App {
 		WithWorkerCount(1),
 		WithWorkerPollInterval(10*time.Millisecond),
 	)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	check.NoError(t, err, "Open")
 	return a
 }
 
@@ -37,25 +36,17 @@ func TestAutomaticSettlementSweepsInactiveThreadOnOpen(t *testing.T) {
 	days := 0.000001
 	cfg := config.DefaultConfig(home)
 	cfg.Settlement.AfterDays = &days
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "Save")
 
 	first := openSettlementTestApp(t, home)
 	project, _, err := first.EnsureProject(ctx, workspace)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	created, err := first.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
-	if err := first.Close(ctx); err != nil {
-		t.Fatalf("Close first app: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
+	check.NoError(t, first.Close(ctx), "Close first app")
 	time.Sleep(100 * time.Millisecond)
 
 	second := openSettlementTestApp(t, home)
@@ -78,16 +69,12 @@ func TestAThreadSettlesWhenItsPullRequestMergesAndStaysReactivatedAfterwards(t *
 	a := openSettlementTestApp(t, home)
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	merged := domain.PullRequestStateMerged
 	mergedAt := time.Now().UTC()
 	if err := a.Store().ThreadLinks().UpsertPullRequest(ctx, created.Thread.ID, domain.ThreadLinkedPullRequest{
@@ -128,16 +115,12 @@ func TestAnIdleCompactionDoesNotKeepAThreadFromSettling(t *testing.T) {
 	a := openSettlementTestApp(t, home)
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	send := func(text string, actor domain.Actor, source domain.CreationSource) {
 		t.Helper()
 		sent, err := a.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
@@ -182,22 +165,16 @@ func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T)
 	a := openSettlementTestApp(t, home)
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
-	if err := a.Engine().UpdateProject(ctx, project); err != nil {
-		t.Fatalf("UpdateProject: %v", err)
-	}
+	check.NoError(t, a.Engine().UpdateProject(ctx, project), "UpdateProject")
 	create := func(worktree bool) domain.ThreadProjection {
 		created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
 			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 			CreateWorktree: worktree,
 		})
-		if err != nil {
-			t.Fatalf("CreateThread: %v", err)
-		}
+		check.NoError(t, err, "CreateThread")
 		return created
 	}
 	inWorktree, inRoot := create(true), create(false)
@@ -207,9 +184,7 @@ func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T)
 	rules := config.DefaultConfig(home).Settlement
 	rules.AfterDays = &days
 	newSettlementSweeper(a.Store(), a.Engine(), rules).sweepOnce(ctx)
-	if err := a.Drain(ctx); err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
+	check.NoError(t, a.Drain(ctx), "Drain")
 	if !settled(t, a, inWorktree.Thread.ID) || !settled(t, a, inRoot.Thread.ID) {
 		t.Fatal("the inactive threads were not settled")
 	}
@@ -235,36 +210,26 @@ func TestSettleScriptsNeverRunInAWorktreeAnotherThreadUses(t *testing.T) {
 	a := openSettlementTestApp(t, home)
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
+	check.NoError(t, err, "EnsureProject")
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
-	if err := a.Engine().UpdateProject(ctx, project); err != nil {
-		t.Fatalf("UpdateProject: %v", err)
-	}
+	check.NoError(t, a.Engine().UpdateProject(ctx, project), "UpdateProject")
 	create := func(input orchestrator.CreateThreadInput) domain.ThreadID {
 		input.ProjectID = project.ID
 		input.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-1"}
 		created, err := a.Engine().CreateThread(ctx, input)
-		if err != nil {
-			t.Fatalf("CreateThread: %v", err)
-		}
+		check.NoError(t, err, "CreateThread")
 		return created.Thread.ID
 	}
 	owner := create(orchestrator.CreateThreadInput{CreateWorktree: true})
 	ownerProj, _, err := a.Store().Projections().Get(ctx, owner)
-	if err != nil {
-		t.Fatalf("get owner: %v", err)
-	}
+	check.NoError(t, err, "get owner")
 	worktree := ownerProj.Thread.WorktreePath
 	sharer := create(orchestrator.CreateThreadInput{WorktreePath: worktree})
 	settle := func(thread domain.ThreadID, value bool) {
 		if _, err := a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.NewBaseCommand(thread, domain.CmdThreadSettleSet), Settled: value}); err != nil {
 			t.Fatalf("SetThreadSettled(%s, %v): %v", thread, value, err)
 		}
-		if err := a.Drain(ctx); err != nil {
-			t.Fatalf("Drain: %v", err)
-		}
+		check.NoError(t, a.Drain(ctx), "Drain")
 	}
 	marker := filepath.Join(worktree, "settle-script-ran")
 

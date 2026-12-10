@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -122,4 +124,18 @@ func resolveWorkflowAskID(asks []domain.WorkflowAsk, raw string) (domain.Workflo
 		ids[i] = ask.ID
 	}
 	return matchUniquePrefix("workflow ask", raw, ids, workflow.ErrAskNotFound)
+}
+
+func withResolved[T any](
+	cmd *cobra.Command, open func(*cobra.Command, func(context.Context, *app.App) error) error, raw string,
+	resolve func(context.Context, *app.App, string) (T, error),
+	run func(context.Context, *app.App, T) error,
+) error {
+	return open(cmd, func(ctx context.Context, a *app.App) error {
+		value, err := resolve(ctx, a, raw)
+		if err != nil {
+			return err
+		}
+		return run(ctx, a, value)
+	})
 }

@@ -92,7 +92,10 @@ type PullRequestBatch struct {
 
 type openFromBranch func(ctx context.Context, branch string) ([]int, error)
 
-func branchPRNumber(ctx context.Context, cwd, noun string, open openFromBranch) (int, error) {
+func resolvePRNumber(ctx context.Context, cwd, noun string, number int, open openFromBranch) (int, error) {
+	if number != 0 {
+		return number, nil
+	}
 	branch, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return 0, fmt.Errorf("the checkout is not on a branch, pass the %s's url or number", noun)
@@ -107,10 +110,13 @@ func branchPRNumber(ctx context.Context, cwd, noun string, open openFromBranch) 
 	return own[0], nil
 }
 
-func readPRBatch(ctx context.Context, batch PullRequestBatch, open openFromBranch, read func(context.Context, int) (PullRequestReadResult, error)) ([]PullRequestReadResult, error) {
+func readPRBatch(ctx context.Context, cwd string, batch PullRequestBatch, client interface {
+	openFromBranch(context.Context, string) ([]int, error)
+	ReadPR(context.Context, string, PullRequestIdentity, []string) (PullRequestReadResult, error)
+}) ([]PullRequestReadResult, error) {
 	numbers := slices.Clone(batch.Numbers)
 	for _, branch := range batch.HeadBranches {
-		own, err := open(ctx, branch)
+		own, err := client.openFromBranch(ctx, branch)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +125,7 @@ func readPRBatch(ctx context.Context, batch PullRequestBatch, open openFromBranc
 	slices.Sort(numbers)
 	results := []PullRequestReadResult{}
 	for _, number := range slices.Compact(numbers) {
-		if pr, err := read(ctx, number); err == nil {
+		if pr, err := client.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil); err == nil {
 			results = append(results, pr)
 		}
 	}

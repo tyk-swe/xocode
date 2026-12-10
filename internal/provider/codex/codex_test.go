@@ -2306,57 +2306,9 @@ func TestChildAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.T) {
 	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "asked")
 	sess, input := startSubagentTurn(t, "subagents", "XOCODE_FAKE_GATE="+gate)
-	var started, finished domain.Subagent
-	var asked []domain.RuntimeRequestID
-	turnEnded, resolved := false, 0
-	for finished.ID == "" || resolved < 2 {
-		if turnEnded && len(asked) == 2 {
-			for _, requestID := range asked {
-				decision := domain.ApprovalAccept
-				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: requestID, Decision: &decision}); err != nil {
-					t.Fatalf("answer the child agent after its parent turn ended: %v", err)
-				}
-			}
-			asked = nil
-		}
-		ev := providertest.NextEvent(t, sess)
-		switch {
-		case ev.Type == provider.EventTurnTerminal:
-			turnEnded = true
-		case ev.Subagent != nil:
-			if started.ID == "" {
-				started = *ev.Subagent
-			}
-			if ev.Subagent.ID != started.ID {
-				t.Fatalf("one child agent should be one subagent: %+v", ev.Subagent)
-			}
-			if !ev.Subagent.IsRunning() {
-				finished = *ev.Subagent
-			}
-		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution:
-			t.Fatalf("a child agent's tool calls must stay out of the parent transcript: %+v", ev.TurnItem)
-		case ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending:
-			if ev.RuntimeRequest.SubagentID == nil || *ev.RuntimeRequest.SubagentID != started.ID ||
-				!strings.Contains(ev.RuntimeRequest.Prompt, "explore") {
-				t.Fatalf("the approval should name the subagent asking: %+v", ev.RuntimeRequest)
-			}
-			asked = append(asked, ev.RuntimeRequest.ID)
-			if err := os.WriteFile(gate, nil, 0o600); err != nil {
-				t.Fatalf("let the parent turn finish: %v", err)
-			}
-		case ev.RuntimeRequest != nil:
-			if ev.RuntimeRequest.Status != domain.RuntimeRequestResolved {
-				t.Fatalf("the child agent's approval should be resolved, got %s", ev.RuntimeRequest.Status)
-			}
-			resolved++
-		}
-	}
-	if started.Title != "explore" || started.Model != "agent-model" || started.ParentNodeID != input.RootNodeID ||
-		started.RunID == nil || *started.RunID != input.RunID || started.Status != domain.SubagentStatusRunning {
-		t.Fatalf("unexpected subagent: %+v", started)
-	}
-	if finished.Status != domain.SubagentStatusCompleted || finished.Result != "agent report: accept accept" {
-		t.Fatalf("the child agent should finish with its answer after being allowed: %+v", finished)
+	started := providertest.CheckSubagentApprovals(t, sess, input, gate, "explore", "agent report: accept accept")
+	if started.Model != "agent-model" {
+		t.Fatalf("unexpected subagent model: %+v", started)
 	}
 }
 

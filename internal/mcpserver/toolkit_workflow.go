@@ -5,19 +5,14 @@ import (
 	"context"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 func (b *toolkitBuilder) registerWorkflowTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_workflow",
-		Description: "Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. hooks lists the URLs that start a run of a workflow declaring `hooks` when POSTed to, with the request's headers, query and body as inputs, and needs a full-access caller outside plan mode. Agents may signal wait steps, but only the user answers or withdraws questions.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleWorkflow)
+	addTool(b, "xo_workflow", b.handleWorkflow, true, writeAnnotations(true),
+		"Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. hooks lists the URLs that start a run of a workflow declaring `hooks` when POSTed to, with the request's headers, query and body as inputs, and needs a full-access caller outside plan mode. Agents may signal wait steps, but only the user answers or withdraws questions.")
 }
 
 type workflowInput struct {
@@ -45,34 +40,22 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			ProjectID: b.scope.ProjectID,
 			Status:    domain.WorkflowRunStatus(input.Status),
 		})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"runs": runs}, nil
+		return map[string]any{"runs": runs}, err
 	case "read":
 		run, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
 			return nil, err
 		}
 		steps, err := wfStore.ListSteps(ctx, run.ID)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run, "steps": steps}, nil
+		return map[string]any{"run": run, "steps": steps}, err
 	case "questions":
 		asks, err := b.projectQuestions(ctx, domain.WorkflowRunID(input.RunID))
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"questions": asks}, nil
+		return map[string]any{"questions": asks}, err
 	case "hooks":
 		return b.listHooks(ctx)
 	case "store":
 		entries, err := wfStore.ListKV(ctx, input.Key)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"entries": entries}, nil
+		return map[string]any{"entries": entries}, err
 	case "store_set":
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
@@ -89,19 +72,31 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			return nil, mapOrchestratorError(err)
 		}
 		return map[string]any{}, nil
-	case "signal":
-		runner, err := b.workflowRunner("xo_workflow signal")
+	case "withdraw":
+		if b.scope.ThreadID != "" {
+			return nil, fail(ErrCodeCapabilityDenied, "agents cannot withdraw workflow questions")
+		}
+	case "signal", "start", "resume", "cancel":
+	default:
+		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
+	}
+	runner, err := b.workflowRunner("xo_workflow " + input.Action)
+	if err != nil {
+		return nil, err
+	}
+	switch input.Action {
+	case "signal", "withdraw":
+		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait}
+		if input.Action == "signal" {
+			address.Workflow, address.Channel = input.Workflow, input.Channel
+		}
+		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, address)
 		if err != nil {
 			return nil, err
 		}
-		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, workflow.SignalAddress{
-			RunID:    domain.WorkflowRunID(input.RunID),
-			Wait:     input.Wait,
-			Workflow: input.Workflow,
-			Channel:  input.Channel,
-		})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
+		if input.Action == "withdraw" {
+			run, err := runner.Withdraw(ctx, wait, input.Reason)
+			return map[string]any{"run": run}, err
 		}
 		if b.scope.ThreadID != "" && wait.Step.Kind == domain.WorkflowStepAsk {
 			return nil, fail(ErrCodeCapabilityDenied, "agents cannot answer workflow questions")
@@ -110,32 +105,8 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			return nil, err
 		}
 		run, err := runner.Signal(ctx, wait, input.Value)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run}, nil
-	case "withdraw":
-		if b.scope.ThreadID != "" {
-			return nil, fail(ErrCodeCapabilityDenied, "agents cannot withdraw workflow questions")
-		}
-		runner, err := b.workflowRunner("xo_workflow withdraw")
-		if err != nil {
-			return nil, err
-		}
-		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		run, err := runner.Withdraw(ctx, wait, input.Reason)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run}, nil
+		return map[string]any{"run": run}, err
 	case "start":
-		runner, err := b.workflowRunner("xo_workflow start")
-		if err != nil {
-			return nil, err
-		}
 		proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, b.scope.ProjectID, false)
 		if err != nil || !ok {
 			return nil, fail(ErrCodeOrchestrationError, "project not found for workflow start")
@@ -151,43 +122,21 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			return nil, err
 		}
 		run, err := runner.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run}, nil
-	case "resume":
-		runner, err := b.workflowRunner("xo_workflow resume")
-		if err != nil {
-			return nil, err
-		}
-		existingRun, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
-		if err != nil {
-			return nil, err
-		}
-		if err := b.assertCallerMayResume(ctx, existingRun); err != nil {
-			return nil, err
-		}
-		run, err := runner.Resume(ctx, existingRun.ID)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run}, nil
-	case "cancel":
-		runner, err := b.workflowRunner("xo_workflow cancel")
-		if err != nil {
-			return nil, err
-		}
-		existingRun, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
-		if err != nil {
-			return nil, err
-		}
-		run, err := runner.Cancel(ctx, existingRun.ID, input.Reason)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"run": run}, nil
+		return map[string]any{"run": run}, err
 	default:
-		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
+		existing, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
+		if err != nil {
+			return nil, err
+		}
+		if input.Action == "cancel" {
+			run, err := runner.Cancel(ctx, existing.ID, input.Reason)
+			return map[string]any{"run": run}, err
+		}
+		if err := b.assertCallerMayResume(ctx, existing); err != nil {
+			return nil, err
+		}
+		run, err := runner.Resume(ctx, existing.ID)
+		return map[string]any{"run": run}, err
 	}
 }
 

@@ -51,6 +51,14 @@ func failf(code FailureCode, format string, args ...any) error {
 	return Failure{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+func forgeResult[T any](result T, err error) (T, error) {
+	if err != nil {
+		var zero T
+		return zero, forgeFailure(err)
+	}
+	return result, nil
+}
+
 func forgeFailure(err error) error {
 	if errors.Is(err, forge.ErrUnsupported) {
 		return fail(ErrCodeCapabilityDenied, err.Error())

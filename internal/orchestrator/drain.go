@@ -74,11 +74,7 @@ func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
 	failures := make([]error, len(parentsFirst))
 	for i, shell := range parentsFirst {
 		_, failures[i] = e.stopThread(ctx, domain.ThreadStopCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  shell.ID,
-				Type:      domain.CmdThreadStop,
-			},
+			BaseCommand:        domain.NewBaseCommand(shell.ID, domain.CmdThreadStop),
 			Reason:             reason,
 			StopDelegatedTasks: true,
 		})

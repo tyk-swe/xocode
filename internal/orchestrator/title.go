@@ -72,10 +72,7 @@ func (CommandPolicy) DecideThreadTitleGenerated(
 	if proj.Thread.Title != cmd.Replaces || proj.Thread.Title == cmd.Title {
 		return b.result(), nil
 	}
-	if err := b.emit("thread.title", domain.EventThreadTitleGenerated, ThreadTitleGeneratedPayload{Title: cmd.Title}, nil, nil); err != nil {
-		return CommandDecision{}, err
-	}
-	return b.result(), nil
+	return b.threadEvent("thread.title", domain.EventThreadTitleGenerated, ThreadTitleGeneratedPayload{Title: cmd.Title})
 }
 
 func titleRequest(thread domain.AppThread) domain.OutboxEffectRequest {

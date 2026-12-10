@@ -2565,57 +2565,9 @@ func TestBackgroundAgentsAreReportedAsSubagentsThatCanAskForApproval(t *testing.
 	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "asked")
 	sess, input := startBackgroundAgentTurn(t, "background_agent", "XOCODE_FAKE_GATE="+gate)
-	var started, finished domain.Subagent
-	var asked []domain.RuntimeRequestID
-	turnEnded, resolved := false, 0
-	for finished.Result == "" || resolved < 2 {
-		if turnEnded && len(asked) == 2 {
-			for _, requestID := range asked {
-				decision := domain.ApprovalAccept
-				if err := sess.RespondToRuntimeRequest(context.Background(), provider.RespondToRequestInput{RequestID: requestID, Decision: &decision}); err != nil {
-					t.Fatalf("answer the subagent after its parent turn ended: %v", err)
-				}
-			}
-			asked = nil
-		}
-		ev := providertest.NextEvent(t, sess)
-		switch {
-		case ev.Type == provider.EventTurnTerminal:
-			turnEnded = true
-		case ev.Subagent != nil:
-			if started.ID == "" {
-				started = *ev.Subagent
-			}
-			if ev.Subagent.ID != started.ID {
-				t.Fatalf("only the agent is a subagent, not its background shell: %+v", ev.Subagent)
-			}
-			if !ev.Subagent.IsRunning() {
-				finished = *ev.Subagent
-			}
-		case ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution:
-			t.Fatalf("a subagent's tool calls must stay out of the parent transcript: %+v", ev.TurnItem)
-		case ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending:
-			if ev.RuntimeRequest.SubagentID == nil || *ev.RuntimeRequest.SubagentID != started.ID ||
-				!strings.Contains(ev.RuntimeRequest.Prompt, "Explore") {
-				t.Fatalf("the approval should name the subagent asking: %+v", ev.RuntimeRequest)
-			}
-			asked = append(asked, ev.RuntimeRequest.ID)
-			if err := os.WriteFile(gate, nil, 0o600); err != nil {
-				t.Fatalf("let the parent turn finish: %v", err)
-			}
-		case ev.RuntimeRequest != nil:
-			if ev.RuntimeRequest.Status != domain.RuntimeRequestResolved {
-				t.Fatalf("the subagent's approval should be resolved, got %s", ev.RuntimeRequest.Status)
-			}
-			resolved++
-		}
-	}
-	if started.Title != "Explore" || started.Prompt != "look around" || started.ParentNodeID != input.RootNodeID ||
-		started.RunID == nil || *started.RunID != input.RunID || started.Status != domain.SubagentStatusRunning {
-		t.Fatalf("unexpected subagent: %+v", started)
-	}
-	if finished.Status != domain.SubagentStatusCompleted || finished.Result != "agent report: allow allow" {
-		t.Fatalf("the subagent should finish with its report after being allowed: %+v", finished)
+	started := providertest.CheckSubagentApprovals(t, sess, input, gate, "Explore", "agent report: allow allow")
+	if started.Prompt != "look around" {
+		t.Fatalf("unexpected subagent prompt: %+v", started)
 	}
 }
 

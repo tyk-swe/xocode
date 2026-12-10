@@ -8,6 +8,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
@@ -31,9 +32,7 @@ func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
 	if err := policy.ValidateInteractionMode(domain.InteractionModePlan, "restricted", restricted); !errors.Is(err, ErrCapabilityUnsupported) {
 		t.Fatalf("expected ErrCapabilityUnsupported for unsupported plan mode, got %v", err)
 	}
-	if err := policy.ValidateRuntimeMode(domain.RuntimeModeApprovalRequired, "restricted", restricted); err != nil {
-		t.Fatalf("unexpected error for supported runtime mode: %v", err)
-	}
+	check.NoError(t, policy.ValidateRuntimeMode(domain.RuntimeModeApprovalRequired, "restricted", restricted), "unexpected error for supported runtime mode")
 
 	cpID := domain.NewCheckpointID()
 	proj := &domain.ThreadProjection{
@@ -78,9 +77,7 @@ func TestCommandPolicyModeAndRollbackValidation(t *testing.T) {
 		Text:           "follow up",
 		DeliveryIntent: "auto",
 	}, caps)
-	if err != nil {
-		t.Fatalf("unexpected error resolving dispatch during waiting: %v", err)
-	}
+	check.NoError(t, err, "unexpected error resolving dispatch during waiting")
 	if mode.Type != domain.DispatchQueueAfterActive {
 		t.Fatalf("expected DispatchQueueAfterActive while waiting for checkpoint, got %s", mode.Type)
 	}
@@ -138,12 +135,8 @@ func TestApplyEventDeterministicReplay(t *testing.T) {
 
 	var p1, p2 domain.ThreadProjection
 	for _, ev := range []domain.DomainEvent{ev1, ev2, ev3, ev4} {
-		if err := ApplyEvent(&p1, ev); err != nil {
-			t.Fatalf("ApplyEvent p1 failed: %v", err)
-		}
-		if err := ApplyEvent(&p2, ev); err != nil {
-			t.Fatalf("ApplyEvent p2 failed: %v", err)
-		}
+		check.NoError(t, ApplyEvent(&p1, ev), "ApplyEvent p1 failed")
+		check.NoError(t, ApplyEvent(&p2, ev), "ApplyEvent p2 failed")
 	}
 
 	if len(p1.Messages) != 1 || p1.Messages[0].Text != "Hello world!" || p1.Messages[0].Streaming {
@@ -163,9 +156,7 @@ func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
 
 	update := func(item domain.TurnItem, at time.Time) domain.DomainEvent {
 		ev, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, tid, TurnItemUpdatedPayload{Item: item}, at)
-		if err != nil {
-			t.Fatalf("NewDomainEvent: %v", err)
-		}
+		check.NoError(t, err, "NewDomainEvent")
 		return ev
 	}
 	thought := domain.TurnItem{ID: domain.NewTurnItemID(), Type: domain.TurnItemReasoning, ThreadID: tid, Status: domain.TurnItemStatusRunning}
@@ -176,9 +167,7 @@ func TestApplyEventKeepsTurnItemStartTime(t *testing.T) {
 
 	var proj domain.ThreadProjection
 	for _, ev := range []domain.DomainEvent{update(thought, first), update(finished, later), update(command, later)} {
-		if err := ApplyEvent(&proj, ev); err != nil {
-			t.Fatalf("ApplyEvent: %v", err)
-		}
+		check.NoError(t, ApplyEvent(&proj, ev), "ApplyEvent")
 	}
 
 	if got := proj.TurnItems[0].StartedAt; got == nil || !got.Equal(first) {
@@ -201,12 +190,8 @@ func TestApplyEventKeepsLastReportedContextUsage(t *testing.T) {
 		updated := thread
 		updated.ContextUsage = usage
 		ev, err := domain.NewDomainEvent(domain.EventProviderThreadUpdated, tid, updated, now)
-		if err != nil {
-			t.Fatalf("NewDomainEvent: %v", err)
-		}
-		if err := ApplyEvent(&proj, ev); err != nil {
-			t.Fatalf("ApplyEvent: %v", err)
-		}
+		check.NoError(t, err, "NewDomainEvent")
+		check.NoError(t, ApplyEvent(&proj, ev), "ApplyEvent")
 		return proj.ProviderThreads[0].ContextUsage
 	}
 
@@ -297,9 +282,7 @@ func TestApplyEventInPlaceTurnItemUpdatesMatchRebuild(t *testing.T) {
 	events := []domain.DomainEvent{}
 	appendEv := func(typ domain.EventType, payload any, at time.Time) {
 		ev, err := domain.NewDomainEvent(typ, tid, payload, at)
-		if err != nil {
-			t.Fatalf("NewDomainEvent: %v", err)
-		}
+		check.NoError(t, err, "NewDomainEvent")
 		events = append(events, ev)
 	}
 	appendEv(domain.EventRunCreated, domain.Run{
@@ -416,9 +399,7 @@ func TestApplyEventRollbackSupersedesPlansCancelsRequestsAndMatchesReplay(t *tes
 	}
 
 	rebuilt, err := RebuildProjectionFromEvents(stored)
-	if err != nil {
-		t.Fatalf("RebuildProjectionFromEvents: %v", err)
-	}
+	check.NoError(t, err, "RebuildProjectionFromEvents")
 	if rebuilt.Plans[0].Status != domain.PlanStatusSuperseded {
 		t.Fatalf("expected rolled-back plan superseded, got %s", rebuilt.Plans[0].Status)
 	}
@@ -458,11 +439,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 	}
 	baseCommand := func() domain.ThreadAutoSettleCommand {
 		return domain.ThreadAutoSettleCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  threadID,
-				Type:      domain.CmdThreadAutoSettle,
-			},
+			BaseCommand:                 domain.NewBaseCommand(threadID, domain.CmdThreadAutoSettle),
 			InactivityDays:              7,
 			SettleOnPullRequestTerminal: true,
 		}
@@ -470,9 +447,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 
 	t.Run("settles after the configured inactivity", func(t *testing.T) {
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(baseProjection(), baseCommand(), now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt == nil || !decision.Projection.Thread.SettledAt.Equal(now) {
 			t.Fatalf("expected the inactive thread settled at %v, got %+v", now, decision.Projection.Thread.SettledAt)
 		}
@@ -511,9 +486,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			proj, cmd := baseProjection(), baseCommand()
 			tc.alter(&proj, &cmd)
 			decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-			if err != nil {
-				t.Fatalf("DecideThreadAutoSettle: %v", err)
-			}
+			check.NoError(t, err, "DecideThreadAutoSettle")
 			if decision.Projection.Thread.SettledAt != nil || len(decision.Events) != 0 {
 				t.Fatalf("expected no settlement, got settledAt=%v events=%d", decision.Projection.Thread.SettledAt, len(decision.Events))
 			}
@@ -526,9 +499,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleSystem, Text: "notification", CreatedAt: now, UpdatedAt: now,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt == nil {
 			t.Fatal("expected a system notification not to keep the thread active")
 		}
@@ -547,9 +518,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt == nil {
 			t.Fatal("expected the merged pull request to settle its thread")
 		}
@@ -570,9 +539,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt == nil {
 			t.Fatal("expected the merged pull request to settle the thread after its run completed")
 		}
@@ -591,9 +558,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt != nil {
 			t.Fatal("expected user activity after the merge to keep the thread active")
 		}
@@ -612,9 +577,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt != nil {
 			t.Fatal("an old merge settled a thread that an agent sent new work to")
 		}
@@ -639,9 +602,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt == nil {
 			t.Fatal("a system follow-up after the merge kept the thread from settling")
 		}
@@ -652,23 +613,17 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 		snoozedUntil := now.Add(time.Hour)
 		proj.Thread.SnoozedUntil = &snoozedUntil
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt != nil {
 			t.Fatal("an inactive thread settled while it was still snoozed")
 		}
 		woken, err := CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), snoozedUntil.Add(6*24*time.Hour))
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if woken.Projection.Thread.SettledAt != nil {
 			t.Fatal("inactivity was not measured from the end of the snooze")
 		}
 		woken, err = CommandPolicy{}.DecideThreadAutoSettle(proj, baseCommand(), snoozedUntil.Add(8*24*time.Hour))
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if woken.Projection.Thread.SettledAt == nil {
 			t.Fatal("a thread that stayed inactive after its snooze ended never settled")
 		}
@@ -683,9 +638,7 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			Host: "github.com", Repository: "owner/repo", Number: 1, State: &state, MergedAt: &mergedAt,
 		}}
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(baseProjection(), cmd, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt != nil {
 			t.Fatal("a merged pull request settled a thread kept open by keep_threads_with_pull_requests")
 		}
@@ -696,13 +649,9 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdThreadAutoSettleSet},
 			Disabled:    true,
 		}, now)
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettleSet: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettleSet")
 		decision, err := CommandPolicy{}.DecideThreadAutoSettle(setting.Projection, baseCommand(), now.Add(365*24*time.Hour))
-		if err != nil {
-			t.Fatalf("DecideThreadAutoSettle: %v", err)
-		}
+		check.NoError(t, err, "DecideThreadAutoSettle")
 		if decision.Projection.Thread.SettledAt != nil {
 			t.Fatal("expected the per-thread never setting to block automatic settlement")
 		}

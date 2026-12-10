@@ -32,10 +32,7 @@ func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([
 }
 
 func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []byte, args ...string) ([]byte, error) {
-	bin := g.Binary
-	if bin == "" {
-		bin = "gh"
-	}
+	bin := cmp.Or(g.Binary, "gh")
 	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...)
@@ -60,10 +57,7 @@ func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []b
 }
 
 func (g *GitHubClient) Available(ctx context.Context, cwd string) bool {
-	bin := g.Binary
-	if bin == "" {
-		bin = "gh"
-	}
+	bin := cmp.Or(g.Binary, "gh")
 	if _, err := exec.LookPath(bin); err != nil {
 		return false
 	}
@@ -72,6 +66,17 @@ func (g *GitHubClient) Available(ctx context.Context, cwd string) bool {
 	}
 	_, err := g.runGH(ctx, cwd, "repo", "view", "--json", "nameWithOwner")
 	return err == nil
+}
+
+func prArgs(action string, target PullRequestIdentity) []string {
+	args := []string{"pr", action}
+	if ref := prRefArg(target); ref != "" {
+		args = append(args, ref)
+	}
+	if target.Repository != "" {
+		args = append(args, "--repo", target.Repository)
+	}
+	return args
 }
 
 func prRefArg(target PullRequestIdentity) string {
@@ -153,32 +158,17 @@ func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, ru
 }
 
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
-	args := []string{"pr", "view"}
-	if ref := prRefArg(target); ref != "" {
-		args = append(args, ref)
-	}
-	if target.Repository != "" {
-		args = append(args, "--repo", target.Repository)
-	}
+	args := prArgs("view", target)
 	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
 	var raw struct {
-		Number      int                    `json:"number"`
-		URL         string                 `json:"url"`
-		Title       string                 `json:"title"`
-		State       string                 `json:"state"`
-		IsDraft     bool                   `json:"isDraft"`
-		Author      struct{ Login string } `json:"author"`
-		HeadRefName string                 `json:"headRefName"`
-		BaseRefName string                 `json:"baseRefName"`
-		HeadRefOid  string                 `json:"headRefOid"`
-		Mergeable   string                 `json:"mergeable"`
-		Body        string                 `json:"body"`
-		Checks      []ghCheck              `json:"statusCheckRollup"`
-		Comments    []struct {
+		ghPRFields
+		Body     string    `json:"body"`
+		Checks   []ghCheck `json:"statusCheckRollup"`
+		Comments []struct {
 			ID        string                 `json:"id"`
 			Author    struct{ Login string } `json:"author"`
 			Body      string                 `json:"body"`
@@ -188,40 +178,11 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			ID    string `json:"id"`
 			State string `json:"state"`
 		} `json:"reviews"`
-		ReviewDecision string `json:"reviewDecision"`
-		ClosedAt       string `json:"closedAt"`
-		MergedAt       string `json:"mergedAt"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return PullRequestReadResult{}, fmt.Errorf("parse gh pr view: %w", err)
 	}
-	id, err := ParsePullRequestURL(raw.URL)
-	if err != nil {
-		id = target
-		id.Number = raw.Number
-		id.URL = raw.URL
-	}
-	passed, pending, failed, runs := summarizeChecks(raw.Checks)
-	res := PullRequestReadResult{
-		PullRequestIdentity: id,
-		Title:               raw.Title,
-		State:               domain.PullRequestState(strings.ToLower(raw.State)),
-		IsDraft:             raw.IsDraft,
-		Author:              raw.Author.Login,
-		HeadBranch:          raw.HeadRefName,
-		BaseBranch:          raw.BaseRefName,
-		HeadSHA:             raw.HeadRefOid,
-		Mergeability:        strings.ToLower(raw.Mergeable),
-		ChecksPassed:        passed,
-		ChecksPending:       pending,
-		ChecksFailed:        failed,
-		CheckRuns:           runs,
-		CommentCount:        len(raw.Comments),
-		ReviewCount:         len(raw.Reviews),
-		ReviewDecision:      raw.ReviewDecision,
-		ClosedAt:            parseGitHubTime(raw.ClosedAt),
-		MergedAt:            parseGitHubTime(raw.MergedAt),
-	}
+	res := raw.ghPRFields.result(target, raw.Checks, len(raw.Comments), len(raw.Reviews))
 	for _, inc := range include {
 		switch inc {
 		case "body":
@@ -237,7 +198,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 				})
 			}
 		case "threads":
-			if owner, repo, ok := strings.Cut(id.Repository, "/"); ok && id.Number > 0 {
+			if owner, repo, ok := strings.Cut(res.Repository, "/"); ok && res.Number > 0 {
 				const q = `query($owner:String!, $repo:String!, $number:Int!) {
 					repository(owner:$owner, name:$repo) {
 						pullRequest(number:$number) {
@@ -262,12 +223,12 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 						}
 					}
 				}`
-				threadArgs := appendGHHostArg([]string{"api", "graphql"}, id.Host)
+				threadArgs := appendGHHostArg([]string{"api", "graphql"}, res.Host)
 				threadArgs = append(threadArgs,
 					"-f", "query="+q,
 					"-f", "owner="+owner,
 					"-f", "repo="+repo,
-					"-F", fmt.Sprintf("number=%d", id.Number),
+					"-F", fmt.Sprintf("number=%d", res.Number),
 				)
 				if tOut, err := g.runGH(ctx, cwd, threadArgs...); err == nil {
 					var gq struct {
@@ -329,7 +290,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			}
 		case "diff":
 			diffArgs := []string{"pr", "diff"}
-			if ref := prRefArg(id); ref != "" {
+			if ref := prRefArg(res.PullRequestIdentity); ref != "" {
 				diffArgs = append(diffArgs, ref)
 			}
 			if diffOut, err := g.runGH(ctx, cwd, diffArgs...); err == nil {
@@ -351,23 +312,27 @@ const pullRequestFragment = `fragment pr on PullRequest {
 	} } } } } }
 }`
 
+type ghPRFields struct {
+	Number         int                    `json:"number"`
+	URL            string                 `json:"url"`
+	Title          string                 `json:"title"`
+	State          string                 `json:"state"`
+	IsDraft        bool                   `json:"isDraft"`
+	HeadRefName    string                 `json:"headRefName"`
+	BaseRefName    string                 `json:"baseRefName"`
+	HeadRefOid     string                 `json:"headRefOid"`
+	Mergeable      string                 `json:"mergeable"`
+	ReviewDecision string                 `json:"reviewDecision"`
+	ClosedAt       string                 `json:"closedAt"`
+	MergedAt       string                 `json:"mergedAt"`
+	Author         struct{ Login string } `json:"author"`
+}
+
 type ghPullRequest struct {
-	Number         int                      `json:"number"`
-	URL            string                   `json:"url"`
-	Title          string                   `json:"title"`
-	State          string                   `json:"state"`
-	IsDraft        bool                     `json:"isDraft"`
-	HeadRefName    string                   `json:"headRefName"`
-	BaseRefName    string                   `json:"baseRefName"`
-	HeadRefOid     string                   `json:"headRefOid"`
-	Mergeable      string                   `json:"mergeable"`
-	ReviewDecision string                   `json:"reviewDecision"`
-	ClosedAt       string                   `json:"closedAt"`
-	MergedAt       string                   `json:"mergedAt"`
-	Author         struct{ Login string }   `json:"author"`
-	Comments       struct{ TotalCount int } `json:"comments"`
-	Reviews        struct{ TotalCount int } `json:"reviews"`
-	Commits        struct {
+	ghPRFields
+	Comments struct{ TotalCount int } `json:"comments"`
+	Reviews  struct{ TotalCount int } `json:"reviews"`
+	Commits  struct {
 		Nodes []struct {
 			Commit struct {
 				StatusCheckRollup struct {
@@ -382,13 +347,19 @@ type ghPullRequest struct {
 }
 
 func (p ghPullRequest) result(host, repository string) PullRequestReadResult {
-	id, err := ParsePullRequestURL(p.URL)
-	if err != nil {
-		id = PullRequestIdentity{Host: host, Repository: repository, Number: p.Number, URL: p.URL}
-	}
 	checks := []ghCheck{}
 	for _, node := range p.Commits.Nodes {
 		checks = append(checks, node.Commit.StatusCheckRollup.Contexts.Nodes...)
+	}
+	return p.ghPRFields.result(PullRequestIdentity{Host: host, Repository: repository}, checks, p.Comments.TotalCount, p.Reviews.TotalCount)
+}
+
+func (p ghPRFields) result(fallback PullRequestIdentity, checks []ghCheck, comments, reviews int) PullRequestReadResult {
+	id, err := ParsePullRequestURL(p.URL)
+	if err != nil {
+		id = fallback
+		id.Number = p.Number
+		id.URL = p.URL
 	}
 	passed, pending, failed, runs := summarizeChecks(checks)
 	return PullRequestReadResult{
@@ -405,8 +376,8 @@ func (p ghPullRequest) result(host, repository string) PullRequestReadResult {
 		ChecksPending:       pending,
 		ChecksFailed:        failed,
 		CheckRuns:           runs,
-		CommentCount:        p.Comments.TotalCount,
-		ReviewCount:         p.Reviews.TotalCount,
+		CommentCount:        comments,
+		ReviewCount:         reviews,
 		ReviewDecision:      p.ReviewDecision,
 		ClosedAt:            parseGitHubTime(p.ClosedAt),
 		MergedAt:            parseGitHubTime(p.MergedAt),
@@ -483,33 +454,33 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 	return results, nil
 }
 
-func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error) {
-	if state == "" {
-		state = "open"
+func appendFlagValues(args []string, flag string, values []string) []string {
+	for _, value := range values {
+		args = append(args, flag, value)
 	}
+	return args
+}
+
+func ghListArgs(kind, state, query string, limit int, fields string) []string {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	args := []string{"pr", "list", "--state", state, "--limit", strconv.Itoa(limit),
-		"--json", "number,title,url,author,headRefName,baseRefName,state,isDraft,reviewDecision,updatedAt"}
+	args := []string{kind, "list", "--state", cmp.Or(state, "open"), "--limit", strconv.Itoa(limit), "--json", fields}
 	if strings.TrimSpace(query) != "" {
-		args = append(args, "--search", query)
+		return append(args, "--search", query)
 	}
+	return args
+}
+
+func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error) {
+	args := ghListArgs("pr", state, query, limit, "number,title,url,author,headRefName,baseRefName,state,isDraft,reviewDecision,updatedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
 	var raw []struct {
-		Number         int                    `json:"number"`
-		Title          string                 `json:"title"`
-		URL            string                 `json:"url"`
-		Author         struct{ Login string } `json:"author"`
-		HeadRefName    string                 `json:"headRefName"`
-		BaseRefName    string                 `json:"baseRefName"`
-		State          string                 `json:"state"`
-		IsDraft        bool                   `json:"isDraft"`
-		ReviewDecision string                 `json:"reviewDecision"`
-		UpdatedAt      string                 `json:"updatedAt"`
+		ghPRFields
+		UpdatedAt string `json:"updatedAt"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, fmt.Errorf("parse gh pr list: %w", err)
@@ -549,9 +520,7 @@ func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequ
 	if in.Draft {
 		args = append(args, "--draft")
 	}
-	for _, label := range in.Labels {
-		args = append(args, "--label", label)
-	}
+	args = appendFlagValues(args, "--label", in.Labels)
 	out, err := g.runGH(ctx, in.Cwd, args...)
 	if err != nil {
 		return PullRequestIdentity{}, false, err
@@ -591,28 +560,17 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 	if ref != "" {
 		editArgs = append(editArgs, ref)
 	}
-	hasEdit := false
+	initialArgs := len(editArgs)
 	if in.Title != nil {
 		editArgs = append(editArgs, "--title", *in.Title)
-		hasEdit = true
 	}
 	if in.Body != nil {
 		editArgs = append(editArgs, "--body", *in.Body)
-		hasEdit = true
 	}
-	for _, l := range in.AddLabels {
-		editArgs = append(editArgs, "--add-label", l)
-		hasEdit = true
-	}
-	for _, l := range in.RemoveLabels {
-		editArgs = append(editArgs, "--remove-label", l)
-		hasEdit = true
-	}
-	for _, r := range in.RequestReviewers {
-		editArgs = append(editArgs, "--add-reviewer", r)
-		hasEdit = true
-	}
-	if hasEdit {
+	editArgs = appendFlagValues(editArgs, "--add-label", in.AddLabels)
+	editArgs = appendFlagValues(editArgs, "--remove-label", in.RemoveLabels)
+	editArgs = appendFlagValues(editArgs, "--add-reviewer", in.RequestReviewers)
+	if len(editArgs) > initialArgs {
 		if _, err := g.runGH(ctx, in.Cwd, editArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
@@ -632,13 +590,7 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 			}
 			replied = true
 		} else {
-			args := []string{"pr", "comment"}
-			if ref := prRefArg(target); ref != "" {
-				args = append(args, ref)
-			}
-			if target.Repository != "" {
-				args = append(args, "--repo", target.Repository)
-			}
+			args := prArgs("comment", target)
 			args = append(args, "--body", body)
 			if _, err := g.runGH(ctx, cwd, args...); err != nil {
 				return false, nil, err
@@ -737,13 +689,7 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 		}
 		return target, nil
 	}
-	args := []string{"pr", "review"}
-	if ref := prRefArg(target); ref != "" {
-		args = append(args, ref)
-	}
-	if target.Repository != "" {
-		args = append(args, "--repo", target.Repository)
-	}
+	args := prArgs("review", target)
 	switch in.Verdict {
 	case "approve":
 		args = append(args, "--approve")
@@ -799,6 +745,8 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 	return in.Target, &state, nil
 }
 
+type ghCheckLink struct{ Name, State, Link string }
+
 func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullRequestIdentity, check string, tailLines int) ([]CheckLogEntry, error) {
 	if tailLines <= 0 {
 		tailLines = 200
@@ -810,11 +758,7 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 	if err != nil {
 		return nil, err
 	}
-	var checks []struct {
-		Name  string `json:"name"`
-		State string `json:"state"`
-		Link  string `json:"link"`
-	}
+	var checks []ghCheckLink
 	if err := json.Unmarshal(out, &checks); err != nil {
 		return nil, err
 	}
@@ -836,13 +780,8 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 				logArgs = []string{"run", "view", "--job", jobID, "--log"}
 			}
 			if rawLog, err := g.runGH(ctx, cwd, logArgs...); err == nil {
-				lines := strings.Split(strings.TrimRight(string(rawLog), "\n"), "\n")
-				if len(lines) > tailLines {
-					lines = lines[len(lines)-tailLines:]
-					truncated = true
-				}
-				joined := strings.Join(lines, "\n")
-				logPtr = &joined
+				log, cut := tailLog(string(rawLog), tailLines)
+				logPtr, truncated = &log, cut
 			}
 		}
 		entries = append(entries, CheckLogEntry{
@@ -857,23 +796,13 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
-	args := []string{"pr", "checks"}
-	if ref := prRefArg(target); ref != "" {
-		args = append(args, ref)
-	}
-	if target.Repository != "" {
-		args = append(args, "--repo", target.Repository)
-	}
+	args := prArgs("checks", target)
 	args = append(args, "--json", "name,state,link")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
-	var checks []struct {
-		Name  string `json:"name"`
-		State string `json:"state"`
-		Link  string `json:"link"`
-	}
+	var checks []ghCheckLink
 	if err := json.Unmarshal(out, &checks); err != nil {
 		return nil, err
 	}
@@ -940,59 +869,18 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 }
 
 func (g *GitHubClient) ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error) {
-	if state == "" {
-		state = "open"
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 30
-	}
-	args := []string{"issue", "list", "--state", state, "--limit", strconv.Itoa(limit),
-		"--json", "number,title,url,state,labels,assignees,updatedAt"}
-	if strings.TrimSpace(query) != "" {
-		args = append(args, "--search", query)
-	}
+	args := ghListArgs("issue", state, query, limit, "number,title,url,state,labels,assignees,updatedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
-	var raw []struct {
-		Number    int                      `json:"number"`
-		Title     string                   `json:"title"`
-		URL       string                   `json:"url"`
-		State     string                   `json:"state"`
-		Labels    []struct{ Name string }  `json:"labels"`
-		Assignees []struct{ Login string } `json:"assignees"`
-		UpdatedAt string                   `json:"updatedAt"`
-	}
+	var raw []ghIssue
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, err
 	}
 	outItems := make([]IssueItem, 0, len(raw))
 	for _, r := range raw {
-		host, scope, key, _ := ParseIssueURL(r.URL)
-		if key == "" {
-			key = strconv.Itoa(r.Number)
-		}
-		labels := make([]string, 0, len(r.Labels))
-		for _, l := range r.Labels {
-			labels = append(labels, l.Name)
-		}
-		assignees := make([]string, 0, len(r.Assignees))
-		for _, a := range r.Assignees {
-			assignees = append(assignees, a.Login)
-		}
-		outItems = append(outItems, IssueItem{
-			Host:      host,
-			Scope:     scope,
-			Key:       key,
-			URL:       r.URL,
-			Title:     r.Title,
-			State:     strings.ToLower(r.State),
-			States:    []string{"open", "closed"},
-			Labels:    labels,
-			Assignees: assignees,
-			UpdatedAt: r.UpdatedAt,
-		})
+		outItems = append(outItems, r.item())
 	}
 	return outItems, nil
 }
@@ -1002,19 +890,25 @@ func (g *GitHubClient) ReadIssue(ctx context.Context, cwd, keyOrURL string) (Iss
 	if err != nil {
 		return IssueItem{}, err
 	}
-	var r struct {
-		Number    int                      `json:"number"`
-		Title     string                   `json:"title"`
-		Body      string                   `json:"body"`
-		URL       string                   `json:"url"`
-		State     string                   `json:"state"`
-		Labels    []struct{ Name string }  `json:"labels"`
-		Assignees []struct{ Login string } `json:"assignees"`
-		UpdatedAt string                   `json:"updatedAt"`
-	}
+	var r ghIssue
 	if err := json.Unmarshal(out, &r); err != nil {
 		return IssueItem{}, err
 	}
+	return r.item(), nil
+}
+
+type ghIssue struct {
+	Number    int                      `json:"number"`
+	Title     string                   `json:"title"`
+	Body      string                   `json:"body"`
+	URL       string                   `json:"url"`
+	State     string                   `json:"state"`
+	Labels    []struct{ Name string }  `json:"labels"`
+	Assignees []struct{ Login string } `json:"assignees"`
+	UpdatedAt string                   `json:"updatedAt"`
+}
+
+func (r ghIssue) item() IssueItem {
 	host, scope, key, _ := ParseIssueURL(r.URL)
 	if key == "" {
 		key = strconv.Itoa(r.Number)
@@ -1039,17 +933,13 @@ func (g *GitHubClient) ReadIssue(ctx context.Context, cwd, keyOrURL string) (Iss
 		Labels:    labels,
 		Assignees: assignees,
 		UpdatedAt: r.UpdatedAt,
-	}, nil
+	}
 }
 
 func (g *GitHubClient) CreateIssue(ctx context.Context, cwd, title, body string, labels, assignees []string) (IssueItem, error) {
 	args := []string{"issue", "create", "--title", title, "--body", body}
-	for _, l := range labels {
-		args = append(args, "--label", l)
-	}
-	for _, a := range assignees {
-		args = append(args, "--assignee", a)
-	}
+	args = appendFlagValues(args, "--label", labels)
+	args = appendFlagValues(args, "--assignee", assignees)
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return IssueItem{}, err

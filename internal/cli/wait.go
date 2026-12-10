@@ -107,11 +107,7 @@ func newThreadRetryCmd(st *rootState) *cobra.Command {
 			if err := validateWaitOutputFlags(st.asJSON, true, outputOnly); err != nil {
 				return err
 			}
-			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				proj, err := resolveThreadProjection(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withController, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
 				run, retriable := proj.PreparationToRetry()
 				if !retriable {
 					return fmt.Errorf("thread %s has no failed worktree or setup step to retry", proj.Thread.ID)

@@ -297,11 +297,7 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		return &proj.Thread.ID, nil
 	}
 	if _, err := s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  *target,
-			Type:      domain.CmdMessageDispatch,
-		},
+		BaseCommand:    domain.NewBaseCommand(*target, domain.CmdMessageDispatch),
 		MessageID:      domain.NewMessageID(),
 		Text:           task.Prompt,
 		DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},

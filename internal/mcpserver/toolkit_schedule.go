@@ -7,35 +7,18 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func (b *toolkitBuilder) registerScheduleTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "schedule_task",
-		Description: "Create or update scheduled work that runs while xocode is running, from prompt and schedule ({type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}).",
-		Annotations: writeAnnotations(true),
-	}, !b.scope.IsSubagent, b.handleScheduleTask)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "list_scheduled_tasks",
-		Description: "List scheduled tasks. Omit projectId for this thread's project.",
-		Annotations: readOnlyAnnotations(),
-	}, !b.scope.IsSubagent, b.handleListScheduledTasks)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "delete_scheduled_task",
-		Description: "Delete one scheduled task by scheduledTaskId. It stops at once. Needs a caller with at least the task's permissions.",
-		Annotations: writeAnnotations(true),
-	}, !b.scope.IsSubagent, b.handleDeleteScheduledTask)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "run_scheduled_task_now",
-		Description: "Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.",
-		Annotations: openWorldAnnotations(false, true),
-	}, !b.scope.IsSubagent, b.handleRunScheduledTaskNow)
+	addTool(b, "schedule_task", b.handleScheduleTask, !b.scope.IsSubagent, writeAnnotations(true),
+		"Create or update scheduled work that runs while xocode is running, from prompt and schedule ({type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}).")
+	addTool(b, "list_scheduled_tasks", b.handleListScheduledTasks, !b.scope.IsSubagent, readOnlyAnnotations(),
+		"List scheduled tasks. Omit projectId for this thread's project.")
+	addTool(b, "delete_scheduled_task", b.handleDeleteScheduledTask, !b.scope.IsSubagent, writeAnnotations(true),
+		"Delete one scheduled task by scheduledTaskId. It stops at once. Needs a caller with at least the task's permissions.")
+	addTool(b, "run_scheduled_task_now", b.handleRunScheduledTaskNow, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+		"Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.")
 }
 
 type scheduleTaskInput struct {
@@ -171,10 +154,7 @@ func (b *toolkitBuilder) handleListScheduledTasks(ctx context.Context, input lis
 		pid = b.scope.ProjectID
 	}
 	tasks, err := b.backend.Scheduler.ListTasks(ctx, pid, domain.ScheduledTaskID(input.ScheduledTaskID))
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"tasks": tasks}, nil
+	return map[string]any{"tasks": tasks}, err
 }
 
 type deleteScheduledTaskInput struct {
@@ -200,10 +180,7 @@ func (b *toolkitBuilder) handleDeleteScheduledTask(ctx context.Context, input de
 		}
 	}
 	deleted, err := b.backend.Scheduler.DeleteTask(ctx, id)
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"scheduledTaskId": input.ScheduledTaskID, "deleted": deleted}, nil
+	return map[string]any{"scheduledTaskId": input.ScheduledTaskID, "deleted": deleted}, err
 }
 
 type runScheduledTaskNowInput struct {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -24,46 +25,71 @@ func (e *Engine) amendThread(
 	cmdType domain.CommandType,
 	amend threadAmendment,
 ) (domain.CommandReceipt, error) {
-	cmdID = cmp.Or(cmdID, domain.NewCommandID())
+	base := domain.BaseCommand{CommandID: cmp.Or(cmdID, domain.NewCommandID()), ThreadID: threadID, Type: cmdType}
+	return e.commitThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommitInput, error) {
+		change := &threadChange{proj: &proj, now: now}
+		if err := amend(change); err != nil {
+			return CommitInput{}, err
+		}
+		input := CommitInput{Events: change.events, Effects: change.effects}
+		if len(change.events) > 0 {
+			input.Projections = []domain.ThreadProjection{proj}
+		}
+		return input, nil
+	})
+}
+
+func (e *Engine) amendLiveThread(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, cmdType domain.CommandType, amend threadAmendment) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, threadID, cmdID, cmdType, func(change *threadChange) error {
+		if change.proj.Thread.DeletedAt != nil {
+			return ErrThreadDeleted
+		}
+		return amend(change)
+	})
+}
+
+func (e *Engine) commitThread(ctx context.Context, cmd domain.Command, build func(domain.ThreadProjection, time.Time) (CommitInput, error)) (domain.CommandReceipt, error) {
+	id, threadID := cmd.GetCommandID(), cmd.GetThreadID()
 	unlock := e.lockThread(threadID)
 	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		if err := validateReceiptMatch(existing, cmdType, string(threadID)); err != nil {
-			return domain.CommandReceipt{}, err
-		}
-		return existing, nil
+	if receipt, found, err := e.matchingReceipt(ctx, id, cmd.GetType(), threadID); err != nil || found {
+		return receipt, err
 	}
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
+	proj, err := e.requireThread(ctx, threadID)
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	change := &threadChange{proj: &proj, now: e.now()}
-	if err := amend(change); err != nil {
+	now := e.now()
+	input, err := build(proj, now)
+	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	receipt := newThreadReceipt(cmdID, threadID, cmdType, change.now)
-	var projections []domain.ThreadProjection
-	if len(change.events) > 0 {
-		projections = []domain.ThreadProjection{proj}
-	}
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Receipt:     &receipt,
-		Events:      change.events,
-		Projections: projections,
-		Effects:     change.effects,
-	})
+	receipt := newThreadReceipt(id, threadID, cmd.GetType(), now)
+	input.CommandID, input.Receipt = &id, &receipt
+	res, err := e.sink.Commit(ctx, input)
 	if err != nil {
 		return domain.CommandReceipt{}, err
 	}
 	return *res.Receipt, nil
+}
+
+func (e *Engine) matchingReceipt(ctx context.Context, id domain.CommandID, typ domain.CommandType, thread domain.ThreadID) (domain.CommandReceipt, bool, error) {
+	receipt, found, err := e.store.Receipts().GetByCommandID(ctx, id)
+	if err == nil && found {
+		err = validateReceiptMatch(receipt, typ, string(thread))
+	}
+	if err != nil {
+		return domain.CommandReceipt{}, false, err
+	}
+	return receipt, found, nil
+}
+
+func (e *Engine) requireThread(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, error) {
+	proj, found, err := e.GetThreadProjection(ctx, id)
+	if err == nil && !found {
+		return domain.ThreadProjection{}, ErrThreadNotFound
+	}
+	return proj, err
 }
 
 func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) error {

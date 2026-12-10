@@ -9,6 +9,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -27,21 +28,15 @@ func TestTUIBackendSubscribeEmitsResyncOnOverflow(t *testing.T) {
 		WithWorkerPollInterval(10*time.Millisecond),
 		WithExtraAdapters(mockAdapter),
 	)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	check.NoError(t, err, "Open")
 	defer func() { _ = a.Close(context.Background()) }()
 
 	backend := &TUIBackend{app: a, subscribeSize: 1}
 	proj, err := backend.AddProject(ctx, repo)
-	if err != nil {
-		t.Fatalf("AddProject: %v", err)
-	}
+	check.NoError(t, err, "AddProject")
 
 	evCh, unsub, err := backend.Subscribe(ctx)
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
+	check.NoError(t, err, "Subscribe")
 	defer unsub()
 
 	th, err := backend.CreateThread(ctx, tui.CreateThreadInput{
@@ -50,9 +45,7 @@ func TestTUIBackendSubscribeEmitsResyncOnOverflow(t *testing.T) {
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
 		InitialMessage: "Trigger multiple events",
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	for range 5 {
 		if _, err := backend.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
 			BaseCommand: domain.NewBaseCommand(th.Thread.ID, domain.CmdThreadMetadataUpdate),
@@ -61,9 +54,7 @@ func TestTUIBackendSubscribeEmitsResyncOnOverflow(t *testing.T) {
 			t.Fatalf("RenameThread: %v", err)
 		}
 	}
-	if err := a.Drain(ctx); err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
+	check.NoError(t, a.Drain(ctx), "Drain")
 
 	sawResync := false
 	deadline := time.After(3 * time.Second)
@@ -90,9 +81,7 @@ func TestTUIBackendAddProjectAndWorkflows(t *testing.T) {
 	home := t.TempDir()
 	repo := t.TempDir()
 	wfDir := filepath.Join(repo, ".xocode", "workflows")
-	if err := os.MkdirAll(wfDir, 0o755); err != nil {
-		t.Fatalf("mkdir workflows: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
 	wfYAML := `version: 1
 name: greet
 description: Simple workflow with ask gate
@@ -107,39 +96,27 @@ steps:
     type: shell
     cmd: "echo hi"
 `
-	if err := os.WriteFile(filepath.Join(wfDir, "greet.yaml"), []byte(wfYAML), 0o644); err != nil {
-		t.Fatalf("write workflow: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "greet.yaml"), []byte(wfYAML), 0o644), "write workflow")
 
 	a, err := Open(ctx, WithHomeDir(home), WithDisableCheckpoints(true))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	check.NoError(t, err, "Open")
 	defer func() { _ = a.Close(context.Background()) }()
 
 	backend := a.TUIBackend()
 	proj, err := backend.AddProject(ctx, repo)
-	if err != nil {
-		t.Fatalf("AddProject: %v", err)
-	}
+	check.NoError(t, err, "AddProject")
 	defs, err := backend.ListWorkflowDefs(ctx, proj.ID)
-	if err != nil {
-		t.Fatalf("ListWorkflowDefs: %v", err)
-	}
+	check.NoError(t, err, "ListWorkflowDefs")
 	if len(defs) != 1 || defs[0].Name != "greet" || len(defs[0].Inputs) != 1 {
 		t.Fatalf("unexpected workflow defs: %+v", defs)
 	}
 
 	overview, err := backend.StartWorkflow(ctx, proj.ID, "greet", map[string]any{"target": "tui"})
-	if err != nil {
-		t.Fatalf("StartWorkflow: %v", err)
-	}
+	check.NoError(t, err, "StartWorkflow")
 	if overview.Run.Status != domain.WorkflowRunPaused {
 		t.Fatalf("expected paused workflow at ask gate, got %s", overview.Run.Status)
 	}
-	if err := backend.CancelWorkflow(ctx, overview.Run.ID, "done testing"); err != nil {
-		t.Fatalf("CancelWorkflow: %v", err)
-	}
+	check.NoError(t, backend.CancelWorkflow(ctx, overview.Run.ID, "done testing"), "CancelWorkflow")
 	runs, err := backend.ListWorkflows(ctx, proj.ID)
 	if err != nil || len(runs) != 1 || runs[0].Run.Status != domain.WorkflowRunCancelled {
 		t.Fatalf("expected cancelled workflow run, got err=%v runs=%+v", err, runs)
