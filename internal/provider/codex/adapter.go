@@ -688,11 +688,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 		return wrapRPCError(err)
 	}
 
-	messageID := input.Message.MessageID
-	ev := turn.scope.Event(provider.EventSteerUpdated)
-	ev.MessageID = &messageID
-	ev.SteerStatus = "completed"
-	s.emit(ev)
+	s.emit(turn.scope.SteerCompleted(input.Message.MessageID))
 	return nil
 }
 
@@ -1098,13 +1094,8 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 		return pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turn.providerTurnID && s.askerLocked(pr.agentID) == nil
 	})
 
-	ev := turn.scope.Event(provider.EventTurnTerminal)
-	ev.RunOrdinal = turn.input.RunOrdinal
-	ev.TerminalStatus = termStatus
-	ev.Failure = domFailure
-	ev.ThreadDisposition = provider.ThreadDispositionReusable
-	ev.ProviderTurn = turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
-	s.emit(ev)
+	finished := turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
+	s.emit(turn.scope.TerminalEvent(finished, termStatus, provider.ThreadDispositionReusable, domFailure))
 }
 
 func (s *Session) getOrCreateItem(turn *activeTurnState, nativeID string, itemType domain.TurnItemType) *activeItemState {
@@ -1979,13 +1970,8 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 
 		s.settleOpenItems(turn, toolStatus)
 
-		ev := turn.scope.Event(provider.EventTurnTerminal)
-		ev.RunOrdinal = turn.input.RunOrdinal
-		ev.TerminalStatus = termStatus
-		ev.Failure = failure
-		ev.ThreadDisposition = provider.ThreadDispositionBroken
-		ev.ProviderTurn = turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
-		s.emit(ev)
+		finished := turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
+		s.emit(turn.scope.TerminalEvent(finished, termStatus, provider.ThreadDispositionBroken, failure))
 	}
 }
 

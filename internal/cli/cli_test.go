@@ -71,6 +71,15 @@ func runCLI(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, a
 	return stdout.String(), stderr.String(), err
 }
 
+func mustRunCLI(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, args ...string) string {
+	t.Helper()
+	out, stderr, err := runCLI(t, homeDir, adapters, args...)
+	if err != nil {
+		t.Fatalf("xocode %v: %v\n%s%s", args, err, out, stderr)
+	}
+	return out
+}
+
 func executeCLI(
 	ctx context.Context,
 	homeDir string,
@@ -159,10 +168,7 @@ func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
 	}
 	listed := func() []domain.ThreadID {
 		t.Helper()
-		out, _, err := runCLI(t, homeDir, []provider.ProviderAdapter{adapter}, "thread", "list", "--json")
-		if err != nil {
-			t.Fatalf("thread list: %v", err)
-		}
+		out := mustRunCLI(t, homeDir, []provider.ProviderAdapter{adapter}, "thread", "list", "--json")
 		var shells []domain.ThreadShell
 		if err := json.Unmarshal([]byte(out), &shells); err != nil {
 			t.Fatalf("decode thread list: %v\n%s", err, out)
@@ -197,19 +203,13 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 	mock2 := mock.New(mock.WithInstanceID("mock2"), mock.WithDriver(domain.DriverACP))
 	adapters := []provider.ProviderAdapter{mock1, mock2}
 
-	out, _, err := runCLI(t, homeDir, adapters, "version", "--json")
-	if err != nil {
-		t.Fatalf("version: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, adapters, "version", "--json")
 	var ver map[string]string
 	if err := json.Unmarshal([]byte(out), &ver); err != nil || ver["version"] == "" {
 		t.Fatalf("unexpected version JSON: %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "project", "add", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("project add: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "project", "add", repoDir, "--json")
 	var addProjResp struct {
 		Project domain.Project `json:"project"`
 		Created bool           `json:"created"`
@@ -218,10 +218,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected project add output: %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "project", "list", "--json")
-	if err != nil {
-		t.Fatalf("project list: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "project", "list", "--json")
 	var projects []domain.Project
 	if err := json.Unmarshal([]byte(out), &projects); err != nil || len(projects) != 1 {
 		t.Fatalf("expected 1 project, got %s (err=%v)", out, err)
@@ -231,7 +228,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		TextDeltas:   []string{"First turn done."},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "Initial task",
 		"--project", repoDir,
 		"--provider", "mock",
@@ -239,9 +236,6 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		"--title", "CLI Integration Thread",
 		"--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
 	var startResp struct {
 		Thread     domain.AppThread        `json:"thread"`
 		Run        domain.Run              `json:"run"`
@@ -265,13 +259,10 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		TextDeltas:   []string{"Second turn done."},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "send", tid, "Follow up message",
 		"--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread send: %v", err)
-	}
 	var sendResp struct {
 		Run domain.Run `json:"run"`
 	}
@@ -279,27 +270,18 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected thread send output: %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "checkpoint", "list", tid, "--json")
-	if err != nil {
-		t.Fatalf("checkpoint list: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "checkpoint", "list", tid, "--json")
 	var cps []domain.Checkpoint
 	if err := json.Unmarshal([]byte(out), &cps); err != nil || len(cps) < 3 {
 		t.Fatalf("expected >= 3 checkpoints (0,1,2), got %d: %s", len(cps), out)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "checkpoint", "diff", tid, "--checkpoint", "2", "--stat", "--json")
-	if err != nil {
-		t.Fatalf("checkpoint diff: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "checkpoint", "diff", tid, "--checkpoint", "2", "--stat", "--json")
 	if !strings.Contains(out, "app.txt") {
 		t.Fatalf("expected app.txt in checkpoint diff, got:\n%s", out)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "checkpoint", "rollback", tid, "1", "--force", "--json")
-	if err != nil {
-		t.Fatalf("checkpoint rollback: %v\n%s", err, out)
-	}
+	mustRunCLI(t, homeDir, adapters, "checkpoint", "rollback", tid, "1", "--force", "--json")
 	restoredBytes, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
 	if err != nil {
 		t.Fatalf("read restored app.txt: %v", err)
@@ -308,10 +290,7 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected app.txt restored to 'version 0\\n', got %q", string(restoredBytes))
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "thread", "fork", tid, "--title", "Forked CLI Thread", "--json")
-	if err != nil {
-		t.Fatalf("thread fork: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "thread", "fork", tid, "--title", "Forked CLI Thread", "--json")
 	var forkResp struct {
 		ThreadID domain.ThreadID `json:"threadId"`
 		Strategy string          `json:"strategy"`
@@ -320,32 +299,20 @@ func TestCLIEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected fork output: %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "thread", "switch-provider", string(forkResp.ThreadID), "--provider", "mock2", "--json")
-	if err != nil {
-		t.Fatalf("thread switch-provider: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "thread", "switch-provider", string(forkResp.ThreadID), "--provider", "mock2", "--json")
 	if !strings.Contains(out, "portable_context") {
 		t.Fatalf("expected portable_context strategy on cross-driver switch, got:\n%s", out)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "thread", "list", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("thread list: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "thread", "list", "--project", repoDir, "--json")
 	var shells []domain.ThreadShell
 	if err := json.Unmarshal([]byte(out), &shells); err != nil || len(shells) != 2 {
 		t.Fatalf("expected 2 threads in list, got %d (%s)", len(shells), out)
 	}
 
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "show", tid, "--json"); err != nil {
-		t.Fatalf("thread show: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "stop", string(forkResp.ThreadID), "--json"); err != nil {
-		t.Fatalf("thread stop: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "delete", string(forkResp.ThreadID), "--force", "--json"); err != nil {
-		t.Fatalf("thread delete: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "show", tid, "--json")
+	mustRunCLI(t, homeDir, adapters, "thread", "stop", string(forkResp.ThreadID), "--json")
+	mustRunCLI(t, homeDir, adapters, "thread", "delete", string(forkResp.ThreadID), "--force", "--json")
 
 	wfDir := filepath.Join(repoDir, ".xocode", "workflows")
 	if err := os.MkdirAll(wfDir, 0o755); err != nil {
@@ -387,10 +354,7 @@ steps:
 		t.Fatalf("write workflow yaml: %v", err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "defs", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("workflow defs: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "workflow", "defs", "--project", repoDir, "--json")
 	if !strings.Contains(out, `"name": "cli-demo"`) {
 		t.Fatalf("expected cli-demo in workflow defs, got:\n%s", out)
 	}
@@ -399,10 +363,7 @@ steps:
 		TextDeltas:   []string{"CLI workflow agent summary ok."},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "run", "cli-demo", "--project", repoDir, "--input", "who=xocode", "--key", "k1", "--json")
-	if err != nil {
-		t.Fatalf("workflow run: %v\n%s", err, out)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "workflow", "run", "cli-demo", "--project", repoDir, "--input", "who=xocode", "--key", "k1", "--json")
 	var wfRunResp struct {
 		Run  domain.WorkflowRun   `json:"run"`
 		Asks []domain.WorkflowAsk `json:"asks"`
@@ -411,22 +372,16 @@ steps:
 		t.Fatalf("expected paused workflow run, got %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "asks", "--run", string(wfRunResp.Run.ID), "--json")
-	if err != nil {
-		t.Fatalf("workflow asks: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "workflow", "asks", "--run", string(wfRunResp.Run.ID), "--json")
 	var asks []domain.WorkflowAsk
 	if err := json.Unmarshal([]byte(out), &asks); err != nil || len(asks) != 1 {
 		t.Fatalf("expected 1 open ask, got %s (err=%v)", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"workflow", "answer", string(wfRunResp.Run.ID), string(asks[0].ID),
 		"--choice", "approve", "--resume", "--json",
 	)
-	if err != nil {
-		t.Fatalf("workflow answer --resume: %v\n%s", err, out)
-	}
 	var ansResp struct {
 		Run domain.WorkflowRun `json:"run"`
 	}
@@ -434,12 +389,8 @@ steps:
 		t.Fatalf("expected completed workflow after answer --resume, got %s (err=%v)", out, err)
 	}
 
-	if _, _, err := runCLI(t, homeDir, adapters, "workflow", "show", string(wfRunResp.Run.ID), "--json"); err != nil {
-		t.Fatalf("workflow show: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "workflow", "list", "--status", "completed", "--json"); err != nil {
-		t.Fatalf("workflow list: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "workflow", "show", string(wfRunResp.Run.ID), "--json")
+	mustRunCLI(t, homeDir, adapters, "workflow", "list", "--status", "completed", "--json")
 
 	signalContent := `
 name: cli-signal
@@ -458,10 +409,7 @@ steps:
 	if err := os.WriteFile(filepath.Join(wfDir, "cli-signal.yaml"), []byte(signalContent), 0o644); err != nil {
 		t.Fatalf("write signal workflow yaml: %v", err)
 	}
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "run", "cli-signal", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("workflow run cli-signal: %v\n%s", err, out)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "workflow", "run", "cli-signal", "--project", repoDir, "--json")
 	var signalRunResp struct {
 		Run domain.WorkflowRun `json:"run"`
 	}
@@ -473,12 +421,9 @@ steps:
 		Steps []domain.WorkflowStep `json:"steps"`
 		Asks  []domain.WorkflowAsk  `json:"asks"`
 	}
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"workflow", "signal", "--workflow", "cli-signal", "--channel", "cli-published", "--value", `"ready"`, "--json",
 	)
-	if err != nil {
-		t.Fatalf("workflow signal: %v\n%s", err, out)
-	}
 	if err := json.Unmarshal([]byte(out), &signalResp); err != nil || signalResp.Run.ID != signalRunResp.Run.ID || signalResp.Run.Status != domain.WorkflowRunPaused {
 		t.Fatalf("expected the signal to resume the run into its ask, got %s (err=%v)", out, err)
 	}
@@ -487,12 +432,9 @@ steps:
 	); err == nil || !strings.Contains(err.Error(), "nothing is waiting") {
 		t.Fatalf("expected a signal with nothing waiting to fail, got %v", err)
 	}
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"workflow", "withdraw", string(signalRunResp.Run.ID), "confirm", "--reason", "too late", "--json",
 	)
-	if err != nil {
-		t.Fatalf("workflow withdraw: %v\n%s", err, out)
-	}
 	if err := json.Unmarshal([]byte(out), &withdrawResp); err != nil || withdrawResp.Run.Status != domain.WorkflowRunCompleted || len(withdrawResp.Steps) != 3 || len(withdrawResp.Asks) != 1 {
 		t.Fatalf("expected withdrawal to complete the run, got %s (err=%v)", out, err)
 	}
@@ -500,29 +442,17 @@ steps:
 		t.Fatalf("unexpected withdrawn workflow detail: %s", out)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "custom-acp", "--command", "echo", "--arg", "--stdio", "--json")
-	if err != nil {
-		t.Fatalf("provider add-acp: %v", err)
-	}
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
-	if err != nil {
-		t.Fatalf("provider list: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "provider", "add-acp", "custom-acp", "--command", "echo", "--arg", "--stdio", "--json")
+	out = mustRunCLI(t, homeDir, adapters, "provider", "list", "--json")
 	if !strings.Contains(out, `"instanceId": "custom-acp"`) {
 		t.Fatalf("expected custom-acp in provider list, got:\n%s", out)
 	}
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "status", "--json")
-	if err != nil {
-		t.Fatalf("provider status: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "provider", "status", "--json")
 	if !strings.Contains(out, `"instanceId": "claude"`) {
 		t.Fatalf("expected claude in provider status, got:\n%s", out)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "doctor", "--fix", "--json")
-	if err != nil {
-		t.Fatalf("doctor --fix: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "doctor", "--fix", "--json")
 	var doc app.DoctorReport
 	if err := json.Unmarshal([]byte(out), &doc); err != nil || !doc.Healthy || !doc.Fix.Vacuumed {
 		t.Fatalf("unexpected doctor --fix report: %s (err=%v)", out, err)
@@ -605,25 +535,19 @@ steps:
 		t.Fatalf("write yaml: %v", err)
 	}
 
-	out, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("workflow run 1: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
 	var run1 struct {
 		Run domain.WorkflowRun `json:"run"`
 	}
 	if err := json.Unmarshal([]byte(out), &run1); err != nil {
 		t.Fatalf("unmarshal run 1: %v", err)
 	}
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "cancel", string(run1.Run.ID), "--reason", "not needed")
+	out, _, err := runCLI(t, homeDir, adapters, "workflow", "cancel", string(run1.Run.ID), "--reason", "not needed")
 	if err != nil || !strings.Contains(out, "Cancelled workflow run") {
 		t.Fatalf("workflow cancel: out=%q err=%v", out, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("workflow run 2: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "workflow", "run", "pause-gate", "--project", repoDir, "--json")
 	var run2 struct {
 		Run  domain.WorkflowRun   `json:"run"`
 		Asks []domain.WorkflowAsk `json:"asks"`
@@ -631,9 +555,7 @@ steps:
 	if err := json.Unmarshal([]byte(out), &run2); err != nil || len(run2.Asks) != 1 {
 		t.Fatalf("unmarshal run 2: %v (%s)", err, out)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "workflow", "answer", string(run2.Run.ID), string(run2.Asks[0].ID), "--text", "yes"); err != nil {
-		t.Fatalf("workflow answer: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "workflow", "answer", string(run2.Run.ID), string(run2.Asks[0].ID), "--text", "yes")
 	out, _, err = runCLI(t, homeDir, adapters, "workflow", "resume", string(run2.Run.ID), "--json")
 	if err != nil || !strings.Contains(out, `"status": "completed"`) {
 		t.Fatalf("workflow resume: out=%q err=%v", out, err)
@@ -662,10 +584,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 
-	out, _, err := runCLI(t, homeDir, adapters, "config", "show", "--json")
-	if err != nil {
-		t.Fatalf("config show --json: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, adapters, "config", "show", "--json")
 	var cfgResp struct {
 		Defaults struct {
 			Effort           string `json:"effort"`
@@ -689,7 +608,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("config show human: out=%q err=%v", humanCfg, err)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"provider", "add-acp", "acp-models",
 		"--command", "echo",
 		"--default-model", "alpha",
@@ -698,9 +617,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		"--model", "alpha",
 		"--json",
 	)
-	if err != nil {
-		t.Fatalf("provider add-acp --model: %v", err)
-	}
 	var addACPResp struct {
 		Provider config.ProviderInstanceConfig `json:"provider"`
 	}
@@ -712,10 +628,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	}
 
 	relative := filepath.Join("bin", "agent")
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "add-acp", "acp-relative", "--command", relative, "--json")
-	if err != nil {
-		t.Fatalf("provider add-acp relative command: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "provider", "add-acp", "acp-relative", "--command", relative, "--json")
 	var relativeResp struct {
 		Provider config.ProviderInstanceConfig `json:"provider"`
 	}
@@ -725,17 +638,12 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 	if want, _ := filepath.Abs(relative); relativeResp.Provider.Command != want {
 		t.Fatalf("relative command stored as %q, want %q", relativeResp.Provider.Command, want)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.acp-relative.command", relative); err != nil {
-		t.Fatalf("config set relative command: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "config", "set", "providers.acp-relative.command", relative)
 	if saved, _ := config.LoadFromDir(homeDir); !filepath.IsAbs(saved.Providers["acp-relative"].Command) {
 		t.Fatalf("config set stored the relative command %q", saved.Providers["acp-relative"].Command)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "list", "--json")
-	if err != nil {
-		t.Fatalf("provider list --json: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "provider", "list", "--json")
 	var listed []struct {
 		InstanceID   string `json:"instanceId"`
 		DefaultModel string `json:"defaultModel"`
@@ -764,10 +672,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("expected acp-models and mock in provider list, got %+v", listed)
 	}
 
-	out, _, err = runCLI(t, homeDir, adapters, "provider", "models", "mock", "--json")
-	if err != nil {
-		t.Fatalf("provider models mock --json: %v", err)
-	}
+	out = mustRunCLI(t, homeDir, adapters, "provider", "models", "mock", "--json")
 	var modelsResp []struct {
 		InstanceID   string               `json:"instanceId"`
 		DefaultModel string               `json:"defaultModel"`
@@ -780,18 +685,12 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		t.Fatalf("unexpected mock models payload: %+v", modelsResp[0])
 	}
 
-	humanModels, _, err := runCLI(t, homeDir, adapters, "provider", "models", "mock")
-	if err != nil {
-		t.Fatalf("provider models mock human: %v", err)
-	}
+	humanModels := mustRunCLI(t, homeDir, adapters, "provider", "models", "mock")
 	if !strings.Contains(humanModels, "* "+modelsResp[0].DefaultModel) || !strings.Contains(humanModels, "200k") || !strings.Contains(humanModels, "fast") {
 		t.Fatalf("expected default marker, context window, and fast badge in human models output:\n%s", humanModels)
 	}
 
-	fallbackModels, _, err := runCLI(t, homeDir, adapters, "provider", "models", "--live=false", "--json")
-	if err != nil {
-		t.Fatalf("provider models --live=false --json: %v", err)
-	}
+	fallbackModels := mustRunCLI(t, homeDir, adapters, "provider", "models", "--live=false", "--json")
 	var allModels []struct {
 		InstanceID string `json:"instanceId"`
 		Source     string `json:"source"`
@@ -813,7 +712,7 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		TextDeltas:   []string{"First turn with effort and fast"},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "Start with options",
 		"--project", repoDir,
 		"--provider", "mock",
@@ -822,9 +721,6 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		"--fast",
 		"--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread start with effort/fast: %v", err)
-	}
 	var startResp struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -839,16 +735,13 @@ func TestCLIModelOptionsProviderModelsAndConfigShow(t *testing.T) {
 		TextDeltas:   []string{"Second turn with updated model"},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "send", string(startResp.Thread.ID), "Switch model and effort",
 		"--model", "mock-model-2",
 		"--effort", "xhigh",
 		"--fast=false",
 		"--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread send with model/effort/fast: %v", err)
-	}
 	var sendResp struct {
 		Projection domain.ThreadProjection `json:"projection"`
 	}
@@ -871,10 +764,7 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 		{"provider", "enable", "vault-acp", "--json"},
 		{"config", "show", "--json"},
 	} {
-		out, _, err := runCLI(t, homeDir, nil, args...)
-		if err != nil {
-			t.Fatalf("%v: %v", args, err)
-		}
+		out := mustRunCLI(t, homeDir, nil, args...)
 		if strings.Contains(out, token) {
 			t.Fatalf("%v printed the provider's environment value: %s", args, out)
 		}
@@ -899,17 +789,12 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key"); err != nil {
-		t.Fatalf("config set auth_method: %v", err)
-	}
+	mustRunCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key")
 	if cfg, err := config.LoadFromDir(homeDir); err != nil || cfg.Providers["antigravity"].AuthMethod != "gemini-api-key" {
 		t.Fatalf("auth_method was not saved: %+v (err %v)", cfg.Providers["antigravity"], err)
 	}
 
-	out, _, err := runCLI(t, homeDir, nil, "provider", "status", "--json")
-	if err != nil {
-		t.Fatalf("provider status: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, nil, "provider", "status", "--json")
 	var probes []provider.ProbeResult
 	if err := json.Unmarshal([]byte(out), &probes); err != nil {
 		t.Fatalf("decode status: %v\n%s", err, out)
@@ -1025,10 +910,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 	if installed.Driver != domain.DriverACP || installed.Command != wantCommand || !slices.Equal(installed.Args, []string{"acp"}) || installed.Env["DEMO_CHANNEL"] != "1.0.0" {
 		t.Fatalf("installed provider = %+v, want an ACP provider launching %s acp", installed, wantCommand)
 	}
-	statusOut, _, err := runCLI(t, homeDir, nil, "provider", "status", "--json")
-	if err != nil {
-		t.Fatalf("provider status: %v", err)
-	}
+	statusOut := mustRunCLI(t, homeDir, nil, "provider", "status", "--json")
 	var probes []provider.ProbeResult
 	if err := json.Unmarshal([]byte(statusOut), &probes); err != nil {
 		t.Fatalf("decode status: %v\n%s", err, statusOut)
@@ -1078,16 +960,13 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 
 	// Start a thread via CLI, then seed serviceTier="default" as saved by the TUI picker.
 	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"init"}, DelayPerStep: 5 * time.Millisecond})
-	out, _, err := runCLI(t, homeDir, adapters,
+	out := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "Initial prompt",
 		"--project", repoDir,
 		"--provider", "mock",
 		"--model", "mock-model-1",
 		"--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
 	var startResp struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -1113,13 +992,10 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	_ = a.Close(ctx)
 
 	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast on"}, DelayPerStep: 5 * time.Millisecond})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "send", string(startResp.Thread.ID), "Enable fast",
 		"--fast", "--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread send --fast: %v", err)
-	}
 	var sendResp struct {
 		Projection domain.ThreadProjection `json:"projection"`
 	}
@@ -1151,13 +1027,10 @@ func TestThreadSendFastFlagReconcilesSavedServiceTier(t *testing.T) {
 	_ = a.Close(ctx)
 
 	mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"fast off"}, DelayPerStep: 5 * time.Millisecond})
-	out, _, err = runCLI(t, homeDir, adapters,
+	out = mustRunCLI(t, homeDir, adapters,
 		"thread", "send", string(startResp.Thread.ID), "Disable fast",
 		"--fast=false", "--wait", "--json",
 	)
-	if err != nil {
-		t.Fatalf("thread send --fast=false: %v", err)
-	}
 	if err := json.Unmarshal([]byte(out), &sendResp); err != nil {
 		t.Fatalf("unmarshal sendResp 2: %v", err)
 	}
@@ -1363,9 +1236,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	}
 	secondTerminal := func(args ...string) {
 		t.Helper()
-		if _, _, err := runCLI(t, homeDir, adapters, args...); err != nil {
-			t.Fatalf("%v from a second terminal: %v", args, err)
-		}
+		mustRunCLI(t, homeDir, adapters, args...)
 	}
 	waiting := wait("an approval request", func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
@@ -1491,10 +1362,7 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 		t.Fatalf("wait for the secret request: %v", err)
 	}
 
-	out, _, err := runCLI(t, homeDir, adapters, "thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID), "--answer", "value="+secret, "--json")
-	if err != nil {
-		t.Fatalf("answer from a second terminal: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, adapters, "thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID), "--answer", "value="+secret, "--json")
 	if response := <-answered; response.Status != orchestrator.SecretStatusSaved || response.Value != secret {
 		t.Fatalf("the running process should receive the secret, got %+v", response)
 	}
@@ -1544,9 +1412,7 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 			t.Fatalf("a blank %q must be rejected instead of approving", blank)
 		}
 	}
-	if _, _, err := runCLI(t, printed[2], adapters, printed[3:]...); err != nil {
-		t.Fatalf("run the printed command %v: %v", printed, err)
-	}
+	mustRunCLI(t, printed[2], adapters, printed[3:]...)
 	if err := <-done; err != nil {
 		t.Fatalf("thread start: %v", err)
 	}
@@ -1581,9 +1447,7 @@ func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
 	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "always"); err == nil {
 		t.Fatal("approving with a decision the request never offered must fail")
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "deny"); err != nil {
-		t.Fatalf("deny: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "approve", threadID, requestID, "--decision", "deny")
 	if err := <-done; err != nil {
 		t.Fatalf("thread start: %v", err)
 	}
@@ -1603,11 +1467,8 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	out, _, err := runCLI(t, homeDir, adapters,
+	out := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--title", "other", "--json")
-	if err != nil {
-		t.Fatalf("create the other thread: %v", err)
-	}
 	var other struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -1640,19 +1501,13 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	mine := strings.Fields(stdout.String())[1]
 	waitForThread(t, homeDir, adapters, mine, "the running turn", providerTurnRunning(0))
 
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", string(other.Thread.ID), "clean", "--queue", "--wait=false"); err != nil {
-		t.Fatalf("send to the other thread from a second terminal: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "send", string(other.Thread.ID), "clean", "--queue", "--wait=false")
 	pending := waitForThread(t, homeDir, adapters, string(other.Thread.ID), "the other approval", func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
 	printed := printedCommand(t, ctx, &stderr, done, string(pending.RuntimeRequests[0].ID)+" --decision accept")
-	if _, _, err := runCLI(t, homeDir, adapters, printed[3:]...); err != nil {
-		t.Fatalf("run the printed command %v: %v", printed, err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false"); err != nil {
-		t.Fatalf("steer the waited run: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, printed[3:]...)
+	mustRunCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false")
 	if err := <-done; err != nil {
 		t.Fatalf("thread start: %v", err)
 	}
@@ -1677,10 +1532,7 @@ func unsettledEffects(t *testing.T, homeDir string) int {
 
 func showThread(t *testing.T, homeDir string, adapters []provider.ProviderAdapter, threadID string) domain.ThreadProjection {
 	t.Helper()
-	out, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID, "--json")
-	if err != nil {
-		t.Fatalf("thread show: %v", err)
-	}
+	out := mustRunCLI(t, homeDir, adapters, "thread", "show", threadID, "--json")
 	var proj domain.ThreadProjection
 	if err := json.Unmarshal([]byte(out), &proj); err != nil {
 		t.Fatalf("decode thread: %v\n%s", err, out)
@@ -1730,10 +1582,7 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	}))}
 	run := func(args ...string) string {
 		t.Helper()
-		out, _, err := runCLI(t, homeDir, adapters, args...)
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, out)
-		}
+		out := mustRunCLI(t, homeDir, adapters, args...)
 		if left := unsettledEffects(t, homeDir); left != 0 {
 			t.Fatalf("%v exited with %d effects unfinished", args, left)
 		}
@@ -1773,9 +1622,7 @@ func TestThreadRetryRecoversAFailedWorktreeSetup(t *testing.T) {
 	repoDir := filepath.Join(t.TempDir(), "setup")
 	initCLITestRepo(t, repoDir)
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))}
-	if _, _, err := runCLI(t, homeDir, adapters, "project", "add", repoDir); err != nil {
-		t.Fatalf("project add: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir)
 	st, err := store.Open(context.Background(), filepath.Join(homeDir, "state.db"))
 	if err != nil {
 		t.Fatalf("open state database: %v", err)
@@ -1816,11 +1663,7 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 	defer cancel()
 	run := func(args ...string) string {
 		t.Helper()
-		out, _, err := runCLI(t, homeDir, adapters, args...)
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, out)
-		}
-		return out
+		return mustRunCLI(t, homeDir, adapters, args...)
 	}
 	threadID := strings.Fields(run(
 		"thread", "start", "first", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
@@ -1996,11 +1839,7 @@ func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testi
 	}
 	run := func(args ...string) string {
 		t.Helper()
-		out, _, err := runCLI(t, homeDir, adapters, args...)
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, out)
-		}
-		return out
+		return mustRunCLI(t, homeDir, adapters, args...)
 	}
 	stored := func() []string {
 		matches, err := filepath.Glob(filepath.Join(homeDir, "attachments", "*", "*"))
@@ -2067,11 +1906,7 @@ func TestMergeBackHandsAForkToItsParent(t *testing.T) {
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	run := func(args ...string) string {
 		t.Helper()
-		out, _, err := runCLI(t, homeDir, adapters, args...)
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, out)
-		}
-		return out
+		return mustRunCLI(t, homeDir, adapters, args...)
 	}
 
 	parent := strings.Fields(run("thread", "start", "groundwork", "--project", repoDir, "--provider", "mock", "--model", "mock-1"))[1]
@@ -2156,9 +1991,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	waitForThread(t, homeDir, adapters, threadID, "the queued task report", func(p domain.ThreadProjection) bool {
 		return len(p.Runs) == 2
 	})
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", threadID, "wrap up", "--steer"); err != nil {
-		t.Fatalf("finish the parent turn: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "send", threadID, "wrap up", "--steer")
 	if err := <-done; err != nil {
 		t.Fatalf("thread start: %v\n%s", err, stderr.String())
 	}
@@ -2166,10 +1999,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 		t.Fatalf("the waiting command should print the answer to the task report, got %q", printed)
 	}
 	task := showThread(t, homeDir, adapters, threadID).Subagents[0]
-	shown, _, err := runCLI(t, homeDir, adapters, "thread", "show", threadID)
-	if err != nil {
-		t.Fatalf("thread show: %v", err)
-	}
+	shown := mustRunCLI(t, homeDir, adapters, "thread", "show", threadID)
 	for _, want := range []string{"find the cause", "completed", string(*task.ChildThreadID), "The child found it."} {
 		_, subagents, _ := strings.Cut(shown, "Subagents (1):")
 		listed, _, _ := strings.Cut(subagents, "\n\n")
@@ -2291,11 +2121,8 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 		}
 		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
-		out, _, err := runCLI(t, homeDir, adapters,
+		out := mustRunCLI(t, homeDir, adapters,
 			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--effort", "minimal", "--json")
-		if err != nil {
-			t.Fatalf("thread start with default use_worktree: %v", err)
-		}
 		var started struct {
 			Thread domain.AppThread `json:"thread"`
 		}
@@ -2309,11 +2136,8 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 			t.Fatalf("expected effort=minimal preserved, got %+v", started.Thread.ModelSelection.Options)
 		}
 
-		out, _, err = runCLI(t, homeDir, adapters,
+		out = mustRunCLI(t, homeDir, adapters,
 			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false", "--json")
-		if err != nil {
-			t.Fatalf("thread start with --worktree=false: %v", err)
-		}
 		var noWT struct {
 			Thread domain.AppThread `json:"thread"`
 		}
@@ -2330,11 +2154,8 @@ func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 		}
 
 		homeBranch := t.TempDir()
-		out, _, err = runCLI(t, homeBranch, adapters,
+		out = mustRunCLI(t, homeBranch, adapters,
 			"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--branch", "feat-implied-wt", "--json")
-		if err != nil {
-			t.Fatalf("thread start with --branch implying worktree: %v", err)
-		}
 		var implied struct {
 			Thread domain.AppThread `json:"thread"`
 		}
@@ -2401,30 +2222,19 @@ steps:
 		}
 		adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
-		out, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "two-gates", "--project", repoDir)
-		if err != nil {
-			t.Fatalf("workflow run: %v", err)
-		}
+		out := mustRunCLI(t, homeDir, adapters, "workflow", "run", "two-gates", "--project", repoDir)
 		if !strings.Contains(out, "workflow answer ") || !strings.Contains(out, "--choice go --resume") || !strings.Contains(out, "--choice abort") {
 			t.Fatalf("expected workflow run to print actionable answer commands, got:\n%s", out)
 		}
 
-		asksOut, _, err := runCLI(t, homeDir, adapters, "workflow", "asks", "--json")
-		if err != nil {
-			t.Fatalf("workflow asks: %v", err)
-		}
+		asksOut := mustRunCLI(t, homeDir, adapters, "workflow", "asks", "--json")
 		var asks []domain.WorkflowAsk
 		if err := json.Unmarshal([]byte(asksOut), &asks); err != nil || len(asks) != 1 {
 			t.Fatalf("expected 1 open ask, got %s (err=%v)", asksOut, err)
 		}
-		if _, _, err := runCLI(t, homeDir, adapters, "workflow", "answer", string(asks[0].WorkflowRunID), string(asks[0].ID), "--choice", "go"); err != nil {
-			t.Fatalf("workflow answer first gate: %v", err)
-		}
+		mustRunCLI(t, homeDir, adapters, "workflow", "answer", string(asks[0].WorkflowRunID), string(asks[0].ID), "--choice", "go")
 
-		resumeOut, _, err := runCLI(t, homeDir, adapters, "workflow", "resume", string(asks[0].WorkflowRunID))
-		if err != nil {
-			t.Fatalf("workflow resume: %v", err)
-		}
+		resumeOut := mustRunCLI(t, homeDir, adapters, "workflow", "resume", string(asks[0].WorkflowRunID))
 		if !strings.Contains(resumeOut, "Pending ask ") || !strings.Contains(resumeOut, "--choice ship --resume") {
 			t.Fatalf("expected workflow resume to print the second pending ask and answer command, got:\n%s", resumeOut)
 		}
@@ -2437,10 +2247,7 @@ steps:
 			&cliFailingDiscoverAdapter{Adapter: mock.New(mock.WithInstanceID("mock-fail-live"))},
 		}
 
-		out, _, err := runCLI(t, homeDir, adapters, "provider", "models", "--json")
-		if err != nil {
-			t.Fatalf("provider models --json: %v", err)
-		}
+		out := mustRunCLI(t, homeDir, adapters, "provider", "models", "--json")
 		var entries []struct {
 			InstanceID string `json:"instanceId"`
 			Available  bool   `json:"available"`
@@ -2462,10 +2269,7 @@ steps:
 			t.Fatalf("mock-fail-live missing from provider models output: %+v", entries)
 		}
 
-		docOut, _, err := runCLI(t, homeDir, adapters, "doctor")
-		if err != nil {
-			t.Fatalf("doctor: %v", err)
-		}
+		docOut := mustRunCLI(t, homeDir, adapters, "doctor")
 		for _, want := range []string{"Git:               available", "Events / Receipts: ", "Providers:", "mock-fail-live [mock]: available"} {
 			if !strings.Contains(docOut, want) {
 				t.Fatalf("doctor output missing %q:\n%s", want, docOut)
@@ -2768,11 +2572,8 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 			t.Fatalf("expected standalone thread start with prompt and --wait=false to fail cleanly, got: %v", err)
 		}
 
-		idleOut, _, err := runCLI(t, standaloneHome, standaloneAdapters,
+		idleOut := mustRunCLI(t, standaloneHome, standaloneAdapters,
 			"thread", "start", "--project", standaloneRepo, "--provider", "mock", "--model", "mock-1", "--title", "Idle", "--wait=false", "--json")
-		if err != nil {
-			t.Fatalf("idle thread start --wait=false should succeed: %v", err)
-		}
 		var idleResp struct {
 			Thread domain.AppThread `json:"thread"`
 		}
@@ -2784,10 +2585,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 			!strings.Contains(err.Error(), "running xocode session") {
 			t.Fatalf("expected standalone thread send --wait=false to fail cleanly, got: %v", err)
 		}
-		showAfter, _, err := runCLI(t, standaloneHome, standaloneAdapters, "thread", "show", string(idleResp.Thread.ID), "--json")
-		if err != nil {
-			t.Fatalf("thread show after rejected --wait=false: %v", err)
-		}
+		showAfter := mustRunCLI(t, standaloneHome, standaloneAdapters, "thread", "show", string(idleResp.Thread.ID), "--json")
 		var projAfter domain.ThreadProjection
 		if err := json.Unmarshal([]byte(showAfter), &projAfter); err != nil {
 			t.Fatalf("unmarshal projAfter: %v", err)
@@ -2872,16 +2670,11 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	adapters := []provider.ProviderAdapter{mockAdapter}
 
-	if _, _, err := runCLI(t, homeDir, adapters, "project", "add", repoDir, "--title", "Atlas"); err != nil {
-		t.Fatalf("project add: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir, "--title", "Atlas")
 
-	out1, _, err := runCLI(t, homeDir, adapters,
+	out1 := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
 		"--worktree", "--branch", "feat-prefix", "--title", "Thread One", "--json")
-	if err != nil {
-		t.Fatalf("thread start 1: %v", err)
-	}
 	var start1 struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -2890,12 +2683,9 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	}
 	tid1 := string(start1.Thread.ID)
 
-	out2, _, err := runCLI(t, homeDir, adapters,
+	out2 := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
 		"--title", "Thread Two", "--json")
-	if err != nil {
-		t.Fatalf("thread start 2: %v", err)
-	}
 	var start2 struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -2904,10 +2694,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	}
 	tid2 := string(start2.Thread.ID)
 
-	diffOut, _, err := runCLI(t, homeDir, adapters, "checkpoint", "diff", tid1[:12])
-	if err != nil {
-		t.Fatalf("checkpoint diff with 0 checkpoints: %v", err)
-	}
+	diffOut := mustRunCLI(t, homeDir, adapters, "checkpoint", "diff", tid1[:12])
 	if !strings.Contains(diffOut, "No checkpoints captured yet") {
 		t.Fatalf("expected friendly 0-checkpoint message, got: %q", diffOut)
 	}
@@ -2943,14 +2730,9 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 		TextDeltas:   []string{"Inspected."},
 		DelayPerStep: 5 * time.Millisecond,
 	})
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Run inspection"); err != nil {
-		t.Fatalf("thread send by prefix: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Run inspection")
 
-	listOut, _, err := runCLI(t, homeDir, adapters, "thread", "list")
-	if err != nil {
-		t.Fatalf("thread list: %v", err)
-	}
+	listOut := mustRunCLI(t, homeDir, adapters, "thread", "list")
 	for _, want := range []string{"PROJECT", "BRANCH", "UPDATED", "Atlas", "feat-prefix (wt)"} {
 		if !strings.Contains(listOut, want) {
 			t.Fatalf("expected %q in enriched thread list:\n%s", want, listOut)
@@ -2966,10 +2748,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	})
 	_, _, _ = runCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Trigger auth error")
 
-	showOut, _, err := runCLI(t, homeDir, adapters, "thread", "show", tid1[:12])
-	if err != nil {
-		t.Fatalf("thread show by prefix: %v", err)
-	}
+	showOut := mustRunCLI(t, homeDir, adapters, "thread", "show", tid1[:12])
 	for _, want := range []string{"Usage:", "used=1500/200000", "cost=$0.0125", "Tools (1):", "ls -la", "Plans (1):", "Inspect files", "failure [permission_error]: API key rejected"} {
 		if !strings.Contains(showOut, want) {
 			t.Fatalf("expected %q in enriched thread show:\n%s", want, showOut)
@@ -2992,10 +2771,7 @@ steps:
 	if err := os.WriteFile(filepath.Join(wfDir, "prefix-wf.yaml"), []byte(wfYAML), 0o644); err != nil {
 		t.Fatalf("write wf: %v", err)
 	}
-	wfOut, _, err := runCLI(t, homeDir, adapters, "workflow", "run", "prefix-wf", "--project", repoDir, "--json")
-	if err != nil {
-		t.Fatalf("workflow run: %v", err)
-	}
+	wfOut := mustRunCLI(t, homeDir, adapters, "workflow", "run", "prefix-wf", "--project", repoDir, "--json")
 	var wfResp struct {
 		Run  domain.WorkflowRun   `json:"run"`
 		Asks []domain.WorkflowAsk `json:"asks"`
@@ -3009,9 +2785,7 @@ steps:
 	if out, _, err := runCLI(t, homeDir, adapters, "workflow", "show", wrid[:12]); err != nil || !strings.Contains(out, wrid) {
 		t.Fatalf("workflow show by prefix: out=%q err=%v", out, err)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "workflow", "answer", wrid[:12], askID[:12], "--choice", "yes", "--resume"); err != nil {
-		t.Fatalf("workflow answer by prefix: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "workflow", "answer", wrid[:12], askID[:12], "--choice", "yes", "--resume")
 }
 
 func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
@@ -3029,9 +2803,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if _, _, err := runCLI(t, homeDir, adapters, "config", "init"); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected config init without --force to fail, got: %v", err)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "config", "init", "--force"); err != nil {
-		t.Fatalf("config init --force: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "config", "init", "--force")
 
 	for _, kv := range [][2]string{
 		{"defaults.provider", "codex"},
@@ -3047,9 +2819,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 		{"settlement.keep_threads_with_pull_requests", "true"},
 		{"providers.codex.display_name", "Codex CLI"},
 	} {
-		if _, _, err := runCLI(t, homeDir, adapters, "config", "set", kv[0], kv[1]); err != nil {
-			t.Fatalf("config set %s=%s: %v", kv[0], kv[1], err)
-		}
+		mustRunCLI(t, homeDir, adapters, "config", "set", kv[0], kv[1])
 	}
 	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "unknown.key", "val"); err == nil {
 		t.Fatalf("expected error for unknown config key")
@@ -3070,12 +2840,8 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 		t.Fatalf("unexpected saved config: %+v", cfg)
 	}
 
-	if _, _, err := runCLI(t, homeDir, adapters, "provider", "add-acp", "temp-acp", "--command", "echo"); err != nil {
-		t.Fatalf("provider add-acp: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "provider", "disable", "codex"); err != nil {
-		t.Fatalf("provider disable codex: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "provider", "add-acp", "temp-acp", "--command", "echo")
+	mustRunCLI(t, homeDir, adapters, "provider", "disable", "codex")
 	cfg, err = config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("config.LoadFromDir after disabling active default provider: %v", err)
@@ -3086,9 +2852,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if cfg.Defaults.Provider != "claude" {
 		t.Fatalf("expected defaults.provider to fall back to claude after disabling codex, got %q", cfg.Defaults.Provider)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "providers.claude.enabled", "false"); err != nil {
-		t.Fatalf("config set providers.claude.enabled=false: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "config", "set", "providers.claude.enabled", "false")
 	cfg, err = config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("config.LoadFromDir after disabling claude via config set: %v", err)
@@ -3096,12 +2860,8 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if cfg.Defaults.Provider != "temp-acp" {
 		t.Fatalf("expected defaults.provider to fall back to temp-acp, got %q", cfg.Defaults.Provider)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "claude"); err != nil {
-		t.Fatalf("provider enable claude: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "provider", "enable", "codex"); err != nil {
-		t.Fatalf("provider enable codex: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "provider", "enable", "claude")
+	mustRunCLI(t, homeDir, adapters, "provider", "enable", "codex")
 	cfg, err = config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("config.LoadFromDir after re-enabling providers: %v", err)
@@ -3112,20 +2872,15 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if _, _, err := runCLI(t, homeDir, adapters, "provider", "remove", "claude"); err == nil || !strings.Contains(err.Error(), "disable") {
 		t.Fatalf("expected error removing built-in provider, got: %v", err)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "provider", "remove", "temp-acp"); err != nil {
-		t.Fatalf("provider remove temp-acp: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "provider", "remove", "temp-acp")
 	cfg, _ = config.LoadFromDir(homeDir)
 	if _, exists := cfg.Providers["temp-acp"]; exists {
 		t.Fatalf("expected temp-acp removed from config")
 	}
 
-	out, _, err := runCLI(t, homeDir, adapters,
+	out := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
 		"--worktree=false", "--title", "Original Name", "--json")
-	if err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
 	var started struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -3134,29 +2889,18 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	}
 	prefix := string(started.Thread.ID)[:12]
 
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "rename", prefix, "Updated", "Title"); err != nil {
-		t.Fatalf("thread rename: %v", err)
-	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "mode", prefix, "--mode", "full-access", "--interaction", "default"); err != nil {
-		t.Fatalf("thread mode: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "rename", prefix, "Updated", "Title")
+	mustRunCLI(t, homeDir, adapters, "thread", "mode", prefix, "--mode", "full-access", "--interaction", "default")
 	if _, _, err := runCLI(t, homeDir, adapters, "thread", "mode", prefix); err == nil {
 		t.Fatalf("expected thread mode with no flags to fail")
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "archive", prefix); err != nil {
-		t.Fatalf("thread archive: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "archive", prefix)
 	listActive, _, err := runCLI(t, homeDir, adapters, "thread", "list", "--json")
 	if err != nil || strings.Contains(listActive, string(started.Thread.ID)) {
 		t.Fatalf("expected archived thread hidden from default thread list, got: %s (err=%v)", listActive, err)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "unarchive", prefix); err != nil {
-		t.Fatalf("thread unarchive: %v", err)
-	}
-	showJSON, _, err := runCLI(t, homeDir, adapters, "thread", "show", prefix, "--json")
-	if err != nil {
-		t.Fatalf("thread show after management ops: %v", err)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "unarchive", prefix)
+	showJSON := mustRunCLI(t, homeDir, adapters, "thread", "show", prefix, "--json")
 	var proj domain.ThreadProjection
 	if err := json.Unmarshal([]byte(showJSON), &proj); err != nil {
 		t.Fatalf("unmarshal projection: %v", err)
@@ -3173,12 +2917,9 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 	initCLITestRepo(t, repoDir)
 	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
 
-	out, _, err := runCLI(t, homeDir, adapters,
+	out := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
 		"--worktree=false", "--title", "Auto Settle", "--json")
-	if err != nil {
-		t.Fatalf("thread start: %v", err)
-	}
 	var started struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -3187,10 +2928,7 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 	}
 	prefix := string(started.Thread.ID)[:12]
 
-	neverOut, _, err := runCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "never", "--json")
-	if err != nil {
-		t.Fatalf("thread auto-settle never: %v", err)
-	}
+	neverOut := mustRunCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "never", "--json")
 	var never struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -3201,10 +2939,7 @@ func TestCLIThreadAutoSettle(t *testing.T) {
 		t.Fatalf("expected never to set AutoSettleDisabledAt: %+v", never.Thread)
 	}
 
-	defaultOut, _, err := runCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "default", "--json")
-	if err != nil {
-		t.Fatalf("thread auto-settle default: %v", err)
-	}
+	defaultOut := mustRunCLI(t, homeDir, adapters, "thread", "auto-settle", prefix, "default", "--json")
 	var restored struct {
 		Thread domain.AppThread `json:"thread"`
 	}

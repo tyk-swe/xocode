@@ -780,11 +780,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 		s.mu.Unlock()
 		return claudeErr(domain.FailureClassTransportError, false, err)
 	}
-	messageID := input.Message.MessageID
-	ev := turn.scope.Event(provider.EventSteerUpdated)
-	ev.MessageID = &messageID
-	ev.SteerStatus = "completed"
-	s.emit(ev)
+	s.emit(turn.scope.SteerCompleted(input.Message.MessageID))
 	return nil
 }
 
@@ -1362,13 +1358,8 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 		return !s.outlivesTurnLocked(pr)
 	})
 
-	ev := turn.scope.Event(provider.EventTurnTerminal)
-	ev.RunOrdinal = turn.input.RunOrdinal
-	ev.TerminalStatus = termStatus
-	ev.Failure = domFailure
-	ev.ThreadDisposition = provider.ThreadDispositionReusable
-	ev.ProviderTurn = turn.providerTurn(turnStatus, "", &now)
-	s.emit(ev)
+	finished := turn.providerTurn(turnStatus, "", &now)
+	s.emit(turn.scope.TerminalEvent(finished, termStatus, provider.ThreadDispositionReusable, domFailure))
 }
 
 func (s *Session) handleControlRequest(req *ControlRequestMessage) {
@@ -1918,13 +1909,8 @@ func (s *Session) settleOnExit(exitErr error, intentionalClose bool) {
 
 	s.settleOpenTools(turn, toolStatus)
 
-	ev := turn.scope.Event(provider.EventTurnTerminal)
-	ev.RunOrdinal = turn.input.RunOrdinal
-	ev.TerminalStatus = termStatus
-	ev.Failure = failure
-	ev.ThreadDisposition = provider.ThreadDispositionBroken
-	ev.ProviderTurn = turn.providerTurn(turnStatus, "", &now)
-	s.emit(ev)
+	finished := turn.providerTurn(turnStatus, "", &now)
+	s.emit(turn.scope.TerminalEvent(finished, termStatus, provider.ThreadDispositionBroken, failure))
 }
 
 func (s *Session) emitSessionExited(exitErr error) {

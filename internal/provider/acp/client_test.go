@@ -47,6 +47,18 @@ func spawnFakeACPClient(t *testing.T, scenario string, opts ClientOptions) *Clie
 	return client
 }
 
+func openClientSession(t *testing.T, ctx context.Context, client *Client, cwd string) *NewSessionResponse {
+	t.Helper()
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := client.NewSession(ctx, cwd, nil)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	return sess
+}
+
 func TestACPClientHandshakeAndCapabilities(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -105,13 +117,7 @@ func TestACPClientLazyConfigModeAndModel(t *testing.T) {
 	defer cancel()
 
 	client := spawnFakeACPClient(t, "standard", ClientOptions{})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
 	// Unoffered mode must NOT fail (lazy config advertisement).
 	applied, err := client.SetMode(ctx, sess.SessionID, "nonexistent-mode")
@@ -188,13 +194,7 @@ func TestACPClientStreamingToolsPlanCommandsAndModes(t *testing.T) {
 		},
 	})
 
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
 	if _, err := client.LoadSession(ctx, sess.SessionID, t.TempDir(), nil); err != nil {
 		t.Fatalf("LoadSession: %v", err)
@@ -251,13 +251,7 @@ func TestACPClientPermissionApproveAndDecline(t *testing.T) {
 			}
 		},
 	})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
 	resp, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "ask_permission"}})
 	if err != nil {
@@ -315,13 +309,7 @@ func TestACPClientCancelGatedOnPromptActive(t *testing.T) {
 			}
 		},
 	})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
 	sent, err := client.Cancel(ctx, sess.SessionID)
 	if err != nil {
@@ -403,13 +391,7 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 			}
 		},
 	})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, root, nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, root)
 	if _, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "probe_client_methods"}}); err != nil {
 		t.Fatalf("Prompt(probe_client_methods): %v", err)
 	}
@@ -433,15 +415,9 @@ func TestACPClientProcessCrashTermination(t *testing.T) {
 			}
 		},
 	})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
-	_, err = client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "crash_now"}})
+	_, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "crash_now"}})
 	if err == nil {
 		t.Fatalf("expected Prompt to fail on agent process crash")
 	}
@@ -472,15 +448,9 @@ func TestACPClientChildClosingStdoutWithoutExitingTerminatesTransport(t *testing
 	defer cancel()
 
 	client := spawnFakeACPClient(t, "standard", ClientOptions{})
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	sess, err := client.NewSession(ctx, t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
+	sess := openClientSession(t, ctx, client, t.TempDir())
 
-	_, err = client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "close_stdout_wait_stdin"}})
+	_, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "close_stdout_wait_stdin"}})
 	if err == nil {
 		t.Fatalf("expected Prompt to fail when child closes stdout")
 	}
@@ -587,16 +557,36 @@ var fakeAgentModes = map[string][]string{
 	"antigravity_modes": {"default", "auto_edit", "yolo"},
 }
 
+func fakeModelOption(models ...string) map[string]any {
+	choices := make([]map[string]string, len(models))
+	for i, model := range models {
+		choices[i] = map[string]string{"value": "acp-model-" + strings.ToLower(model), "name": "ACP Model " + model}
+	}
+	return map[string]any{
+		"id": "model", "name": "Model", "category": "model", "type": "select",
+		"currentValue": "acp-model-a", "options": choices,
+	}
+}
+
+func fakeEffortOption(current string) map[string]any {
+	return map[string]any{
+		"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+		"currentValue": current,
+		"options": []map[string]string{
+			{"value": "low", "name": "Low"},
+			{"value": "medium", "name": "Medium"},
+			{"value": "high", "name": "High"},
+		},
+	}
+}
+
 func fakeModeOptions(modes []string, mode string) []map[string]any {
 	choices := make([]map[string]any, len(modes))
 	for i, m := range modes {
 		choices[i] = map[string]any{"value": m, "name": m}
 	}
 	return []map[string]any{
-		{
-			"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "acp-model-a",
-			"options": []map[string]any{{"value": "acp-model-a", "name": "ACP Model A"}},
-		},
+		fakeModelOption("A"),
 		{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": choices},
 	}
 }
@@ -624,6 +614,11 @@ func runFakeACPAgent(scenario string) {
 		writeMu.Lock()
 		_, _ = os.Stdout.Write(append(b, '\n'))
 		writeMu.Unlock()
+	}
+
+	sendResult := func(id json.RawMessage, value any) {
+		result, _ := json.Marshal(value)
+		send(RPCMessage{JSONRPC: JSONRPCVersion, ID: id, Result: result})
 	}
 
 	var respMu sync.Mutex
@@ -759,15 +754,13 @@ func runFakeACPAgent(scenario string) {
 					},
 				}
 			}
-			resRaw, _ := json.Marshal(result)
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, result)
 
 		case MethodAuthenticate:
 			var req AuthenticateRequest
 			_ = json.Unmarshal(msg.Params, &req)
 			authenticated = req.MethodID == "agent-login"
-			resRaw, _ := json.Marshal(map[string]any{})
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, map[string]any{})
 
 		case MethodSessionNew:
 			if scenario == "auth_required" && !authenticated {
@@ -776,8 +769,7 @@ func runFakeACPAgent(scenario string) {
 			}
 			if len(modes) > 0 {
 				agentMode = fakeStartMode(scenario)
-				resRaw, _ := json.Marshal(map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)})
-				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+				sendResult(msg.ID, map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)})
 				continue
 			}
 			var res map[string]any
@@ -785,29 +777,8 @@ func runFakeACPAgent(scenario string) {
 				res = map[string]any{
 					"sessionId": "sess-cfg-1",
 					"configOptions": []map[string]any{
-						{
-							"id":           "model",
-							"name":         "Model",
-							"category":     "model",
-							"type":         "select",
-							"currentValue": "acp-model-a",
-							"options": []map[string]any{
-								{"value": "acp-model-a", "name": "ACP Model A"},
-								{"value": "acp-model-b", "name": "ACP Model B"},
-							},
-						},
-						{
-							"id":           "effort",
-							"name":         "Effort",
-							"category":     "thought_level",
-							"type":         "select",
-							"currentValue": "medium",
-							"options": []map[string]any{
-								{"value": "low", "name": "Low"},
-								{"value": "medium", "name": "Medium"},
-								{"value": "high", "name": "High"},
-							},
-						},
+						fakeModelOption("A", "B"),
+						fakeEffortOption("medium"),
 						{
 							"id":           "mode",
 							"name":         "Mode",
@@ -831,16 +802,7 @@ func runFakeACPAgent(scenario string) {
 				res = map[string]any{
 					"sessionId": "sess-bool-1",
 					"configOptions": []map[string]any{
-						{
-							"id":           "model",
-							"name":         "Model",
-							"category":     "model",
-							"type":         "select",
-							"currentValue": "acp-model-a",
-							"options": []map[string]any{
-								{"value": "acp-model-a", "name": "ACP Model A"},
-							},
-						},
+						fakeModelOption("A"),
 						{
 							"id":           "thinking",
 							"name":         "Extended Thinking",
@@ -869,8 +831,7 @@ func runFakeACPAgent(scenario string) {
 					},
 				}
 			}
-			resRaw, _ := json.Marshal(res)
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, res)
 
 		case MethodSessionSetConfigOption:
 			var req SetSessionConfigOptionRequest
@@ -885,8 +846,7 @@ func runFakeACPAgent(scenario string) {
 				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); strings.HasPrefix(scenario, "fx_modes") && saved != "" {
 					_ = os.WriteFile(saved, []byte(value), 0o600)
 				}
-				resRaw, _ := json.Marshal(map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
-				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+				sendResult(msg.ID, map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
 				continue
 			}
 			valRaw, _ := json.Marshal(req.Value)
@@ -894,16 +854,7 @@ func runFakeACPAgent(scenario string) {
 			if scenario == "config_options_bool_thinking" {
 				res = map[string]any{
 					"configOptions": []map[string]any{
-						{
-							"id":           "model",
-							"name":         "Model",
-							"category":     "model",
-							"type":         "select",
-							"currentValue": "acp-model-a",
-							"options": []map[string]any{
-								{"value": "acp-model-a", "name": "ACP Model A"},
-							},
-						},
+						fakeModelOption("A"),
 						{
 							"id":           "thinking",
 							"name":         "Extended Thinking",
@@ -916,29 +867,8 @@ func runFakeACPAgent(scenario string) {
 			} else {
 				res = map[string]any{
 					"configOptions": []map[string]any{
-						{
-							"id":           "model",
-							"name":         "Model",
-							"category":     "model",
-							"type":         "select",
-							"currentValue": "acp-model-a",
-							"options": []map[string]any{
-								{"value": "acp-model-a", "name": "ACP Model A"},
-								{"value": "acp-model-b", "name": "ACP Model B"},
-							},
-						},
-						{
-							"id":           "effort",
-							"name":         "Effort",
-							"category":     "thought_level",
-							"type":         "select",
-							"currentValue": "high",
-							"options": []map[string]any{
-								{"value": "low", "name": "Low"},
-								{"value": "medium", "name": "Medium"},
-								{"value": "high", "name": "High"},
-							},
-						},
+						fakeModelOption("A", "B"),
+						fakeEffortOption("high"),
 						{
 							"id":           req.ConfigID,
 							"name":         req.ConfigID,
@@ -948,8 +878,7 @@ func runFakeACPAgent(scenario string) {
 					},
 				}
 			}
-			resRaw, _ := json.Marshal(res)
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, res)
 
 		case MethodSessionLoad:
 			if scenario == "resume_only" {
@@ -966,20 +895,17 @@ func runFakeACPAgent(scenario string) {
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: rejection})
 				continue
 			}
-			resRaw, _ := json.Marshal(map[string]any{})
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, map[string]any{})
 
 		case MethodSessionResume:
-			resRaw, _ := json.Marshal(map[string]any{})
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, map[string]any{})
 
 		case MethodSessionSetMode, MethodSessionSetModel:
 			if scenario == "reject_model" && msg.Method == MethodSessionSetModel {
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32603, Message: "model is not available"}})
 				continue
 			}
-			resRaw, _ := json.Marshal(map[string]any{})
-			send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Result: resRaw})
+			sendResult(msg.ID, map[string]any{})
 
 		case MethodSessionPrompt:
 			offered := slices.Clone(offeredServers)
@@ -995,13 +921,16 @@ func runFakeACPAgent(scenario string) {
 					text = req.Prompt[0].Text
 				}
 
-				if scenario == "echo_mcp" {
+				sendText := func(text string) {
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": string(offered)},
+						"content":       map[string]any{"type": "text", "text": text},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+				}
+
+				if scenario == "echo_mcp" {
+					sendText(string(offered))
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					return
 				}
 
@@ -1009,23 +938,15 @@ func runFakeACPAgent(scenario string) {
 					if strings.Contains(text, "switch to auto") {
 						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})
 					}
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "mode=" + mode},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText("mode=" + mode)
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					return
 				}
 
 				if scenario == "echo_prompt" {
 					blocks, _ := json.Marshal(req.Prompt)
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": string(blocks)},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(string(blocks))
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					return
 				}
 
@@ -1100,25 +1021,18 @@ func runFakeACPAgent(scenario string) {
 							{"content": "Apply fix", "priority": "medium", "status": "completed"},
 						},
 					})
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "Hello "},
-					})
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "from ACP!"},
-					})
+					sendText("Hello ")
+					sendText("from ACP!")
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "usage_update",
 						"used":          1200,
 						"size":          200000,
 						"cost":          map[string]any{"amount": 0.5, "currency": "USD"},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{
+					sendResult(idCopy, PromptResponse{
 						StopReason: StopReasonEndTurn,
 						Usage:      &Usage{TotalTokens: 5000, InputTokens: 4000, OutputTokens: 1000},
 					})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
 
 				case "ask_permission":
 					sendUpdate(req.SessionID, map[string]any{
@@ -1152,12 +1066,8 @@ func runFakeACPAgent(scenario string) {
 					if permResp.Outcome.Outcome != "selected" {
 						msgText = fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome)
 					}
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": msgText},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(msgText)
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "ask_permission_no_reject":
 					reply := callClient(MethodSessionRequestPermission, map[string]any{
@@ -1173,12 +1083,8 @@ func runFakeACPAgent(scenario string) {
 					})
 					var permResp RequestPermissionResponse
 					_ = json.Unmarshal(reply.Result, &permResp)
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome)},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(fmt.Sprintf("outcome:%s", permResp.Outcome.Outcome))
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "ask_permission_allow_always":
 					reply := callClient(MethodSessionRequestPermission, map[string]any{
@@ -1191,12 +1097,8 @@ func runFakeACPAgent(scenario string) {
 					})
 					var permResp RequestPermissionResponse
 					_ = json.Unmarshal(reply.Result, &permResp)
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "approved:" + permResp.Outcome.OptionID},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText("approved:" + permResp.Outcome.OptionID)
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "ask_permission_colliding_ids":
 					outcomes := make([]string, 0, 3)
@@ -1223,12 +1125,8 @@ func runFakeACPAgent(scenario string) {
 						_ = json.Unmarshal(reply.Result, &permResp)
 						outcomes = append(outcomes, cmp.Or(permResp.Outcome.OptionID, permResp.Outcome.Outcome))
 					}
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": strings.Join(outcomes, ",")},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(strings.Join(outcomes, ","))
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "slow_wait_cancel":
 					ch := make(chan struct{})
@@ -1243,17 +1141,12 @@ func runFakeACPAgent(scenario string) {
 						"kind":          "execute",
 						"status":        "in_progress",
 					})
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "starting..."},
-					})
+					sendText("starting...")
 					select {
 					case <-ch:
-						resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonCancelled})
-						send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+						sendResult(idCopy, PromptResponse{StopReason: StopReasonCancelled})
 					case <-time.After(5 * time.Second):
-						resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-						send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+						sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					}
 
 				case "probe_client_methods":
@@ -1279,8 +1172,7 @@ func runFakeACPAgent(scenario string) {
 							"text": fmt.Sprintf("fs:%d terminal:%d", fsCode, termCode),
 						},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "crash_now":
 					sendUpdate(req.SessionID, map[string]any{
@@ -1313,14 +1205,10 @@ func runFakeACPAgent(scenario string) {
 						"messageId":     "m2",
 						"content":       map[string]any{"type": "text", "text": "Second part."},
 					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "text_before_tool":
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "Checking tests first."},
-					})
+					sendText("Checking tests first.")
 					sendUpdate(req.SessionID, map[string]any{
 						"sessionUpdate": "tool_call",
 						"toolCallId":    "tc-order",
@@ -1329,12 +1217,8 @@ func runFakeACPAgent(scenario string) {
 						"status":        "completed",
 						"rawInput":      map[string]any{"command": "go test ./..."},
 					})
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": " All green."},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(" All green.")
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				case "fs_roundtrip":
 					writeReply := callClient(MethodFSWriteTextFile, map[string]any{
@@ -1354,16 +1238,11 @@ func runFakeACPAgent(scenario string) {
 					} else if readReply.Error != nil {
 						status = fmt.Sprintf("read_err:%d", readReply.Error.Code)
 					}
-					sendUpdate(req.SessionID, map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": status + ":" + rd.Content},
-					})
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendText(status + ":" + rd.Content)
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 
 				default:
-					resRaw, _ := json.Marshal(PromptResponse{StopReason: StopReasonEndTurn})
-					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: idCopy, Result: resRaw})
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 				}
 			}()
 

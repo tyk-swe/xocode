@@ -1511,13 +1511,8 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 	evUpd.Timestamp = now
 	s.emit(evUpd)
 
-	evTerm := ts.scope.Event(provider.EventTurnTerminal)
-	evTerm.RunOrdinal = ts.scope.RunOrdinal
-	evTerm.ProviderTurn = pturn
-	evTerm.TerminalStatus = termStatus
-	evTerm.Failure = failure
+	evTerm := ts.scope.TerminalEvent(pturn, termStatus, threadDisposition, failure)
 	evTerm.Reason = reason
-	evTerm.ThreadDisposition = threadDisposition
 	evTerm.Timestamp = now
 	s.emit(evTerm)
 

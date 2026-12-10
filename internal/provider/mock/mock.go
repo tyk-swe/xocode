@@ -654,13 +654,9 @@ func (s *Session) runTurn(
 		doneAt := time.Now().UTC()
 		ptInt := pturn
 		ptInt.Status, ptInt.CompletedAt = domain.ProviderTurnInterrupted, &doneAt
-		ev := scope.Event(provider.EventTurnTerminal)
-		ev.RunOrdinal = input.RunOrdinal
-		ev.TerminalStatus = domain.RunStatusInterrupted
+		ev := scope.TerminalEvent(&ptInt, domain.RunStatusInterrupted, provider.ThreadDispositionReusable, nil)
 		ev.Reason = "Stopped by user"
-		ev.ThreadDisposition = provider.ThreadDispositionReusable
 		ev.Timestamp = doneAt
-		ev.ProviderTurn = &ptInt
 		s.emit(ev)
 	}
 
@@ -824,10 +820,7 @@ func (s *Session) runTurn(
 		select {
 		case steer := <-strCh:
 			steeredText = steer.Message.Text
-			msgID := steer.Message.MessageID
-			ev := scope.Event(provider.EventSteerUpdated)
-			ev.MessageID, ev.SteerStatus = &msgID, "completed"
-			s.emit(ev)
+			s.emit(scope.SteerCompleted(steer.Message.MessageID))
 		case <-intCh:
 			emitInterrupted()
 			return
@@ -854,14 +847,9 @@ func (s *Session) runTurn(
 		doneAt := time.Now().UTC()
 		ptFail := pturn
 		ptFail.Status, ptFail.CompletedAt, ptFail.PromptDropped = domain.ProviderTurnFailed, &doneAt, script.DropPromptOnFail
-		ev := scope.Event(provider.EventTurnTerminal)
-		ev.RunOrdinal = input.RunOrdinal
-		ev.TerminalStatus = domain.RunStatusFailed
-		ev.Failure = script.FailWith
-		ev.ThreadDisposition = provider.ThreadDispositionReusable
+		ev := scope.TerminalEvent(&ptFail, domain.RunStatusFailed, provider.ThreadDispositionReusable, script.FailWith)
 		ev.PromptDropped = script.DropPromptOnFail
 		ev.Timestamp = doneAt
-		ev.ProviderTurn = &ptFail
 		s.emit(ev)
 		return
 	}
@@ -930,12 +918,8 @@ func (s *Session) runTurn(
 	}
 
 	ptDone.Status, ptDone.CompletedAt = domain.ProviderTurnCompleted, &doneAt
-	evTerm := scope.Event(provider.EventTurnTerminal)
-	evTerm.RunOrdinal = input.RunOrdinal
-	evTerm.TerminalStatus = domain.RunStatusCompleted
-	evTerm.ThreadDisposition = provider.ThreadDispositionReusable
+	evTerm := scope.TerminalEvent(&ptDone, domain.RunStatusCompleted, provider.ThreadDispositionReusable, nil)
 	evTerm.Timestamp = doneAt
-	evTerm.ProviderTurn = &ptDone
 	s.emit(evTerm)
 }
 

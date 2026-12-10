@@ -70,6 +70,24 @@ func readTestFile(t *testing.T, path string) string {
 	return string(b)
 }
 
+func mustCaptureBaseline(t *testing.T, ctx context.Context, store *Store, repo, threadID string, excluded ...string) *Checkpoint {
+	t.Helper()
+	cp, err := store.CaptureBaseline(ctx, repo, threadID, excluded...)
+	if err != nil {
+		t.Fatalf("capture baseline for %s: %v", threadID, err)
+	}
+	return cp
+}
+
+func mustCaptureTurn(t *testing.T, ctx context.Context, store *Store, repo, threadID string, ordinal int, excluded ...string) *Checkpoint {
+	t.Helper()
+	cp, err := store.CaptureTurn(ctx, repo, threadID, ordinal, excluded...)
+	if err != nil {
+		t.Fatalf("capture turn %d for %s: %v", ordinal, threadID, err)
+	}
+	return cp
+}
+
 func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -98,10 +116,7 @@ func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T)
 		t.Fatalf("read .git/index: %v", err)
 	}
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "thread-1")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "thread-1")
 	if cp0.Ref != "refs/xocode/checkpoints/thread-1/0" {
 		t.Fatalf("unexpected ref: %s", cp0.Ref)
 	}
@@ -109,10 +124,7 @@ func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T)
 		t.Fatalf("baseline parent = %s, want HEAD %s", cp0.ParentOID, beforeHead)
 	}
 
-	cp0Again, err := store.CaptureBaseline(ctx, repo, "thread-1")
-	if err != nil {
-		t.Fatalf("CaptureBaseline second call: %v", err)
-	}
+	cp0Again := mustCaptureBaseline(t, ctx, store, repo, "thread-1")
 	if cp0Again.CommitOID != cp0.CommitOID {
 		t.Fatalf("CaptureBaseline not idempotent: got %s, want %s", cp0Again.CommitOID, cp0.CommitOID)
 	}
@@ -162,10 +174,7 @@ func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T)
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1 readme\n")
 	writeTestFile(t, filepath.Join(repo, "added_turn1.go"), "package foo\n")
-	cp1, err := store.CaptureTurn(ctx, repo, "thread-1", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn(1): %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, repo, "thread-1", 1)
 	if cp1.ParentOID != cp0.CommitOID {
 		t.Fatalf("cp1 parent = %s, want cp0 %s", cp1.ParentOID, cp0.CommitOID)
 	}
@@ -175,10 +184,7 @@ func TestCaptureBaselineAndTurns_ParentChainAndDirtyIndexPreserved(t *testing.T)
 	}
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 2 readme\n")
-	cp2, err := store.CaptureTurn(ctx, repo, "thread-1", 2)
-	if err != nil {
-		t.Fatalf("CaptureTurn(2): %v", err)
-	}
+	cp2 := mustCaptureTurn(t, ctx, store, repo, "thread-1", 2)
 	if cp2.ParentOID != cp1.CommitOID {
 		t.Fatalf("cp2 parent = %s, want cp1 %s", cp2.ParentOID, cp1.CommitOID)
 	}
@@ -241,20 +247,14 @@ func TestUnbornRepoCaptureDiffAndRestore(t *testing.T) {
 	}
 
 	writeTestFile(t, filepath.Join(dir, "draft.txt"), "v1\n")
-	cp0, err := store.CaptureBaseline(ctx, dir, "unborn-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline on unborn repo: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, dir, "unborn-thread")
 	if cp0.ParentOID != "" {
 		t.Fatalf("expected empty parent on unborn repo baseline, got %q", cp0.ParentOID)
 	}
 
 	writeTestFile(t, filepath.Join(dir, "draft.txt"), "v2\n")
 	writeTestFile(t, filepath.Join(dir, "extra.txt"), "extra\n")
-	cp1, err := store.CaptureTurn(ctx, dir, "unborn-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn on unborn repo: %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, dir, "unborn-thread", 1)
 	if cp1.ParentOID != cp0.CommitOID {
 		t.Fatalf("cp1 parent = %s, want %s", cp1.ParentOID, cp0.CommitOID)
 	}
@@ -294,10 +294,7 @@ func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
 	runTestGit(t, repo, "add", ".")
 	runTestGit(t, repo, "commit", "-m", "setup files")
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "diff-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "diff-thread")
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nline2 modified\nline3 added\n")
 	writeTestFile(t, filepath.Join(repo, "added.txt"), "a\nb\nc\n")
@@ -312,16 +309,10 @@ func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
 		t.Fatalf("write binary: %v", err)
 	}
 
-	cp1, err := store.CaptureTurn(ctx, repo, "diff-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn(1): %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, repo, "diff-thread", 1)
 
 	writeTestFile(t, filepath.Join(repo, "turn2.txt"), "second turn\n")
-	cp2, err := store.CaptureTurn(ctx, repo, "diff-thread", 2)
-	if err != nil {
-		t.Fatalf("CaptureTurn(2): %v", err)
-	}
+	cp2 := mustCaptureTurn(t, ctx, store, repo, "diff-thread", 2)
 
 	turn1Diff, err := store.DiffRefs(ctx, repo, cp0.Ref, cp1.Ref)
 	if err != nil {
@@ -389,10 +380,7 @@ func TestDiffEngine_PerTurnFullThreadRenamesBinaryAndTruncation(t *testing.T) {
 	}
 
 	writeTestFile(t, filepath.Join(repo, "unicode.txt"), strings.Repeat("日本語テスト😀\n", 100))
-	cp3, err := store.CaptureTurn(ctx, repo, "diff-thread", 3)
-	if err != nil {
-		t.Fatalf("CaptureTurn(3): %v", err)
-	}
+	cp3 := mustCaptureTurn(t, ctx, store, repo, "diff-thread", 3)
 	truncDiff, err := store.DiffRefs(ctx, repo, cp2.Ref, cp3.Ref, WithMaxPatchBytes(120))
 	if err != nil {
 		t.Fatalf("DiffRefs truncated: %v", err)
@@ -424,22 +412,13 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 	writeTestFile(t, filepath.Join(repo, "keep_untracked.txt"), "baseline untracked\n")
 	writeTestFile(t, filepath.Join(repo, "keep.log"), "ignored must survive\n")
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "rb-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
-	otherCP, err := store.CaptureBaseline(ctx, repo, "other-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline other-thread: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "rb-thread")
+	otherCP := mustCaptureBaseline(t, ctx, store, repo, "other-thread")
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1 edit\n")
 	writeTestFile(t, filepath.Join(repo, "keep_untracked.txt"), "turn 1 untracked\n")
 	writeTestFile(t, filepath.Join(repo, "sub", "turn1_new.txt"), "new in turn 1\n")
-	cp1, err := store.CaptureTurn(ctx, repo, "rb-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn(1): %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, repo, "rb-thread", 1)
 
 	if err := os.Remove(filepath.Join(repo, "keep_untracked.txt")); err != nil {
 		t.Fatalf("remove: %v", err)
@@ -452,10 +431,7 @@ func TestRestoreRefAndDeleteRefsAfter(t *testing.T) {
 	runTestGit(t, repo, "add", "README.md", "staged.txt")
 	writeTestFile(t, filepath.Join(repo, "README.md"), "unstaged edit\n")
 	stagedBefore := runTestGit(t, repo, "diff", "--cached", "--binary")
-	cp2, err := store.CaptureTurn(ctx, repo, "rb-thread", 2)
-	if err != nil {
-		t.Fatalf("CaptureTurn(2): %v", err)
-	}
+	cp2 := mustCaptureTurn(t, ctx, store, repo, "rb-thread", 2)
 
 	if err := store.RestoreRef(ctx, repo, "refs/xocode/checkpoints/rb-thread/99"); !errors.Is(err, ErrCheckpointNotFound) {
 		t.Fatalf("RestoreRef missing err = %v, want ErrCheckpointNotFound", err)
@@ -538,19 +514,13 @@ func TestSymlinkedWorkspaceCanonicalization(t *testing.T) {
 		t.Fatalf("CurrentBranch via symlink = (%q, %v)", branch, err)
 	}
 
-	cp0, err := store.CaptureBaseline(ctx, symlinkRepo, "sym-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline via symlink: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, symlinkRepo, "sym-thread")
 	if cp0.WorkspaceDir != repo || cp0.RepoRoot != repo {
 		t.Fatalf("expected canonical paths (%q), got workspace=%q root=%q", repo, cp0.WorkspaceDir, cp0.RepoRoot)
 	}
 
 	writeTestFile(t, filepath.Join(symlinkRepo, "README.md"), "edited via symlink\n")
-	cp1, err := store.CaptureTurn(ctx, symlinkRepo, "sym-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn via symlink: %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, symlinkRepo, "sym-thread", 1)
 
 	diff, err := store.DiffRefs(ctx, symlinkRepo, cp0.Ref, cp1.Ref)
 	if err != nil {
@@ -891,16 +861,10 @@ func TestWorktreeLifecycleAndCheckpointsInsideWorktree(t *testing.T) {
 	}
 
 	store := NewStore()
-	cp0, err := store.CaptureBaseline(ctx, wt1.Path, "wt1-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline in wt1: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, wt1.Path, "wt1-thread")
 	writeTestFile(t, filepath.Join(wt1.Path, "README.md"), "wt1 modified\n")
 	writeTestFile(t, filepath.Join(wt1.Path, "wt1_only.txt"), "dirty\n")
-	cp1, err := store.CaptureTurn(ctx, wt1.Path, "wt1-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn in wt1: %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, wt1.Path, "wt1-thread", 1)
 	diff, err := store.DiffRefs(ctx, wt1.Path, cp0.Ref, cp1.Ref)
 	if err != nil || len(diff.Files) != 2 {
 		t.Fatalf("DiffRefs in wt1 = (%+v, %v)", diff, err)
@@ -1003,16 +967,11 @@ func TestRestoreDeletedTrackedFileAndExcludePaths(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(repo, "nested_scope", "keep.txt"), "nested v1\n")
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "del-thread", "nested_scope")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "del-thread", "nested_scope")
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "recreated\n")
 	writeTestFile(t, filepath.Join(repo, "nested_scope", "keep.txt"), "nested v2\n")
-	if _, err := store.CaptureTurn(ctx, repo, "del-thread", 1, "nested_scope"); err != nil {
-		t.Fatalf("CaptureTurn(1): %v", err)
-	}
+	mustCaptureTurn(t, ctx, store, repo, "del-thread", 1, "nested_scope")
 
 	if err := store.RestoreRef(ctx, repo, cp0.Ref, WithRestoreExcludePaths("nested_scope")); err != nil {
 		t.Fatalf("RestoreRef: %v", err)
@@ -1238,16 +1197,10 @@ func TestListAllCheckpointRefsIgnoresInheritedGitEnv(t *testing.T) {
 	repo := initTestRepo(t)
 	store := NewStore()
 
-	if _, err := store.CaptureBaseline(ctx, repo, "thr_alpha"); err != nil {
-		t.Fatalf("CaptureBaseline alpha: %v", err)
-	}
+	mustCaptureBaseline(t, ctx, store, repo, "thr_alpha")
 	writeTestFile(t, filepath.Join(repo, "alpha.txt"), "one\n")
-	if _, err := store.CaptureTurn(ctx, repo, "thr_alpha", 1); err != nil {
-		t.Fatalf("CaptureTurn alpha: %v", err)
-	}
-	if _, err := store.CaptureBaseline(ctx, repo, "thr_beta"); err != nil {
-		t.Fatalf("CaptureBaseline beta: %v", err)
-	}
+	mustCaptureTurn(t, ctx, store, repo, "thr_alpha", 1)
+	mustCaptureBaseline(t, ctx, store, repo, "thr_beta")
 
 	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "bogus.git"))
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "bogus.index"))
@@ -1290,10 +1243,7 @@ func TestUntrackedNestedGitRepoDoesNotBreakCaptureOrInspect(t *testing.T) {
 	runTestGit(t, deepNested, "init", "-b", "main")
 	writeTestFile(t, filepath.Join(repo, "vendor_tmp", "keep.txt"), "kept\n")
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "nested-git")
-	if err != nil {
-		t.Fatalf("CaptureBaseline with unborn nested git repo: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "nested-git")
 	treeFiles := runTestGit(t, repo, "ls-tree", "-r", "--name-only", cp0.CommitOID)
 	if !strings.Contains(treeFiles, "vendor_tmp/keep.txt") {
 		t.Fatalf("expected sibling file captured, got:\n%s", treeFiles)
@@ -1303,9 +1253,7 @@ func TestUntrackedNestedGitRepoDoesNotBreakCaptureOrInspect(t *testing.T) {
 	}
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "updated with nested repo\n")
-	if _, err := store.CaptureTurn(ctx, repo, "nested-git", 1); err != nil {
-		t.Fatalf("CaptureTurn with unborn nested git repo: %v", err)
-	}
+	mustCaptureTurn(t, ctx, store, repo, "nested-git", 1)
 	if _, err := InspectWorkspaceGit(ctx, repo); err != nil {
 		t.Fatalf("InspectWorkspaceGit with unborn nested git repo: %v", err)
 	}
@@ -1338,10 +1286,7 @@ func TestSubdirectoryWorkspaceCaptureDiffAndRestoreConsistency(t *testing.T) {
 	runTestGit(t, repo, "commit", "-m", "add subdir and root file")
 
 	store := NewStore()
-	cp0, err := store.CaptureBaseline(ctx, subdir, "subdir-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline from subdir: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, subdir, "subdir-thread")
 	if cp0.RepoRoot != repo || cp0.WorkspaceDir != subdir {
 		t.Fatalf("unexpected paths: root=%q workspace=%q", cp0.RepoRoot, cp0.WorkspaceDir)
 	}
@@ -1351,10 +1296,7 @@ func TestSubdirectoryWorkspaceCaptureDiffAndRestoreConsistency(t *testing.T) {
 	writeTestFile(t, filepath.Join(repo, "sibling_new.txt"), "outside subdir\n")
 	writeTestFile(t, filepath.Join(repo, "excluded.txt"), "skip me\n")
 
-	cp1, err := store.CaptureTurn(ctx, subdir, "subdir-thread", 1, "excluded.txt")
-	if err != nil {
-		t.Fatalf("CaptureTurn from subdir: %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, subdir, "subdir-thread", 1, "excluded.txt")
 	diff, err := store.DiffRefs(ctx, subdir, cp0.Ref, cp1.Ref)
 	if err != nil {
 		t.Fatalf("DiffRefs from subdir: %v", err)
@@ -1392,28 +1334,17 @@ func TestDiffTurnAndCaptureTurnWithOrdinalGaps(t *testing.T) {
 	repo := initTestRepo(t)
 	store := NewStore()
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "gap-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "gap-thread")
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1\n")
-	cp1, err := store.CaptureTurn(ctx, repo, "gap-thread", 1)
-	if err != nil {
-		t.Fatalf("CaptureTurn(1): %v", err)
-	}
+	cp1 := mustCaptureTurn(t, ctx, store, repo, "gap-thread", 1)
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 2\n")
-	if _, err := store.CaptureTurn(ctx, repo, "gap-thread", 2); err != nil {
-		t.Fatalf("CaptureTurn(2): %v", err)
-	}
+	mustCaptureTurn(t, ctx, store, repo, "gap-thread", 2)
 	if _, err := store.DeleteRefsAfter(ctx, repo, "gap-thread", 1); err != nil {
 		t.Fatalf("DeleteRefsAfter(1): %v", err)
 	}
 
 	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 3 after rollback\n")
-	cp3, err := store.CaptureTurn(ctx, repo, "gap-thread", 3)
-	if err != nil {
-		t.Fatalf("CaptureTurn(3): %v", err)
-	}
+	cp3 := mustCaptureTurn(t, ctx, store, repo, "gap-thread", 3)
 	if cp3.ParentOID != cp1.CommitOID {
 		t.Fatalf("cp3 parent = %s, want cp1 %s (cp0=%s)", cp3.ParentOID, cp1.CommitOID, cp0.CommitOID)
 	}
@@ -1510,10 +1441,7 @@ func TestRestoreRefRestoresSameSizeRacyGitEdit(t *testing.T) {
 		t.Fatalf("chtimes index after refresh: %v", err)
 	}
 
-	cp0, err := store.CaptureBaseline(ctx, repo, "racy-thread")
-	if err != nil {
-		t.Fatalf("CaptureBaseline: %v", err)
-	}
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "racy-thread")
 
 	writeTestFile(t, target, "value 02\n")
 	if err := os.Chtimes(target, racyTime, racyTime); err != nil {
