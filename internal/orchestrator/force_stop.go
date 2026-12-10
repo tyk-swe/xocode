@@ -32,10 +32,7 @@ func (e *Engine) forceStopRun(ctx context.Context, cmd domain.RunForceStopComman
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	reason := cmp.Or(cmd.Reason, forceStopReason)
 	var stopped domain.RunID
-	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
 		run := findRun(change.proj, cmd.RunID)
 		if run == nil {
 			return fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)

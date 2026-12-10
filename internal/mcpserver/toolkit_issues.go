@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 )
@@ -16,53 +14,22 @@ import (
 func (b *toolkitBuilder) registerIssueTools() {
 	hasIssues := b.backend.Forge != nil && b.scope.ForgeAvailable || b.scope.IssueTracker
 
-	addTypedTool(b, &mcp.Tool{
-		Name:        "list_issues",
-		Description: "List issues in a project's tracker, newest updated first.",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasIssues, b.handleListIssues)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "read_issue",
-		Description: "Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasIssues, b.handleReadIssue)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "create_issue",
-		Description: "File an issue in a project's tracker.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasIssues, b.handleCreateIssue)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "comment_on_issue",
-		Description: "Post a comment on an issue.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasIssues, b.handleCommentOnIssue)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "set_issue_state",
-		Description: "Move an issue to one of its states (e.g. open or closed).",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasIssues, b.handleSetIssueState)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "link_issue",
-		Description: "Link an issue to a thread so xocode shows it beside the thread.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleLinkIssue)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "unlink_issue",
-		Description: "Remove an issue link from a thread. The issue itself is not changed.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleUnlinkIssue)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "list_thread_issues",
-		Description: "List the issues linked to a thread.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleListThreadIssues)
+	addTool(b, "list_issues", b.handleListIssues, hasIssues, openWorldAnnotations(true, false),
+		"List issues in a project's tracker, newest updated first.")
+	addTool(b, "read_issue", b.handleReadIssue, hasIssues, openWorldAnnotations(true, false),
+		"Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.")
+	addHostTool(b, "create_issue", b.handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
+		"File an issue in a project's tracker.")
+	addHostTool(b, "comment_on_issue", b.handleCommentOnIssue, hasIssues, openWorldAnnotations(false, false),
+		"Post a comment on an issue.")
+	addHostTool(b, "set_issue_state", b.handleSetIssueState, hasIssues, openWorldAnnotations(false, false),
+		"Move an issue to one of its states (e.g. open or closed).")
+	addTool(b, "link_issue", b.handleLinkIssue, true, writeAnnotations(false),
+		"Link an issue to a thread so xocode shows it beside the thread.")
+	addTool(b, "unlink_issue", b.handleUnlinkIssue, true, writeAnnotations(true),
+		"Remove an issue link from a thread. The issue itself is not changed.")
+	addTool(b, "list_thread_issues", b.handleListThreadIssues, true, readOnlyAnnotations(),
+		"List the issues linked to a thread.")
 }
 
 type listIssuesInput struct {
@@ -154,11 +121,7 @@ func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
-	item, err := issues.ReadIssue(ctx, cwd, ref)
-	if err != nil {
-		return forge.IssueItem{}, forgeFailure(err)
-	}
-	return item, nil
+	return forgeResult(issues.ReadIssue(ctx, cwd, ref))
 }
 
 type createIssueInput struct {
@@ -174,11 +137,7 @@ func (b *toolkitBuilder) handleCreateIssue(ctx context.Context, input createIssu
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
-	item, err := issues.CreateIssue(ctx, cwd, input.Title, input.Body, input.Labels, input.Assignees)
-	if err != nil {
-		return forge.IssueItem{}, forgeFailure(err)
-	}
-	return item, nil
+	return forgeResult(issues.CreateIssue(ctx, cwd, input.Title, input.Body, input.Labels, input.Assignees))
 }
 
 type commentIssueInput struct {
@@ -197,11 +156,7 @@ func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input comment
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
-	item, err := issues.CommentIssue(ctx, cwd, ref, input.Body, internal)
-	if err != nil {
-		return forge.IssueItem{}, forgeFailure(err)
-	}
-	return item, nil
+	return forgeResult(issues.CommentIssue(ctx, cwd, ref, input.Body, internal))
 }
 
 type setIssueStateInput struct {
@@ -218,11 +173,7 @@ func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssue
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
-	item, err := issues.SetIssueState(ctx, cwd, ref, input.State)
-	if err != nil {
-		return forge.IssueItem{}, forgeFailure(err)
-	}
-	return item, nil
+	return forgeResult(issues.SetIssueState(ctx, cwd, ref, input.State))
 }
 
 func issueFromURL(input issueTargetInput) domain.ThreadLinkedIssue {
@@ -298,10 +249,7 @@ func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTarge
 	}
 	host, scope, key := issue.Host, issue.Scope, issue.Key
 	deleted, err := b.backend.Engine.Store().ThreadLinks().DeleteIssue(ctx, tid, host, scope, key)
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"host": host, "scope": scope, "key": key, "wasLinked": deleted}, nil
+	return map[string]any{"host": host, "scope": scope, "key": key, "wasLinked": deleted}, err
 }
 
 func (b *toolkitBuilder) handleListThreadIssues(ctx context.Context, input issueTargetInput) (any, error) {
@@ -310,8 +258,5 @@ func (b *toolkitBuilder) handleListThreadIssues(ctx context.Context, input issue
 		return nil, err
 	}
 	issues, err := b.backend.Engine.Store().ThreadLinks().ListIssues(ctx, tid)
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"issues": issues}, nil
+	return map[string]any{"issues": issues}, err
 }

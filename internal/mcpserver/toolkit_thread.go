@@ -7,53 +7,24 @@ import (
 	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_organize",
-		Description: "Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleThreadOrganize)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_queue",
-		Description: "Manage a thread's queued messages. Actions: list, read, edit, cancel, reorder, promote_to_steer.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleQueue)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_pending_request",
-		Description: "Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handlePendingRequest)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_configure",
-		Description: "Read a thread's provider, model, and modes, or set its provider, model, and options with modelSelection. Permission modes stay.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleThreadConfigure)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_transfer",
-		Description: "Move context between threads. Actions: fork, merge_back, status.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleThreadTransfer)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_search",
-		Description: "Search active threads by title, branch, PR, project, then message text. Skips subagent threads.",
-		Annotations: readOnlyAnnotations(),
-	}, !b.scope.IsSubagent, b.handleThreadSearch)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_submit_output",
-		Description: "Return this turn's result as JSON data matching the run's outputSchema.",
-		Annotations: readOnlyAnnotations(),
-	}, b.scope.ThreadID != "", b.handleSubmitOutput)
+	addTool(b, "xo_thread_organize", b.handleThreadOrganize, true, writeAnnotations(true),
+		"Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.")
+	addTool(b, "xo_queue", b.handleQueue, true, writeAnnotations(true),
+		"Manage a thread's queued messages. Actions: list, read, edit, cancel, reorder, promote_to_steer.")
+	addTool(b, "xo_pending_request", b.handlePendingRequest, true, writeAnnotations(true),
+		"Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.")
+	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
+		"Read a thread's provider, model, and modes, or set its provider, model, and options with modelSelection. Permission modes stay.")
+	addTool(b, "xo_thread_transfer", b.handleThreadTransfer, true, writeAnnotations(true),
+		"Move context between threads. Actions: fork, merge_back, status.")
+	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
+		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
+	addTool(b, "xo_submit_output", b.handleSubmitOutput, b.scope.ThreadID != "", readOnlyAnnotations(),
+		"Return this turn's result as JSON data matching the run's outputSchema.")
 }
 
 type threadOrganizeInput struct {
@@ -246,14 +217,11 @@ type pendingRequestInput struct {
 }
 
 func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pendingRequestInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	proj, err := b.targetProjection(ctx, input.ThreadID)
 	if err != nil {
 		return nil, err
 	}
-	proj, err := b.projection(ctx, tid)
-	if err != nil {
-		return nil, err
-	}
+	tid := proj.Thread.ID
 	switch input.Action {
 	case "list":
 		ids := []domain.RuntimeRequestID{}
@@ -301,14 +269,11 @@ type threadConfigureInput struct {
 }
 
 func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input threadConfigureInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	proj, err := b.targetProjection(ctx, input.ThreadID)
 	if err != nil {
 		return nil, err
 	}
-	proj, err := b.projection(ctx, tid)
-	if err != nil {
-		return nil, err
-	}
+	tid := proj.Thread.ID
 	if input.ModelSelection == nil {
 		return map[string]any{
 			"threadId":           proj.Thread.ID,
@@ -330,17 +295,10 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 	}
 	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
 		sw, err := b.backend.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  tid,
-				Type:      domain.CmdProviderSwitch,
-			},
+			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
 			ModelSelection: *input.ModelSelection,
 		})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"sequence": sw.Receipt.ResultSequence}, nil
+		return map[string]any{"sequence": sw.Receipt.ResultSequence}, err
 	}
 	rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
 		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdThreadModelSelectionSet),
@@ -379,10 +337,7 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 			CreatedBy:      domain.ActorAgent,
 			CreationSource: domain.CreationSourceProvider,
 		})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, nil
+		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, err
 	case "merge_back":
 		var runID *domain.RunID
 		if input.SourcePoint != nil && input.SourcePoint.RunID != "" {
@@ -393,10 +348,7 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadMergeBack},
 			SourceRunID: runID,
 		})
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, nil
+		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, err
 	case "status":
 		proj, err := b.projection(ctx, tid)
 		if err != nil {
@@ -447,12 +399,7 @@ func (b *toolkitBuilder) handleThreadSearch(ctx context.Context, input threadSea
 		}
 		out = append(out, item)
 	}
-	var cur *domain.ThreadID
-	if b.scope.ThreadID != "" {
-		t := b.scope.ThreadID
-		cur = &t
-	}
-	return map[string]any{"currentThreadId": cur, "matches": out}, nil
+	return map[string]any{"currentThreadId": optionalString(b.scope.ThreadID), "matches": out}, nil
 }
 
 type submitOutputInput struct {
@@ -468,10 +415,7 @@ func (b *toolkitBuilder) handleSubmitOutput(ctx context.Context, input submitOut
 		return submitOutputResult{}, err
 	}
 	runID, err := b.backend.Engine.SubmitValidatedRunOutput(ctx, b.scope.ThreadID, input.JSON)
-	if err != nil {
-		return submitOutputResult{}, mapOrchestratorError(err)
-	}
-	return submitOutputResult{RunID: runID}, nil
+	return submitOutputResult{RunID: runID}, err
 }
 
 func (b *toolkitBuilder) assertMayRunSettleScripts(ctx context.Context, tid domain.ThreadID) error {

@@ -8,29 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func (b *toolkitBuilder) registerAttachmentTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_attachment_prepare_upload",
-		Description: "Get an upload URL. POST the file's exact bytes to uploadUrl, then send via xo_thread_send_attachments with the returned attachmentId.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleAttachmentPrepareUpload)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_attachment_discard",
-		Description: "Discard a pending upload (not a sent attachment).",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleAttachmentDiscard)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_send_attachments",
-		Description: "Send uploaded attachments as a new message to a thread. Target modes cannot exceed yours.",
-		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleThreadSendAttachments)
+	addTool(b, "xo_attachment_prepare_upload", b.handleAttachmentPrepareUpload, true, writeAnnotations(false),
+		"Get an upload URL. POST the file's exact bytes to uploadUrl, then send via xo_thread_send_attachments with the returned attachmentId.")
+	addTool(b, "xo_attachment_discard", b.handleAttachmentDiscard, true, writeAnnotations(true),
+		"Discard a pending upload (not a sent attachment).")
+	addTool(b, "xo_thread_send_attachments", b.handleThreadSendAttachments, true, openWorldAnnotations(false, true),
+		"Send uploaded attachments as a new message to a thread. Target modes cannot exceed yours.")
 }
 
 type prepareUploadInput struct {
@@ -118,11 +105,7 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 		}
 	}
 	res, err := b.backend.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdMessageDispatch,
-		},
+		BaseCommand:       domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
 		MessageID:         domain.NewMessageID(),
 		Text:              input.Message,
 		Attachments:       attachments,
@@ -131,8 +114,5 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 		CreationSource:    domain.CreationSourceProvider,
 		PermissionCeiling: ceiling,
 	})
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID}, nil
+	return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID}, err
 }

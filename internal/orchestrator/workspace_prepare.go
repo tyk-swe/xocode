@@ -107,10 +107,7 @@ func (e *Engine) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, t
 	}
 	created := started
 	created.Status, created.Output = domain.TurnItemStatusCompleted, fmt.Sprintf("Created %s on branch %s", ws.worktreePath, ws.branch)
-	_, err := e.amendThread(ctx, thread.ID, doneID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	_, err := e.amendLiveThread(ctx, thread.ID, doneID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		branch, path := ws.branch, ws.worktreePath
 		if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{Branch: &branch, WorktreePath: &path, WorktreeOwned: true}, nil, nil); err != nil {
 			return err

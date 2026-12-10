@@ -34,10 +34,7 @@ type SecretResponse struct {
 }
 
 func (e *Engine) SetThreadPendingSettle(ctx context.Context, threadID domain.ThreadID, pending bool) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadPendingSettleSet, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadPendingSettleSet, func(change *threadChange) error {
 		return change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
 			PendingSettle: pending,
 		}, nil, nil)
@@ -45,10 +42,7 @@ func (e *Engine) SetThreadPendingSettle(ctx context.Context, threadID domain.Thr
 }
 
 func (e *Engine) SnoozeThread(ctx context.Context, threadID domain.ThreadID, until *time.Time) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadSnoozeSet, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadSnoozeSet, func(change *threadChange) error {
 		return change.emit(domain.EventThreadSnoozedUpdated, ThreadSnoozedUpdatedPayload{
 			SnoozedUntil: until,
 		}, nil, nil)
@@ -56,10 +50,7 @@ func (e *Engine) SnoozeThread(ctx context.Context, threadID domain.ThreadID, unt
 }
 
 func (e *Engine) MarkThreadUnread(ctx context.Context, threadID domain.ThreadID) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadMarkUnread, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadMarkUnread, func(change *threadChange) error {
 		return change.emit(domain.EventThreadUnreadMarked, struct{}{}, nil, nil)
 	})
 }
@@ -76,19 +67,13 @@ func (e *Engine) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID,
 }
 
 func (e *Engine) UpdateThreadTags(ctx context.Context, threadID domain.ThreadID, tags []string) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadTagsUpdate, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadTagsUpdate, func(change *threadChange) error {
 		return change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: tags}, nil, nil)
 	})
 }
 
 func (e *Engine) SetBackgroundWait(ctx context.Context, threadID domain.ThreadID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBackgroundWaitSet, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBackgroundWaitSet, func(change *threadChange) error {
 		current := slices.Clone(change.proj.Thread.BackgroundWaits)
 		if waiting {
 			for _, id := range taskIDs {
@@ -127,10 +112,7 @@ func (e *Engine) SendToUser(ctx context.Context, threadID domain.ThreadID, markd
 		return "", fmt.Errorf("%w: message exceeds 4000 characters", ErrCommandRejected)
 	}
 	itemID := domain.NewTurnItemID()
-	_, err := e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadSendToUser, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	_, err := e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadSendToUser, func(change *threadChange) error {
 		var runID *domain.RunID
 		if active := e.policy.ActiveRun(change.proj); active != nil {
 			id := active.ID
@@ -155,12 +137,9 @@ func (e *Engine) SendToUser(ctx context.Context, threadID domain.ThreadID, markd
 }
 
 func (e *Engine) SubmitValidatedRunOutput(ctx context.Context, threadID domain.ThreadID, rawJSON string) (domain.RunID, error) {
-	proj, ok, err := e.GetThreadProjection(ctx, threadID)
+	proj, err := e.requireThread(ctx, threadID)
 	if err != nil {
 		return "", err
-	}
-	if !ok {
-		return "", ErrThreadNotFound
 	}
 	active := e.policy.ActiveRun(&proj)
 	if active == nil {
@@ -188,13 +167,9 @@ func (e *Engine) SubmitValidatedRunOutput(ctx context.Context, threadID domain.T
 		}
 	}
 	_, err = e.handleRunOutputSubmit(ctx, domain.RunOutputSubmitCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  threadID,
-			Type:      domain.CmdRunOutputSubmit,
-		},
-		RunID: active.ID,
-		Value: parsed,
+		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunOutputSubmit),
+		RunID:       active.ID,
+		Value:       parsed,
 	})
 	if err != nil {
 		return "", err
@@ -671,10 +646,7 @@ func (e *Engine) RequestSecret(
 		e.secretMu.Unlock()
 	}()
 
-	_, err := e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	_, err := e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		var runID *domain.RunID
 		nodeID := domain.NewNodeID()
 		if active := e.policy.ActiveRun(change.proj); active != nil {

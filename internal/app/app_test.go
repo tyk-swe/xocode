@@ -29,21 +29,18 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 func initTestGitRepo(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir repo: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(dir, 0o755), "mkdir repo")
 	runGit(t, dir, "init")
 	runGit(t, dir, "config", "user.name", "Test User")
 	runGit(t, dir, "config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(dir, "README.txt"), []byte("initial\n"), 0o644); err != nil {
-		t.Fatalf("write initial file: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(dir, "README.txt"), []byte("initial\n"), 0o644), "write initial file")
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "initial commit")
 }
@@ -77,9 +74,7 @@ func TestAppBootWorkflowAgentRunnerDoctorAndRestart(t *testing.T) {
 		Args:         []string{"--stdio"},
 		DefaultModel: "acp-default",
 	}
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("save config: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "save config")
 
 	mockAdapter := mock.New(mock.WithInstanceID("mock"))
 	mockAdapter.EnqueueScript(mock.TurnScript{
@@ -133,14 +128,10 @@ steps:
     cmd: "echo shipped-{{.Steps.gate.Choice}}-{{.Steps.agent_review.Output}}"
 `
 	def, err := workflow.Parse([]byte(wfYAML), "ci-pipeline.yaml")
-	if err != nil {
-		t.Fatalf("workflow.Parse: %v", err)
-	}
+	check.NoError(t, err, "workflow.Parse")
 
 	run, err := a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, map[string]any{"target": "staging"}, "dedupe-1")
-	if err != nil {
-		t.Fatalf("Workflows().Start: %v", err)
-	}
+	check.NoError(t, err, "Workflows().Start")
 	if run.Status != domain.WorkflowRunPaused {
 		t.Fatalf("expected paused run at ask gate, got %s (detail=%s)", run.Status, run.Detail)
 	}
@@ -181,9 +172,7 @@ steps:
 	}
 
 	listedShells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{})
-	if err != nil {
-		t.Fatalf("ListThreadShells: %v", err)
-	}
+	check.NoError(t, err, "ListThreadShells")
 	for _, s := range listedShells {
 		if s.ID == agentThreadID {
 			t.Fatalf("workflow step thread %s must be hidden from primary sidebar thread list", agentThreadID)
@@ -198,9 +187,7 @@ steps:
 		t.Fatalf("AnswerAsk: %v", err)
 	}
 	resumed, err := a.Workflows().Resume(ctx, run.ID)
-	if err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
+	check.NoError(t, err, "Resume")
 	if resumed.Status != domain.WorkflowRunCompleted {
 		t.Fatalf("expected completed workflow run, got %s", resumed.Status)
 	}
@@ -211,9 +198,7 @@ steps:
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
 	}
-	if err := a.Drain(ctx); err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
+	check.NoError(t, a.Drain(ctx), "Drain")
 	const otherHomeThread = "thr_live_in_another_home"
 	for _, threadID := range []string{string(deleted.Thread.ID), otherHomeThread} {
 		if _, err := a.Checkpoints().CaptureBaseline(ctx, project.WorkspaceRoot, threadID); err != nil {
@@ -221,9 +206,7 @@ steps:
 		}
 	}
 	report, err := a.Doctor(ctx, false)
-	if err != nil {
-		t.Fatalf("Doctor(fix=false): %v", err)
-	}
+	check.NoError(t, err, "Doctor(fix=false)")
 	if !report.Healthy || report.IntegrityCheck != "ok" {
 		t.Fatalf("expected healthy DB, got %+v", report)
 	}
@@ -232,9 +215,7 @@ steps:
 	}
 
 	fixedReport, err := a.Doctor(ctx, true)
-	if err != nil {
-		t.Fatalf("Doctor(fix=true): %v", err)
-	}
+	check.NoError(t, err, "Doctor(fix=true)")
 	if !fixedReport.Fix.Vacuumed || fixedReport.Fix.PrunedCheckpointRefs != 1 {
 		t.Fatalf("expected vacuum and 1 pruned orphan ref, got %+v", fixedReport.Fix)
 	}
@@ -247,9 +228,7 @@ steps:
 		}
 	}
 
-	if err := a.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	check.NoError(t, a.Close(ctx), "Close")
 	a2 := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter))
 
 	projects, err := a2.Engine().ListProjects(ctx)
@@ -267,16 +246,12 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 	initTestGitRepo(t, repoDir)
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
-	if err != nil {
-		t.Fatalf("app.Open: %v", err)
-	}
+	check.NoError(t, err, "app.Open")
 	project := ensureProject(t, ctx, a, repoDir)
 	listed := func(a *app.App, filter store.ThreadListFilter) []domain.ThreadID {
 		t.Helper()
 		shells, err := a.Engine().ListThreadShells(ctx, filter)
-		if err != nil {
-			t.Fatalf("ListThreadShells: %v", err)
-		}
+		check.NoError(t, err, "ListThreadShells")
 		ids := make([]domain.ThreadID, 0, len(shells))
 		for _, shell := range domain.SortThreadShells(shells) {
 			ids = append(ids, shell.ID)
@@ -312,9 +287,7 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 		t.Fatalf("order after moves got %v want %v", got, want)
 	}
 
-	if err := a.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	check.NoError(t, a.Close(ctx), "Close")
 	reopened := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
 	if got := listed(reopened, store.ThreadListFilter{}); !slices.Equal(got, want) {
 		t.Fatalf("order after reopening got %v want %v", got, want)
@@ -363,9 +336,7 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 
 	cfg := config.DefaultConfig(homeDir)
 	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("save config: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "save config")
 
 	a := openMockApp(t, ctx, homeDir, mockAdapter, app.WithWorkerCount(2))
 
@@ -374,9 +345,7 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 	backend := a.TUIBackend()
 
 	evCh, unsub, err := backend.Subscribe(ctx)
-	if err != nil {
-		t.Fatalf("backend.Subscribe: %v", err)
-	}
+	check.NoError(t, err, "backend.Subscribe")
 	defer unsub()
 
 	createdProj, err := backend.CreateThread(ctx, tui.CreateThreadInput{
@@ -388,9 +357,7 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 		},
 		InitialMessage: "Ping from TUI",
 	})
-	if err != nil {
-		t.Fatalf("backend.CreateThread: %v", err)
-	}
+	check.NoError(t, err, "backend.CreateThread")
 	if len(createdProj.Runs) == 0 {
 		t.Fatalf("expected initial run created")
 	}
@@ -590,9 +557,7 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 	}
 
 	selDefault, err := a.ResolveModelSelection(nil, "mock-live", "live-model-alpha")
-	if err != nil {
-		t.Fatalf("ResolveModelSelection default: %v", err)
-	}
+	check.NoError(t, err, "ResolveModelSelection default")
 	if selDefault.Options["effort"] != "high" || selDefault.Options["fastMode"] != true {
 		t.Fatalf("expected effort=high and fastMode=true propagated, got %+v", selDefault.Options)
 	}
@@ -609,9 +574,7 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 		},
 	}
 	selProject, err := a.ResolveModelSelection(projectWithExplicit, "", "")
-	if err != nil {
-		t.Fatalf("ResolveModelSelection project override: %v", err)
-	}
+	check.NoError(t, err, "ResolveModelSelection project override")
 	if selProject.Options["effort"] != "low" || selProject.Options["fastMode"] != false {
 		t.Fatalf("expected explicit project options preserved, got %+v", selProject.Options)
 	}
@@ -647,9 +610,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 		},
 		InitialMessage: "Start long turn",
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	tid := created.Thread.ID
 	if _, err := a.Engine().WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
@@ -689,9 +650,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 	}
 
 	proj, err := backend.GetThread(ctx, tid)
-	if err != nil {
-		t.Fatalf("GetThread: %v", err)
-	}
+	check.NoError(t, err, "GetThread")
 	var queuedIDs []domain.RunID
 	for _, r := range proj.Runs {
 		if r.Status == domain.RunStatusQueued {
@@ -707,9 +666,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 		RunID:    queuedIDs[0],
 		Text:     "Edited queued follow-up",
 	})
-	if err != nil {
-		t.Fatalf("EditQueuedRun: %v", err)
-	}
+	check.NoError(t, err, "EditQueuedRun")
 	foundEdited := false
 	for _, msg := range editedProj.Messages {
 		if msg.Text == "Edited queued follow-up" {
@@ -725,9 +682,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
 		RunID:       queuedIDs[1],
 	})
-	if err != nil {
-		t.Fatalf("CancelQueuedRun: %v", err)
-	}
+	check.NoError(t, err, "CancelQueuedRun")
 	cancelledFound := false
 	for _, r := range cancelledProj.Runs {
 		if r.ID == queuedIDs[1] && r.Status == domain.RunStatusCancelled {
@@ -787,9 +742,7 @@ func ensureProject(t *testing.T, ctx context.Context, a *app.App, repo string) d
 func addTempProject(t *testing.T, ctx context.Context, a *app.App) domain.Project {
 	t.Helper()
 	project, err := a.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
-	if err != nil {
-		t.Fatalf("add project: %v", err)
-	}
+	check.NoError(t, err, "add project")
 	return project
 }
 
@@ -800,9 +753,7 @@ func createMockThread(t *testing.T, ctx context.Context, a *app.App, projectID d
 		Title:          title,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
+	check.NoError(t, err, "create thread")
 	return thread
 }
 
@@ -823,9 +774,7 @@ func waitForPendingRelay(t *testing.T, ctx context.Context, a *app.App, id domai
 func holdHomeLock(t *testing.T, ctx context.Context, owner *app.App) *flock.Flock {
 	t.Helper()
 	lock := flock.New(owner.Store().Path() + ".lock")
-	if err := owner.Close(ctx); err != nil {
-		t.Fatalf("close earlier owner: %v", err)
-	}
+	check.NoError(t, owner.Close(ctx), "close earlier owner")
 	if held, err := lock.TryLock(); err != nil || !held {
 		t.Fatalf("hold the home: held=%v err=%v", held, err)
 	}
@@ -836,9 +785,7 @@ func holdHomeLock(t *testing.T, ctx context.Context, owner *app.App) *flock.Floc
 func openTestApp(t *testing.T, ctx context.Context, opts ...app.Option) *app.App {
 	t.Helper()
 	opened, err := app.Open(ctx, opts...)
-	if err != nil {
-		t.Fatalf("open app: %v", err)
-	}
+	check.NoError(t, err, "open app")
 	t.Cleanup(func() { _ = opened.Close(context.Background()) })
 	return opened
 }
@@ -856,9 +803,7 @@ func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
 	project := ensureProject(t, ctx, earlier, repoDir)
 	created := createMockThread(t, ctx, earlier, project.ID, "Relayed")
 	dbPath := earlier.Store().Path()
-	if err := earlier.Close(ctx); err != nil {
-		t.Fatalf("close earlier owner: %v", err)
-	}
+	check.NoError(t, earlier.Close(ctx), "close earlier owner")
 	message := func(text string) domain.MessageDispatchCommand {
 		return domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
@@ -867,23 +812,15 @@ func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
 		}
 	}
 	crashed, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	check.NoError(t, err, "open store")
 	stale := message("stale")
 	payload, err := json.Marshal(stale)
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-	if err := crashed.Relay().SetOwner(ctx, "crashed-owner"); err != nil {
-		t.Fatalf("record owner: %v", err)
-	}
+	check.NoError(t, err, "encode")
+	check.NoError(t, crashed.Relay().SetOwner(ctx, "crashed-owner"), "record owner")
 	if submitted, err := crashed.Relay().Submit(ctx, stale.CommandID, stale.Type, payload); err != nil || !submitted {
 		t.Fatalf("leave a request behind: submitted=%v err=%v", submitted, err)
 	}
-	if err := crashed.Close(); err != nil {
-		t.Fatalf("close store: %v", err)
-	}
+	check.NoError(t, crashed.Close(), "close store")
 
 	owner := openMockApp(t, ctx, homeDir, adapter)
 	second := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
@@ -944,9 +881,7 @@ func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
 	if _, err := impatient.Submit(ctx, stop()); !errors.Is(err, app.ErrRelayUnclaimed) {
 		t.Fatalf("a process that takes no requests should be reported, got %v", err)
 	}
-	if err := impatient.Store().Relay().SetOwner(ctx, "stuck-owner"); err != nil {
-		t.Fatalf("record owner: %v", err)
-	}
+	check.NoError(t, impatient.Store().Relay().SetOwner(ctx, "stuck-owner"), "record owner")
 	unclaimed := stop()
 	if _, err := impatient.Submit(ctx, unclaimed); !errors.Is(err, app.ErrRelayUnclaimed) {
 		t.Fatalf("an owner that never picks the request up should be reported, got %v", err)
@@ -961,9 +896,7 @@ func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
 		answered <- err
 	}()
 	waitForPendingRelay(t, ctx, patient, orphaned.CommandID)
-	if err := lock.Unlock(); err != nil {
-		t.Fatalf("release the home: %v", err)
-	}
+	check.NoError(t, lock.Unlock(), "release the home")
 	if err := <-answered; !errors.Is(err, app.ErrRelayOwnerGone) {
 		t.Fatalf("an owner that exits should be reported, got %v", err)
 	}
@@ -1014,9 +947,7 @@ func TestOpeningAHomeAnotherProcessOwnsLeavesItsSchemaAlone(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond)
 	upgraded, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("the owner upgrades the schema: %v", err)
-	}
+	check.NoError(t, err, "the owner upgrades the schema")
 	t.Cleanup(func() { _ = upgraded.Close() })
 	opened := <-reader
 	if opened.err != nil {
@@ -1033,17 +964,11 @@ func TestOpeningAHomeLeftSharedByAnOlderVersionMakesItPrivate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := filepath.Join(t.TempDir(), "home")
-	if err := os.Mkdir(homeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(homeDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.Mkdir(homeDir, 0o700))
+	check.NoError(t, os.Chmod(homeDir, 0o755))
 	openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
 	info, err := os.Stat(homeDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	if mode := info.Mode().Perm(); mode&0o077 != 0 {
 		t.Fatalf("the home still has mode %#o, other local users can read it", mode)
 	}
@@ -1060,13 +985,9 @@ func TestAttachmentsOfARelayedMessageSurviveTheSenderGivingUpAfterTheOwnerClaime
 	created := createMockThread(t, ctx, earlier, project.ID, "")
 	holdHomeLock(t, ctx, earlier)
 	sender := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	if err := sender.Store().Relay().SetOwner(ctx, "owner"); err != nil {
-		t.Fatalf("record owner: %v", err)
-	}
+	check.NoError(t, sender.Store().Relay().SetOwner(ctx, "owner"), "record owner")
 	notes := filepath.Join(t.TempDir(), "notes.txt")
-	if err := os.WriteFile(notes, []byte("user notes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(notes, []byte("user notes"), 0o600))
 
 	commandID := domain.NewCommandID()
 	senderCtx, giveUp := context.WithCancel(ctx)
@@ -1110,9 +1031,7 @@ func TestRelayedAnswersSurviveTheSenderGivingUpAfterTheOwnerClaimedThem(t *testi
 	earlier := openMockApp(t, ctx, homeDir, adapter)
 	holdHomeLock(t, ctx, earlier)
 	sender := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	if err := sender.Store().Relay().SetOwner(ctx, "owner"); err != nil {
-		t.Fatalf("record owner: %v", err)
-	}
+	check.NoError(t, sender.Store().Relay().SetOwner(ctx, "owner"), "record owner")
 
 	commandID := domain.NewCommandID()
 	senderCtx, giveUp := context.WithCancel(ctx)
@@ -1140,9 +1059,7 @@ func TestRelayedAnswersSurviveTheSenderGivingUpAfterTheOwnerClaimedThem(t *testi
 		t.Fatalf("the relayed command should carry sealed answers: ref=%q err=%v", sealed.AnswersRef, err)
 	}
 	vault, err := secrets.New(homeDir, nil)
-	if err != nil {
-		t.Fatalf("secrets.New: %v", err)
-	}
+	check.NoError(t, err, "secrets.New")
 	if value, found, err := vault.TakeTemp(sealed.AnswersRef); err != nil || !found || !strings.Contains(value, "relayed-answer") {
 		t.Fatalf("the owner may still apply the answers, but they are gone: value=%q found=%v err=%v", value, found, err)
 	}
@@ -1154,9 +1071,7 @@ func TestTheOwnerDiscardsAttachmentsOfARelayedMessageItRejects(t *testing.T) {
 	defer cancel()
 	owner := openMockApp(t, ctx, t.TempDir(), mock.New(mock.WithInstanceID("mock")))
 	notes := filepath.Join(t.TempDir(), "notes.txt")
-	if err := os.WriteFile(notes, []byte("user notes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(notes, []byte("user notes"), 0o600))
 	commandID := domain.NewCommandID()
 	handedOver, err := app.Attaching(ctx, owner, commandID, []string{notes}, func(attachments []domain.ChatAttachment) ([]domain.ChatAttachment, error) {
 		payload, err := json.Marshal(domain.MessageDispatchCommand{
@@ -1177,9 +1092,7 @@ func TestTheOwnerDiscardsAttachmentsOfARelayedMessageItRejects(t *testing.T) {
 	}
 	for {
 		request, _, err := owner.Store().Relay().Get(ctx, commandID)
-		if err != nil {
-			t.Fatalf("read the request: %v", err)
-		}
+		check.NoError(t, err, "read the request")
 		if request.Status == store.RelayRejected {
 			break
 		}
@@ -1207,17 +1120,13 @@ func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
 		Text:        "hello",
 	})
-	if err != nil {
-		t.Fatalf("send: %v", err)
-	}
+	check.NoError(t, err, "send")
 	if _, err := owner.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if err := owner.Drain(ctx); err != nil {
-		t.Fatalf("drain: %v", err)
-	}
+	check.NoError(t, owner.Drain(ctx), "drain")
 
 	reader := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
 	waitCtx, stopWaiting := context.WithTimeout(ctx, 5*time.Second)
@@ -1231,19 +1140,13 @@ func storedText(t *testing.T, ctx context.Context, db *sql.DB) string {
 	t.Helper()
 	var tables []string
 	rows, err := db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type = 'table'")
-	if err != nil {
-		t.Fatalf("list tables: %v", err)
-	}
+	check.NoError(t, err, "list tables")
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatalf("scan table name: %v", err)
-		}
+		check.NoError(t, rows.Scan(&name), "scan table name")
 		tables = append(tables, name)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatalf("list tables: %v", err)
-	}
+	check.NoError(t, errors.Join(rows.Err(), rows.Close()), "list tables")
 	var dump strings.Builder
 	for _, table := range tables {
 		rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %q", table))
@@ -1294,9 +1197,7 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
 		Text:        prompt,
 	})
-	if err != nil {
-		t.Fatalf("relay the message: %v", err)
-	}
+	check.NoError(t, err, "relay the message")
 	if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
 			return r.ID == approvalID && r.Status == domain.RuntimeRequestPending
@@ -1316,17 +1217,13 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	if _, _, err := reader.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
 		t.Fatalf("wait for the relayed message: %v", err)
 	}
-	if err := owner.Drain(ctx); err != nil {
-		t.Fatalf("drain: %v", err)
-	}
+	check.NoError(t, owner.Drain(ctx), "drain")
 	if _, err := owner.Engine().Dispatch(ctx, domain.ThreadDeleteCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: created.Thread.ID, Type: domain.CmdThreadDelete},
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if err := owner.Drain(ctx); err != nil {
-		t.Fatalf("drain: %v", err)
-	}
+	check.NoError(t, owner.Drain(ctx), "drain")
 	stored := storedText(t, ctx, owner.Store().DB())
 	dbPath := owner.Store().Path()
 	for _, path := range []string{dbPath, dbPath + "-wal"} {
@@ -1355,9 +1252,7 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 	earlier := openMockApp(t, ctx, homeDir, adapter)
 	project := addTempProject(t, ctx, earlier)
 	notes := filepath.Join(t.TempDir(), "notes.txt")
-	if err := os.WriteFile(notes, []byte("user notes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(notes, []byte("user notes"), 0o600))
 	deleteTheOldWay := func(prompt string, attachmentPaths []string) domain.MessageDispatchCommand {
 		t.Helper()
 		created := createMockThread(t, ctx, earlier, project.ID, "Deleted long ago")
@@ -1365,38 +1260,26 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 		sent, err := app.Attaching(ctx, earlier, base.CommandID, attachmentPaths, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 			return earlier.SendMessage(ctx, domain.MessageDispatchCommand{BaseCommand: base, Text: prompt, Attachments: attachments})
 		})
-		if err != nil {
-			t.Fatalf("send: %v", err)
-		}
+		check.NoError(t, err, "send")
 		if _, _, err := earlier.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
 			t.Fatalf("wait: %v", err)
 		}
 		proj, _, err := earlier.Engine().GetThreadProjection(ctx, created.Thread.ID)
-		if err != nil {
-			t.Fatalf("read thread: %v", err)
-		}
+		check.NoError(t, err, "read thread")
 		deletedAt := time.Now().UTC()
 		proj.Thread.DeletedAt = &deletedAt
-		if err := earlier.Store().Projections().Upsert(ctx, proj, 0); err != nil {
-			t.Fatalf("delete the thread the way older versions did: %v", err)
-		}
+		check.NoError(t, earlier.Store().Projections().Upsert(ctx, proj, 0), "delete the thread the way older versions did")
 		return domain.MessageDispatchCommand{BaseCommand: base, Text: prompt}
 	}
 	const prompt, reply = "legacy-secret-prompt", "legacy-secret-reply"
 	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{reply}})
 	purgeable := deleteTheOldWay(prompt, nil)
 	deleteTheOldWay("stuck-prompt", []string{notes})
-	if err := earlier.Close(ctx); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+	check.NoError(t, earlier.Close(ctx), "close")
 	payload, err := json.Marshal(purgeable)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	legacy, err := store.Open(ctx, config.DefaultConfig(homeDir).EffectiveDBPath())
-	if err != nil {
-		t.Fatalf("reopen the store: %v", err)
-	}
+	check.NoError(t, err, "reopen the store")
 	if _, err := legacy.DB().ExecContext(ctx,
 		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
 		VALUES (?, 'older', ?, ?, ?, '', '')`,
@@ -1404,19 +1287,13 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 	); err != nil {
 		t.Fatalf("keep a relayed copy the way older versions did: %v", err)
 	}
-	if err := legacy.Close(); err != nil {
-		t.Fatalf("close the store: %v", err)
-	}
+	check.NoError(t, legacy.Close(), "close the store")
 	attachmentsDir := filepath.Join(homeDir, "attachments")
-	if err := os.Chmod(attachmentsDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.Chmod(attachmentsDir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(attachmentsDir, 0o700) })
 
 	upgraded := openMockApp(t, ctx, homeDir, adapter)
-	if err := upgraded.Drain(ctx); err != nil {
-		t.Fatalf("drain: %v", err)
-	}
+	check.NoError(t, upgraded.Drain(ctx), "drain")
 	stored := storedText(t, ctx, upgraded.Store().DB())
 	for _, text := range []string{prompt, reply} {
 		if strings.Contains(stored, text) {
@@ -1482,9 +1359,7 @@ func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
 		}
 		return opened.Close(ctx)
 	}
-	if err := open(); err != nil {
-		t.Fatalf("create the home: %v", err)
-	}
+	check.NoError(t, open(), "create the home")
 
 	stop := make(chan struct{})
 	readerFailures := make(chan error, 2)
@@ -1536,9 +1411,7 @@ steps:
     provider: mock
     prompt: "Review the change"
 `), "review.yaml")
-	if err != nil {
-		t.Fatalf("parse workflow: %v", err)
-	}
+	check.NoError(t, err, "parse workflow")
 
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	adapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Message: "model overloaded"}})
@@ -1559,14 +1432,10 @@ steps:
 	var running domain.ThreadProjection
 	for running.Thread.ID == "" {
 		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
-		if err != nil {
-			t.Fatalf("list threads: %v", err)
-		}
+		check.NoError(t, err, "list threads")
 		for _, shell := range shells {
 			proj, _, err := owner.Engine().GetThreadProjection(ctx, shell.ID)
-			if err != nil {
-				t.Fatalf("read thread: %v", err)
-			}
+			check.NoError(t, err, "read thread")
 			if slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
 				return turn.Status == domain.ProviderTurnRunning
 			}) {
@@ -1586,13 +1455,9 @@ steps:
 	}
 
 	crashedRun, _, err := owner.Store().Workflows().GetRun(ctx, paused.ID)
-	if err != nil {
-		t.Fatalf("read run: %v", err)
-	}
+	check.NoError(t, err, "read run")
 	crashedSteps, err := owner.Store().Workflows().ListSteps(ctx, paused.ID)
-	if err != nil {
-		t.Fatalf("read steps: %v", err)
-	}
+	check.NoError(t, err, "read steps")
 	reader := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
 	if seen, _, err := reader.Workflows().GetRun(ctx, paused.ID); err != nil || seen.Run.Status != domain.WorkflowRunRunning {
 		t.Fatalf("reading while the owner works should leave the run alone: %s %v", seen.Run.Status, err)
@@ -1606,25 +1471,17 @@ steps:
 	}); err != nil {
 		t.Fatalf("finish the running turn: %v", err)
 	}
-	if err := <-finished; err != nil {
-		t.Fatalf("second attempt: %v", err)
-	}
+	check.NoError(t, <-finished, "second attempt")
 	answered, _, err := owner.Workflows().GetRun(ctx, paused.ID)
 	if err != nil || !strings.Contains(answered.Steps[0].Output, "Looks good") {
 		t.Fatalf("second attempt should record the answer: %+v %v", answered.Steps, err)
 	}
 
-	if err := owner.Store().Workflows().UpsertRun(ctx, crashedRun); err != nil {
-		t.Fatalf("restore crashed run: %v", err)
-	}
+	check.NoError(t, owner.Store().Workflows().UpsertRun(ctx, crashedRun), "restore crashed run")
 	for _, step := range crashedSteps {
-		if err := owner.Store().Workflows().UpsertStep(ctx, step); err != nil {
-			t.Fatalf("restore crashed step: %v", err)
-		}
+		check.NoError(t, owner.Store().Workflows().UpsertStep(ctx, step), "restore crashed step")
 	}
-	if err := owner.Close(ctx); err != nil {
-		t.Fatalf("close owner: %v", err)
-	}
+	check.NoError(t, owner.Close(ctx), "close owner")
 
 	restarted := mock.New(mock.WithInstanceID("mock"))
 	lister := openMockApp(t, ctx, homeDir, restarted, app.WithSharedRead())
@@ -1637,9 +1494,7 @@ steps:
 		t.Fatalf("resume after the crash: %s %v", resumed.Status, err)
 	}
 	detail, _, err := next.Workflows().GetRun(ctx, paused.ID)
-	if err != nil {
-		t.Fatalf("read resumed run: %v", err)
-	}
+	check.NoError(t, err, "read resumed run")
 	if prompts := len(restarted.StartCalls()); prompts != 0 || detail.Steps[0].Output != answered.Steps[0].Output {
 		t.Fatalf("resume should reuse the finished answer, sent the prompt %d more times and got %q", prompts, detail.Steps[0].Output)
 	}
@@ -1661,18 +1516,12 @@ func TestAScheduledRunCutShortByAStopShowsAsFailedAfterRestart(t *testing.T) {
 		LastRunStatus: domain.ScheduledTaskStatusRunning,
 		RunCount:      1,
 	}
-	if err := stopped.Store().ScheduledTasks().Upsert(ctx, task); err != nil {
-		t.Fatalf("save the claimed run: %v", err)
-	}
-	if err := stopped.Close(ctx); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+	check.NoError(t, stopped.Store().ScheduledTasks().Upsert(ctx, task), "save the claimed run")
+	check.NoError(t, stopped.Close(ctx), "close")
 
 	restarted := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")))
 	settled, _, err := restarted.Store().ScheduledTasks().Get(ctx, task.ID)
-	if err != nil {
-		t.Fatalf("read task: %v", err)
-	}
+	check.NoError(t, err, "read task")
 	if settled.LastRunStatus != domain.ScheduledTaskStatusFailed || settled.LastRunError == "" {
 		t.Fatalf("a run left running by a stopped process: lastRunStatus=%s lastRunError=%q", settled.LastRunStatus, settled.LastRunError)
 	}
@@ -1692,9 +1541,7 @@ steps:
     provider: mock
     prompt: "Review the change"
 `), "review.yaml")
-	if err != nil {
-		t.Fatalf("parse workflow: %v", err)
-	}
+	check.NoError(t, err, "parse workflow")
 
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	adapter.EnqueueScript(
@@ -1731,9 +1578,7 @@ steps:
 		t.Helper()
 		for {
 			proj, _, err := a.Engine().GetThreadProjection(ctx, stepThread)
-			if err != nil {
-				t.Fatalf("read step thread: %v", err)
-			}
+			check.NoError(t, err, "read step thread")
 			if ready(proj) {
 				return
 			}
@@ -1763,9 +1608,7 @@ steps:
 		t.Fatalf("resume: %s %v", resumed.Status, err)
 	}
 	detail, _, err = a.Workflows().GetRun(ctx, paused.ID)
-	if err != nil {
-		t.Fatalf("read resumed run: %v", err)
-	}
+	check.NoError(t, err, "read resumed run")
 	if output := detail.Steps[0].Output; output != "Workflow answer" {
 		t.Fatalf("resume should send the workflow prompt again instead of adopting the unrelated run, got %q after %d prompts", output, len(adapter.StartCalls()))
 	}
@@ -1782,9 +1625,7 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	project := ensureProject(t, ctx, a, repoDir)
 	file := func(name string) string {
 		path := filepath.Join(t.TempDir(), name)
-		if err := os.WriteFile(path, []byte(name), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		check.NoError(t, os.WriteFile(path, []byte(name), 0o644))
 		return path
 	}
 	backend := a.TUIBackend()
@@ -1793,9 +1634,7 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
 		AttachmentPaths: []string{file("first.txt")},
 	})
-	if err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
+	check.NoError(t, err, "CreateThread")
 	tid := created.Thread.ID
 	if err := backend.SendMessage(ctx, tui.SendMessageInput{
 		ThreadID:        tid,
@@ -1807,9 +1646,7 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	}
 	queuedPrompt := func() (domain.RunID, []string) {
 		proj, err := backend.GetThread(ctx, tid)
-		if err != nil {
-			t.Fatalf("GetThread: %v", err)
-		}
+		check.NoError(t, err, "GetThread")
 		queued := proj.Runs[len(proj.Runs)-1]
 		var names []string
 		for _, message := range proj.Messages {
@@ -1872,23 +1709,15 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 				app.WithWorkerPollInterval(10*time.Millisecond),
 			)
 			vault, err := secrets.New(cfg.HomeDir, nil)
-			if err != nil {
-				t.Fatalf("secrets.New: %v", err)
-			}
+			check.NoError(t, err, "secrets.New")
 			if _, err := vault.Put(ctx, "captured-api-key"); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
-			if err := os.WriteFile(config.ConfigPath(cfg.HomeDir), []byte("[providers.mock.env]\nAPI_KEY = \"captured-api-key\"\n"), 0o600); err != nil {
-				t.Fatalf("write config: %v", err)
-			}
+			check.NoError(t, os.WriteFile(config.ConfigPath(cfg.HomeDir), []byte("[providers.mock.env]\nAPI_KEY = \"captured-api-key\"\n"), 0o600), "write config")
 			installAgent := func(version string) string {
 				path := filepath.Join(cfg.HomeDir, config.AgentsDirName, "demo", version, "agent")
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte("installed-agent-binary"), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				check.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				check.NoError(t, os.WriteFile(path, []byte("installed-agent-binary"), 0o755))
 				return path
 			}
 			installAgent("1.0.0")
@@ -1900,24 +1729,18 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 				RuntimeMode:     domain.RuntimeModeApprovalRequired,
 				InteractionMode: domain.InteractionModeDefault,
 			})
-			if err != nil {
-				t.Fatalf("CreateThread: %v", err)
-			}
+			check.NoError(t, err, "CreateThread")
 			tid := thread.Thread.ID
 			sent, err := engine.SendMessage(ctx, domain.MessageDispatchCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 				Text:        "hello",
 			})
-			if err != nil {
-				t.Fatalf("SendMessage: %v", err)
-			}
+			check.NoError(t, err, "SendMessage")
 			if _, err := engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
 				t.Fatalf("WaitForRun: %v", err)
 			}
 			proj, _, err := engine.GetThreadProjection(ctx, tid)
-			if err != nil {
-				t.Fatalf("GetThreadProjection: %v", err)
-			}
+			check.NoError(t, err, "GetThreadProjection")
 			database := filepath.Base(cfg.EffectiveDBPath())
 			var baseline domain.Checkpoint
 			for _, cp := range proj.Checkpoints {
@@ -1938,9 +1761,7 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			}
 
 			later, err := vault.Put(ctx, "saved-after-the-snapshot")
-			if err != nil {
-				t.Fatalf("Put: %v", err)
-			}
+			check.NoError(t, err, "Put")
 			laterAgent := installAgent("2.0.0")
 			if _, err := engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
@@ -1978,9 +1799,7 @@ steps:
     provider: mock
     prompt: "Review the change"
 `), "review.yaml")
-	if err != nil {
-		t.Fatalf("parse workflow: %v", err)
-	}
+	check.NoError(t, err, "parse workflow")
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	adapter.EnqueueScript(
 		mock.TurnScript{TextDeltas: []string{"Asked a helper"}, WaitForSteer: true},
@@ -2011,9 +1830,7 @@ steps:
 	read := func(threadID domain.ThreadID) domain.ThreadProjection {
 		t.Helper()
 		proj, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
-		if err != nil {
-			t.Fatalf("read thread: %v", err)
-		}
+		check.NoError(t, err, "read thread")
 		return proj
 	}
 	hasRunningTurn := func(proj domain.ThreadProjection) bool {
@@ -2024,9 +1841,7 @@ steps:
 	var parent domain.ThreadProjection
 	until("the step to start", func() bool {
 		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
-		if err != nil {
-			t.Fatalf("list threads: %v", err)
-		}
+		check.NoError(t, err, "list threads")
 		if len(shells) == 1 {
 			parent = read(shells[0].ID)
 		}
@@ -2036,9 +1851,7 @@ steps:
 		ParentThreadID: parent.Thread.ID,
 		Task:           "Look closer",
 	})
-	if err != nil {
-		t.Fatalf("delegate: %v", err)
-	}
+	check.NoError(t, err, "delegate")
 	until("the task to start", func() bool { return hasRunningTurn(read(task.ChildThreadID)) })
 	snapshot, err := owner.TUIBackend().LoadSnapshot(ctx)
 	if err != nil || !slices.ContainsFunc(snapshot.Threads, func(shell domain.ThreadShell) bool { return shell.ID == task.ChildThreadID }) {
@@ -2078,9 +1891,7 @@ steps:
 	}
 
 	finish(task.ChildThreadID)
-	if err := <-finished; err != nil {
-		t.Fatalf("workflow: %v", err)
-	}
+	check.NoError(t, <-finished, "workflow")
 	detail, _, err := owner.Workflows().GetRun(ctx, workflowRun.ID)
 	if err != nil || !strings.Contains(detail.Steps[0].Output, "Review including the findings") {
 		t.Fatalf("expected the step to record the answer given after the task reported back: %+v %v", detail.Steps, err)
@@ -2167,9 +1978,7 @@ func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
 		Command:      "disabled-acp-bin",
 		DefaultModel: "disabled-model",
 	}
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("config.Save: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "config.Save")
 
 	liveAdapter := &discoveringMockAdapter{
 		Adapter: mock.New(mock.WithInstanceID("mock-live")),
@@ -2190,17 +1999,13 @@ func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
 	)
 
 	selDefault, err := owner.ResolveModelSelection(nil, "", "")
-	if err != nil {
-		t.Fatalf("ResolveModelSelection default: %v", err)
-	}
+	check.NoError(t, err, "ResolveModelSelection default")
 	if selDefault.InstanceID != "claude" || selDefault.Model != "custom-default-model" {
 		t.Fatalf("ResolveModelSelection default = %+v, want claude/custom-default-model", selDefault)
 	}
 
 	selCodex, err := owner.ResolveModelSelection(nil, "codex", "")
-	if err != nil {
-		t.Fatalf("ResolveModelSelection codex: %v", err)
-	}
+	check.NoError(t, err, "ResolveModelSelection codex")
 	if selCodex.InstanceID != "codex" || selCodex.Model != cfg.Providers["codex"].DefaultModel {
 		t.Fatalf("ResolveModelSelection codex = %+v, want codex/%s", selCodex, cfg.Providers["codex"].DefaultModel)
 	}
@@ -2228,9 +2033,7 @@ func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
 	}
 
 	report, err := reader.Doctor(ctx, false)
-	if err != nil {
-		t.Fatalf("reader Doctor(fix=false): %v", err)
-	}
+	check.NoError(t, err, "reader Doctor(fix=false)")
 	if !report.Git.Available || report.Git.Version == "" || report.Git.Path == "" {
 		t.Fatalf("expected git availability in doctor report, got %+v", report.Git)
 	}
@@ -2269,17 +2072,11 @@ steps:
       yes: continue
       no: cancel
 `), "gate-check.yaml")
-	if err != nil {
-		t.Fatalf("workflow.Parse: %v", err)
-	}
+	check.NoError(t, err, "workflow.Parse")
 	run, err := owner.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, nil, "")
-	if err != nil {
-		t.Fatalf("Workflows().Start: %v", err)
-	}
+	check.NoError(t, err, "Workflows().Start")
 	overviews, err := owner.TUIBackend().ListWorkflows(ctx, project.ID)
-	if err != nil {
-		t.Fatalf("ListWorkflows: %v", err)
-	}
+	check.NoError(t, err, "ListWorkflows")
 	if len(overviews) != 1 || overviews[0].Run.ID != run.ID || len(overviews[0].Steps) != 2 || len(overviews[0].Asks) != 1 {
 		t.Fatalf("unexpected ListWorkflows result: %+v", overviews)
 	}
@@ -2294,18 +2091,14 @@ func TestProviderEnvOverridesPreserveHostEnvironment(t *testing.T) {
 	binDir := t.TempDir()
 	fakeClaude := filepath.Join(binDir, "fake-claude.sh")
 	script := "#!/bin/sh\nif [ -z \"$PATH\" ] || [ \"$XOCODE_ENV_TEST\" != \"present\" ]; then echo missing env >&2; exit 1; fi\necho \"2.1.350 (Claude Code)\"\n"
-	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake claude: %v", err)
-	}
+	check.NoError(t, os.WriteFile(fakeClaude, []byte(script), 0o755), "write fake claude")
 
 	cfg := config.DefaultConfig(homeDir)
 	claudeCfg := cfg.Providers["claude"]
 	claudeCfg.Command = fakeClaude
 	claudeCfg.Env = map[string]string{"XOCODE_ENV_TEST": "present"}
 	cfg.Providers["claude"] = claudeCfg
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("config.Save: %v", err)
-	}
+	check.NoError(t, config.Save(cfg), "config.Save")
 
 	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithWorkerPollInterval(10*time.Millisecond))
 
@@ -2333,25 +2126,17 @@ func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T)
 
 	orphanID := domain.NewAttachmentID()
 	orphanDir := filepath.Join(homeDir, "attachments", orphanID)
-	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
-		t.Fatalf("mkdir orphan attachment: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(orphanDir, "note.txt"), []byte("stale"), 0o600); err != nil {
-		t.Fatalf("write orphan attachment: %v", err)
-	}
+	check.NoError(t, os.MkdirAll(orphanDir, 0o700), "mkdir orphan attachment")
+	check.NoError(t, os.WriteFile(filepath.Join(orphanDir, "note.txt"), []byte("stale"), 0o600), "write orphan attachment")
 
 	report, err := a.Doctor(ctx, false)
-	if err != nil {
-		t.Fatalf("Doctor(fix=false): %v", err)
-	}
+	check.NoError(t, err, "Doctor(fix=false)")
 	if !slices.Contains(report.OrphanAttachments, orphanID) {
 		t.Fatalf("expected orphan attachment reported, got %+v", report.OrphanAttachments)
 	}
 
 	fixed, err := a.Doctor(ctx, true)
-	if err != nil {
-		t.Fatalf("Doctor(fix=true): %v", err)
-	}
+	check.NoError(t, err, "Doctor(fix=true)")
 	if fixed.Fix.PrunedAttachments != 1 {
 		t.Fatalf("expected 1 pruned attachment, got %+v", fixed.Fix)
 	}
@@ -2360,9 +2145,7 @@ func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T)
 	}
 
 	srcFile := filepath.Join(t.TempDir(), "cancelled.txt")
-	if err := os.WriteFile(srcFile, []byte("hello"), 0o600); err != nil {
-		t.Fatalf("write srcFile: %v", err)
-	}
+	check.NoError(t, os.WriteFile(srcFile, []byte("hello"), 0o600), "write srcFile")
 	cancelledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
 	_, err = app.Attaching(cancelledCtx, a, domain.NewCommandID(), []string{srcFile}, func([]domain.ChatAttachment) (struct{}, error) {

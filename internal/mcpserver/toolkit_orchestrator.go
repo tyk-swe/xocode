@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -24,89 +22,34 @@ const runningTaskNext = "Completion wakes this thread. Do not wait on it or poll
 var taskRoles = []string{"implementation", "research", "review", "design", "test", "general"}
 
 func (b *toolkitBuilder) registerOrchestratorTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "orchestrator_capabilities",
-		Description: "List providers, models, options, and runtime modes for delegate_task. Short list. search finds others. Any catalog model works.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleCapabilities)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "delegate_task",
-		Description: "Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.",
-		Annotations: openWorldAnnotations(false, true),
-	}, !b.scope.IsSubagent, b.handleDelegateTask)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "task_status",
-		Description: "Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result acknowledges it, which cancels a settled_only task's wake that has not started.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleTaskStatus)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "task_cancel",
-		Description: "Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result, and its wake is cancelled if it has not started.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleTaskCancel)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "task_wake_policy",
-		Description: "Change completionWake of one delegated task you started. settled_only: reading its result with task_status cancels its wake. always: it wakes this thread even then.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleTaskWakePolicy)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "create_threads",
-		Description: "Create 1 to 20 new top-level threads in this project.",
-		Annotations: openWorldAnnotations(false, true),
-	}, !b.scope.IsSubagent, b.handleCreateThreads)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_list",
-		Description: "List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.",
-		Annotations: readOnlyAnnotations(),
-	}, !b.scope.IsSubagent, b.handleThreadList)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_read",
-		Description: "Read a thread's details, recent runs, and paged messages or activity timeline.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleThreadRead)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_update",
-		Description: "Update a thread's title or tags, or set regenerateTitle to have its provider name it again from the conversation. Omit threadId for this thread.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleThreadUpdate)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_send",
-		Description: "Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.",
-		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleThreadSend)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_wait",
-		Description: "Wait for a thread's run. No runId: latest. Idle: at once. On timeout, with next end your turn; without, call again.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleThreadWait)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_interrupt",
-		Description: "Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleThreadInterrupt)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_background_wait",
-		Description: "Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.",
-		Annotations: writeAnnotations(false),
-	}, b.scope.ThreadID != "", b.handleBackgroundWait)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_workflow_stop",
-		Description: "Stop a running subagent/workflow coordinator in this thread without stopping the thread.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleWorkflowStop)
+	addTool(b, "orchestrator_capabilities", b.handleCapabilities, true, readOnlyAnnotations(),
+		"List providers, models, options, and runtime modes for delegate_task. Short list. search finds others. Any catalog model works.")
+	addTool(b, "delegate_task", b.handleDelegateTask, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+		"Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.")
+	addTool(b, "task_status", b.handleTaskStatus, true, readOnlyAnnotations(),
+		"Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result acknowledges it, which cancels a settled_only task's wake that has not started.")
+	addTool(b, "task_cancel", b.handleTaskCancel, true, writeAnnotations(true),
+		"Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result, and its wake is cancelled if it has not started.")
+	addTool(b, "task_wake_policy", b.handleTaskWakePolicy, true, writeAnnotations(false),
+		"Change completionWake of one delegated task you started. settled_only: reading its result with task_status cancels its wake. always: it wakes this thread even then.")
+	addTool(b, "create_threads", b.handleCreateThreads, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+		"Create 1 to 20 new top-level threads in this project.")
+	addTool(b, "xo_thread_list", b.handleThreadList, !b.scope.IsSubagent, readOnlyAnnotations(),
+		"List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.")
+	addTool(b, "xo_thread_read", b.handleThreadRead, true, readOnlyAnnotations(),
+		"Read a thread's details, recent runs, and paged messages or activity timeline.")
+	addTool(b, "xo_thread_update", b.handleThreadUpdate, true, writeAnnotations(false),
+		"Update a thread's title or tags, or set regenerateTitle to have its provider name it again from the conversation. Omit threadId for this thread.")
+	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
+		"Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.")
+	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
+		"Wait for a thread's run. No runId: latest. Idle: at once. On timeout, with next end your turn; without, call again.")
+	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
+		"Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.")
+	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "", writeAnnotations(false),
+		"Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.")
+	addTool(b, "xo_workflow_stop", b.handleWorkflowStop, true, writeAnnotations(true),
+		"Stop a running subagent/workflow coordinator in this thread without stopping the thread.")
 }
 
 type capabilitiesInput struct {
@@ -612,12 +555,8 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID)
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  b.scope.ThreadID,
-			Type:      domain.CmdSubagentStop,
-		},
-		SubagentID: task.ID,
+		BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdSubagentStop),
+		SubagentID:  task.ID,
 	}); err != nil {
 		return taskCancelOutput{}, mapOrchestratorError(err)
 	}
@@ -828,18 +767,9 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 	if end < total {
 		nextCursor = &end
 	}
-	var pidPtr *domain.ProjectID
-	if projectID != "" {
-		pidPtr = &projectID
-	}
-	var curPtr *domain.ThreadID
-	if b.scope.ThreadID != "" {
-		tid := b.scope.ThreadID
-		curPtr = &tid
-	}
 	return threadListOutput{
-		ProjectID:       pidPtr,
-		CurrentThreadID: curPtr,
+		ProjectID:       optionalString(projectID),
+		CurrentThreadID: optionalString(b.scope.ThreadID),
 		Threads:         filtered[start:end],
 		NextCursor:      nextCursor,
 		Total:           total,
@@ -881,11 +811,7 @@ type threadReadOutput struct {
 }
 
 func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadInput) (threadReadOutput, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
-	if err != nil {
-		return threadReadOutput{}, err
-	}
-	proj, err := b.projection(ctx, tid)
+	proj, err := b.targetProjection(ctx, input.ThreadID)
 	if err != nil {
 		return threadReadOutput{}, err
 	}
@@ -893,10 +819,7 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 	limit := clampPositiveInt(input.Limit, 50, 100)
 	runLimit := clampPositiveInt(input.RunLimit, 10, 50)
 
-	runs := proj.Runs
-	if len(runs) > runLimit {
-		runs = runs[len(runs)-runLimit:]
-	}
+	runs := proj.Runs[max(0, len(proj.Runs)-runLimit):]
 
 	items := make([]threadReadTimelineItem, 0, len(proj.TurnItems))
 	for pos, item := range proj.TurnItems {
@@ -912,22 +835,13 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 		if input.BeforePosition != nil && pos >= *input.BeforePosition {
 			continue
 		}
-		text := item.Text
-		if text == "" {
-			text = item.Output
-		}
-		offset := max(input.TextOffset, 0)
-		if offset > len(text) {
-			offset = len(text)
-		}
+		text := cmp.Or(item.Text, item.Output)
+		offset := min(max(input.TextOffset, 0), len(text))
 		sliceText := text[offset:]
-		truncated := false
 		var nextOff *int
 		if len(sliceText) > maxChars {
 			sliceText = sliceText[:maxChars]
-			truncated = true
-			no := offset + maxChars
-			nextOff = &no
+			nextOff = new(offset + maxChars)
 		}
 		items = append(items, threadReadTimelineItem{
 			Position:       pos,
@@ -937,7 +851,7 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 			Status:         item.Status,
 			Title:          item.Title,
 			Text:           sliceText,
-			TextTruncated:  truncated,
+			TextTruncated:  nextOff != nil,
 			NextTextOffset: nextOff,
 			UpdatedAt:      item.UpdatedAt,
 		})
@@ -946,11 +860,9 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 		}
 	}
 	var nextPos *int
-	hasMore := false
 	if len(items) > 0 {
 		lastPos := items[len(items)-1].Position
 		if lastPos+1 < len(proj.TurnItems) {
-			hasMore = true
 			nextPos = &lastPos
 		}
 	}
@@ -960,7 +872,7 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadI
 		RecentRuns:   runs,
 		Items:        items,
 		NextPosition: nextPos,
-		HasMore:      hasMore,
+		HasMore:      nextPos != nil,
 	}, nil
 }
 
@@ -996,12 +908,8 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 	}
 	if input.Title != nil {
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  tid,
-				Type:      domain.CmdThreadMetadataUpdate,
-			},
-			Title: input.Title,
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadMetadataUpdate),
+			Title:       input.Title,
 		}); err != nil {
 			return threadUpdateOutput{}, mapOrchestratorError(err)
 		}
@@ -1058,11 +966,6 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		sum := sha256.Sum256([]byte("send\x00" + string(tid) + "\x00" + input.ClientRequestID))
 		cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
 	}
-	sender := b.scope.ThreadID
-	var senderPtr *domain.ThreadID
-	if sender != "" {
-		senderPtr = &sender
-	}
 	res, err := b.backend.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
@@ -1078,7 +981,7 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		OutputSchema:      input.OutputSchema,
 		CreatedBy:         domain.ActorAgent,
 		CreationSource:    domain.CreationSourceProvider,
-		SenderThreadID:    senderPtr,
+		SenderThreadID:    optionalString(b.scope.ThreadID),
 		PermissionCeiling: ceiling,
 	})
 	if err != nil {
@@ -1192,25 +1095,18 @@ type threadInterruptOutput struct {
 }
 
 func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input threadInterruptInput) (threadInterruptOutput, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	proj, err := b.targetProjection(ctx, input.ThreadID)
 	if err != nil {
 		return threadInterruptOutput{}, err
 	}
-	proj, err := b.projection(ctx, tid)
-	if err != nil {
-		return threadInterruptOutput{}, err
-	}
+	tid := proj.Thread.ID
 	if proj.Thread.Lineage.IsDelegatedTask() {
 		return threadInterruptOutput{}, fail(ErrCodeThreadNotInterruptible, "for a delegated child thread, use task_cancel")
 	}
 	if input.Stop {
 		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, tid)
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadStopCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.NewCommandID(),
-				ThreadID:  tid,
-				Type:      domain.CmdThreadStop,
-			},
+			BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
 			Reason:             input.Reason,
 			StopDelegatedTasks: true,
 		}); err != nil {
@@ -1243,13 +1139,9 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 		return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: "force_stopped"}, nil
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdRunInterrupt,
-		},
-		RunID:  runID,
-		Reason: input.Reason,
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       runID,
+		Reason:      input.Reason,
 	}); err != nil {
 		return threadInterruptOutput{}, mapOrchestratorError(err)
 	}
@@ -1298,12 +1190,8 @@ func (b *toolkitBuilder) handleWorkflowStop(ctx context.Context, input workflowS
 		return workflowStopOutput{}, err
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdSubagentStop,
-		},
-		SubagentID: domain.NodeID(input.SubagentID),
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdSubagentStop),
+		SubagentID:  domain.NodeID(input.SubagentID),
 	}); err != nil {
 		return workflowStopOutput{}, mapOrchestratorError(err)
 	}

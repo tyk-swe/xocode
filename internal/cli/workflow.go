@@ -193,11 +193,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withReader, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
 				runs, err := a.Workflows().ListRuns(ctx, store.WorkflowRunFilter{
 					ProjectID: projectID,
 					Status:    status,
@@ -226,11 +222,7 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 		Short: "Show a workflow run, its checkpointed steps, and asks",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				runID, err := resolveWorkflowRunID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withReader, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				detail, ok, err := a.Workflows().GetRun(ctx, runID)
 				if err != nil {
 					return err
@@ -346,11 +338,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("provide --choice or --text")
 			}
 
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				runID, err := resolveWorkflowRunID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				detail, ok, err := a.Workflows().GetRun(ctx, runID)
 				if err != nil {
 					return err
@@ -436,11 +424,7 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 			if err := json.Unmarshal([]byte(valueFlag), &value); err != nil {
 				return fmt.Errorf("parse --value as JSON: %w", err)
 			}
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withWriter, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
 				wait, err := a.Workflows().FindOpenWait(ctx, projectID, workflow.SignalAddress{
 					RunID:    domain.WorkflowRunID(runFlag),
 					Wait:     waitFlag,
@@ -477,11 +461,7 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 		Short: "End an open workflow question unanswered and resume its run",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				runID, err := resolveWorkflowRunID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				wait, err := a.Workflows().FindOpenWait(ctx, "", workflow.SignalAddress{RunID: runID, Wait: args[1]})
 				if err != nil {
 					return err
@@ -505,11 +485,7 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 		Short: "Resume a paused, interrupted, or failed workflow run from its last checkpointed step",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				runID, err := resolveWorkflowRunID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
 					return a.Workflows().Resume(ctx, runID)
 				})
@@ -528,11 +504,7 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 		Short: "Cancel an active or paused workflow run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withController(cmd, func(ctx context.Context, a *app.App) error {
-				runID, err := resolveWorkflowRunID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
+			return withResolved(cmd, st.withController, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				run, err := a.CancelWorkflow(ctx, runID, reason)
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err

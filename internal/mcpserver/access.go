@@ -128,14 +128,12 @@ func requireHostAccessCaller(ctx context.Context, backend Backend, scope Invocat
 	return assertHostAccess(caller.Thread, op)
 }
 
-func addHostTool[In, Out any](b *toolkitBuilder, tool *mcp.Tool, enabled bool, fn func(context.Context, In) (Out, error)) {
-	gated := *tool
-	gated.Description = tool.Description + " Full-access caller outside plan mode only."
-	addTypedTool(b, &gated, enabled, func(ctx context.Context, input In) (Out, error) {
-		if err := requireHostAccessCaller(ctx, b.backend, b.scope, tool.Name); err != nil {
+func addHostTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
+	addTool(b, name, func(ctx context.Context, input In) (Out, error) {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, name); err != nil {
 			var zero Out
 			return zero, err
 		}
 		return fn(ctx, input)
-	})
+	}, enabled, annotations, description+" Full-access caller outside plan mode only.")
 }

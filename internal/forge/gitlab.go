@@ -229,21 +229,12 @@ func (g *gitLabClient) openFromBranch(ctx context.Context, branch string) ([]int
 	return own, nil
 }
 
-func (g *gitLabClient) mrNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	return branchPRNumber(ctx, cwd, "merge request", g.openFromBranch)
-}
-
 func (g *gitLabClient) readMR(ctx context.Context, cwd string, target PullRequestIdentity) (gitLabMR, error) {
-	number, err := g.mrNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "merge request", target.Number, g.openFromBranch)
 	if err != nil {
 		return gitLabMR{}, err
 	}
-	var mr gitLabMR
-	_, err = g.api.do(ctx, http.MethodGet, g.mrPath(number), nil, &mr)
-	return mr, err
+	return getJSON[gitLabMR](ctx, g.api, g.mrPath(number))
 }
 
 func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
@@ -276,23 +267,14 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		BaseBranch:          mr.TargetBranch,
 		HeadSHA:             mr.SHA,
 		Mergeability:        gitLabMergeability(mr),
-		ChecksFailed:        []string{},
 		CommentCount:        mr.UserNotesCount,
 		ClosedAt:            mr.ClosedAt,
 		MergedAt:            mr.MergedAt,
 	}
 	for _, job := range jobs {
-		check := gitLabCheck(job)
-		res.CheckRuns = append(res.CheckRuns, check)
-		switch {
-		case check.Status == "pending":
-			res.ChecksPending++
-		case checkFailed(check):
-			res.ChecksFailed = append(res.ChecksFailed, job.Name)
-		default:
-			res.ChecksPassed++
-		}
+		res.CheckRuns = append(res.CheckRuns, gitLabCheck(job))
 	}
+	res.ChecksPassed, res.ChecksPending, res.ChecksFailed = checkTotals(res.CheckRuns)
 	requestedChanges := len(slices.DeleteFunc(reviewers, func(r gitLabReviewer) bool { return r.State != "requested_changes" }))
 	res.ReviewCount = len(approvals.ApprovedBy) + requestedChanges
 	switch {
@@ -323,9 +305,7 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *gitLabClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	return readPRBatch(ctx, batch, g.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
-		return g.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
-	})
+	return readPRBatch(ctx, cwd, batch, g)
 }
 
 func gitLabComment(n gitLabNote, kind, path string) PullRequestReadComment {
@@ -505,7 +485,7 @@ func (g *gitLabClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 }
 
 func (g *gitLabClient) RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error) {
-	number, err := g.mrNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "merge request", target.Number, g.openFromBranch)
 	if err != nil {
 		return false, nil, err
 	}
@@ -609,7 +589,7 @@ func (g *gitLabClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 	if in.Auto {
 		params["auto_merge"] = true
 	}
-	number, err := g.mrNumber(ctx, in.Cwd, in.Target)
+	number, err := resolvePRNumber(ctx, in.Cwd, "merge request", in.Target.Number, g.openFromBranch)
 	if err != nil {
 		return PullRequestIdentity{}, nil, err
 	}

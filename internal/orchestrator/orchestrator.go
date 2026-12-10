@@ -446,12 +446,9 @@ func (e *Engine) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, c
 	if e.checkpoints == nil {
 		return nil, fmt.Errorf("orchestrator: checkpoints disabled")
 	}
-	proj, ok, err := e.GetThreadProjection(ctx, threadID)
+	proj, err := e.requireThread(ctx, threadID)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, ErrThreadNotFound
 	}
 	target := findCheckpoint(&proj, checkpointID)
 	if target == nil || target.Ref == "" {
@@ -499,12 +496,9 @@ func (e *Engine) DiffThread(ctx context.Context, threadID domain.ThreadID, opts 
 	if e.checkpoints == nil {
 		return nil, fmt.Errorf("orchestrator: checkpoints disabled")
 	}
-	proj, ok, err := e.GetThreadProjection(ctx, threadID)
+	proj, err := e.requireThread(ctx, threadID)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, ErrThreadNotFound
 	}
 	cwd, err := e.worker.resolveThreadCwd(ctx, proj)
 	if err != nil {
@@ -666,17 +660,23 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 	case domain.ThreadWorkspaceMoveCommand:
 		return e.moveThreadWorkspace(ctx, c)
 	case domain.ThreadPinSetCommand:
-		return e.setThreadPinned(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadPinSet)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadPinSet)
 	case domain.ThreadOrderSetCommand:
-		return e.setThreadOrder(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadOrderSet)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadOrderSet)
 	case domain.ThreadSettleSetCommand:
-		return e.setThreadSettled(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadSettleSet)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadSettleSet)
 	case domain.ThreadAutoSettleSetCommand:
-		return e.setThreadAutoSettleDisabled(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadAutoSettleSet)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadAutoSettleSet)
 	case domain.ThreadAutoSettleCommand:
-		return e.autoSettleThread(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadAutoSettle)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadAutoSettle)
 	case domain.ThreadReadMarkCommand:
-		return e.markThreadRead(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadReadMark)
+		return applyDecision(ctx, e, c, e.policy.DecideThreadReadMark)
 	case domain.ThreadArchiveCommand:
 		return e.archiveThread(ctx, c)
 	case domain.ThreadUnarchiveCommand:
@@ -708,19 +708,23 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 	case domain.RunForceStopCommand:
 		return e.forceStopRun(ctx, c)
 	case domain.QueuedRunCancelCommand:
-		return e.cancelQueuedRun(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdQueuedRunCancel)
+		return applyDecision(ctx, e, c, e.policy.DecideQueuedRunCancel)
 	case domain.QueuedRunEditCommand:
 		return e.editQueuedRun(ctx, c)
 	case domain.QueuedRunPromoteToSteerCommand:
 		return e.promoteQueuedRunToSteer(ctx, c)
 	case domain.QueueResumeCommand:
-		return e.resumeQueue(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdQueueResume)
+		return applyDecision(ctx, e, c, e.policy.DecideQueueResume)
 	case domain.PreparedRunRetryCommand:
 		return e.retryPreparedRun(ctx, c)
 	case domain.QueuedRunStartCommand:
-		return e.startQueuedRun(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdQueuedRunStart)
+		return applyDecision(ctx, e, c, e.policy.DecideQueuedRunStart)
 	case domain.QueuedRunReorderCommand:
-		return e.reorderQueuedRun(ctx, c)
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdQueuedRunReorder)
+		return applyDecision(ctx, e, c, e.policy.DecideQueuedRunReorder)
 	case domain.RuntimeRequestRespondCommand:
 		return e.respondRuntimeRequest(ctx, c)
 	case domain.CheckpointRollbackCommand:
@@ -758,12 +762,9 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 func (e *Engine) CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error) {
 	cmdID := cmp.Or(input.CommandID, domain.NewCommandID())
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmdID, domain.CmdThreadCreate, input.ThreadID); err != nil {
 		return domain.ThreadProjection{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdThreadCreate, string(input.ThreadID)); err != nil {
-			return domain.ThreadProjection{}, err
-		}
 		proj, _, _ := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID))
 		return proj, nil
 	}
@@ -846,12 +847,9 @@ func (e *Engine) commitThreadCreation(
 	unlock := e.lockThread(thread.ID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmdID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmdID, domain.CmdThreadCreate, ""); err != nil {
 		return domain.ThreadProjection{}, false, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdThreadCreate, ""); err != nil {
-			return domain.ThreadProjection{}, false, err
-		}
 		if proj, ok, err := e.store.Projections().Get(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
 			return proj, true, nil
 		}
@@ -907,10 +905,7 @@ func (e *Engine) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMeta
 		}
 		title = &trimmed
 	}
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
 		return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
 			Title:        title,
 			Branch:       cmd.Branch,
@@ -921,10 +916,7 @@ func (e *Engine) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMeta
 
 func (e *Engine) archiveThread(ctx context.Context, cmd domain.ThreadArchiveCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadArchive, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadArchive, func(change *threadChange) error {
 		if busy := busyReason(change.proj); busy != "" {
 			return policyErr(ErrActiveRunInProgress, cmd.CommandID, cmd.ThreadID, "", "", "cannot archive the thread while "+busy)
 		}
@@ -940,10 +932,7 @@ func (e *Engine) archiveThread(ctx context.Context, cmd domain.ThreadArchiveComm
 }
 
 func (e *Engine) unarchiveThread(ctx context.Context, cmd domain.ThreadUnarchiveCommand) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadUnarchive, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadUnarchive, func(change *threadChange) error {
 		return change.emit(domain.EventThreadUnarchived, map[string]any{}, nil, nil)
 	})
 }
@@ -951,10 +940,7 @@ func (e *Engine) unarchiveThread(ctx context.Context, cmd domain.ThreadUnarchive
 func (e *Engine) deleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	deleted := false
-	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
 		if cmd.OnlyIfUnused && len(change.proj.Runs) > 0 {
 			return fmt.Errorf("%w: thread has runs", ErrCommandRejected)
 		}
@@ -1017,23 +1003,17 @@ func (e *Engine) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (
 	unlock := e.lockThreads(cmd.SourceThreadID, cmd.TargetThreadID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdThreadFork, requestedTargetID); err != nil {
 		return ForkThreadResult{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdThreadFork, string(requestedTargetID)); err != nil {
-			return ForkThreadResult{}, err
-		}
 		targetID := domain.ThreadID(existing.AggregateID)
 		proj, _, _ := e.store.Projections().Get(ctx, targetID)
 		return duplicateForkThreadResult(existing, targetID, proj), nil
 	}
 
-	srcProj, ok, err := e.store.Projections().Get(ctx, cmd.SourceThreadID)
+	srcProj, err := e.requireThread(ctx, cmd.SourceThreadID)
 	if err != nil {
 		return ForkThreadResult{}, err
-	}
-	if !ok {
-		return ForkThreadResult{}, ErrThreadNotFound
 	}
 	if srcProj.Thread.DeletedAt != nil {
 		return ForkThreadResult{}, ErrThreadDeleted
@@ -1303,21 +1283,15 @@ func (e *Engine) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCo
 	unlock := e.lockThread(cmd.ThreadID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdProviderSwitch, cmd.ThreadID); err != nil {
 		return SwitchProviderResult{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdProviderSwitch, string(cmd.ThreadID)); err != nil {
-			return SwitchProviderResult{}, err
-		}
 		return e.duplicateSwitchProviderResult(ctx, existing), nil
 	}
 
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
+	proj, err := e.requireThread(ctx, cmd.ThreadID)
 	if err != nil {
 		return SwitchProviderResult{}, err
-	}
-	if !ok {
-		return SwitchProviderResult{}, ErrThreadNotFound
 	}
 	if proj.Thread.DeletedAt != nil {
 		return SwitchProviderResult{}, ErrThreadDeleted
@@ -1499,12 +1473,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 	unlock := e.lockThread(cmd.ThreadID)
 	defer unlock()
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdMessageDispatch, cmd.ThreadID); err != nil {
 		return SendMessageResult{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdMessageDispatch, string(cmd.ThreadID)); err != nil {
-			return SendMessageResult{}, err
-		}
 		return e.duplicateSendMessageResult(ctx, existing, requestedMsgID), nil
 	}
 
@@ -1515,12 +1486,9 @@ func (e *Engine) SendMessage(ctx context.Context, cmd domain.MessageDispatchComm
 		return SendMessageResult{}, policyErr(ErrCommandRejected, cmd.CommandID, cmd.ThreadID, "", "", err.Error())
 	}
 
-	proj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
+	proj, err := e.requireThread(ctx, cmd.ThreadID)
 	if err != nil {
 		return SendMessageResult{}, err
-	}
-	if !ok {
-		return SendMessageResult{}, ErrThreadNotFound
 	}
 	if err := queueableThread(proj); err != nil {
 		return SendMessageResult{}, err
@@ -1789,10 +1757,7 @@ func runLaunch(preparation *domain.RunPreparation) (domain.RunStatus, domain.Out
 func (e *Engine) interruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	var interruptedRunID domain.RunID
-	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunInterrupt, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunInterrupt, func(change *threadChange) error {
 		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return err
@@ -1831,10 +1796,7 @@ func (e *Engine) interruptTurn(ctx context.Context, cmd domain.RunInterruptComma
 func (e *Engine) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	var interruptedRunID domain.RunID
-	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadStop, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadStop, func(change *threadChange) error {
 		if active := e.policy.ActiveRun(change.proj); active != nil {
 			if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
 				return err
@@ -1868,10 +1830,7 @@ func (e *Engine) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (
 func (e *Engine) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
 	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
 	isSecret := false
-	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		target := findByID(change.proj.RuntimeRequests, cmd.RequestID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
 		if target == nil {
 			return fmt.Errorf("%w: %s", ErrRuntimeRequestNotFound, cmd.RequestID)
@@ -1966,10 +1925,7 @@ func (e *Engine) updateRuntimePolicy(ctx context.Context, input runtimePolicyUpd
 		cmdType = domain.CmdThreadModelSelectionSet
 	}
 
-	return e.amendThread(ctx, input.ThreadID, cmdID, cmdType, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
+	return e.amendLiveThread(ctx, input.ThreadID, cmdID, cmdType, func(change *threadChange) error {
 		targetInstanceID := change.proj.Thread.ProviderInstanceID
 		if sel := input.ModelSelection; sel != nil && sel.InstanceID != "" && sel.InstanceID != targetInstanceID {
 			return fmt.Errorf("%w: moving from provider %s to %s needs a provider switch", ErrCommandRejected, targetInstanceID, sel.InstanceID)
@@ -2035,21 +1991,15 @@ func (e *Engine) RollbackToCheckpoint(ctx context.Context, cmd domain.Checkpoint
 		}
 	}
 
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID); err != nil {
+	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdCheckpointRollback, cmd.ThreadID); err != nil {
 		return domain.CommandReceipt{}, err
 	} else if found {
-		if err := validateReceiptMatch(existing, domain.CmdCheckpointRollback, string(cmd.ThreadID)); err != nil {
-			return domain.CommandReceipt{}, err
-		}
 		return existing, nil
 	}
 
-	preProj, ok, err := e.store.Projections().Get(ctx, cmd.ThreadID)
+	preProj, err := e.requireThread(ctx, cmd.ThreadID)
 	if err != nil {
 		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
 	}
 	if _, err := e.validateRollbackTarget(&preProj, cmd); err != nil {
 		return domain.CommandReceipt{}, err

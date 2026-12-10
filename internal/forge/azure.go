@@ -336,27 +336,16 @@ func (c *azureClient) openFromBranch(ctx context.Context, branch string) ([]int,
 	return own, nil
 }
 
-func (c *azureClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	return branchPRNumber(ctx, cwd, "pull request", c.openFromBranch)
-}
-
 func (c *azureClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	return readPRBatch(ctx, batch, c.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
-		return c.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
-	})
+	return readPRBatch(ctx, cwd, batch, c)
 }
 
 func (c *azureClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (azurePR, error) {
-	number, err := c.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, c.openFromBranch)
 	if err != nil {
 		return azurePR{}, err
 	}
-	var pr azurePR
-	_, err = c.api.do(ctx, http.MethodGet, azureVersioned(c.prPath(number)), nil, &pr)
-	return pr, err
+	return getJSON[azurePR](ctx, c.api, azureVersioned(c.prPath(number)))
 }
 
 func azureStatusName(genre, name string) string {
@@ -503,7 +492,6 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 		HeadSHA:             pr.LastMergeSourceCommit.CommitID,
 		Mergeability:        azureMergeability(pr.MergeStatus),
 		AutoMergeEnabled:    new(pr.AutoCompleteSetBy != nil),
-		ChecksFailed:        []string{},
 		ReviewCount:         reviews,
 		ReviewDecision:      decision,
 	}
@@ -515,15 +503,8 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 	}
 	for _, check := range checks {
 		res.CheckRuns = append(res.CheckRuns, check.PullRequestCheck)
-		switch {
-		case check.Status == "pending":
-			res.ChecksPending++
-		case checkFailed(check.PullRequestCheck):
-			res.ChecksFailed = append(res.ChecksFailed, check.Name)
-		default:
-			res.ChecksPassed++
-		}
 	}
+	res.ChecksPassed, res.ChecksPending, res.ChecksFailed = checkTotals(res.CheckRuns)
 	if err := c.addThreads(ctx, &res, slices.Contains(include, "comments"), slices.Contains(include, "threads")); err != nil {
 		return PullRequestReadResult{}, err
 	}
@@ -765,7 +746,7 @@ func (c *azureClient) postThread(ctx context.Context, number int, body string, s
 }
 
 func (c *azureClient) RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error) {
-	number, err := c.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, c.openFromBranch)
 	if err != nil {
 		return false, nil, err
 	}

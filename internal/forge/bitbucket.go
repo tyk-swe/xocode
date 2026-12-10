@@ -261,27 +261,16 @@ func (b *bitbucketClient) openFromBranch(ctx context.Context, branch string) ([]
 	return own, nil
 }
 
-func (b *bitbucketClient) prNumber(ctx context.Context, cwd string, target PullRequestIdentity) (int, error) {
-	if target.Number != 0 {
-		return target.Number, nil
-	}
-	return branchPRNumber(ctx, cwd, "pull request", b.openFromBranch)
-}
-
 func (b *bitbucketClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	return readPRBatch(ctx, batch, b.openFromBranch, func(ctx context.Context, number int) (PullRequestReadResult, error) {
-		return b.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
-	})
+	return readPRBatch(ctx, cwd, batch, b)
 }
 
 func (b *bitbucketClient) readPR(ctx context.Context, cwd string, target PullRequestIdentity) (bitbucketPR, error) {
-	number, err := b.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, b.openFromBranch)
 	if err != nil {
 		return bitbucketPR{}, err
 	}
-	var pr bitbucketPR
-	_, err = b.api.do(ctx, http.MethodGet, b.prPath(number)+"?fields=%2Bclosed_on", nil, &pr)
-	return pr, err
+	return getJSON[bitbucketPR](ctx, b.api, b.prPath(number)+"?fields=%2Bclosed_on")
 }
 
 func (b *bitbucketClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
@@ -549,7 +538,7 @@ func (b *bitbucketClient) RespondPR(ctx context.Context, cwd string, target Pull
 		}
 		thread = id
 	}
-	number, err := b.prNumber(ctx, cwd, target)
+	number, err := resolvePRNumber(ctx, cwd, "pull request", target.Number, b.openFromBranch)
 	if err != nil {
 		return false, nil, err
 	}

@@ -398,10 +398,7 @@ func (CommandPolicy) DecideThreadPinSet(
 	}
 	b := newDecisionBuilder(proj, cmd.CommandID, now)
 	payload := ThreadPinnedUpdatedPayload{Pinned: cmd.Pinned, PinnedAt: optionalEventTime(cmd.Pinned, nil, now)}
-	if err := b.emit("thread.pinned", domain.EventThreadPinnedUpdated, payload, nil, nil); err != nil {
-		return CommandDecision{}, err
-	}
-	return b.result(), nil
+	return b.threadEvent("thread.pinned", domain.EventThreadPinnedUpdated, payload)
 }
 
 func (CommandPolicy) DecideThreadOrderSet(
@@ -416,10 +413,7 @@ func (CommandPolicy) DecideThreadOrderSet(
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "settled threads cannot be reordered")
 	}
 	b := newDecisionBuilder(proj, cmd.CommandID, now)
-	if err := b.emit("thread.order", domain.EventThreadOrderUpdated, ThreadOrderUpdatedPayload{Order: cmd.Order}, nil, nil); err != nil {
-		return CommandDecision{}, err
-	}
-	return b.result(), nil
+	return b.threadEvent("thread.order", domain.EventThreadOrderUpdated, ThreadOrderUpdatedPayload{Order: cmd.Order})
 }
 
 func (CommandPolicy) DecideThreadSettleSet(
@@ -454,7 +448,11 @@ func (CommandPolicy) DecideThreadReadMark(
 		return CommandDecision{}, err
 	}
 	b := newDecisionBuilder(proj, cmd.CommandID, now)
-	if err := b.emit("thread.read", domain.EventThreadReadMarked, ThreadReadMarkedPayload{ReadAt: now}, nil, nil); err != nil {
+	return b.threadEvent("thread.read", domain.EventThreadReadMarked, ThreadReadMarkedPayload{ReadAt: now})
+}
+
+func (b *decisionBuilder) threadEvent(slot string, typ domain.EventType, payload any) (CommandDecision, error) {
+	if err := b.emit(slot, typ, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	return b.result(), nil

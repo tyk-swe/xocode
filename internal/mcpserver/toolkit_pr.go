@@ -7,8 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 )
@@ -18,113 +16,42 @@ const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, check
 func (b *toolkitBuilder) registerPullRequestTools() {
 	hasForge := b.backend.Forge != nil && b.scope.ForgeAvailable
 
-	addTypedTool(b, &mcp.Tool{
-		Name:        "link_pull_request",
-		Description: "Link a PR to this thread. xocode shows its status and settles the thread on merge. For several PRs, use link_pull_requests.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleLinkPR)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "link_pull_requests",
-		Description: "Link several PRs to a thread. URLs that are not PRs come back in invalidUrls.",
-		Annotations: writeAnnotations(false),
-	}, true, b.handleLinkPRs)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "unlink_pull_request",
-		Description: "Remove a PR link from this thread.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleUnlinkPR)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "unlink_pull_requests",
-		Description: "Unlink a thread's PRs whose last known state is in states.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleUnlinkPRs)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "list_thread_pull_requests",
-		Description: "List a thread's PRs, with last known state and stack order.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleListThreadPRs)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "watch_pull_request",
-		Description: "Watch an open PR for this thread, linking it if needed. xocode wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and merge/close.",
-		Annotations: writeAnnotations(false),
-	}, !b.scope.IsSubagent, b.handleWatchPR)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "unwatch_pull_request",
-		Description: "Stop watching a PR for this thread. It stays linked.",
-		Annotations: writeAnnotations(false),
-	}, !b.scope.IsSubagent, b.handleUnwatchPR)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "write_pull_request_guides",
-		Description: "Write review guides for up to 20 PRs. Returns once runs start. Read with read_pull_request_guide.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handleWritePRGuides)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "read_pull_request_guide",
-		Description: "Read a PR's stored review guide and run state. Never starts a run.",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasForge, b.handleReadPRGuide)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "pull_request_read",
-		Description: "Read a PR's state and check counts. include adds detail (body, checks, threads, comments, diff).",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasForge, b.handlePRRead)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "pull_request_list",
-		Description: "List PRs in this thread's repository, recently updated first.",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasForge, b.handlePRList)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "pull_request_create",
-		Description: "Push this thread's branch, or head, then open its PR and link it.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handlePRCreate)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "pull_request_update",
-		Description: "Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handlePRUpdate)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "pull_request_respond",
-		Description: "Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handlePRRespond)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "pull_request_review",
-		Description: "Submit a review: approve, request_changes, or comment. Approving checks expectedHeadSha.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handlePRReview)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "pull_request_merge",
-		Description: "Merge a PR. Refuses if the head moved from expectedHeadSha.",
-		Annotations: openWorldAnnotations(false, true),
-	}, hasForge, b.handlePRMerge)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "ci_logs",
-		Description: "Read the tail of a PR's failing check logs, or one named check's.",
-		Annotations: openWorldAnnotations(true, false),
-	}, hasForge, b.handleCILogs)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "ci_rerun",
-		Description: "Re-run a PR's failing checks, or one named check.",
-		Annotations: openWorldAnnotations(false, false),
-	}, hasForge, b.handleCIRerun)
+	addTool(b, "link_pull_request", b.handleLinkPR, true, writeAnnotations(false),
+		"Link a PR to this thread. xocode shows its status and settles the thread on merge. For several PRs, use link_pull_requests.")
+	addTool(b, "link_pull_requests", b.handleLinkPRs, true, writeAnnotations(false),
+		"Link several PRs to a thread. URLs that are not PRs come back in invalidUrls.")
+	addTool(b, "unlink_pull_request", b.handleUnlinkPR, true, writeAnnotations(true),
+		"Remove a PR link from this thread.")
+	addTool(b, "unlink_pull_requests", b.handleUnlinkPRs, true, writeAnnotations(true),
+		"Unlink a thread's PRs whose last known state is in states.")
+	addTool(b, "list_thread_pull_requests", b.handleListThreadPRs, true, readOnlyAnnotations(),
+		"List a thread's PRs, with last known state and stack order.")
+	addTool(b, "watch_pull_request", b.handleWatchPR, !b.scope.IsSubagent, writeAnnotations(false),
+		"Watch an open PR for this thread, linking it if needed. xocode wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and merge/close.")
+	addTool(b, "unwatch_pull_request", b.handleUnwatchPR, !b.scope.IsSubagent, writeAnnotations(false),
+		"Stop watching a PR for this thread. It stays linked.")
+	addTool(b, "write_pull_request_guides", b.handleWritePRGuides, hasForge, openWorldAnnotations(false, false),
+		"Write review guides for up to 20 PRs. Returns once runs start. Read with read_pull_request_guide.")
+	addTool(b, "read_pull_request_guide", b.handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
+		"Read a PR's stored review guide and run state. Never starts a run.")
+	addTool(b, "pull_request_read", b.handlePRRead, hasForge, openWorldAnnotations(true, false),
+		"Read a PR's state and check counts. include adds detail (body, checks, threads, comments, diff).")
+	addTool(b, "pull_request_list", b.handlePRList, hasForge, openWorldAnnotations(true, false),
+		"List PRs in this thread's repository, recently updated first.")
+	addHostTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
+		"Push this thread's branch, or head, then open its PR and link it.")
+	addHostTool(b, "pull_request_update", b.handlePRUpdate, hasForge, openWorldAnnotations(false, false),
+		"Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready.")
+	addHostTool(b, "pull_request_respond", b.handlePRRespond, hasForge, openWorldAnnotations(false, false),
+		"Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.")
+	addHostTool(b, "pull_request_review", b.handlePRReview, hasForge, openWorldAnnotations(false, false),
+		"Submit a review: approve, request_changes, or comment. Approving checks expectedHeadSha.")
+	addHostTool(b, "pull_request_merge", b.handlePRMerge, hasForge, openWorldAnnotations(false, true),
+		"Merge a PR. Refuses if the head moved from expectedHeadSha.")
+	addTool(b, "ci_logs", b.handleCILogs, hasForge, openWorldAnnotations(true, false),
+		"Read the tail of a PR's failing check logs, or one named check's.")
+	addHostTool(b, "ci_rerun", b.handleCIRerun, hasForge, openWorldAnnotations(false, false),
+		"Re-run a PR's failing checks, or one named check.")
 }
 
 type prTargetInput struct {
@@ -280,10 +207,7 @@ func (b *toolkitBuilder) handleUnlinkPR(ctx context.Context, input prTargetInput
 		return nil, err
 	}
 	deleted, err := b.backend.Engine.Store().ThreadLinks().DeletePullRequest(ctx, tid, id.Host, id.Repository, id.Number)
-	if err != nil {
-		return nil, mapOrchestratorError(err)
-	}
-	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "wasLinked": deleted}, nil
+	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "wasLinked": deleted}, err
 }
 
 type unlinkPRsInput struct {
@@ -456,11 +380,7 @@ func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (f
 		return forge.PullRequestReadResult{}, fail(ErrCodeInvalidRequest, err.Error())
 	}
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	res, err := b.backend.Forge.ReadPR(ctx, cwd, id, input.Include)
-	if err != nil {
-		return forge.PullRequestReadResult{}, forgeFailure(err)
-	}
-	return res, nil
+	return forgeResult(b.backend.Forge.ReadPR(ctx, cwd, id, input.Include))
 }
 
 type prListInput struct {
@@ -530,14 +450,10 @@ func (b *toolkitBuilder) handlePRUpdate(ctx context.Context, input prUpdateInput
 		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
 	}
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	out, err := b.backend.Forge.UpdatePR(ctx, forge.UpdatePRInput{
+	return forgeResult(b.backend.Forge.UpdatePR(ctx, forge.UpdatePRInput{
 		Cwd: cwd, Target: id, Title: input.Title, Body: input.Body, Ready: input.Ready,
 		State: input.State, AddLabels: input.AddLabels, RemoveLabels: input.RemoveLabels, RequestReviewers: input.RequestReviewers,
-	})
-	if err != nil {
-		return forge.PullRequestIdentity{}, forgeFailure(err)
-	}
-	return out, nil
+	}))
 }
 
 type prRespondInput struct {
@@ -577,13 +493,9 @@ func (b *toolkitBuilder) handlePRReview(ctx context.Context, input prReviewInput
 		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
 	}
 	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	out, err := b.backend.Forge.ReviewPR(ctx, forge.ReviewPRInput{
+	return forgeResult(b.backend.Forge.ReviewPR(ctx, forge.ReviewPRInput{
 		Cwd: cwd, Target: id, Verdict: input.Verdict, ExpectedHeadSHA: input.ExpectedHeadSHA, Body: input.Body, Comments: input.Comments,
-	})
-	if err != nil {
-		return forge.PullRequestIdentity{}, forgeFailure(err)
-	}
-	return out, nil
+	}))
 }
 
 type prMergeInput struct {

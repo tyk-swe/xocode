@@ -184,13 +184,9 @@ func (h *ScenarioHarness) CreateThread(title string, opts ...func(*orchestrator.
 func (h *ScenarioHarness) Send(threadID domain.ThreadID, text string, opts ...func(*domain.MessageDispatchCommand)) orchestrator.SendMessageResult {
 	h.T.Helper()
 	cmd := domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  threadID,
-			Type:      domain.CmdMessageDispatch,
-		},
-		MessageID: domain.NewMessageID(),
-		Text:      text,
+		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdMessageDispatch),
+		MessageID:   domain.NewMessageID(),
+		Text:        text,
 		DispatchMode: domain.DispatchMode{
 			Type: domain.DispatchStartImmediately,
 		},

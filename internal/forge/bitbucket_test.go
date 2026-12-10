@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -27,23 +26,13 @@ type bitbucketRedirect string
 
 type fakeBitbucket struct {
 	*httptest.Server
-	mu    sync.Mutex
-	calls []string
+	requestLog
 }
 
 func (f *fakeBitbucket) record(r *http.Request) string {
 	body, _ := io.ReadAll(r.Body)
 	entry := strings.TrimSpace(r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery + " " + strings.TrimSpace(string(body)))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, entry)
-	return entry
-}
-
-func (f *fakeBitbucket) recorded() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls)
+	return f.append(entry)
 }
 
 func (f *fakeBitbucket) apiClient() *http.Client {

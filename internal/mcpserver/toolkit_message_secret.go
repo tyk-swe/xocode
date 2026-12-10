@@ -19,12 +19,8 @@ func (b *toolkitBuilder) registerMessageSecretTools() {
 		Meta:        mcp.Meta{"anthropic/alwaysLoad": true},
 	}
 	addTypedTool(b, sendTool, b.scope.ThreadID != "", b.handleSendToUser)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "request_secret",
-		Description: "Ask the user for a secret (token, password, PIN) via a masked prompt card. delivery: secretRef (default) or file (owner-only 0600 file deleted after 24h).",
-		Annotations: openWorldAnnotations(false, false),
-	}, b.scope.ThreadID != "", b.handleRequestSecret)
+	addTool(b, "request_secret", b.handleRequestSecret, b.scope.ThreadID != "", openWorldAnnotations(false, false),
+		"Ask the user for a secret (token, password, PIN) via a masked prompt card. delivery: secretRef (default) or file (owner-only 0600 file deleted after 24h).")
 }
 
 type sendToUserInput struct {

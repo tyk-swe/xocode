@@ -10,55 +10,26 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 func (b *toolkitBuilder) registerProjectTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_project_list",
-		Description: "List registered projects.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleProjectList)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_project_read",
-		Description: "Read one project: workspace and saved scripts.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleProjectRead)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_project_create",
-		Description: "Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. workspaceRoot needs a full-access caller outside plan mode.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleProjectCreate)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_project_update",
-		Description: "Update one project's settings. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleProjectUpdate)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_project_delete",
-		Description: "Delete one project registration. Folder on disk stays.",
-		Annotations: writeAnnotations(true),
-	}, true, b.handleProjectDelete)
-
-	addHostTool(b, &mcp.Tool{
-		Name:        "xo_project_clone",
-		Description: "Clone a git repository into a new or empty destinationPath.",
-		Annotations: openWorldAnnotations(false, true),
-	}, true, b.handleProjectClone)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_thread_launch",
-		Description: "Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller.",
-		Annotations: openWorldAnnotations(false, true),
-	}, !b.scope.IsSubagent, b.handleThreadLaunch)
+	addTool(b, "xo_project_list", b.handleProjectList, true, readOnlyAnnotations(),
+		"List registered projects.")
+	addTool(b, "xo_project_read", b.handleProjectRead, true, readOnlyAnnotations(),
+		"Read one project: workspace and saved scripts.")
+	addTool(b, "xo_project_create", b.handleProjectCreate, true, writeAnnotations(true),
+		"Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. workspaceRoot needs a full-access caller outside plan mode.")
+	addTool(b, "xo_project_update", b.handleProjectUpdate, true, writeAnnotations(true),
+		"Update one project's settings. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.")
+	addTool(b, "xo_project_delete", b.handleProjectDelete, true, writeAnnotations(true),
+		"Delete one project registration. Folder on disk stays.")
+	addHostTool(b, "xo_project_clone", b.handleProjectClone, true, openWorldAnnotations(false, true),
+		"Clone a git repository into a new or empty destinationPath.")
+	addTool(b, "xo_thread_launch", b.handleThreadLaunch, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+		"Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller.")
 }
 
 type projectListInput struct {
@@ -100,12 +71,9 @@ type projectIDInput struct {
 }
 
 func (b *toolkitBuilder) handleProjectRead(ctx context.Context, input projectIDInput) (domain.Project, error) {
-	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	p, err := b.project(ctx, input.ProjectID)
 	if err != nil {
-		return domain.Project{}, mapOrchestratorError(err)
-	}
-	if !ok {
-		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+		return domain.Project{}, err
 	}
 	return withoutTrackerToken(p), nil
 }
@@ -164,12 +132,9 @@ type projectUpdateInput struct {
 }
 
 func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectUpdateInput) (domain.Project, error) {
-	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	p, err := b.project(ctx, input.ProjectID)
 	if err != nil {
-		return domain.Project{}, mapOrchestratorError(err)
-	}
-	if !ok {
-		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", input.ProjectID)
+		return domain.Project{}, err
 	}
 	if input.Scripts != nil && !slices.Equal(*input.Scripts, p.Scripts) {
 		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_update with new scripts"); err != nil {
@@ -355,4 +320,15 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		"runId":          runID,
 		"status":         status,
 	}, nil
+}
+
+func (b *toolkitBuilder) project(ctx context.Context, id string) (domain.Project, error) {
+	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(id), false)
+	if err != nil {
+		return domain.Project{}, mapOrchestratorError(err)
+	}
+	if !ok {
+		return domain.Project{}, failf(ErrCodeInvalidRequest, "project %q not found", id)
+	}
+	return p, nil
 }

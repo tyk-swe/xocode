@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -21,8 +20,7 @@ import (
 
 type fakeAzure struct {
 	*httptest.Server
-	mu    sync.Mutex
-	calls []string
+	requestLog
 }
 
 func (f *fakeAzure) record(r *http.Request) string {
@@ -35,16 +33,7 @@ func (f *fakeAzure) record(r *http.Request) string {
 		target += "?" + decoded
 	}
 	entry := strings.TrimSpace(strings.Join([]string{r.Method, target, r.Header.Get("Content-Type"), strings.TrimSpace(string(body))}, " "))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, entry)
-	return entry
-}
-
-func (f *fakeAzure) recorded() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls)
+	return f.append(entry)
 }
 
 func (f *fakeAzure) client(repository string) *azureClient {

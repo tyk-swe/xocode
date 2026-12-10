@@ -5,30 +5,17 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 func (b *toolkitBuilder) registerWorktreeTools() {
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_worktree_status",
-		Description: "Report this thread's worktree: attached or not, path, branch, project root, and the startFromOrigin default. Check before xo_worktree_handoff.",
-		Annotations: readOnlyAnnotations(),
-	}, b.scope.ThreadID != "", b.handleWorktreeStatus)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_worktree_list",
-		Description: "List branch refs and checkout paths for a thread's workspace. Omit threadId for this thread. Detached worktrees with no branch are left out.",
-		Annotations: readOnlyAnnotations(),
-	}, true, b.handleWorktreeList)
-
-	addTypedTool(b, &mcp.Tool{
-		Name:        "xo_worktree_handoff",
-		Description: "Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn. Not in plan mode. Setup scripts run only for a full-access caller.",
-		Annotations: openWorldAnnotations(false, true),
-	}, b.scope.ThreadID != "", b.handleWorktreeHandoff)
+	addTool(b, "xo_worktree_status", b.handleWorktreeStatus, b.scope.ThreadID != "", readOnlyAnnotations(),
+		"Report this thread's worktree: attached or not, path, branch, project root, and the startFromOrigin default. Check before xo_worktree_handoff.")
+	addTool(b, "xo_worktree_list", b.handleWorktreeList, true, readOnlyAnnotations(),
+		"List branch refs and checkout paths for a thread's workspace. Omit threadId for this thread. Detached worktrees with no branch are left out.")
+	addTool(b, "xo_worktree_handoff", b.handleWorktreeHandoff, b.scope.ThreadID != "", openWorldAnnotations(false, true),
+		"Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn. Not in plan mode. Setup scripts run only for a full-access caller.")
 }
 
 type emptyInput struct{}
@@ -55,19 +42,10 @@ func (b *toolkitBuilder) handleWorktreeStatus(ctx context.Context, _ emptyInput)
 	if project.DefaultStartFromOrigin != nil {
 		defaultStart = *project.DefaultStartFromOrigin
 	}
-	var wtPath, branch *string
-	if proj.Thread.WorktreePath != "" {
-		p := proj.Thread.WorktreePath
-		wtPath = &p
-	}
-	if proj.Thread.Branch != "" {
-		br := proj.Thread.Branch
-		branch = &br
-	}
 	return map[string]any{
 		"attached":               proj.Thread.IsIsolatedWorktree(),
-		"worktreePath":           wtPath,
-		"branch":                 branch,
+		"worktreePath":           optionalString(proj.Thread.WorktreePath),
+		"branch":                 optionalString(proj.Thread.Branch),
 		"projectWorkspaceRoot":   project.WorkspaceRoot,
 		"defaultStartFromOrigin": defaultStart,
 	}, nil

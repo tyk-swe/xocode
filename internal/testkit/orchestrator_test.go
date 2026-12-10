@@ -26,6 +26,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
@@ -103,17 +104,13 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 	}
 
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
-	if err != nil {
-		t.Fatalf("ListRefs: %v", err)
-	}
+	check.NoError(t, err, "ListRefs")
 	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
 		t.Fatalf("expected hidden refs 0 and 1, got %+v", refs)
 	}
 
 	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, *finalRun.CheckpointID, false)
-	if err != nil {
-		t.Fatalf("DiffCheckpoint: %v", err)
-	}
+	check.NoError(t, err, "DiffCheckpoint")
 	if len(diffRes.Files) != 2 || !strings.Contains(diffRes.Patch, "+version 1") || !strings.Contains(diffRes.Patch, "+hello checkpoint") {
 		t.Fatalf("unexpected diff result: files=%+v patch=%s", diffRes.Files, diffRes.Patch)
 	}
@@ -192,17 +189,13 @@ func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 	}
 
 	res1, err := h.Engine.SendMessage(context.Background(), cmd)
-	if err != nil {
-		t.Fatalf("first SendMessage: %v", err)
-	}
+	check.NoError(t, err, "first SendMessage")
 	if res1.Duplicate {
 		t.Fatalf("first call must not be duplicate")
 	}
 
 	res2, err := h.Engine.SendMessage(context.Background(), cmd)
-	if err != nil {
-		t.Fatalf("second SendMessage: %v", err)
-	}
+	check.NoError(t, err, "second SendMessage")
 	if !res2.Duplicate {
 		t.Fatalf("second call with same CommandID must return Duplicate=true")
 	}
@@ -300,17 +293,11 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 	})
 
 	_, err := h.Engine.Dispatch(context.Background(), domain.RunInterruptCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdRunInterrupt,
-		},
-		RunID:  *r3.RunID,
-		Reason: "User pressed stop",
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       *r3.RunID,
+		Reason:      "User pressed stop",
 	})
-	if err != nil {
-		t.Fatalf("InterruptTurn: %v", err)
-	}
+	check.NoError(t, err, "InterruptTurn")
 	run3Final := h.WaitForRun(tid, *r3.RunID)
 	if run3Final.Status != domain.RunStatusInterrupted {
 		t.Fatalf("expected run 3 interrupted, got %s", run3Final.Status)
@@ -379,14 +366,10 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 
 	accept := domain.ApprovalAccept
 	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdRuntimeRequestRespond,
-		},
-		RequestID: approvalReqID,
-		Decision:  &accept,
-		Feedback:  "Proceed carefully",
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+		RequestID:   approvalReqID,
+		Decision:    &accept,
+		Feedback:    "Proceed carefully",
 	}); err != nil {
 		t.Fatalf("RespondRuntimeRequest approval: %v", err)
 	}
@@ -401,13 +384,9 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 	})
 
 	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdRuntimeRequestRespond,
-		},
-		RequestID: questionReqID,
-		Answers:   domain.UserInputAnswers{"target_env": "staging"},
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+		RequestID:   questionReqID,
+		Answers:     domain.UserInputAnswers{"target_env": "staging"},
 	}); err != nil {
 		t.Fatalf("RespondRuntimeRequest question: %v", err)
 	}
@@ -435,14 +414,10 @@ func TestScenario4_InteractiveApprovalsAndQuestions(t *testing.T) {
 	}
 	decline := domain.ApprovalDecline
 	if _, err := h.Engine.Dispatch(context.Background(), domain.RuntimeRequestRespondCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdRuntimeRequestRespond,
-		},
-		RequestID: denyReqID,
-		Decision:  &decline,
-		Feedback:  "Do not touch secrets",
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+		RequestID:   denyReqID,
+		Decision:    &decline,
+		Feedback:    "Do not touch secrets",
 	}); err != nil {
 		t.Fatalf("RespondRuntimeRequest deny: %v", err)
 	}
@@ -565,9 +540,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		CheckpointID: cp1.ID,
 		RestoreFiles: true,
 	})
-	if err != nil {
-		t.Fatalf("RollbackToCheckpoint: %v", err)
-	}
+	check.NoError(t, err, "RollbackToCheckpoint")
 
 	afterRB := h.WaitFor(tid, "rollback completed", func(p domain.ThreadProjection) bool {
 		if p.Thread.RollbackRequestID != nil {
@@ -595,9 +568,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	}
 	waitForSettledEffects(t, h, tid)
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
-	if err != nil {
-		t.Fatalf("ListRefs after rollback: %v", err)
-	}
+	check.NoError(t, err, "ListRefs after rollback")
 	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
 		t.Fatalf("expected refs [0, 1] after pruning ordinal 2, got %+v", refs)
 	}
@@ -609,16 +580,12 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		t.Fatal("expected a checkpoint for the turn after rollback")
 	}
 	turnDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, false)
-	if err != nil {
-		t.Fatalf("diff after rollback: %v", err)
-	}
+	check.NoError(t, err, "diff after rollback")
 	if !strings.Contains(turnDiff.Patch, "-version 1\n+version 3\n") {
 		t.Fatalf("turn diff did not use the surviving checkpoint:\n%s", turnDiff.Patch)
 	}
 	fullDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, true)
-	if err != nil {
-		t.Fatalf("full diff after rollback: %v", err)
-	}
+	check.NoError(t, err, "full diff after rollback")
 	if !strings.Contains(fullDiff.Patch, "-version 0\n+version 3\n") {
 		t.Fatalf("full diff did not use the baseline:\n%s", fullDiff.Patch)
 	}
@@ -651,18 +618,12 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	h.WaitForRun(src.Thread.ID, *r1.RunID)
 
 	nativeFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  src.Thread.ID,
-			Type:      domain.CmdThreadFork,
-		},
+		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdThreadFork),
 		SourceThreadID: src.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 		Title:          "Native fork",
 	})
-	if err != nil {
-		t.Fatalf("ForkThread native: %v", err)
-	}
+	check.NoError(t, err, "ForkThread native")
 	if nativeFork.Strategy != handoff.StrategyNativeFork {
 		t.Fatalf("expected StrategyNativeFork, got %s", nativeFork.Strategy)
 	}
@@ -674,19 +635,13 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 
 	acpAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Continued on ACP."}})
 	portableFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  src.Thread.ID,
-			Type:      domain.CmdThreadFork,
-		},
+		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdThreadFork),
 		SourceThreadID: src.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 		Title:          "Portable ACP fork",
 		ModelSelection: &domain.ModelSelection{InstanceID: "acp-agent", Model: "acp-1"},
 	})
-	if err != nil {
-		t.Fatalf("ForkThread portable: %v", err)
-	}
+	check.NoError(t, err, "ForkThread portable")
 	if portableFork.Strategy != handoff.StrategyPortableContext || portableFork.Handoff == nil {
 		t.Fatalf("expected StrategyPortableContext with handoff, got %+v", portableFork)
 	}
@@ -700,16 +655,10 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 
 	codexAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Codex took over cleanly."}})
 	sw, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  src.Thread.ID,
-			Type:      domain.CmdProviderSwitch,
-		},
+		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdProviderSwitch),
 		ModelSelection: domain.ModelSelection{InstanceID: "codex", Model: "gpt-5-codex"},
 	})
-	if err != nil {
-		t.Fatalf("SwitchProvider: %v", err)
-	}
+	check.NoError(t, err, "SwitchProvider")
 	if sw.Strategy != handoff.StrategyPortableContext || sw.Handoff == nil {
 		t.Fatalf("expected portable handoff on cross-driver switch, got %+v", sw)
 	}
@@ -746,9 +695,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 		t.Fatalf("unexpected child lineage: %+v", lineage)
 	}
 	listed, err := h.Engine.ListThreadShells(ctx, store.ThreadListFilter{})
-	if err != nil {
-		t.Fatalf("ListThreadShells: %v", err)
-	}
+	check.NoError(t, err, "ListThreadShells")
 	if len(listed) != 1 || listed[0].ID != pid {
 		t.Fatalf("expected only the parent in the thread list, got %+v", listed)
 	}
@@ -777,9 +724,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("repeat completion: %v", err)
 	}
-	if err := h.Engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
 	settled, _, _ := h.Engine.GetThreadProjection(ctx, pid)
 	if len(settled.Runs) != 2 || settled.Runs[1].Status != domain.RunStatusCompleted ||
 		taskByID(settled, task.SubagentID).Status != domain.SubagentStatusCompleted {
@@ -839,9 +784,7 @@ func TestScenario7_ATaskThatChangesOnlyOptionsKeepsTheParentModel(t *testing.T) 
 	})
 
 	child, _, err := h.Engine.GetThreadProjection(context.Background(), task.ChildThreadID)
-	if err != nil {
-		t.Fatalf("load the task thread: %v", err)
-	}
+	check.NoError(t, err, "load the task thread")
 	want := domain.ModelSelection{
 		InstanceID: selection.InstanceID,
 		Model:      selection.Model,
@@ -894,9 +837,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 	if err := stop(domain.NewNodeID()); !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("expected stopping an unknown task to be rejected, got %v", err)
 	}
-	if err := stop(tasks[0].SubagentID); err != nil {
-		t.Fatalf("StopSubagent: %v", err)
-	}
+	check.NoError(t, stop(tasks[0].SubagentID), "StopSubagent")
 	afterStop := waitForTask(h, pid, tasks[0].SubagentID, domain.SubagentStatusInterrupted)
 	if len(afterStop.RunningTasks()) != 7 || len(afterStop.Runs) != 1 {
 		t.Fatalf("expected only the stopped task to end without waking the parent, got running=%d runs=%d",
@@ -915,9 +856,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 			t.Fatalf("expected the interrupt to reach %s, got %s", task.ChildThreadID, run.Status)
 		}
 	}
-	if err := h.Engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
 	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
 	if len(proj.Runs) != 1 {
 		t.Fatalf("expected an interrupted parent not to be woken, got %+v", proj.Runs)
@@ -976,9 +915,7 @@ func TestScenario7_ATaskResultIsHeldAfterACrash(t *testing.T) {
 	h.Restart()
 
 	reported := waitForTask(h, pid, task.SubagentID, domain.SubagentStatusInterrupted)
-	if err := h.Engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
 	if len(reported.Runs) != 2 || reported.Runs[1].Status != domain.RunStatusQueued || !reported.Runs[1].QueueHeld {
 		t.Fatalf("expected the task result to wait for the user after a restart, got %+v", reported.Runs)
 	}
@@ -1040,9 +977,7 @@ func TestScenario7_AResultTheParentReadWakesItOnlyIfItAskedForAlways(t *testing.
 		t.Fatalf("ResumeQueue: %v", err)
 	}
 	h.WaitForRun(pid, queued[0].ID)
-	if err := h.Engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
 	if texts := startedTexts(h.Mock); len(texts) != 1 || strings.Contains(texts[0], string(settled.SubagentID)) {
 		t.Fatalf("expected one wake that leaves out the result the parent read, got %q", texts)
 	}
@@ -1070,9 +1005,7 @@ func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
 	}
 
 	h.Send(task.ChildThreadID, "finish", steer)
-	if err := <-waited; err != nil {
-		t.Fatalf("WaitThreadSettled: %v", err)
-	}
+	check.NoError(t, <-waited, "WaitThreadSettled")
 	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
 	if len(proj.Runs) != 2 || proj.Runs[1].Status != domain.RunStatusCompleted {
 		t.Fatalf("expected waiting to end after the result turn, got %+v", proj.Runs)
@@ -1418,12 +1351,8 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 	// Stop worker first so it doesn't touch the injected dead-process effect before we simulate crash!
 	h.Close()
 	st, err := store.Open(context.Background(), h.DBPath)
-	if err != nil {
-		t.Fatalf("reopen db to inject crash state: %v", err)
-	}
-	if err := st.Projections().Upsert(context.Background(), proj, 10); err != nil {
-		t.Fatalf("upsert crashed projection: %v", err)
-	}
+	check.NoError(t, err, "reopen db to inject crash state")
+	check.NoError(t, st.Projections().Upsert(context.Background(), proj, 10), "upsert crashed projection")
 	deadEffID := domain.NewEffectID()
 	if err := st.Outbox().Enqueue(context.Background(), []domain.PendingOutboxEffect{
 		{
@@ -1513,11 +1442,7 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 	}
 
 	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadDeleteCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.NewCommandID(),
-			ThreadID:  tid,
-			Type:      domain.CmdThreadDelete,
-		},
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadDelete),
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
 	}
@@ -1532,9 +1457,7 @@ func TestScenario9_WorktreeLifecycleAndDeleteCleanup(t *testing.T) {
 	}
 
 	refsAfter, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
-	if err != nil {
-		t.Fatalf("ListRefs after delete: %v", err)
-	}
+	check.NoError(t, err, "ListRefs after delete")
 	if len(refsAfter) != 0 {
 		t.Fatalf("expected all hidden checkpoint refs purged on DeleteThread, remaining: %+v", refsAfter)
 	}
@@ -1563,14 +1486,10 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 		SourceThreadID: sourceID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 	})
-	if err != nil {
-		t.Fatalf("ForkThread: %v", err)
-	}
+	check.NoError(t, err, "ForkThread")
 
 	unsaved := filepath.Join(wt, "uncommitted.txt")
-	if err := os.WriteFile(unsaved, []byte("not committed\n"), 0o644); err != nil {
-		t.Fatalf("write uncommitted file: %v", err)
-	}
+	check.NoError(t, os.WriteFile(unsaved, []byte("not committed\n"), 0o644), "write uncommitted file")
 
 	deleteThreadAndSettle(t, h, fork.TargetThreadID)
 	if _, err := os.Stat(unsaved); err != nil {
@@ -1582,9 +1501,7 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 		SourceThreadID: sourceID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 	})
-	if err != nil {
-		t.Fatalf("second ForkThread: %v", err)
-	}
+	check.NoError(t, err, "second ForkThread")
 	if _, err := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: second.TargetThreadID, Type: domain.CmdThreadArchive},
 	}); err != nil {
@@ -1618,9 +1535,7 @@ func TestScenario9_DeletePurgesRefsAfterTheWorktreeWasRemovedByHand(t *testing.T
 	run := h.Send(id, "Work inside the worktree")
 	h.WaitForRun(id, *run.RunID)
 	h.WaitFor(id, "checkpoint captured", func(p domain.ThreadProjection) bool { return len(p.Checkpoints) > 0 })
-	if err := checkpoint.RemoveWorktree(ctx, h.RepoDir, thread.Thread.WorktreePath, true); err != nil {
-		t.Fatalf("remove worktree: %v", err)
-	}
+	check.NoError(t, checkpoint.RemoveWorktree(ctx, h.RepoDir, thread.Thread.WorktreePath, true), "remove worktree")
 
 	deleteThreadAndSettle(t, h, id)
 	if refs, err := h.Checkpoints.ListRefs(ctx, h.RepoDir, string(id)); err != nil || len(refs) != 0 {
@@ -1634,13 +1549,9 @@ func TestScenario9_DeleteKeepsABorrowedCheckout(t *testing.T) {
 	ctx := context.Background()
 
 	info, err := checkpoint.CreateWorktree(ctx, h.RepoDir, "main", "feat/mine", filepath.Join(h.TempDir, "wt-mine"))
-	if err != nil {
-		t.Fatalf("create the user's worktree: %v", err)
-	}
+	check.NoError(t, err, "create the user's worktree")
 	unsaved := filepath.Join(info.Path, "local-note.txt")
-	if err := os.WriteFile(unsaved, []byte("not committed\n"), 0o644); err != nil {
-		t.Fatalf("write uncommitted file: %v", err)
-	}
+	check.NoError(t, os.WriteFile(unsaved, []byte("not committed\n"), 0o644), "write uncommitted file")
 
 	thread := h.CreateThread("Borrowed checkout", func(in *orchestrator.CreateThreadInput) {
 		in.WorktreePath = info.Path
@@ -1659,9 +1570,7 @@ func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
 	ctx := context.Background()
 
 	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
+	check.NoError(t, err, "open database")
 	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_threads BEFORE INSERT ON thread_projections
 		BEGIN SELECT RAISE(ABORT, 'injected failure'); END`); err != nil {
@@ -1729,13 +1638,9 @@ func TestScenario9_DeletingAThreadPurgesItsTranscript(t *testing.T) {
 		t.Fatalf("the deleted thread should keep a tombstone: found=%v deletedAt=%v err=%v", found, proj.Thread.DeletedAt, err)
 	}
 	stored, err := json.Marshal(proj)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	events, err := h.Store.Events().Read(ctx, store.EventQuery{ThreadID: id})
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	for _, ev := range events {
 		stored = append(stored, ev.Event.Payload...)
 	}
@@ -1770,9 +1675,7 @@ func waitForSettledEffects(t *testing.T, h *ScenarioHarness, threadID domain.Thr
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		unsettled, err := h.Store.Outbox().ListByThread(context.Background(), threadID, true)
-		if err != nil {
-			t.Fatalf("list effects: %v", err)
-		}
+		check.NoError(t, err, "list effects")
 		if len(unsettled) == 0 {
 			return
 		}
@@ -2138,9 +2041,7 @@ func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
 		SourceThreadID: source,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 	})
-	if err != nil {
-		t.Fatalf("ForkThread: %v", err)
-	}
+	check.NoError(t, err, "ForkThread")
 
 	exitCode := 7
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{SimulateExitCode: &exitCode})
@@ -2264,9 +2165,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 			waitForRunningRun(h, tid, *first.RunID)
 			second := h.Send(tid, "second", queued)
 			third := h.Send(tid, "third", queued)
-			if err := tc.end(h, tid, *first.RunID); err != nil {
-				t.Fatalf("ending the first run: %v", err)
-			}
+			check.NoError(t, tc.end(h, tid, *first.RunID), "ending the first run")
 			if run := h.WaitForRun(tid, *first.RunID); run.Status != tc.status {
 				t.Fatalf("expected the first run to end as %s, got %s", tc.status, run.Status)
 			}
@@ -2433,9 +2332,7 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 	interrupt(third)
 	waitForTask(h, tid, child.SubagentID, domain.SubagentStatusInterrupted)
 
-	if err := archive(); err != nil {
-		t.Fatalf("ArchiveThread: %v", err)
-	}
+	check.NoError(t, archive(), "ArchiveThread")
 	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
 	if run := runByID(proj, *fourth.RunID); run.Status != domain.RunStatusCancelled {
 		t.Fatalf("expected archiving to cancel the queued run, got %s", run.Status)
@@ -2532,19 +2429,13 @@ func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
 	h.Close()
 
 	st, err := store.Open(ctx, h.DBPath)
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
-	}
+	check.NoError(t, err, "reopen db")
 	proj, _, err := st.Projections().Get(ctx, tid)
-	if err != nil {
-		t.Fatalf("load projection: %v", err)
-	}
+	check.NoError(t, err, "load projection")
 	for i := range proj.Runs {
 		proj.Runs[i].QueueHeld = false
 	}
-	if err := st.Projections().Upsert(ctx, proj, 1000); err != nil {
-		t.Fatalf("strand the queued run: %v", err)
-	}
+	check.NoError(t, st.Projections().Upsert(ctx, proj, 1000), "strand the queued run")
 	_ = st.Close()
 
 	h.Restart()
@@ -2844,9 +2735,7 @@ func hasErrorItem(proj domain.ThreadProjection, runID domain.RunID, message stri
 func rejectEvents(t *testing.T, h *ScenarioHarness, trigger, condition string) func() {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
+	check.NoError(t, err, "open database")
 	t.Cleanup(func() { _ = db.Close() })
 	exec := func(statement string) {
 		t.Helper()
@@ -3116,9 +3005,7 @@ func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
 	healthy := h.CreateThread("Slow").Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"slow ", "reply"}, DelayPerStep: 250 * time.Millisecond})
 	slow := *h.Send(healthy, "take your time").RunID
-	if err := h.Engine.WaitIdle(ctx); err != nil {
-		t.Fatalf("a slow turn is not a stall: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "a slow turn is not a stall")
 	proj, _, err := h.Engine.GetThreadProjection(ctx, healthy)
 	if err != nil || runByID(proj, slow).Status != domain.RunStatusCompleted {
 		t.Fatalf("waiting should last until the run completes, got %s (err=%v)", runByID(proj, slow).Status, err)
@@ -3136,9 +3023,7 @@ func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
 func loseEffects(t *testing.T, h *ScenarioHarness, effectType domain.OutboxEffectType) (restore func()) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+h.DBPath+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
+	check.NoError(t, err, "open database")
 	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.ExecContext(context.Background(),
 		"CREATE TRIGGER lose_effects AFTER INSERT ON outbox_effects WHEN NEW.effect_type = '"+string(effectType)+
@@ -3476,9 +3361,7 @@ func TestScenario5_RollbackWithoutTheTargetTurnLeavesTheWorkspaceAlone(t *testin
 	proj.ProviderTurns = slices.DeleteFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
 		return turn.RunAttemptID != nil && *turn.RunAttemptID == attempt
 	})
-	if err := h.Store.Projections().Upsert(context.Background(), proj, 1000); err != nil {
-		t.Fatalf("forget the first turn: %v", err)
-	}
+	check.NoError(t, h.Store.Projections().Upsert(context.Background(), proj, 1000), "forget the first turn")
 	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid},
 		CheckpointID: checkpointAfter(proj, first),
@@ -3530,20 +3413,12 @@ func TestScenario5_AnUnreadableFolderOfAnUnrelatedProjectDoesNotBlockRollback(t 
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 	parent := filepath.Join(t.TempDir(), "elsewhere")
-	if err := os.MkdirAll(filepath.Join(parent, "project"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.MkdirAll(filepath.Join(parent, "project"), 0o755))
 	unrelated, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(parent, "project")})
-	if err != nil {
-		t.Fatalf("AddProject: %v", err)
-	}
+	check.NoError(t, err, "AddProject")
 	h.CreateThread("Unrelated", func(in *orchestrator.CreateThreadInput) { in.ProjectID = unrelated.ID })
-	if err := os.RemoveAll(parent); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(parent, []byte("now a file\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.RemoveAll(parent))
+	check.NoError(t, os.WriteFile(parent, []byte("now a file\n"), 0o644))
 	target := h.CreateThread("Target").Thread.ID
 	done := completeRun(h, target, "change the main project")
 	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
@@ -3567,9 +3442,7 @@ func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testi
 	ctx := context.Background()
 	h.WriteFile("app/README.md", "# app\n")
 	project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, "app")})
-	if err != nil {
-		t.Fatalf("AddProject: %v", err)
-	}
+	check.NoError(t, err, "AddProject")
 	inProject := func(in *orchestrator.CreateThreadInput) { in.ProjectID = project.ID }
 	target := h.CreateThread("Main checkout", inProject).Thread.ID
 	isolated := h.CreateThread("Own worktree", inProject, func(in *orchestrator.CreateThreadInput) { in.CreateWorktree = true }).Thread
@@ -3578,9 +3451,7 @@ func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testi
 		t.Fatalf("worktree %s is not inside the main checkout %s (root=%q err=%v)", isolated.WorktreePath, h.RepoDir, root, err)
 	}
 	draft := filepath.Join(isolated.WorktreePath, "draft.txt")
-	if err := os.WriteFile(draft, []byte("work in the other worktree\n"), 0o644); err != nil {
-		t.Fatalf("write draft: %v", err)
-	}
+	check.NoError(t, os.WriteFile(draft, []byte("work in the other worktree\n"), 0o644), "write draft")
 	done := completeRun(h, target, "change the app")
 	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
 
@@ -3679,17 +3550,13 @@ func TestScenario5_ARollbackStoppedWhileRestoringFilesFinishesAfterARestart(t *t
 	target := checkpointAfter(proj, first)
 
 	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatalf("find git: %v", err)
-	}
+	check.NoError(t, err, "find git")
 	bin := t.TempDir()
 	restoring := filepath.Join(bin, "restoring")
 	shim := "#!/bin/sh\nfor arg in \"$@\"; do\n" +
 		"\tif [ \"$arg\" = restore ] && [ ! -e \"$XOCODE_TEST_RESTORING\" ]; then : > \"$XOCODE_TEST_RESTORING\"; exec sleep 30; fi\n" +
 		"done\nexec \"$XOCODE_TEST_GIT\" \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0o755); err != nil {
-		t.Fatalf("write git stand-in: %v", err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0o755), "write git stand-in")
 	t.Setenv("XOCODE_TEST_GIT", realGit)
 	t.Setenv("XOCODE_TEST_RESTORING", restoring)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -3779,21 +3646,15 @@ func nativeID(start provider.StartTurnInput) string {
 func TestScenario9_AttachmentsLastAsLongAsAThreadThatRefersToThem(t *testing.T) {
 	t.Parallel()
 	files, err := attachment.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	other := mock.New(mock.WithInstanceID("elsewhere"), mock.WithDriver(domain.DriverCodex))
 	h := NewScenarioHarness(t, WithAdapters(other), WithEngineConfig(func(cfg *orchestrator.EngineConfig) {
 		cfg.Attachments = files
 	}))
 	original := filepath.Join(t.TempDir(), "evidence.log")
-	if err := os.WriteFile(original, []byte("stack trace"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(original, []byte("stack trace"), 0o644))
 	imported, err := files.Import([]string{original, original})
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	shared, private := imported[0], imported[1]
 	exists := func(path string) bool {
 		_, err := os.Stat(path)
@@ -3882,18 +3743,14 @@ func TestScenario6_MergingAForkBackSendsItsWorkWithTheParentsNextMessage(t *test
 		return starts[len(starts)-1].AppContext
 	}
 
-	if err := mergeBack(h, fork, &first); err != nil {
-		t.Fatalf("merge back up to the first run: %v", err)
-	}
+	check.NoError(t, mergeBack(h, fork, &first), "merge back up to the first run")
 	got := fmt.Sprint(received("take the first idea"))
 	if !strings.Contains(got, "first idea in the fork") || strings.Contains(got, "second idea") || strings.Contains(got, "shared groundwork") {
 		t.Fatalf("the parent received %q, want only the fork's first run", got)
 	}
 
 	for range 2 {
-		if err := mergeBack(h, fork, nil); err != nil {
-			t.Fatalf("merge back: %v", err)
-		}
+		check.NoError(t, mergeBack(h, fork, nil), "merge back")
 	}
 	if notes := received("/status"); len(notes) != 0 {
 		t.Fatalf("a slash command carried merged work: %+v", notes)
@@ -3955,9 +3812,7 @@ func TestScenario6_MergeBackIsRefusedWhenTheParentCannotTakeIt(t *testing.T) {
 
 	other := forkLatest(h, parent)
 	completeRun(h, other, "a competing idea")
-	if err := mergeBack(h, fork, nil); err != nil {
-		t.Fatalf("merge back: %v", err)
-	}
+	check.NoError(t, mergeBack(h, fork, nil), "merge back")
 	refused("a second fork while the first is undelivered", other, nil, orchestrator.ErrCommandRejected)
 
 	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadArchiveCommand{BaseCommand: domain.BaseCommand{ThreadID: parent}}); err != nil {
@@ -3977,9 +3832,7 @@ func TestScenario5_UndoingTheTurnThatReceivedAForkSendsItAgain(t *testing.T) {
 		starts := h.Mock.StartCalls()
 		return contextOf(starts[len(starts)-1])
 	}
-	if err := mergeBack(h, fork, nil); err != nil {
-		t.Fatalf("merge back: %v", err)
-	}
+	check.NoError(t, mergeBack(h, fork, nil), "merge back")
 	completeRun(h, parent, "use the finding")
 
 	rollbackTo(h, parent, base)
@@ -3989,9 +3842,7 @@ func TestScenario5_UndoingTheTurnThatReceivedAForkSendsItAgain(t *testing.T) {
 	}
 
 	completeRun(h, fork, "a later discovery")
-	if err := mergeBack(h, fork, nil); err != nil {
-		t.Fatalf("merge back again: %v", err)
-	}
+	check.NoError(t, mergeBack(h, fork, nil), "merge back again")
 	h.Mock.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{
 		Code:    provider.FailureNativeThreadUnavailable,
 		Class:   domain.FailureClassProviderError,
@@ -4152,9 +4003,7 @@ func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
 	}
 	settled, cancelSettled := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelSettled()
-	if err := h.Engine.WaitThreadSettled(settled, n.threadID); err != nil {
-		t.Fatalf("the thread should settle once the subagent ends: %v", err)
-	}
+	check.NoError(t, h.Engine.WaitThreadSettled(settled, n.threadID), "the thread should settle once the subagent ends")
 
 	n.report(sub)
 	late := taskByID(n.projection(), sub.ID)
@@ -4334,9 +4183,7 @@ func completedRun(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, te
 	runID := *h.Send(threadID, text).RunID
 	h.WaitForRun(threadID, runID)
 	proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
-	if err != nil {
-		t.Fatalf("GetThreadProjection: %v", err)
-	}
+	check.NoError(t, err, "GetThreadProjection")
 	return runID, sessionOf(t, proj, runID)
 }
 
@@ -4437,9 +4284,7 @@ func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
 		}
 		h.WaitForRun(threadID, first)
 		proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
-		if err != nil {
-			t.Fatalf("GetThreadProjection: %v", err)
-		}
+		check.NoError(t, err, "GetThreadProjection")
 
 		continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
 		proj = h.WaitFor(threadID, "the continuation finishes", func(p domain.ThreadProjection) bool {
@@ -4540,9 +4385,7 @@ func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) 
 			}
 			h.WaitForRun(threadID, first)
 			proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
-			if err != nil {
-				t.Fatalf("GetThreadProjection: %v", err)
-			}
+			check.NoError(t, err, "GetThreadProjection")
 			continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
 			proj = h.WaitFor(threadID, "the continuation is running", func(p domain.ThreadProjection) bool {
 				runs := continuations(p)
@@ -4718,9 +4561,7 @@ func TestScenario4_MidTurnModelChangeDefersDetachUntilNextTurn(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		effects, err := h.Store.Outbox().ListByCommandID(ctx, cmdID)
-		if err != nil {
-			t.Fatalf("ListByCommandID: %v", err)
-		}
+		check.NoError(t, err, "ListByCommandID")
 		if len(effects) > 0 && effects[0].Status == domain.OutboxStatusSucceeded {
 			break
 		}
@@ -4737,9 +4578,7 @@ func TestScenario4_MidTurnModelChangeDefersDetachUntilNextTurn(t *testing.T) {
 
 	run2, session2 := completedRun(t, h, threadID, "second turn")
 	proj, _, err := h.Engine.GetThreadProjection(ctx, threadID)
-	if err != nil {
-		t.Fatalf("GetThreadProjection: %v", err)
-	}
+	check.NoError(t, err, "GetThreadProjection")
 	session1 := sessionOf(t, proj, run1)
 	if session2 == session1 {
 		t.Fatalf("expected next turn to open a new session for the new model, reused %s", session1)
@@ -4763,9 +4602,7 @@ func TestScenario4_UpdateRuntimePolicyRecordsExactReceiptType(t *testing.T) {
 		BaseCommand:     domain.BaseCommand{ThreadID: threadID},
 		InteractionMode: domain.InteractionModePlan,
 	})
-	if err != nil {
-		t.Fatalf("Dispatch(interaction): %v", err)
-	}
+	check.NoError(t, err, "Dispatch(interaction)")
 	if r1.CommandType != domain.CmdThreadInteractionModeSet {
 		t.Fatalf("receipt CommandType = %s, want %s", r1.CommandType, domain.CmdThreadInteractionModeSet)
 	}
@@ -4775,9 +4612,7 @@ func TestScenario4_UpdateRuntimePolicyRecordsExactReceiptType(t *testing.T) {
 		BaseCommand:    domain.BaseCommand{ThreadID: threadID},
 		ModelSelection: sel,
 	})
-	if err != nil {
-		t.Fatalf("Dispatch(model): %v", err)
-	}
+	check.NoError(t, err, "Dispatch(model)")
 	if r2.CommandType != domain.CmdThreadModelSelectionSet {
 		t.Fatalf("receipt CommandType = %s, want %s", r2.CommandType, domain.CmdThreadModelSelectionSet)
 	}
@@ -4796,9 +4631,7 @@ func TestSettleScriptsRunInThreadFolderAndRecordResults(t *testing.T) {
 		{Name: "broken cleanup", Command: "printf broken-output; exit 7", Settle: true},
 		{Name: "ordinary", Command: "exit 99"},
 	}
-	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
-		t.Fatalf("save project scripts: %v", err)
-	}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
 
 	thread := h.CreateThread("Settle scripts", func(in *orchestrator.CreateThreadInput) {
 		in.CreateWorktree = true
@@ -4838,9 +4671,7 @@ func TestSettleScriptsRunInThreadFolderAndRecordResults(t *testing.T) {
 	}
 
 	pwd, err := os.ReadFile(pwdFile)
-	if err != nil {
-		t.Fatalf("read settle script pwd: %v", err)
-	}
+	check.NoError(t, err, "read settle script pwd")
 	if got := strings.TrimSpace(string(pwd)); got != thread.Thread.WorktreePath {
 		t.Fatalf("settle script ran in %q, want thread worktree %q", got, thread.Thread.WorktreePath)
 	}
@@ -4854,9 +4685,7 @@ func TestSettleScriptRunsWhenRunCompletionSettlesThread(t *testing.T) {
 	command := "printf auto-settle"
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: command, Settle: true}}
-	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
-		t.Fatalf("save project scripts: %v", err)
-	}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
 
 	thread := h.CreateThread("Pending settle", func(in *orchestrator.CreateThreadInput) {
 		in.CreateWorktree = true
@@ -4896,9 +4725,7 @@ func TestSettleScriptRunsAgainAfterRestart(t *testing.T) {
 	command := fmt.Sprintf(`count=$(cat %q 2>/dev/null || printf 0); count=$((count + 1)); printf %%s "$count" > %q; if [ "$count" -lt 2 ]; then while :; do sleep 1; done; fi`, countFile, countFile)
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "restartable cleanup", Command: command, Settle: true}}
-	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
-		t.Fatalf("save project scripts: %v", err)
-	}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
 
 	thread := h.CreateThread("Restart settle script", func(in *orchestrator.CreateThreadInput) {
 		in.CreateWorktree = true
@@ -4972,9 +4799,7 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: baselineCP},
 		ModelSelection: &otherSel,
 	})
-	if err != nil {
-		t.Fatalf("ForkThread from baseline checkpoint: %v", err)
-	}
+	check.NoError(t, err, "ForkThread from baseline checkpoint")
 	for _, hnd := range forked.Projection.ContextHandoffs {
 		if strings.Contains(hnd.SummaryText, "secret-turn-1") {
 			t.Fatalf("baseline checkpoint fork leaked later turn history into summary: %q", hnd.SummaryText)
@@ -4992,9 +4817,7 @@ func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
 	marker := filepath.Join(h.TempDir, "settle-script-ran")
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: fmt.Sprintf("touch %q", marker), Settle: true}}
-	if err := h.Store.Projects().Upsert(ctx, project); err != nil {
-		t.Fatalf("save project scripts: %v", err)
-	}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
 
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"done"}})
 	threadID := h.CreateThread("native subagents", onInstance(h.Mock), func(in *orchestrator.CreateThreadInput) {
@@ -5037,9 +4860,7 @@ func saveScripts(t *testing.T, h *ScenarioHarness, scripts ...domain.ProjectScri
 	t.Helper()
 	project := h.Project
 	project.Scripts = scripts
-	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
-		t.Fatalf("save project scripts: %v", err)
-	}
+	check.NoError(t, h.Store.Projects().Upsert(context.Background(), project), "save project scripts")
 }
 
 func retryPreparation(h *ScenarioHarness, threadID domain.ThreadID) error {
@@ -5078,9 +4899,7 @@ func TestWorktreeLaunchRunsSetupScriptsBeforeTheFirstTurn(t *testing.T) {
 	}
 
 	proj, _, err := h.Store.Projections().Get(context.Background(), launched.Thread.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	worktree := proj.Thread.WorktreePath
 	ran, err := os.ReadFile(filepath.Join(worktree, "setup-ran"))
 	if err != nil || strings.TrimSpace(string(ran)) != worktree {
@@ -5123,13 +4942,9 @@ func TestFailedSetupScriptFailsTheRunUntilRetried(t *testing.T) {
 		t.Fatalf("the provider turn started although setup failed: %+v", calls)
 	}
 
-	if err := os.WriteFile(filepath.Join(proj.Thread.WorktreePath, "ready"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(proj.Thread.WorktreePath, "ready"), nil, 0o644))
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done after retry"}})
-	if err := retryPreparation(h, tid); err != nil {
-		t.Fatalf("retry workspace preparation: %v", err)
-	}
+	check.NoError(t, retryPreparation(h, tid), "retry workspace preparation")
 	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
 		t.Fatalf("retried run ended %s", retried.Status)
 	}
@@ -5156,9 +4971,7 @@ func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
 
 	followUp := h.Send(tid, "and then this")
 	proj, _, err := h.Store.Projections().Get(context.Background(), tid)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *followUp.RunID }); i < 0 || proj.Runs[i].Status != domain.RunStatusQueued || !proj.Runs[i].QueueHeld {
 		t.Fatalf("a message sent before the worktree exists must be held until it does, got %+v", proj.Runs)
 	}
@@ -5167,9 +4980,7 @@ func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
 		t.Fatalf("create base branch: %v: %s", err, out)
 	}
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first"}}, mock.TurnScript{TextDeltas: []string{"second"}})
-	if err := retryPreparation(h, tid); err != nil {
-		t.Fatalf("retry workspace preparation: %v", err)
-	}
+	check.NoError(t, retryPreparation(h, tid), "retry workspace preparation")
 	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
 		t.Fatalf("retried run ended %s", retried.Status)
 	}
@@ -5177,9 +4988,7 @@ func TestFailedWorktreeCreationHoldsMessagesUntilRetried(t *testing.T) {
 		t.Fatalf("held follow-up ended %s", next.Status)
 	}
 	settled, _, err := h.Store.Projections().Get(context.Background(), tid)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, err)
 	if len(settled.ProviderSessions) == 0 {
 		t.Fatal("expected the turns to record their provider session")
 	}
@@ -5211,13 +5020,9 @@ func TestSetupInterruptedByTheUserCanBeRetried(t *testing.T) {
 		t.Fatalf("interrupted setup ended %s", stopped.Status)
 	}
 
-	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644))
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done after retry"}})
-	if err := retryPreparation(h, tid); err != nil {
-		t.Fatalf("retry workspace preparation: %v", err)
-	}
+	check.NoError(t, retryPreparation(h, tid), "retry workspace preparation")
 	if retried := h.WaitForRun(tid, runID); retried.Status != domain.RunStatusCompleted {
 		t.Fatalf("retried run ended %s", retried.Status)
 	}
@@ -5231,9 +5036,7 @@ func TestDeletingAThreadWhoseWorktreeCreationFailedKeepsTheExistingWorktree(t *t
 		t.Fatalf("add user worktree: %v: %s", err, out)
 	}
 	work := filepath.Join(existing, "unsaved.txt")
-	if err := os.WriteFile(work, []byte("work in progress"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(work, []byte("work in progress"), 0o644))
 
 	launched := h.CreateThread("Taken path", func(in *orchestrator.CreateThreadInput) {
 		in.CreateWorktree = true
@@ -5278,9 +5081,7 @@ func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
 	}
 
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first"}}, mock.TurnScript{TextDeltas: []string{"second"}})
-	if err := os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	check.NoError(t, os.WriteFile(filepath.Join(launched.Thread.WorktreePath, "proceed"), nil, 0o644))
 	if next := h.WaitForRun(tid, *followUp.RunID); next.Status != domain.RunStatusCompleted {
 		t.Fatalf("queued follow-up ended %s", next.Status)
 	}

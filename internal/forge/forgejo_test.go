@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -26,23 +25,13 @@ type totalPages struct {
 
 type fakeForgejo struct {
 	*httptest.Server
-	mu    sync.Mutex
-	calls []string
+	requestLog
 }
 
 func (f *fakeForgejo) record(r *http.Request) string {
 	body, _ := io.ReadAll(r.Body)
 	entry := r.Method + " " + r.URL.EscapedPath() + " " + strings.TrimSpace(string(body))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, entry)
-	return entry
-}
-
-func (f *fakeForgejo) recorded() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls)
+	return f.append(entry)
 }
 
 func newFakeForgejo(t *testing.T) *fakeForgejo {

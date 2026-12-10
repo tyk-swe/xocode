@@ -365,27 +365,6 @@ func (CommandPolicy) DecideQueuedRunReorder(
 	return b.result(), nil
 }
 
-func (e *Engine) resumeQueue(ctx context.Context, cmd domain.QueueResumeCommand) (domain.CommandReceipt, error) {
-	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueueResume)
-	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideQueueResume(proj, cmd, now)
-	})
-}
-
-func (e *Engine) startQueuedRun(ctx context.Context, cmd domain.QueuedRunStartCommand) (domain.CommandReceipt, error) {
-	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunStart)
-	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideQueuedRunStart(proj, cmd, now)
-	})
-}
-
-func (e *Engine) reorderQueuedRun(ctx context.Context, cmd domain.QueuedRunReorderCommand) (domain.CommandReceipt, error) {
-	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunReorder)
-	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return e.policy.DecideQueuedRunReorder(proj, cmd, now)
-	})
-}
-
 func normalizedBase(base domain.BaseCommand, commandType domain.CommandType) domain.BaseCommand {
 	base.CommandID = cmp.Or(base.CommandID, domain.NewCommandID())
 	base.Type = commandType
@@ -403,47 +382,17 @@ func newThreadReceipt(cmdID domain.CommandID, threadID domain.ThreadID, cmdType 
 	}
 }
 
-func (e *Engine) decideThread(
-	ctx context.Context,
-	base domain.BaseCommand,
-	decide func(domain.ThreadProjection, time.Time) (CommandDecision, error),
-) (domain.CommandReceipt, error) {
-	unlock := e.lockThread(base.ThreadID)
-	defer unlock()
-
-	if existing, found, err := e.store.Receipts().GetByCommandID(ctx, base.CommandID); err != nil {
-		return domain.CommandReceipt{}, err
-	} else if found {
-		if err := validateReceiptMatch(existing, base.Type, string(base.ThreadID)); err != nil {
-			return domain.CommandReceipt{}, err
-		}
-		return existing, nil
-	}
-	proj, ok, err := e.store.Projections().Get(ctx, base.ThreadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	if !ok {
-		return domain.CommandReceipt{}, ErrThreadNotFound
-	}
-
-	now := e.now()
-	decision, err := decide(proj, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	receipt := newThreadReceipt(base.CommandID, base.ThreadID, base.Type, now)
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &base.CommandID,
-		Receipt:     &receipt,
-		Events:      decision.Events,
-		Projections: []domain.ThreadProjection{decision.Projection},
-		Effects:     decision.Effects,
+func applyDecision[C domain.Command](ctx context.Context, e *Engine, cmd C, decide func(domain.ThreadProjection, C, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
+	return e.decideThread(ctx, cmd, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return decide(proj, cmd, now)
 	})
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
+}
+
+func (e *Engine) decideThread(ctx context.Context, cmd domain.Command, decide func(domain.ThreadProjection, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
+	return e.commitThread(ctx, cmd, func(proj domain.ThreadProjection, now time.Time) (CommitInput, error) {
+		decision, err := decide(proj, now)
+		return CommitInput{Events: decision.Events, Projections: []domain.ThreadProjection{decision.Projection}, Effects: decision.Effects}, err
+	})
 }
 
 func retargetQueued(change *threadChange, selection domain.ModelSelection) error {
