@@ -35,6 +35,29 @@ func newTestACPAdapter(t *testing.T, scenario string) *Adapter {
 	})
 }
 
+func openTestThread(t *testing.T, ctx context.Context, threadID domain.ThreadID) (provider.SessionHandle, domain.ProviderThread) {
+	t.Helper()
+	threadDir := t.TempDir()
+	adapter := newTestACPAdapter(t, "standard")
+	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close(context.Background()) })
+
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: provider.RuntimePolicy{Cwd: threadDir},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	return sess, pt
+}
+
 func startInput(threadID domain.ThreadID, pt domain.ProviderThread, text string) provider.StartTurnInput {
 	return provider.StartTurnInput{
 		ThreadID:            threadID,
@@ -225,24 +248,8 @@ func TestAdapterStreamingToolsAndPlanLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
-	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("OpenSession: %v", err)
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
-
-	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
+	sess, pt := openTestThread(t, ctx, threadID)
 
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "stream_all")); err != nil {
 		t.Fatalf("StartTurn: %v", err)
@@ -377,24 +384,8 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
-	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("OpenSession: %v", err)
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
-
-	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
+	sess, pt := openTestThread(t, ctx, threadID)
 
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "ask_permission")); err != nil {
 		t.Fatalf("StartTurn(ask_permission): %v", err)
@@ -588,24 +579,8 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
-	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("OpenSession: %v", err)
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
-
-	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
+	sess, pt := openTestThread(t, ctx, threadID)
 
 	input := startInput(threadID, pt, "slow_wait_cancel")
 	if err := sess.StartTurn(ctx, input); err != nil {
@@ -656,24 +631,8 @@ func TestAdapterProcessCrashCleanTerminalSettlement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
-	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("OpenSession: %v", err)
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
-
-	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
+	sess, pt := openTestThread(t, ctx, threadID)
 
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "crash_now")); err != nil {
 		t.Fatalf("StartTurn(crash_now): %v", err)
@@ -738,24 +697,8 @@ func TestAdapterMalformedJSONTerminatesSessionAndSettlesTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	adapter := newTestACPAdapter(t, "standard")
 	threadID := domain.NewThreadID()
-	sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("OpenSession: %v", err)
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
-
-	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
-		ThreadID:      threadID,
-		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
+	sess, pt := openTestThread(t, ctx, threadID)
 
 	if err := sess.StartTurn(ctx, startInput(threadID, pt, "malformed_stdout")); err != nil {
 		t.Fatalf("StartTurn: %v", err)

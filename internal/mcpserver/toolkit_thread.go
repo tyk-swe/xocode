@@ -145,6 +145,20 @@ type queueEntry struct {
 	Truncated   bool         `json:"truncated"`
 }
 
+func queuedRunEntry(run domain.Run, messages []domain.ConversationMessage) queueEntry {
+	const previewLimit = 16000
+	for _, message := range messages {
+		if message.ID == run.UserMessageID {
+			return queueEntry{
+				QueuedRunID: run.ID,
+				Text:        message.Text[:min(len(message.Text), previewLimit)],
+				Truncated:   len(message.Text) > previewLimit,
+			}
+		}
+	}
+	return queueEntry{QueuedRunID: run.ID}
+}
+
 func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any, error) {
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
@@ -158,22 +172,9 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		}
 		items := []queueEntry{}
 		for _, r := range proj.Runs {
-			if r.Status != domain.RunStatusQueued {
-				continue
+			if r.Status == domain.RunStatusQueued {
+				items = append(items, queuedRunEntry(r, proj.Messages))
 			}
-			text := ""
-			for _, m := range proj.Messages {
-				if m.ID == r.UserMessageID {
-					text = m.Text
-					break
-				}
-			}
-			truncated := false
-			if len(text) > 16000 {
-				text = text[:16000]
-				truncated = true
-			}
-			items = append(items, queueEntry{QueuedRunID: r.ID, Text: text, Truncated: truncated})
 		}
 		limit := clampPositiveInt(input.Limit, 50, 100)
 		start := min(max(input.Cursor, 0), len(items))
@@ -189,22 +190,9 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 			return nil, err
 		}
 		for _, r := range proj.Runs {
-			if string(r.ID) != input.QueuedRunID || r.Status != domain.RunStatusQueued {
-				continue
+			if string(r.ID) == input.QueuedRunID && r.Status == domain.RunStatusQueued {
+				return queuedRunEntry(r, proj.Messages), nil
 			}
-			text := ""
-			for _, m := range proj.Messages {
-				if m.ID == r.UserMessageID {
-					text = m.Text
-					break
-				}
-			}
-			truncated := false
-			if len(text) > 16000 {
-				text = text[:16000]
-				truncated = true
-			}
-			return queueEntry{QueuedRunID: r.ID, Text: text, Truncated: truncated}, nil
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
 	case "edit":
