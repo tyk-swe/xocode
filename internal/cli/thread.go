@@ -1001,30 +1001,37 @@ func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
 	}
 }
 
+func (st *rootState) changeThreadState(
+	field string, value bool, verb string,
+	command func(domain.ThreadID) domain.Command,
+) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+			tid, err := resolveThreadID(ctx, a, args[0])
+			if err != nil {
+				return err
+			}
+			receipt, err := a.Engine().Dispatch(ctx, command(tid))
+			if err := errors.Join(err, a.Drain(ctx)); err != nil {
+				return err
+			}
+			return st.writeResult(cmd, map[string]any{
+				field:      value,
+				"threadId": tid,
+				"receipt":  receipt,
+			}, "%s thread %s\n", verb, tid)
+		})
+	}
+}
+
 func newThreadArchiveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "archive <thread-id>",
 		Short: "Archive a thread",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid, err := resolveThreadID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
-				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadArchiveCommand{
-					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive),
-				})
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
-					return err
-				}
-				return st.writeResult(cmd, map[string]any{
-					"archived": true,
-					"threadId": tid,
-					"receipt":  receipt,
-				}, "Archived thread %s\n", tid)
-			})
-		},
+		RunE: st.changeThreadState("archived", true, "Archived", func(tid domain.ThreadID) domain.Command {
+			return domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive)}
+		}),
 	}
 }
 
@@ -1033,26 +1040,12 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 		Use:   "settle <thread-id>",
 		Short: "Settle a thread and run its project's settle scripts",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid, err := resolveThreadID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
-				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
-					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
-					Settled:     true,
-				})
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
-					return err
-				}
-				return st.writeResult(cmd, map[string]any{
-					"settled":  true,
-					"threadId": tid,
-					"receipt":  receipt,
-				}, "Settled thread %s\n", tid)
-			})
-		},
+		RunE: st.changeThreadState("settled", true, "Settled", func(tid domain.ThreadID) domain.Command {
+			return domain.ThreadSettleSetCommand{
+				BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+				Settled:     true,
+			}
+		}),
 	}
 }
 
@@ -1061,25 +1054,9 @@ func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
 		Use:   "unarchive <thread-id>",
 		Short: "Unarchive a thread",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				tid, err := resolveThreadID(ctx, a, args[0])
-				if err != nil {
-					return err
-				}
-				receipt, err := a.Engine().Dispatch(ctx, domain.ThreadUnarchiveCommand{
-					BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadUnarchive),
-				})
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
-					return err
-				}
-				return st.writeResult(cmd, map[string]any{
-					"archived": false,
-					"threadId": tid,
-					"receipt":  receipt,
-				}, "Unarchived thread %s\n", tid)
-			})
-		},
+		RunE: st.changeThreadState("archived", false, "Unarchived", func(tid domain.ThreadID) domain.Command {
+			return domain.ThreadUnarchiveCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadUnarchive)}
+		}),
 	}
 }
 
