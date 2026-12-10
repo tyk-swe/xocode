@@ -49,6 +49,23 @@ func (s TurnScope) Event(typ ProviderEventType) ProviderEvent {
 	}
 }
 
+func (s TurnScope) SteerCompleted(messageID domain.MessageID) ProviderEvent {
+	ev := s.Event(EventSteerUpdated)
+	ev.MessageID = &messageID
+	ev.SteerStatus = "completed"
+	return ev
+}
+
+func (s TurnScope) TerminalEvent(turn *domain.ProviderTurn, status domain.RunStatus, disposition TurnTerminalDisposition, failure *domain.ProviderFailure) ProviderEvent {
+	ev := s.Event(EventTurnTerminal)
+	ev.RunOrdinal = s.RunOrdinal
+	ev.ProviderTurn = turn
+	ev.TerminalStatus = status
+	ev.ThreadDisposition = disposition
+	ev.Failure = failure
+	return ev
+}
+
 func (s TurnScope) StrongRef(nativeID string) *domain.ProviderRef {
 	if nativeID == "" {
 		return nil
