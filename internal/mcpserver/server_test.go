@@ -698,7 +698,8 @@ steps:
     channel: deploy-finished
   - id: finish
     type: shell
-    cmd: "printf '%s' {{shellQuote .Steps.external.Value}}"
+    when: '{{eq .Steps.external.Value.errors 0.0}}'
+    cmd: "printf '%s' {{shellQuote .Steps.external.Value.id}}"
 `), "automation-wait.yaml")
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -714,7 +715,7 @@ steps:
 	result := reply[struct {
 		Run domain.WorkflowRun `json:"run"`
 	}](t, session, "xo_workflow", map[string]any{
-		"action": "signal", "runId": string(run.ID), "wait": "external", "value": "ready",
+		"action": "signal", "runId": string(run.ID), "wait": "external", "value": map[string]any{"id": int64(9007199254740993), "errors": 0},
 	})
 	if result.Run.Status != domain.WorkflowRunCompleted {
 		t.Fatalf("expected the agent's signal to wake and complete the run, got %+v", result)
@@ -723,7 +724,7 @@ steps:
 	if err != nil || !ok {
 		t.Fatalf("GetRunDetail: ok=%v err=%v", ok, err)
 	}
-	if detail.Steps[1].Output != "ready" {
+	if detail.Steps[1].Output != "9007199254740993" {
 		t.Fatalf("expected the shell step to see the signal value, got %+v", detail.Steps[1])
 	}
 }
@@ -1229,6 +1230,51 @@ func TestDeferredExposureSendToUserAndCallOnce(t *testing.T) {
 	onceOut, err := mcpserver.CallOnce(context.Background(), tools, "xo_worktree_status", "{}")
 	if err != nil || !strings.Contains(onceOut, "projectWorkspaceRoot") {
 		t.Fatalf("CallOnce: out=%q err=%v", onceOut, err)
+	}
+
+	const id int64 = 9007199254740993
+	_, err = mcpserver.CallOnce(t.Context(), tools, "xo_workflow", fmt.Sprintf(`{"action":"store_set","key":"once","value":%d}`, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := call(t, proxySession, mcpserver.ToolCallName, map[string]any{
+		"name": "xo_workflow", "arguments": map[string]any{"action": "store_set", "key": "proxy", "value": id},
+	}); failed {
+		t.Fatalf("deferred store_set: %s", text)
+	}
+	stored := reply[struct {
+		Entries []struct {
+			Key   string `json:"key"`
+			Value int64  `json:"value"`
+		} `json:"entries"`
+	}](t, fullSession, "xo_workflow", map[string]any{"action": "store"})
+	if len(stored.Entries) != 2 {
+		t.Fatalf("stored values: %v", stored.Entries)
+	}
+	for _, entry := range stored.Entries {
+		if entry.Value != id {
+			t.Errorf("%s rounded the ID to %v", entry.Key, entry.Value)
+		}
+	}
+}
+
+func TestThreadWaitReturnsSubmittedOutputWhileTheRunIsActive(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	thread, tools := runningThread(t, h, "Report")
+	session := agent(t, overHTTP(tools))
+	const id int64 = 9007199254740993
+	if text, failed := call(t, session, "xo_submit_output", map[string]any{"json": fmt.Sprintf(`{"id":%d}`, id)}); failed {
+		t.Fatalf("submit output: %s", text)
+	}
+	got := reply[struct {
+		TimedOut bool `json:"timedOut"`
+		Output   struct {
+			ID int64 `json:"id"`
+		} `json:"output"`
+	}](t, session, "xo_thread_wait", map[string]any{"threadId": thread, "timeoutMs": 1, "untilOutput": true})
+	if got.TimedOut || got.Output.ID != id {
+		t.Fatalf("wait for submitted output: timedOut=%v output=%v", got.TimedOut, got.Output)
 	}
 }
 

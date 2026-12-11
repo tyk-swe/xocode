@@ -117,7 +117,6 @@ func TestInstallUnpacksTheBinaryForThePlatformSoItRuns(t *testing.T) {
 		{"raw binary", []byte(agentScript), "./agent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			client, base := serve(t, map[string][]byte{"/dl": tc.archive})
 			agent := binaryAgent(base, acpregistry.BinaryTarget{
 				Archive: "/dl",

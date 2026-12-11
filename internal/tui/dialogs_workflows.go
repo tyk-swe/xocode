@@ -96,7 +96,7 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			Category:    "Start workflow",
 			Title:       oneLine(def.Name),
 			Description: oneLine(def.Description),
-			Hint:        fmt.Sprintf("%d steps · run", def.StepCount),
+			Hint:        pluralize(def.StepCount, "step") + " · run",
 			Intent: func(m Model) (Model, tea.Cmd) {
 				return m.openStartWorkflow(project, def)
 			},
@@ -111,12 +111,9 @@ func (m Model) openStartWorkflow(projectID domain.ProjectID, def WorkflowDefinit
 	}
 	fields := make([]dialog.Field, len(def.Inputs))
 	for i, spec := range def.Inputs {
-		label := spec.Name
-		if spec.Required {
-			label += " *"
-		}
 		fields[i] = dialog.Field{
-			Label:       label,
+			Label:       spec.Name,
+			Required:    spec.Required,
 			Value:       spec.Default,
 			Placeholder: cmp.Or(spec.Description, spec.Name),
 		}
@@ -125,10 +122,6 @@ func (m Model) openStartWorkflow(projectID domain.ProjectID, def WorkflowDefinit
 		return func(m Model) (Model, tea.Cmd) {
 			inputs := make(map[string]any, len(def.Inputs))
 			for i, spec := range def.Inputs {
-				if values[i] == "" && spec.Required {
-					next, focusCmd := m.openStartWorkflow(projectID, def)
-					return next, tea.Batch(focusCmd, next.setToast(toastError, "Input "+spec.Name+" is required"))
-				}
 				if values[i] != "" {
 					inputs[spec.Name] = values[i]
 				}
@@ -189,18 +182,13 @@ func (m Model) openWorkflowAskFreeText(workflow WorkflowOverview, ask domain.Wor
 	noteWidth := max(min(dialog.Large, m.width-2)-8, 1)
 	note := strings.Join(append(stepLines(m.palette, workflow, noteWidth), "", ui.Sanitize(strings.TrimSpace(ask.Question))), "\n")
 	form, cmd := dialog.NewForm(m.palette, oneLine(workflowName(workflow)), "submit", []dialog.Field{
-		{Label: "Answer", Placeholder: "Type your answer"},
+		{Label: "Answer", Placeholder: "Type your answer", Required: true},
 	}, func(values []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			answer := strings.TrimSpace(values[0])
-			if answer == "" {
-				next, focusCmd := m.openWorkflowAskFreeText(workflow, ask)
-				return next, tea.Batch(focusCmd, next.setToast(toastError, "Answer is required"))
-			}
 			return m, m.answerWorkflowAskCmd(AnswerWorkflowAskInput{
 				RunID:  workflow.Run.ID,
 				AskID:  ask.ID,
-				Choice: answer,
+				Choice: values[0],
 			})
 		}
 	})
@@ -234,16 +222,12 @@ func answerItems(id domain.WorkflowRunID, ask domain.WorkflowAsk) []dialog.Item[
 
 func (m Model) openWorkflowAskReason(input AnswerWorkflowAskInput, choiceLabel string) (Model, tea.Cmd) {
 	form, cmd := dialog.NewForm(m.palette, "Reason for "+choiceLabel, "submit", []dialog.Field{
-		{Label: "Reason", Placeholder: "Required"},
+		{Label: "Reason", Placeholder: "Required", Required: true},
 	}, func(values []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			reason := strings.TrimSpace(values[0])
-			if reason == "" {
-				next, focusCmd := m.openWorkflowAskReason(input, choiceLabel)
-				return next, tea.Batch(focusCmd, next.setToast(toastError, "Reason is required"))
-			}
-			input.Reason = reason
-			return m, m.answerWorkflowAskCmd(input)
+			answer := input
+			answer.Reason = values[0]
+			return m, m.answerWorkflowAskCmd(answer)
 		}
 	})
 	return m.pushDialog(form), cmd

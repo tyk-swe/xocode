@@ -166,7 +166,7 @@ func bitbucketPages[T any](ctx context.Context, api restAPI, path string, limit 
 		}
 		all = append(all, page.Values...)
 		if page.Next != "" && !strings.HasPrefix(page.Next, api.base+"/") {
-			return nil, fmt.Errorf("Bitbucket linked its next page outside %s: %s", api.base, page.Next)
+			return nil, fmt.Errorf("next Bitbucket page is outside %s: %s", api.base, page.Next)
 		}
 		next = strings.TrimPrefix(page.Next, api.base)
 	}
@@ -518,7 +518,7 @@ func (b *bitbucketClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullR
 			return PullRequestIdentity{}, err
 		}
 		if in.Ready != nil && updated.Draft == *in.Ready {
-			return PullRequestIdentity{}, fmt.Errorf("Bitbucket kept pull request %d's draft state, change it in the web UI", pr.ID)
+			return PullRequestIdentity{}, fmt.Errorf("could not change the draft state of pull request %d. Change it in the Bitbucket web UI", pr.ID)
 		}
 	}
 	if in.State == "closed" {

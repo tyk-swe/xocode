@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"sync/atomic"
@@ -34,6 +35,19 @@ func TestComputeNextRun(t *testing.T) {
 	next, err = ComputeNextRun(domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeFixedTime, TimeOfDay: "11:30", TimeZone: "UTC"}, now)
 	if err != nil || next.Hour() != 11 || next.Minute() != 30 {
 		t.Fatalf("fixed_time next=%v err=%v", next, err)
+	}
+}
+
+func TestInvalidSchedulesCannotSilentlyChangeWhenATaskRuns(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	for _, sched := range []domain.ScheduledTaskSchedule{
+		{Type: domain.ScheduleTypeInterval, EveryMs: math.MaxInt64},
+		{Type: domain.ScheduleTypeFixedTime, TimeOfDay: "11:30", TimeZone: "Invalid/Zone"},
+		{Type: domain.ScheduleTypeFixedTime, TimeOfDay: "11:30", Weekdays: []int{1, 7}},
+	} {
+		if next, err := ComputeNextRun(sched, now); err == nil {
+			t.Errorf("invalid schedule %+v would run at %v", sched, next)
+		}
 	}
 }
 
@@ -69,6 +83,9 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("ListTasks: len=%d err=%v", len(listed), err)
 	}
+	if tasks, err := sched.ListTasks(ctx, "prj_2", saved.ID); err != nil || len(tasks) != 0 {
+		t.Fatalf("task from another project matched the filter: tasks=%v err=%v", tasks, err)
+	}
 	deleted, err := sched.DeleteTask(ctx, saved.ID)
 	if err != nil || !deleted {
 		t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
@@ -93,6 +110,28 @@ func dueTaskHarness(t *testing.T, task domain.ScheduledTask) (*testkit.ScenarioH
 }
 
 func allowAny(domain.ScheduledTask) error { return nil }
+
+func TestInvalidStoredScheduleDoesNotKeepDispatching(t *testing.T) {
+	t.Parallel()
+	h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+		Prompt:   "Check the build",
+		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+	})
+	task.Schedule.EveryMs = math.MaxInt64
+	ctx := t.Context()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	sched.tick(ctx)
+	sched.tick(ctx)
+	if threads := liveThreads(t, h); len(threads) != 0 {
+		t.Fatalf("invalid schedule launched %d threads", len(threads))
+	}
+	stored, ok, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil || !ok || stored.Enabled || stored.NextRunAt != nil || stored.LastRunStatus != domain.ScheduledTaskStatusFailed || stored.LastRunError == "" {
+		t.Fatalf("expected a disabled task with an error, got %+v err=%v", stored, err)
+	}
+}
 
 func liveThreads(t *testing.T, h *testkit.ScenarioHarness) []domain.ThreadID {
 	t.Helper()

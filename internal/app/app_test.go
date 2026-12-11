@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -905,6 +906,10 @@ func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
 
 func TestOpeningAHomeAnotherProcessOwnsLeavesItsSchemaAlone(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, checkOwnedHomeSchema)
+}
+
+func checkOwnedHomeSchema(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	homeDir := t.TempDir()
@@ -945,7 +950,12 @@ func TestOpeningAHomeAnotherProcessOwnsLeavesItsSchemaAlone(t *testing.T) {
 		opened, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithSharedRead())
 		reader <- opening{opened, err}
 	}()
-	time.Sleep(100 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case early := <-reader:
+		t.Fatalf("reader returned before the owner upgraded the schema: %v", early.err)
+	default:
+	}
 	upgraded, err := store.Open(ctx, dbPath)
 	check.NoError(t, err, "the owner upgrades the schema")
 	t.Cleanup(func() { _ = upgraded.Close() })

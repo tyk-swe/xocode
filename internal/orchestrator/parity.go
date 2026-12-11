@@ -14,7 +14,6 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 type SecretResponseStatus string
@@ -145,8 +144,8 @@ func (e *Engine) SubmitValidatedRunOutput(ctx context.Context, threadID domain.T
 	if active == nil {
 		return "", fmt.Errorf("%w: no active run on thread %s", ErrCommandRejected, threadID)
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+	parsed, err := domain.DecodeJSONWithNumbers[any]([]byte(rawJSON))
+	if err != nil {
 		return "", fmt.Errorf("%w: invalid JSON: %v", ErrCommandRejected, err)
 	}
 	if len(active.OutputSchema) > 0 {
@@ -257,10 +256,7 @@ func (e *Engine) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (Thr
 			res.Output = target.Output.Value
 		}
 		if !domain.IsRunTerminal(target.Status) {
-			return res, false, nil
-		}
-		if opts.UntilOutput && target.Output == nil {
-			return res, false, nil
+			return res, opts.UntilOutput && target.Output != nil && !opts.UntilDelegatedWorkSettled, nil
 		}
 		if opts.UntilDelegatedWorkSettled {
 			if len(proj.RunningSubagents()) > 0 || len(proj.Thread.BackgroundWaits) > 0 {
@@ -537,89 +533,6 @@ func (e *Engine) runHandoffSetup(ctx context.Context, in WorktreeHandoffInput, c
 	default:
 		return SetupScriptsSucceeded, ""
 	}
-}
-
-type ThreadSearchMatch struct {
-	ThreadID         domain.ThreadID  `json:"threadId"`
-	ProjectID        domain.ProjectID `json:"projectId"`
-	Title            string           `json:"title"`
-	Source           string           `json:"source"`
-	Snippet          string           `json:"snippet,omitempty"`
-	MessageCreatedAt *time.Time       `json:"messageCreatedAt,omitempty"`
-}
-
-func (e *Engine) SearchThreads(ctx context.Context, query string, projectID domain.ProjectID, limit int) ([]ThreadSearchMatch, error) {
-	needle := strings.ToLower(strings.TrimSpace(query))
-	if needle == "" {
-		return nil, nil
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	shells, err := e.store.Projections().ListShells(ctx, store.ThreadListFilter{
-		ProjectID:        projectID,
-		IncludeSubagents: false,
-		IncludeArchived:  false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	matches := make([]ThreadSearchMatch, 0, min(len(shells), limit))
-	seen := make(map[domain.ThreadID]struct{}, limit)
-	for _, sh := range shells {
-		if len(matches) >= limit {
-			break
-		}
-		if strings.Contains(strings.ToLower(sh.Title), needle) || strings.Contains(strings.ToLower(sh.Branch), needle) {
-			seen[sh.ID] = struct{}{}
-			matches = append(matches, ThreadSearchMatch{
-				ThreadID:  sh.ID,
-				ProjectID: sh.ProjectID,
-				Title:     sh.Title,
-				Source:    "title",
-				Snippet:   sh.Title,
-			})
-		}
-	}
-	if len(matches) < limit {
-		for _, sh := range shells {
-			if len(matches) >= limit {
-				break
-			}
-			if _, ok := seen[sh.ID]; ok {
-				continue
-			}
-			proj, found, err := e.GetThreadProjection(ctx, sh.ID)
-			if err != nil || !found {
-				continue
-			}
-			for _, msg := range slices.Backward(proj.Messages) {
-				if !strings.Contains(strings.ToLower(msg.Text), needle) {
-					continue
-				}
-				src := "user"
-				if msg.Role == domain.MessageRoleAssistant {
-					src = "assistant"
-				}
-				ts := msg.CreatedAt
-				snippet := msg.Text
-				if len(snippet) > 240 {
-					snippet = snippet[:240]
-				}
-				seen[sh.ID] = struct{}{}
-				matches = append(matches, ThreadSearchMatch{
-					ThreadID:         sh.ID,
-					ProjectID:        sh.ProjectID,
-					Title:            sh.Title,
-					Source:           src,
-					Snippet:          snippet,
-					MessageCreatedAt: &ts,
-				})
-				break
-			}
-		}
-	}
-	return matches, nil
 }
 
 func (e *Engine) RequestSecret(

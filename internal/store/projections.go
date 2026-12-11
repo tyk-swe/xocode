@@ -149,6 +149,11 @@ func (s *ProjectionStore) ListShells(
 	ctx context.Context,
 	filter ThreadListFilter,
 ) ([]domain.ThreadShell, error) {
+	query, args := filter.selectThreads("shell_json")
+	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
+}
+
+func (filter ThreadListFilter) selectThreads(columns string) (string, []any) {
 	var where []string
 	var args []any
 
@@ -183,8 +188,7 @@ func (s *ProjectionStore) ListShells(
 		where, args = append(where, "worktree_path = ?"), append(args, filter.WorktreePath)
 	}
 
-	query, args := buildSelect("SELECT shell_json FROM thread_projections", where, "updated_at DESC, thread_id ASC", filter.Limit, args)
-	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
+	return buildSelect("SELECT "+columns+" FROM thread_projections", where, "updated_at DESC, thread_id ASC", filter.Limit, args)
 }
 
 func (s *ProjectionStore) ListAllProjections(ctx context.Context) ([]domain.ThreadProjection, error) {

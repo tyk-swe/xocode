@@ -32,6 +32,11 @@ type workflowInput struct {
 	Reason         string         `json:"reason,omitempty"`
 }
 
+func (input *workflowInput) UnmarshalJSON(raw []byte) error {
+	type fields workflowInput
+	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
+}
+
 func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput) (any, error) {
 	wfStore := b.backend.Engine.Store().Workflows()
 	switch input.Action {

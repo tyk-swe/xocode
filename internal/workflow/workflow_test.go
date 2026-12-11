@@ -2,6 +2,7 @@ package workflow_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -745,6 +746,33 @@ steps:
 	}
 	if detail2.Steps[2].Attempts != 3 || detail2.Steps[2].Output != "manual-ok-agent-ready-auto-recovered" {
 		t.Fatalf("unexpected final step state: attempts=%d output=%q", detail2.Steps[2].Attempts, detail2.Steps[2].Output)
+	}
+}
+
+func TestAgentRetryDoesNotPublishTheFailedAttemptsOutput(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	for _, retries := range []int{1, math.MaxInt} {
+		var attempts atomic.Int32
+		agent := &fakeAgentRunner{handler: func(_ context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if attempts.Add(1) == 1 {
+				return workflow.AgentStepResult{ThreadID: req.ThreadID, Output: "partial", Result: "failed"}, errors.New("interrupted")
+			}
+			return workflow.AgentStepResult{ThreadID: req.ThreadID}, nil
+		}}
+		runner := workflow.NewRunner(st, agent)
+		def := workflow.Definition{Name: "retry", Steps: []workflow.StepSpec{
+			{ID: "draft", Type: workflow.StepTypeAgent, Prompt: "Draft notes", Retries: retries},
+			{ID: "check", Type: workflow.StepTypeAsk, Title: "Publish [{{.Steps.draft.Output}}]?"},
+		}}
+		run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		check.NoError(t, err, "start")
+		detail, ok, err := runner.GetRun(ctx, run.ID)
+		if err != nil || !ok || len(detail.Asks) != 1 || detail.Asks[0].Question != "Publish []?" ||
+			detail.Steps[0].Attempts != 2 || detail.Steps[0].Result != nil {
+			t.Errorf("after retry with limit %d: steps=%+v asks=%+v err=%v", retries, detail.Steps, detail.Asks, err)
+		}
 	}
 }
 
@@ -1531,9 +1559,12 @@ func TestEvalWhenPreInterpolationAskMetadataAndIntOverflow(t *testing.T) {
 
 	intDef, err := workflow.Parse([]byte("name: int-overflow\ninputs:\n  n:\n    type: int\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo {{.Inputs.n}}\n"), "")
 	check.NoError(t, err, "Parse intDef")
-	for _, bad := range []any{uint64(math.MaxUint64), float64(math.MaxInt), 1e30, -1e30} {
+	if inputs, err := workflow.ResolveInputs(intDef, map[string]any{"n": json.Number("1.25e2")}); err != nil || inputs["n"] != 125 {
+		t.Fatalf("integer in exponent notation: %v err=%v", inputs, err)
+	}
+	for _, bad := range []any{uint64(math.MaxUint64), float64(math.MaxInt), 1e30, -1e30, json.Number("1.00000000000000001")} {
 		if _, err := workflow.ResolveInputs(intDef, map[string]any{"n": bad}); err == nil {
-			t.Fatalf("expected ResolveInputs to reject overflow value %v (%T)", bad, bad)
+			t.Fatalf("expected ResolveInputs to reject invalid integer %v (%T)", bad, bad)
 		}
 	}
 

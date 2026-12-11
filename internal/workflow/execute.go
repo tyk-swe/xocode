@@ -80,7 +80,7 @@ func (r *Runner) executeRun(prep *preparedRun) (domain.WorkflowRun, error) {
 
 func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 	for i := 0; i < len(s.def.Steps); i++ {
-		if done, err := s.cancelIfRequested(nil); done {
+		if err := s.cancelIfRequested(nil); err != nil {
 			return s.run, err
 		}
 
@@ -143,7 +143,7 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 		if spec.Type == StepTypeWait {
 			return s.pauseForWait(step, spec, i)
 		}
-		if done, err := s.executeStepWithRetries(spec, i, step); done || err != nil {
+		if err := s.executeStepWithRetries(spec, i, step); err != nil {
 			return s.run, err
 		}
 	}
@@ -151,20 +151,20 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 	return s.completeRun()
 }
 
-func (s *runState) cancelIfRequested(step *domain.WorkflowStep) (bool, error) {
+func (s *runState) cancelIfRequested(step *domain.WorkflowStep) error {
 	if cancelled, reason := s.act.isCancelled(); cancelled {
 		if err := s.markRunCancelled(step, cmp.Or(reason, "cancelled")); err != nil {
-			return true, err
+			return err
 		}
-		return true, ErrRunCancelled
+		return ErrRunCancelled
 	}
 	if ctxErr := s.runCtx.Err(); ctxErr != nil {
 		if err := s.markRunInterrupted(step); err != nil {
-			return true, err
+			return err
 		}
-		return true, ctxErr
+		return ctxErr
 	}
-	return false, nil
+	return nil
 }
 
 func (s *runState) resumeWaitingAsk(spec StepSpec, idx int, existing domain.WorkflowStep) (bool, int, bool, error) {
@@ -241,55 +241,46 @@ func (s *runState) saveStepAndAdvance(stepID string, nextStep int, step domain.W
 	return nil
 }
 
-func (s *runState) executeStepWithRetries(spec StepSpec, idx int, step domain.WorkflowStep) (bool, error) {
-	var lastErr error
-	for attempt := 1; attempt <= 1+spec.Retries; attempt++ {
-		if attempt > 1 {
-			if done, err := s.cancelIfRequested(&step); done {
-				return true, err
-			}
-			if s.runner.retryDelay > 0 {
-				timer := time.NewTimer(s.runner.retryDelay)
-				select {
-				case <-timer.C:
-				case <-s.runCtx.Done():
-					timer.Stop()
-					return s.cancelIfRequested(&step)
-				}
-			}
-		}
-
-		startNow := s.runner.now()
+func (s *runState) executeStepWithRetries(spec StepSpec, idx int, initial domain.WorkflowStep) error {
+	step := initial
+	for remaining := spec.Retries; ; remaining-- {
+		started := s.runner.now()
 		step.Attempts++
 		step.Status = domain.WorkflowStepRunning
 		step.Detail = ""
-		step.StartedAt = &startNow
+		step.Output = ""
+		step.Result = nil
+		step.ExitCode = nil
+		step.StartedAt = &started
 		step.EndedAt = nil
-		step.UpdatedAt = startNow
+		step.UpdatedAt = started
 		if err := s.runner.workflows.UpsertStep(s.persistCtx, step); err != nil {
-			return true, err
+			return err
 		}
 		s.runner.emit(EventStepStarted, s.run, &step, nil)
 
 		execErr := s.runStepOnce(spec, &step)
 		if execErr == nil {
-			endNow := s.runner.now()
-			finishStep(&step, domain.WorkflowStepCompleted, "", endNow)
+			ended := s.runner.now()
+			finishStep(&step, domain.WorkflowStepCompleted, "", ended)
 			s.lastOutput = step.Output
-			if err := s.saveStepAndAdvance(spec.ID, idx+1, step, EventStepCompleted, endNow); err != nil {
-				return true, err
+			return s.saveStepAndAdvance(spec.ID, idx+1, step, EventStepCompleted, ended)
+		}
+		if err := s.cancelIfRequested(&step); err != nil {
+			return err
+		}
+		if remaining == 0 {
+			_, err := s.pauseOnStepFailure(step, idx, execErr)
+			return err
+		}
+		if s.runner.retryDelay > 0 {
+			select {
+			case <-time.After(s.runner.retryDelay):
+			case <-s.runCtx.Done():
+				return s.cancelIfRequested(&step)
 			}
-			return false, nil
 		}
-
-		if done, err := s.cancelIfRequested(&step); done {
-			return true, err
-		}
-		lastErr = execErr
 	}
-
-	_, err := s.pauseOnStepFailure(step, idx, lastErr)
-	return true, err
 }
 
 func (s *runState) runStepOnce(spec StepSpec, step *domain.WorkflowStep) error {
@@ -783,12 +774,8 @@ func recordAgentResult(step *domain.WorkflowStep, res AgentStepResult) {
 		tid := res.ThreadID
 		step.ThreadID = &tid
 	}
-	if res.Output != "" {
-		step.Output = res.Output
-	}
-	if res.Result != nil {
-		step.Result = res.Result
-	}
+	step.Output = res.Output
+	step.Result = res.Result
 }
 
 func encodePersistedMetadata(def Definition, workDir, dedupeKey string) (string, error) {
@@ -803,10 +790,8 @@ func decodePersistedMetadata(run domain.WorkflowRun) (persistedMetadata, error) 
 	if strings.TrimSpace(run.DefinitionRaw) == "" {
 		return persistedMetadata{}, fmt.Errorf("workflow run %s has no persisted definition", run.ID)
 	}
-	var meta persistedMetadata
-	decoder := json.NewDecoder(strings.NewReader(run.DefinitionRaw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&meta); err == nil && meta.Definition.Name != "" {
+	meta, err := domain.DecodeJSONWithNumbers[persistedMetadata]([]byte(run.DefinitionRaw))
+	if err == nil && meta.Definition.Name != "" {
 		return meta, nil
 	}
 	def, err := Parse([]byte(run.DefinitionRaw), run.SourcePath)
@@ -839,7 +824,7 @@ func stepToTemplateData(st domain.WorkflowStep) StepTemplateData {
 		d.ThreadID = string(*st.ThreadID)
 	}
 	if m, ok := st.Result.(map[string]any); ok {
-		d.Value = m["value"]
+		d.Value = signalTemplateValue(m["value"])
 		d.Stdout, _ = m["stdout"].(string)
 		d.Stderr, _ = m["stderr"].(string)
 		d.Choice, _ = m["choice"].(string)

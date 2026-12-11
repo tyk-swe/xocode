@@ -2499,9 +2499,10 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	check.NoError(t, json.Unmarshal([]byte(out1), &start1), "unmarshal start1")
 	tid1 := string(start1.Thread.ID)
 
+	title := strings.Repeat("界", 24)
 	out2 := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1",
-		"--title", "Thread Two", "--json")
+		"--title", title, "--json")
 	var start2 struct {
 		Thread domain.AppThread `json:"thread"`
 	}
@@ -2547,7 +2548,7 @@ func TestUniquePrefixResolutionAndEnrichedViews(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "thread", "send", tid1[:12], "Run inspection")
 
 	listOut := mustRunCLI(t, homeDir, adapters, "thread", "list")
-	for _, want := range []string{"PROJECT", "BRANCH", "UPDATED", "Atlas", "feat-prefix (wt)"} {
+	for _, want := range []string{"PROJECT", "BRANCH", "UPDATED", "Atlas", "feat-prefix (wt)", title} {
 		if !strings.Contains(listOut, want) {
 			t.Fatalf("expected %q in enriched thread list:\n%s", want, listOut)
 		}
@@ -2579,6 +2580,13 @@ steps:
     prompt: "Ship it?"
     choices:
       - yes
+  - id: publish
+    type: wait
+  - id: confirm
+    type: ask
+    title: "Published {{.Steps.publish.Value.id}} at {{.Steps.publish.Value.price}}?"
+    choices: [stop, continue]
+    on_choice: {stop: stop}
 `
 	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "prefix-wf.yaml"), []byte(wfYAML), 0o644), "write wf")
 	wfOut := mustRunCLI(t, homeDir, adapters, "workflow", "run", "prefix-wf", "--project", repoDir, "--json")
@@ -2596,6 +2604,16 @@ steps:
 		t.Fatalf("workflow show by prefix: out=%q err=%v", out, err)
 	}
 	mustRunCLI(t, homeDir, adapters, "workflow", "answer", wrid[:12], askID[:12], "--choice", "yes", "--resume")
+	signalled := mustRunCLI(t, homeDir, adapters, "workflow", "signal", "--run", wrid[:12], "--wait", "publish",
+		"--value", `{"id":9007199254740993,"price":1.00000000000000001}`)
+	if !strings.Contains(signalled, "Published 9007199254740993 at 1.00000000000000001?") {
+		t.Fatalf("signal rounded the publication ID or price: %s", signalled)
+	}
+	mustRunCLI(t, homeDir, adapters, "workflow", "signal", "--run", wrid[:12], "--wait", "confirm", "--value", `{"choice":"stop"}`)
+	stopped := mustRunCLI(t, homeDir, adapters, "workflow", "list", "--status", "stopped")
+	if !strings.Contains(stopped, wrid) {
+		t.Fatalf("stopped workflow missing from list: %s", stopped)
+	}
 }
 
 func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {

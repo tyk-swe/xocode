@@ -174,8 +174,13 @@ type toolSearchOutput struct {
 }
 
 type toolCallInput struct {
-	Name      string `json:"name" jsonschema:"exact tool name from tool_search"`
-	Arguments any    `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
+	Name      string         `json:"name" jsonschema:"exact tool name from tool_search"`
+	Arguments map[string]any `json:"arguments,omitempty" jsonschema:"JSON object of tool arguments"`
+}
+
+func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
+	type fields toolCallInput
+	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
 func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {

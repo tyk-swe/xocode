@@ -306,7 +306,7 @@ func TestModelsDialogTabsScopeTheListAndSearchSpansThem(t *testing.T) {
 		if !strings.Contains(screen(m), "Codex Nova") || strings.Contains(screen(m), "Synth Quick") {
 			t.Fatalf("tab should show only the next provider's models:\n%s", screen(m))
 		}
-		m = sendKey(t, m, press(tea.KeyEnter))
+		sendKey(t, m, press(tea.KeyEnter))
 		applied(t, fb, domain.ModelSelection{InstanceID: "synth-codex", Model: "cx-nova", Options: map[string]any{"effort": "low", "serviceTier": "default"}})
 	})
 	t.Run("search from another tab finds every provider", func(t *testing.T) {
@@ -320,7 +320,7 @@ func TestModelsDialogTabsScopeTheListAndSearchSpansThem(t *testing.T) {
 		if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "SynthClaude") {
 			t.Fatalf("search results should name their provider, got %q", line)
 		}
-		m = sendKey(t, m, press(tea.KeyEnter))
+		sendKey(t, m, press(tea.KeyEnter))
 		if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
 			t.Fatalf("search should reach models outside the open tab, got %+v", fb.modelSelections)
 		}
@@ -384,7 +384,7 @@ func TestModelSearchPutsAnExactTitleFirst(t *testing.T) {
 	})
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "synth quick")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
 		t.Fatalf("an exact title match should rank first, got %+v", fb.modelSelections)
 	}
@@ -417,7 +417,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 	if !strings.Contains(screen(m), "Synth Live New") || strings.Contains(screen(m), "Discovering models") {
 		t.Fatalf("expected the discovered model in the open dialog:\n%s", screen(m))
 	}
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Model != "sc-quick" {
 		t.Fatalf("refresh should keep the highlighted model, got %+v", fb.modelSelections)
 	}
@@ -466,7 +466,7 @@ func TestModelOptionDialogsChangeOneSetting(t *testing.T) {
 		for range 3 {
 			m = sendKey(t, m, press(tea.KeyDown))
 		}
-		m = sendKey(t, m, press(tea.KeyEnter))
+		sendKey(t, m, press(tea.KeyEnter))
 		applied(t, fb, domain.ModelSelection{
 			InstanceID: "synth-claude", Model: "sc-primary",
 			Options: map[string]any{"effort": "high", "fastMode": true, "ultracode": true},
@@ -480,7 +480,7 @@ func TestModelOptionDialogsChangeOneSetting(t *testing.T) {
 		m = typeText(t, m, "/speed")
 		m = sendKey(t, m, press(tea.KeyEnter))
 		m = sendKey(t, m, press(tea.KeyDown))
-		m = sendKey(t, m, press(tea.KeyEnter))
+		sendKey(t, m, press(tea.KeyEnter))
 		applied(t, fb, domain.ModelSelection{
 			InstanceID: "synth-codex", Model: "cx-nova",
 			Options: map[string]any{"effort": "medium", "serviceTier": "ultrafast"},
@@ -534,7 +534,7 @@ func TestPermissionsDialogOffersOnlySupportedModes(t *testing.T) {
 			for range tc.downs {
 				m = sendKey(t, m, press(tea.KeyDown))
 			}
-			m = sendKey(t, m, press(tea.KeyEnter))
+			sendKey(t, m, press(tea.KeyEnter))
 			if !slices.Equal(fb.runtimeModeSets, tc.want) {
 				t.Fatalf("runtime modes set = %v, want %v", fb.runtimeModeSets, tc.want)
 			}
@@ -551,7 +551,7 @@ func TestModelDialogsSurviveMissingProvidersAndSmallScreens(t *testing.T) {
 	if !strings.Contains(screen(m), "No provider available") {
 		t.Fatalf("expected an empty state:\n%s", screen(m))
 	}
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches)+len(fb.modelSelections) != 0 {
 		t.Fatalf("nothing can be chosen without providers")
 	}

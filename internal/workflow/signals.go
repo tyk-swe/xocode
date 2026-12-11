@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"slices"
 	"strings"
 
@@ -177,4 +179,36 @@ func signalOutput(value any) (string, error) {
 	}
 	raw, err := json.Marshal(value)
 	return string(raw), err
+}
+
+func signalTemplateValue(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		n, err := v.Float64()
+		if err != nil || math.Abs(n) >= 1<<53 {
+			return v
+		}
+		rendered := fmt.Sprint(n)
+		if rendered == v.String() {
+			return n
+		}
+		exact, ok := new(big.Rat).SetString(v.String())
+		rounded, _ := new(big.Rat).SetString(rendered)
+		if ok && exact.Cmp(rounded) == 0 {
+			return n
+		}
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = signalTemplateValue(item)
+		}
+		return items
+	case map[string]any:
+		items := make(map[string]any, len(v))
+		for key, item := range v {
+			items[key] = signalTemplateValue(item)
+		}
+		return items
+	}
+	return value
 }

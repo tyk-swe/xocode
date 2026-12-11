@@ -97,7 +97,7 @@ func (c *linearClient) query(ctx context.Context, query string, variables map[st
 		return err
 	}
 	if len(reply.Errors) > 0 {
-		return fmt.Errorf("Linear API refused the request: %s", reply.Errors[0].Message)
+		return fmt.Errorf("request rejected by the Linear API: %s", reply.Errors[0].Message)
 	}
 	return json.Unmarshal(reply.Data, out)
 }
@@ -247,7 +247,7 @@ func (c *linearClient) lookUp(ctx context.Context, keyOrURL string) (linearIssue
 		return linearIssue{}, "", err
 	}
 	if data.Issue == nil {
-		return linearIssue{}, "", fmt.Errorf("Linear has no issue %s that this API key can see", key)
+		return linearIssue{}, "", fmt.Errorf("no Linear issue %s is visible to this API key", key)
 	}
 	return *data.Issue, workspace, nil
 }
@@ -265,7 +265,7 @@ func linearLabelIDs(known []linearNamed, names []string) ([]string, error) {
 	for i, name := range names {
 		at := slices.IndexFunc(known, func(l linearNamed) bool { return strings.EqualFold(l.Name, strings.TrimSpace(name)) })
 		if at < 0 {
-			return nil, fmt.Errorf("Linear has no label named %q for this team", name)
+			return nil, fmt.Errorf("no label named %q exists for this Linear team", name)
 		}
 		ids[i] = known[at].ID
 	}
@@ -296,7 +296,7 @@ type linearIssueInput struct {
 
 func (c *linearClient) CreateIssue(ctx context.Context, _ string, title, body string, labels, assignees []string) (IssueItem, error) {
 	if len(assignees) > 1 {
-		return IssueItem{}, fmt.Errorf("Linear issues have a single assignee: %w", ErrUnsupported)
+		return IssueItem{}, fmt.Errorf("a Linear issue can have only one assignee: %w", ErrUnsupported)
 	}
 	team, workspaceLabels, err := c.teamDetail(ctx)
 	if err != nil {
@@ -321,14 +321,14 @@ func (c *linearClient) CreateIssue(ctx context.Context, _ string, title, body st
 		return IssueItem{}, err
 	}
 	if data.IssueCreate.Issue == nil {
-		return IssueItem{}, errors.New("Linear did not create the issue")
+		return IssueItem{}, errors.New("could not create the Linear issue")
 	}
 	return linearItem(*data.IssueCreate.Issue), nil
 }
 
 func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body string, internal bool) (IssueItem, error) {
 	if internal {
-		return IssueItem{}, fmt.Errorf("Linear has no internal comments: %w", ErrUnsupported)
+		return IssueItem{}, fmt.Errorf("cannot add internal comments to Linear issues: %w", ErrUnsupported)
 	}
 	issue, err := c.teamIssue(ctx, keyOrURL)
 	if err != nil {
@@ -344,7 +344,7 @@ func (c *linearClient) CommentIssue(ctx context.Context, _ string, keyOrURL, bod
 		return IssueItem{}, err
 	}
 	if !data.CommentCreate.Success {
-		return IssueItem{}, fmt.Errorf("Linear did not add the comment to %s", issue.Identifier)
+		return IssueItem{}, fmt.Errorf("could not add a comment to Linear issue %s", issue.Identifier)
 	}
 	return linearItem(issue), nil
 }
@@ -409,7 +409,7 @@ func (c *linearClient) SetIssueState(ctx context.Context, _ string, keyOrURL, st
 		return IssueItem{}, err
 	}
 	if data.IssueUpdate.Issue == nil {
-		return IssueItem{}, fmt.Errorf("Linear did not move %s to %s", issue.Identifier, target.Name)
+		return IssueItem{}, fmt.Errorf("could not move Linear issue %s to %s", issue.Identifier, target.Name)
 	}
 	return linearItem(*data.IssueUpdate.Issue), nil
 }

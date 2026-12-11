@@ -43,7 +43,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
 		"Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.")
 	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
-		"Wait for a thread's run. No runId: latest. Idle: at once. On timeout, with next end your turn; without, call again.")
+		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. On timeout, end your turn if next is set, otherwise call again.")
 	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
 		"Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.")
 	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "", writeAnnotations(false),

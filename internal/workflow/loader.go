@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -430,11 +431,17 @@ func coerceInputValue(name string, t InputType, val any) (any, error) {
 			}
 			return int(v), nil
 		case json.Number:
-			resolved, err := coerceInputValue(name, t, v.String())
-			if err != nil && v.String() == strconv.FormatFloat(float64(math.MinInt), 'f', -1, 64) {
+			if n, err := v.Int64(); err == nil {
+				return coerceInputValue(name, t, n)
+			}
+			if v.String() == strconv.FormatFloat(float64(math.MinInt), 'f', -1, 64) {
 				return math.MinInt, nil
 			}
-			return resolved, err
+			n, ok := new(big.Rat).SetString(v.String())
+			if !ok || !n.IsInt() || !n.Num().IsInt64() {
+				return nil, fmt.Errorf("input %q expects int, got %s", name, v)
+			}
+			return coerceInputValue(name, t, n.Num().Int64())
 		case string:
 			parsed, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {

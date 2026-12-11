@@ -318,6 +318,11 @@ type RunOutput struct {
 	SubmittedAt time.Time `json:"submittedAt"`
 }
 
+func (out *RunOutput) UnmarshalJSON(raw []byte) error {
+	type fields RunOutput
+	return UnmarshalWithNumbers(raw, (*fields)(out))
+}
+
 type Run struct {
 	ID                         RunID              `json:"id"`
 	ThreadID                   ThreadID           `json:"threadId"`
