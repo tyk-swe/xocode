@@ -83,7 +83,7 @@ func CallOnce(ctx context.Context, server provider.ToolServer, toolName, argsJSO
 	}
 	defer func() { _ = upstream.Close() }()
 
-	var args map[string]any
+	var args map[string]json.RawMessage
 	if argsJSON != "" && argsJSON != "{}" {
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return "", fmt.Errorf("invalid JSON arguments: %w", err)

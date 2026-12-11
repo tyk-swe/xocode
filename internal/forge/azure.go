@@ -671,7 +671,7 @@ func (c *azureClient) reviewerIDs(ctx context.Context, pr azurePR, names []strin
 			return nil, err
 		}
 		if len(found) != 1 {
-			return nil, fmt.Errorf("Azure DevOps found %d identities for reviewer %q, pass their email", len(found), name)
+			return nil, fmt.Errorf("found %d Azure DevOps identities for reviewer %q. Pass their email", len(found), name)
 		}
 		already := slices.ContainsFunc(pr.Reviewers, func(r azureReviewer) bool { return strings.EqualFold(r.ID, found[0].ID) })
 		if !already && !slices.Contains(ids, found[0].ID) {
@@ -795,7 +795,7 @@ func (c *azureClient) currentUserID(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if data.AuthenticatedUser.ID == "" {
-		return "", errors.New("Azure DevOps did not say which user this login belongs to")
+		return "", errors.New("could not identify the signed-in Azure DevOps user")
 	}
 	return data.AuthenticatedUser.ID, nil
 }

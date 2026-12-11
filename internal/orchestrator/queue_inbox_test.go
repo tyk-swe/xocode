@@ -569,6 +569,51 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	}
 }
 
+func TestThreadSearchRanksMetadataBeforeMessages(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+	title := env.createThread("Release notes", false).Thread
+	branch := env.createThread("Build", false).Thread
+	check.NoError(t, env.engine.SyncThreadBranch(ctx, branch.ID, branch.WorktreePath, branch.Branch, "release-candidate"), "sync branch")
+	pr := env.createThread("Review", false).Thread
+	check.NoError(t, env.engine.Store().ThreadLinks().UpsertPullRequest(ctx, pr.ID, domain.ThreadLinkedPullRequest{
+		Host: "example.org", Repository: "org/repo", Number: 42, Title: "Release fixes",
+	}), "link pull request")
+	message := env.createThread("Discuss", false).Thread
+	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	sent, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(message.ID, domain.CmdMessageDispatch),
+		Text:        strings.Repeat("界", 260) + "Release plan",
+	})
+	check.NoError(t, err, "send")
+	_, err = env.engine.WaitForRun(ctx, message.ID, *sent.RunID)
+	check.NoError(t, err, "wait for run")
+
+	search := func(query string, limit int) []ThreadSearchMatch {
+		t.Helper()
+		matches, err := env.engine.SearchThreads(ctx, query, env.project.ID, limit)
+		check.NoError(t, err, "search")
+		return matches
+	}
+	matches := search("RELEASE", 10)
+	want := []domain.ThreadID{title.ID, branch.ID, pr.ID, message.ID}
+	if len(matches) != len(want) {
+		t.Fatalf("expected title, branch, PR and message, got %+v", matches)
+	}
+	for i, match := range matches {
+		if match.ThreadID != want[i] || !strings.Contains(strings.ToLower(match.Snippet), "release") {
+			t.Fatalf("unexpected match at rank %d: %+v", i, match)
+		}
+	}
+	if got := search("#42", 1); len(got) != 1 || got[0].ThreadID != pr.ID {
+		t.Fatalf("search by PR number: %+v", got)
+	}
+	if got := search(env.project.Title, 2); len(got) != 2 || got[0].Source != "project" {
+		t.Fatalf("search by project with limit: %+v", got)
+	}
+}
+
 func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -645,6 +690,9 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		return p.Thread.RollbackRequestID == nil && p.Thread.RollbackFailure == nil && findRun(&p, *res2.RunID).Status == domain.RunStatusRolledBack
 	})
 	check.NoError(t, err, "wait for rollback completion")
+	if matches, err := env.engine.SearchThreads(ctx, "second turn", env.project.ID, 10); err != nil || len(matches) != 0 {
+		t.Fatalf("search after rollback: %+v err=%v", matches, err)
+	}
 
 	content, err := os.ReadFile(filepath.Join(env.repoDir, "app.txt"))
 	check.NoError(t, err, "read app.txt")

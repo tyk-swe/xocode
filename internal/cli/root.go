@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
@@ -414,12 +415,12 @@ func parseKeyValuePairs(pairs []string, flagName string) (map[string]string, err
 }
 
 func truncateText(s string, maxLen int) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
+	line := strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	if maxLen <= 0 || len(line) <= maxLen {
+		return line
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return ansi.Truncate(line, maxLen, "")
 	}
-	return s[:maxLen-3] + "..."
+	return ansi.Truncate(line, maxLen, "...")
 }

@@ -86,7 +86,7 @@ func (c *jiraClient) Verify(ctx context.Context) error {
 		return err
 	}
 	if !strings.EqualFold(project.Key, c.project) {
-		return fmt.Errorf("Jira project %s was not found on %s", c.project, c.site)
+		return fmt.Errorf("could not find Jira project %s on %s", c.project, c.site)
 	}
 	return nil
 }
@@ -210,7 +210,7 @@ func (c *jiraClient) issueTypeID(ctx context.Context) (string, error) {
 	}
 	types := slices.DeleteFunc(meta.IssueTypes, func(t jiraIssueType) bool { return t.Subtask })
 	if len(types) == 0 {
-		return "", fmt.Errorf("Jira project %s has no issue type this account can create", c.project)
+		return "", fmt.Errorf("this account cannot create any issue type in Jira project %s", c.project)
 	}
 	if i := slices.IndexFunc(types, func(t jiraIssueType) bool { return t.Name == "Task" }); i >= 0 {
 		return types[i].ID, nil
@@ -262,7 +262,7 @@ func markdownDescription(body string) *adfNode {
 
 func (c *jiraClient) CreateIssue(ctx context.Context, _ string, title, body string, labels, assignees []string) (IssueItem, error) {
 	if len(assignees) > 1 {
-		return IssueItem{}, fmt.Errorf("Jira issues have a single assignee: %w", ErrUnsupported)
+		return IssueItem{}, fmt.Errorf("a Jira issue can have only one assignee: %w", ErrUnsupported)
 	}
 	typeID, err := c.issueTypeID(ctx)
 	if err != nil {
@@ -296,7 +296,7 @@ func (c *jiraClient) written(ctx context.Context, key string) IssueItem {
 
 func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body string, internal bool) (IssueItem, error) {
 	if internal {
-		return IssueItem{}, fmt.Errorf("Jira internal notes are not supported in xocode yet: %w", ErrUnsupported)
+		return IssueItem{}, fmt.Errorf("cannot add internal notes to Jira issues: %w", ErrUnsupported)
 	}
 	issue, err := c.projectIssue(ctx, keyOrURL)
 	if err != nil {

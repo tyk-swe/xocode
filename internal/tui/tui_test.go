@@ -2075,7 +2075,7 @@ func TestLargePasteIsSummarizedAndSentInFull(t *testing.T) {
 	assertScreen(t, m, []string{"provider offline", "[Pasted ~3 lines]"}, []string{helpIntro})
 
 	fb.failSend = nil
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) == 0 || fb.sentMessages[len(fb.sentMessages)-1].Text != log {
 		t.Fatalf("expected the pasted content to be sent as a message, got %+v", fb.sentMessages)
 	}
@@ -2447,7 +2447,7 @@ func TestWorkflowsDialogAnswersQuestionsAndResumesRuns(t *testing.T) {
 	}
 
 	m = typeText(t, m, "/workflows resume")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.resumedWorkflows) != 2 || fb.resumedWorkflows[1] != "wfr_1" {
 		t.Fatalf("expected the newest resumable run resumed, got %+v", fb.resumedWorkflows)
 	}
@@ -2468,6 +2468,41 @@ func TestWorkflowUpdatesFromOtherProjectsStayHidden(t *testing.T) {
 	}
 
 	assertScreen(t, m, []string{"Nightly sweep", "Release Verification"}, []string{"Elsewhere"})
+	m = typeText(t, m, "/workflows resume")
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.resumedWorkflows, []domain.WorkflowRunID{"wfr_1"}) {
+		t.Fatalf("expected resume to skip active runs, got %v", fb.resumedWorkflows)
+	}
+}
+
+func TestWorkflowFormKeepsInputAndShowsTheMissingField(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.workflows = nil
+	inputs := []WorkflowInputSpec{{Name: "version", Required: true}}
+	for i := range 8 {
+		inputs = append(inputs, WorkflowInputSpec{Name: fmt.Sprintf("option%d", i)})
+	}
+	inputs = append(inputs, WorkflowInputSpec{Name: "destination", Required: true})
+	fb.workflowDefs = map[domain.ProjectID][]WorkflowDefinition{
+		"prj_1": {{Name: "publish", StepCount: 1, Inputs: inputs}},
+	}
+	m := bootModel(t, fb, 100, 24)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "v1")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"destination *", "destination is required"}, nil)
+	m = typeText(t, m, "staging")
+	m = sendKey(t, m, press(tea.KeyTab))
+	assertScreen(t, m, []string{"version *", "v1"}, nil)
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.startedWorkflows, []string{"publish"}) {
+		t.Fatalf("expected one start after completing both inputs, got %v", fb.startedWorkflows)
+	}
 }
 
 func TestWorkflowPickerOnlyStartsTheActiveProjectsDefinitions(t *testing.T) {
@@ -2822,7 +2857,7 @@ func TestDiscoveredModelsCanBeChosenFromTheCatalog(t *testing.T) {
 
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "codex-live-model")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches) != 1 || fb.providerSwitches[0].InstanceID != "codex" || fb.providerSwitches[0].Model != "codex-live-model" {
 		t.Fatalf("expected the discovered model applied through a provider switch, got switches=%+v sets=%+v", fb.providerSwitches, fb.modelSelections)
 	}
@@ -3377,7 +3412,7 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	}
 
 	m = typeText(t, m, "drop that and do this")
-	m = leader(t, m, tea.KeyEnter)
+	leader(t, m, tea.KeyEnter)
 	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
 		t.Fatalf("expected the other follow-up to steer by restarting, got %+v", fb.sentMessages)
 	}
@@ -3900,7 +3935,7 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 	assertScreen(t, m, []string{"3 queued · moved ahead"}, []string{"held"})
 
 	m = typeText(t, m, "/resume")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.queueActions) != len(want)+1 || fb.queueActions[len(want)] != "resume" {
 		t.Fatalf("expected /resume to resume the queue, got %q", fb.queueActions)
 	}
@@ -4109,7 +4144,7 @@ func TestMessageStartingWithAPathIsSentNotRunAsCommand(t *testing.T) {
 	defer m.Close()
 
 	m = typeText(t, m, "/etc/hosts looks wrong")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "/etc/hosts looks wrong" {
 		t.Fatalf("expected the path to be sent as a message, got %+v", fb.sentMessages)
 	}
@@ -4387,7 +4422,7 @@ func TestWorkflowAskRequireReasonPromptsBeforeSubmitting(t *testing.T) {
 	assertScreen(t, m, []string{"Reason is required"}, nil)
 
 	m = typeText(t, m, "staging check failed")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	want := AnswerWorkflowAskInput{RunID: "wfr_1", AskID: "wfa_1", Choice: "cancel", Reason: "staging check failed"}
 	if len(fb.answeredAsks) != 1 || fb.answeredAsks[0] != want {
 		t.Fatalf("answered asks = %+v, want [%+v]", fb.answeredAsks, want)
@@ -4450,7 +4485,7 @@ func TestSlashModeBuildAndEffortValidation(t *testing.T) {
 	assertScreen(t, m, []string{"invalid effort"}, nil)
 
 	m = typeText(t, m, "/effort minimal")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.modelSelections) != 1 || fb.modelSelections[0].Options["effort"] != "minimal" {
 		t.Fatalf("expected minimal effort applied, got %+v", fb.modelSelections)
 	}
@@ -4479,7 +4514,7 @@ func TestFreeTextQuestionShowsBackHintWhileEditing(t *testing.T) {
 	}
 	assertScreen(t, m, []string{"esc dismiss"}, nil)
 	tick()
-	m = sendKey(t, m, press(tea.KeyEscape))
+	sendKey(t, m, press(tea.KeyEscape))
 	if !slices.Equal(fb.dismissedRequests, []domain.RuntimeRequestID{"req_free"}) {
 		t.Fatalf("second esc should dismiss free-text question, got %+v", fb.dismissedRequests)
 	}
@@ -4608,7 +4643,7 @@ func TestUnavailableProviderWarningAndDisabledModels(t *testing.T) {
 
 	m = leader(t, m, 'm')
 	assertScreen(t, m, []string{"unavailable"}, nil)
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.providerSwitches) != 0 || len(fb.modelSelections) != 0 {
 		t.Fatalf("unavailable provider models must not be selectable, got switches=%+v sets=%+v", fb.providerSwitches, fb.modelSelections)
 	}
@@ -4759,7 +4794,7 @@ func TestWorkflowFreeTextAskStartAndCancel(t *testing.T) {
 	assertScreen(t, m, []string{"cannot be cancelled"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	if !slices.Equal(fb.startedWorkflows, []string{"deploy"}) {
 		t.Fatalf("expected workflow definition started, got %v", fb.startedWorkflows)
 	}
@@ -4928,7 +4963,7 @@ func TestRelativeAttachmentUsesTheSelectedThreadsWorkspaceBeforeItLoads(t *testi
 	m = sendKey(t, m, press(tea.KeyEnter))
 	m = runCmd(t, m, load)
 	m = typeText(t, m, "look at notes")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 
 	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{filepath.Join(second, "notes.txt")}) {
 		t.Fatalf("expected thr_2 to receive its own notes.txt, got %+v", fb.sentMessages)

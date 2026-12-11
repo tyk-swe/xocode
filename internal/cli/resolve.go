@@ -97,6 +97,13 @@ func resolveRuntimeRequestID(proj domain.ThreadProjection, raw string) (domain.R
 	return matchUniquePrefix("runtime request", raw, ids, nil)
 }
 
+func resolveOptionalWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.WorkflowRunID, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	return resolveWorkflowRunID(ctx, a, raw)
+}
+
 func resolveWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.WorkflowRunID, error) {
 	q := strings.TrimSpace(raw)
 	if q == "" {

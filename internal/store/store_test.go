@@ -418,6 +418,21 @@ func TestProjectAndWorkflowStores(t *testing.T) {
 	}
 }
 
+func TestWorkflowKeyPrefixesAreLiteral(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	ws := openTestStore(t).Workflows()
+	for _, key := range []string{"run_10%/state", "run_100/state", "runX10%/state", "Run_10%/state"} {
+		if err := ws.SetKV(ctx, key, "ready"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := ws.ListKV(ctx, "run_10%")
+	if err != nil || len(entries) != 1 || entries[0].Key != "run_10%/state" {
+		t.Fatalf("unexpected prefix matches: %v err=%v", entries, err)
+	}
+}
+
 func TestConcurrentFirstOpensAllSucceed(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")

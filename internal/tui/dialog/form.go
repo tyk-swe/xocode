@@ -16,30 +16,30 @@ type Field struct {
 	Label       string
 	Value       string
 	Placeholder string
+	Required    bool
 }
 
 type Form[I any] struct {
-	palette ui.Palette
-	title   string
-	action  string
-	note    string
-	width   int
-	labels  []string
-	inputs  []textinput.Model
-	focus   int
-	submit  func([]string) I
+	palette         ui.Palette
+	title           string
+	action          string
+	note            string
+	width           int
+	fields          []Field
+	validationError string
+	inputs          []textinput.Model
+	focus           int
+	submit          func([]string) I
 }
 
 func NewForm[I any](palette ui.Palette, title, action string, fields []Field, submit func([]string) I) (Form[I], tea.Cmd) {
-	labels := make([]string, len(fields))
 	inputs := make([]textinput.Model, len(fields))
 	for i, field := range fields {
-		labels[i] = field.Label
 		inputs[i] = ui.NewInput(palette, field.Placeholder)
 		inputs[i].SetValue(field.Value)
 		inputs[i].CursorEnd()
 	}
-	form := Form[I]{palette: palette, title: title, action: action, width: Medium, labels: labels, inputs: inputs, submit: submit}
+	form := Form[I]{palette: palette, title: title, action: action, width: Medium, fields: fields, inputs: inputs, submit: submit}
 	return form.focused(0)
 }
 
@@ -94,7 +94,15 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		case "esc", "ctrl+c":
 			return f, nil, Result[I]{Close: true}
 		case "enter":
-			return f, nil, Result[I]{Close: true, Chosen: true, Intent: f.submit(f.values())}
+			values := f.values()
+			for i, field := range f.fields {
+				if field.Required && values[i] == "" {
+					next, cmd := f.focused(i)
+					next.validationError = field.Label + " is required"
+					return next, cmd, Result[I]{}
+				}
+			}
+			return f, nil, Result[I]{Close: true, Chosen: true, Intent: f.submit(values)}
 		case "tab", "down":
 			next, cmd := f.focused(f.focus + 1)
 			return next, cmd, Result[I]{}
@@ -107,50 +115,65 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		if clickedOutsideOrClose(msg, area) {
 			return f, nil, Result[I]{Close: true}
 		}
-		if index := slices.Index(f.inputRows(len(f.noteLines(screen))), msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {
-			next, cmd := f.focused(index)
+		first, rows := f.inputRows(screen, len(f.noteLines(screen)))
+		if index := slices.Index(rows, msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {
+			next, cmd := f.focused(first + index)
 			return next, cmd, Result[I]{}
 		}
 		return f, nil, Result[I]{}
 	}
 	f.inputs = slices.Clone(f.inputs)
 	input, cmd := f.inputs[f.focus].Update(msg)
+	if input.Value() != f.inputs[f.focus].Value() {
+		f.validationError = ""
+	}
 	f.inputs[f.focus] = input
 	return f, cmd, Result[I]{}
 }
 
-func (f Form[I]) inputRows(noteCount int) []int {
-	rows := make([]int, len(f.inputs))
+func (f Form[I]) inputRows(screen Size, noteCount int) (int, []int) {
+	const fieldHeight, footerHeight = 3, 2
 	row := headerLines + noteCount
-	for i, label := range f.labels {
-		if label != "" {
+	count := min(len(f.fields), max(1, (screen.Height-row-footerHeight)/fieldHeight))
+	first := max(0, min(f.focus-count/2, len(f.fields)-count))
+	rows := make([]int, count)
+	for i, field := range f.fields[first : first+count] {
+		if field.Label != "" {
 			row++
 		}
 		rows[i] = row
 		row += 2
 	}
-	return rows
+	return first, rows
 }
 
 func (f Form[I]) Panel(screen Size) Panel {
 	note := f.noteLines(screen)
-	rows := f.inputRows(len(note))
+	first, rows := f.inputRows(screen, len(note))
 	area := place(screen, f.width, rows[len(rows)-1]+4)
 	indent := strings.Repeat(" ", inset)
 	muted := lipgloss.NewStyle().Foreground(f.palette.Muted)
 	lines := append(header(f.palette, f.title, area.Dx()), note...)
-	for i, input := range f.inputs {
-		if label := f.labels[i]; label != "" {
+	for offset, input := range f.inputs[first : first+len(rows)] {
+		i := first + offset
+		field := f.fields[i]
+		if label := field.Label; label != "" {
+			if field.Required {
+				label += " *"
+			}
 			style := muted
 			if i == f.focus {
 				style = lipgloss.NewStyle().Foreground(f.palette.Build).Bold(true)
 			}
-			lines = append(lines, indent+style.Render(label))
+			lines = append(lines, indent+style.Render(ui.Truncate(label, area.Dx()-2*inset)))
 		}
 		input.SetWidth(max(area.Dx()-2*inset-1, 1))
 		lines = append(lines, indent+input.View(), "")
 	}
 	hint := lipgloss.NewStyle().Foreground(f.palette.Text).Bold(true).Render(f.action) + " " + muted.Render("enter")
+	if f.validationError != "" {
+		hint = ui.Fg(f.palette.Error).Render(ui.Truncate(f.validationError, area.Dx()-2*inset))
+	}
 	lines = append(lines, indent+hint, "")
 	return Panel{Content: strings.Join(lines, "\n"), Area: area}
 }

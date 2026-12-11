@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,7 +174,7 @@ func (s *Scheduler) ListTasks(ctx context.Context, projectID domain.ProjectID, t
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		if !ok || projectID != "" && task.ProjectID != projectID {
 			return []domain.ScheduledTask{}, nil
 		}
 		return []domain.ScheduledTask{task}, nil
@@ -209,6 +209,9 @@ func (s *Scheduler) execute(ctx context.Context, id domain.ScheduledTaskID, admi
 	claimed, err := s.claim(ctx, id, admit)
 	if err != nil {
 		return domain.ScheduledTask{}, err
+	}
+	if claimed.LastRunStatus == domain.ScheduledTaskStatusFailed {
+		return claimed, errors.New(claimed.LastRunError)
 	}
 	threadID, runErr := s.dispatch(ctx, claimed)
 	settled, err := s.settle(context.WithoutCancel(ctx), claimed, threadID, runErr)
@@ -255,15 +258,17 @@ func startRun(task domain.ScheduledTask, now time.Time) domain.ScheduledTask {
 	started.LastRunError = ""
 	started.RunCount = task.RunCount + 1
 	started.UpdatedAt = now
-	switch {
-	case task.Schedule.Type == domain.ScheduleTypeOnce:
-		started.Enabled = false
-		started.NextRunAt = nil
-	case task.Enabled:
-		if next, err := ComputeNextRun(task.Schedule, now); err == nil {
-			started.NextRunAt = next
-		}
+	started.Enabled = task.Enabled && task.Schedule.Type != domain.ScheduleTypeOnce
+	started.NextRunAt = nil
+	if !started.Enabled {
+		return started
 	}
+	next, err := ComputeNextRun(task.Schedule, now)
+	if err != nil {
+		started.Enabled = false
+		return finishRun(started, nil, err, now)
+	}
+	started.NextRunAt = next
 	return started
 }
 
@@ -368,6 +373,9 @@ func ComputeNextRun(sched domain.ScheduledTaskSchedule, now time.Time) (*time.Ti
 		if sched.EveryMs < 1000 {
 			return nil, fmt.Errorf("interval everyMs must be at least 1000")
 		}
+		if sched.EveryMs > math.MaxInt64/int64(time.Millisecond) {
+			return nil, fmt.Errorf("interval everyMs is too large")
+		}
 		next := now.Add(time.Duration(sched.EveryMs) * time.Millisecond).UTC()
 		return &next, nil
 	case domain.ScheduleTypeOnce:
@@ -377,24 +385,22 @@ func ComputeNextRun(sched domain.ScheduledTaskSchedule, now time.Time) (*time.Ti
 		t := sched.RunAt.UTC()
 		return &t, nil
 	case domain.ScheduleTypeFixedTime:
-		parts := strings.Split(strings.TrimSpace(sched.TimeOfDay), ":")
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("fixed_time timeOfDay must be HH:MM")
+		at, err := time.Parse("15:04", strings.TrimSpace(sched.TimeOfDay))
+		if err != nil {
+			return nil, fmt.Errorf("fixed_time timeOfDay must be HH:MM: %w", err)
 		}
-		hour, err1 := strconv.Atoi(parts[0])
-		minute, err2 := strconv.Atoi(parts[1])
-		if err1 != nil || err2 != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
-			return nil, fmt.Errorf("invalid fixed_time timeOfDay %q", sched.TimeOfDay)
+		loc, err := time.LoadLocation(cmp.Or(sched.TimeZone, "Local"))
+		if err != nil {
+			return nil, fmt.Errorf("invalid fixed_time timeZone %q: %w", sched.TimeZone, err)
 		}
-		loc := time.Local
-		if sched.TimeZone != "" {
-			if loaded, err := time.LoadLocation(sched.TimeZone); err == nil {
-				loc = loaded
+		for _, day := range sched.Weekdays {
+			if day < int(time.Sunday) || day > int(time.Saturday) {
+				return nil, fmt.Errorf("invalid fixed_time weekday %d (expected 0 to 6)", day)
 			}
 		}
 		localNow := now.In(loc)
 		for dayOffset := range 8 {
-			candidate := time.Date(localNow.Year(), localNow.Month(), localNow.Day()+dayOffset, hour, minute, 0, 0, loc)
+			candidate := time.Date(localNow.Year(), localNow.Month(), localNow.Day()+dayOffset, at.Hour(), at.Minute(), 0, 0, loc)
 			if !candidate.After(localNow) {
 				continue
 			}

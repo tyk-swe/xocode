@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -59,7 +58,7 @@ func (s *WorkflowStore) UpsertRun(ctx context.Context, run domain.WorkflowRun) e
 func (s *WorkflowStore) GetRun(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, bool, error) {
 	return queryOne(
 		ctx, s.exec, fmt.Sprintf("workflow store get run (%s)", runID),
-		scanJSON(decodeWorkflowRun),
+		scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]),
 		"SELECT payload_json FROM workflow_runs WHERE run_id = ?",
 		string(runID),
 	)
@@ -75,27 +74,7 @@ func (s *WorkflowStore) ListRuns(ctx context.Context, filter WorkflowRunFilter) 
 		where, args = append(where, "status = ?"), append(args, string(filter.Status))
 	}
 	query, args := buildSelect("SELECT payload_json FROM workflow_runs", where, "started_at DESC, run_id ASC", filter.Limit, args)
-	return queryRows(ctx, s.exec, "workflow store list runs", scanJSON(decodeWorkflowRun), query, args...)
-}
-
-func decodeWorkflowRun(raw []byte) (domain.WorkflowRun, error) {
-	var run domain.WorkflowRun
-	payload := struct {
-		*domain.WorkflowRun
-		Inputs json.RawMessage `json:"inputs"`
-	}{WorkflowRun: &run}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return domain.WorkflowRun{}, err
-	}
-	if len(payload.Inputs) == 0 {
-		return run, nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload.Inputs))
-	decoder.UseNumber()
-	if err := decoder.Decode(&run.Inputs); err != nil {
-		return domain.WorkflowRun{}, err
-	}
-	return run, nil
+	return queryRows(ctx, s.exec, "workflow store list runs", scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]), query, args...)
 }
 
 func (s *WorkflowStore) UpsertStep(ctx context.Context, step domain.WorkflowStep) error {
@@ -130,7 +109,7 @@ func (s *WorkflowStore) UpsertStep(ctx context.Context, step domain.WorkflowStep
 
 func (s *WorkflowStore) ListSteps(ctx context.Context, runID domain.WorkflowRunID) ([]domain.WorkflowStep, error) {
 	return queryRows(
-		ctx, s.exec, "workflow store list steps", scanJSON[domain.WorkflowStep](nil),
+		ctx, s.exec, "workflow store list steps", scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowStep]),
 		"SELECT payload_json FROM workflow_steps WHERE workflow_run_id = ? ORDER BY ordinal ASC, step_id ASC",
 		string(runID),
 	)
@@ -242,16 +221,16 @@ func (s *WorkflowStore) ListKV(ctx context.Context, prefix string) ([]WorkflowKV
 	if prefix == "" {
 		query = "SELECT key, value_json FROM workflow_kv ORDER BY key ASC"
 	} else {
-		query = "SELECT key, value_json FROM workflow_kv WHERE key LIKE ? ORDER BY key ASC"
-		args = []any{prefix + "%"}
+		query = "SELECT key, value_json FROM workflow_kv WHERE instr(key, ?) = 1 ORDER BY key ASC"
+		args = []any{prefix}
 	}
 	return queryRows(ctx, s.exec, "workflow store list kv", func(r rowScanner) (WorkflowKVEntry, error) {
 		var key, raw string
 		if err := r.Scan(&key, &raw); err != nil {
 			return WorkflowKVEntry{}, err
 		}
-		var val any
-		if err := json.Unmarshal([]byte(raw), &val); err != nil {
+		val, err := domain.DecodeJSONWithNumbers[any]([]byte(raw))
+		if err != nil {
 			return WorkflowKVEntry{}, err
 		}
 		return WorkflowKVEntry{Key: key, Value: val}, nil

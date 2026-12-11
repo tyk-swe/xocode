@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -212,7 +211,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID, path, or title")
-	cmd.Flags().StringVar(&statusFlag, "status", "", "Filter by run status (running, paused, waiting, completed, failed, cancelled)")
+	cmd.Flags().StringVar(&statusFlag, "status", "", "Filter by run status ("+strings.Join(validWorkflowStatuses, ", ")+")")
 	return cmd
 }
 
@@ -282,15 +281,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		Short: "List pending human approval/decision ask gates",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				var runID domain.WorkflowRunID
-				if trimmed := strings.TrimSpace(runFlag); trimmed != "" {
-					var err error
-					runID, err = resolveWorkflowRunID(ctx, a, trimmed)
-					if err != nil {
-						return err
-					}
-				}
+			return withResolved(cmd, st.withReader, runFlag, resolveOptionalWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				asks, err := a.Workflows().ListOpenAsks(ctx, runID)
 				if err != nil {
 					return err
@@ -420,13 +411,17 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 		Short: "Wake a waiting workflow step with a JSON value and resume its run",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var value any
-			if err := json.Unmarshal([]byte(valueFlag), &value); err != nil {
+			value, err := domain.DecodeJSONWithNumbers[any]([]byte(valueFlag))
+			if err != nil {
 				return fmt.Errorf("parse --value as JSON: %w", err)
 			}
 			return withResolved(cmd, st.withWriter, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
+				runID, err := resolveOptionalWorkflowRunID(ctx, a, runFlag)
+				if err != nil {
+					return err
+				}
 				wait, err := a.Workflows().FindOpenWait(ctx, projectID, workflow.SignalAddress{
-					RunID:    domain.WorkflowRunID(runFlag),
+					RunID:    runID,
 					Wait:     waitFlag,
 					Workflow: workflowFlag,
 					Channel:  channelFlag,
@@ -518,17 +513,18 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-var validWorkflowStatuses = []domain.WorkflowRunStatus{
-	domain.WorkflowRunRunning, domain.WorkflowRunWaiting, domain.WorkflowRunPaused,
-	domain.WorkflowRunCompleted, domain.WorkflowRunFailed, domain.WorkflowRunCancelled,
+var validWorkflowStatuses = []string{
+	string(domain.WorkflowRunPending), string(domain.WorkflowRunRunning), string(domain.WorkflowRunWaiting),
+	string(domain.WorkflowRunPaused), string(domain.WorkflowRunCompleted), string(domain.WorkflowRunFailed),
+	string(domain.WorkflowRunStopped), string(domain.WorkflowRunCancelled),
 }
 
 func validateWorkflowRunStatus(raw string) (domain.WorkflowRunStatus, error) {
-	status := domain.WorkflowRunStatus(strings.ToLower(strings.TrimSpace(raw)))
+	status := strings.ToLower(strings.TrimSpace(raw))
 	if status == "" || slices.Contains(validWorkflowStatuses, status) {
-		return status, nil
+		return domain.WorkflowRunStatus(status), nil
 	}
-	return "", fmt.Errorf("invalid --status %q (expected running, waiting, paused, completed, failed, or cancelled)", raw)
+	return "", fmt.Errorf("invalid --status %q (expected one of %s)", raw, strings.Join(validWorkflowStatuses, ", "))
 }
 
 func printPendingWorkflowAsks(out io.Writer, invocation string, runID domain.WorkflowRunID, asks []domain.WorkflowAsk) {
