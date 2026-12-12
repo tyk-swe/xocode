@@ -16,9 +16,6 @@ import (
 )
 
 func (a *App) RegisterProject(ctx context.Context, path, title string) (domain.Project, bool, error) {
-	if a.IsReader() {
-		return domain.Project{}, false, ErrHomeInUse
-	}
 	project, created, err := a.EnsureProject(ctx, path)
 	trimmed := strings.TrimSpace(title)
 	if err != nil || trimmed == "" || trimmed == project.Title {
@@ -54,6 +51,7 @@ func (a *App) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadP
 }
 
 func (a *App) SubscribeAll() *orchestrator.Subscription { return a.engine.SubscribeAll() }
+
 func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
 	return a.registry.Probe(ctx, id)
 }
@@ -73,9 +71,6 @@ type CreateThreadInput struct {
 }
 
 func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.ThreadProjection, error) {
-	if a.IsReader() {
-		return domain.ThreadProjection{}, ErrHomeInUse
-	}
 	project, ok, err := a.engine.Projects.GetProject(ctx, in.ProjectID)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -148,9 +143,6 @@ func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit 
 }
 
 func (a *App) SwitchProvider(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (orchestrator.SwitchProviderResult, domain.ModelSelection, error) {
-	if a.IsReader() {
-		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, ErrHomeInUse
-	}
 	selection, err := a.threadSelection(ctx, id, explicit)
 	if err != nil {
 		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
@@ -168,9 +160,6 @@ type ForkInput struct {
 }
 
 func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.ForkThreadResult, error) {
-	if a.IsReader() {
-		return orchestrator.ForkThreadResult{}, ErrHomeInUse
-	}
 	point := input.SourcePoint
 	point.Type = cmp.Or(point.Type, "latest_stable")
 	cmd := domain.ThreadForkCommand{
@@ -192,9 +181,6 @@ func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.For
 }
 
 func (a *App) MergeBackThread(ctx context.Context, id domain.ThreadID, runID *domain.RunID) (orchestrator.MergeBackResult, error) {
-	if a.IsReader() {
-		return orchestrator.MergeBackResult{}, ErrHomeInUse
-	}
 	return a.engine.Transfers.MergeBackThread(ctx, domain.ThreadMergeBackCommand{
 		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadMergeBack),
 		SourceRunID: runID,
@@ -210,9 +196,6 @@ func (a *App) DiffThread(ctx context.Context, id domain.ThreadID, opts ...checkp
 }
 
 func (a *App) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restore, force bool) (domain.CommandReceipt, error) {
-	if a.IsReader() {
-		return domain.CommandReceipt{}, ErrHomeInUse
-	}
 	return a.engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdCheckpointRollback), ScopeID: scope, CheckpointID: cp, RestoreFiles: restore}, orchestrator.WithForceRollback(force))
 }
 
@@ -256,9 +239,6 @@ func (a *App) Apply(ctx context.Context, cmd domain.Command) (domain.ThreadProje
 }
 
 func (a *App) DeleteThread(ctx context.Context, id domain.ThreadID, force bool) (domain.CommandReceipt, error) {
-	if a.IsReader() {
-		return domain.CommandReceipt{}, ErrHomeInUse
-	}
 	if force {
 		if _, err := a.Submit(ctx, domain.ThreadStopCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadStop), StopDelegatedTasks: true, Reason: "deleted with --force"}); err != nil {
 			return domain.CommandReceipt{}, err

@@ -78,9 +78,6 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if fix && a.IsReader() {
-		return DoctorReport{}, fmt.Errorf("%w: doctor --fix requires exclusive access to the home directory", ErrHomeInUse)
-	}
 
 	cfg := a.Config()
 	dbPath := a.store.Path()
@@ -177,7 +174,9 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		}
 	}
 
-	if ids, err := a.attachments.ListIDs(); err == nil {
+	if ids, err := a.attachments.ListIDs(); err != nil && fix {
+		return report, err
+	} else if err == nil {
 		for _, id := range ids {
 			referenced, refErr := a.store.Projections().ReferencedByLiveThread(ctx, id)
 			if refErr == nil && !referenced {

@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 )
 
 func newDoctorCmd(st *rootState) *cobra.Command {
@@ -20,14 +20,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 		Short: "Inspect Git availability, configured providers, SQLite DB integrity, state counts, and orphan hidden Git checkpoint refs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			open := st.openReader
-			if fixFlag {
-				open = func(ctx context.Context) (*app.App, error) { return st.openApp(ctx) }
-			}
-			return st.withApp(cmd, open, func(ctx context.Context, a *app.App) error {
-				if err := a.Drain(ctx); err != nil {
-					return err
-				}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				report, err := a.Doctor(ctx, fixFlag)
 				if err != nil {
 					return err

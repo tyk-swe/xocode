@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -63,9 +63,15 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 		Short: "List configured provider instances, drivers, and capabilities",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				cfg := a.Config()
-				probes := a.ProbeProviders(ctx)
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				cfg, err := a.Config(ctx)
+				if err != nil {
+					return err
+				}
+				probes, err := a.ProbeProviders(ctx)
+				if err != nil {
+					return err
+				}
 				entries := make([]providerListEntry, 0, len(probes))
 				for _, probe := range probes {
 					pcfg := cfg.Providers[probe.InstanceID]
@@ -97,8 +103,12 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 		Short: "Run passive health probes to check installed provider CLIs without starting sessions",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				return writeList(st, cmd, a.ProbeProviders(ctx), "No providers registered.",
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				probes, err := a.ProbeProviders(ctx)
+				if err != nil {
+					return err
+				}
+				return writeList(st, cmd, probes, "No providers registered.",
 					"ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL",
 					func(w io.Writer, r provider.ProbeResult) {
 						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -110,7 +120,7 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 	}
 }
 
-func collectProviderModels(ctx context.Context, a *app.App, args []string, live bool) ([]providerModelsEntry, error) {
+func collectProviderModels(ctx context.Context, a *client.Client, args []string, live bool) ([]providerModelsEntry, error) {
 	if len(args) == 1 {
 		id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 		if id == "" {
@@ -132,14 +142,20 @@ func collectProviderModels(ctx context.Context, a *app.App, args []string, live 
 		return []providerModelsEntry{buildProviderModelsEntry(res, source)}, nil
 	}
 	if live {
-		discovered := a.DiscoverAllProviderModels(ctx)
+		discovered, err := a.DiscoverAllProviderModels(ctx)
+		if err != nil {
+			return nil, err
+		}
 		entries := make([]providerModelsEntry, 0, len(discovered))
 		for _, item := range discovered {
 			entries = append(entries, buildProviderModelsEntry(item.Probe, item.Source))
 		}
 		return entries, nil
 	}
-	probes := a.ProbeProviders(ctx)
+	probes, err := a.ProbeProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
 	entries := make([]providerModelsEntry, 0, len(probes))
 	for _, res := range probes {
 		entries = append(entries, buildProviderModelsEntry(res, "fallback"))
@@ -155,7 +171,7 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 		Short: "List discovered or fallback models, context windows, efforts, and speed tiers",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				entries, err := collectProviderModels(ctx, a, args, liveFlag)
 				if err != nil {
 					return err
@@ -368,7 +384,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 			}
 			cfg.Providers[id] = entry
 
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 
@@ -418,7 +434,7 @@ func newProviderRemoveCmd(st *rootState) *cobra.Command {
 			}
 			delete(cfg.Providers, id)
 			reconcileDefaultProvider(&cfg)
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)
@@ -461,7 +477,7 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			p.Enabled = &enabled
 			cfg.Providers[id] = p
 			reconcileDefaultProvider(&cfg)
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)

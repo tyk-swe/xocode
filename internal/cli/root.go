@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
-	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -26,7 +25,7 @@ import (
 type Option func(*cliConfig)
 
 type TUIRequest struct {
-	App            *app.App
+	Backend        *client.UI
 	InitialProject domain.ProjectID
 	Version        string
 }
@@ -36,7 +35,7 @@ type TUIRunner func(ctx context.Context, req TUIRequest) error
 type InteractiveCheck func(stdin io.Reader, stdout io.Writer) bool
 
 type cliConfig struct {
-	appOpts          []app.Option
+	connect          Connector
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
@@ -45,10 +44,10 @@ type cliConfig struct {
 	acpRegistry      acpregistry.Client
 }
 
-func WithAppOptions(opts ...app.Option) Option {
-	return func(c *cliConfig) {
-		c.appOpts = append(c.appOpts, opts...)
-	}
+type Connector func(context.Context, string) (*client.Client, func(), error)
+
+func WithConnector(connect Connector) Option {
+	return func(c *cliConfig) { c.connect = connect }
 }
 
 func WithStdin(stdin io.Reader) Option {
@@ -108,60 +107,6 @@ func (s *rootState) effectiveHomeDir() (string, error) {
 	return config.ResolveHomeDir()
 }
 
-func (s *rootState) openApp(ctx context.Context, extra ...app.Option) (*app.App, error) {
-	var opts []app.Option
-	if strings.TrimSpace(s.homeDir) != "" {
-		opts = append(opts, app.WithHomeDir(s.homeDir))
-	}
-	opts = append(opts, s.cfg.appOpts...)
-	return app.Open(ctx, append(opts, extra...)...)
-}
-
-func (s *rootState) openReader(ctx context.Context) (*app.App, error) {
-	return s.openApp(ctx, app.WithSharedRead())
-}
-
-func (s *rootState) openController(ctx context.Context) (*app.App, error) {
-	a, err := s.openApp(ctx)
-	if errors.Is(err, app.ErrHomeInUse) {
-		return s.openReader(ctx)
-	}
-	return a, err
-}
-
-func (s *rootState) openSender(ctx context.Context, relayable bool) (*app.App, error) {
-	if relayable {
-		return s.openController(ctx)
-	}
-	a, err := s.openApp(ctx)
-	if errors.Is(err, app.ErrHomeInUse) {
-		return nil, fmt.Errorf("%w; use --queue or --steer to send to the running process", err)
-	}
-	return a, err
-}
-
-func (s *rootState) withApp(cmd *cobra.Command, open func(context.Context) (*app.App, error), fn func(context.Context, *app.App) error) error {
-	ctx := cmd.Context()
-	a, err := open(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close(context.Background()) }()
-	return fn(ctx, a)
-}
-
-func (s *rootState) withReader(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
-	return s.withApp(cmd, s.openReader, fn)
-}
-
-func (s *rootState) withWriter(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
-	return s.withApp(cmd, func(ctx context.Context) (*app.App, error) { return s.openApp(ctx) }, fn)
-}
-
-func (s *rootState) withController(cmd *cobra.Command, fn func(context.Context, *app.App) error) error {
-	return s.withApp(cmd, s.openController, fn)
-}
-
 func (s *rootState) writeJSON(cmd *cobra.Command, v any) error {
 	enc := json.NewEncoder(cmd.OutOrStdout())
 	enc.SetIndent("", "  ")
@@ -219,7 +164,7 @@ func writeList[T any](
 	return tw.Flush()
 }
 
-func loadProjection(ctx context.Context, a *app.App, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+func loadProjection(ctx context.Context, a *client.Client, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	proj, found, err := a.GetThread(ctx, threadID)
 	if err == nil && !found {
 		err = fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, threadID)
@@ -227,7 +172,7 @@ func loadProjection(ctx context.Context, a *app.App, threadID domain.ThreadID) (
 	return proj, err
 }
 
-func resolveOptionalProjectID(ctx context.Context, a *app.App, projectFlag string) (domain.ProjectID, error) {
+func resolveOptionalProjectID(ctx context.Context, a *client.Client, projectFlag string) (domain.ProjectID, error) {
 	if strings.TrimSpace(projectFlag) == "" {
 		return "", nil
 	}
@@ -281,6 +226,7 @@ func unknownCommandError(cmd *cobra.Command, arg string) error {
 
 func NewRootCommand(opts ...Option) *cobra.Command {
 	cfg := cliConfig{
+		connect:     connectServer,
 		stdin:       os.Stdin,
 		stdout:      os.Stdout,
 		stderr:      os.Stderr,
@@ -297,7 +243,9 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "xocode [path]",
 		Short: "Single-binary Go CLI & TUI coding-agent orchestrator",
-		Long: `xocode is an embedded Orchestrator V2 coding-agent CLI and TUI supporting
+		Long: `xocode automatically starts a local server shared by CLI and TUI clients.
+Closing a terminal leaves accepted work running. Use xocode server status
+to check the server and xocode server stop to shut it down. Supports
 Claude Code, Codex, and custom ACP agents with hidden-ref Git checkpoints,
 worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -318,8 +266,12 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 			if !st.isInteractiveTTY() {
 				return fmt.Errorf("interactive TUI requires a terminal (run `xocode --help` for CLI commands or `xocode thread start` to run non-interactively)")
 			}
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				req := TUIRequest{App: a, Version: currentBuildInfo().Version}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				backend, err := a.TUIBackend(ctx)
+				if err != nil {
+					return err
+				}
+				req := TUIRequest{Backend: backend, Version: currentBuildInfo().Version}
 				targetPath := ""
 				if len(args) == 1 {
 					targetPath = args[0]
@@ -346,6 +298,8 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
 
 	root.AddCommand(
+		newServeCmd(st),
+		newServerCmd(st),
 		newProjectCmd(st),
 		newThreadCmd(st),
 		newCheckpointCmd(st),
@@ -369,7 +323,7 @@ func Execute(ctx context.Context, opts ...Option) error {
 	return cmd.ExecuteContext(ctx)
 }
 
-func resolveProjectForFlag(ctx context.Context, a *app.App, projectFlag string, ensureIfMissing bool) (domain.Project, error) {
+func resolveProjectForFlag(ctx context.Context, a *client.Client, projectFlag string, ensureIfMissing bool) (domain.Project, error) {
 	if strings.TrimSpace(projectFlag) != "" {
 		p, resolveErr := a.ResolveProject(ctx, projectFlag)
 		if resolveErr == nil {

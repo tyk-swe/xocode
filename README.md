@@ -1,17 +1,17 @@
 # xocode
 
-**xocode** is a single-binary Go CLI and Bubble Tea TUI implementation of **T3 Code's Orchestrator V2**, bringing durable multi-thread coding-agent orchestration, hidden-ref Git checkpoints, Git worktrees, approvals, steering, forking, subagents, and durable YAML workflows directly to your terminal without Electron, Node, or a background daemon.
+**xocode** is a single-binary Go CLI and Bubble Tea TUI implementation of **T3 Code's Orchestrator V2**, bringing durable multi-thread coding-agent orchestration, hidden-ref Git checkpoints, Git worktrees, approvals, steering, forking, subagents, and durable YAML workflows directly to your terminal with one local server shared by all your terminals. The CLI, TUI and server ship in the same binary.
 
 ## Features & Architecture Highlights
 
-- **Single-Process Embedded Orchestrator V2 Engine**
+- **Local Orchestrator V2 Server**
   - **Zero I/O in Command Decisions**: Per-thread locks, idempotent command receipts, and pure state transitions produce `(events, projections, outboxEffects)`.
   - **Atomic SQLite WAL Commits**: Domain events, materialized projections, command receipts, and outbox effects commit in a single SQLite transaction (`modernc.org/sqlite`, zero CGO).
   - **Per-Thread Ordered Effect Lanes**: Background `EffectWorker` processes provider turns, runtime request responses, checkpoint captures, and rollbacks strictly in FIFO order per thread.
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
   - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
   - **Steering by Restart**: A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
-  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it. A background sweep also settles inactive finished threads, or threads whose linked pull request has merged or closed. Pinned threads, threads opted out with `thread auto-settle <thread-id> never`, and threads with queued work, pending requests, or awaited background work stay open. A snoozed thread is not settled for inactivity until its snooze ends. The sweep runs every minute while a writing xocode process is open and uses the last known state of linked pull requests. `[settlement]` in `config.toml` sets `after_days` (default 7), `settle_on_pull_request_terminal` (default true) and `keep_threads_with_pull_requests` (default false). Project scripts marked `settle` run in a thread's own worktree whenever it settles, automatically or not, and never in the shared project folder. Their output and exit status appear in the thread transcript, and a script interrupted by shutdown runs again on the next start. An agent can only settle a thread whose project has settle scripts from Full access outside Plan mode.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it. A background sweep also settles inactive finished threads, or threads whose linked pull request has merged or closed. Pinned threads, threads opted out with `thread auto-settle <thread-id> never`, and threads with queued work, pending requests, or awaited background work stay open. A snoozed thread is not settled for inactivity until its snooze ends. The sweep runs every minute while the server is running and uses the last known state of linked pull requests. `[settlement]` in `config.toml` sets `after_days` (default 7), `settle_on_pull_request_terminal` (default true) and `keep_threads_with_pull_requests` (default false). Project scripts marked `settle` run in a thread's own worktree whenever it settles, automatically or not, and never in the shared project folder. Their output and exit status appear in the thread transcript, and a script interrupted by shutdown runs again on the next start. An agent can only settle a thread whose project has settle scripts from Full access outside Plan mode.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -69,7 +69,7 @@
   - A finished task wakes its parent with a turn queued behind any turn that is running. If the parent reads the result with `task_status` before that turn starts, a task started with `completionWake: "settled_only"`, the default, no longer wakes it, while one started with `completionWake: "always"` still does. The parent can change this later with `task_wake_policy`, and `task_cancel` on a finished task drops a wake that has not started. A result the parent read or dropped this way is not delivered again after a restart or rollback.
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
   - Subagents that Claude Code and Codex start themselves appear in the transcript, the subagents dialog and `thread show` with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
-  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when xocode exits. Outside Linux, force-quitting xocode can leave them running until they finish.
+  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when the server exits. Outside Linux, force-quitting xocode can leave them running until they finish.
   - Resumable YAML workflows (`.yaml` or `.yml` files in `.xocode/workflows/` and `~/.xocode/workflows/`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build
@@ -114,27 +114,31 @@ Global flags available on every command:
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
 - `--json`: Emit machine-readable JSON output.
 
-Only one process at a time can run work against a home. The `list`, `show`, `diff`, `defs`, `asks`, `provider status` and `provider models` commands, and `doctor` without `--fix`, keep working alongside it.
+### Local server
 
-These commands also work from a second terminal, which hands them to the running process and reports its answer:
+Opening the TUI or using a command that needs the runtime starts a background server for your xocode home. Multiple terminals can use the same home at once. Each home needs its own database. The server owns provider sessions, approvals, checkpoints, workflows, schedules and PR watches. Closing the last terminal leaves it running.
 
-- `thread approve` and `thread answer`
-- `thread stop`
-- `thread mode`
-- `thread move`
-- `thread send` with `--steer` or `--queue`, including the model flags
-- `thread queue resume`, `start`, `move` and `cancel` (`thread queue list` only reads)
-- `workflow cancel`
+```sh
+xocode thread start "Review the current branch" --wait=false
+xocode thread list
+xocode thread show <thread-id>
+xocode thread stop <thread-id>
+```
 
-The TUI, every other command that changes state, and `doctor --fix` fail while another process is using the home. To run a second instance, pass a different `--home`.
+`thread start` and `thread send` wait for the reply by default. They report pending approvals and questions on stderr, including how to answer from another terminal. A failed, interrupted or held run returns an error. Use `--wait=false` to return as soon as the server accepts the message. In a waiting CLI command, Ctrl+C detaches. Use `thread stop` or `workflow cancel` to stop work. The TUI keeps its own interrupt shortcut. Use `/quit` to leave the TUI while work continues.
 
-There is no background daemon, so a command that changes state stays open until the work it started has finished. `thread start` with a prompt and `thread send` wait for their run and print the reply. `--wait=false` returns without waiting, which only works where another process does the work: `thread start` accepts it without a prompt, and `thread send` accepts it while another xocode process is running. Both exit with an error when the run fails, is interrupted or ends up held in the queue, and a held run comes with the command that resumes it. A command also exits with an error if nothing can finish the remaining work, and starting a provider session times out after two minutes.
+```sh
+xocode server status
+xocode server start
+xocode server logs
+xocode server stop
+xocode server restart
+xocode serve
+```
 
-A command that is waiting on a run prints each pending approval or question to stderr, along with the exact command that answers it.
+`server status` and `server logs` do not start a server. `serve` runs it in the foreground. Automatic startup uses the launching shell's environment, including its PATH. After changing provider configuration or environment variables, let active work finish and run `xocode server restart` from the desired shell. Stop and restart affect every client of that home. Startup reconciles interrupted work without automatically resending prompts. There is no login or boot service installation.
 
-Press `Ctrl+C` once to stop the threads a command is waiting on, and again to kill the command. In a second terminal it only stops waiting, because the running process owns the work.
-
-The handoff goes through the SQLite database in the home and has no authentication of its own. Anyone who can write to the home can answer approvals and send prompts, so keep it private to your user.
+Clients use authenticated HTTP on loopback. Keep the home directory private. Its `run/server.json` contains the current server's access token. Anyone with that token can control the server. Agent MCP sessions use a separate listener and separate credentials. The first start upgrades the database and retires the old terminal relay. Close older xocode processes before upgrading and use matching client and server versions.
 
 ### Interactive TUI
 
@@ -160,12 +164,12 @@ xocode thread start [prompt|-] [--project <id|path>] [--provider <id>] [--model 
                                [--mode <runtime-mode>] [--interaction <default|plan>]
                                [--worktree] [--branch <name>] [--base <ref>]
                                [--title <title>] [--attach <path>]... [-f <file>]
-                               [--output-only] [-q]
+                               [--wait=false | --output-only] [-q]
 xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>]
                                            [--fast] [--steer | --queue]
                                            [--attach <path>]... [-f <file>]
-                                           [--output-only] [-q]
+                                           [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all]
 xocode thread show <thread-id>
 xocode thread rename <thread-id> <title>
@@ -223,7 +227,7 @@ xocode workflow cancel <run-id> [--reason <text>]
 
 `workflow run` treats its argument as a file path only when it ends in `.yaml` or `.yml`. Anything else is looked up by name among the discovered workflows, so a file in the current directory can never stand in for a named workflow.
 
-If the process running a workflow dies, the next xocode process to start while the home is unused marks the run as paused, and `workflow resume` continues from the interrupted step. A resumed agent step reuses the answer when the step's own prompt, or a follow-up to it, already finished in its thread, and otherwise sends the prompt again in a new thread. A follow-up is the report of a task that the step's prompt or one of its follow-ups delegated, or a continuation after background work that finishes before any prompt you send to that thread yourself. Your own prompts and the tasks they delegate never count as the step's answer. The commands a shell step started are stopped when the process running it dies, except on Windows, and an interrupted shell step runs again.
+If the server dies, the next server startup marks the interrupted workflow as paused, and `workflow resume` continues from the interrupted step. A resumed agent step reuses the answer when the step's own prompt, or a follow-up to it, already finished in its thread, and otherwise sends the prompt again in a new thread. A follow-up is the report of a task that the step's prompt or one of its follow-ups delegated, or a continuation after background work that finishes before any prompt you send to that thread yourself. Your own prompts and the tasks they delegate never count as the step's answer. The commands a shell step started are stopped when the process running it dies, except on Windows, and an interrupted shell step runs again.
 
 ### Providers, Configuration & Diagnostics
 
@@ -340,7 +344,7 @@ Use `--worktree=false` or turn off the worktree in the draft to stay in the proj
 
 Without a title, the thread starts with the first line of the prompt, up to 60 characters. With only attachments it uses the first filename. An empty thread starts as `New Thread`. A provider that supports title generation can replace this initial title after the first completed turn.
 
-While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-ups. With `"steer"`, xocode steers when the provider supports live steering and queues otherwise. Use `/queue` or `/steer` in the TUI, or `thread send --queue` or `thread send --steer` in the CLI, to choose how to deliver one message. Sending from a second process still requires an explicit flag.
+While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-ups. With `"steer"`, xocode steers when the provider supports live steering and queues otherwise. Use `/queue` or `/steer` in the TUI, or `thread send --queue` or `thread send --steer` in the CLI, to choose how to deliver one message.
 
 ## Configuration & Custom ACP Agents
 
@@ -509,7 +513,10 @@ Ask an agent for the workflow's hooks, which it reads with the `hooks` action of
 
 ```text
 cmd/xocode/main.go          Thin binary entrypoint with SIGINT/SIGTERM handling
-internal/app/               Embedded runtime wiring, OrchestratorAgentRunner, TUIBackend, Doctor
+internal/server/            Local HTTP server and runtime lifecycle
+internal/rpc/               Versioned request, response and event types
+internal/client/            Server discovery, startup and subscriptions
+internal/app/               Server runtime wiring, OrchestratorAgentRunner, TUIBackend, Doctor
 internal/cli/               Cobra command tree and human/JSON formatters
 internal/tui/               Bubble Tea terminal UI: transcript, composer, dialogs, prompts, diff viewer
 internal/orchestrator/      Pure V2 command policy, EventSink, per-thread EffectWorker, Crash Recovery

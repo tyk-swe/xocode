@@ -63,25 +63,6 @@ func effectFailed(effect domain.OutboxEffect) bool {
 	return effect.Status == domain.OutboxStatusFailed
 }
 
-func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
-	work, err := e.pendingWork(ctx, nil)
-	if err != nil {
-		return err
-	}
-	parentsFirst := slices.SortedStableFunc(slices.Values(work.busy), func(a, b domain.ThreadShell) int {
-		return cmp.Compare(delegationRank(a), delegationRank(b))
-	})
-	failures := make([]error, len(parentsFirst))
-	for i, shell := range parentsFirst {
-		_, failures[i] = e.Runs.stopThread(ctx, domain.ThreadStopCommand{
-			BaseCommand:        domain.NewBaseCommand(shell.ID, domain.CmdThreadStop),
-			Reason:             reason,
-			StopDelegatedTasks: true,
-		})
-	}
-	return errors.Join(failures...)
-}
-
 func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID) error {
 	sub := e.SubscribeAll()
 	defer sub.Close()
@@ -179,13 +160,6 @@ func workScopes(ctx context.Context, tx *store.Tx, root *domain.ThreadID) ([]*do
 		}
 	}
 	return scopes, nil
-}
-
-func delegationRank(shell domain.ThreadShell) int {
-	if shell.Lineage.IsDelegatedTask() {
-		return 1
-	}
-	return 0
 }
 
 func (e *Engine) canAdvance(work pendingWork) bool {

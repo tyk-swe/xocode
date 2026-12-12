@@ -151,6 +151,7 @@ type Runner struct {
 	startMu sync.Mutex
 
 	mu     sync.Mutex
+	closed bool
 	active map[domain.WorkflowRunID]*activeRun
 
 	subMu  sync.Mutex
@@ -459,6 +460,9 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) 
 func (r *Runner) registerActive(ctx context.Context, runID domain.WorkflowRunID, def Definition) (context.Context, *activeRun, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return nil, nil, context.Canceled
+	}
 	if _, already := r.active[runID]; already {
 		return nil, nil, fmt.Errorf("%w: %s", ErrRunAlreadyActive, runID)
 	}
@@ -782,4 +786,23 @@ func findByDedupeKeyTx(
 		}
 	}
 	return domain.WorkflowRun{}, false, nil
+}
+
+func (r *Runner) Shutdown(ctx context.Context) error {
+	r.mu.Lock()
+	r.closed = true
+	pending := make([]<-chan struct{}, 0, len(r.active))
+	for _, act := range r.active {
+		act.cancel()
+		pending = append(pending, act.done)
+	}
+	r.mu.Unlock()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }

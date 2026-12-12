@@ -271,12 +271,6 @@ func (p ThreadProjection) QueuedPrompts() []Run {
 	return queued
 }
 
-func (p ThreadProjection) reportsTaskResult(run Run) bool {
-	return run.IsContinuation() || slices.ContainsFunc(p.Messages, func(message ConversationMessage) bool {
-		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
-	})
-}
-
 func (p ThreadProjection) FollowUpRuns(attempt Run) []Run {
 	later := slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool { return run.Ordinal <= attempt.Ordinal })
 	slices.SortFunc(later, func(a, b Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
@@ -320,15 +314,19 @@ func (p ThreadProjection) taskSpawnerOfReport(run Run) (RunID, bool) {
 }
 
 func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
-	return slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
-		return run.Ordinal <= sent.Ordinal || !run.Started() || !IsRunTerminal(run.Status) || !p.reportsTaskResult(run)
-	})
+	return slices.DeleteFunc(p.FollowUpRuns(sent), func(run Run) bool { return !run.Started() || !IsRunTerminal(run.Status) })
 }
 
-func (p ThreadProjection) AwaitsDelegatedWork() bool {
-	return slices.ContainsFunc(p.Subagents, Subagent.IsRunning) || slices.ContainsFunc(p.Runs, func(run Run) bool {
-		pending := IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld
-		return pending && p.reportsTaskResult(run)
+func (p ThreadProjection) AwaitsDelegatedWork(sent Run) bool {
+	followUps := p.FollowUpRuns(sent)
+	if slices.ContainsFunc(followUps, func(run Run) bool { return IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld }) {
+		return true
+	}
+	return slices.ContainsFunc(p.Subagents, func(sub Subagent) bool {
+		if !sub.IsRunning() || sub.RunID == nil {
+			return false
+		}
+		return *sub.RunID == sent.ID || slices.ContainsFunc(followUps, func(run Run) bool { return run.ID == *sub.RunID })
 	})
 }
 

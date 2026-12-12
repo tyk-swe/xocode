@@ -133,9 +133,10 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 
 ## Architecture rules
 
-xocode is a single-binary Go CLI and Bubble Tea TUI implementing Orchestrator V2 without a background daemon. Preserve these package boundaries and architectural invariants:
+xocode ships a local background server, Go CLI and Bubble Tea TUI in one binary. Only the server opens the database and owns Orchestrator V2. Closing a client must leave accepted work running. Preserve these package boundaries and architectural invariants:
 
 - `cmd/xocode`: thin entrypoint that handles signals and hands `cli` the function that starts `tui`. Never place business logic here
+- `internal/server`, `internal/rpc` and `internal/client` own server lifetime, typed local RPC contracts and client connections respectively. Keep agent MCP access separate from the user API
 - `internal/domain`: core IDs, entities, commands, events, projections, workflow types, and provider capabilities. Does zero I/O and imports only the Go standard library and `github.com/google/uuid`
 - `internal/orchestrator`: pure command decision policy (the `Decide*` methods of `CommandPolicy`), `EventSink`, per-thread ordered `EffectWorker`, and startup crash recovery. Command decisions must perform zero I/O, run under per-thread locks, honor idempotent command receipts, and emit `(events, projections, outboxEffects)` deterministically
 - `internal/store`: pure-Go SQLite WAL storage (`modernc.org/sqlite`, zero CGO). Domain events, materialized projections, command receipts, and outbox effects must commit together in a single atomic SQLite transaction. Schema migrations in `internal/store/migrations.go` are forward-only and sequential
@@ -144,7 +145,7 @@ xocode is a single-binary Go CLI and Bubble Tea TUI implementing Orchestrator V2
 - `internal/provider` and `internal/handoff`: capability-driven adapters (`claude`, `codex`, `acp`, `mock`). Never fake unsupported permission modes or rollback semantics. Use bounded portable context handoffs via `internal/handoff` when switching across incompatible drivers
 - `internal/workflow`: YAML workflow loader, template interpolation, durable SQLite-backed step runner, and human ask gates
 - `internal/config`: `~/.xocode/config.toml` loading and atomic writing
-- `internal/app`: the single composition root that wires `store`, `orchestrator`, `provider`, `checkpoint`, `workflow`, `config`, `attachment`, and `mcpserver` together and implements the backend that `tui` renders. `internal/cli` (Cobra commands) and `internal/tui` (Bubble Tea UI) sit on top of it. Avoid cross-importing `cli` and `tui` directly
+- `internal/app`: the single composition root that wires `store`, `orchestrator`, `provider`, `checkpoint`, `workflow`, `config`, `attachment`, and `mcpserver` together and implements the backend that `tui` renders. `internal/cli` (Cobra commands) and `internal/tui` (Bubble Tea UI) connect through `internal/client`. Avoid cross-importing `cli` and `tui` directly
 - `internal/attachment`: private copies of files and images attached to prompts
 - `internal/mcpserver`: loopback MCP server and stdio bridge that give provider sessions the delegation tools
 - `internal/proc`: process-group handling shared by the Git and shell commands xocode runs

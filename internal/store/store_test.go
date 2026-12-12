@@ -515,12 +515,12 @@ func TestStoresSharingADatabaseCanBothReadThenWrite(t *testing.T) {
 			var err error
 			for range 25 {
 				err = errors.Join(err, s.WithTx(ctx, func(tx *Tx) error {
-					var owners int
-					if err := tx.tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM home_owner").Scan(&owners); err != nil {
+					var favorites int
+					if err := tx.tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM favorite_models").Scan(&favorites); err != nil {
 						return err
 					}
 					time.Sleep(time.Millisecond)
-					_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO home_owner (id, epoch) VALUES (1, 'owner')")
+					_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO favorite_models (instance_id, model_id) VALUES ('mock', 'test')")
 					return err
 				}))
 			}
@@ -704,62 +704,13 @@ func TestTruncatingTheWALReportsAReaderStillUsingIt(t *testing.T) {
 		released <- err
 	}()
 	if err := s.WithTx(ctx, func(tx *Tx) error {
-		_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO home_owner (id, epoch) VALUES (1, 'owner')")
+		_, err := tx.tx.ExecContext(ctx, "INSERT OR REPLACE INTO favorite_models (instance_id, model_id) VALUES ('mock', 'test')")
 		return err
 	}); err != nil {
 		t.Fatalf("after truncating the WAL, a write no longer waits for another writer: %v", err)
 	}
 	if err := <-released; err != nil {
 		t.Fatalf("commit: %v", err)
-	}
-}
-
-func TestRelayClaimAtomicAndTxRelayReset(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := openTestStore(t)
-
-	const epoch = "epoch-1"
-	if err := s.Relay().SetOwner(ctx, epoch); err != nil {
-		t.Fatalf("SetOwner: %v", err)
-	}
-	cmdID := domain.NewCommandID()
-	submitted, err := s.Relay().Submit(ctx, cmdID, domain.CmdThreadStop, []byte(`{"ok":true}`))
-	if err != nil || !submitted {
-		t.Fatalf("Submit: submitted=%v err=%v", submitted, err)
-	}
-
-	const contenders = 4
-	results := make(chan bool, contenders)
-	errs := make(chan error, contenders)
-	for range contenders {
-		go func() {
-			_, ok, err := s.Relay().Claim(ctx, epoch)
-			errs <- err
-			results <- ok
-		}()
-	}
-	claimedCount := 0
-	for range contenders {
-		if err := <-errs; err != nil {
-			t.Fatalf("Claim error: %v", err)
-		}
-		if <-results {
-			claimedCount++
-		}
-	}
-	if claimedCount != 1 {
-		t.Fatalf("expected exactly 1 atomic claim, got %d", claimedCount)
-	}
-
-	if err := s.WithTx(ctx, func(tx *Tx) error {
-		return tx.Relay().Reset(ctx, "owner stopped")
-	}); err != nil {
-		t.Fatalf("WithTx Relay.Reset: %v", err)
-	}
-	got, ok, err := s.Relay().Get(ctx, cmdID)
-	if err != nil || !ok || got.Status != RelayExpired {
-		t.Fatalf("expected expired relay command after Tx.Relay().Reset, got %+v ok=%v err=%v", got, ok, err)
 	}
 }
 
@@ -893,14 +844,10 @@ func TestOutboxTitleGenerationRunsBesideTheThreadsOtherEffects(t *testing.T) {
 	}
 }
 
-func TestRelayTransitionRejectsEmptyFromAndWorkflowAnswerAskIsConditional(t *testing.T) {
+func TestWorkflowAnswerAskIsConditional(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
-
-	if ok, err := s.Relay().Transition(ctx, domain.NewCommandID(), RelayApplied, ""); err == nil || ok {
-		t.Fatalf("expected error on empty from statuses, got ok=%v err=%v", ok, err)
-	}
 
 	now := time.Now().UTC()
 	runID := domain.NewWorkflowRunID()

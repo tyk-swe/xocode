@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -48,7 +49,7 @@ func matchUniquePrefix[ID ~string](kind, raw string, ids []ID, notFound error) (
 	}
 }
 
-func resolveThreadID(ctx context.Context, a *app.App, raw string) (domain.ThreadID, error) {
+func resolveThreadID(ctx context.Context, a *client.Client, raw string) (domain.ThreadID, error) {
 	q := strings.TrimSpace(raw)
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, raw)
@@ -72,7 +73,7 @@ func resolveThreadID(ctx context.Context, a *app.App, raw string) (domain.Thread
 	return matchUniquePrefix("thread", q, ids, orchestrator.ErrThreadNotFound)
 }
 
-func resolveThreadProjection(ctx context.Context, a *app.App, raw string) (domain.ThreadProjection, error) {
+func resolveThreadProjection(ctx context.Context, a *client.Client, raw string) (domain.ThreadProjection, error) {
 	tid, err := resolveThreadID(ctx, a, raw)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -96,14 +97,14 @@ func resolveRuntimeRequestID(proj domain.ThreadProjection, raw string) (domain.R
 	return matchUniquePrefix("runtime request", raw, ids, nil)
 }
 
-func resolveOptionalWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.WorkflowRunID, error) {
+func resolveOptionalWorkflowRunID(ctx context.Context, a *client.Client, raw string) (domain.WorkflowRunID, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}
 	return resolveWorkflowRunID(ctx, a, raw)
 }
 
-func resolveWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.WorkflowRunID, error) {
+func resolveWorkflowRunID(ctx context.Context, a *client.Client, raw string) (domain.WorkflowRunID, error) {
 	q := strings.TrimSpace(raw)
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", workflow.ErrRunNotFound, raw)
@@ -133,11 +134,11 @@ func resolveWorkflowAskID(asks []domain.WorkflowAsk, raw string) (domain.Workflo
 }
 
 func withResolved[T any](
-	cmd *cobra.Command, open func(*cobra.Command, func(context.Context, *app.App) error) error, raw string,
-	resolve func(context.Context, *app.App, string) (T, error),
-	run func(context.Context, *app.App, T) error,
+	cmd *cobra.Command, open func(*cobra.Command, func(context.Context, *client.Client) error) error, raw string,
+	resolve func(context.Context, *client.Client, string) (T, error),
+	run func(context.Context, *client.Client, T) error,
 ) error {
-	return open(cmd, func(ctx context.Context, a *app.App) error {
+	return open(cmd, func(ctx context.Context, a *client.Client) error {
 		value, err := resolve(ctx, a, raw)
 		if err != nil {
 			return err

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 )
@@ -38,9 +37,9 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 		Short: "Register a local repository or folder as a xocode project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				proj, created, err := a.RegisterProject(ctx, args[0], title)
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+				if err != nil {
 					return err
 				}
 				action := "Added"
@@ -63,7 +62,7 @@ func newProjectListCmd(st *rootState) *cobra.Command {
 		Short: "List registered xocode projects",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				projects, err := a.ListProjects(ctx)
 				if err != nil {
 					return err
@@ -86,12 +85,12 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 		Short:   "Unregister a project by ID, path, or title",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				proj, err := a.ResolveProject(ctx, args[0])
 				if err != nil {
 					return err
 				}
-				if err := errors.Join(a.RemoveProject(ctx, proj), a.Drain(ctx)); err != nil {
+				if err := a.RemoveProject(ctx, proj); err != nil {
 					return err
 				}
 				return st.writeResult(cmd, map[string]any{"removed": true, "project": proj},
@@ -175,7 +174,7 @@ func setProjectTracker(st *rootState, cmd *cobra.Command, ref string, tracker do
 	if err != nil {
 		return err
 	}
-	return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+	return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 		proj, err := a.ResolveProject(ctx, ref)
 		if err != nil {
 			return err
@@ -202,7 +201,7 @@ func newProjectTrackerClearCmd(st *rootState) *cobra.Command {
 		Short: "Send a project's issues back to its git host and delete the stored tracker token",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				proj, err := a.ResolveProject(ctx, args[0])
 				if err != nil {
 					return err

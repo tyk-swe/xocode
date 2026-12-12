@@ -1,0 +1,230 @@
+package server_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
+	"github.com/tyk-swe/xocode/internal/tui"
+)
+
+func TestClientsResyncAfterServerRestartWithoutReplayingTheTurn(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	adapter := mock.New(mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	start := func() *server.Server {
+		s, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+		check.NoError(t, err, "start")
+		t.Cleanup(func() { check.NoError(t, s.Close(), "close") })
+		return s
+	}
+	start()
+	if duplicate, err := server.Start(ctx, home); !errors.Is(err, app.ErrHomeInUse) {
+		if duplicate != nil {
+			_ = duplicate.Close()
+		}
+		t.Fatalf("expected one server per home, got %v", err)
+	}
+	observer, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect observer")
+	defer observer.Close()
+	events, unsubscribe, err := observer.Subscribe(ctx)
+	check.NoError(t, err, "subscribe")
+	defer unsubscribe()
+	waitEvent := func(want func(tui.Event) bool) {
+		t.Helper()
+		for {
+			select {
+			case event, ok := <-events:
+				if !ok {
+					t.Fatal("subscription closed")
+				}
+				if want(event) {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+	resync := func(event tui.Event) bool { return event.Type == tui.EventResync }
+	waitEvent(resync)
+	writer, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect writer")
+	project, _, err := writer.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "add project")
+	waitEvent(resync)
+	snapshot, err := observer.LoadSnapshot(ctx)
+	check.NoError(t, err, "refresh projects")
+	if len(snapshot.Projects) != 1 || snapshot.Projects[0].ID != project.ID {
+		t.Fatal("new project unavailable on observer")
+	}
+	created, err := writer.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID: project.ID, InitialMessage: "work", ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+	})
+	check.NoError(t, err, "create thread")
+	writer.Close()
+	waitEvent(func(event tui.Event) bool {
+		return event.ThreadID == created.Thread.ID && event.Projection != nil && len(event.Projection.ProviderTurns) > 0 && event.Projection.ProviderTurns[0].Status == domain.ProviderTurnRunning
+	})
+	check.NoError(t, observer.Stop(ctx), "stop")
+	if _, err := client.Dial(ctx, home); !errors.Is(err, client.ErrStopped) {
+		t.Fatalf("expected stopped server, got %v", err)
+	}
+	start()
+	waitEvent(resync)
+	after, found, err := observer.GetThread(ctx, created.Thread.ID)
+	check.NoError(t, err, "load recovered thread")
+	if !found || len(after.Runs) != 1 || after.Runs[0].Status != domain.RunStatusInterrupted || len(adapter.StartCalls()) != 1 {
+		t.Fatalf("unexpected recovery: %+v", after.Runs)
+	}
+}
+
+func TestServerKeepsHomesIndependent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	open := func() *client.Client {
+		home := t.TempDir()
+		s, err := server.Start(ctx, home)
+		check.NoError(t, err, "start")
+		t.Cleanup(func() { check.NoError(t, s.Close(), "close") })
+		c, err := client.Dial(ctx, home)
+		check.NoError(t, err, "connect")
+		t.Cleanup(c.Close)
+		return c
+	}
+	a, b := open(), open()
+	_, _, err := a.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "add project")
+	projects, err := b.ListProjects(ctx)
+	check.NoError(t, err, "list projects")
+	if len(projects) != 0 {
+		t.Fatal("home saw another home's project")
+	}
+	check.NoError(t, a.Stop(ctx), "stop first home")
+	_, _, err = b.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "second server should still accept work")
+}
+
+func TestWorkflowCanBeApprovedAfterStartingClientDisconnects(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	home, repo := t.TempDir(), t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "Run tests?"},
+		TextDeltas: []string{"All tests passed."},
+	}))
+	s, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start")
+	defer s.Close()
+	file := filepath.Join(repo, "review.yaml")
+	check.NoError(t, os.WriteFile(file, []byte(`name: review
+steps:
+  - id: check
+    type: agent
+    provider: mock
+    model: mock-1
+    prompt: Run tests
+`), 0600), "write workflow")
+	observer, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect observer")
+	defer observer.Close()
+	stream, unsubscribe, err := observer.Subscribe(ctx)
+	check.NoError(t, err, "subscribe")
+	defer unsubscribe()
+	project, _, err := observer.EnsureProject(ctx, repo)
+	check.NoError(t, err, "project")
+	launcher, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect launcher")
+	wait, detach := context.WithCancel(ctx)
+	defer detach()
+	result := make(chan error, 1)
+	go func() {
+		_, err := launcher.StartWorkflow(wait, project.ID, file, nil, "")
+		launcher.Close()
+		result <- err
+	}()
+	var run domain.WorkflowRunID
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case event, ok := <-stream:
+			if !ok {
+				t.Fatal("stream closed")
+			}
+			if event.Workflow != nil && event.Workflow.Run.ID == run && run != "" && domain.IsWorkflowRunTerminal(event.Workflow.Run.Status) {
+				if event.Workflow.Run.Status != domain.WorkflowRunCompleted || len(adapter.StartCalls()) != 1 {
+					t.Fatalf("unexpected workflow result: %+v", event.Workflow)
+				}
+				return
+			}
+			if run != "" || event.Projection == nil || len(event.Projection.RuntimeRequests) == 0 {
+				continue
+			}
+			run = event.Projection.Thread.WorkflowOrigin.RunID
+			detach()
+			if err := <-result; !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected detach, got %v", err)
+			}
+			accept := domain.ApprovalAccept
+			_, err := observer.Submit(ctx, domain.RuntimeRequestRespondCommand{
+				BaseCommand: domain.NewBaseCommand(event.ThreadID, domain.CmdRuntimeRequestRespond),
+				RequestID:   event.Projection.RuntimeRequests[0].ID, Decision: &accept,
+			})
+			check.NoError(t, err, "approve in other client")
+		}
+	}
+}
+
+func TestConcurrentClientsShareOneProject(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	home, repo := t.TempDir(), t.TempDir()
+	srv, err := server.Start(ctx, home)
+	check.NoError(t, err, "start")
+	defer srv.Close()
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect")
+	defer c.Close()
+	type result struct {
+		project domain.Project
+		created bool
+		err     error
+	}
+	ready := make(chan struct{})
+	results := make(chan result, 12)
+	for range cap(results) {
+		go func() {
+			<-ready
+			p, created, err := c.EnsureProject(ctx, repo)
+			results <- result{p, created, err}
+		}()
+	}
+	close(ready)
+	ids := map[domain.ProjectID]bool{}
+	var creations int
+	for range cap(results) {
+		r := <-results
+		check.NoError(t, r.err, "ensure project")
+		ids[r.project.ID] = true
+		if r.created {
+			creations++
+		}
+	}
+	if len(ids) != 1 || creations != 1 {
+		t.Fatalf("got %d projects and %d successful creations", len(ids), creations)
+	}
+}

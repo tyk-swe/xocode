@@ -290,6 +290,12 @@ CREATE INDEX idx_thread_search_project ON thread_search_docs (project_id, source
 CREATE INDEX idx_thread_search_thread ON thread_search_docs (thread_id);
 `,
 	},
+	{
+		version: 9,
+		name:    "retire_sqlite_relay",
+		sql: `DROP TABLE relay_requests;
+ DROP TABLE home_owner;`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

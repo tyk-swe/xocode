@@ -508,7 +508,7 @@ func DiscoverDir(dir string) ([]Definition, error) {
 	var files []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, ".") || !isYAMLFile(name) {
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !IsYAMLFile(name) {
 			continue
 		}
 		files = append(files, filepath.Join(dir, name))
@@ -576,7 +576,7 @@ func FindByName(homeDir, projectDir, name string) (Definition, bool, error) {
 }
 
 func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
-	if !isYAMLFile(nameOrPath) {
+	if !IsYAMLFile(nameOrPath) {
 		return FindByName(homeDir, projectDir, nameOrPath)
 	}
 	def, err := LoadFile(nameOrPath)
@@ -586,7 +586,7 @@ func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool,
 	return def, true, nil
 }
 
-func isYAMLFile(name string) bool {
+func IsYAMLFile(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	return ext == ".yaml" || ext == ".yml"
 }

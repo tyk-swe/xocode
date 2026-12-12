@@ -231,7 +231,6 @@ func (s *Store) Receipts() *CommandReceiptStore      { return &CommandReceiptSto
 func (s *Store) Outbox() *OutboxStore                { return &OutboxStore{exec: s.db} }
 func (s *Store) Projects() *ProjectStore             { return &ProjectStore{exec: s.db} }
 func (s *Store) Workflows() *WorkflowStore           { return &WorkflowStore{exec: s.db} }
-func (s *Store) Relay() *RelayStore                  { return &RelayStore{exec: s.db} }
 func (s *Store) Favorites() *FavoriteModelStore      { return &FavoriteModelStore{exec: s.db} }
 func (s *Store) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: s.db} }
 func (s *Store) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: s.db} }
@@ -244,7 +243,6 @@ func (t *Tx) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{
 func (t *Tx) Outbox() *OutboxStore                { return &OutboxStore{exec: t.tx} }
 func (t *Tx) Projects() *ProjectStore             { return &ProjectStore{exec: t.tx} }
 func (t *Tx) Workflows() *WorkflowStore           { return &WorkflowStore{exec: t.tx} }
-func (t *Tx) Relay() *RelayStore                  { return &RelayStore{exec: t.tx} }
 func (t *Tx) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: t.tx} }
 func (t *Tx) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: t.tx} }
 func (t *Tx) ThreadLinks() *ThreadLinkStore       { return &ThreadLinkStore{exec: t.tx} }
