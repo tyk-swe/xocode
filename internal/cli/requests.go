@@ -13,9 +13,9 @@ import (
 	"unicode"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 const requestPollInterval = 250 * time.Millisecond
@@ -32,7 +32,7 @@ func threadAndSubagents(threadID domain.ThreadID) func(domain.ThreadShell) bool 
 
 func (s *rootState) watchRequests(
 	ctx context.Context,
-	a *app.App,
+	a *client.Client,
 	out io.Writer,
 	relevant func(domain.ThreadShell) bool,
 ) (stop func()) {
@@ -41,7 +41,7 @@ func (s *rootState) watchRequests(
 
 func (s *rootState) watchActivity(
 	ctx context.Context,
-	a *app.App,
+	a *client.Client,
 	out io.Writer,
 	relevant func(domain.ThreadShell) bool,
 	progressThread domain.ThreadID,
@@ -50,9 +50,10 @@ func (s *rootState) watchActivity(
 ) (stop func()) {
 	invocation := s.invocation()
 	watchCtx, cancel := context.WithCancel(ctx)
-	var liveSub *orchestrator.Subscription
-	if showProgress && !a.IsReader() {
-		liveSub = a.SubscribeAll()
+	var liveCh <-chan client.Event
+	var unsubscribe func()
+	if showProgress {
+		liveCh, unsubscribe, _ = a.Subscribe(watchCtx)
 	}
 	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(initialSeen))
 	for id, status := range initialSeen {
@@ -62,8 +63,8 @@ func (s *rootState) watchActivity(
 	watching.Go(func() {
 		ticker := time.NewTicker(requestPollInterval)
 		defer ticker.Stop()
-		if liveSub != nil {
-			defer liveSub.Close()
+		if unsubscribe != nil {
+			defer unsubscribe()
 		}
 		announced := map[domain.RuntimeRequestID]bool{}
 		emitProjectionProgress := func(proj domain.ThreadProjection) {
@@ -94,10 +95,6 @@ func (s *rootState) watchActivity(
 					emitProjectionProgress(proj)
 				}
 			}
-		}
-		var liveCh <-chan orchestrator.LiveEvent
-		if liveSub != nil {
-			liveCh = liveSub.Events()
 		}
 		pollOnce()
 		for {
@@ -227,7 +224,7 @@ func describeProgressItem(item domain.TurnItem) string {
 
 func pendingRequests(
 	ctx context.Context,
-	a *app.App,
+	a *client.Client,
 	relevant func(domain.ThreadShell) bool,
 ) []domain.RuntimeRequest {
 	shells, err := a.ListThreads(ctx, app.ThreadFilter{IncludeSubagents: true})

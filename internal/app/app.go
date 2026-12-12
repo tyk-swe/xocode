@@ -42,8 +42,6 @@ type openConfig struct {
 	disableCheckpoints bool
 	workerCount        int
 	workerPollInterval time.Duration
-	sharedRead         bool
-	relayClaimTimeout  time.Duration
 	httpClient         *http.Client
 }
 
@@ -80,16 +78,8 @@ func WithWorkerPollInterval(d time.Duration) Option {
 	return func(c *openConfig) { c.workerPollInterval = d }
 }
 
-func WithRelayClaimTimeout(d time.Duration) Option {
-	return func(c *openConfig) { c.relayClaimTimeout = d }
-}
-
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *openConfig) { c.httpClient = client }
-}
-
-func WithSharedRead() Option {
-	return func(c *openConfig) { c.sharedRead = true }
 }
 
 const providerModelDiscoveryTimeout = 8 * time.Second
@@ -114,9 +104,6 @@ type App struct {
 	workflows   *workflow.Runner
 	recovery    orchestrator.RecoverySummary
 	home        homeAccess
-
-	inbox             *relayServer
-	relayClaimTimeout time.Duration
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -167,18 +154,17 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	st, access, err := openHome(ctx, cfg, oc.sharedRead)
+	st, access, err := openHome(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a := &App{
-		cfg:               cfg,
-		store:             st,
-		home:              access,
-		checkpoints:       checkpoint.NewStore(cfg.PrivatePaths()...),
-		probeCache:        make(map[domain.ProviderInstanceID]provider.ProbeResult),
-		relayClaimTimeout: cmp.Or(oc.relayClaimTimeout, defaultRelayClaimTimeout),
-		http:              cmp.Or(oc.httpClient, http.DefaultClient),
+		cfg:         cfg,
+		store:       st,
+		home:        access,
+		checkpoints: checkpoint.NewStore(cfg.PrivatePaths()...),
+		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
+		http:        cmp.Or(oc.httpClient, http.DefaultClient),
 	}
 	ready := false
 	defer func() {
@@ -223,20 +209,15 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 
-	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)
+	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if !a.IsReader() {
-		a.settlement.sweepOnce(ctx)
-		a.settlement.Start(context.Background())
-		a.secrets.StartSweeper(context.Background(), 0)
-		a.scheduler.Start(context.Background())
-		a.prWatcher.Start(context.Background())
-		if a.inbox, err = startRelayServer(ctx, st, a.applyRelayed); err != nil {
-			return nil, fmt.Errorf("app: %w", errors.Join(err, a.Close(context.Background())))
-		}
-	}
+	a.settlement.sweepOnce(ctx)
+	a.settlement.Start(context.Background())
+	a.secrets.StartSweeper(context.Background(), 0)
+	a.scheduler.Start(context.Background())
+	a.prWatcher.Start(context.Background())
 	ready = true
 	return a, nil
 }
@@ -264,13 +245,13 @@ func (a *App) Close(ctx context.Context) error {
 		if a.secrets != nil {
 			a.secrets.Stop()
 		}
-		if a.inbox != nil {
-			errs = append(errs, a.inbox.close(ctx, a.store))
-		}
 		if a.tools != nil {
 			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)
 			errs = append(errs, a.tools.Shutdown(toolsCtx))
 			toolsCancel()
+		}
+		if a.workflows != nil {
+			errs = append(errs, a.workflows.Shutdown(ctx))
 		}
 		if a.engine != nil {
 			errs = append(errs, a.engine.Close(ctx))
@@ -334,19 +315,9 @@ func (a *App) EnsureProject(ctx context.Context, dir string) (domain.Project, bo
 	if err != nil {
 		return domain.Project{}, false, err
 	}
-	if existing, ok, err := a.engine.Projects.FindActiveByWorkspaceRoot(ctx, canon); err != nil {
-		return domain.Project{}, false, err
-	} else if ok {
-		return existing, false, nil
-	}
-	proj, err := a.engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
-		Title:         filepath.Base(canon),
-		WorkspaceRoot: canon,
-	})
-	if err != nil {
-		return domain.Project{}, false, err
-	}
-	return proj, true, nil
+	id := domain.NewProjectID()
+	project, err := a.engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{ID: id, WorkspaceRoot: canon})
+	return project, project.ID == id, err
 }
 
 func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Project, error) {

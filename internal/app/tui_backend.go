@@ -244,6 +244,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		defer close(out)
 
 		orchCh := orchSub.Events()
+		var dropped uint64
 		for orchCh != nil || wfCh != nil || resyncPending {
 			var resyncCh chan<- tui.Event
 			if resyncPending {
@@ -258,6 +259,10 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 				if !ok {
 					orchCh = nil
 					continue
+				}
+				if total := orchSub.Dropped(); total != dropped {
+					dropped = total
+					resyncPending = true
 				}
 				enqueue(b.convertLiveEvent(live))
 			case wfEv, ok := <-wfCh:
@@ -278,6 +283,9 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 }
 
 func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
+	if live.ProjectsChanged {
+		return tui.Event{Type: tui.EventResync}
+	}
 	if live.Event.Event.Type == domain.EventThreadDeleted {
 		return tui.Event{
 			Type:     tui.EventThreadDeleted,

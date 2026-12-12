@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -19,36 +20,33 @@ type waitOutputOptions struct {
 	initialSeen map[domain.TurnItemID]domain.TurnItemStatus
 }
 
-func (s *rootState) drainWatching(ctx context.Context, a *app.App, out io.Writer) error {
-	stopWatching := s.watchRequests(ctx, a, out, everyThread)
+func (s *rootState) drainWatching(ctx context.Context, a *client.Client, out io.Writer, id domain.ThreadID) error {
+	stopWatching := s.watchRequests(ctx, a, out, threadAndSubagents(id))
 	defer stopWatching()
-	return a.Drain(ctx)
+	return a.WaitThread(ctx, id)
 }
 
 func (s *rootState) awaitMessage(
 	ctx context.Context,
-	a *app.App,
+	a *client.Client,
 	out io.Writer,
 	threadID domain.ThreadID,
 	messageID domain.MessageID,
 	opts waitOutputOptions,
 ) (domain.Run, domain.ThreadProjection, error) {
 	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
-	stopWatching := s.watchActivity(ctx, a, out, awaitedRequests(a, threadID), threadID, opts.initialSeen, showProgress)
+	stopWatching := s.watchActivity(ctx, a, out, threadAndSubagents(threadID), threadID, opts.initialSeen, showProgress)
 	defer stopWatching()
-	return a.WaitForSentMessage(ctx, threadID, messageID)
-}
-
-func awaitedRequests(a *app.App, threadID domain.ThreadID) func(domain.ThreadShell) bool {
-	if a.IsReader() {
-		return threadAndSubagents(threadID)
+	run, proj, err := a.WaitForSentMessage(ctx, threadID, messageID)
+	if ctx.Err() != nil {
+		return run, proj, fmt.Errorf("stopped waiting for %s, work continues on the server (use xocode thread stop %s to interrupt): %w", threadID, threadID, ctx.Err())
 	}
-	return everyThread
+	return run, proj, err
 }
 
 func (s *rootState) finishAwaitedMessage(
 	cmd *cobra.Command,
-	a *app.App,
+	a *client.Client,
 	threadID domain.ThreadID,
 	messageID domain.MessageID,
 	opts waitOutputOptions,
@@ -107,7 +105,7 @@ func newThreadRetryCmd(st *rootState) *cobra.Command {
 			if err := validateWaitOutputFlags(st.asJSON, true, outputOnly); err != nil {
 				return err
 			}
-			return withResolved(cmd, st.withController, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				run, retriable := proj.PreparationToRetry()
 				if !retriable {
 					return fmt.Errorf("thread %s has no failed worktree or setup step to retry", proj.Thread.ID)
@@ -136,13 +134,15 @@ func newThreadRetryCmd(st *rootState) *cobra.Command {
 }
 
 func waitedRuns(proj domain.ThreadProjection, asked []domain.Run) []domain.Run {
-	if len(asked) == 0 {
-		return asked
+	runs := slices.Clone(asked)
+	for _, sent := range asked {
+		for _, result := range proj.TaskResultRunsAfter(sent) {
+			if !slices.ContainsFunc(runs, func(run domain.Run) bool { return run.ID == result.ID }) {
+				runs = append(runs, result)
+			}
+		}
 	}
-	followUps := slices.DeleteFunc(proj.TaskResultRunsAfter(asked[0]), func(run domain.Run) bool {
-		return slices.ContainsFunc(asked, func(known domain.Run) bool { return known.ID == run.ID })
-	})
-	return slices.Concat(asked, followUps)
+	return runs
 }
 
 func (s *rootState) firstFailure(proj domain.ThreadProjection, runs []domain.Run) error {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -23,7 +24,8 @@ const (
 )
 
 type Store struct {
-	root string
+	root    string
+	imports *sync.RWMutex
 }
 
 func New(homeDir string) (Store, error) {
@@ -31,10 +33,19 @@ func New(homeDir string) (Store, error) {
 	if err != nil {
 		return Store{}, fmt.Errorf("resolve attachment directory: %w", err)
 	}
-	return Store{root: root}, nil
+	return Store{root: root, imports: new(sync.RWMutex)}, nil
+}
+
+func (s Store) BeginImport() func() {
+	s.imports.RLock()
+	return s.imports.RUnlock
 }
 
 func (s Store) ListIDs() ([]string, error) {
+	if !s.imports.TryLock() {
+		return nil, errors.New("an attachment is being imported, retry after the message is accepted")
+	}
+	defer s.imports.Unlock()
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

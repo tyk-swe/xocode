@@ -33,10 +33,76 @@ func (e *Engine) WaitThreadSettled(ctx context.Context, threadID domain.ThreadID
 	return e.waitWhileWorking(ctx, &threadID)
 }
 
+func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadID, messageID domain.MessageID) (domain.Run, domain.ThreadProjection, error) {
+	sub := e.Subscribe(threadID)
+	defer sub.Close()
+	ticker := time.NewTicker(idlePollInterval)
+	defer ticker.Stop()
+	for {
+		if failure := context.Cause(e.health); failure != nil {
+			return domain.Run{}, domain.ThreadProjection{}, failure
+		}
+		proj, err := e.Threads.requireThread(ctx, threadID)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		effects, err := e.store.Outbox().ListByThread(ctx, threadID, true)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		steering := hasMessageEffect(effects, domain.EffectProviderTurnSteer, messageID)
+		if run, found := runOfMessage(proj, messageID); found && !steering &&
+			(domain.IsRunTerminal(run.Status) && !proj.AwaitsDelegatedWork(run) ||
+				run.Status == domain.RunStatusQueued && run.QueueHeld) {
+			if !slices.ContainsFunc(effects, func(e domain.OutboxEffect) bool {
+				return e.Request.Type == domain.EffectThreadTitleGenerate || e.Request.RunID != nil && *e.Request.RunID == run.ID
+			}) {
+				return run, proj, nil
+			}
+		}
+		if proj.Thread.DeletedAt != nil {
+			return domain.Run{}, proj, fmt.Errorf("%w: %s", ErrThreadDeleted, threadID)
+		}
+		select {
+		case <-e.health.Done():
+		case <-ctx.Done():
+			return domain.Run{}, proj, ctx.Err()
+		case _, ok := <-sub.Events():
+			if !ok {
+				return domain.Run{}, proj, ErrEngineClosed
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+func hasMessageEffect(effects []domain.OutboxEffect, typ domain.OutboxEffectType, messageID domain.MessageID) bool {
+	return slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
+		return effect.Request.Type == typ && effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
+	})
+}
+
+func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (domain.Run, bool) {
+	for _, message := range proj.Messages {
+		if message.ID != messageID || message.RunID == nil {
+			continue
+		}
+		for _, run := range proj.Runs {
+			if run.ID == *message.RunID {
+				return run, true
+			}
+		}
+	}
+	return domain.Run{}, false
+}
+
 func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.CommandID) error {
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()
 	for {
+		if failure := context.Cause(e.health); failure != nil {
+			return failure
+		}
 		effects, err := e.store.Outbox().ListByCommandID(ctx, cmdID)
 		if err != nil {
 			return err
@@ -48,6 +114,7 @@ func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.Command
 			return nil
 		}
 		select {
+		case <-e.health.Done():
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
@@ -61,25 +128,6 @@ func effectUnsettled(effect domain.OutboxEffect) bool {
 
 func effectFailed(effect domain.OutboxEffect) bool {
 	return effect.Status == domain.OutboxStatusFailed
-}
-
-func (e *Engine) StopBusyThreads(ctx context.Context, reason string) error {
-	work, err := e.pendingWork(ctx, nil)
-	if err != nil {
-		return err
-	}
-	parentsFirst := slices.SortedStableFunc(slices.Values(work.busy), func(a, b domain.ThreadShell) int {
-		return cmp.Compare(delegationRank(a), delegationRank(b))
-	})
-	failures := make([]error, len(parentsFirst))
-	for i, shell := range parentsFirst {
-		_, failures[i] = e.Runs.stopThread(ctx, domain.ThreadStopCommand{
-			BaseCommand:        domain.NewBaseCommand(shell.ID, domain.CmdThreadStop),
-			Reason:             reason,
-			StopDelegatedTasks: true,
-		})
-	}
-	return errors.Join(failures...)
 }
 
 func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID) error {
@@ -179,13 +227,6 @@ func workScopes(ctx context.Context, tx *store.Tx, root *domain.ThreadID) ([]*do
 		}
 	}
 	return scopes, nil
-}
-
-func delegationRank(shell domain.ThreadShell) int {
-	if shell.Lineage.IsDelegatedTask() {
-		return 1
-	}
-	return 0
 }
 
 func (e *Engine) canAdvance(work pendingWork) bool {

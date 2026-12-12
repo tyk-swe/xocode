@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/rpc"
 )
 
 type configShowOutput struct {
@@ -130,7 +134,7 @@ func newConfigInitCmd(st *rootState) *cobra.Command {
 				}
 			}
 			cfg := config.DefaultConfig(homeDir)
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			return st.writeResult(cmd, map[string]any{
@@ -170,7 +174,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 			if err := applyConfigSet(&cfg, key, value); err != nil {
 				return err
 			}
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)
@@ -285,7 +289,11 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		if value == "" {
 			return fmt.Errorf("db_path must not be empty")
 		}
-		cfg.DBPath = value
+		path, err := filepath.Abs(value)
+		if err != nil {
+			return err
+		}
+		cfg.DBPath = path
 		return nil
 	}
 
@@ -334,4 +342,24 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 	}
 
 	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path, providers.<id>.<field>)", key)
+}
+
+func saveConfig(cmd *cobra.Command, cfg config.Config) error {
+	c, err := client.Dial(cmd.Context(), cfg.HomeDir)
+	if errors.Is(err, client.ErrStopped) {
+		return config.Save(cfg)
+	}
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var data strings.Builder
+	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+		return err
+	}
+	if _, err := rpc.SaveConfig.Invoke(cmd.Context(), c, data.String()); err != nil {
+		return err
+	}
+	fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+	return nil
 }

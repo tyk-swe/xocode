@@ -98,7 +98,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}
 			entry := registryProvider(existing, agent, driver, launch)
 			cfg.Providers[id] = entry
-			if err := config.Save(cfg); err != nil {
+			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 

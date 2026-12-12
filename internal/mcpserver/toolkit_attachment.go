@@ -72,6 +72,9 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 	if err != nil {
 		return nil, err
 	}
+	if b.backend.Attachments != nil {
+		defer b.backend.Attachments.BeginImport()()
+	}
 	var attachments []domain.ChatAttachment
 	for _, id := range input.AttachmentIDs {
 		up, ok := b.uploads.consume(id)

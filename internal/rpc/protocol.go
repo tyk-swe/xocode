@@ -1,0 +1,150 @@
+package rpc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui"
+)
+
+const Version = 1
+
+type Endpoint struct {
+	Port    int
+	Token   string
+	PID     int
+	Version int
+}
+
+func RunPath(home, name string) string { return filepath.Join(home, config.RunDirName, name) }
+
+func (e Endpoint) URL(path string) string {
+	return fmt.Sprintf("http://127.0.0.1:%d/v%d/%s", e.Port, Version, path)
+}
+
+type Frame struct {
+	Sequence uint64
+	Event    tui.Event
+}
+
+type Response[T any] struct {
+	Code  string `json:",omitempty"`
+	Value T
+	Error string `json:",omitempty"`
+}
+
+type Pair[A, B any] struct {
+	First  A
+	Second B
+}
+
+type Empty struct{}
+
+type Method[I, O any] string
+type Caller interface {
+	Request(context.Context, string, []byte) (io.ReadCloser, error)
+}
+
+func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
+	var out Response[O]
+	data, err := json.Marshal(in)
+	if err != nil {
+		return out.Value, err
+	}
+	body, err := c.Request(ctx, string(m), data)
+	if err != nil {
+		return out.Value, err
+	}
+	defer body.Close()
+	decoder := json.NewDecoder(body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&out); err != nil {
+		return out.Value, err
+	}
+	if out.Error != "" {
+		if out.Code == "checkpoint_missing" {
+			return out.Value, fmt.Errorf("%w (%s)", checkpoint.ErrCheckpointNotFound, out.Error)
+		}
+		return out.Value, errors.New(out.Error)
+	}
+	return out.Value, nil
+}
+
+type Command struct{ domain.Command }
+
+func (c Command) MarshalJSON() ([]byte, error) { return json.Marshal(c.Command) }
+
+func (c *Command) UnmarshalJSON(data []byte) error {
+	var base domain.BaseCommand
+	if err := json.Unmarshal(data, &base); err != nil {
+		return err
+	}
+	switch base.Type {
+	case domain.CmdPreparedRunRetry:
+		return decode[domain.PreparedRunRetryCommand](c, data)
+	case domain.CmdQueueResume:
+		return decode[domain.QueueResumeCommand](c, data)
+	case domain.CmdQueuedRunCancel:
+		return decode[domain.QueuedRunCancelCommand](c, data)
+	case domain.CmdQueuedRunPromoteToSteer:
+		return decode[domain.QueuedRunPromoteToSteerCommand](c, data)
+	case domain.CmdQueuedRunReorder:
+		return decode[domain.QueuedRunReorderCommand](c, data)
+	case domain.CmdQueuedRunStart:
+		return decode[domain.QueuedRunStartCommand](c, data)
+	case domain.CmdRunForceStop:
+		return decode[domain.RunForceStopCommand](c, data)
+	case domain.CmdRunInterrupt:
+		return decode[domain.RunInterruptCommand](c, data)
+	case domain.CmdRuntimeRequestRespond:
+		return decode[domain.RuntimeRequestRespondCommand](c, data)
+	case domain.CmdThreadArchive:
+		return decode[domain.ThreadArchiveCommand](c, data)
+	case domain.CmdThreadAutoSettleSet:
+		return decode[domain.ThreadAutoSettleSetCommand](c, data)
+	case domain.CmdThreadDelete:
+		return decode[domain.ThreadDeleteCommand](c, data)
+	case domain.CmdThreadInteractionModeSet:
+		return decode[domain.ThreadInteractionModeSetCommand](c, data)
+	case domain.CmdThreadMetadataUpdate:
+		return decode[domain.ThreadMetadataUpdateCommand](c, data)
+	case domain.CmdThreadModelSelectionSet:
+		return decode[domain.ThreadModelSelectionSetCommand](c, data)
+	case domain.CmdThreadModesSet:
+		return decode[domain.ThreadModesSetCommand](c, data)
+	case domain.CmdThreadPinSet:
+		return decode[domain.ThreadPinSetCommand](c, data)
+	case domain.CmdThreadReadMark:
+		return decode[domain.ThreadReadMarkCommand](c, data)
+	case domain.CmdThreadRuntimeModeSet:
+		return decode[domain.ThreadRuntimeModeSetCommand](c, data)
+	case domain.CmdThreadSettleSet:
+		return decode[domain.ThreadSettleSetCommand](c, data)
+	case domain.CmdThreadStop:
+		return decode[domain.ThreadStopCommand](c, data)
+	case domain.CmdThreadUnarchive:
+		return decode[domain.ThreadUnarchiveCommand](c, data)
+	case domain.CmdThreadWorkspaceMove:
+		return decode[domain.ThreadWorkspaceMoveCommand](c, data)
+	case domain.CmdSubagentStop:
+		return decode[domain.SubagentStopCommand](c, data)
+	default:
+		return fmt.Errorf("unsupported client command %q", base.Type)
+	}
+}
+
+func decode[T domain.Command](c *Command, data []byte) error {
+	var value T
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	c.Command = value
+	return nil
+}

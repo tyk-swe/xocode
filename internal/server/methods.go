@@ -1,0 +1,216 @@
+package server
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
+	backend := a.TUIBackend()
+	handle(mux, rpc.SaveConfig, func(ctx context.Context, data string) (rpc.Empty, error) {
+		var cfg config.Config
+		if _, err := toml.Decode(data, &cfg); err != nil {
+			return rpc.Empty{}, err
+		}
+		_, err := a.UpdateConfig(func(next *config.Config) error {
+			cfg.HomeDir = next.HomeDir
+			*next = cfg
+			return nil
+		})
+		return rpc.Empty{}, err
+	})
+	handle(mux, rpc.AnswerWorkflowAsk, func(ctx context.Context, in rpc.AnswerWorkflowAskInput) (domain.WorkflowAsk, error) {
+		return a.AnswerWorkflowAsk(ctx, in.ID, in.Ask, in.Answer)
+	})
+	handle(mux, rpc.CancelWorkflow, func(ctx context.Context, in rpc.CancelWorkflowInput) (domain.WorkflowRun, error) {
+		return a.CancelWorkflow(ctx, in.ID, in.Reason)
+	})
+	handle(mux, rpc.ClearIssueTracker, func(ctx context.Context, in domain.Project) (domain.Project, error) {
+		return a.ClearIssueTracker(ctx, in)
+	})
+	handle(mux, rpc.Config, func(ctx context.Context, in rpc.Empty) (config.Config, error) { return a.Config(), nil })
+	handle(mux, rpc.CreateThread, func(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
+		return a.CreateThread(ctx, in)
+	})
+	handle(mux, rpc.DeleteThread, func(ctx context.Context, in rpc.DeleteThreadInput) (domain.CommandReceipt, error) {
+		return a.DeleteThread(ctx, in.ID, in.Force)
+	})
+	handle(mux, rpc.DiffCheckpoint, func(ctx context.Context, in rpc.DiffCheckpointInput) (*checkpoint.DiffResult, error) {
+		return a.DiffCheckpoint(ctx, in.ID, in.Checkpoint, in.Full, diffOptions(in.Stat)...)
+	})
+	handle(mux, rpc.DiffThread, func(ctx context.Context, in rpc.DiffThreadInput) (*checkpoint.DiffResult, error) {
+		return a.DiffThread(ctx, in.ID, diffOptions(in.Stat)...)
+	})
+	handle(mux, rpc.DiscoverAllProviderModels, func(ctx context.Context, in rpc.Empty) ([]app.DiscoveredProviderModels, error) {
+		return a.DiscoverAllProviderModels(ctx), nil
+	})
+	handle(mux, rpc.DiscoverProviderModelsFor, func(ctx context.Context, in domain.ProviderInstanceID) (rpc.Pair[provider.ProbeResult, string], error) {
+		first, second, err := a.DiscoverProviderModelsFor(ctx, in)
+		return rpc.Pair[provider.ProbeResult, string]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.Doctor, func(ctx context.Context, in bool) (app.DoctorReport, error) { return a.Doctor(ctx, in) })
+	handle(mux, rpc.EnsureProject, func(ctx context.Context, in string) (rpc.Pair[domain.Project, bool], error) {
+		first, second, err := a.EnsureProject(ctx, in)
+		return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.FindWorkflowWait, func(ctx context.Context, in rpc.FindWorkflowWaitInput) (workflow.OpenWait, error) {
+		return a.FindWorkflowWait(ctx, in.ID, in.Address)
+	})
+	handle(mux, rpc.ForkThread, func(ctx context.Context, in app.ForkInput) (orchestrator.ForkThreadResult, error) {
+		return a.ForkThread(ctx, in)
+	})
+	handle(mux, rpc.GetThread, func(ctx context.Context, in domain.ThreadID) (rpc.Pair[domain.ThreadProjection, bool], error) {
+		first, second, err := a.GetThread(ctx, in)
+		return rpc.Pair[domain.ThreadProjection, bool]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.ListFavoriteModels, func(ctx context.Context, in rpc.Empty) ([]domain.ModelRef, error) { return a.ListFavoriteModels(ctx) })
+	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) { return a.ListProjects(ctx) })
+	handle(mux, rpc.ListThreads, func(ctx context.Context, in app.ThreadFilter) ([]domain.ThreadShell, error) {
+		return a.ListThreads(ctx, in)
+	})
+	handle(mux, rpc.ListWorkflowRuns, func(ctx context.Context, in rpc.ListWorkflowRunsInput) ([]domain.WorkflowRun, error) {
+		return a.ListWorkflowRuns(ctx, in.ProjectID, in.Status)
+	})
+	handle(mux, rpc.LoadSnapshot, func(ctx context.Context, in rpc.Empty) (domain.ShellSnapshot, error) { return a.LoadSnapshot(ctx) })
+	handle(mux, rpc.MergeBackThread, func(ctx context.Context, in rpc.MergeBackThreadInput) (orchestrator.MergeBackResult, error) {
+		return a.MergeBackThread(ctx, in.ID, in.RunID)
+	})
+	handle(mux, rpc.MoveThread, func(ctx context.Context, in rpc.MoveThreadInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.MoveThread(ctx, in.ThreadID, in.Direction)
+	})
+	handle(mux, rpc.OpenWorkflowAsks, func(ctx context.Context, in domain.WorkflowRunID) ([]domain.WorkflowAsk, error) {
+		return a.OpenWorkflowAsks(ctx, in)
+	})
+	handle(mux, rpc.ProbeProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.ProbeResult, error) {
+		return a.ProbeProvider(ctx, in)
+	})
+	handle(mux, rpc.ProbeProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
+		return a.ProbeProviders(ctx), nil
+	})
+	handle(mux, rpc.RegenerateThreadTitle, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
+		return a.RegenerateThreadTitle(ctx, in)
+	})
+	handle(mux, rpc.RegisterProject, func(ctx context.Context, in rpc.RegisterProjectInput) (rpc.Pair[domain.Project, bool], error) {
+		first, second, err := a.RegisterProject(ctx, in.Path, in.Title)
+		return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.RemoveProject, func(ctx context.Context, in domain.Project) (rpc.Empty, error) {
+		return rpc.Empty{}, a.RemoveProject(ctx, in)
+	})
+	handle(mux, rpc.ResolveProject, func(ctx context.Context, in string) (domain.Project, error) { return a.ResolveProject(ctx, in) })
+	handle(mux, rpc.ResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (domain.WorkflowRun, error) {
+		return a.ResumeWorkflow(lifetime, in)
+	})
+	handle(mux, rpc.RollbackCheckpoint, func(ctx context.Context, in rpc.RollbackCheckpointInput) (domain.CommandReceipt, error) {
+		return a.RollbackCheckpoint(ctx, in.ID, in.Scope, in.Checkpoint, in.Restore, in.Force)
+	})
+	handle(mux, rpc.SendPrompt, func(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
+		return a.SendPrompt(ctx, in)
+	})
+	handle(mux, rpc.SetFavoriteModel, func(ctx context.Context, in rpc.SetFavoriteModelInput) ([]domain.ModelRef, error) {
+		return a.SetFavoriteModel(ctx, in.Ref, in.Favorite)
+	})
+	handle(mux, rpc.SetIssueTracker, func(ctx context.Context, in rpc.SetIssueTrackerInput) (domain.Project, error) {
+		return a.SetIssueTracker(ctx, in.Project, in.Tracker, in.Token)
+	})
+	handle(mux, rpc.SignalWorkflow, func(ctx context.Context, in rpc.SignalWorkflowInput) (domain.WorkflowRun, error) {
+		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
+	})
+	handle(mux, rpc.StartWorkflow, func(ctx context.Context, in rpc.StartWorkflowInput) (domain.WorkflowRun, error) {
+		return a.StartWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs, in.DedupeKey)
+	})
+	handle(mux, rpc.Submit, func(ctx context.Context, in rpc.Command) (domain.CommandReceipt, error) {
+		return a.Submit(ctx, in.Command)
+	})
+	handle(mux, rpc.SwitchProvider, func(ctx context.Context, in rpc.SwitchProviderInput) (rpc.Pair[orchestrator.SwitchProviderResult, domain.ModelSelection], error) {
+		first, second, err := a.SwitchProvider(ctx, in.ID, in.Explicit)
+		return rpc.Pair[orchestrator.SwitchProviderResult, domain.ModelSelection]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.WaitEffects, func(ctx context.Context, in domain.CommandID) (rpc.Empty, error) {
+		return rpc.Empty{}, a.WaitEffects(ctx, in)
+	})
+	handle(mux, rpc.WaitForSentMessage, func(ctx context.Context, in rpc.WaitForSentMessageInput) (rpc.Pair[domain.Run, domain.ThreadProjection], error) {
+		first, second, err := a.WaitForSentMessage(ctx, in.ThreadID, in.MessageID)
+		return rpc.Pair[domain.Run, domain.ThreadProjection]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.WaitThread, func(ctx context.Context, in domain.ThreadID) (rpc.Empty, error) {
+		return rpc.Empty{}, a.WaitThread(ctx, in)
+	})
+	handle(mux, rpc.WithdrawWorkflowAsk, func(ctx context.Context, in rpc.WithdrawWorkflowAskInput) (domain.WorkflowRun, error) {
+		return a.WithdrawWorkflowAsk(lifetime, in.Wait, in.Reason)
+	})
+	handle(mux, rpc.WorkflowRun, func(ctx context.Context, in domain.WorkflowRunID) (rpc.Pair[workflow.RunDetail, bool], error) {
+		first, second, err := a.WorkflowRun(ctx, in)
+		return rpc.Pair[workflow.RunDetail, bool]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.UIAddProject, func(ctx context.Context, in string) (domain.Project, error) { return backend.AddProject(ctx, in) })
+	handle(mux, rpc.UIGetThread, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
+		return backend.GetThread(ctx, in)
+	})
+	handle(mux, rpc.UICreateThread, func(ctx context.Context, in tui.CreateThreadInput) (domain.ThreadProjection, error) {
+		return backend.CreateThread(ctx, in)
+	})
+	handle(mux, rpc.UIForkThread, func(ctx context.Context, in tui.ForkThreadInput) (domain.ThreadProjection, error) {
+		return backend.ForkThread(ctx, in)
+	})
+	handle(mux, rpc.UIMergeBackThread, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
+		return backend.MergeBackThread(ctx, in)
+	})
+	handle(mux, rpc.UISwitchProvider, func(ctx context.Context, in rpc.UISwitchProviderInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.SwitchProvider(ctx, in.ThreadID, in.Selection)
+	})
+	handle(mux, rpc.UISendMessage, func(ctx context.Context, in tui.SendMessageInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.SendMessage(ctx, in)
+	})
+	handle(mux, rpc.UIEditQueuedRun, func(ctx context.Context, in tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
+		return backend.EditQueuedRun(ctx, in)
+	})
+	handle(mux, rpc.UIDispatch, func(ctx context.Context, in rpc.Command) (domain.ThreadProjection, error) {
+		return backend.Dispatch(ctx, in.Command)
+	})
+	handle(mux, rpc.UIDiffCheckpoint, func(ctx context.Context, in rpc.UIDiffCheckpointInput) (*checkpoint.DiffResult, error) {
+		return backend.DiffCheckpoint(ctx, in.ThreadID, in.CheckpointID)
+	})
+	handle(mux, rpc.UIDiffThread, func(ctx context.Context, in domain.ThreadID) (*checkpoint.DiffResult, error) {
+		return backend.DiffThread(ctx, in)
+	})
+	handle(mux, rpc.UIRollbackCheckpoint, func(ctx context.Context, in tui.RollbackCheckpointInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.RollbackCheckpoint(ctx, in)
+	})
+	handle(mux, rpc.UIListProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
+		return backend.ListProviders(ctx)
+	})
+	handle(mux, rpc.UIDiscoverProviderModels, func(ctx context.Context, in rpc.Empty) (map[domain.ProviderInstanceID]provider.ProbeResult, error) {
+		return backend.DiscoverProviderModels(ctx), nil
+	})
+	handle(mux, rpc.UIListWorkflows, func(ctx context.Context, in domain.ProjectID) ([]tui.WorkflowOverview, error) {
+		return backend.ListWorkflows(ctx, in)
+	})
+	handle(mux, rpc.UIListWorkflowDefs, func(ctx context.Context, in domain.ProjectID) ([]tui.WorkflowDefinition, error) {
+		return backend.ListWorkflowDefs(ctx, in)
+	})
+	handle(mux, rpc.UIStartWorkflow, func(ctx context.Context, in rpc.UIStartWorkflowInput) (tui.WorkflowOverview, error) {
+		return backend.StartWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs)
+	})
+	handle(mux, rpc.UICancelWorkflow, func(ctx context.Context, in rpc.UICancelWorkflowInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.CancelWorkflow(ctx, in.RunID, in.Reason)
+	})
+	handle(mux, rpc.UIAnswerWorkflowAsk, func(ctx context.Context, in tui.AnswerWorkflowAskInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.AnswerWorkflowAsk(ctx, in)
+	})
+	handle(mux, rpc.UIResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.ResumeWorkflow(lifetime, in)
+	})
+}

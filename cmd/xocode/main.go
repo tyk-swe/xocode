@@ -24,7 +24,7 @@ func main() {
 		if req.Version != "" {
 			opts = append(opts, tui.WithVersion(req.Version))
 		}
-		return tui.Run(ctx, req.App.TUIBackend(), opts...)
+		return tui.Run(ctx, req.Backend, opts...)
 	}
 
 	if err := cli.Execute(ctx,

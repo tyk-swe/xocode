@@ -37,8 +37,7 @@ development may require starting with a fresh `--home` directory.
 ## Tests and changes
 
 Keep package boundaries clean and place feature logic next to its owning
-package. The repository is organized around the embedded Orchestrator V2
-architecture:
+package. The repository is organized around a local Orchestrator V2 server.
 
 - `cmd/xocode`: thin CLI/TUI binary entrypoint and signal handling.
 - `internal/domain`: core IDs, entities, commands, events, projections, and provider capability contracts (zero I/O).
@@ -49,7 +48,8 @@ architecture:
 - `internal/provider`: `ProviderAdapter` contract, registry, passive probes, and drivers (`claude`, `codex`, `acp`, `mock`).
 - `internal/workflow`: YAML workflow loader, template interpolation, durable step runner, and human ask gates.
 - `internal/config`: `config.toml` loader and atomic writer.
-- `internal/app`: embedded runtime wiring, TUI backend, workflow agent runner, and `doctor` diagnostics.
+- `internal/server`, `internal/client` and `internal/rpc` handle the local server, client connections and typed RPC contracts.
+- `internal/app`: server runtime wiring, TUI backend, workflow agent runner, and `doctor` diagnostics.
 - `internal/cli` and `internal/tui`: Cobra CLI commands and Bubble Tea interactive TUI.
 - `internal/attachment`: private copies of files and images attached to prompts.
 - `internal/mcpserver`: loopback MCP server and stdio bridge that give provider sessions the delegation tools.

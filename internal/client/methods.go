@@ -1,0 +1,296 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+func (c *Client) AnswerWorkflowAsk(ctx context.Context, id domain.WorkflowRunID, ask domain.WorkflowAskID, answer workflow.AskAnswer) (domain.WorkflowAsk, error) {
+	return rpc.AnswerWorkflowAsk.Invoke(ctx, c, rpc.AnswerWorkflowAskInput{ID: id, Ask: ask, Answer: answer})
+}
+
+func (c *Client) CancelWorkflow(ctx context.Context, id domain.WorkflowRunID, reason string) (domain.WorkflowRun, error) {
+	return rpc.CancelWorkflow.Invoke(ctx, c, rpc.CancelWorkflowInput{ID: id, Reason: reason})
+}
+
+func (c *Client) ClearIssueTracker(ctx context.Context, project domain.Project) (domain.Project, error) {
+	return rpc.ClearIssueTracker.Invoke(ctx, c, project)
+}
+
+func (c *Client) Config(ctx context.Context) (config.Config, error) {
+	return rpc.Config.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) CreateThread(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
+	request := in
+	request.AttachmentPaths = absolutePaths(in.AttachmentPaths)
+	return rpc.CreateThread.Invoke(ctx, c, request)
+}
+
+func (c *Client) DeleteThread(ctx context.Context, id domain.ThreadID, force bool) (domain.CommandReceipt, error) {
+	return rpc.DeleteThread.Invoke(ctx, c, rpc.DeleteThreadInput{ID: id, Force: force})
+}
+
+func (c *Client) DiffCheckpoint(ctx context.Context, id domain.ThreadID, cp domain.CheckpointID, full bool, stat bool) (*checkpoint.DiffResult, error) {
+	return rpc.DiffCheckpoint.Invoke(ctx, c, rpc.DiffCheckpointInput{ID: id, Checkpoint: cp, Full: full, Stat: stat})
+}
+
+func (c *Client) DiffThread(ctx context.Context, id domain.ThreadID, stat bool) (*checkpoint.DiffResult, error) {
+	return rpc.DiffThread.Invoke(ctx, c, rpc.DiffThreadInput{ID: id, Stat: stat})
+}
+
+func (c *Client) DiscoverAllProviderModels(ctx context.Context) ([]app.DiscoveredProviderModels, error) {
+	return rpc.DiscoverAllProviderModels.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) DiscoverProviderModelsFor(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, string, error) {
+	r, err := rpc.DiscoverProviderModelsFor.Invoke(ctx, c, id)
+	return r.First, r.Second, err
+}
+
+func (c *Client) Doctor(ctx context.Context, fix bool) (app.DoctorReport, error) {
+	return rpc.Doctor.Invoke(ctx, c, fix)
+}
+
+func (c *Client) EnsureProject(ctx context.Context, dir string) (domain.Project, bool, error) {
+	r, err := rpc.EnsureProject.Invoke(ctx, c, absolute(dir))
+	return r.First, r.Second, err
+}
+
+func (c *Client) FindWorkflowWait(ctx context.Context, id domain.ProjectID, address workflow.SignalAddress) (workflow.OpenWait, error) {
+	return rpc.FindWorkflowWait.Invoke(ctx, c, rpc.FindWorkflowWaitInput{ID: id, Address: address})
+}
+
+func (c *Client) ForkThread(ctx context.Context, input app.ForkInput) (orchestrator.ForkThreadResult, error) {
+	return rpc.ForkThread.Invoke(ctx, c, input)
+}
+
+func (c *Client) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
+	r, err := rpc.GetThread.Invoke(ctx, c, id)
+	return r.First, r.Second, err
+}
+
+func (c *Client) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
+	return rpc.ListFavoriteModels.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) ListProjects(ctx context.Context) ([]domain.Project, error) {
+	return rpc.ListProjects.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) ListThreads(ctx context.Context, filter app.ThreadFilter) ([]domain.ThreadShell, error) {
+	return rpc.ListThreads.Invoke(ctx, c, filter)
+}
+
+func (c *Client) ListWorkflowRuns(ctx context.Context, projectID domain.ProjectID, status domain.WorkflowRunStatus) ([]domain.WorkflowRun, error) {
+	return rpc.ListWorkflowRuns.Invoke(ctx, c, rpc.ListWorkflowRunsInput{ProjectID: projectID, Status: status})
+}
+
+func (c *Client) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error) {
+	return rpc.LoadSnapshot.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) MergeBackThread(ctx context.Context, id domain.ThreadID, runID *domain.RunID) (orchestrator.MergeBackResult, error) {
+	return rpc.MergeBackThread.Invoke(ctx, c, rpc.MergeBackThreadInput{ID: id, RunID: runID})
+}
+
+func (c *Client) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
+	_, err := rpc.MoveThread.Invoke(ctx, c, rpc.MoveThreadInput{ThreadID: threadID, Direction: direction})
+	return err
+}
+
+func (c *Client) OpenWorkflowAsks(ctx context.Context, id domain.WorkflowRunID) ([]domain.WorkflowAsk, error) {
+	return rpc.OpenWorkflowAsks.Invoke(ctx, c, id)
+}
+
+func (c *Client) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	return rpc.ProbeProvider.Invoke(ctx, c, id)
+}
+
+func (c *Client) ProbeProviders(ctx context.Context) ([]provider.ProbeResult, error) {
+	return rpc.ProbeProviders.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	return rpc.RegenerateThreadTitle.Invoke(ctx, c, threadID)
+}
+
+func (c *Client) RegisterProject(ctx context.Context, path string, title string) (domain.Project, bool, error) {
+	r, err := rpc.RegisterProject.Invoke(ctx, c, rpc.RegisterProjectInput{Path: absolute(path), Title: title})
+	return r.First, r.Second, err
+}
+
+func (c *Client) RemoveProject(ctx context.Context, project domain.Project) error {
+	_, err := rpc.RemoveProject.Invoke(ctx, c, project)
+	return err
+}
+
+func (c *Client) ResolveProject(ctx context.Context, idOrPath string) (domain.Project, error) {
+	return rpc.ResolveProject.Invoke(ctx, c, projectQuery(idOrPath))
+}
+
+func (c *Client) ResumeWorkflow(ctx context.Context, id domain.WorkflowRunID) (domain.WorkflowRun, error) {
+	return rpc.ResumeWorkflow.Invoke(ctx, c, id)
+}
+
+func (c *Client) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restore bool, force bool) (domain.CommandReceipt, error) {
+	return rpc.RollbackCheckpoint.Invoke(ctx, c, rpc.RollbackCheckpointInput{ID: id, Scope: scope, Checkpoint: cp, Restore: restore, Force: force})
+}
+
+func (c *Client) SendPrompt(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
+	request := in
+	request.AttachmentPaths = absolutePaths(in.AttachmentPaths)
+	return rpc.SendPrompt.Invoke(ctx, c, request)
+}
+
+func (c *Client) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error) {
+	return rpc.SetFavoriteModel.Invoke(ctx, c, rpc.SetFavoriteModelInput{Ref: ref, Favorite: favorite})
+}
+
+func (c *Client) SetIssueTracker(ctx context.Context, project domain.Project, tracker domain.IssueTracker, token string) (domain.Project, error) {
+	return rpc.SetIssueTracker.Invoke(ctx, c, rpc.SetIssueTrackerInput{Project: project, Tracker: tracker, Token: token})
+}
+
+func (c *Client) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value json.RawMessage) (domain.WorkflowRun, error) {
+	return rpc.SignalWorkflow.Invoke(ctx, c, rpc.SignalWorkflowInput{Wait: wait, Value: value})
+}
+
+func (c *Client) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string) (domain.WorkflowRun, error) {
+	return rpc.StartWorkflow.Invoke(ctx, c, rpc.StartWorkflowInput{ProjectID: projectID, Name: workflowName(name), Inputs: inputs, DedupeKey: dedupeKey})
+}
+
+func (c *Client) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
+	return rpc.Submit.Invoke(ctx, c, rpc.Command{Command: command})
+}
+
+func (c *Client) SwitchProvider(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (orchestrator.SwitchProviderResult, domain.ModelSelection, error) {
+	r, err := rpc.SwitchProvider.Invoke(ctx, c, rpc.SwitchProviderInput{ID: id, Explicit: explicit})
+	return r.First, r.Second, err
+}
+
+func (c *Client) WaitEffects(ctx context.Context, id domain.CommandID) error {
+	_, err := rpc.WaitEffects.Invoke(ctx, c, id)
+	return err
+}
+
+func (c *Client) WaitForSentMessage(ctx context.Context, threadID domain.ThreadID, messageID domain.MessageID) (domain.Run, domain.ThreadProjection, error) {
+	r, err := rpc.WaitForSentMessage.Invoke(ctx, c, rpc.WaitForSentMessageInput{ThreadID: threadID, MessageID: messageID})
+	return r.First, r.Second, err
+}
+
+func (c *Client) WaitThread(ctx context.Context, id domain.ThreadID) error {
+	_, err := rpc.WaitThread.Invoke(ctx, c, id)
+	return err
+}
+
+func (c *Client) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error) {
+	return rpc.WithdrawWorkflowAsk.Invoke(ctx, c, rpc.WithdrawWorkflowAskInput{Wait: wait, Reason: reason})
+}
+
+func (c *Client) WorkflowRun(ctx context.Context, id domain.WorkflowRunID) (workflow.RunDetail, bool, error) {
+	r, err := rpc.WorkflowRun.Invoke(ctx, c, id)
+	return r.First, r.Second, err
+}
+
+func (c *UI) AddProject(ctx context.Context, path string) (domain.Project, error) {
+	return rpc.UIAddProject.Invoke(ctx, c, absolute(path))
+}
+
+func (c *UI) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
+	return rpc.UIGetThread.Invoke(ctx, c, threadID)
+}
+
+func (c *UI) CreateThread(ctx context.Context, input tui.CreateThreadInput) (domain.ThreadProjection, error) {
+	request := input
+	request.AttachmentPaths = absolutePaths(input.AttachmentPaths)
+	return rpc.UICreateThread.Invoke(ctx, c, request)
+}
+
+func (c *UI) ForkThread(ctx context.Context, input tui.ForkThreadInput) (domain.ThreadProjection, error) {
+	return rpc.UIForkThread.Invoke(ctx, c, input)
+}
+
+func (c *UI) MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
+	return rpc.UIMergeBackThread.Invoke(ctx, c, forkID)
+}
+
+func (c *UI) SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error {
+	_, err := rpc.UISwitchProvider.Invoke(ctx, c, rpc.UISwitchProviderInput{ThreadID: threadID, Selection: selection})
+	return err
+}
+
+func (c *UI) SendMessage(ctx context.Context, input tui.SendMessageInput) error {
+	request := input
+	request.AttachmentPaths = absolutePaths(input.AttachmentPaths)
+	_, err := rpc.UISendMessage.Invoke(ctx, c, request)
+	return err
+}
+
+func (c *UI) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
+	request := input
+	request.AttachmentPaths = absolutePaths(input.AttachmentPaths)
+	return rpc.UIEditQueuedRun.Invoke(ctx, c, request)
+}
+
+func (c *UI) Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error) {
+	return rpc.UIDispatch.Invoke(ctx, c, rpc.Command{Command: cmd})
+}
+
+func (c *UI) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
+	return rpc.UIDiffCheckpoint.Invoke(ctx, c, rpc.UIDiffCheckpointInput{ThreadID: threadID, CheckpointID: checkpointID})
+}
+
+func (c *UI) DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error) {
+	return rpc.UIDiffThread.Invoke(ctx, c, threadID)
+}
+
+func (c *UI) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {
+	_, err := rpc.UIRollbackCheckpoint.Invoke(ctx, c, input)
+	return err
+}
+
+func (c *UI) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) {
+	return rpc.UIListProviders.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *UI) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
+	models, _ := rpc.UIDiscoverProviderModels.Invoke(ctx, c, rpc.Empty{})
+	return models
+}
+
+func (c *UI) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {
+	return rpc.UIListWorkflows.Invoke(ctx, c, projectID)
+}
+
+func (c *UI) ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowDefinition, error) {
+	return rpc.UIListWorkflowDefs.Invoke(ctx, c, projectID)
+}
+
+func (c *UI) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any) (tui.WorkflowOverview, error) {
+	return rpc.UIStartWorkflow.Invoke(ctx, c, rpc.UIStartWorkflowInput{ProjectID: projectID, Name: workflowName(name), Inputs: inputs})
+}
+
+func (c *UI) CancelWorkflow(ctx context.Context, runID domain.WorkflowRunID, reason string) error {
+	_, err := rpc.UICancelWorkflow.Invoke(ctx, c, rpc.UICancelWorkflowInput{RunID: runID, Reason: reason})
+	return err
+}
+
+func (c *UI) AnswerWorkflowAsk(ctx context.Context, input tui.AnswerWorkflowAskInput) error {
+	_, err := rpc.UIAnswerWorkflowAsk.Invoke(ctx, c, input)
+	return err
+}
+
+func (c *UI) ResumeWorkflow(ctx context.Context, runID domain.WorkflowRunID) error {
+	_, err := rpc.UIResumeWorkflow.Invoke(ctx, c, runID)
+	return err
+}

@@ -30,11 +30,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -105,7 +107,7 @@ func executeCLI(
 	}
 
 	root := cli.NewRootCommand(
-		cli.WithAppOptions(appOpts...),
+		withTestServer(appOpts...),
 		cli.WithStreams(stdout, stderr),
 	)
 	root.SetArgs(fullArgs)
@@ -153,9 +155,8 @@ func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
 	adapter := mock.New(mock.WithInstanceID("mock"))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter))
-	check.NoError(t, err, "app.Open")
-	defer func() { _ = a.Close(context.Background()) }()
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(adapter))
+	a := srv.App
 	project, _, err := a.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "EnsureProject")
 	for _, title := range []string{"first", "second"} {
@@ -449,7 +450,7 @@ steps:
 	var tuiCalled bool
 	var stdout, stderr bytes.Buffer
 	root := cli.NewRootCommand(
-		cli.WithAppOptions(app.WithExtraAdapters(mock1)),
+		withTestServer(app.WithExtraAdapters(mock1)),
 		cli.WithStreams(&stdout, &stderr),
 		cli.WithTUIRunner(func(ctx context.Context, req cli.TUIRequest) error {
 			tuiCalled = true
@@ -459,7 +460,7 @@ steps:
 			if req.Version == "" {
 				t.Errorf("expected non-empty version passed to TUI runner")
 			}
-			snap, err := req.App.TUIBackend().LoadSnapshot(ctx)
+			snap, err := req.Backend.LoadSnapshot(ctx)
 			if err != nil {
 				return err
 			}
@@ -1009,9 +1010,8 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 		}, extra...)...)
 	}
 
-	owner, err := open()
-	check.NoError(t, err, "open owner")
-	defer func() { _ = owner.Close(context.Background()) }()
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter))
+	owner := srv.App
 	project, _, err := owner.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "add project")
 	created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
@@ -1045,20 +1045,10 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 			t.Errorf("%v should work while the home is in use: %v", args, err)
 		}
 	}
-	if _, _, err := runCLI(t, homeDir, adapters, "thread", "send", string(threadID), "again"); err == nil ||
-		!strings.Contains(err.Error(), "--queue or --steer") {
-		t.Errorf("a plain send should say how to reach the running process, got %v", err)
-	}
-	for _, args := range [][]string{
-		{"thread", "send", string(threadID), "again"},
-		{"thread", "delete", string(threadID)},
-		{"project", "remove", string(project.ID)},
-		{"workflow", "resume", "wfr_missing"},
-		{"doctor", "--fix"},
-	} {
-		if _, _, err := runCLI(t, homeDir, adapters, args...); !errors.Is(err, app.ErrHomeInUse) {
-			t.Errorf("%v should be refused while the home is in use, got %v", args, err)
-		}
+	mustRunCLI(t, homeDir, adapters, "thread", "rename", string(threadID), "Renamed while busy")
+	updated, _, err := owner.GetThread(ctx, threadID)
+	if err != nil || updated.Thread.Title != "Renamed while busy" {
+		t.Fatalf("rename while busy: %v", err)
 	}
 	if second, err := open(); !errors.Is(err, app.ErrHomeInUse) {
 		_ = second.Close(context.Background())
@@ -1094,19 +1084,14 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("wait for the second request: %v", err)
 	}
-	check.NoError(t, owner.Close(context.Background()), "close owner")
-
-	reader, err := open(app.WithSharedRead())
-	check.NoError(t, err, "open reader")
-	defer func() { _ = reader.Close(context.Background()) }()
+	check.NoError(t, srv.Close(), "stop server")
+	reader := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter)).App
 	settled, _, err := reader.Engine().Threads.GetThreadProjection(ctx, threadID)
 	check.NoError(t, err, "read settled thread")
 	if domain.IsRunActive(settled.Runs[1].Status) || settled.RuntimeRequests[1].Status == domain.RuntimeRequestPending {
 		t.Fatalf("a read should settle what the exited process left open: run=%s request=%s", settled.Runs[1].Status, settled.RuntimeRequests[1].Status)
 	}
-	next, err := open()
-	check.NoError(t, err, "an open reader should not keep the home from being used")
-	_ = next.Close(context.Background())
+
 }
 
 func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
@@ -1117,13 +1102,8 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	owner, err := app.Open(ctx,
-		app.WithHomeDir(homeDir),
-		app.WithExtraAdapters(mockAdapter),
-		app.WithWorkerPollInterval(10*time.Millisecond),
-	)
-	check.NoError(t, err, "open owner")
-	defer func() { _ = owner.Close(context.Background()) }()
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter))
+	owner := srv.App
 	project, _, err := owner.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "add project")
 	mockAdapter.EnqueueScript(mock.TurnScript{
@@ -1242,9 +1222,8 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithWorkerPollInterval(10*time.Millisecond))
-	check.NoError(t, err, "open owner")
-	defer func() { _ = owner.Close(context.Background()) }()
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter))
+	owner := srv.App
 	repoDir := newCLIRepo(t, "deploy")
 	project, _, err := owner.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "add project")
@@ -1355,7 +1334,7 @@ func TestApprovingFromTheCLIOnlyPicksADecisionTheRequestOffers(t *testing.T) {
 	}
 }
 
-func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
+func TestAWaitingCommandIgnoresOtherThreads(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := newCLIRepo(t, "shared")
@@ -1364,6 +1343,7 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	serveTest(t, homeDir, app.WithExtraAdapters(adapters...))
 	out := mustRunCLI(t, homeDir, adapters,
 		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--title", "other", "--json")
 	var other struct {
@@ -1402,10 +1382,13 @@ func TestAWaitingCommandPrintsApprovalsOfWorkItKeepsWaitingOn(t *testing.T) {
 	pending := waitForThread(t, homeDir, adapters, string(other.Thread.ID), "the other approval", func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
-	printed := printedCommand(t, ctx, &stderr, done, string(pending.RuntimeRequests[0].ID)+" --decision accept")
-	mustRunCLI(t, homeDir, adapters, printed[3:]...)
+
 	mustRunCLI(t, homeDir, adapters, "thread", "send", mine, "finish", "--steer", "--wait=false")
 	check.NoError(t, <-done, "thread start")
+	if strings.Contains(stderr.String(), string(pending.RuntimeRequests[0].ID)) {
+		t.Fatal("reported another client's approval")
+	}
+	mustRunCLI(t, homeDir, adapters, "thread", "approve", string(other.Thread.ID), string(pending.RuntimeRequests[0].ID))
 	if !strings.Contains(stdout.String(), "Mine is done.") {
 		t.Fatalf("the waiting command should print its own reply, got %q", stdout.String())
 	}
@@ -1541,6 +1524,8 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 	adapters := []provider.ProviderAdapter{mockAdapter}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	serveTest(t, homeDir, app.WithExtraAdapters(adapters...))
 	run := func(args ...string) string {
 		t.Helper()
 		return mustRunCLI(t, homeDir, adapters, args...)
@@ -1659,7 +1644,7 @@ func TestQueuedMessagesReportTheirOutcomeAndCanBeManaged(t *testing.T) {
 	}
 }
 
-func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
+func TestInterruptingAWaitingCommandLeavesItsThreadRunning(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
 	repoDir := newCLIRepo(t, "interrupted")
@@ -1669,6 +1654,8 @@ func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 	)}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+
+	serveTest(t, homeDir, app.WithExtraAdapters(adapters...))
 	commandCtx, interrupt := context.WithCancel(ctx)
 	defer interrupt()
 	var stdout, stderr lockedBuffer
@@ -1690,17 +1677,14 @@ func TestInterruptingAWaitingCommandStopsItsThread(t *testing.T) {
 	waitForThread(t, homeDir, adapters, threadID, "the running turn", providerTurnRunning(0))
 
 	interrupt()
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "interrupted") {
-		t.Fatalf("an interrupted command should say so, got %v", err)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected wait cancellation, got %v", err)
 	}
-	proj := showThread(t, homeDir, adapters, threadID)
-	if proj.Runs[0].Status != domain.RunStatusInterrupted || proj.ProviderTurns[0].Status != domain.ProviderTurnInterrupted {
-		t.Fatalf("the provider turn should have been interrupted, got run=%s turn=%s",
-			proj.Runs[0].Status, proj.ProviderTurns[0].Status)
+	if !providerTurnRunning(0)(showThread(t, homeDir, adapters, threadID)) {
+		t.Fatal("closing client stopped the provider")
 	}
-	if left := unsettledEffects(t, homeDir); left != 0 {
-		t.Fatalf("%d effects left unfinished", left)
-	}
+	mustRunCLI(t, homeDir, adapters, "thread", "stop", threadID)
+	waitForThread(t, homeDir, adapters, threadID, "explicit stop", func(p domain.ThreadProjection) bool { return p.Runs[0].Status == domain.RunStatusInterrupted })
 }
 
 func TestAttachedFilesReachTheProviderAndRejectedOnesLeaveNothingBehind(t *testing.T) {
@@ -1816,6 +1800,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	serveTest(t, homeDir, app.WithExtraAdapters(adapters...))
 	var stdout, stderr lockedBuffer
 	done := make(chan error, 1)
 	go func() {
@@ -2151,9 +2136,8 @@ steps:
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		owner, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
-		check.NoError(t, err, "open owner app")
-		defer func() { _ = owner.Close(context.Background()) }()
+		srv := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		owner := srv.App
 
 		project, _, err := owner.EnsureProject(ctx, repoDir)
 		check.NoError(t, err, "EnsureProject")
@@ -2262,6 +2246,7 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 		}
 
 		rootPath := cli.NewRootCommand(
+			withTestServer(app.WithWorkerCount(2)),
 			cli.WithStreams(&stdout, &stderr),
 			cli.WithTUIRunner(func(context.Context, cli.TUIRequest) error { return nil }),
 		)
@@ -2281,6 +2266,7 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 		var gotReq cli.TUIRequest
 		var stdout, stderr bytes.Buffer
 		root := cli.NewRootCommand(
+			withTestServer(app.WithWorkerCount(2)),
 			cli.WithStreams(&stdout, &stderr),
 			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
 			cli.WithTUIRunner(func(_ context.Context, req cli.TUIRequest) error {
@@ -2335,7 +2321,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		root := cli.NewRootCommand(
-			cli.WithAppOptions(
+			withTestServer(
 				app.WithExtraAdapters(adapters...),
 				app.WithWorkerCount(2),
 				app.WithWorkerPollInterval(10*time.Millisecond),
@@ -2391,36 +2377,16 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		}
 	})
 
-	t.Run("--wait=false rejects standalone turns and returns immediately when relayed", func(t *testing.T) {
-		standaloneHome := t.TempDir()
-		standaloneRepo := newCLIRepo(t, "standalone-repo")
-		standaloneAdapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
-
-		if _, _, err := runCLI(t, standaloneHome, standaloneAdapters,
-			"thread", "start", "Say hello", "--project", standaloneRepo, "--provider", "mock", "--model", "mock-1", "--wait=false"); err == nil ||
-			!strings.Contains(err.Error(), "no background daemon") {
-			t.Fatalf("expected standalone thread start with prompt and --wait=false to fail cleanly, got: %v", err)
-		}
-
-		idleOut := mustRunCLI(t, standaloneHome, standaloneAdapters,
-			"thread", "start", "--project", standaloneRepo, "--provider", "mock", "--model", "mock-1", "--title", "Idle", "--wait=false", "--json")
-		var idleResp struct {
-			Thread domain.AppThread `json:"thread"`
-		}
-		if err := json.Unmarshal([]byte(idleOut), &idleResp); err != nil || idleResp.Thread.ID == "" {
-			t.Fatalf("unexpected idle thread JSON: %s (err=%v)", idleOut, err)
-		}
-		if _, _, err := runCLI(t, standaloneHome, standaloneAdapters,
-			"thread", "send", string(idleResp.Thread.ID), "Say hello", "--wait=false"); err == nil ||
-			!strings.Contains(err.Error(), "running xocode session") {
-			t.Fatalf("expected standalone thread send --wait=false to fail cleanly, got: %v", err)
-		}
-		showAfter := mustRunCLI(t, standaloneHome, standaloneAdapters, "thread", "show", string(idleResp.Thread.ID), "--json")
-		var projAfter domain.ThreadProjection
-		check.NoError(t, json.Unmarshal([]byte(showAfter), &projAfter), "unmarshal projAfter")
-		if len(projAfter.Runs) != 0 {
-			t.Fatalf("expected no interrupted runs left behind, got %d runs", len(projAfter.Runs))
-		}
+	t.Run("--wait=false returns with a live turn", func(t *testing.T) {
+		home := t.TempDir()
+		repo := newCLIRepo(t, "standalone-repo")
+		adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+		serveTest(t, home, app.WithExtraAdapters(adapter))
+		detached := mustRunCLI(t, home, nil, "thread", "start", "Say hello", "--project", repo, "--provider", "mock", "--model", "mock-1", "--wait=false", "--json")
+		var started struct{ Thread domain.AppThread }
+		check.NoError(t, json.Unmarshal([]byte(detached), &started), "read detached thread")
+		waitForThread(t, home, nil, string(started.Thread.ID), "detached turn", providerTurnRunning(0))
+		mustRunCLI(t, home, nil, "thread", "stop", string(started.Thread.ID))
 
 		waitHome := t.TempDir()
 		waitRepo := newCLIRepo(t, "wait-repo")
@@ -2441,9 +2407,8 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		owner, err := app.Open(ctx, app.WithHomeDir(waitHome), app.WithExtraAdapters(blocker), app.WithDisableCheckpoints(true))
-		check.NoError(t, err, "open owner")
-		defer func() { _ = owner.Close(context.Background()) }()
+		srv := serveTest(t, waitHome, app.WithExtraAdapters(blocker), app.WithDisableCheckpoints(true))
+		owner := srv.App
 
 		proj, _, err := owner.EnsureProject(ctx, waitRepo)
 		check.NoError(t, err, "EnsureProject")
@@ -2790,7 +2755,7 @@ func runWithStdin(t *testing.T, homeDir, stdin string, args ...string) (string, 
 		return fakeLinearTeam(r)
 	})
 	root := cli.NewRootCommand(
-		cli.WithAppOptions(app.WithHTTPClient(&http.Client{Transport: linear})),
+		withTestServer(app.WithHTTPClient(&http.Client{Transport: linear})),
 		cli.WithStreams(&stdout, &stderr),
 	)
 	root.SetIn(strings.NewReader(stdin))
@@ -2922,9 +2887,9 @@ func TestCLIAndTUIThreadDefaults(t *testing.T) {
 	if _, _, err := runCLI(t, home, adapters, "thread", "switch-provider", string(created.Thread.ID), "--provider", "restricted"); err == nil || !strings.Contains(err.Error(), "runtime mode") {
 		t.Fatalf("incompatible CLI switch returned %v", err)
 	}
-	a := open()
-	defer a.Close(context.Background())
-	backend := a.TUIBackend()
+	srv := serveTest(t, home, app.WithExtraAdapters(adapters...))
+	a := srv.App
+	backend := remoteBackend(t, ctx, home)
 	cliThread, err := backend.GetThread(ctx, created.Thread.ID)
 	check.NoError(t, err, "load CLI thread")
 	uiThread, err := backend.CreateThread(ctx, tui.CreateThreadInput{
@@ -2989,10 +2954,8 @@ steps:
 	if first.Run.ID == "" || first.Run.ID != repeated.Run.ID || len(first.Asks) != 1 {
 		t.Fatalf("repeat created a different run or lost its ask, %+v %+v", first, repeated)
 	}
-	a, err := app.Open(ctx, app.WithHomeDir(home))
-	check.NoError(t, err, "open workflow owner")
-	defer a.Close(context.Background())
-	backend := a.TUIBackend()
+	serveTest(t, home)
+	backend := remoteBackend(t, ctx, home)
 	project, err := backend.AddProject(ctx, repo)
 	check.NoError(t, err, "load project")
 	runs, err := backend.ListWorkflows(ctx, project.ID)
@@ -3039,4 +3002,44 @@ func TestUnsupportedModeReportedBeforeWorktreeCreation(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "runtime mode") {
 		t.Fatalf("expected a permission error before Git tried to create a worktree, got %v", err)
 	}
+}
+
+func serveTest(t *testing.T, home string, opts ...app.Option) *server.Server {
+	t.Helper()
+	srv, err := server.Start(context.Background(), home, opts...)
+	check.NoError(t, err, "start server")
+	t.Cleanup(func() { check.NoError(t, srv.Close(), "stop server") })
+	return srv
+}
+
+func remoteBackend(t *testing.T, ctx context.Context, home string) tui.Backend {
+	t.Helper()
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "connect")
+	t.Cleanup(c.Close)
+	b, err := c.TUIBackend(ctx)
+	check.NoError(t, err, "backend")
+	return b
+}
+
+func withTestServer(opts ...app.Option) cli.Option {
+	return cli.WithConnector(func(ctx context.Context, home string) (*client.Client, func(), error) {
+		c, err := client.Dial(ctx, home)
+		if err == nil {
+			return c, c.Close, nil
+		}
+		if !errors.Is(err, client.ErrStopped) {
+			return nil, nil, err
+		}
+		srv, err := server.Start(context.Background(), home, opts...)
+		if err != nil {
+			return nil, nil, err
+		}
+		c, err = client.Dial(ctx, home)
+		if err != nil {
+			_ = srv.Close()
+			return nil, nil, err
+		}
+		return c, func() { c.Close(); _ = srv.Close() }, nil
+	})
 }

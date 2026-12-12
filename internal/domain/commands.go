@@ -360,11 +360,10 @@ type QueuedRunEditCommand struct {
 
 type RuntimeRequestRespondCommand struct {
 	BaseCommand
-	RequestID  RuntimeRequestID  `json:"requestId"`
-	Decision   *ApprovalDecision `json:"decision,omitempty"`
-	Feedback   string            `json:"feedback,omitempty"`
-	Answers    UserInputAnswers  `json:"answers,omitempty"`
-	AnswersRef SecretRef         `json:"answersRef,omitempty"`
+	RequestID RuntimeRequestID  `json:"requestId"`
+	Decision  *ApprovalDecision `json:"decision,omitempty"`
+	Feedback  string            `json:"feedback,omitempty"`
+	Answers   UserInputAnswers  `json:"answers,omitempty"`
 }
 
 type CheckpointRollbackCommand struct {

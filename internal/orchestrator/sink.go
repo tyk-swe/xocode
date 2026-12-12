@@ -14,10 +14,11 @@ import (
 const defaultSubscriberBuffer = 256
 
 type LiveEvent struct {
-	Sequence   int64
-	ThreadID   domain.ThreadID
-	Event      domain.StoredEvent
-	Projection *domain.ThreadProjection
+	ProjectsChanged bool
+	Sequence        int64
+	ThreadID        domain.ThreadID
+	Event           domain.StoredEvent
+	Projection      *domain.ThreadProjection
 }
 
 type Subscription struct {
@@ -274,4 +275,10 @@ func sendLive(subs map[uint64]*Subscription, base LiveEvent, proj domain.ThreadP
 			sub.dropped.Add(1)
 		}
 	}
+}
+
+func (s *EventSink) projectsChanged() {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	sendLive(s.global, LiveEvent{ProjectsChanged: true}, domain.ThreadProjection{}, false)
 }

@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -53,7 +53,7 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 
 			projectDir := ""
 			if strings.TrimSpace(projectFlag) != "" {
-				if err := st.withReader(cmd, func(ctx context.Context, a *app.App) error {
+				if err := st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 					if p, err := a.ResolveProject(ctx, projectFlag); err == nil {
 						projectDir = p.WorkspaceRoot
 					} else {
@@ -84,16 +84,19 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func (s *rootState) watchWorkflowExec(ctx context.Context, a *app.App, errOut io.Writer, fn func() (domain.WorkflowRun, error)) (domain.WorkflowRun, error) {
+func (s *rootState) watchWorkflowExec(ctx context.Context, a *client.Client, errOut io.Writer, fn func() (domain.WorkflowRun, error)) (domain.WorkflowRun, error) {
 	stopWatching := s.watchRequests(ctx, a, errOut, everyThread)
 	defer stopWatching()
 	run, err := fn()
-	return run, errors.Join(err, a.Drain(ctx))
+	if ctx.Err() != nil {
+		return run, fmt.Errorf("stopped waiting, accepted work continues on the server (see xocode workflow list): %w", ctx.Err())
+	}
+	return run, err
 }
 
 func (s *rootState) writeWorkflowRunResult(
 	cmd *cobra.Command,
-	a *app.App,
+	a *client.Client,
 	run domain.WorkflowRun,
 	detailRunID domain.WorkflowRunID,
 	runErr error,
@@ -137,7 +140,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 		Short: "Start a durable workflow by definition name or YAML file path",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				project, err := resolveProjectForFlag(ctx, a, projectFlag, true)
 				if err != nil {
 					return err
@@ -184,7 +187,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return withResolved(cmd, st.withReader, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
+			return withResolved(cmd, st.withClient, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, projectID domain.ProjectID) error {
 				runs, err := a.ListWorkflowRuns(ctx, projectID, status)
 				if err != nil {
 					return err
@@ -210,7 +213,7 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 		Short: "Show a workflow run, its checkpointed steps, and asks",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withReader, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				detail, ok, err := a.WorkflowRun(ctx, runID)
 				if err != nil {
 					return err
@@ -270,7 +273,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		Short: "List pending human approval/decision ask gates",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withReader, runFlag, resolveOptionalWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, runFlag, resolveOptionalWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				asks, err := a.OpenWorkflowAsks(ctx, runID)
 				if err != nil {
 					return err
@@ -318,7 +321,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("provide --choice or --text")
 			}
 
-			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				detail, ok, err := a.WorkflowRun(ctx, runID)
 				if err != nil {
 					return err
@@ -336,7 +339,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 					Reason: reason,
 				})
 				if err != nil {
-					return errors.Join(err, a.Drain(ctx))
+					return err
 				}
 
 				var resumedRun *domain.WorkflowRun
@@ -349,8 +352,6 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 						resumedRun = &r
 					}
 					resumeErr = rerr
-				} else {
-					resumeErr = a.Drain(ctx)
 				}
 
 				if st.asJSON {
@@ -400,7 +401,7 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 		Short: "Wake a waiting workflow step with a JSON value and resume its run",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withWriter, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
+			return withResolved(cmd, st.withClient, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, projectID domain.ProjectID) error {
 				runID, err := resolveOptionalWorkflowRunID(ctx, a, runFlag)
 				if err != nil {
 					return err
@@ -441,7 +442,7 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 		Short: "End an open workflow question unanswered and resume its run",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				wait, err := a.FindWorkflowWait(ctx, "", workflow.SignalAddress{RunID: runID, Wait: args[1]})
 				if err != nil {
 					return err
@@ -465,7 +466,7 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 		Short: "Resume a paused, interrupted, or failed workflow run from its last checkpointed step",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
 					return a.ResumeWorkflow(ctx, runID)
 				})
@@ -484,9 +485,9 @@ func newWorkflowCancelCmd(st *rootState) *cobra.Command {
 		Short: "Cancel an active or paused workflow run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withController, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
+			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
 				run, err := a.CancelWorkflow(ctx, runID, reason)
-				if err = errors.Join(err, a.Drain(ctx)); err != nil {
+				if err != nil {
 					return err
 				}
 				return st.writeResult(cmd, run, "Cancelled workflow run %s (%s)\n", run.ID, run.Detail)

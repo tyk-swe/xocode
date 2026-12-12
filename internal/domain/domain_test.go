@@ -316,9 +316,6 @@ func TestBuildThreadShellCountsSubagents(t *testing.T) {
 	if shell.RunningNativeCount != 1 {
 		t.Fatalf("RunningNativeCount = %d, want 1", shell.RunningNativeCount)
 	}
-	if !proj.AwaitsDelegatedWork() {
-		t.Fatal("expected AwaitsDelegatedWork to report true when subagents are running")
-	}
 }
 
 func TestFollowUpRunsAreOnlyThoseLinkedToTheAttempt(t *testing.T) {
@@ -347,6 +344,14 @@ func TestFollowUpRunsAreOnlyThoseLinkedToTheAttempt(t *testing.T) {
 	add(RunStatusCompleted, reportOfTaskFrom(unrelated), nil)
 	add(RunStatusCompleted, prompt(), &session)
 
+	running := add(RunStatusRunning, prompt(), &session)
+	if proj.AwaitsDelegatedWork(attempt) || !proj.AwaitsDelegatedWork(unrelated) {
+		t.Fatal("a continuation should keep only its own sender waiting")
+	}
+	proj.Subagents = append(proj.Subagents, Subagent{RunID: &nestedReport.ID, Status: SubagentStatusRunning})
+	if !proj.AwaitsDelegatedWork(attempt) || proj.AwaitsDelegatedWork(running) {
+		t.Fatal("a nested subagent should keep only its own task chain waiting")
+	}
 	got := proj.FollowUpRuns(attempt)
 	want := []RunID{report.ID, continuation.ID, nestedReport.ID}
 	if !slices.EqualFunc(got, want, func(run Run, id RunID) bool { return run.ID == id }) {
@@ -362,13 +367,20 @@ func TestTaskResultRunsAfterLeaveOutWakesThatNeverStarted(t *testing.T) {
 	}
 	sent := Run{ID: NewRunID(), Ordinal: 1, Status: RunStatusCompleted}
 	reports := []Run{report(RunStatusCompleted, &started), report(RunStatusCancelled, nil), report(RunStatusCancelled, &started)}
-	proj := ThreadProjection{Runs: []Run{sent}}
+	proj := ThreadProjection{Runs: []Run{sent}, Subagents: []Subagent{{RunID: &sent.ID, ChildThreadID: &child, Status: SubagentStatusCompleted}}}
 	for i, run := range reports {
 		run.Ordinal = i + 2
 		proj.Runs = append(proj.Runs, run)
 		proj.Messages = append(proj.Messages, ConversationMessage{ID: run.UserMessageID, CreatedBy: ActorAgent, SenderThreadID: &child})
 	}
 
+	other := report(RunStatusCompleted, &started)
+	other.Ordinal = 5
+	afterOther := report(RunStatusFailed, &started)
+	afterOther.Ordinal = 6
+	session := ProviderSessionID("other")
+	afterOther.ContinuesSessionID = &session
+	proj.Runs = append(proj.Runs, other, afterOther)
 	got := proj.TaskResultRunsAfter(sent)
 	want := []RunID{reports[0].ID, reports[2].ID}
 	if !slices.EqualFunc(got, want, func(run Run, id RunID) bool { return run.ID == id }) {

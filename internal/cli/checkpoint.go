@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
@@ -36,7 +36,7 @@ func newCheckpointListCmd(st *rootState) *cobra.Command {
 		Short: "List captured checkpoints for a thread",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withReader, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				return writeList(st, cmd, proj.Checkpoints,
 					fmt.Sprintf("No checkpoints captured for thread %s.", proj.Thread.ID),
 					"ORD\tID\tSTATUS\tCOMMIT\tFILES\tREF",
@@ -65,13 +65,8 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 		Short: "Show unified diff or file stats for a checkpoint or full thread",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withReader, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
-				var diffOpts []checkpoint.DiffOption
-				if statFlag {
-					diffOpts = append(diffOpts, checkpoint.WithStatOnly(true))
-				}
-
 				var res *checkpoint.DiffResult
 				var err error
 				if strings.TrimSpace(checkpointFlag) != "" {
@@ -79,10 +74,10 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 					if cerr != nil {
 						return cerr
 					}
-					res, err = a.DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
+					res, err = a.DiffCheckpoint(ctx, tid, cp.ID, fullFlag, statFlag)
 				} else {
 					if len(proj.Checkpoints) > 0 {
-						res, err = a.DiffThread(ctx, tid, diffOpts...)
+						res, err = a.DiffThread(ctx, tid, statFlag)
 					}
 					if len(proj.Checkpoints) == 0 || errors.Is(err, checkpoint.ErrCheckpointNotFound) {
 						if st.asJSON {
@@ -146,7 +141,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 		Short: "Roll back provider conversation and workspace files to a checkpoint",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withWriter, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
 				targetCP, err := resolveCheckpoint(proj.Checkpoints, args[1])
 				if err != nil {
@@ -155,10 +150,10 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 
 				receipt, err := a.RollbackCheckpoint(ctx, tid, targetCP.ScopeID, targetCP.ID, !noFilesFlag, forceFlag)
 				if err != nil {
-					return errors.Join(err, a.Drain(ctx))
+					return err
 				}
 
-				drainErr := a.Drain(ctx)
+				drainErr := a.WaitThread(ctx, tid)
 				finalProj, err := loadProjection(context.WithoutCancel(ctx), a, tid)
 				if err != nil {
 					return errors.Join(drainErr, err)

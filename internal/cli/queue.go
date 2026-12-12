@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -57,7 +57,7 @@ func newQueueListCmd(st *rootState) *cobra.Command {
 		Short: "List queued messages in the order they will run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withReader, args[0], resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				return writeList(st, cmd, queuedEntries(proj), "No queued messages.", "RUN\tSTATE\tMESSAGE",
 					func(w io.Writer, entry queuedEntry) {
 						state := "waiting"
@@ -165,13 +165,13 @@ func (s *rootState) editQueue(
 	rawThreadID string,
 	build func(domain.ThreadProjection) (string, domain.Command, error),
 ) error {
-	return withResolved(cmd, s.withController, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *app.App, proj domain.ThreadProjection) error {
+	return withResolved(cmd, s.withClient, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 		done, command, err := build(proj)
 		if err != nil {
 			return err
 		}
 		receipt, err := a.Submit(ctx, command)
-		if err = errors.Join(err, a.Drain(ctx)); err != nil {
+		if err != nil {
 			return err
 		}
 		return s.writeResult(cmd, map[string]any{"threadId": proj.Thread.ID, "receipt": receipt}, "%s\n", done)
@@ -183,7 +183,7 @@ func (s *rootState) runQueued(
 	rawThreadID string,
 	build func(domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error),
 ) error {
-	return withResolved(cmd, s.withController, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *app.App, before domain.ThreadProjection) error {
+	return withResolved(cmd, s.withClient, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *client.Client, before domain.ThreadProjection) error {
 		threadID := before.Thread.ID
 		started, command, selected, err := build(before)
 		if err != nil {
@@ -191,20 +191,13 @@ func (s *rootState) runQueued(
 		}
 		receipt, err := a.Submit(ctx, command)
 		if err != nil {
-			return errors.Join(err, a.Drain(ctx))
+			return err
 		}
 		out := cmd.OutOrStdout()
 		if !s.asJSON {
 			fmt.Fprintln(out, started)
 		}
-		if a.IsReader() {
-			if s.asJSON {
-				return s.writeJSON(cmd, map[string]any{"threadId": threadID, "receipt": receipt})
-			}
-			return nil
-		}
-
-		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr())
+		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr(), threadID)
 		after, err := loadProjection(context.WithoutCancel(ctx), a, threadID)
 		if err != nil {
 			return errors.Join(drainErr, err)

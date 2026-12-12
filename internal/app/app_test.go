@@ -758,150 +758,12 @@ func createMockThread(t *testing.T, ctx context.Context, a *app.App, projectID d
 	return thread
 }
 
-func waitForPendingRelay(t *testing.T, ctx context.Context, a *app.App, id domain.CommandID) {
-	t.Helper()
-	for {
-		if request, found, err := a.Store().Relay().Get(ctx, id); err == nil && found && request.Status == store.RelayPending {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("relay request %s never became pending: %v", id, ctx.Err())
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-}
-
-func holdHomeLock(t *testing.T, ctx context.Context, owner *app.App) *flock.Flock {
-	t.Helper()
-	lock := flock.New(owner.Store().Path() + ".lock")
-	check.NoError(t, owner.Close(ctx), "close earlier owner")
-	if held, err := lock.TryLock(); err != nil || !held {
-		t.Fatalf("hold the home: held=%v err=%v", held, err)
-	}
-	t.Cleanup(func() { _ = lock.Unlock() })
-	return lock
-}
-
 func openTestApp(t *testing.T, ctx context.Context, opts ...app.Option) *app.App {
 	t.Helper()
 	opened, err := app.Open(ctx, opts...)
 	check.NoError(t, err, "open app")
 	t.Cleanup(func() { _ = opened.Close(context.Background()) })
 	return opened
-}
-
-func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	homeDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "relay")
-	initTestGitRepo(t, repoDir)
-	adapter := mock.New(mock.WithInstanceID("mock"))
-
-	earlier := openMockApp(t, ctx, homeDir, adapter)
-	project := ensureProject(t, ctx, earlier, repoDir)
-	created := createMockThread(t, ctx, earlier, project.ID, "Relayed")
-	dbPath := earlier.Store().Path()
-	check.NoError(t, earlier.Close(ctx), "close earlier owner")
-	message := func(text string) domain.MessageDispatchCommand {
-		return domain.MessageDispatchCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
-			MessageID:   domain.NewMessageID(),
-			Text:        text,
-		}
-	}
-	crashed, err := store.Open(ctx, dbPath)
-	check.NoError(t, err, "open store")
-	stale := message("stale")
-	payload, err := json.Marshal(stale)
-	check.NoError(t, err, "encode")
-	check.NoError(t, crashed.Relay().SetOwner(ctx, "crashed-owner"), "record owner")
-	if submitted, err := crashed.Relay().Submit(ctx, stale.CommandID, stale.Type, payload); err != nil || !submitted {
-		t.Fatalf("leave a request behind: submitted=%v err=%v", submitted, err)
-	}
-	check.NoError(t, crashed.Close(), "close store")
-
-	owner := openMockApp(t, ctx, homeDir, adapter)
-	second := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	if !second.IsReader() {
-		t.Fatalf("the second app should not own the home")
-	}
-	fresh := message("fresh")
-	sent, err := second.SendMessage(ctx, fresh)
-	if err != nil || sent.RunID == nil || sent.DispatchMode.Type != domain.DispatchStartImmediately {
-		t.Fatalf("send through the owner: %+v (err=%v)", sent, err)
-	}
-	run, _, err := second.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID)
-	if err != nil || run.Status != domain.RunStatusCompleted {
-		t.Fatalf("wait for the relayed run: %s (err=%v)", run.Status, err)
-	}
-	proj, _, err := owner.Engine().Threads.GetThreadProjection(ctx, created.Thread.ID)
-	if err != nil || len(proj.Runs) != 1 || proj.Runs[0].UserMessageID != fresh.MessageID {
-		t.Fatalf("only the fresh message should have run, got %+v (err=%v)", proj.Runs, err)
-	}
-	left, _, err := owner.Store().Relay().Get(ctx, stale.CommandID)
-	if err != nil || left.Status != store.RelayExpired {
-		t.Fatalf("the request left for the crashed owner should be expired, got %q (err=%v)", left.Status, err)
-	}
-
-	accept := domain.ApprovalAccept
-	_, err = second.Submit(ctx, domain.RuntimeRequestRespondCommand{
-		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdRuntimeRequestRespond},
-		RequestID:   "req_missing",
-		Decision:    &accept,
-	})
-	if !errors.Is(err, app.ErrRelayRejected) {
-		t.Fatalf("the owner's refusal should reach the second process, got %v", err)
-	}
-}
-
-func TestRelayReportsAnOwnerThatCannotAnswer(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	homeDir := t.TempDir()
-	adapter := mock.New(mock.WithInstanceID("mock"))
-	earlier := openMockApp(t, ctx, homeDir, adapter)
-	lock := holdHomeLock(t, ctx, earlier)
-	stop := func() domain.ThreadStopCommand {
-		return domain.ThreadStopCommand{
-			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: "thr_relayed", Type: domain.CmdThreadStop},
-		}
-	}
-	expectExpired := func(from *app.App, id domain.CommandID) {
-		t.Helper()
-		request, _, err := from.Store().Relay().Get(ctx, id)
-		if err != nil || request.Status != store.RelayExpired {
-			t.Fatalf("an abandoned request must not be applied later, got %q (err=%v)", request.Status, err)
-		}
-	}
-
-	impatient := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead(), app.WithRelayClaimTimeout(300*time.Millisecond))
-	if _, err := impatient.Submit(ctx, stop()); !errors.Is(err, app.ErrRelayUnclaimed) {
-		t.Fatalf("a process that takes no requests should be reported, got %v", err)
-	}
-	check.NoError(t, impatient.Store().Relay().SetOwner(ctx, "stuck-owner"), "record owner")
-	unclaimed := stop()
-	if _, err := impatient.Submit(ctx, unclaimed); !errors.Is(err, app.ErrRelayUnclaimed) {
-		t.Fatalf("an owner that never picks the request up should be reported, got %v", err)
-	}
-	expectExpired(impatient, unclaimed.CommandID)
-
-	patient := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	orphaned := stop()
-	answered := make(chan error, 1)
-	go func() {
-		_, err := patient.Submit(ctx, orphaned)
-		answered <- err
-	}()
-	waitForPendingRelay(t, ctx, patient, orphaned.CommandID)
-	check.NoError(t, lock.Unlock(), "release the home")
-	if err := <-answered; !errors.Is(err, app.ErrRelayOwnerGone) {
-		t.Fatalf("an owner that exits should be reported, got %v", err)
-	}
-	expectExpired(patient, orphaned.CommandID)
 }
 
 func TestOpeningAHomeAnotherProcessOwnsLeavesItsSchemaAlone(t *testing.T) {
@@ -930,43 +792,11 @@ func checkOwnedHomeSchema(t *testing.T) {
 		}
 	}
 
-	for _, opts := range [][]app.Option{nil, {app.WithSharedRead()}} {
-		openCtx, stop := context.WithTimeout(ctx, 300*time.Millisecond)
-		opened, err := app.Open(openCtx, append([]app.Option{app.WithHomeDir(homeDir)}, opts...)...)
-		stop()
-		if err == nil {
-			_ = opened.Close(ctx)
-			t.Fatalf("opening a home whose owner runs an older schema should fail")
-		}
-		assertNotUpgraded(err)
+	_, err := app.Open(ctx, app.WithHomeDir(homeDir))
+	if !errors.Is(err, app.ErrHomeInUse) {
+		t.Fatalf("expected occupied home, got %v", err)
 	}
-
-	type opening struct {
-		app *app.App
-		err error
-	}
-	reader := make(chan opening, 1)
-	go func() {
-		opened, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithSharedRead())
-		reader <- opening{opened, err}
-	}()
-	synctest.Wait()
-	select {
-	case early := <-reader:
-		t.Fatalf("reader returned before the owner upgraded the schema: %v", early.err)
-	default:
-	}
-	upgraded, err := store.Open(ctx, dbPath)
-	check.NoError(t, err, "the owner upgrades the schema")
-	t.Cleanup(func() { _ = upgraded.Close() })
-	opened := <-reader
-	if opened.err != nil {
-		t.Fatalf("a reader that raced the owner's upgrade should open once it finishes: %v", opened.err)
-	}
-	t.Cleanup(func() { _ = opened.app.Close(context.Background()) })
-	if !opened.app.IsReader() {
-		t.Fatal("the reader should not take over a home another process owns")
-	}
+	assertNotUpgraded(err)
 }
 
 func TestOpeningAHomeLeftSharedByAnOlderVersionMakesItPrivate(t *testing.T) {
@@ -976,7 +806,7 @@ func TestOpeningAHomeLeftSharedByAnOlderVersionMakesItPrivate(t *testing.T) {
 	homeDir := filepath.Join(t.TempDir(), "home")
 	check.NoError(t, os.Mkdir(homeDir, 0o700))
 	check.NoError(t, os.Chmod(homeDir, 0o755))
-	openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
+	openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")))
 	info, err := os.Stat(homeDir)
 	check.NoError(t, err)
 	if mode := info.Mode().Perm(); mode&0o077 != 0 {
@@ -984,140 +814,7 @@ func TestOpeningAHomeLeftSharedByAnOlderVersionMakesItPrivate(t *testing.T) {
 	}
 }
 
-func TestAttachmentsOfARelayedMessageSurviveTheSenderGivingUpAfterTheOwnerClaimedIt(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	homeDir := t.TempDir()
-	adapter := mock.New(mock.WithInstanceID("mock"))
-	earlier := openMockApp(t, ctx, homeDir, adapter)
-	project := addTempProject(t, ctx, earlier)
-	created := createMockThread(t, ctx, earlier, project.ID, "")
-	holdHomeLock(t, ctx, earlier)
-	sender := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	check.NoError(t, sender.Store().Relay().SetOwner(ctx, "owner"), "record owner")
-	notes := filepath.Join(t.TempDir(), "notes.txt")
-	check.NoError(t, os.WriteFile(notes, []byte("user notes"), 0o600))
-
-	commandID := domain.NewCommandID()
-	senderCtx, giveUp := context.WithCancel(ctx)
-	defer giveUp()
-	imported := make(chan []domain.ChatAttachment, 1)
-	sent := make(chan error, 1)
-	go func() {
-		_, err := app.Attaching(senderCtx, sender, commandID, []string{notes}, func(attachments []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
-			imported <- attachments
-			return sender.SendMessage(senderCtx, domain.MessageDispatchCommand{
-				BaseCommand: domain.BaseCommand{CommandID: commandID, ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
-				Text:        "keep my attachment",
-				Attachments: attachments,
-			})
-		})
-		sent <- err
-	}()
-	waitForPendingRelay(t, ctx, sender, commandID)
-	if _, claimed, err := sender.Store().Relay().Claim(ctx, "owner"); err != nil || !claimed {
-		t.Fatalf("claim as the owner: claimed=%v err=%v", claimed, err)
-	}
-	giveUp()
-	if err := <-sent; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the sender should report giving up, got %v", err)
-	}
-	attachments := <-imported
-	if len(attachments) != 1 {
-		t.Fatalf("expected the notes to be imported, got %+v", attachments)
-	}
-	if _, err := os.Stat(attachments[0].Path); err != nil {
-		t.Fatalf("the owner may still accept the message, but its attachment is gone: %v", err)
-	}
-}
-
-func TestRelayedAnswersSurviveTheSenderGivingUpAfterTheOwnerClaimedThem(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	homeDir := t.TempDir()
-	adapter := mock.New(mock.WithInstanceID("mock"))
-	earlier := openMockApp(t, ctx, homeDir, adapter)
-	holdHomeLock(t, ctx, earlier)
-	sender := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
-	check.NoError(t, sender.Store().Relay().SetOwner(ctx, "owner"), "record owner")
-
-	commandID := domain.NewCommandID()
-	senderCtx, giveUp := context.WithCancel(ctx)
-	defer giveUp()
-	sent := make(chan error, 1)
-	go func() {
-		_, err := sender.Submit(senderCtx, domain.RuntimeRequestRespondCommand{
-			BaseCommand: domain.BaseCommand{CommandID: commandID, ThreadID: domain.NewThreadID(), Type: domain.CmdRuntimeRequestRespond},
-			RequestID:   "req-1",
-			Answers:     domain.UserInputAnswers{"token": "relayed-answer"},
-		})
-		sent <- err
-	}()
-	waitForPendingRelay(t, ctx, sender, commandID)
-	claimed, ok, err := sender.Store().Relay().Claim(ctx, "owner")
-	if err != nil || !ok {
-		t.Fatalf("claim as the owner: claimed=%v err=%v", ok, err)
-	}
-	giveUp()
-	if err := <-sent; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the sender should report giving up, got %v", err)
-	}
-	var sealed domain.RuntimeRequestRespondCommand
-	if err := json.Unmarshal(claimed.Payload, &sealed); err != nil || sealed.AnswersRef == "" {
-		t.Fatalf("the relayed command should carry sealed answers: ref=%q err=%v", sealed.AnswersRef, err)
-	}
-	vault, err := secrets.New(homeDir, nil)
-	check.NoError(t, err, "secrets.New")
-	if value, found, err := vault.TakeTemp(sealed.AnswersRef); err != nil || !found || !strings.Contains(value, "relayed-answer") {
-		t.Fatalf("the owner may still apply the answers, but they are gone: value=%q found=%v err=%v", value, found, err)
-	}
-}
-
-func TestTheOwnerDiscardsAttachmentsOfARelayedMessageItRejects(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	owner := openMockApp(t, ctx, t.TempDir(), mock.New(mock.WithInstanceID("mock")))
-	notes := filepath.Join(t.TempDir(), "notes.txt")
-	check.NoError(t, os.WriteFile(notes, []byte("user notes"), 0o600))
-	commandID := domain.NewCommandID()
-	handedOver, err := app.Attaching(ctx, owner, commandID, []string{notes}, func(attachments []domain.ChatAttachment) ([]domain.ChatAttachment, error) {
-		payload, err := json.Marshal(domain.MessageDispatchCommand{
-			BaseCommand: domain.BaseCommand{CommandID: commandID, ThreadID: domain.NewThreadID(), Type: domain.CmdMessageDispatch},
-			Text:        "to a thread that does not exist",
-			Attachments: attachments,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if submitted, err := owner.Store().Relay().Submit(ctx, commandID, domain.CmdMessageDispatch, payload); err != nil || !submitted {
-			return nil, fmt.Errorf("hand the message to the owner: submitted=%v err=%w", submitted, err)
-		}
-		return attachments, nil
-	})
-	if err != nil || len(handedOver) != 1 {
-		t.Fatalf("relay a message with one attachment and give up waiting: attachments=%+v err=%v", handedOver, err)
-	}
-	for {
-		request, _, err := owner.Store().Relay().Get(ctx, commandID)
-		check.NoError(t, err, "read the request")
-		if request.Status == store.RelayRejected {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("the owner never rejected the message, status %s", request.Status)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	if _, err := os.Stat(handedOver[0].Path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("nobody is left to remove the rejected message's attachment (stat: %v)", err)
-	}
-}
-
-func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
+func TestWaitingEndsWhenTheThreadIsDeleted(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1138,10 +835,9 @@ func TestWaitingFromAnotherProcessEndsWhenTheThreadIsDeleted(t *testing.T) {
 	}
 	check.NoError(t, owner.Drain(ctx), "drain")
 
-	reader := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
 	waitCtx, stopWaiting := context.WithTimeout(ctx, 5*time.Second)
 	defer stopWaiting()
-	if _, _, err := reader.WaitForSentMessage(waitCtx, created.Thread.ID, sent.MessageID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
+	if _, _, err := owner.WaitForSentMessage(waitCtx, created.Thread.ID, sent.MessageID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
 		t.Fatalf("waiting on a deleted thread should report the deletion, got %v", err)
 	}
 }
@@ -1187,7 +883,7 @@ func storedText(t *testing.T, ctx context.Context, db *sql.DB) string {
 	return dump.String()
 }
 
-func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
+func TestDeletingAThreadForgetsPromptsAndFeedback(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1196,14 +892,13 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	owner := openMockApp(t, ctx, homeDir, adapter)
 	project := addTempProject(t, ctx, owner)
 	created := createMockThread(t, ctx, owner, project.ID, "relayed-secret-title")
-	reader := openMockApp(t, ctx, homeDir, adapter, app.WithSharedRead())
 	approvalID := domain.NewRuntimeRequestID()
 	adapter.EnqueueScript(mock.TurnScript{
 		Approval:   &mock.ApprovalScript{RequestID: approvalID, Kind: domain.RequestKindCommand, Prompt: "Run it?"},
 		TextDeltas: []string{"Done."},
 	})
 	const prompt, feedback = "relayed-secret-prompt", "approval-secret-feedback"
-	sent, err := reader.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: created.Thread.ID, Type: domain.CmdMessageDispatch},
 		Text:        prompt,
 	})
@@ -1224,7 +919,7 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("answer the approval: %v", err)
 	}
-	if _, _, err := reader.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
+	if _, _, err := owner.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
 		t.Fatalf("wait for the relayed message: %v", err)
 	}
 	check.NoError(t, owner.Drain(ctx), "drain")
@@ -1290,10 +985,14 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 	check.NoError(t, err)
 	legacy, err := store.Open(ctx, config.DefaultConfig(homeDir).EffectiveDBPath())
 	check.NoError(t, err, "reopen the store")
+	_, err = legacy.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=9;
+ CREATE TABLE home_owner (id INTEGER PRIMARY KEY, epoch TEXT);
+ CREATE TABLE relay_requests (request_id TEXT PRIMARY KEY, owner_epoch TEXT, command_type TEXT, payload_json TEXT, status TEXT, created_at TEXT, updated_at TEXT);`)
+	check.NoError(t, err, "restore previous relay schema")
 	if _, err := legacy.DB().ExecContext(ctx,
 		`INSERT INTO relay_requests (request_id, owner_epoch, command_type, payload_json, status, created_at, updated_at)
 		VALUES (?, 'older', ?, ?, ?, '', '')`,
-		string(domain.NewCommandID()), string(purgeable.Type), string(payload), string(store.RelayApplied),
+		string(domain.NewCommandID()), string(purgeable.Type), string(payload), "applied",
 	); err != nil {
 		t.Fatalf("keep a relayed copy the way older versions did: %v", err)
 	}
@@ -1353,56 +1052,6 @@ func TestAWorkflowAgentStepWhoseThreadIsDeletedReportsTheDeletion(t *testing.T) 
 	}
 	if err := <-finished; !errors.Is(err, orchestrator.ErrThreadDeleted) {
 		t.Fatalf("the step should report that its thread was deleted, got %v", err)
-	}
-}
-
-func TestReadingCommandsNeverTurnAwayAProcessThatRunsWork(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	homeDir := t.TempDir()
-	adapter := mock.New(mock.WithInstanceID("mock"))
-	open := func(opts ...app.Option) error {
-		opened, err := app.Open(ctx, append([]app.Option{app.WithHomeDir(homeDir), app.WithExtraAdapters(adapter)}, opts...)...)
-		if err != nil {
-			return err
-		}
-		return opened.Close(ctx)
-	}
-	check.NoError(t, open(), "create the home")
-
-	stop := make(chan struct{})
-	readerFailures := make(chan error, 2)
-	var readers sync.WaitGroup
-	for range cap(readerFailures) {
-		readers.Go(func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				if err := open(app.WithSharedRead()); err != nil {
-					readerFailures <- err
-					return
-				}
-			}
-		})
-	}
-	var writerFailure error
-	for range 20 {
-		if writerFailure = open(); writerFailure != nil {
-			break
-		}
-	}
-	close(stop)
-	readers.Wait()
-	close(readerFailures)
-	if writerFailure != nil {
-		t.Fatalf("a process that runs work was turned away by readers: %v", writerFailure)
-	}
-	for err := range readerFailures {
-		t.Fatalf("reader: %v", err)
 	}
 }
 
@@ -1468,8 +1117,7 @@ steps:
 	check.NoError(t, err, "read run")
 	crashedSteps, err := owner.Store().Workflows().ListSteps(ctx, paused.ID)
 	check.NoError(t, err, "read steps")
-	reader := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
-	if seen, _, err := reader.Workflows().GetRun(ctx, paused.ID); err != nil || seen.Run.Status != domain.WorkflowRunRunning {
+	if seen, _, err := owner.Workflows().GetRun(ctx, paused.ID); err != nil || seen.Run.Status != domain.WorkflowRunRunning {
 		t.Fatalf("reading while the owner works should leave the run alone: %s %v", seen.Run.Status, err)
 	}
 
@@ -1494,11 +1142,11 @@ steps:
 	check.NoError(t, owner.Close(ctx), "close owner")
 
 	restarted := mock.New(mock.WithInstanceID("mock"))
-	lister := openMockApp(t, ctx, homeDir, restarted, app.WithSharedRead())
+	lister := openMockApp(t, ctx, homeDir, restarted)
 	if recovered, _, err := lister.Workflows().GetRun(ctx, paused.ID); err != nil || recovered.Run.Status != domain.WorkflowRunPaused {
 		t.Fatalf("a run left running by a dead process should be paused: %s %v", recovered.Run.Status, err)
 	}
-	next := openMockApp(t, ctx, homeDir, restarted)
+	next := lister
 	resumed, err := next.Workflows().Resume(ctx, paused.ID)
 	if err != nil || resumed.Status != domain.WorkflowRunCompleted {
 		t.Fatalf("resume after the crash: %s %v", resumed.Status, err)
@@ -1883,10 +1531,9 @@ steps:
 		return read(parent.Thread.ID).Runs[0].Status == domain.RunStatusCompleted
 	})
 
-	reader := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithSharedRead())
 	waited := make(chan domain.ThreadProjection, 1)
 	go func() {
-		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, read(parent.Thread.ID).Runs[0].UserMessageID)
+		_, proj, err := owner.WaitForSentMessage(ctx, parent.Thread.ID, read(parent.Thread.ID).Runs[0].UserMessageID)
 		if err != nil {
 			t.Errorf("wait from another process: %v", err)
 		}
@@ -1940,7 +1587,7 @@ steps:
 	}
 	report()
 	go func() {
-		_, proj, err := reader.WaitForSentMessage(ctx, parent.Thread.ID, followUp)
+		_, proj, err := owner.WaitForSentMessage(ctx, parent.Thread.ID, followUp)
 		if err != nil {
 			t.Errorf("wait from another process: %v", err)
 		}
@@ -2032,17 +1679,7 @@ func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
 		t.Fatalf("mock-fallback source = %q, want fallback even when adapter is available", sources["mock-fallback"])
 	}
 
-	reader := openTestApp(t, ctx,
-		app.WithHomeDir(homeDir),
-		app.WithExtraAdapters(liveAdapter, fallbackAdapter),
-		app.WithSharedRead(),
-	)
-
-	if _, err := reader.Doctor(ctx, true); !errors.Is(err, app.ErrHomeInUse) {
-		t.Fatalf("reader Doctor(fix=true) err = %v, want ErrHomeInUse", err)
-	}
-
-	report, err := reader.Doctor(ctx, false)
+	report, err := owner.Doctor(ctx, false)
 	check.NoError(t, err, "reader Doctor(fix=false)")
 	if !report.Git.Available || report.Git.Version == "" || report.Git.Path == "" {
 		t.Fatalf("expected git availability in doctor report, got %+v", report.Git)
@@ -2158,7 +1795,11 @@ func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T)
 	check.NoError(t, os.WriteFile(srcFile, []byte("hello"), 0o600), "write srcFile")
 	cancelledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
-	_, err = app.Attaching(cancelledCtx, a, domain.NewCommandID(), []string{srcFile}, func([]domain.ChatAttachment) (struct{}, error) {
+	_, err = app.Attaching(cancelledCtx, a, domain.NewCommandID(), []string{srcFile}, func(files []domain.ChatAttachment) (struct{}, error) {
+		_, _ = a.Doctor(ctx, true)
+		if raw, err := os.ReadFile(files[0].Path); err != nil || string(raw) != "hello" {
+			t.Fatalf("repair removed a pending attachment: %v", err)
+		}
 		return struct{}{}, context.Canceled
 	})
 	if !errors.Is(err, context.Canceled) {

@@ -1,0 +1,221 @@
+package rpc
+
+import (
+	"encoding/json"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+type AnswerWorkflowAskInput struct {
+	ID     domain.WorkflowRunID
+	Ask    domain.WorkflowAskID
+	Answer workflow.AskAnswer
+}
+
+const AnswerWorkflowAsk Method[AnswerWorkflowAskInput, domain.WorkflowAsk] = "AnswerWorkflowAsk"
+
+type CancelWorkflowInput struct {
+	ID     domain.WorkflowRunID
+	Reason string
+}
+
+const CancelWorkflow Method[CancelWorkflowInput, domain.WorkflowRun] = "CancelWorkflow"
+const ClearIssueTracker Method[domain.Project, domain.Project] = "ClearIssueTracker"
+const Config Method[Empty, config.Config] = "Config"
+const CreateThread Method[app.CreateThreadInput, domain.ThreadProjection] = "CreateThread"
+
+type DeleteThreadInput struct {
+	ID    domain.ThreadID
+	Force bool
+}
+
+const DeleteThread Method[DeleteThreadInput, domain.CommandReceipt] = "DeleteThread"
+
+type DiffCheckpointInput struct {
+	ID         domain.ThreadID
+	Checkpoint domain.CheckpointID
+	Full       bool
+	Stat       bool
+}
+
+const DiffCheckpoint Method[DiffCheckpointInput, *checkpoint.DiffResult] = "DiffCheckpoint"
+
+type DiffThreadInput struct {
+	ID   domain.ThreadID
+	Stat bool
+}
+
+const DiffThread Method[DiffThreadInput, *checkpoint.DiffResult] = "DiffThread"
+const DiscoverAllProviderModels Method[Empty, []app.DiscoveredProviderModels] = "DiscoverAllProviderModels"
+const DiscoverProviderModelsFor Method[domain.ProviderInstanceID, Pair[provider.ProbeResult, string]] = "DiscoverProviderModelsFor"
+const Doctor Method[bool, app.DoctorReport] = "Doctor"
+const EnsureProject Method[string, Pair[domain.Project, bool]] = "EnsureProject"
+
+type FindWorkflowWaitInput struct {
+	ID      domain.ProjectID
+	Address workflow.SignalAddress
+}
+
+const FindWorkflowWait Method[FindWorkflowWaitInput, workflow.OpenWait] = "FindWorkflowWait"
+const ForkThread Method[app.ForkInput, orchestrator.ForkThreadResult] = "ForkThread"
+const GetThread Method[domain.ThreadID, Pair[domain.ThreadProjection, bool]] = "GetThread"
+const ListFavoriteModels Method[Empty, []domain.ModelRef] = "ListFavoriteModels"
+const ListProjects Method[Empty, []domain.Project] = "ListProjects"
+const ListThreads Method[app.ThreadFilter, []domain.ThreadShell] = "ListThreads"
+
+type ListWorkflowRunsInput struct {
+	ProjectID domain.ProjectID
+	Status    domain.WorkflowRunStatus
+}
+
+const ListWorkflowRuns Method[ListWorkflowRunsInput, []domain.WorkflowRun] = "ListWorkflowRuns"
+const LoadSnapshot Method[Empty, domain.ShellSnapshot] = "LoadSnapshot"
+
+type MergeBackThreadInput struct {
+	ID    domain.ThreadID
+	RunID *domain.RunID
+}
+
+const MergeBackThread Method[MergeBackThreadInput, orchestrator.MergeBackResult] = "MergeBackThread"
+
+type MoveThreadInput struct {
+	ThreadID  domain.ThreadID
+	Direction domain.ThreadMoveDirection
+}
+
+const MoveThread Method[MoveThreadInput, Empty] = "MoveThread"
+const OpenWorkflowAsks Method[domain.WorkflowRunID, []domain.WorkflowAsk] = "OpenWorkflowAsks"
+const ProbeProvider Method[domain.ProviderInstanceID, provider.ProbeResult] = "ProbeProvider"
+const ProbeProviders Method[Empty, []provider.ProbeResult] = "ProbeProviders"
+const RegenerateThreadTitle Method[domain.ThreadID, domain.ThreadProjection] = "RegenerateThreadTitle"
+
+type RegisterProjectInput struct {
+	Path  string
+	Title string
+}
+
+const RegisterProject Method[RegisterProjectInput, Pair[domain.Project, bool]] = "RegisterProject"
+const RemoveProject Method[domain.Project, Empty] = "RemoveProject"
+const ResolveProject Method[string, domain.Project] = "ResolveProject"
+const ResumeWorkflow Method[domain.WorkflowRunID, domain.WorkflowRun] = "ResumeWorkflow"
+
+type RollbackCheckpointInput struct {
+	ID         domain.ThreadID
+	Scope      domain.CheckpointScopeID
+	Checkpoint domain.CheckpointID
+	Restore    bool
+	Force      bool
+}
+
+const RollbackCheckpoint Method[RollbackCheckpointInput, domain.CommandReceipt] = "RollbackCheckpoint"
+const SendPrompt Method[app.MessageInput, orchestrator.SendMessageResult] = "SendPrompt"
+
+type SetFavoriteModelInput struct {
+	Ref      domain.ModelRef
+	Favorite bool
+}
+
+const SetFavoriteModel Method[SetFavoriteModelInput, []domain.ModelRef] = "SetFavoriteModel"
+
+type SetIssueTrackerInput struct {
+	Project domain.Project
+	Tracker domain.IssueTracker
+	Token   string
+}
+
+const SetIssueTracker Method[SetIssueTrackerInput, domain.Project] = "SetIssueTracker"
+
+type SignalWorkflowInput struct {
+	Wait  workflow.OpenWait
+	Value json.RawMessage
+}
+
+const SignalWorkflow Method[SignalWorkflowInput, domain.WorkflowRun] = "SignalWorkflow"
+
+type StartWorkflowInput struct {
+	ProjectID domain.ProjectID
+	Name      string
+	Inputs    map[string]any
+	DedupeKey string
+}
+
+const StartWorkflow Method[StartWorkflowInput, domain.WorkflowRun] = "StartWorkflow"
+const Submit Method[Command, domain.CommandReceipt] = "Submit"
+
+type SwitchProviderInput struct {
+	ID       domain.ThreadID
+	Explicit domain.ModelSelection
+}
+
+const SwitchProvider Method[SwitchProviderInput, Pair[orchestrator.SwitchProviderResult, domain.ModelSelection]] = "SwitchProvider"
+const WaitEffects Method[domain.CommandID, Empty] = "WaitEffects"
+
+type WaitForSentMessageInput struct {
+	ThreadID  domain.ThreadID
+	MessageID domain.MessageID
+}
+
+const WaitForSentMessage Method[WaitForSentMessageInput, Pair[domain.Run, domain.ThreadProjection]] = "WaitForSentMessage"
+const WaitThread Method[domain.ThreadID, Empty] = "WaitThread"
+
+type WithdrawWorkflowAskInput struct {
+	Wait   workflow.OpenWait
+	Reason string
+}
+
+const WithdrawWorkflowAsk Method[WithdrawWorkflowAskInput, domain.WorkflowRun] = "WithdrawWorkflowAsk"
+const WorkflowRun Method[domain.WorkflowRunID, Pair[workflow.RunDetail, bool]] = "WorkflowRun"
+const UIAddProject Method[string, domain.Project] = "UIAddProject"
+const UIGetThread Method[domain.ThreadID, domain.ThreadProjection] = "UIGetThread"
+const UICreateThread Method[tui.CreateThreadInput, domain.ThreadProjection] = "UICreateThread"
+const UIForkThread Method[tui.ForkThreadInput, domain.ThreadProjection] = "UIForkThread"
+const UIMergeBackThread Method[domain.ThreadID, domain.ThreadProjection] = "UIMergeBackThread"
+
+type UISwitchProviderInput struct {
+	ThreadID  domain.ThreadID
+	Selection domain.ModelSelection
+}
+
+const UISwitchProvider Method[UISwitchProviderInput, Empty] = "UISwitchProvider"
+const UISendMessage Method[tui.SendMessageInput, Empty] = "UISendMessage"
+const UIEditQueuedRun Method[tui.EditQueuedRunInput, domain.ThreadProjection] = "UIEditQueuedRun"
+const UIDispatch Method[Command, domain.ThreadProjection] = "UIDispatch"
+
+type UIDiffCheckpointInput struct {
+	ThreadID     domain.ThreadID
+	CheckpointID domain.CheckpointID
+}
+
+const UIDiffCheckpoint Method[UIDiffCheckpointInput, *checkpoint.DiffResult] = "UIDiffCheckpoint"
+const UIDiffThread Method[domain.ThreadID, *checkpoint.DiffResult] = "UIDiffThread"
+const UIRollbackCheckpoint Method[tui.RollbackCheckpointInput, Empty] = "UIRollbackCheckpoint"
+const UIListProviders Method[Empty, []provider.ProbeResult] = "UIListProviders"
+const UIDiscoverProviderModels Method[Empty, map[domain.ProviderInstanceID]provider.ProbeResult] = "UIDiscoverProviderModels"
+const UIListWorkflows Method[domain.ProjectID, []tui.WorkflowOverview] = "UIListWorkflows"
+const UIListWorkflowDefs Method[domain.ProjectID, []tui.WorkflowDefinition] = "UIListWorkflowDefs"
+
+type UIStartWorkflowInput struct {
+	ProjectID domain.ProjectID
+	Name      string
+	Inputs    map[string]any
+}
+
+const UIStartWorkflow Method[UIStartWorkflowInput, tui.WorkflowOverview] = "UIStartWorkflow"
+
+type UICancelWorkflowInput struct {
+	RunID  domain.WorkflowRunID
+	Reason string
+}
+
+const UICancelWorkflow Method[UICancelWorkflowInput, Empty] = "UICancelWorkflow"
+const UIAnswerWorkflowAsk Method[tui.AnswerWorkflowAskInput, Empty] = "UIAnswerWorkflowAsk"
+const UIResumeWorkflow Method[domain.WorkflowRunID, Empty] = "UIResumeWorkflow"
+
+const SaveConfig Method[string, Empty] = "SaveConfig"

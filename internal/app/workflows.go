@@ -28,9 +28,6 @@ func (a *App) WorkflowDefinitions(ctx context.Context, projectID domain.ProjectI
 }
 
 func (a *App) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string) (domain.WorkflowRun, error) {
-	if a.IsReader() {
-		return domain.WorkflowRun{}, ErrHomeInUse
-	}
 	project, ok, err := a.engine.Projects.GetProject(ctx, projectID)
 	if err != nil {
 		return domain.WorkflowRun{}, err
@@ -62,16 +59,10 @@ func (a *App) OpenWorkflowAsks(ctx context.Context, id domain.WorkflowRunID) ([]
 }
 
 func (a *App) AnswerWorkflowAsk(ctx context.Context, id domain.WorkflowRunID, ask domain.WorkflowAskID, answer workflow.AskAnswer) (domain.WorkflowAsk, error) {
-	if a.IsReader() {
-		return domain.WorkflowAsk{}, ErrHomeInUse
-	}
 	return a.workflows.AnswerAsk(ctx, id, ask, answer)
 }
 
 func (a *App) ResumeWorkflow(ctx context.Context, id domain.WorkflowRunID) (domain.WorkflowRun, error) {
-	if a.IsReader() {
-		return domain.WorkflowRun{}, ErrHomeInUse
-	}
 	return a.workflows.Resume(ctx, id)
 }
 
@@ -80,9 +71,6 @@ func (a *App) FindWorkflowWait(ctx context.Context, id domain.ProjectID, address
 }
 
 func (a *App) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value json.RawMessage) (domain.WorkflowRun, error) {
-	if a.IsReader() {
-		return domain.WorkflowRun{}, ErrHomeInUse
-	}
 	decoded, err := domain.DecodeJSONWithNumbers[any](value)
 	if err != nil {
 		return domain.WorkflowRun{}, fmt.Errorf("parse --value as JSON: %w", err)
@@ -91,9 +79,6 @@ func (a *App) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value 
 }
 
 func (a *App) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error) {
-	if a.IsReader() {
-		return domain.WorkflowRun{}, ErrHomeInUse
-	}
 	return a.workflows.Withdraw(ctx, wait, reason)
 }
 

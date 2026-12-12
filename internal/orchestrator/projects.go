@@ -12,6 +12,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 type Projects struct {
@@ -38,10 +39,6 @@ func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domai
 		root = canon
 	}
 
-	if existing, found, err := e.store.Projects().FindActiveByWorkspaceRoot(ctx, root); err != nil || found {
-		return existing, err
-	}
-
 	now := e.now()
 	proj := domain.Project{
 		ID:                    cmp.Or(input.ID, domain.NewProjectID()),
@@ -52,9 +49,22 @@ func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domai
 		CreatedAt:             now,
 		UpdatedAt:             now,
 	}
-	if err := e.store.Projects().Upsert(ctx, proj); err != nil {
-		return domain.Project{}, err
+	var existing domain.Project
+	err := e.store.WithTx(ctx, func(tx *store.Tx) error {
+		current, found, err := tx.Projects().FindActiveByWorkspaceRoot(ctx, root)
+		if err != nil {
+			return err
+		}
+		if found {
+			existing = current
+			return nil
+		}
+		return tx.Projects().Upsert(ctx, proj)
+	})
+	if err != nil || existing.ID != "" {
+		return existing, err
 	}
+	e.sink.projectsChanged()
 	return proj, nil
 }
 
@@ -66,7 +76,11 @@ func (e *Projects) RemoveProject(ctx context.Context, projectID domain.ProjectID
 	if !found {
 		return fmt.Errorf("%w: %s", ErrProjectNotFound, projectID)
 	}
-	return e.store.Projects().SoftDelete(ctx, projectID, e.now())
+	if err := e.store.Projects().SoftDelete(ctx, projectID, e.now()); err != nil {
+		return err
+	}
+	e.sink.projectsChanged()
+	return nil
 }
 
 func (e *Projects) GetProject(ctx context.Context, projectID domain.ProjectID) (domain.Project, bool, error) {
@@ -96,7 +110,11 @@ func (e *Projects) UpdateProject(ctx context.Context, project domain.Project) er
 	if !project.UpdatedAt.After(current.UpdatedAt) {
 		project.UpdatedAt = current.UpdatedAt.Add(time.Nanosecond)
 	}
-	return e.store.Projects().Upsert(ctx, project)
+	if err := e.store.Projects().Upsert(ctx, project); err != nil {
+		return err
+	}
+	e.sink.projectsChanged()
+	return nil
 }
 
 func (e *Projects) FindActiveByWorkspaceRoot(ctx context.Context, root string) (domain.Project, bool, error) {
