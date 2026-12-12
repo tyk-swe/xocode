@@ -33,6 +33,69 @@ func (e *Engine) WaitThreadSettled(ctx context.Context, threadID domain.ThreadID
 	return e.waitWhileWorking(ctx, &threadID)
 }
 
+func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadID, messageID domain.MessageID) (domain.Run, domain.ThreadProjection, error) {
+	sub := e.Subscribe(threadID)
+	defer sub.Close()
+	ticker := time.NewTicker(idlePollInterval)
+	defer ticker.Stop()
+	for {
+		if failure := context.Cause(e.health); failure != nil {
+			return domain.Run{}, domain.ThreadProjection{}, failure
+		}
+		proj, err := e.Threads.requireThread(ctx, threadID)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		effects, err := e.store.Outbox().ListByThread(ctx, threadID, true)
+		if err != nil {
+			return domain.Run{}, domain.ThreadProjection{}, err
+		}
+		steering := hasMessageEffect(effects, domain.EffectProviderTurnSteer, messageID)
+		if run, found := runOfMessage(proj, messageID); found && !steering &&
+			(domain.IsRunTerminal(run.Status) && !proj.AwaitsDelegatedWork(run) ||
+				run.Status == domain.RunStatusQueued && run.QueueHeld) {
+			if !slices.ContainsFunc(effects, func(e domain.OutboxEffect) bool {
+				return e.Request.Type == domain.EffectThreadTitleGenerate || e.Request.RunID != nil && *e.Request.RunID == run.ID
+			}) {
+				return run, proj, nil
+			}
+		}
+		if proj.Thread.DeletedAt != nil {
+			return domain.Run{}, proj, fmt.Errorf("%w: %s", ErrThreadDeleted, threadID)
+		}
+		select {
+		case <-e.health.Done():
+		case <-ctx.Done():
+			return domain.Run{}, proj, ctx.Err()
+		case _, ok := <-sub.Events():
+			if !ok {
+				return domain.Run{}, proj, ErrEngineClosed
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+func hasMessageEffect(effects []domain.OutboxEffect, typ domain.OutboxEffectType, messageID domain.MessageID) bool {
+	return slices.ContainsFunc(effects, func(effect domain.OutboxEffect) bool {
+		return effect.Request.Type == typ && effect.Request.MessageID != nil && *effect.Request.MessageID == messageID
+	})
+}
+
+func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (domain.Run, bool) {
+	for _, message := range proj.Messages {
+		if message.ID != messageID || message.RunID == nil {
+			continue
+		}
+		for _, run := range proj.Runs {
+			if run.ID == *message.RunID {
+				return run, true
+			}
+		}
+	}
+	return domain.Run{}, false
+}
+
 func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.CommandID) error {
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()

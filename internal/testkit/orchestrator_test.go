@@ -2081,6 +2081,9 @@ func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
 	if _, err := h.Engine.Runs.WaitForRun(ctx, tid, *sent.RunID); !errors.Is(err, orchestrator.ErrPersistence) {
 		t.Fatalf("expected ErrPersistence, got %v", err)
 	}
+	if _, _, err := h.Engine.WaitForSentMessage(ctx, tid, sent.MessageID); !errors.Is(err, orchestrator.ErrPersistence) {
+		t.Fatalf("message wait should report the failed write, got %v", err)
+	}
 }
 
 func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *testing.T) {
