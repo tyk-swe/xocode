@@ -11,7 +11,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
-	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -54,12 +53,12 @@ func resolveThreadID(ctx context.Context, a *app.App, raw string) (domain.Thread
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, raw)
 	}
-	if proj, found, err := a.Engine().GetThreadProjection(ctx, domain.ThreadID(q)); err != nil {
+	if proj, found, err := a.GetThread(ctx, domain.ThreadID(q)); err != nil {
 		return "", err
 	} else if found && proj.Thread.DeletedAt == nil {
 		return domain.ThreadID(q), nil
 	}
-	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{
+	shells, err := a.ListThreads(ctx, app.ThreadFilter{
 		IncludeArchived:  true,
 		IncludeSubagents: true,
 	})
@@ -109,12 +108,12 @@ func resolveWorkflowRunID(ctx context.Context, a *app.App, raw string) (domain.W
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", workflow.ErrRunNotFound, raw)
 	}
-	if _, found, err := a.Workflows().GetRun(ctx, domain.WorkflowRunID(q)); err != nil {
+	if _, found, err := a.WorkflowRun(ctx, domain.WorkflowRunID(q)); err != nil {
 		return "", err
 	} else if found {
 		return domain.WorkflowRunID(q), nil
 	}
-	runs, err := a.Workflows().ListRuns(ctx, store.WorkflowRunFilter{})
+	runs, err := a.ListWorkflowRuns(ctx, "", "")
 	if err != nil {
 		return "", err
 	}

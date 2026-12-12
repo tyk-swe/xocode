@@ -2,13 +2,12 @@ package tui
 
 import (
 	"cmp"
-	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
@@ -26,13 +25,6 @@ type draftState struct {
 	UseWorktree     bool
 	Branch          string
 	BaseRef         string
-}
-
-type sessionModelSelection struct {
-	ProviderID  domain.ProviderInstanceID
-	Model       string
-	Options     map[string]any
-	RuntimeMode domain.RuntimeMode
 }
 
 func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
@@ -101,16 +93,8 @@ func (m *Model) resetDraftState() {
 
 func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	def := m.defaultConfig.Defaults
-	var opts map[string]any
-	if def.Effort != "" || def.FastMode {
-		opts = make(map[string]any, 2)
-		if def.Effort != "" {
-			opts["effort"] = def.Effort
-		}
-		if def.FastMode {
-			opts["fastMode"] = true
-		}
-	}
+	project := m.findProject(projectID)
+	selection := m.draftDefaults(project)
 	rtMode := def.RuntimeMode
 	if !domain.ValidRuntimeMode(rtMode) {
 		rtMode = domain.DefaultRuntimeMode
@@ -121,89 +105,39 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	}
 	m.draft = draftState{
 		ProjectID:       projectID,
-		ProviderID:      def.Provider,
-		Model:           def.Model,
-		Options:         opts,
+		ProviderID:      selection.InstanceID,
+		Model:           selection.Model,
+		Options:         selection.Options,
 		RuntimeMode:     rtMode,
 		InteractionMode: intMode,
-		UseWorktree:     def.UseWorktree,
-	}
-	if proj := m.findProject(projectID); proj != nil {
-		if sel := proj.DefaultModelSelection; sel != nil {
-			m.draft.ProviderID = cmp.Or(sel.InstanceID, m.draft.ProviderID)
-			m.draft.Model = cmp.Or(sel.Model, m.draft.Model)
-			if len(sel.Options) > 0 {
-				m.draft.Options = cloneOptionMap(sel.Options)
-			}
-		}
-		if proj.DefaultUseWorktree {
-			m.draft.UseWorktree = true
-		}
-	}
-	if last := m.lastPickedSelection; last != nil {
-		m.draft.ProviderID = cmp.Or(last.ProviderID, m.draft.ProviderID)
-		m.draft.Model = cmp.Or(last.Model, m.draft.Model)
-		m.draft.Options = cloneOptionMap(last.Options)
-		if domain.ValidRuntimeMode(last.RuntimeMode) {
-			m.draft.RuntimeMode = last.RuntimeMode
-		}
+		UseWorktree:     choices.Worktree(def.UseWorktree, project != nil && project.DefaultUseWorktree, nil),
 	}
 	m.syncDraftProviderDefaults()
+}
+
+func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
+	ids := make([]domain.ProviderInstanceID, len(m.providers))
+	for i, p := range m.providers {
+		ids[i] = p.InstanceID
+	}
+	return choices.DefaultModel(m.defaultConfig, project, ids)
 }
 
 func (m *Model) syncDraftProviderDefaults() {
 	if len(m.providers) == 0 {
 		return
 	}
-	prov := m.findProvider(m.draft.ProviderID)
-	if prov == nil {
-		if i := slices.IndexFunc(m.providers, func(p provider.ProbeResult) bool { return p.Available }); i >= 0 {
-			prov = &m.providers[i]
-		} else {
-			prov = &m.providers[0]
-		}
-		m.draft.ProviderID = prov.InstanceID
+	if m.findProvider(m.draft.ProviderID) != nil {
+		return
 	}
-	if m.draft.Model == "" {
-		if prov.DefaultModel != "" {
-			m.draft.Model = prov.DefaultModel
-		} else if len(prov.Models) > 0 {
-			m.draft.Model = prov.Models[0].ID
-		}
-	}
-	if !prov.Capabilities.SupportsRuntimeMode(m.draft.RuntimeMode) && len(prov.Capabilities.RuntimePolicy.SupportedRuntimeModes) > 0 {
-		m.draft.RuntimeMode = prov.Capabilities.RuntimePolicy.SupportedRuntimeModes[0]
-	}
+	selection := m.draftDefaults(m.findProject(m.draft.ProjectID))
+	m.draft.ProviderID, m.draft.Model, m.draft.Options = selection.InstanceID, selection.Model, selection.Options
 }
 
 func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 	m.draft.UseWorktree = !m.draft.UseWorktree
 	m.recalculateLayout()
 	return m, nil
-}
-
-func (m *Model) rememberSessionSelection(
-	provID domain.ProviderInstanceID,
-	model string,
-	opts map[string]any,
-	rtMode domain.RuntimeMode,
-) {
-	if provID == "" && strings.TrimSpace(model) == "" {
-		return
-	}
-	if !domain.ValidRuntimeMode(rtMode) {
-		if m.lastPickedSelection != nil && domain.ValidRuntimeMode(m.lastPickedSelection.RuntimeMode) {
-			rtMode = m.lastPickedSelection.RuntimeMode
-		} else {
-			rtMode = m.draft.RuntimeMode
-		}
-	}
-	m.lastPickedSelection = &sessionModelSelection{
-		ProviderID:  provID,
-		Model:       strings.TrimSpace(model),
-		Options:     cloneOptionMap(opts),
-		RuntimeMode: rtMode,
-	}
 }
 
 func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
@@ -215,7 +149,7 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
 		ProjectID:     projectID,
-		Title:         cmp.Or(m.draft.Title, deriveTitleFromPrompt(text)),
+		Title:         cmp.Or(m.draft.Title, choices.Title(text, draft.Files())),
 		GenerateTitle: m.draft.Title == "",
 		ModelSelection: domain.ModelSelection{
 			InstanceID: m.draft.ProviderID,
@@ -225,6 +159,7 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 		RuntimeMode:     m.draft.RuntimeMode,
 		InteractionMode: m.draft.InteractionMode,
 		UseWorktree:     m.draft.UseWorktree,
+		WorktreeSet:     true,
 		InitialMessage:  text,
 		AttachmentPaths: draft.Files(),
 	}

@@ -1475,8 +1475,8 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 
 	m = typeText(t, m, "Add unit tests for parser")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchStartImmediately {
-		t.Fatalf("expected 1 immediate message, got %+v", fb.sentMessages)
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != "" {
+		t.Fatalf("expected automatic delivery on Enter, got %+v", fb.sentMessages)
 	}
 
 	activeRunID := domain.RunID("run_active_2")
@@ -1492,8 +1492,8 @@ func TestSendMessageSlashCommandsQueueingAndSteering(t *testing.T) {
 
 	m = typeText(t, m, "Steer active turn by default")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != domain.DispatchSteerActive {
-		t.Fatalf("expected steer message on Enter with default steer follow-up, got %+v", fb.sentMessages)
+	if len(fb.sentMessages) != 2 || fb.sentMessages[1].DispatchMode != "" {
+		t.Fatalf("expected automatic delivery on Enter during a run, got %+v", fb.sentMessages)
 	}
 
 	m = typeText(t, m, "Follow up after this turn")
@@ -3359,7 +3359,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	}
 }
 
-func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwitch(t *testing.T) {
+func TestFollowUpQueuesWithoutNativeSteeringAndSwitchRequiresCompatiblePermissions(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
 	fb.enforceSwitchMode = true
@@ -3383,14 +3383,17 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "acp-default")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.ActiveProjection().Thread.ProviderInstanceID != "acp-local" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
-		t.Fatalf("expected provider=acp-local mode=approval-required after switch, got provider=%s mode=%s toast=%q",
-			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
+	if m.ActiveProjection().Thread.ProviderInstanceID != "claude" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeFullAccess || len(fb.mutationOrder) != 0 || !strings.Contains(m.toastText, "permission mode") {
+		t.Fatalf("incompatible selection changed the thread or gave no guidance, mutations %v, notice %q", fb.mutationOrder, m.toastText)
 	}
-	if len(fb.mutationOrder) < 2 || fb.mutationOrder[0] != "mode:approval-required" || fb.mutationOrder[1] != "switch:acp-local" {
-		t.Fatalf("expected runtime mode applied before incompatible provider switch, got order %v", fb.mutationOrder)
+	m, cmd := m.setPermissions(domain.RuntimeModeApprovalRequired)
+	m = runCmd(t, m, cmd)
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "acp-default")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveProjection().Thread.ProviderInstanceID != "acp-local" {
+		t.Fatalf("compatible switch failed, notice %q", m.toastText)
 	}
-
 	activeRunID := domain.RunID("run_acp_active")
 	fb.mu.Lock()
 	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
@@ -3407,8 +3410,8 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSequencesIncompatibleProviderSwit
 		t.Fatalf("composer must queue by default and offer to interrupt when the provider lacks active steering:\n%s", view)
 	}
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != domain.DispatchQueueAfterActive {
-		t.Fatalf("expected follow-up on non-native-steering provider to queue, got %+v", fb.sentMessages)
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].DispatchMode != "" {
+		t.Fatalf("expected automatic delivery for ordinary follow-up, got %+v", fb.sentMessages)
 	}
 
 	m = typeText(t, m, "drop that and do this")
@@ -3610,7 +3613,7 @@ func TestFailedSwitchToAFullAccessOnlyProviderKeepsTheThreadsPermissions(t *test
 	}
 }
 
-func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
+func TestModelSelectionUXShortcutsMouseSlashAndFreshDraft(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
 	fb.enforceSwitchMode = true
@@ -3756,22 +3759,23 @@ func TestModelSelectionUXShortcutsMouseSlashAndSessionMemory(t *testing.T) {
 		t.Fatalf("expected error toast listing available providers, got level=%v text=%q", m.toastLevel, m.toastText)
 	}
 
+	m, changeMode := m.setPermissions(domain.RuntimeModeApprovalRequired)
+	m = runCmd(t, m, changeMode)
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "gpt-6.2-sol")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveProjection().Thread.ProviderInstanceID != "codex" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeApprovalRequired {
-		t.Fatalf("expected a switch to codex with reconciled Supervised mode, got prov=%s mode=%s toast=%q",
+		t.Fatalf("expected a switch to codex after selecting Supervised mode, got prov=%s mode=%s toast=%q",
 			m.ActiveProjection().Thread.ProviderInstanceID, m.ActiveProjection().Thread.RuntimeMode, m.toastText)
 	}
 
 	m = leader(t, m, 'n')
-	if !m.IsDraftMode() || m.draft.ProviderID != "codex" || m.draft.Model != "gpt-6.2-sol" {
-		t.Fatalf("expected Ctrl+N draft to remember last-picked codex/gpt-6.2-sol, got prov=%s model=%s", m.draft.ProviderID, m.draft.Model)
+	if !m.IsDraftMode() || m.draft.ProviderID != m.defaultConfig.Defaults.Provider || m.draft.Model == "gpt-6.2-sol" {
+		t.Fatalf("new draft did not use defaults %+v", m.draft)
 	}
-	if m.defaultConfig.Defaults.Provider == "codex" {
-		t.Fatalf("session draft memory must not mutate defaultConfig")
-	}
-
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "gpt-6.2-sol")
+	m = sendKey(t, m, press(tea.KeyEnter))
 	m = clickOn(t, m, m.location())
 	if !m.draft.UseWorktree {
 		t.Fatalf("expected clicking the location on Home to select a new worktree")
@@ -5004,5 +5008,25 @@ func TestSlashAttachPlanReopenAndEventResync(t *testing.T) {
 	m = runCmd(t, nextAny.(Model), cmd)
 	if m.activeProj == nil || m.activeProj.Thread.Title != "Resynced Title" {
 		t.Fatalf("expected EventResync to reload active thread, got %+v", m.activeProj)
+	}
+}
+
+func TestNewDraftDoesNotPinADiscoveredModelAsAnOverride(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	id := domain.ProviderInstanceID("acp-local")
+	fb.projects[0].DefaultModelSelection = &domain.ModelSelection{InstanceID: id}
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+	m = drainMsg(t, m, modelsDiscoveredMsg{discovered: map[domain.ProviderInstanceID]provider.ProbeResult{id: {InstanceID: id, DefaultModel: "catalog-default"}}})
+	m = leader(t, m, 'n')
+	m = typeText(t, m, "use the provider default")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 1 {
+		t.Fatalf("missing thread creation, %s", screen(m))
+	}
+	selection := fb.createdInputs[0].ModelSelection
+	if selection.InstanceID != id || selection.Model != "" {
+		t.Fatalf("automatic model became an explicit choice, got %+v", selection)
 	}
 }

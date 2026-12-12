@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -77,9 +78,7 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		onThread("ctrl+r", "rename", false, Model.openRename),
 		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-				_, err := b.Dispatch(ctx, domain.ThreadDeleteCommand{
-					BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete),
-				})
+				_, err := b.Dispatch(ctx, choices.DeleteThread(id))
 				return threadDeletedMsg{threadID: id, err: err}
 			})
 		}),
@@ -121,9 +120,7 @@ func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
 				{Key: "cancel", Title: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
 				{Key: "delete", Title: "Delete permanently", Hint: "cannot undo", Intent: func(m Model) (Model, tea.Cmd) {
 					return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-						_, err := b.Dispatch(ctx, domain.ThreadDeleteCommand{
-							BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete),
-						})
+						_, err := b.Dispatch(ctx, choices.DeleteThread(id))
 						return threadDeletedMsg{threadID: id, err: err}
 					})
 				}},

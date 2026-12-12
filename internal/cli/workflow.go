@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -67,7 +67,7 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 				projectDir = cwd
 			}
 
-			defs, err := workflow.Discover(homeDir, projectDir)
+			defs, err := app.DiscoverWorkflows(homeDir, projectDir)
 			if err != nil {
 				return err
 			}
@@ -100,7 +100,7 @@ func (s *rootState) writeWorkflowRunResult(
 	requireRunID bool,
 	header string,
 ) error {
-	detail, _, _ := a.Workflows().GetRun(context.Background(), detailRunID)
+	detail, _, _ := a.WorkflowRun(context.Background(), detailRunID)
 	if requireRunID && run.ID == "" {
 		return runErr
 	}
@@ -142,14 +142,6 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				def, found, err := workflow.FindByNameOrPath(a.Config().HomeDir, project.WorkspaceRoot, args[0])
-				if err != nil {
-					return err
-				}
-				if !found {
-					return fmt.Errorf("workflow definition %q not found (searched %s/workflows and %s/.xocode/workflows)",
-						args[0], a.Config().HomeDir, project.WorkspaceRoot)
-				}
 				rawInputs, err := parseKeyValuePairs(inputPairs, "--input")
 				if err != nil {
 					return err
@@ -163,7 +155,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				}
 
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.Workflows().Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+					return a.StartWorkflow(ctx, project.ID, args[0], inputs, dedupeKey)
 				})
 				header := fmt.Sprintf("Workflow run %s (%s): %s", run.ID, run.WorkflowName, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, run.ID, runErr, true, header)
@@ -193,10 +185,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 				return err
 			}
 			return withResolved(cmd, st.withReader, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
-				runs, err := a.Workflows().ListRuns(ctx, store.WorkflowRunFilter{
-					ProjectID: projectID,
-					Status:    status,
-				})
+				runs, err := a.ListWorkflowRuns(ctx, projectID, status)
 				if err != nil {
 					return err
 				}
@@ -222,7 +211,7 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withReader, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
-				detail, ok, err := a.Workflows().GetRun(ctx, runID)
+				detail, ok, err := a.WorkflowRun(ctx, runID)
 				if err != nil {
 					return err
 				}
@@ -282,7 +271,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withReader, runFlag, resolveOptionalWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
-				asks, err := a.Workflows().ListOpenAsks(ctx, runID)
+				asks, err := a.OpenWorkflowAsks(ctx, runID)
 				if err != nil {
 					return err
 				}
@@ -330,7 +319,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 			}
 
 			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
-				detail, ok, err := a.Workflows().GetRun(ctx, runID)
+				detail, ok, err := a.WorkflowRun(ctx, runID)
 				if err != nil {
 					return err
 				}
@@ -342,7 +331,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				ask, err := a.Workflows().AnswerAsk(ctx, runID, askID, workflow.AskAnswer{
+				ask, err := a.AnswerWorkflowAsk(ctx, runID, askID, workflow.AskAnswer{
 					Choice: choice,
 					Reason: reason,
 				})
@@ -354,7 +343,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				var resumeErr error
 				if resumeFlag {
 					r, rerr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-						return a.Workflows().Resume(ctx, runID)
+						return a.ResumeWorkflow(ctx, runID)
 					})
 					if r.ID != "" {
 						resumedRun = &r
@@ -380,7 +369,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Answered ask %s on run %s (choice=%q)\n", ask.ID, runID, ask.Choice)
 				if resumedRun != nil {
 					fmt.Fprintf(out, "Resumed run %s: %s\n", resumedRun.ID, resumedRun.Status)
-					if detail, ok, derr := a.Workflows().GetRun(context.Background(), runID); derr == nil && ok {
+					if detail, ok, derr := a.WorkflowRun(context.Background(), runID); derr == nil && ok {
 						printPendingWorkflowAsks(out, st.invocation(), runID, detail.Asks)
 					}
 				}
@@ -411,16 +400,12 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 		Short: "Wake a waiting workflow step with a JSON value and resume its run",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			value, err := domain.DecodeJSONWithNumbers[any]([]byte(valueFlag))
-			if err != nil {
-				return fmt.Errorf("parse --value as JSON: %w", err)
-			}
 			return withResolved(cmd, st.withWriter, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *app.App, projectID domain.ProjectID) error {
 				runID, err := resolveOptionalWorkflowRunID(ctx, a, runFlag)
 				if err != nil {
 					return err
 				}
-				wait, err := a.Workflows().FindOpenWait(ctx, projectID, workflow.SignalAddress{
+				wait, err := a.FindWorkflowWait(ctx, projectID, workflow.SignalAddress{
 					RunID:    runID,
 					Wait:     waitFlag,
 					Workflow: workflowFlag,
@@ -430,7 +415,7 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.Workflows().Signal(ctx, wait, value)
+					return a.SignalWorkflow(ctx, wait, json.RawMessage(valueFlag))
 				})
 				header := fmt.Sprintf("Signalled %q on workflow run %s: %s", wait.Step.Name, run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, wait.Run.ID, runErr, false, header)
@@ -457,12 +442,12 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
-				wait, err := a.Workflows().FindOpenWait(ctx, "", workflow.SignalAddress{RunID: runID, Wait: args[1]})
+				wait, err := a.FindWorkflowWait(ctx, "", workflow.SignalAddress{RunID: runID, Wait: args[1]})
 				if err != nil {
 					return err
 				}
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.Workflows().Withdraw(ctx, wait, reason)
+					return a.WithdrawWorkflowAsk(ctx, wait, reason)
 				})
 				header := fmt.Sprintf("Withdrew %q on workflow run %s: %s", args[1], run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
@@ -482,7 +467,7 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withWriter, args[0], resolveWorkflowRunID, func(ctx context.Context, a *app.App, runID domain.WorkflowRunID) error {
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.Workflows().Resume(ctx, runID)
+					return a.ResumeWorkflow(ctx, runID)
 				})
 				header := fmt.Sprintf("Workflow run %s: %s", run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)

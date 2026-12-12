@@ -29,7 +29,10 @@ type managedSession struct {
 }
 
 type SessionManager struct {
-	engine *Engine
+	tools                    ToolGateway
+	engineContext            func() context.Context
+	ingestEvent              func(context.Context, provider.ProviderEvent) error
+	recordPersistenceFailure func(error)
 
 	mu           sync.RWMutex
 	closed       bool
@@ -41,12 +44,15 @@ type SessionManager struct {
 	pumpWG sync.WaitGroup
 }
 
-func newSessionManager(engine *Engine) *SessionManager {
+func newSessionManager(engine *Engine, tools ToolGateway) *SessionManager {
 	return &SessionManager{
-		engine:      engine,
-		bySession:   make(map[domain.ProviderSessionID]*managedSession),
-		byThread:    make(map[domain.ThreadID]*managedSession),
-		detachedGen: make(map[domain.ThreadID]uint64),
+		tools:                    tools,
+		engineContext:            engine.engineContext,
+		ingestEvent:              engine.Runtime.IngestProviderEvent,
+		recordPersistenceFailure: engine.recordPersistenceFailure,
+		bySession:                make(map[domain.ProviderSessionID]*managedSession),
+		byThread:                 make(map[domain.ThreadID]*managedSession),
+		detachedGen:              make(map[domain.ThreadID]uint64),
 	}
 }
 
@@ -236,14 +242,14 @@ func (m *SessionManager) deliverExit(ms *managedSession, ev provider.ProviderEve
 }
 
 func (m *SessionManager) ingest(ev provider.ProviderEvent) {
-	ctx := m.engine.engineContext()
+	ctx := m.engineContext()
 	for attempt := 1; ctx.Err() == nil; attempt++ {
-		err := m.engine.IngestProviderEvent(ctx, ev)
+		err := m.ingestEvent(ctx, ev)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
 		if attempt == maxIngestAttempts {
-			m.engine.recordPersistenceFailure(fmt.Errorf("ingest %s for thread %s: %w", ev.Type, ev.ThreadID, err))
+			m.recordPersistenceFailure(fmt.Errorf("ingest %s for thread %s: %w", ev.Type, ev.ThreadID, err))
 			return
 		}
 		select {

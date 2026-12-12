@@ -148,40 +148,40 @@ func endNativeSubagents(change *threadChange, covers func(domain.Subagent) bool,
 	return nil
 }
 
-func (e *Engine) subagentStopEffects(cmd domain.ThreadStopCommand, proj *domain.ThreadProjection) []domain.PendingOutboxEffect {
-	active := e.policy.ActiveRun(proj)
+func (p CommandPolicy) subagentStopEffects(cmd domain.ThreadStopCommand, proj *domain.ThreadProjection) []domain.PendingOutboxEffect {
+	active := p.ActiveRun(proj)
 	interrupting := active != nil && active.Status != domain.RunStatusWaiting
 	if interrupting || len(runningNativeSubagents(proj)) == 0 {
 		return nil
 	}
 	return []domain.PendingOutboxEffect{{
-		ID:        domain.NewEffectID(),
+		ID:        domain.EffectID(deterministicPrefixedID("eff", cmd.CommandID, proj.Thread.ID, "native")),
 		CommandID: cmd.CommandID,
 		ThreadID:  cmd.ThreadID,
 		Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderSubagentsStop, Reason: cmd.Reason},
 	}}
 }
 
-func (w *EffectWorker) handleProviderSubagentsStop(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.store.Projections().Get(ctx, eff.ThreadID)
+func (w *Runtime) handleProviderSubagentsStop(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.store.Projections().Get(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || len(runningNativeSubagents(&proj)) == 0 {
 		return err
 	}
-	if handle, live := w.engine.sessions.GetByThread(eff.ThreadID); live {
+	if handle, live := w.sessions.GetByThread(eff.ThreadID); live {
 		input := provider.InterruptTurnInput{}
 		if providerThread := activeProviderThread(&proj, handle.InstanceID()); providerThread != nil {
 			input.ProviderThread = *providerThread
 		}
-		stopCtx, cancel := context.WithTimeout(ctx, w.engine.interruptTimeout)
+		stopCtx, cancel := context.WithTimeout(ctx, w.interruptTimeout)
 		defer cancel()
 		if err := handle.InterruptTurn(stopCtx, input); err != nil {
-			if err := w.engine.sessions.DetachSession(ctx, handle.SessionID()); err != nil {
+			if err := w.sessions.DetachSession(ctx, handle.SessionID()); err != nil {
 				return err
 			}
 		}
 	}
 	cmdID := domain.CommandID("cmd_stop_subagents_" + string(eff.ID))
-	_, err = w.engine.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadStop, func(change *threadChange) error {
+	_, err = w.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadStop, func(change *threadChange) error {
 		every := func(domain.Subagent) bool { return true }
 		return endNativeSubagents(change, every, domain.SubagentStatusCancelled)
 	})

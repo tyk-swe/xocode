@@ -66,24 +66,17 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
 				cfg := a.Config()
 				probes := a.ProbeProviders(ctx)
-				probeByID := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(probes))
-				for _, pr := range probes {
-					probeByID[pr.InstanceID] = pr
-				}
-
-				adapters := a.Registry().List()
-				entries := make([]providerListEntry, 0, len(adapters))
-				for _, ad := range adapters {
-					pcfg := cfg.Providers[ad.InstanceID()]
-					probe := probeByID[ad.InstanceID()]
+				entries := make([]providerListEntry, 0, len(probes))
+				for _, probe := range probes {
+					pcfg := cfg.Providers[probe.InstanceID]
 					entries = append(entries, providerListEntry{
-						InstanceID:   ad.InstanceID(),
-						Driver:       ad.Driver(),
-						DisplayName:  ad.DisplayName(),
+						InstanceID:   probe.InstanceID,
+						Driver:       probe.Driver,
+						DisplayName:  probe.DisplayName,
 						DefaultModel: cmp.Or(pcfg.DefaultModel, probe.DefaultModel),
 						ModelCount:   len(probe.Models),
 						Command:      pcfg.Command,
-						Capabilities: ad.Capabilities(),
+						Capabilities: probe.Capabilities,
 					})
 				}
 
@@ -105,7 +98,7 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				return writeList(st, cmd, a.Registry().ProbeAll(ctx), "No providers registered.",
+				return writeList(st, cmd, a.ProbeProviders(ctx), "No providers registered.",
 					"ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL",
 					func(w io.Writer, r provider.ProbeResult) {
 						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -131,7 +124,7 @@ func collectProviderModels(ctx context.Context, a *app.App, args []string, live 
 		if live {
 			res, source, err = a.DiscoverProviderModelsFor(ctx, id)
 		} else {
-			res, err = a.Registry().Probe(ctx, id)
+			res, err = a.ProbeProvider(ctx, id)
 		}
 		if err != nil {
 			return nil, err

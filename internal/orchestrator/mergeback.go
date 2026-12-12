@@ -1,7 +1,6 @@
 package orchestrator
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -16,8 +15,8 @@ type MergeBackResult struct {
 	Projection     domain.ThreadProjection
 }
 
-func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBackCommand) (MergeBackResult, error) {
-	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+func (e *Transfers) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBackCommand) (MergeBackResult, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadMergeBack)
 	fork, err := e.requireThread(ctx, cmd.ThreadID)
 	if err != nil {
 		return MergeBackResult{}, err
@@ -27,38 +26,42 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 		return MergeBackResult{}, fmt.Errorf("%w: thread %s is not a fork", ErrCommandRejected, cmd.ThreadID)
 	}
 
-	unlock := e.lockThreads(cmd.ThreadID, parentID)
-	defer unlock()
-
-	if existing, found, err := e.matchingReceipt(ctx, cmd.CommandID, domain.CmdThreadMergeBack, parentID); err != nil {
-		return MergeBackResult{}, err
-	} else if found {
-		targetID := domain.ThreadID(existing.AggregateID)
-		proj, _, err := e.store.Projections().Get(ctx, targetID)
-		return MergeBackResult{Receipt: existing, TargetThreadID: targetID, Projection: proj}, err
-	}
-
-	fork, _, err = e.store.Projections().Get(ctx, cmd.ThreadID)
+	scope := commandScope{BaseCommand: domain.BaseCommand{CommandID: cmd.CommandID, Type: cmd.Type, ThreadID: parentID}, source: cmd.ThreadID}
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (MergeBackResult, error) {
+		adapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return MergeBackResult{}, err
+		}
+		return e.policy.DecideThreadMergeBack(state.target, state.source, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+	})
 	if err != nil {
 		return MergeBackResult{}, err
 	}
+	if res.duplicate {
+		proj, err := e.requireThread(ctx, parentID)
+		return MergeBackResult{Receipt: res.receipt, TargetThreadID: parentID, Projection: proj}, err
+	}
+	result := res.value
+	result.Receipt = res.receipt
+	return result, nil
+}
+
+func (CommandPolicy) DecideThreadMergeBack(change *threadChange, fork domain.ThreadProjection, cmd domain.ThreadMergeBackCommand, budget int) (MergeBackResult, error) {
+	target := change.proj
+	parentID := target.Thread.ID
 	if err := queueableThread(fork); err != nil {
 		return MergeBackResult{}, err
 	}
-	target, _, err := e.store.Projections().Get(ctx, parentID)
-	if err != nil {
+	if err := queueableThread(*target); err != nil {
 		return MergeBackResult{}, err
 	}
-	if err := queueableThread(target); err != nil {
-		return MergeBackResult{}, err
-	}
-	if reason := busyReason(&target); reason != "" {
+	if reason := busyReason(target); reason != "" {
 		return MergeBackResult{}, fmt.Errorf("%w: cannot merge into thread %s while %s", ErrActiveRunInProgress, parentID, reason)
 	}
 	if slices.ContainsFunc(target.Runs, isQueued) {
 		return MergeBackResult{}, fmt.Errorf("%w: thread %s has queued messages, run or cancel them before merging back", ErrCommandRejected, parentID)
 	}
-	pending := pendingMergeBacks(&target)
+	pending := pendingMergeBacks(target)
 	if slices.ContainsFunc(pending, func(transfer domain.ContextTransfer) bool { return transfer.SourceThreadID != cmd.ThreadID }) {
 		return MergeBackResult{}, fmt.Errorf("%w: thread %s is still waiting to receive another fork, send it a message first", ErrCommandRejected, parentID)
 	}
@@ -66,13 +69,8 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 	if err != nil {
 		return MergeBackResult{}, err
 	}
-	adapter, err := e.registry.MustGet(target.Thread.ProviderInstanceID)
-	if err != nil {
-		return MergeBackResult{}, err
-	}
-	now := e.now()
-	history := handoff.BuildMergeBackAt(&fork, source.ID, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()), now)
-	change := &threadChange{proj: &target, now: now}
+	history := handoff.BuildMergeBackAt(&fork, source.ID, budget, change.now)
+	now := change.now
 	for _, transfer := range pending {
 		if err := supersedeTransfer(change, transfer); err != nil {
 			return MergeBackResult{}, err
@@ -80,7 +78,7 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 	}
 	sourceInstance, targetInstance := source.ProviderInstanceID, target.Thread.ProviderInstanceID
 	if _, _, err := appendTransfer(change, domain.ContextTransfer{
-		ID:                       domain.NewContextTransferID(),
+		ID:                       domain.ContextTransferID(change.id("xfr")),
 		Type:                     domain.ContextTransferMergeBack,
 		SourceThreadID:           cmd.ThreadID,
 		TargetThreadID:           parentID,
@@ -96,17 +94,7 @@ func (e *Engine) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeBack
 		return MergeBackResult{}, err
 	}
 
-	receipt := newThreadReceipt(cmd.CommandID, parentID, domain.CmdThreadMergeBack, now)
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmd.CommandID,
-		Receipt:     &receipt,
-		Events:      change.events,
-		Projections: []domain.ThreadProjection{target},
-	})
-	if err != nil {
-		return MergeBackResult{}, err
-	}
-	return MergeBackResult{Receipt: *res.Receipt, TargetThreadID: parentID, Projection: target}, nil
+	return MergeBackResult{TargetThreadID: parentID, Projection: *target}, nil
 }
 
 func forkParentID(thread domain.AppThread) domain.ThreadID {

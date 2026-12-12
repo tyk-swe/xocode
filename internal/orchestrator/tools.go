@@ -21,7 +21,7 @@ type ToolGateway interface {
 }
 
 func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.AppThread) *provider.ToolServer {
-	gateway := m.engine.tools
+	gateway := m.tools
 	if gateway == nil {
 		return nil
 	}
@@ -68,7 +68,7 @@ func (m *SessionManager) grantedTools(sessionID domain.ProviderSessionID, thread
 }
 
 func (m *SessionManager) revokeTools(ms *managedSession) {
-	if m.engine.tools != nil {
-		m.engine.tools.Revoke(ms.handle.SessionID())
+	if m.tools != nil {
+		m.tools.Revoke(ms.handle.SessionID())
 	}
 }

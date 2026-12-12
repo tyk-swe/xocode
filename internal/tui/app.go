@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -74,17 +75,16 @@ type Model struct {
 	scanFrame         int
 	drafts            int
 
-	draftMode           bool
-	draft               draftState
-	lastPickedSelection *sessionModelSelection
-	editingQueuedRunID  domain.RunID
-	undo                *threadUndo
-	unread              map[domain.ThreadID]bool
-	showArchived        bool
-	expandLegacyModels  bool
-	favoriteModels      []domain.ModelRef
-	groupThreads        bool
-	now                 func() time.Time
+	draftMode          bool
+	draft              draftState
+	editingQueuedRunID domain.RunID
+	undo               *threadUndo
+	unread             map[domain.ThreadID]bool
+	showArchived       bool
+	expandLegacyModels bool
+	favoriteModels     []domain.ModelRef
+	groupThreads       bool
+	now                func() time.Time
 
 	wordmarkRect paneRect
 	headerRect   paneRect
@@ -823,25 +823,6 @@ func (m Model) stopUnresponsive() bool {
 	return found && request.UnresponsiveAt != nil
 }
 
-func (m Model) reconcileModeForProvider(provID domain.ProviderInstanceID, preferred domain.RuntimeMode) domain.RuntimeMode {
-	if !domain.ValidRuntimeMode(preferred) {
-		preferred = domain.DefaultRuntimeMode
-	}
-	target := m.findProvider(provID)
-	if target == nil || target.Capabilities.SupportsRuntimeMode(preferred) {
-		return preferred
-	}
-	if target.Capabilities.SupportsRuntimeMode(domain.RuntimeModeApprovalRequired) {
-		return domain.RuntimeModeApprovalRequired
-	}
-	for _, spec := range permissionModeSpecs {
-		if target.Capabilities.SupportsRuntimeMode(spec.mode) {
-			return spec.mode
-		}
-	}
-	return domain.DefaultRuntimeMode
-}
-
 func (m Model) selectProviderModel(instance domain.ProviderInstanceID, modelID string) (Model, tea.Cmd) {
 	current, _, _, _ := m.currentSelectionSnapshot()
 	instance = cmp.Or(instance, current)
@@ -879,12 +860,7 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 }
 
 func (m Model) defaultFollowUpMode() domain.DispatchModeType {
-	caps := m.activeCapabilities()
-	canSteer := caps == nil || caps.Turns.SupportsActiveSteering
-	if m.defaultConfig.Defaults.FollowUpBehavior == config.FollowUpBehaviorQueue || !canSteer {
-		return domain.DispatchQueueAfterActive
-	}
-	return domain.DispatchSteerActive
+	return choices.FollowUp(m.defaultConfig.Defaults.FollowUpBehavior, m.activeCapabilities())
 }
 
 func (m Model) alternateFollowUpMode() domain.DispatchModeType {
@@ -901,19 +877,11 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 	if m.draftMode || m.activeThreadID == "" {
 		return m.submitDraftThread(draft)
 	}
-	mode := explicitMode
-	if mode == "" {
-		if m.activeRunID() != "" {
-			mode = m.defaultFollowUpMode()
-		} else {
-			mode = domain.DispatchStartImmediately
-		}
-	}
 	input := SendMessageInput{
 		ThreadID:        m.activeThreadID,
 		Text:            strings.TrimSpace(draft.Text()),
 		AttachmentPaths: draft.Files(),
-		DispatchMode:    mode,
+		DispatchMode:    explicitMode,
 	}
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft}}
@@ -997,6 +965,9 @@ func (m Model) providerDisplayName(id domain.ProviderInstanceID) string {
 }
 
 func (m Model) modelDisplayName(id domain.ProviderInstanceID, slug string) string {
+	if slug == "" {
+		return "default"
+	}
 	if model, known := m.catalogModel(id, slug); known && model.DisplayName != "" {
 		return model.DisplayName
 	}

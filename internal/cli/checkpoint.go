@@ -79,10 +79,10 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 					if cerr != nil {
 						return cerr
 					}
-					res, err = a.Engine().DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
+					res, err = a.DiffCheckpoint(ctx, tid, cp.ID, fullFlag, diffOpts...)
 				} else {
 					if len(proj.Checkpoints) > 0 {
-						res, err = a.Engine().DiffThread(ctx, tid, diffOpts...)
+						res, err = a.DiffThread(ctx, tid, diffOpts...)
 					}
 					if len(proj.Checkpoints) == 0 || errors.Is(err, checkpoint.ErrCheckpointNotFound) {
 						if st.asJSON {
@@ -153,13 +153,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				base := domain.NewBaseCommand(tid, domain.CmdCheckpointRollback)
-				receipt, err := a.Engine().RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
-					BaseCommand:  base,
-					ScopeID:      targetCP.ScopeID,
-					CheckpointID: targetCP.ID,
-					RestoreFiles: !noFilesFlag,
-				}, orchestrator.WithForceRollback(forceFlag))
+				receipt, err := a.RollbackCheckpoint(ctx, tid, targetCP.ScopeID, targetCP.ID, !noFilesFlag, forceFlag)
 				if err != nil {
 					return errors.Join(err, a.Drain(ctx))
 				}
@@ -169,7 +163,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return errors.Join(drainErr, err)
 				}
-				if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == base.CommandID {
+				if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == receipt.CommandID {
 					return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message))
 				}
 				if drainErr != nil {

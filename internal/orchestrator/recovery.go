@@ -38,7 +38,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	summary.RetiredEffects = reconcileRes.Cancelled
 	summary.RequeuedEffects = reconcileRes.Requeued
 
-	if err := e.enqueueLeftoverPurges(ctx); err != nil {
+	if err := e.Workspaces.enqueueLeftoverPurges(ctx); err != nil {
 		return summary, fmt.Errorf("recovery: queue purges of deleted threads: %w", err)
 	}
 
@@ -88,7 +88,7 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		}
 	}
 
-	change := &threadChange{proj: &proj, now: e.now()}
+	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: e.now()}
 
 	for _, ps := range proj.ProviderSessions {
 		if ps.Status == domain.ProviderSessionStopped || ps.Status == domain.ProviderSessionError {
@@ -139,12 +139,12 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 	summary.SettledSubagents = settled.subagents
 
 	if !hasPendingRollback {
-		if err := e.abandonRollback(change, recoveryReason); err != nil {
+		if err := e.Checkpoints.abandonRollback(change, recoveryReason); err != nil {
 			return summary, err
 		}
 	}
 
-	if err := cancelQueuedRuns(change, domain.NewCommandID(), domain.Run.IsContinuation); err != nil {
+	if err := cancelQueuedRuns(change, change.cmdID, domain.Run.IsContinuation); err != nil {
 		return summary, err
 	}
 	if err := holdQueue(change); err != nil {
@@ -155,12 +155,9 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		return summary, nil
 	}
 
-	cmdID := domain.NewCommandID()
-	_, err = e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmdID,
-		Events:      change.events,
-		Projections: []domain.ThreadProjection{proj},
-	})
+	input := CommitInput{CommandID: &change.cmdID}
+	input.include(change)
+	_, err = e.sink.Commit(ctx, input)
 	if err != nil {
 		return summary, fmt.Errorf("recovery: commit settlement (%s): %w", threadID, err)
 	}

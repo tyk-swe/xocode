@@ -72,12 +72,12 @@ func withinPermissionCeiling(thread domain.AppThread, ceiling *domain.Permission
 		ErrCommandRejected, thread.ID, thread.RuntimeMode, thread.InteractionMode, ceiling.RuntimeMode, ceiling.InteractionMode)
 }
 
-func (e *Engine) tighteningEffects(
+func (p CommandPolicy) tighteningEffects(
 	cmdID domain.CommandID,
 	before domain.AppThread,
 	proj *domain.ThreadProjection,
 ) []domain.PendingOutboxEffect {
-	run := e.workingRun(proj)
+	run := p.workingRun(proj)
 	if run == nil || !domain.TightensPermissions(
 		before.RuntimeMode, proj.Thread.RuntimeMode,
 		before.InteractionMode, proj.Thread.InteractionMode,
@@ -85,15 +85,15 @@ func (e *Engine) tighteningEffects(
 		return nil
 	}
 	return []domain.PendingOutboxEffect{{
-		ID:        domain.NewEffectID(),
+		ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, proj.Thread.ID, "permissions")),
 		CommandID: cmdID,
 		ThreadID:  proj.Thread.ID,
 		Request:   domain.OutboxEffectRequest{Type: domain.EffectProviderApplyPermissionMode, RunID: &run.ID},
 	}}
 }
 
-func (e *Engine) workingRun(proj *domain.ThreadProjection) *domain.Run {
-	if active := e.policy.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
+func (p CommandPolicy) workingRun(proj *domain.ThreadProjection) *domain.Run {
+	if active := p.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
 		return active
 	}
 	for _, sub := range runningNativeSubagents(proj) {
@@ -104,23 +104,23 @@ func (e *Engine) workingRun(proj *domain.ThreadProjection) *domain.Run {
 	return nil
 }
 
-func (w *EffectWorker) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+func (w *Runtime) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || eff.Request.RunID == nil {
 		return err
 	}
-	working := w.engine.workingRun(&proj)
+	working := w.policy.workingRun(&proj)
 	if working == nil || working.ID != *eff.Request.RunID {
 		return nil
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
 	defer cancel()
-	outcome := w.engine.sessions.TightenPermissions(applyCtx, eff.ThreadID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
+	outcome := w.sessions.TightenPermissions(applyCtx, eff.ThreadID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
 	if outcome == permissionUnchanged {
 		return nil
 	}
 	cmdID := domain.CommandID("cmd_permissions_" + string(eff.ID))
-	_, err = w.engine.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
+	_, err = w.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
 		func(change *threadChange) error {
 			run := findRun(change.proj, *eff.Request.RunID)
 			if run == nil {
@@ -144,7 +144,7 @@ func permissionNotice(change *threadChange, run domain.Run, outcome permissionOu
 		text = "Tighter permissions could not be applied to " + target + ". " + remedy
 	}
 	return domain.TurnItem{
-		ID:          domain.NewTurnItemID(),
+		ID:          domain.TurnItemID(change.id("itm")),
 		Type:        domain.TurnItemSystemNotice,
 		ThreadID:    change.proj.Thread.ID,
 		RunID:       &run.ID,

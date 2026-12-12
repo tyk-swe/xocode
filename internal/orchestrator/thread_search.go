@@ -21,7 +21,7 @@ type ThreadSearchMatch struct {
 	MessageCreatedAt *time.Time       `json:"messageCreatedAt,omitempty"`
 }
 
-func (e *Engine) SearchThreads(ctx context.Context, query string, projectID domain.ProjectID, requestedLimit int) ([]ThreadSearchMatch, error) {
+func (e *Threads) SearchThreads(ctx context.Context, query string, projectID domain.ProjectID, requestedLimit int) ([]ThreadSearchMatch, error) {
 	needle := strings.ToLower(strings.TrimSpace(query))
 	if needle == "" {
 		return nil, nil

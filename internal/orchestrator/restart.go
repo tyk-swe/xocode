@@ -34,7 +34,7 @@ func decideRestartAttempt(
 		return nil, none, fmt.Errorf("%w: attempt %s", ErrRunNotFound, *run.ActiveAttemptID)
 	}
 
-	b := &decisionBuilder{cmdID: cmdID, now: now, proj: proj}
+	b := &threadChange{cmdID: cmdID, now: now, proj: proj}
 	threadID := proj.Thread.ID
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, threadID, "restart.attempt"))
 	nodeID := domain.NodeID(deterministicPrefixedID("node", cmdID, threadID, "restart.node"))
@@ -47,7 +47,7 @@ func decideRestartAttempt(
 		request.ResolvedAt = &now
 		request.Reason = restartReason
 		request.ResponseCapability = domain.RuntimeRequestResponseCapability{Type: "not_resumable", Reason: restartReason}
-		if err := b.emit(fmt.Sprintf("restart.request.%d", i), domain.EventRuntimeRequestUpdated, request, &runID, nil); err != nil {
+		if err := b.emitAt(fmt.Sprintf("restart.request.%d", i), domain.EventRuntimeRequestUpdated, request, &runID, nil); err != nil {
 			return nil, none, err
 		}
 	}
@@ -55,10 +55,10 @@ func decideRestartAttempt(
 	superseded := *previous
 	superseded.Status = domain.RunAttemptStatusSuperseded
 	superseded.CompletedAt = &now
-	if err := b.emit("restart.superseded", domain.EventRunAttemptUpdated, superseded, &runID, nil); err != nil {
+	if err := b.emitAt("restart.superseded", domain.EventRunAttemptUpdated, superseded, &runID, nil); err != nil {
 		return nil, none, err
 	}
-	if err := b.emit("restart.attempt", domain.EventRunAttemptCreated, domain.RunAttempt{
+	if err := b.emitAt("restart.attempt", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
 		RunID:              runID,
 		AttemptOrdinal:     previous.AttemptOrdinal + 1,
@@ -75,7 +75,7 @@ func decideRestartAttempt(
 	}, &runID, nil); err != nil {
 		return nil, none, err
 	}
-	if err := b.emit("restart.node", domain.EventNodeUpdated, domain.ExecutionNode{
+	if err := b.emitAt("restart.node", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           nodeID,
 		ThreadID:     threadID,
 		RunID:        &runID,
@@ -95,11 +95,11 @@ func decideRestartAttempt(
 	if model != nil && model.InstanceID == restarted.ModelSelection.InstanceID {
 		restarted.ModelSelection = *model
 	}
-	if err := b.emit("restart.run", domain.EventRunUpdated, restarted, &runID, nil); err != nil {
+	if err := b.emitAt("restart.run", domain.EventRunUpdated, restarted, &runID, nil); err != nil {
 		return nil, none, err
 	}
 
-	b.addEffect("restart", domain.OutboxEffectRequest{
+	b.addEffect(b.cmdID, domain.OutboxEffectRequest{
 		Type:                 domain.EffectProviderTurnRestart,
 		RunID:                &runID,
 		MessageID:            &messageID,
@@ -108,8 +108,8 @@ func decideRestartAttempt(
 	return b.events, b.effects[0], nil
 }
 
-func (w *EffectWorker) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+func (w *Runs) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
@@ -124,7 +124,7 @@ func (w *EffectWorker) handleProviderTurnRestart(ctx context.Context, eff domain
 	if err := w.stopAttemptTurn(ctx, proj, *target.InterruptedAttemptID); err != nil {
 		return err
 	}
-	if err := w.engine.updateThread(ctx, eff.ThreadID, func(change *threadChange) error {
+	if err := w.updateThread(ctx, eff.ThreadID, func(change *threadChange) error {
 		return closeSupersededWork(change, *target.RunID, *target.MessageID)
 	}); err != nil {
 		return err
@@ -132,9 +132,9 @@ func (w *EffectWorker) handleProviderTurnRestart(ctx context.Context, eff domain
 	return w.handleProviderTurnStart(ctx, eff)
 }
 
-func (w *EffectWorker) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection, attemptID domain.RunAttemptID) error {
+func (w *Runs) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection, attemptID domain.RunAttemptID) error {
 	index := slices.IndexFunc(proj.ProviderTurns, openTurnOf(attemptID))
-	handle, live := w.engine.sessions.GetByThread(proj.Thread.ID)
+	handle, live := w.sessions.GetByThread(proj.Thread.ID)
 	if index < 0 || !live {
 		return nil
 	}
@@ -144,11 +144,11 @@ func (w *EffectWorker) stopAttemptTurn(ctx context.Context, proj domain.ThreadPr
 		providerThread = *found
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, w.engine.interruptTimeout)
+	stopCtx, cancel := context.WithTimeout(ctx, w.interruptTimeout)
 	defer cancel()
 	err := handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{ProviderThread: providerThread, ProviderTurnID: turn.ID})
 	if err == nil || isNonRetryableInterruptError(err) {
-		_, err = w.engine.WaitForCondition(stopCtx, proj.Thread.ID, func(latest domain.ThreadProjection) bool {
+		_, err = w.threadsService.WaitForCondition(stopCtx, proj.Thread.ID, func(latest domain.ThreadProjection) bool {
 			return !slices.ContainsFunc(latest.ProviderTurns, openTurnOf(attemptID))
 		})
 	}
@@ -156,7 +156,7 @@ func (w *EffectWorker) stopAttemptTurn(ctx context.Context, proj domain.ThreadPr
 		return err
 	}
 	if err != nil {
-		_ = w.engine.sessions.DetachSession(ctx, handle.SessionID())
+		_ = w.sessions.DetachSession(ctx, handle.SessionID())
 	}
 	return nil
 }

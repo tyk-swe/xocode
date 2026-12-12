@@ -153,6 +153,9 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 				return err
 			}
 			if found {
+				if err := validateReceiptMatch(existing, input.Receipt.CommandType, input.Receipt.AggregateID); err != nil {
+					return err
+				}
 				res.Receipt = &existing
 				res.DuplicateReceipt = true
 				res.LastSequence = existing.ResultSequence

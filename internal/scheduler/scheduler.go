@@ -25,16 +25,15 @@ var (
 	errRunInterrupted = errors.New("xocode stopped before it saved whether this run started")
 )
 
-type Engine interface {
-	CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
-	SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (orchestrator.SendMessageResult, error)
-}
-
 type Option func(*Scheduler)
 
+type ThreadCreator interface {
+	CreateThread(context.Context, orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
+}
 type Scheduler struct {
 	store           *store.Store
-	engine          Engine
+	threads         ThreadCreator
+	runs            *orchestrator.Runs
 	clock           func() time.Time
 	usageLimitRetry bool
 	capabilities    CapabilityLookup
@@ -46,10 +45,10 @@ type Scheduler struct {
 	wg      sync.WaitGroup
 }
 
-func New(st *store.Store, engine Engine, opts ...Option) *Scheduler {
+func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts ...Option) *Scheduler {
 	s := &Scheduler{
 		store:   st,
-		engine:  engine,
+		threads: threads, runs: runs,
 		clock:   func() time.Time { return time.Now().UTC() },
 		running: map[domain.ScheduledTaskID]bool{},
 		wakeCh:  make(chan struct{}, 1),
@@ -282,7 +281,7 @@ func dispatchTarget(task domain.ScheduledTask) *domain.ThreadID {
 func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*domain.ThreadID, error) {
 	target := dispatchTarget(task)
 	if target == nil {
-		proj, err := s.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+		proj, err := s.threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID:       domain.NewCommandID(),
 			ProjectID:       task.ProjectID,
 			Title:           cmp.Or(task.Title, "Scheduled task"),
@@ -301,7 +300,7 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		}
 		return &proj.Thread.ID, nil
 	}
-	if _, err := s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:    domain.NewBaseCommand(*target, domain.CmdMessageDispatch),
 		MessageID:      domain.NewMessageID(),
 		Text:           task.Prompt,

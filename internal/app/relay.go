@@ -101,6 +101,7 @@ var relayedDecoders = map[domain.CommandType]func([]byte) (domain.Command, error
 	domain.CmdThreadModelSelectionSet:  decodeCommand[domain.ThreadModelSelectionSetCommand],
 	domain.CmdThreadWorkspaceMove:      decodeCommand[domain.ThreadWorkspaceMoveCommand],
 	domain.CmdThreadAutoSettleSet:      decodeCommand[domain.ThreadAutoSettleSetCommand],
+	domain.CmdThreadModesSet:           decodeCommand[domain.ThreadModesSetCommand],
 	domain.CmdThreadRuntimeModeSet:     decodeCommand[domain.ThreadRuntimeModeSetCommand],
 	domain.CmdThreadInteractionModeSet: decodeCommand[domain.ThreadInteractionModeSetCommand],
 	domain.CmdProviderSwitch:           decodeCommand[domain.ProviderSwitchCommand],
@@ -228,8 +229,14 @@ func (a *App) Submit(ctx context.Context, command domain.Command) (domain.Comman
 	if err := a.relay(ctx, sealed, applied); err != nil {
 		return domain.CommandReceipt{}, err
 	}
-	receipt, _, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
-	return receipt, err
+	receipt, found, err := a.store.Receipts().GetByCommandID(ctx, command.GetCommandID())
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	if !found || receipt.CommandType != command.GetType() || receipt.AggregateID != string(command.GetThreadID()) {
+		return domain.CommandReceipt{}, fmt.Errorf("missing or mismatched receipt for command %s", command.GetCommandID())
+	}
+	return receipt, nil
 }
 
 func (a *App) SendMessage(
@@ -237,7 +244,7 @@ func (a *App) SendMessage(
 	command domain.MessageDispatchCommand,
 ) (orchestrator.SendMessageResult, error) {
 	if !a.IsReader() {
-		return a.engine.SendMessage(ctx, command)
+		return a.engine.Runs.SendMessage(ctx, command)
 	}
 	command.CommandID = cmp.Or(command.CommandID, domain.NewCommandID())
 	command.MessageID = cmp.Or(command.MessageID, domain.NewMessageID())
@@ -246,32 +253,7 @@ func (a *App) SendMessage(
 	if err != nil {
 		return orchestrator.SendMessageResult{}, err
 	}
-	proj, err := a.loadThreadProjection(ctx, command.ThreadID)
-	if err != nil {
-		return orchestrator.SendMessageResult{}, err
-	}
-	result := orchestrator.SendMessageResult{Receipt: receipt, MessageID: command.MessageID}
-	run, found := runOfMessage(proj, command.MessageID)
-	if !found {
-		return result, nil
-	}
-	result.RunID = &run.ID
-	switch {
-	case run.UserMessageID != command.MessageID:
-		effects, err := a.Store().Outbox().ListByCommandID(ctx, command.CommandID)
-		if err != nil {
-			return orchestrator.SendMessageResult{}, err
-		}
-		result.DispatchMode.Type = domain.DispatchSteerActive
-		if hasMessageEffect(effects, domain.EffectProviderTurnRestart, command.MessageID) {
-			result.DispatchMode.Type = domain.DispatchRestartActive
-		}
-	case run.Status == domain.RunStatusQueued:
-		result.DispatchMode.Type = domain.DispatchQueueAfterActive
-	default:
-		result.DispatchMode.Type = domain.DispatchStartImmediately
-	}
-	return result, nil
+	return a.engine.Runs.MessageResult(ctx, receipt)
 }
 
 func (a *App) CancelWorkflow(

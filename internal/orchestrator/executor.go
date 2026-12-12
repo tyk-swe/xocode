@@ -1,0 +1,249 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+type commandExecutor struct {
+	cancelStart   func(domain.ThreadID, domain.RunID)
+	respondSecret func(domain.RuntimeRequestID, SecretResponse) bool
+	store         *store.Store
+	sink          *EventSink
+	clock         func() time.Time
+	policy        CommandPolicy
+	locksMu       sync.Mutex
+	threadLocks   map[domain.ThreadID]*sync.Mutex
+}
+
+type commandScope struct {
+	domain.BaseCommand
+	source    domain.ThreadID
+	create    domain.ThreadID
+	generated bool
+}
+
+type commandState struct {
+	target    *threadChange
+	source    domain.ThreadProjection
+	child     *threadChange
+	workspace threadWorkspace
+}
+
+type execution[T any] struct {
+	value     T
+	receipt   domain.CommandReceipt
+	duplicate bool
+}
+
+func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope, decide func(*commandState) (T, error)) (execution[T], error) {
+	base := normalizedBase(scope.BaseCommand, scope.Type)
+	unlock := e.lockThreads(base.ThreadID, scope.source, scope.create)
+	defer unlock()
+	expected := base.ThreadID
+	if scope.generated {
+		expected = ""
+	}
+	receipt, found, err := e.matchingReceipt(ctx, base.CommandID, base.Type, expected)
+	if err != nil || found {
+		return execution[T]{receipt: receipt, duplicate: found}, err
+	}
+	if scope.create != "" {
+		if _, exists, err := e.store.Projections().Get(ctx, scope.create); err != nil {
+			return execution[T]{}, err
+		} else if exists {
+			return execution[T]{}, fmt.Errorf("%w: thread %s already exists", ErrCommandRejected, scope.create)
+		}
+	}
+	now := e.now()
+	var state commandState
+	if scope.source != "" {
+		source, err := e.requireThread(ctx, scope.source)
+		if err != nil {
+			return execution[T]{}, err
+		}
+		state.source = source
+	}
+	proj := domain.ThreadProjection{Thread: domain.AppThread{ID: base.ThreadID}}
+	if scope.create != base.ThreadID || scope.create == "" {
+		target, err := e.requireThread(ctx, base.ThreadID)
+		if err != nil {
+			return execution[T]{}, err
+		}
+		proj = target
+	}
+	state.target = &threadChange{cmdID: base.CommandID, proj: &proj, now: now}
+	if scope.create != "" && scope.create != base.ThreadID {
+		state.child = &threadChange{cmdID: base.CommandID, proj: &domain.ThreadProjection{Thread: domain.AppThread{ID: scope.create}}, now: now}
+	}
+	value, err := decide(&state)
+	if err != nil {
+		return execution[T]{}, errors.Join(err, state.workspace.discard(ctx))
+	}
+	accepted := newThreadReceipt(base.CommandID, base.ThreadID, base.Type, now)
+	input := CommitInput{CommandID: &base.CommandID, Receipt: &accepted}
+	if state.child != nil {
+		input.include(state.child)
+	}
+	input.include(state.target)
+	res, err := e.sink.Commit(ctx, input)
+	if err != nil || res.DuplicateReceipt {
+		cleanup := state.workspace.discard(ctx)
+		if err != nil || cleanup != nil {
+			return execution[T]{}, errors.Join(err, cleanup)
+		}
+		return execution[T]{receipt: *res.Receipt, duplicate: true}, nil
+	}
+	if run := state.target.cancelStart; run != nil {
+		e.cancelStart(base.ThreadID, *run)
+	}
+	if response := state.target.secret; response != nil {
+		e.respondSecret(response.RequestID, secretResponseFromCommand(*response))
+	}
+	return execution[T]{value: value, receipt: *res.Receipt}, nil
+}
+
+func (input *CommitInput) include(change *threadChange) {
+	input.Events = append(input.Events, change.events...)
+	input.Effects = append(input.Effects, change.effects...)
+	if len(change.events) > 0 {
+		input.Projections = append(input.Projections, *change.proj)
+	}
+}
+
+func (e *commandExecutor) amendThread(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, cmdType domain.CommandType, amend threadAmendment) (domain.CommandReceipt, error) {
+	scope := commandScope{BaseCommand: domain.BaseCommand{CommandID: cmdID, ThreadID: threadID, Type: cmdType}}
+	res, err := execute(ctx, e, scope, func(state *commandState) (struct{}, error) { return struct{}{}, amend(state.target) })
+	return res.receipt, err
+}
+
+func (e *commandExecutor) now() time.Time { return e.clock().UTC() }
+
+func (e *commandExecutor) lockThread(threadID domain.ThreadID) func() {
+	e.locksMu.Lock()
+	mu, ok := e.threadLocks[threadID]
+	if !ok {
+		mu = &sync.Mutex{}
+		e.threadLocks[threadID] = mu
+	}
+	e.locksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (e *commandExecutor) lockThreads(ids ...domain.ThreadID) func() {
+	uniq := slices.DeleteFunc(slices.Clone(ids), func(id domain.ThreadID) bool { return id == "" })
+	slices.Sort(uniq)
+	uniq = slices.Compact(uniq)
+
+	unlocks := make([]func(), len(uniq))
+	for i, id := range uniq {
+		unlocks[i] = e.lockThread(id)
+	}
+	return func() {
+		for _, unlock := range slices.Backward(unlocks) {
+			unlock()
+		}
+	}
+}
+
+type threadAmendment func(*threadChange) error
+
+func validateReceiptMatch(existing domain.CommandReceipt, cmdType domain.CommandType, aggID string) error {
+	if existing.CommandType != cmdType || (aggID != "" && existing.AggregateID != aggID) {
+		return fmt.Errorf("%w: command %s was already used for another request", ErrCommandRejected, existing.CommandID)
+	}
+	return nil
+}
+
+func (e *commandExecutor) amendLiveThread(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, cmdType domain.CommandType, amend threadAmendment) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, threadID, cmdID, cmdType, func(change *threadChange) error {
+		if change.proj.Thread.DeletedAt != nil {
+			return ErrThreadDeleted
+		}
+		return amend(change)
+	})
+}
+
+func (e *commandExecutor) matchingReceipt(ctx context.Context, id domain.CommandID, typ domain.CommandType, thread domain.ThreadID) (domain.CommandReceipt, bool, error) {
+	receipt, found, err := e.store.Receipts().GetByCommandID(ctx, id)
+	if err == nil && found {
+		err = validateReceiptMatch(receipt, typ, string(thread))
+	}
+	if err != nil {
+		return domain.CommandReceipt{}, false, err
+	}
+	return receipt, found, nil
+}
+
+func (e *commandExecutor) requireThread(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, error) {
+	proj, found, err := e.store.Projections().Get(ctx, id)
+	if err == nil && !found {
+		return domain.ThreadProjection{}, ErrThreadNotFound
+	}
+	return proj, err
+}
+
+func normalizedBase(base domain.BaseCommand, commandType domain.CommandType) domain.BaseCommand {
+	id := base.CommandID
+	if id == "" {
+		id = domain.NewCommandID()
+	}
+	return domain.BaseCommand{CommandID: id, ThreadID: base.ThreadID, Type: commandType}
+}
+
+func newThreadReceipt(cmdID domain.CommandID, threadID domain.ThreadID, cmdType domain.CommandType, now time.Time) domain.CommandReceipt {
+	return domain.CommandReceipt{
+		CommandID:     cmdID,
+		AggregateKind: domain.AggregateThread,
+		AggregateID:   string(threadID),
+		CommandType:   cmdType,
+		AcceptedAt:    now,
+		Status:        domain.ReceiptAccepted,
+	}
+}
+
+func applyDecision[C domain.Command](ctx context.Context, e *commandExecutor, cmd C, decide func(domain.ThreadProjection, C, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
+	return e.decideThread(ctx, cmd, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return decide(proj, cmd, now)
+	})
+}
+
+func (e *commandExecutor) decideThread(ctx context.Context, cmd domain.Command, decide func(domain.ThreadProjection, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.GetThreadID(), cmd.GetCommandID(), cmd.GetType(), func(change *threadChange) error {
+		decision, err := decide(*change.proj, change.now)
+		if err != nil {
+			return err
+		}
+		change.events, change.effects, change.proj = decision.Events, decision.Effects, &decision.Projection
+		return nil
+	})
+}
+
+func (e *commandExecutor) updateThread(ctx context.Context, threadID domain.ThreadID, update func(*threadChange) error) error {
+	unlock := e.lockThread(threadID)
+	defer unlock()
+
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
+	if err != nil || !ok {
+		return err
+	}
+	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: e.now()}
+	if err := update(change); err != nil {
+		return err
+	}
+	if len(change.events) == 0 && len(change.effects) == 0 {
+		return nil
+	}
+	var input CommitInput
+	input.include(change)
+	_, err = e.sink.Commit(ctx, input)
+	return err
+}

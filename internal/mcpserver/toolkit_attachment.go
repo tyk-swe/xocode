@@ -104,7 +104,7 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 			attachments = append(attachments, att...)
 		}
 	}
-	res, err := b.backend.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res, err := b.backend.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:       domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
 		MessageID:         domain.NewMessageID(),
 		Text:              input.Message,

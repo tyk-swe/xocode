@@ -65,9 +65,9 @@ func (CommandPolicy) DecideThreadAutoSettleSet(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	payload := ThreadAutoSettleUpdatedPayload{Disabled: cmd.Disabled, DisabledAt: optionalEventTime(cmd.Disabled, nil, now)}
-	if err := b.emit("thread.auto-settle", domain.EventThreadAutoSettleUpdated, payload, nil, nil); err != nil {
+	if err := b.emitAt("thread.auto-settle", domain.EventThreadAutoSettleUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	return b.result(), nil
@@ -81,14 +81,14 @@ func (CommandPolicy) DecideThreadAutoSettle(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	if !EvaluateAutoSettlement(*b.proj, cmd, now) {
 		return b.result(), nil
 	}
 	payload := ThreadSettledUpdatedPayload{Settled: true, SettledAt: &now}
-	if err := b.emit("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
+	if err := b.emitAt("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
-	b.addEffect("settle.scripts", domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+	b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	return b.result(), nil
 }

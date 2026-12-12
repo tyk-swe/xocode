@@ -1,0 +1,647 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+type Runs struct {
+	*commandExecutor
+	checkpointsService       *Checkpoints
+	dispatch                 func(context.Context, domain.Command) (domain.CommandReceipt, error)
+	runtimeService           *Runtime
+	threadsService           *Threads
+	transfersService         *Transfers
+	workspacesService        *Workspaces
+	interruptTimeout         time.Duration
+	recordPersistenceFailure func(error)
+	registry                 *provider.Registry
+	sessions                 *SessionManager
+	setupTimeout             time.Duration
+	worker                   *EffectWorker
+}
+
+type SendMessageResult struct {
+	Receipt      domain.CommandReceipt
+	DispatchMode domain.DispatchMode
+	RunID        *domain.RunID
+	MessageID    domain.MessageID
+	Duplicate    bool
+}
+
+func (e *Runs) WaitForRun(ctx context.Context, threadID domain.ThreadID, runID domain.RunID) (domain.Run, error) {
+	var finished domain.Run
+	_, err := e.threadsService.WaitForCondition(ctx, threadID, func(proj domain.ThreadProjection) bool {
+		if r := findRun(&proj, runID); r != nil && domain.IsRunTerminal(r.Status) {
+			finished = *r
+			return true
+		}
+		return false
+	})
+	return finished, err
+}
+
+func (e *Runs) MessageResult(ctx context.Context, receipt domain.CommandReceipt) (SendMessageResult, error) {
+	res := SendMessageResult{Receipt: receipt}
+	events, err := e.store.Events().Read(ctx, store.EventQuery{CommandID: receipt.CommandID})
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	for _, se := range events {
+		switch se.Event.Type {
+		case domain.EventRunCreated:
+			run, err := decodePayload[domain.Run](se.Event)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			rid := run.ID
+			res.RunID = &rid
+			res.MessageID = run.UserMessageID
+			switch {
+			case run.Status == domain.RunStatusQueued && run.QueueHeld:
+				res.DispatchMode = domain.DispatchMode{Type: domain.DispatchDeferStart}
+			case run.Status == domain.RunStatusQueued:
+				res.DispatchMode = domain.DispatchMode{Type: domain.DispatchQueueAfterActive}
+			default:
+				res.DispatchMode = domain.DispatchMode{Type: domain.DispatchStartImmediately}
+			}
+		case domain.EventMessageUpdated:
+			payload, err := decodePayload[MessageUpdatedPayload](se.Event)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			if payload.Message.ID != "" {
+				res.MessageID = payload.Message.ID
+				if res.RunID == nil && payload.Message.RunID != nil {
+					rid := *payload.Message.RunID
+					res.RunID = &rid
+				}
+			}
+		case domain.EventRunAttemptCreated:
+			att, err := decodePayload[domain.RunAttempt](se.Event)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			if att.Reason == domain.RunAttemptSteeringRestart {
+				rid := att.RunID
+				res.RunID = &rid
+				res.DispatchMode = domain.DispatchMode{Type: domain.DispatchRestartActive, TargetRunID: &rid}
+			}
+		case domain.EventTurnItemUpdated:
+			payload, err := decodePayload[TurnItemUpdatedPayload](se.Event)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			if payload.Item.InputIntent == domain.InputIntentSteer && res.DispatchMode.Type == "" {
+				res.DispatchMode = domain.DispatchMode{Type: domain.DispatchSteerActive, TargetRunID: payload.Item.RunID}
+			}
+		}
+	}
+	if res.MessageID == "" || res.RunID == nil {
+		return SendMessageResult{}, fmt.Errorf("no message recorded for command %s", receipt.CommandID)
+	}
+	return res, nil
+}
+
+func (e *Runs) SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (SendMessageResult, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdMessageDispatch)
+	scope := commandScope{BaseCommand: cmd.BaseCommand}
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SendMessageResult, error) {
+		adapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		return e.policy.DecideMessageDispatch(state.target, cmd, adapter.Capabilities())
+	})
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	if res.duplicate {
+		previous, err := e.MessageResult(ctx, res.receipt)
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		previous.Duplicate = true
+		return previous, nil
+	}
+	result := res.value
+	result.Receipt = res.receipt
+	return result, nil
+}
+
+func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.MessageDispatchCommand, caps domain.ProviderCapabilities) (SendMessageResult, error) {
+	proj, now := change.proj, change.now
+	cmd.MessageID = cmp.Or(cmd.MessageID, domain.MessageID(change.id("msg")))
+	cmd.CreatedBy = cmp.Or(cmd.CreatedBy, domain.ActorUser)
+	cmd.CreationSource = cmp.Or(cmd.CreationSource, domain.CreationSourceCLI)
+
+	if strings.TrimSpace(cmd.Text) == "" && len(cmd.Attachments) == 0 {
+		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", "message requires non-empty text or attachments")
+	}
+	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
+		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
+	}
+
+	if err := queueableThread(*proj); err != nil {
+		return SendMessageResult{}, err
+	}
+	if err := withinPermissionCeiling(proj.Thread, cmd.PermissionCeiling); err != nil {
+		return SendMessageResult{}, err
+	}
+
+	modelSel := proj.Thread.ModelSelection
+	if cmd.ModelSelection != nil {
+		if cmd.ModelSelection.InstanceID != "" && cmd.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
+			return SendMessageResult{}, policyErr(
+				ErrCommandRejected, change.cmdID, cmd.ThreadID, cmd.ModelSelection.InstanceID, "",
+				fmt.Sprintf("moving from provider %s to %s needs a provider switch", proj.Thread.ProviderInstanceID, cmd.ModelSelection.InstanceID),
+			)
+		}
+		override := *cmd.ModelSelection
+		override.InstanceID = proj.Thread.ProviderInstanceID
+		if override.Model == "" {
+			override.Model = modelSel.Model
+		}
+		if len(override.Options) == 0 {
+			override.Options = modelSel.Options
+		}
+		modelSel = override
+		cmd.ModelSelection = &override
+	}
+	resolvedMode, err := p.ResolveMessageDispatch(proj, cmd, caps)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+
+	incoming := queuedMessage{
+		message: domain.ConversationMessage{
+			ID:             cmd.MessageID,
+			Text:           cmd.Text,
+			Attachments:    cmd.Attachments,
+			CreatedBy:      cmd.CreatedBy,
+			CreationSource: cmd.CreationSource,
+			SenderThreadID: cmd.SenderThreadID,
+		},
+		model:             modelSel,
+		explicitQueue:     cmd.ExplicitQueue,
+		freshContext:      cmd.FreshContext,
+		outputSchema:      cmd.OutputSchema,
+		ceiling:           cmd.PermissionCeiling,
+		resumesUsageLimit: cmd.ResumesUsageLimit,
+	}
+
+	var runID *domain.RunID
+	switch resolvedMode.Type {
+	case domain.DispatchStartImmediately:
+		createdRunID, err := p.startRun(change, change.cmdID, incoming)
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		runID = &createdRunID
+
+	case domain.DispatchDeferStart:
+		createdRunID, err := appendQueuedRun(change, incoming, true)
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		runID = &createdRunID
+
+	case domain.DispatchQueueAfterActive:
+		createdRunID, err := p.enqueueMessage(change, incoming)
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		runID = &createdRunID
+
+	case domain.DispatchSteerActive, domain.DispatchRestartActive:
+		targetRunID := resolvedMode.TargetRunID
+		if targetRunID == nil {
+			if active := p.ActiveRun(proj); active != nil {
+				id := active.ID
+				targetRunID = &id
+			}
+		}
+		if targetRunID == nil {
+			return SendMessageResult{}, fmt.Errorf("%w: no active run to steer", ErrCommandRejected)
+		}
+		msg := incoming.message
+		msg.ThreadID = cmd.ThreadID
+		msg.RunID = targetRunID
+		msg.Role = domain.MessageRoleUser
+		msg.CreatedAt = now
+		msg.UpdatedAt = now
+		if err := change.emitMessage(msg, false); err != nil {
+			return SendMessageResult{}, err
+		}
+		mid := msg.ID
+		if err := change.emitItem(domain.TurnItem{
+			ID:             domain.TurnItemID(change.id("itm")),
+			Type:           domain.TurnItemUserMessage,
+			ThreadID:       cmd.ThreadID,
+			RunID:          targetRunID,
+			Status:         domain.TurnItemStatusPending,
+			MessageID:      &mid,
+			Text:           cmd.Text,
+			Attachments:    cmd.Attachments,
+			InputIntent:    domain.InputIntentSteer,
+			CreatedBy:      cmd.CreatedBy,
+			CreationSource: cmd.CreationSource,
+			UpdatedAt:      now,
+		}); err != nil {
+			return SendMessageResult{}, err
+		}
+		if resolvedMode.Type == domain.DispatchRestartActive {
+			restartEvents, restart, err := decideRestartAttempt(proj, change.cmdID, *targetRunID, mid, cmd.ModelSelection, now)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			change.events = append(change.events, restartEvents...)
+			change.effects = append(change.effects, restart)
+		} else {
+			change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+				Type:           domain.EffectProviderTurnSteer,
+				RunID:          targetRunID,
+				MessageID:      &mid,
+				ModelSelection: cmd.ModelSelection,
+			})
+		}
+		runID = targetRunID
+
+	default:
+		return SendMessageResult{}, fmt.Errorf("%w: unsupported dispatch mode %q", ErrCommandRejected, resolvedMode.Type)
+	}
+
+	return SendMessageResult{
+		DispatchMode: resolvedMode,
+		RunID:        runID,
+		MessageID:    cmd.MessageID,
+	}, nil
+}
+
+func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, input queuedMessage) (domain.RunID, error) {
+	proj, now := change.proj, change.now
+	runID := domain.RunID(change.id("run"))
+	attemptID := domain.RunAttemptID(change.id("att"))
+	rootNodeID := domain.NodeID(change.id("nod"))
+
+	var ptID domain.ProviderThreadID
+	if proj.Thread.ActiveProviderThreadID != nil {
+		ptID = *proj.Thread.ActiveProviderThreadID
+	}
+
+	msg := input.message
+	msg.ThreadID = proj.Thread.ID
+	msg.RunID = &runID
+	msg.NodeID = &rootNodeID
+	msg.Role = domain.MessageRoleUser
+	msg.CreatedAt = now
+	msg.UpdatedAt = now
+
+	mid := msg.ID
+	itemID := cmp.Or(findUserTurnItemIDForMessage(proj, mid), domain.TurnItemID(change.id("itm")))
+	status, launch := runLaunch(input.preparation)
+
+	if err := change.emit(domain.EventRunCreated, domain.Run{
+		ID:                   runID,
+		ThreadID:             proj.Thread.ID,
+		Ordinal:              nextRunOrdinal(proj),
+		ProviderInstanceID:   input.model.InstanceID,
+		ModelSelection:       input.model,
+		ProviderThreadID:     proj.Thread.ActiveProviderThreadID,
+		UserMessageID:        mid,
+		RootNodeID:           &rootNodeID,
+		ActiveAttemptID:      &attemptID,
+		Status:               status,
+		FreshContext:         input.freshContext,
+		WorkspacePreparation: input.preparation,
+		OutputSchema:         input.outputSchema,
+		PermissionCeiling:    input.ceiling,
+		RequestedAt:          now,
+		StartedAt:            &now,
+	}, &runID, &rootNodeID); err != nil {
+		return "", err
+	}
+	if err := change.emit(domain.EventRunAttemptCreated, domain.RunAttempt{
+		ID:                 attemptID,
+		RunID:              runID,
+		AttemptOrdinal:     1,
+		RootNodeID:         rootNodeID,
+		ProviderInstanceID: input.model.InstanceID,
+		ProviderThreadID:   ptID,
+		Reason:             domain.RunAttemptInitial,
+		Status:             domain.RunAttemptStatusPending,
+		StartedModes: &domain.StartedModes{
+			RuntimeMode:     proj.Thread.RuntimeMode,
+			InteractionMode: proj.Thread.InteractionMode,
+		},
+		StartedAt: &now,
+	}, &runID, &rootNodeID); err != nil {
+		return "", err
+	}
+	if err := change.emit(domain.EventNodeUpdated, domain.ExecutionNode{
+		ID:           rootNodeID,
+		ThreadID:     proj.Thread.ID,
+		RunID:        &runID,
+		RootNodeID:   rootNodeID,
+		Kind:         domain.NodeKindRootTurn,
+		Status:       domain.NodeStatusPending,
+		CountsForRun: true,
+		StartedAt:    &now,
+	}, &runID, &rootNodeID); err != nil {
+		return "", err
+	}
+	if err := change.emitMessage(msg, false); err != nil {
+		return "", err
+	}
+	if err := change.emitItem(domain.TurnItem{
+		ID:             itemID,
+		Type:           domain.TurnItemUserMessage,
+		ThreadID:       proj.Thread.ID,
+		RunID:          &runID,
+		NodeID:         &rootNodeID,
+		Status:         domain.TurnItemStatusCompleted,
+		MessageID:      &mid,
+		Text:           msg.Text,
+		Attachments:    msg.Attachments,
+		InputIntent:    domain.InputIntentTurnStart,
+		CreatedBy:      msg.CreatedBy,
+		CreationSource: msg.CreationSource,
+		StartedAt:      &now,
+		CompletedAt:    &now,
+		UpdatedAt:      now,
+	}); err != nil {
+		return "", err
+	}
+	change.addEffect(cmdID, domain.OutboxEffectRequest{
+		Type:      launch,
+		RunID:     &runID,
+		MessageID: &mid,
+	})
+	return runID, nil
+}
+
+func runLaunch(preparation *domain.RunPreparation) (domain.RunStatus, domain.OutboxEffectType) {
+	if preparation != nil {
+		return domain.RunStatusPreparing, domain.EffectWorkspacePrepare
+	}
+	return domain.RunStatusStarting, domain.EffectProviderTurnStart
+}
+
+func (e *Runs) interruptTurn(ctx context.Context, cmd domain.RunInterruptCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunInterrupt, func(change *threadChange) error {
+		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return err
+		}
+
+		return e.policy.DecideRunInterrupt(change, cmd, adapter.Capabilities())
+	})
+}
+
+func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunInterruptCommand, caps domain.ProviderCapabilities) error {
+	if err := p.ValidateInterrupt(cmd, change.proj.Thread.ProviderInstanceID, caps); err != nil {
+		return err
+	}
+	var targetRun *domain.Run
+	if cmd.RunID != "" {
+		targetRun = findRun(change.proj, cmd.RunID)
+	}
+	if targetRun == nil {
+		targetRun = p.ActiveRun(change.proj)
+	}
+	if targetRun == nil || domain.IsRunTerminal(targetRun.Status) {
+		return nil
+	}
+	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
+		return err
+	}
+	rid := targetRun.ID
+	change.cancelStart = &rid
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+		Type:   domain.EffectProviderTurnInterrupt,
+		RunID:  &rid,
+		Reason: cmd.Reason,
+	})
+	return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+}
+
+func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadStop, func(change *threadChange) error {
+
+		return e.policy.DecideThreadStop(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadStopCommand) error {
+	if active := p.ActiveRun(change.proj); active != nil {
+		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
+			return err
+		}
+		rid := active.ID
+		change.cancelStart = &rid
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+			Type:   domain.EffectProviderTurnInterrupt,
+			RunID:  &rid,
+			Reason: cmd.Reason,
+		})
+	}
+	if err := holdQueue(change); err != nil {
+		return err
+	}
+	if err := cancelQueuedRuns(change, change.cmdID, domain.Run.IsContinuation); err != nil {
+		return err
+	}
+	change.effects = append(change.effects, p.subagentStopEffects(cmd, change.proj)...)
+	if cmd.StopDelegatedTasks {
+		return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+	}
+	return nil
+}
+
+func (e *Runs) resolveTargetRun(proj *domain.ThreadProjection, runID *domain.RunID) *domain.Run {
+	if runID != nil {
+		if run := findRun(proj, *runID); run != nil {
+			return run
+		}
+	}
+	return e.policy.ActiveRun(proj)
+}
+
+func findUserTurnItemIDForMessage(proj *domain.ThreadProjection, msgID domain.MessageID) domain.TurnItemID {
+	for _, it := range proj.TurnItems {
+		if it.Type == domain.TurnItemUserMessage && it.MessageID != nil && *it.MessageID == msgID {
+			return it.ID
+		}
+	}
+	return ""
+}
+
+func (e *Runs) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome) error {
+	cmdID := domain.CommandID(fmt.Sprintf("cmd_steer_requeue_%s", outcome.EffectID))
+	_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdMessageDispatch, func(change *threadChange) error {
+		proj := change.proj
+		if proj.Thread.DeletedAt != nil {
+			return nil
+		}
+		msg := findMessage(proj, *outcome.MessageID)
+		if msg == nil {
+			return nil
+		}
+
+		modelSel := proj.Thread.ModelSelection
+		if outcome.ModelSelection != nil {
+			modelSel = *outcome.ModelSelection
+		}
+		modelSel.InstanceID = cmp.Or(modelSel.InstanceID, proj.Thread.ProviderInstanceID)
+		return e.policy.buildFollowUp(change, cmdID, queuedMessage{message: *msg, model: modelSel})
+	})
+	return err
+}
+
+func (e *Runs) handleRunOutputSubmit(ctx context.Context, cmd domain.RunOutputSubmitCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunOutputSubmit, func(change *threadChange) error {
+
+		return e.policy.DecideRunOutputSubmit(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideRunOutputSubmit(change *threadChange, cmd domain.RunOutputSubmitCommand) error {
+	return change.emit(domain.EventRunOutputSubmitted, RunOutputSubmittedPayload{
+		RunID: cmd.RunID,
+		Output: domain.RunOutput{
+			Value:       cmd.Value,
+			SubmittedAt: change.now,
+		},
+	}, nil, nil)
+}
+
+func nextRunOrdinal(proj *domain.ThreadProjection) int {
+	maxOrd := 0
+	for _, r := range proj.Runs {
+		maxOrd = max(maxOrd, r.Ordinal)
+	}
+	return maxOrd + 1
+}
+
+func (e *Runs) SetBackgroundWait(ctx context.Context, threadID domain.ThreadID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBackgroundWaitSet, func(change *threadChange) error {
+		return e.policy.DecideBackgroundWait(change, taskIDs, waiting)
+	})
+}
+
+func (CommandPolicy) DecideBackgroundWait(change *threadChange, taskIDs []string, waiting bool) error {
+	current := slices.Clone(change.proj.Thread.BackgroundWaits)
+	if waiting {
+		for _, id := range taskIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			idx := slices.IndexFunc(current, func(t domain.BackgroundWaitTask) bool { return t.TaskID == id })
+			if idx >= 0 {
+				current[idx].Awaited = true
+			} else {
+				current = append(current, domain.BackgroundWaitTask{
+					TaskID:  id,
+					Kind:    "background_task",
+					Awaited: true,
+				})
+			}
+		}
+	} else {
+		current = slices.DeleteFunc(current, func(t domain.BackgroundWaitTask) bool {
+			return slices.Contains(taskIDs, t.TaskID)
+		})
+	}
+	return change.emit(domain.EventThreadBackgroundWaitsUpdated, ThreadBackgroundWaitsUpdatedPayload{
+		BackgroundWaits: current,
+	}, nil, nil)
+}
+
+func (e *Runs) SendToUser(ctx context.Context, threadID domain.ThreadID, markdown string) (domain.TurnItemID, error) {
+	scope := commandScope{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdThreadSendToUser)}
+	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.TurnItemID, error) {
+		return e.policy.DecideSendToUser(state.target, markdown)
+	})
+	return result.value, err
+}
+
+func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (domain.TurnItemID, error) {
+	if change.proj.Thread.DeletedAt != nil {
+		return "", ErrThreadDeleted
+	}
+	threadID := change.proj.Thread.ID
+	text := strings.TrimSpace(markdown)
+	if text == "" {
+		return "", fmt.Errorf("%w: message must not be empty", ErrCommandRejected)
+	}
+	if len(text) > 4000 {
+		return "", fmt.Errorf("%w: message exceeds 4000 characters", ErrCommandRejected)
+	}
+	itemID := domain.TurnItemID(change.id("itm"))
+	var runID *domain.RunID
+	if active := p.ActiveRun(change.proj); active != nil {
+		id := active.ID
+		runID = &id
+	}
+	return itemID, change.emitItem(domain.TurnItem{
+		ID:        itemID,
+		Type:      domain.TurnItemSendToUser,
+		ThreadID:  threadID,
+		RunID:     runID,
+		Status:    domain.TurnItemStatusCompleted,
+		Text:      text,
+		Markdown:  text,
+		CreatedBy: domain.ActorAgent,
+		UpdatedAt: change.now,
+	})
+}
+
+func (e *Runs) SubmitValidatedRunOutput(ctx context.Context, threadID domain.ThreadID, rawJSON string) (domain.RunID, error) {
+	scope := commandScope{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunOutputSubmit)}
+	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.RunID, error) {
+		return e.policy.DecideValidatedRunOutput(state.target, rawJSON)
+	})
+	return result.value, err
+}
+
+func (p CommandPolicy) DecideValidatedRunOutput(change *threadChange, rawJSON string) (domain.RunID, error) {
+	threadID := change.proj.Thread.ID
+	active := p.ActiveRun(change.proj)
+	if active == nil {
+		return "", fmt.Errorf("%w: no active run on thread %s", ErrCommandRejected, threadID)
+	}
+	parsed, err := domain.DecodeJSONWithNumbers[any]([]byte(rawJSON))
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid JSON: %v", ErrCommandRejected, err)
+	}
+	if len(active.OutputSchema) > 0 {
+		schemaBytes, err := json.Marshal(active.OutputSchema)
+		if err != nil {
+			return "", fmt.Errorf("encode run output schema: %w", err)
+		}
+		var schema jsonschema.Schema
+		if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+			return "", fmt.Errorf("decode run output schema: %w", err)
+		}
+		resolved, err := schema.Resolve(nil)
+		if err != nil {
+			return "", fmt.Errorf("resolve run output schema: %w", err)
+		}
+		if err := resolved.Validate(parsed); err != nil {
+			return "", fmt.Errorf("%w: output does not match schema: %v", ErrCommandRejected, err)
+		}
+	}
+	return active.ID, p.DecideRunOutputSubmit(change, domain.RunOutputSubmitCommand{RunID: active.ID, Value: parsed})
+}

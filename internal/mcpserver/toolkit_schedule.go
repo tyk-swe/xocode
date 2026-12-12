@@ -61,7 +61,7 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 	}
 	var task domain.ScheduledTask
 	if input.ScheduledTaskID != "" {
-		existing, ok, err := b.backend.Engine.Store().ScheduledTasks().Get(ctx, domain.ScheduledTaskID(input.ScheduledTaskID))
+		existing, ok, err := b.backend.Store.ScheduledTasks().Get(ctx, domain.ScheduledTaskID(input.ScheduledTaskID))
 		if err != nil {
 			return domain.ScheduledTask{}, mapOrchestratorError(err)
 		}
@@ -170,7 +170,7 @@ func (b *toolkitBuilder) handleDeleteScheduledTask(ctx context.Context, input de
 		return nil, err
 	}
 	id := domain.ScheduledTaskID(input.ScheduledTaskID)
-	task, found, err := b.backend.Engine.Store().ScheduledTasks().Get(ctx, id)
+	task, found, err := b.backend.Store.ScheduledTasks().Get(ctx, id)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}

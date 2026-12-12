@@ -60,6 +60,7 @@ type CreateThreadInput struct {
 	RuntimeMode     domain.RuntimeMode
 	InteractionMode domain.InteractionMode
 	UseWorktree     bool
+	WorktreeSet     bool
 	Branch          string
 	BaseRef         string
 	InitialMessage  string

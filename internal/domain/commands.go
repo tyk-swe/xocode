@@ -33,6 +33,7 @@ const (
 	CmdThreadIssueLink          CommandType = "thread.issue.link"
 	CmdThreadIssueUnlink        CommandType = "thread.issue.unlink"
 	CmdThreadSendToUser         CommandType = "thread.send-to-user"
+	CmdThreadModesSet           CommandType = "thread.modes.set"
 	CmdThreadRuntimeModeSet     CommandType = "thread.runtime-mode.set"
 	CmdThreadInteractionModeSet CommandType = "thread.interaction-mode.set"
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
@@ -207,6 +208,12 @@ type ThreadAutoSettleCommand struct {
 
 type ThreadReadMarkCommand struct {
 	BaseCommand
+}
+
+type ThreadModesSetCommand struct {
+	BaseCommand
+	RuntimeMode     RuntimeMode     `json:"runtimeMode"`
+	InteractionMode InteractionMode `json:"interactionMode"`
 }
 
 type ThreadRuntimeModeSetCommand struct {

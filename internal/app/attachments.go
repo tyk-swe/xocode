@@ -63,7 +63,7 @@ func (a *App) discardUnappliedAttachments(ctx context.Context, command domain.Co
 	if err != nil || applied {
 		return err
 	}
-	return a.engine.RemoveUnreferencedAttachments(checkCtx, ids...)
+	return a.engine.Workspaces.RemoveUnreferencedAttachments(checkCtx, ids...)
 }
 
 func attachmentsOf(command domain.Command) []domain.ChatAttachment {

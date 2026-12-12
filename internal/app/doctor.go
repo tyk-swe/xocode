@@ -139,7 +139,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		_ = tRows.Close()
 	}
 
-	projects, err := a.engine.ListProjects(ctx)
+	projects, err := a.engine.Projects.ListProjects(ctx)
 	if err != nil {
 		return report, err
 	}

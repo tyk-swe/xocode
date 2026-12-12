@@ -55,17 +55,17 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 		if err != nil {
 			return threadOrganizeOutput{}, fail(ErrCodeInvalidRequest, "snooze requires RFC3339 snoozedUntil")
 		}
-		rec, err := b.backend.Engine.SnoozeThread(ctx, tid, &ts)
+		rec, err := b.backend.Engine.Threads.SnoozeThread(ctx, tid, &ts)
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "unsnooze":
-		rec, err := b.backend.Engine.SnoozeThread(ctx, tid, nil)
+		rec, err := b.backend.Engine.Threads.SnoozeThread(ctx, tid, nil)
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "settle":
 		if err := b.assertMayRunSettleScripts(ctx, tid); err != nil {
 			return threadOrganizeOutput{}, err
 		}
 		if tid == b.scope.ThreadID {
-			if _, err := b.backend.Engine.SetThreadPendingSettle(ctx, tid, true); err != nil {
+			if _, err := b.backend.Engine.Threads.SetThreadPendingSettle(ctx, tid, true); err != nil {
 				return threadOrganizeOutput{}, mapOrchestratorError(err)
 			}
 			return threadOrganizeOutput{SettlesWhenTurnEnds: true}, nil
@@ -92,7 +92,7 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 		})
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	case "mark_unread":
-		rec, err := b.backend.Engine.MarkThreadUnread(ctx, tid)
+		rec, err := b.backend.Engine.Threads.MarkThreadUnread(ctx, tid)
 		return threadOrganizeOutput{Sequence: rec.ResultSequence}, mapOrchestratorError(err)
 	default:
 		return threadOrganizeOutput{}, failf(ErrCodeInvalidRequest, "unknown organize action %q", input.Action)
@@ -294,7 +294,7 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 		}
 	}
 	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
-		sw, err := b.backend.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+		sw, err := b.backend.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
 			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
 			ModelSelection: *input.ModelSelection,
 		})
@@ -329,7 +329,7 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 		if input.SourcePoint != nil {
 			sp = *input.SourcePoint
 		}
-		res, err := b.backend.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+		res, err := b.backend.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 			BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadFork},
 			SourceThreadID: tid,
 			SourcePoint:    sp,
@@ -344,7 +344,7 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 			r := input.SourcePoint.RunID
 			runID = &r
 		}
-		res, err := b.backend.Engine.MergeBackThread(ctx, domain.ThreadMergeBackCommand{
+		res, err := b.backend.Engine.Transfers.MergeBackThread(ctx, domain.ThreadMergeBackCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadMergeBack},
 			SourceRunID: runID,
 		})
@@ -380,7 +380,7 @@ func (b *toolkitBuilder) handleThreadSearch(ctx context.Context, input threadSea
 	if pid == "" {
 		pid = b.scope.ProjectID
 	}
-	matches, err := b.backend.Engine.SearchThreads(ctx, input.Query, pid, clampPositiveInt(input.Limit, 20, 100))
+	matches, err := b.backend.Engine.Threads.SearchThreads(ctx, input.Query, pid, clampPositiveInt(input.Limit, 20, 100))
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -414,7 +414,7 @@ func (b *toolkitBuilder) handleSubmitOutput(ctx context.Context, input submitOut
 	if err := requireThreadScope(b.scope, "xo_submit_output"); err != nil {
 		return submitOutputResult{}, err
 	}
-	runID, err := b.backend.Engine.SubmitValidatedRunOutput(ctx, b.scope.ThreadID, input.JSON)
+	runID, err := b.backend.Engine.Runs.SubmitValidatedRunOutput(ctx, b.scope.ThreadID, input.JSON)
 	return submitOutputResult{RunID: runID}, err
 }
 
@@ -423,7 +423,7 @@ func (b *toolkitBuilder) assertMayRunSettleScripts(ctx context.Context, tid doma
 	if err != nil {
 		return err
 	}
-	project, _, err := b.backend.Engine.Store().Projects().Get(ctx, proj.Thread.ProjectID, true)
+	project, _, err := b.backend.Store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return mapOrchestratorError(err)
 	}

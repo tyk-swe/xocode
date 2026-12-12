@@ -16,7 +16,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const requestPollInterval = 250 * time.Millisecond
@@ -53,7 +52,7 @@ func (s *rootState) watchActivity(
 	watchCtx, cancel := context.WithCancel(ctx)
 	var liveSub *orchestrator.Subscription
 	if showProgress && !a.IsReader() {
-		liveSub = a.Engine().SubscribeAll()
+		liveSub = a.SubscribeAll()
 	}
 	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(initialSeen))
 	for id, status := range initialSeen {
@@ -91,7 +90,7 @@ func (s *rootState) watchActivity(
 				}
 			}
 			if showProgress && progressThread != "" {
-				if proj, ok, err := a.Engine().GetThreadProjection(watchCtx, progressThread); err == nil && ok {
+				if proj, ok, err := a.GetThread(watchCtx, progressThread); err == nil && ok {
 					emitProjectionProgress(proj)
 				}
 			}
@@ -231,7 +230,7 @@ func pendingRequests(
 	a *app.App,
 	relevant func(domain.ThreadShell) bool,
 ) []domain.RuntimeRequest {
-	shells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
+	shells, err := a.ListThreads(ctx, app.ThreadFilter{IncludeSubagents: true})
 	if err != nil {
 		return nil
 	}
@@ -240,7 +239,7 @@ func pendingRequests(
 		if shell.PendingRuntimeRequest == nil || !relevant(shell) {
 			continue
 		}
-		proj, ok, err := a.Engine().GetThreadProjection(ctx, shell.ID)
+		proj, ok, err := a.GetThread(ctx, shell.ID)
 		if err != nil || !ok {
 			continue
 		}

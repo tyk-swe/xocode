@@ -32,7 +32,7 @@ func newToolServer(homeDir string) (*mcpserver.Server, error) {
 
 func (a *App) serveTools() error {
 	return a.tools.Serve(mcpserver.Backend{
-		Engine: a.engine,
+		Engine: a.engine, Store: a.store, Registry: a.registry,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return a.CachedProviderModels(ctx)
 		},

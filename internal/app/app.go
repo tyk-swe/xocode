@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -214,12 +215,12 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, cfg))
-	a.scheduler = scheduler.New(st, a.engine,
+	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, a.registry, cfg))
+	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
 		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
 	)
-	a.prWatcher = forge.NewWatcher(st, a.engine, a.forgeClient)
+	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, access, a.serveTools)
@@ -333,12 +334,12 @@ func (a *App) EnsureProject(ctx context.Context, dir string) (domain.Project, bo
 	if err != nil {
 		return domain.Project{}, false, err
 	}
-	if existing, ok, err := a.store.Projects().FindActiveByWorkspaceRoot(ctx, canon); err != nil {
+	if existing, ok, err := a.engine.Projects.FindActiveByWorkspaceRoot(ctx, canon); err != nil {
 		return domain.Project{}, false, err
 	} else if ok {
 		return existing, false, nil
 	}
-	proj, err := a.engine.AddProject(ctx, orchestrator.AddProjectInput{
+	proj, err := a.engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
 		Title:         filepath.Base(canon),
 		WorkspaceRoot: canon,
 	})
@@ -368,14 +369,14 @@ func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Proje
 		roots = append(roots, filepath.Clean(abs))
 	}
 	for _, root := range roots {
-		if p, ok, err := a.store.Projects().FindActiveByWorkspaceRoot(ctx, root); err != nil {
+		if p, ok, err := a.engine.Projects.FindActiveByWorkspaceRoot(ctx, root); err != nil {
 			return domain.Project{}, err
 		} else if ok {
 			return p, nil
 		}
 	}
 
-	all, err := a.engine.ListProjects(ctx)
+	all, err := a.engine.Projects.ListProjects(ctx)
 	if err != nil {
 		return domain.Project{}, err
 	}
@@ -400,7 +401,7 @@ func (a *App) ResolveModelSelection(
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
 ) (domain.ModelSelection, error) {
-	return resolveModelSelection(a.Config(), a.registry, project, providerOverride, modelOverride)
+	return a.resolveSelection(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
 }
 
 func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
@@ -531,7 +532,7 @@ func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.Provid
 func (a *App) MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
 	a.moveMu.Lock()
 	defer a.moveMu.Unlock()
-	shells, err := a.engine.ListThreadShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
+	shells, err := a.engine.Threads.ListThreadShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
 	if err != nil {
 		return err
 	}
@@ -552,7 +553,7 @@ func (a *App) MoveThread(ctx context.Context, threadID domain.ThreadID, directio
 }
 
 func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	proj, ok, err := a.engine.GetThreadProjection(ctx, threadID)
+	proj, ok, err := a.engine.Threads.GetThreadProjection(ctx, threadID)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -562,110 +563,30 @@ func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID
 	return proj, nil
 }
 
-func resolveModelSelection(
-	cfg config.Config,
-	reg *provider.Registry,
-	project *domain.Project,
-	providerOverride domain.ProviderInstanceID,
-	modelOverride string,
-) (domain.ModelSelection, error) {
-	instID := providerOverride
-	model := strings.TrimSpace(modelOverride)
+func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+	return resolveModelSelection(ctx, a.Config(), a.registry, project, explicit)
+}
 
-	if instID == "" && project != nil && project.DefaultModelSelection != nil && project.DefaultModelSelection.InstanceID != "" {
-		instID = project.DefaultModelSelection.InstanceID
-		model = cmp.Or(model, project.DefaultModelSelection.Model)
-	}
-	instID = cmp.Or(instID, cfg.Defaults.Provider)
-	if instID != "" {
-		if _, ok := reg.Get(instID); !ok {
-			if providerOverride != "" {
-				return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", providerOverride)
-			}
-			instID = ""
-		}
-	}
-	if instID == "" {
-		if adapters := reg.List(); len(adapters) > 0 {
-			instID = adapters[0].InstanceID()
-		}
-	}
-	if instID == "" {
+func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+	adapters := reg.List()
+	if len(adapters) == 0 {
 		return domain.ModelSelection{}, fmt.Errorf("no provider adapters are registered")
 	}
-
-	if model == "" {
-		if instID == cfg.Defaults.Provider && cfg.Defaults.Model != "" {
-			model = cfg.Defaults.Model
-		} else if pcfg, ok := cfg.Providers[instID]; ok {
-			model = pcfg.DefaultModel
-		}
+	ids := make([]domain.ProviderInstanceID, len(adapters))
+	for i, ad := range adapters {
+		ids[i] = ad.InstanceID()
 	}
-
-	var opts map[string]any
-	if project != nil && project.DefaultModelSelection != nil &&
-		(providerOverride == "" || providerOverride == project.DefaultModelSelection.InstanceID) &&
-		project.DefaultModelSelection.InstanceID == instID &&
-		len(project.DefaultModelSelection.Options) > 0 {
-		opts = cloneOptionsMap(project.DefaultModelSelection.Options)
+	selection := choices.Model(cfg, project, explicit, ids)
+	adapter, err := reg.MustGet(selection.InstanceID)
+	if err != nil {
+		return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", selection.InstanceID)
 	}
-	opts = applyDefaultModelOptions(opts, cfg.Defaults)
-
-	return domain.ModelSelection{
-		InstanceID: instID,
-		Model:      model,
-		Options:    opts,
-	}, nil
-}
-
-func applyDefaultModelOptions(existing map[string]any, defaults config.DefaultsConfig) map[string]any {
-	opts := cloneOptionsMap(existing)
-	set := func(k string, v any) {
-		if opts == nil {
-			opts = make(map[string]any, 2)
-		}
-		opts[k] = v
+	if selection.Model != "" || adapter.Driver().SpeaksACP() {
+		return selection, nil
 	}
-	if effort := strings.TrimSpace(defaults.Effort); effort != "" && !hasNonEmptyStringOption(opts, "effort", "reasoningEffort") {
-		set("effort", effort)
-	}
-	if defaults.FastMode && !hasSpeedOption(opts) {
-		set("fastMode", true)
-	}
-	return opts
-}
-
-func hasNonEmptyStringOption(opts map[string]any, keys ...string) bool {
-	for _, k := range keys {
-		if v, ok := opts[k].(string); ok && strings.TrimSpace(v) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func hasSpeedOption(opts map[string]any) bool {
-	if _, ok := opts["fastMode"]; ok {
-		return true
-	}
-	return hasNonEmptyStringOption(opts, "serviceTier")
-}
-
-func cloneOptionsMap(src map[string]any) map[string]any {
-	if len(src) == 0 {
-		return nil
-	}
-	return maps.Clone(src)
-}
-
-func mergeModelOptions(base, override map[string]any) map[string]any {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := make(map[string]any, len(base)+len(override))
-	maps.Copy(out, base)
-	maps.Copy(out, override)
-	return out
+	probe := adapter.Probe(ctx)
+	selection.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
+	return selection, nil
 }
 
 func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {

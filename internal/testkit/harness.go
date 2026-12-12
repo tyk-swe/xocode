@@ -80,7 +80,7 @@ func NewScenarioHarness(t *testing.T, opts ...HarnessOption) *ScenarioHarness {
 	h.start(cfg.adapters, cfg.configureEngine)
 	t.Cleanup(h.Close)
 
-	project, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{
+	project, err := h.Engine.Projects.AddProject(context.Background(), orchestrator.AddProjectInput{
 		Title:         "test-repo",
 		WorkspaceRoot: h.RepoDir,
 		DefaultModelSelection: &domain.ModelSelection{
@@ -174,7 +174,7 @@ func (h *ScenarioHarness) CreateThread(title string, opts ...func(*orchestrator.
 			fn(&in)
 		}
 	}
-	proj, err := h.Engine.CreateThread(context.Background(), in)
+	proj, err := h.Engine.Threads.CreateThread(context.Background(), in)
 	if err != nil {
 		h.T.Fatalf("CreateThread(%q): %v", title, err)
 	}
@@ -196,7 +196,7 @@ func (h *ScenarioHarness) Send(threadID domain.ThreadID, text string, opts ...fu
 			fn(&cmd)
 		}
 	}
-	res, err := h.Engine.SendMessage(context.Background(), cmd)
+	res, err := h.Engine.Runs.SendMessage(context.Background(), cmd)
 	if err != nil {
 		h.T.Fatalf("Send(%q): %v", text, err)
 	}
@@ -207,7 +207,7 @@ func (h *ScenarioHarness) WaitForRun(threadID domain.ThreadID, runID domain.RunI
 	h.T.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	run, err := h.Engine.WaitForRun(ctx, threadID, runID)
+	run, err := h.Engine.Runs.WaitForRun(ctx, threadID, runID)
 	if err != nil {
 		h.T.Fatalf("WaitForRun(%s, %s): %v", threadID, runID, err)
 	}
@@ -218,7 +218,7 @@ func (h *ScenarioHarness) WaitFor(threadID domain.ThreadID, desc string, pred fu
 	h.T.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	proj, err := h.Engine.WaitForCondition(ctx, threadID, pred)
+	proj, err := h.Engine.Threads.WaitForCondition(ctx, threadID, pred)
 	if err != nil {
 		h.T.Fatalf("WaitFor(%s, %s): %v", threadID, desc, err)
 	}

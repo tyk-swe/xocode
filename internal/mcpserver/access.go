@@ -77,7 +77,7 @@ func requireFullOrDefaultCaller(ctx context.Context, backend Backend, scope Invo
 	if err := requireThreadScope(scope, op); err != nil {
 		return domain.ThreadProjection{}, err
 	}
-	proj, found, err := backend.Engine.GetThreadProjection(ctx, scope.ThreadID)
+	proj, found, err := backend.Engine.Threads.GetThreadProjection(ctx, scope.ThreadID)
 	if err != nil {
 		return domain.ThreadProjection{}, mapOrchestratorError(err)
 	}

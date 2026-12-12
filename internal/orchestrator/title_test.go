@@ -47,7 +47,7 @@ func (env *orchestratorTestEnv) createUntitledThread(ctx context.Context, prompt
 	if prompt != "" {
 		input.InitialMessage = &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: prompt}
 	}
-	proj, err := env.engine.CreateThread(ctx, input)
+	proj, err := env.engine.Threads.CreateThread(ctx, input)
 	if err != nil {
 		env.t.Fatalf("CreateThread: %v", err)
 	}
@@ -56,7 +56,7 @@ func (env *orchestratorTestEnv) createUntitledThread(ctx context.Context, prompt
 
 func (env *orchestratorTestEnv) projection(ctx context.Context, threadID domain.ThreadID) domain.ThreadProjection {
 	env.t.Helper()
-	proj, ok, err := env.engine.GetThreadProjection(ctx, threadID)
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		env.t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
 	}
@@ -97,7 +97,7 @@ func TestTheFirstTurnNamesAThreadWithoutCountingAsActivity(t *testing.T) {
 	before := env.projection(ctx, thread)
 	close(titles.release)
 
-	named, err := env.engine.WaitForCondition(ctx, thread, func(p domain.ThreadProjection) bool {
+	named, err := env.engine.Threads.WaitForCondition(ctx, thread, func(p domain.ThreadProjection) bool {
 		return p.Thread.Title == "Login Redirect Fix"
 	})
 	check.NoError(t, err, "wait for the generated title")
@@ -107,7 +107,7 @@ func TestTheFirstTurnNamesAThreadWithoutCountingAsActivity(t *testing.T) {
 	}
 
 	run := sendAndFinish(t, ctx, env, thread, "now cover the signup page too")
-	if _, err := env.engine.WaitForRun(ctx, thread, run); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, thread, run); err != nil {
 		t.Fatalf("second turn: %v", err)
 	}
 	check.NoError(t, env.engine.WaitIdle(ctx), "WaitIdle")
@@ -126,7 +126,7 @@ func TestATitleTheUserChoseIsNeverReplaced(t *testing.T) {
 	renamedEarly := env.createUntitledThread(ctx, "").Thread.ID
 	env.rename(ctx, renamedEarly, "Mine from the start")
 	run := sendAndFinish(t, ctx, env, renamedEarly, "look at the flaky test")
-	if _, err := env.engine.WaitForRun(ctx, renamedEarly, run); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, renamedEarly, run); err != nil {
 		t.Fatalf("first turn: %v", err)
 	}
 
@@ -153,7 +153,7 @@ func TestRegeneratingATitleReportsTheOutcome(t *testing.T) {
 	env := newOrchestratorTestEnv(t, false)
 	thread := env.createThread("Named by hand", false).Thread.ID
 	run := sendAndFinish(t, ctx, env, thread, "migrate the billing tables")
-	if _, err := env.engine.WaitForRun(ctx, thread, run); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, thread, run); err != nil {
 		t.Fatalf("first turn: %v", err)
 	}
 	regenerate := func(threadID domain.ThreadID) error {
@@ -180,8 +180,8 @@ func TestRegeneratingATitleReportsTheOutcome(t *testing.T) {
 	}
 
 	plain := mock.New(mock.WithInstanceID("plain"))
-	check.NoError(t, env.engine.Registry().Register(struct{ provider.ProviderAdapter }{plain}), "register")
-	other, err := env.engine.CreateThread(ctx, CreateThreadInput{
+	check.NoError(t, env.engine.Runtime.registry.Register(struct{ provider.ProviderAdapter }{plain}), "register")
+	other, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
 		ProjectID:      env.project.ID,
 		Title:          "No titles here",
 		ModelSelection: domain.ModelSelection{InstanceID: "plain", Model: "mock-v1"},

@@ -93,7 +93,7 @@ func (b *toolkitBuilder) storedPRIdentity(ctx context.Context, tid domain.Thread
 	if err != nil || id.Number == 0 {
 		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
 	}
-	prs, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	prs, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	matches := slices.DeleteFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
 		return pr.Number != id.Number || cmp.Or(id.Repository, pr.Repository) != pr.Repository || cmp.Or(id.Host, pr.Host) != pr.Host
 	})
@@ -116,7 +116,7 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	existing, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	var rec domain.ThreadLinkedPullRequest
 	already := false
 	for _, p := range existing {
@@ -138,7 +138,7 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 		rec.URL = id.URL
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, rec); err != nil {
+	if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, rec); err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	res := map[string]any{
@@ -161,7 +161,7 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	existing, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	var invalid []string
 	linkedCount := 0
 	for _, raw := range input.URLs {
@@ -186,7 +186,7 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 			rec.URL = id.URL
 		}
 		rec.UpdatedAt = time.Now().UTC()
-		if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, rec); err == nil {
+		if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, rec); err == nil {
 			linkedCount++
 		}
 	}
@@ -206,7 +206,7 @@ func (b *toolkitBuilder) handleUnlinkPR(ctx context.Context, input prTargetInput
 	if err != nil {
 		return nil, err
 	}
-	deleted, err := b.backend.Engine.Store().ThreadLinks().DeletePullRequest(ctx, tid, id.Host, id.Repository, id.Number)
+	deleted, err := b.backend.Store.ThreadLinks().DeletePullRequest(ctx, tid, id.Host, id.Repository, id.Number)
 	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "wasLinked": deleted}, err
 }
 
@@ -220,14 +220,14 @@ func (b *toolkitBuilder) handleUnlinkPRs(ctx context.Context, input unlinkPRsInp
 	if err != nil {
 		return nil, err
 	}
-	prs, err := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	prs, err := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	unlinked := 0
 	for _, pr := range prs {
 		if pr.State != nil && slices.Contains(input.States, *pr.State) {
-			if ok, _ := b.backend.Engine.Store().ThreadLinks().DeletePullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number); ok {
+			if ok, _ := b.backend.Store.ThreadLinks().DeletePullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number); ok {
 				unlinked++
 			}
 		}
@@ -245,7 +245,7 @@ func (b *toolkitBuilder) handleListThreadPRs(ctx context.Context, input listThre
 	if err != nil {
 		return nil, err
 	}
-	prs, err := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	prs, err := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -278,7 +278,7 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	}
 	now := time.Now().UTC()
 	until := cmp.Or(input.Until, domain.PullRequestWatchUntilChecks)
-	if err := b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
+	if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
 		Host:           id.Host,
 		Repository:     id.Repository,
 		Number:         id.Number,
@@ -309,13 +309,13 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	if err != nil {
 		return nil, err
 	}
-	prs, _ := b.backend.Engine.Store().ThreadLinks().ListPullRequests(ctx, tid)
+	prs, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	wasWatching := false
 	for _, pr := range prs {
 		if pr.Host == id.Host && pr.Repository == id.Repository && pr.Number == id.Number {
 			wasWatching = pr.Watching
 			pr.Watching, pr.WatchUntil = false, ""
-			_ = b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, tid, pr)
+			_ = b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, pr)
 			break
 		}
 	}
@@ -413,7 +413,7 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
 	if created && b.scope.ThreadID != "" {
-		_ = b.backend.Engine.Store().ThreadLinks().UpsertPullRequest(ctx, b.scope.ThreadID, domain.ThreadLinkedPullRequest{
+		_ = b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, b.scope.ThreadID, domain.ThreadLinkedPullRequest{
 			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
 		})
 	}

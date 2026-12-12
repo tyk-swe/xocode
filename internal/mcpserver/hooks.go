@@ -128,7 +128,7 @@ func (e hookEndpoint) deliver(w http.ResponseWriter, r *http.Request) (int, hook
 }
 
 func (e hookEndpoint) find(ctx context.Context, address hookAddress) (domain.Project, workflow.Definition, bool, error) {
-	project, ok, err := e.backend.Engine.Store().Projects().Get(ctx, address.project, false)
+	project, ok, err := e.backend.Store.Projects().Get(ctx, address.project, false)
 	if err != nil || !ok {
 		return domain.Project{}, workflow.Definition{}, false, err
 	}

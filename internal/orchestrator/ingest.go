@@ -11,7 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEvent) error {
+func (e *Runtime) IngestProviderEvent(ctx context.Context, ev provider.ProviderEvent) error {
 	if ev.ThreadID == "" {
 		return nil
 	}
@@ -26,7 +26,7 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 	if now.IsZero() {
 		now = e.now()
 	}
-	change := &threadChange{proj: &proj, now: now, driver: ev.Driver}
+	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: now, driver: ev.Driver}
 
 	if err := e.applyProviderEvent(change, ev); err != nil {
 		return err
@@ -34,15 +34,13 @@ func (e *Engine) IngestProviderEvent(ctx context.Context, ev provider.ProviderEv
 	if len(change.events) == 0 && len(change.effects) == 0 {
 		return nil
 	}
-	_, err = e.sink.Commit(ctx, CommitInput{
-		Events:      change.events,
-		Projections: []domain.ThreadProjection{proj},
-		Effects:     change.effects,
-	})
+	var input CommitInput
+	input.include(change)
+	_, err = e.sink.Commit(ctx, input)
 	return err
 }
 
-func (e *Engine) applyProviderEvent(change *threadChange, ev provider.ProviderEvent) error {
+func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderEvent) error {
 	switch ev.Type {
 	case provider.EventSessionUpdated:
 		if ev.ProviderSession == nil {
@@ -126,7 +124,7 @@ func (e *Engine) applyProviderEvent(change *threadChange, ev provider.ProviderEv
 		return ingestPlanUpdated(change, ev)
 
 	case provider.EventContinuationRequested:
-		return e.requestContinuation(change, ev.ProviderSessionID)
+		return e.policy.requestContinuation(change, ev.ProviderSessionID)
 
 	case provider.EventSubagentUpdated:
 		if ev.Subagent == nil {
@@ -403,8 +401,8 @@ func ingestTokenUsageUpdated(change *threadChange, ev provider.ProviderEvent) er
 	return nil
 }
 
-func (e *Engine) ingestTurnTerminal(change *threadChange, ev provider.ProviderEvent) error {
-	targetRun := e.resolveTargetRun(change.proj, ev.RunID)
+func (e *Runtime) ingestTurnTerminal(change *threadChange, ev provider.ProviderEvent) error {
+	targetRun := e.runsService.resolveTargetRun(change.proj, ev.RunID)
 	if ev.ProviderTurn != nil {
 		if err := change.emit(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
 			return err
@@ -451,19 +449,19 @@ func (e *Engine) ingestTurnTerminal(change *threadChange, ev provider.ProviderEv
 		return nil
 	}
 
-	if err := e.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
+	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
 		return err
 	}
 	if lostConversation(ev.Failure) {
 		if err := restoreMergeBacks(change, []domain.RunID{rid}); err != nil {
 			return err
 		}
-		return e.rebuildConversation(change, change.proj.Thread.ProviderInstanceID, historyWithout(*change.proj, rid))
+		return e.transfersService.rebuildConversation(change, change.proj.Thread.ProviderInstanceID, historyWithout(*change.proj, rid))
 	}
 	return nil
 }
 
-func (e *Engine) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
+func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
 	det := domain.ProviderSessionDetached{
 		ProviderSessionID: ev.ProviderSessionID,
 		DetachedAt:        change.now,
@@ -499,7 +497,7 @@ func (e *Engine) ingestSessionExited(change *threadChange, ev provider.ProviderE
 			}
 		} else {
 			failure := sessionExitFailure(ev)
-			if err := e.concludeRun(change, active.ID, runOutcome{
+			if err := e.policy.concludeRun(change, active.ID, runOutcome{
 				status:       domain.RunStatusFailed,
 				reason:       failure.Message,
 				recoveryNote: failure.Message,

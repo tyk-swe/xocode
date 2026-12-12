@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -69,7 +68,7 @@ func requestInterrupt(change *threadChange, run domain.Run, reason string) error
 		return nil
 	}
 	return change.emitItem(domain.TurnItem{
-		ID:        domain.NewTurnItemID(),
+		ID:        domain.TurnItemID(change.id("itm")),
 		Type:      domain.TurnItemRunInterruptRequest,
 		ThreadID:  change.proj.Thread.ID,
 		RunID:     &run.ID,
@@ -92,33 +91,22 @@ func busyReason(proj *domain.ThreadProjection) string {
 	return ""
 }
 
-func (e *Engine) buildPromoteQueuedRunEvents(
-	proj *domain.ThreadProjection,
-	cmdID domain.CommandID,
-	now time.Time,
-) ([]domain.DomainEvent, []domain.PendingOutboxEffect, error) {
-	if e.policy.ActiveRun(proj) != nil || e.policy.HasPendingCheckpoint(proj) || proj.AwaitsWorktree() {
-		return nil, nil, nil
+func (p CommandPolicy) promoteQueue(change *threadChange) error {
+	proj := change.proj
+	if p.ActiveRun(proj) != nil || p.HasPendingCheckpoint(proj) || proj.AwaitsWorktree() {
+		return nil
 	}
-	next := e.policy.NextQueuedRun(proj)
+	next := p.NextQueuedRun(proj)
 	if next == nil {
-		return nil, nil, nil
+		return nil
 	}
-	decision, err := e.policy.decidePromoteQueuedRunToStart(CloneProjection(*proj), *next, cmdID, now)
-	if err != nil {
-		return nil, nil, err
-	}
-	*proj = decision.Projection
-	return decision.Events, decision.Effects, nil
-}
-
-func (e *Engine) promoteQueue(change *threadChange) error {
-	events, effects, err := e.buildPromoteQueuedRunEvents(change.proj, domain.NewCommandID(), change.now)
+	started, err := p.decidePromoteQueuedRunToStart(*proj, *next, change.cmdID, change.now)
 	if err != nil {
 		return err
 	}
-	change.events = append(change.events, events...)
-	change.effects = append(change.effects, effects...)
+	*proj = started.Projection
+	change.events = append(change.events, started.Events...)
+	change.effects = append(change.effects, started.Effects...)
 	return nil
 }
 
@@ -134,7 +122,7 @@ type queuedMessage struct {
 	preparation       *domain.RunPreparation
 }
 
-func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
+func (p CommandPolicy) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {
 	releases := (queued.message.CreatedBy == domain.ActorUser || queued.resumesUsageLimit) && !change.proj.AwaitsWorktree()
 	held := !releases && queueIsHeld(change.proj)
 	if releases {
@@ -146,26 +134,26 @@ func (e *Engine) enqueueMessage(change *threadChange, queued queuedMessage) (dom
 	if err != nil {
 		return "", err
 	}
-	return runID, e.promoteQueue(change)
+	return runID, p.promoteQueue(change)
 }
 
-func (e *Engine) buildFollowUp(change *threadChange, cmdID domain.CommandID, queued queuedMessage) error {
+func (p CommandPolicy) buildFollowUp(change *threadChange, cmdID domain.CommandID, queued queuedMessage) error {
 	proj := change.proj
 	held := queued.hold || queueIsHeld(proj)
-	idle := e.policy.ActiveRun(proj) == nil && !e.policy.HasPendingCheckpoint(proj)
+	idle := p.ActiveRun(proj) == nil && !p.HasPendingCheckpoint(proj)
 	if idle && !held && !slices.ContainsFunc(proj.Runs, isQueued) {
-		_, err := e.startRun(change, cmdID, queued)
+		_, err := p.startRun(change, cmdID, queued)
 		return err
 	}
 	if _, err := appendQueuedRun(change, queued, held); err != nil {
 		return err
 	}
-	return e.promoteQueue(change)
+	return p.promoteQueue(change)
 }
 
 func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (domain.RunID, error) {
 	proj, msg, now := change.proj, queued.message, change.now
-	runID := domain.NewRunID()
+	runID := domain.RunID(change.id("run"))
 	position := nextQueuePosition(proj)
 
 	run := domain.Run{
@@ -192,7 +180,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 	msg.UpdatedAt = now
 
 	messageID := msg.ID
-	itemID := cmp.Or(findUserTurnItemIDForMessage(proj, messageID), domain.NewTurnItemID())
+	itemID := cmp.Or(findUserTurnItemIDForMessage(proj, messageID), domain.TurnItemID(change.id("itm")))
 	item := domain.TurnItem{
 		ID:             itemID,
 		Type:           domain.TurnItemUserMessage,
@@ -281,13 +269,13 @@ func (p CommandPolicy) DecideQueueResume(
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "there are no queued runs to resume")
 	}
 
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	for _, run := range proj.Runs {
 		if !isHeld(run) {
 			continue
 		}
 		run.QueueHeld = false
-		if err := b.emit("run.released."+string(run.ID), domain.EventRunUpdated, run, &run.ID, nil); err != nil {
+		if err := b.emitAt("run.released."+string(run.ID), domain.EventRunUpdated, run, &run.ID, nil); err != nil {
 			return CommandDecision{}, err
 		}
 	}
@@ -334,7 +322,7 @@ func (CommandPolicy) DecideQueuedRunReorder(
 	if err := queueableThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
@@ -358,41 +346,11 @@ func (CommandPolicy) DecideQueuedRunReorder(
 			continue
 		}
 		run.QueuePosition = &position
-		if err := b.emit("run.reordered."+string(run.ID), domain.EventRunUpdated, run, &run.ID, nil); err != nil {
+		if err := b.emitAt("run.reordered."+string(run.ID), domain.EventRunUpdated, run, &run.ID, nil); err != nil {
 			return CommandDecision{}, err
 		}
 	}
 	return b.result(), nil
-}
-
-func normalizedBase(base domain.BaseCommand, commandType domain.CommandType) domain.BaseCommand {
-	base.CommandID = cmp.Or(base.CommandID, domain.NewCommandID())
-	base.Type = commandType
-	return base
-}
-
-func newThreadReceipt(cmdID domain.CommandID, threadID domain.ThreadID, cmdType domain.CommandType, now time.Time) domain.CommandReceipt {
-	return domain.CommandReceipt{
-		CommandID:     cmdID,
-		AggregateKind: domain.AggregateThread,
-		AggregateID:   string(threadID),
-		CommandType:   cmdType,
-		AcceptedAt:    now,
-		Status:        domain.ReceiptAccepted,
-	}
-}
-
-func applyDecision[C domain.Command](ctx context.Context, e *Engine, cmd C, decide func(domain.ThreadProjection, C, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
-	return e.decideThread(ctx, cmd, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return decide(proj, cmd, now)
-	})
-}
-
-func (e *Engine) decideThread(ctx context.Context, cmd domain.Command, decide func(domain.ThreadProjection, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {
-	return e.commitThread(ctx, cmd, func(proj domain.ThreadProjection, now time.Time) (CommitInput, error) {
-		decision, err := decide(proj, now)
-		return CommitInput{Events: decision.Events, Projections: []domain.ThreadProjection{decision.Projection}, Effects: decision.Effects}, err
-	})
 }
 
 func retargetQueued(change *threadChange, selection domain.ModelSelection) error {

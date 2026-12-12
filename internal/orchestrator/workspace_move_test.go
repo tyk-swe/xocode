@@ -15,7 +15,7 @@ import (
 
 func createWorkspaceThread(t *testing.T, env *orchestratorTestEnv, title, branch, worktreePath string) domain.ThreadProjection {
 	t.Helper()
-	proj, err := env.engine.CreateThread(context.Background(), CreateThreadInput{
+	proj, err := env.engine.Threads.CreateThread(context.Background(), CreateThreadInput{
 		ProjectID:       env.project.ID,
 		Title:           title,
 		ModelSelection:  domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
@@ -31,14 +31,14 @@ func createWorkspaceThread(t *testing.T, env *orchestratorTestEnv, title, branch
 func sendAndFinish(t *testing.T, ctx context.Context, env *orchestratorTestEnv, threadID domain.ThreadID, text string) domain.RunID {
 	t.Helper()
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{text + " done"}})
-	res, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdMessageDispatch},
 		Text:        text,
 	})
 	if err != nil || res.RunID == nil {
 		t.Fatalf("send %q: run=%v err=%v", text, res.RunID, err)
 	}
-	if _, err := env.engine.WaitForRun(ctx, threadID, *res.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, threadID, *res.RunID); err != nil {
 		t.Fatalf("wait for %q: %v", text, err)
 	}
 	return *res.RunID
@@ -51,7 +51,7 @@ func TestMoveThreadWorkspace(t *testing.T) {
 
 	env := newOrchestratorTestEnv(t, false)
 	targetRoot := t.TempDir()
-	target, err := env.engine.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: targetRoot})
+	target, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: targetRoot})
 	check.NoError(t, err, "add target project")
 	destination := t.TempDir()
 	thread := createWorkspaceThread(t, env, "Move me", "feature/move", "")
@@ -68,7 +68,7 @@ func TestMoveThreadWorkspace(t *testing.T) {
 	env.dispatch(ctx, moveCmd)
 	check.NoError(t, env.engine.WaitIdle(ctx), "wait idle after move")
 
-	proj, err := env.engine.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	proj, err := env.engine.Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.ProviderSessions) > 0 && p.ProviderSessions[0].Status == domain.ProviderSessionStopped
 	})
 	check.NoError(t, err, "wait for provider session detach")
@@ -79,14 +79,14 @@ func TestMoveThreadWorkspace(t *testing.T) {
 		t.Fatalf("expected branch cleared after workspace move, got %q", proj.Thread.Branch)
 	}
 
-	rebuilt, found, err := env.engine.RebuildThreadProjection(ctx, threadID)
+	rebuilt, found, err := env.engine.Threads.RebuildThreadProjection(ctx, threadID)
 	if err != nil || !found {
 		t.Fatalf("rebuild projection: found=%v err=%v", found, err)
 	}
 	if rebuilt.Thread.ProjectID != target.ID || rebuilt.Thread.WorktreePath != destination {
 		t.Fatalf("events did not rebuild moved workspace: project=%q worktree=%q", rebuilt.Thread.ProjectID, rebuilt.Thread.WorktreePath)
 	}
-	shells, err := env.engine.ListThreadShells(ctx, store.ThreadListFilter{ProjectID: target.ID})
+	shells, err := env.engine.Threads.ListThreadShells(ctx, store.ThreadListFilter{ProjectID: target.ID})
 	if err != nil || len(shells) != 1 || shells[0].ID != threadID {
 		t.Fatalf("target project shell listing: shells=%+v err=%v", shells, err)
 	}
@@ -110,7 +110,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 	defer cancel()
 
 	env := newOrchestratorTestEnv(t, false)
-	target, err := env.engine.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: t.TempDir()})
+	target, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: t.TempDir()})
 	check.NoError(t, err, "add target project")
 	thread := env.createThread("Busy", false)
 	threadID := thread.Thread.ID
@@ -125,7 +125,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 		t.Fatalf("stale expectation error = %v, want ErrCommandRejected", err)
 	}
 
-	if _, err := env.engine.SetBackgroundWait(ctx, threadID, []string{"bg_move"}, true); err != nil {
+	if _, err := env.engine.Runs.SetBackgroundWait(ctx, threadID, []string{"bg_move"}, true); err != nil {
 		t.Fatalf("set background wait: %v", err)
 	}
 	idleMove := domain.ThreadWorkspaceMoveCommand{
@@ -137,19 +137,19 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 	if _, err := env.engine.Dispatch(ctx, idleMove); !errors.Is(err, ErrActiveRunInProgress) {
 		t.Fatalf("background work error = %v, want ErrActiveRunInProgress", err)
 	}
-	if _, err := env.engine.SetBackgroundWait(ctx, threadID, []string{"bg_move"}, false); err != nil {
+	if _, err := env.engine.Runs.SetBackgroundWait(ctx, threadID, []string{"bg_move"}, false); err != nil {
 		t.Fatalf("clear background wait: %v", err)
 	}
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
-	res, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdMessageDispatch},
 		Text:        "keep working",
 	})
 	if err != nil || res.RunID == nil {
 		t.Fatalf("send active run: run=%v err=%v", res.RunID, err)
 	}
-	if _, err := env.engine.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	if _, err := env.engine.Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		active := CommandPolicy{}.ActiveRun(&p)
 		return active != nil && active.Status == domain.RunStatusRunning
 	}); err != nil {
@@ -165,7 +165,7 @@ func TestMoveThreadWorkspaceRejectsStaleExpectationAndBusyWork(t *testing.T) {
 	if _, err := env.engine.Dispatch(ctx, current); !errors.Is(err, ErrActiveRunInProgress) {
 		t.Fatalf("active run error = %v, want ErrActiveRunInProgress", err)
 	}
-	proj, ok, err := env.engine.GetThreadProjection(ctx, threadID)
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		t.Fatalf("get projection: found=%v err=%v", ok, err)
 	}
@@ -181,7 +181,7 @@ func TestMovingAThreadToAProjectRootedAtItsOwnFolderKeepsItsBranchAndFolder(t *t
 
 	env := newOrchestratorTestEnv(t, false)
 	folder := t.TempDir()
-	target, err := env.engine.AddProject(ctx, AddProjectInput{Title: "Folder", WorkspaceRoot: folder})
+	target, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Folder", WorkspaceRoot: folder})
 	check.NoError(t, err, "add folder project")
 	thread := createWorkspaceThread(t, env, "Adopt me", "feature/stays", folder)
 	threadID := thread.Thread.ID
@@ -194,7 +194,7 @@ func TestMovingAThreadToAProjectRootedAtItsOwnFolderKeepsItsBranchAndFolder(t *t
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	})
 	check.NoError(t, env.engine.WaitIdle(ctx), "wait idle after move")
-	proj, ok, err := env.engine.GetThreadProjection(ctx, threadID)
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		t.Fatalf("get projection: found=%v err=%v", ok, err)
 	}
@@ -223,12 +223,12 @@ func TestAThreadMovedToAnotherCheckoutCannotRollBackToItsOldCheckpoints(t *testi
 	env := newOrchestratorTestEnv(t, true)
 	targetRoot := t.TempDir()
 	initTestGitRepo(t, targetRoot)
-	target, err := env.engine.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: targetRoot})
+	target, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: targetRoot})
 	check.NoError(t, err, "add target project")
 	thread := env.createThread("Checkpointed", false)
 	threadID := thread.Thread.ID
 	sendAndFinish(t, ctx, env, threadID, "before move")
-	before, err := env.engine.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	before, err := env.engine.Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.Checkpoints) >= 2
 	})
 	check.NoError(t, err, "wait for checkpoints before move")
@@ -239,7 +239,7 @@ func TestAThreadMovedToAnotherCheckoutCannotRollBackToItsOldCheckpoints(t *testi
 		ExpectedProjectID:    thread.Thread.ProjectID,
 		ExpectedWorktreePath: thread.Thread.WorktreePath,
 	})
-	if _, err := env.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	if _, err := env.engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: threadID, Type: domain.CmdCheckpointRollback},
 		CheckpointID: before.Checkpoints[0].ID,
 		RestoreFiles: true,

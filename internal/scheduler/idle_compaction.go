@@ -40,7 +40,7 @@ func (s *Scheduler) compactIdleThreads(ctx context.Context, now time.Time) {
 		if !ok {
 			continue
 		}
-		_, _ = s.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		_, _ = s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.CommandID("cmd_idle_compact_" + string(run.ID)),
 				ThreadID:  proj.Thread.ID,

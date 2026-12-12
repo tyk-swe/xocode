@@ -220,7 +220,7 @@ func writeList[T any](
 }
 
 func loadProjection(ctx context.Context, a *app.App, threadID domain.ThreadID) (domain.ThreadProjection, error) {
-	proj, found, err := a.Engine().GetThreadProjection(ctx, threadID)
+	proj, found, err := a.GetThread(ctx, threadID)
 	if err == nil && !found {
 		err = fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, threadID)
 	}

@@ -41,7 +41,7 @@ func TestAutomaticSettlementSweepsInactiveThreadOnOpen(t *testing.T) {
 	first := openSettlementTestApp(t, home)
 	project, _, err := first.EnsureProject(ctx, workspace)
 	check.NoError(t, err, "EnsureProject")
-	created, err := first.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := first.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
@@ -70,7 +70,7 @@ func TestAThreadSettlesWhenItsPullRequestMergesAndStaysReactivatedAfterwards(t *
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
 	check.NoError(t, err, "EnsureProject")
-	created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
@@ -116,14 +116,14 @@ func TestAnIdleCompactionDoesNotKeepAThreadFromSettling(t *testing.T) {
 	defer func() { _ = a.Close(context.Background()) }()
 	project, _, err := a.EnsureProject(ctx, workspace)
 	check.NoError(t, err, "EnsureProject")
-	created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 	})
 	check.NoError(t, err, "CreateThread")
 	send := func(text string, actor domain.Actor, source domain.CreationSource) {
 		t.Helper()
-		sent, err := a.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+		sent, err := a.Engine().Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand:    domain.NewBaseCommand(created.Thread.ID, domain.CmdMessageDispatch),
 			MessageID:      domain.NewMessageID(),
 			Text:           text,
@@ -134,7 +134,7 @@ func TestAnIdleCompactionDoesNotKeepAThreadFromSettling(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SendMessage(%q): %v", text, err)
 		}
-		if _, err := a.Engine().WaitForRun(ctx, created.Thread.ID, *sent.RunID); err != nil {
+		if _, err := a.Engine().Runs.WaitForRun(ctx, created.Thread.ID, *sent.RunID); err != nil {
 			t.Fatalf("WaitForRun(%q): %v", text, err)
 		}
 	}
@@ -167,9 +167,9 @@ func TestAutomaticSettlementRunsSettleScriptsOnlyInThreadWorktrees(t *testing.T)
 	project, _, err := a.EnsureProject(ctx, workspace)
 	check.NoError(t, err, "EnsureProject")
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
-	check.NoError(t, a.Engine().UpdateProject(ctx, project), "UpdateProject")
+	check.NoError(t, a.Engine().Projects.UpdateProject(ctx, project), "UpdateProject")
 	create := func(worktree bool) domain.ThreadProjection {
-		created, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
 			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
 			CreateWorktree: worktree,
@@ -212,11 +212,11 @@ func TestSettleScriptsNeverRunInAWorktreeAnotherThreadUses(t *testing.T) {
 	project, _, err := a.EnsureProject(ctx, workspace)
 	check.NoError(t, err, "EnsureProject")
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "touch settle-script-ran", Settle: true}}
-	check.NoError(t, a.Engine().UpdateProject(ctx, project), "UpdateProject")
+	check.NoError(t, a.Engine().Projects.UpdateProject(ctx, project), "UpdateProject")
 	create := func(input orchestrator.CreateThreadInput) domain.ThreadID {
 		input.ProjectID = project.ID
 		input.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-1"}
-		created, err := a.Engine().CreateThread(ctx, input)
+		created, err := a.Engine().Threads.CreateThread(ctx, input)
 		check.NoError(t, err, "CreateThread")
 		return created.Thread.ID
 	}

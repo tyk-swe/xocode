@@ -10,7 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -214,7 +214,7 @@ func (m Model) followUpHint() string {
 	if restarts {
 		other = "interrupt and send"
 	}
-	if steersLive && m.defaultConfig.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue {
+	if m.defaultFollowUpMode() == domain.DispatchSteerActive {
 		verb, other = other, verb
 	}
 	hint := keyHint(m.palette, "↵", verb)
@@ -293,9 +293,7 @@ func (m Model) resumeQueue() (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, m.setToast(toastError, "No active thread")
 	}
-	return m, m.dispatchCmd("Resumed the queue", domain.QueueResumeCommand{
-		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueueResume),
-	})
+	return m, m.dispatchCmd("Resumed the queue", choices.ResumeQueue(m.activeThreadID))
 }
 
 func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
@@ -313,11 +311,7 @@ func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
 	if after < len(queued) {
 		before = &queued[after].id
 	}
-	return m, m.dispatchCmd("", domain.QueuedRunReorderCommand{
-		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunReorder),
-		RunID:       id,
-		BeforeRunID: before,
-	})
+	return m, m.dispatchCmd("", choices.MoveQueuedRun(m.activeThreadID, id, before))
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
@@ -343,10 +337,7 @@ func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if m.editingQueuedRunID == id {
 		m.editingQueuedRunID = ""
 	}
-	return m, m.dispatchCmd("Cancelled queued message", domain.QueuedRunCancelCommand{
-		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunCancel),
-		RunID:       id,
-	})
+	return m, m.dispatchCmd("Cancelled queued message", choices.CancelQueuedRun(m.activeThreadID, id))
 }
 
 func (m Model) withQueuedRun(first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {
@@ -380,10 +371,7 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
 		onRun("ctrl+s", "steer now", false, Model.steerQueuedRun),
 		onRun("ctrl+g", "start now", false, func(m Model, id domain.RunID) (Model, tea.Cmd) {
-			return m, m.dispatchCmd("Started queued message", domain.QueuedRunStartCommand{
-				BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunStart),
-				RunID:       id,
-			})
+			return m, m.dispatchCmd("Started queued message", choices.StartQueuedRun(m.activeThreadID, id))
 		}),
 		modelAction("ctrl+r", "resume", Model.resumeQueue),
 		onRun("shift+up", "move up", false, func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, -1) }),

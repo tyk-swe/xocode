@@ -68,7 +68,7 @@ func TestWatcherLinksTheBranchPullRequestOfAWorktreeThreadAndKeepsItCurrent(t *t
 	})
 	gitIn(t, thread.Thread.WorktreePath, "checkout", "-q", "-b", "feature-x")
 	hosted := []PullRequestReadResult{pullRequest(7, "feature-x", "abc", domain.PullRequestStateOpen)}
-	watcher := NewWatcher(h.Store, h.Engine, fakePullRequests{read: func(batch PullRequestBatch) []PullRequestReadResult {
+	watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(batch PullRequestBatch) []PullRequestReadResult {
 		return slices.DeleteFunc(slices.Clone(hosted), func(pr PullRequestReadResult) bool {
 			openOnBranch := pr.State == domain.PullRequestStateOpen && slices.Contains(batch.HeadBranches, pr.HeadBranch)
 			return !openOnBranch && !slices.Contains(batch.Numbers, pr.Number)
@@ -127,7 +127,7 @@ func TestAPushFromTheThreadWatchesTheNewChecksOfAnAnsweredWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := []string{}
-	watcher := NewWatcher(h.Store, h.Engine, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+	watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
 		ours := pullRequest(1, "feature", head, open)
 		ours.ChecksPending, ours.ChecksFailed = 1, failed
 		theirs := pullRequest(2, "other", "pushed-elsewhere", open)
