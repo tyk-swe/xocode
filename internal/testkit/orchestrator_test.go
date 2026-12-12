@@ -2086,6 +2086,23 @@ func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
 	}
 }
 
+func TestScenario8_UnwritableEffectSettlementFailsCommandWait(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	tid := h.CreateThread("Unwritable effect settlement").Thread.ID
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := domain.NewBaseCommand(tid, domain.CmdThreadDelete)
+	_, err := h.Store.DB().ExecContext(ctx, `CREATE TRIGGER reject_settlement BEFORE UPDATE OF status ON outbox_effects
+ WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'injected failure'); END`)
+	check.NoError(t, err, "block effect settlement")
+	_, err = h.Engine.Dispatch(ctx, domain.ThreadDeleteCommand{BaseCommand: cmd})
+	check.NoError(t, err, "delete thread")
+	if err := h.Engine.WaitForCommandEffects(ctx, cmd.CommandID); !errors.Is(err, orchestrator.ErrPersistence) {
+		t.Fatalf("command wait should report the failed write, got %v", err)
+	}
+}
+
 func TestScenario9_DeletingARunningThreadSettlesItsRunAndCancelsTheQueue(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))

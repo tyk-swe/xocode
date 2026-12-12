@@ -100,6 +100,9 @@ func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.Command
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()
 	for {
+		if failure := context.Cause(e.health); failure != nil {
+			return failure
+		}
 		effects, err := e.store.Outbox().ListByCommandID(ctx, cmdID)
 		if err != nil {
 			return err
@@ -111,6 +114,7 @@ func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.Command
 			return nil
 		}
 		select {
+		case <-e.health.Done():
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
