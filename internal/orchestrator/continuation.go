@@ -16,12 +16,12 @@ func isQueuedContinuation(run domain.Run) bool {
 	return run.IsContinuation() && isQueued(run)
 }
 
-func (e *Engine) requestContinuation(change *threadChange, sessionID domain.ProviderSessionID) error {
+func (p CommandPolicy) requestContinuation(change *threadChange, sessionID domain.ProviderSessionID) error {
 	proj, now := change.proj, change.now
 	if proj.Thread.DeletedAt != nil || proj.Thread.ArchivedAt != nil || slices.ContainsFunc(proj.Runs, isQueuedContinuation) {
 		return nil
 	}
-	if active := e.policy.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
+	if active := p.ActiveRun(proj); active != nil && active.Status != domain.RunStatusWaiting {
 		return nil
 	}
 	earlier, known := lastAttemptOnSession(proj, sessionID)
@@ -29,8 +29,8 @@ func (e *Engine) requestContinuation(change *threadChange, sessionID domain.Prov
 		return nil
 	}
 
-	runID := domain.NewRunID()
-	messageID := domain.NewMessageID()
+	runID := domain.RunID(change.id("run"))
+	messageID := domain.MessageID(change.id("msg"))
 	position := headQueuePosition(proj)
 	run := domain.Run{
 		ID:                 runID,
@@ -57,7 +57,7 @@ func (e *Engine) requestContinuation(change *threadChange, sessionID domain.Prov
 		UpdatedAt:      now,
 	}
 	notice := domain.TurnItem{
-		ID:          domain.NewTurnItemID(),
+		ID:          domain.TurnItemID(change.id("itm")),
 		Type:        domain.TurnItemSystemNotice,
 		ThreadID:    proj.Thread.ID,
 		RunID:       &runID,
@@ -78,7 +78,7 @@ func (e *Engine) requestContinuation(change *threadChange, sessionID domain.Prov
 	if err := change.emitItem(notice); err != nil {
 		return err
 	}
-	return e.promoteQueue(change)
+	return p.promoteQueue(change)
 }
 
 func lastAttemptOnSession(proj *domain.ThreadProjection, sessionID domain.ProviderSessionID) (domain.RunAttempt, bool) {
@@ -100,8 +100,8 @@ func headQueuePosition(proj *domain.ThreadProjection) int {
 	return head
 }
 
-func (w *EffectWorker) continueRun(ctx context.Context, proj domain.ThreadProjection, run domain.Run) error {
-	handle, live := w.engine.sessions.GetByThread(proj.Thread.ID)
+func (w *Runs) continueRun(ctx context.Context, proj domain.ThreadProjection, run domain.Run) error {
+	handle, live := w.sessions.GetByThread(proj.Thread.ID)
 	if !live {
 		return fmt.Errorf("the session ended before its background results could be read: %w", provider.ErrSessionStopped)
 	}
@@ -118,10 +118,10 @@ func (w *EffectWorker) continueRun(ctx context.Context, proj domain.ThreadProjec
 	}
 
 	attemptID := *run.ActiveAttemptID
-	if err := w.engine.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), *pt); err != nil {
+	if err := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), *pt); err != nil {
 		return err
 	}
-	providerCtx, cancelStart := context.WithTimeout(ctx, w.engine.setupTimeout)
+	providerCtx, cancelStart := context.WithTimeout(ctx, w.setupTimeout)
 	defer cancelStart()
 	return handle.StartTurn(providerCtx, provider.StartTurnInput{
 		AppThread:           proj.Thread,
@@ -141,7 +141,7 @@ func (w *EffectWorker) continueRun(ctx context.Context, proj domain.ThreadProjec
 	})
 }
 
-func (w *EffectWorker) holdContinuationToPermissions(
+func (w *Runs) holdContinuationToPermissions(
 	ctx context.Context,
 	proj domain.ThreadProjection,
 	sessionID domain.ProviderSessionID,
@@ -156,11 +156,11 @@ func (w *EffectWorker) holdContinuationToPermissions(
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
 	defer cancel()
-	switch w.engine.sessions.TightenPermissions(applyCtx, proj.Thread.ID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode) {
+	switch w.sessions.TightenPermissions(applyCtx, proj.Thread.ID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode) {
 	case permissionDeferred, permissionFailed:
 		return errors.Join(
 			errors.New("the tighter permissions could not be applied, so the session was closed"),
-			w.engine.sessions.DetachSession(ctx, sessionID),
+			w.sessions.DetachSession(ctx, sessionID),
 		)
 	}
 	return nil

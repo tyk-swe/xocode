@@ -28,7 +28,7 @@ func (b *toolkitBuilder) handleWorktreeStatus(ctx context.Context, _ emptyInput)
 	if err != nil {
 		return nil, err
 	}
-	project, ok, err := b.backend.Engine.Store().Projects().Get(ctx, proj.Thread.ProjectID, false)
+	project, ok, err := b.backend.Store.Projects().Get(ctx, proj.Thread.ProjectID, false)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -137,7 +137,7 @@ func (b *toolkitBuilder) handleWorktreeHandoff(ctx context.Context, input worktr
 		startOrigin = b.backend.Config().NewWorktreesStartFromOrigin
 	}
 	runSetup := setupDenied == nil && (input.RunSetupScript == nil || *input.RunSetupScript)
-	res, err := b.backend.Engine.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
+	res, err := b.backend.Engine.Workspaces.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
 		ThreadID:           b.scope.ThreadID,
 		Branch:             input.Branch,
 		BaseRef:            input.BaseRef,

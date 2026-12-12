@@ -39,17 +39,10 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withWriter(cmd, func(ctx context.Context, a *app.App) error {
-				proj, created, err := a.EnsureProject(ctx, args[0])
+				proj, created, err := a.RegisterProject(ctx, args[0], title)
 				if err = errors.Join(err, a.Drain(ctx)); err != nil {
 					return err
 				}
-				if trimmed := strings.TrimSpace(title); trimmed != "" && proj.Title != trimmed {
-					proj.Title = trimmed
-					if err := a.Store().Projects().Upsert(ctx, proj); err != nil {
-						return err
-					}
-				}
-
 				action := "Added"
 				if !created {
 					action = "Existing"
@@ -71,7 +64,7 @@ func newProjectListCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withReader(cmd, func(ctx context.Context, a *app.App) error {
-				projects, err := a.Engine().ListProjects(ctx)
+				projects, err := a.ListProjects(ctx)
 				if err != nil {
 					return err
 				}

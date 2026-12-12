@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
@@ -352,14 +353,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, "No active thread")
 		}
 		reason := cmp.Or(sc.Raw, "Stopped by user")
-		if m.activeRunID() != "" {
-			return m, m.interruptActiveRunCmd(reason)
-		}
-		return m, m.dispatchActionCmd("Thread stopped", false, domain.ThreadStopCommand{
-			BaseCommand:        domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadStop),
-			Reason:             reason,
-			StopDelegatedTasks: true,
-		})
+		return m, m.interruptActiveRunCmd(reason)
 	case keymap.RunSteer:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread")
@@ -504,16 +498,12 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	selection.Options = options
 	if m.draftMode || m.activeProj == nil {
 		m.draft.Options = options
-		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, options, m.draft.RuntimeMode)
+
 		m.recalculateLayout()
 		return m, m.setToast(toastSuccess, notice)
 	}
-	thread := m.activeProj.Thread
-	m.rememberSessionSelection(thread.ProviderInstanceID, selection.Model, options, thread.RuntimeMode)
-	return m, m.dispatchActionCmd(notice, true, domain.ThreadModelSelectionSetCommand{
-		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadModelSelectionSet),
-		ModelSelection: selection,
-	})
+
+	return m, m.dispatchActionCmd(notice, true, choices.SelectModel(m.activeThreadID, selection))
 }
 
 func (m Model) setMode(args []string) (Model, tea.Cmd) {
@@ -543,10 +533,7 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 		m.recalculateLayout()
 		return m, nil
 	}
-	return m, m.dispatchActionCmd("", true, domain.ThreadInteractionModeSetCommand{
-		BaseCommand:     domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadInteractionModeSet),
-		InteractionMode: mode,
-	})
+	return m, m.dispatchActionCmd("", true, choices.InteractionMode(m.activeThreadID, mode))
 }
 
 func (m Model) handleProjectCommand(sc SlashCommand) (Model, tea.Cmd) {
@@ -573,19 +560,16 @@ func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 	}
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
 		m.draft.RuntimeMode = mode
-		m.rememberSessionSelection(m.draft.ProviderID, m.draft.Model, m.draft.Options, mode)
+
 		m.recalculateLayout()
 		return m, nil
 	}
 	thread := m.activeProj.Thread
-	m.rememberSessionSelection(thread.ProviderInstanceID, thread.ModelSelection.Model, thread.ModelSelection.Options, mode)
+
 	if mode == thread.RuntimeMode {
 		return m, nil
 	}
-	return m, m.dispatchActionCmd("", true, domain.ThreadRuntimeModeSetCommand{
-		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadRuntimeModeSet),
-		RuntimeMode: mode,
-	})
+	return m, m.dispatchActionCmd("", true, choices.RuntimeMode(m.activeThreadID, mode))
 }
 
 func (m Model) setProvider(args []string) (Model, tea.Cmd) {

@@ -318,7 +318,7 @@ func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driv
 	}
 	var candidates []domain.ProviderInstanceID
 	if b.backend.Engine != nil {
-		for _, adapter := range b.backend.Engine.Registry().List() {
+		for _, adapter := range b.backend.Registry.List() {
 			if adapter.Driver() == driver {
 				candidates = append(candidates, adapter.InstanceID())
 			}
@@ -387,7 +387,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	if err := assertModeCeiling(parent.Thread, rm, im); err != nil {
 		return delegateTaskResult{}, err
 	}
-	spawned, err := b.backend.Engine.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+	spawned, err := b.backend.Engine.Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: delegateCommandID(b.scope.ThreadID, input.ClientRequestID),
 			ThreadID:  b.scope.ThreadID,
@@ -410,7 +410,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	timedOut := false
 	if input.Mode == "wait" {
 		timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond
-		timedOut, _ = b.backend.Engine.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
+		timedOut, _ = b.backend.Engine.Delegation.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
 	}
 	return b.buildTaskResult(ctx, spawned.SubagentID, timedOut)
 }
@@ -552,7 +552,7 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 		return taskCancelOutput{TaskID: task.ID, Status: string(task.Status)}, nil
 	}
 	if task.ChildThreadID != nil {
-		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID)
+		_ = b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID)
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
 		BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdSubagentStop),
@@ -633,7 +633,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			sum := sha256.Sum256([]byte(fmt.Sprintf("create_threads\x00%s\x00%s\x00%d", b.scope.ThreadID, input.ClientRequestID, i)))
 			cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
 		}
-		proj, err := b.backend.Engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+		proj, err := b.backend.Engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID:       cmdID,
 			ProjectID:       caller.Thread.ProjectID,
 			Title:           cmp.Or(strings.TrimSpace(item.Title), "New thread"),
@@ -717,7 +717,7 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 			projectID = b.scope.ProjectID
 		}
 	}
-	shells, err := b.backend.Engine.Store().Projections().ListShells(ctx, store.ThreadListFilter{
+	shells, err := b.backend.Store.Projections().ListShells(ctx, store.ThreadListFilter{
 		ProjectID:        projectID,
 		IncludeSubagents: input.IncludeSubagents,
 	})
@@ -915,7 +915,7 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 		}
 	}
 	if input.Tags != nil {
-		if _, err := b.backend.Engine.UpdateThreadTags(ctx, tid, input.Tags); err != nil {
+		if _, err := b.backend.Engine.Threads.UpdateThreadTags(ctx, tid, input.Tags); err != nil {
 			return threadUpdateOutput{}, mapOrchestratorError(err)
 		}
 	}
@@ -966,7 +966,7 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		sum := sha256.Sum256([]byte("send\x00" + string(tid) + "\x00" + input.ClientRequestID))
 		cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
 	}
-	res, err := b.backend.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res, err := b.backend.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
 			ThreadID:  tid,
@@ -1060,7 +1060,7 @@ func (b *toolkitBuilder) handleThreadWait(ctx context.Context, input threadWaitI
 	if err != nil {
 		return threadWaitOutput{}, err
 	}
-	res, err := b.backend.Engine.WaitForThread(ctx, orchestrator.ThreadWaitOptions{
+	res, err := b.backend.Engine.Threads.WaitForThread(ctx, orchestrator.ThreadWaitOptions{
 		ThreadID:                  tid,
 		RunID:                     domain.RunID(input.RunID),
 		Timeout:                   time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond,
@@ -1104,7 +1104,7 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 		return threadInterruptOutput{}, fail(ErrCodeThreadNotInterruptible, "for a delegated child thread, use task_cancel")
 	}
 	if input.Stop {
-		_ = b.backend.Engine.Store().ThreadLinks().ClearWatchesForThread(ctx, tid)
+		_ = b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, tid)
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadStopCommand{
 			BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
 			Reason:             input.Reason,
@@ -1167,7 +1167,7 @@ func (b *toolkitBuilder) handleBackgroundWait(ctx context.Context, input backgro
 		return backgroundWaitOutput{}, fail(ErrCodeInvalidRequest, "taskIds must not be empty")
 	}
 	waiting := input.Waiting == nil || *input.Waiting
-	if _, err := b.backend.Engine.SetBackgroundWait(ctx, b.scope.ThreadID, input.TaskIDs, waiting); err != nil {
+	if _, err := b.backend.Engine.Runs.SetBackgroundWait(ctx, b.scope.ThreadID, input.TaskIDs, waiting); err != nil {
 		return backgroundWaitOutput{}, mapOrchestratorError(err)
 	}
 	return backgroundWaitOutput{ThreadID: b.scope.ThreadID, Waiting: waiting, TaskIDs: input.TaskIDs}, nil

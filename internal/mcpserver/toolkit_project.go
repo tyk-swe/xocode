@@ -38,7 +38,7 @@ type projectListInput struct {
 }
 
 func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectListInput) (any, error) {
-	projects, err := b.backend.Engine.Store().Projects().List(ctx, false)
+	projects, err := b.backend.Store.Projects().List(ctx, false)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -113,7 +113,7 @@ func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectC
 	if err != nil {
 		return domain.Project{}, err
 	}
-	p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
+	p, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
 		Title:         cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
 		WorkspaceRoot: root,
 	})
@@ -153,18 +153,18 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	if input.Scripts != nil {
 		p.Scripts = *input.Scripts
 	}
-	if err := b.backend.Engine.UpdateProject(ctx, p); err != nil {
+	if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
 	return withoutTrackerToken(p), nil
 }
 
 func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectIDInput) (map[string]any, error) {
-	p, _, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+	p, _, err := b.backend.Store.Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	if err := b.backend.Engine.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
+	if err := b.backend.Engine.Projects.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	if p.IssueTracker != nil && b.backend.Secrets != nil {
@@ -213,8 +213,8 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	cmdID := domain.NewCommandID()
 	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
 		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", b.scope.ThreadID, reqID))
-		if existing, found, err := b.backend.Engine.Store().Receipts().GetByCommandID(ctx, cmdID); err == nil && found && existing.AggregateID != "" {
-			if proj, ok, err := b.backend.Engine.GetThreadProjection(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
+		if existing, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, cmdID); err == nil && found && existing.AggregateID != "" {
+			if proj, ok, err := b.backend.Engine.Threads.GetThreadProjection(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
 				var runID *domain.RunID
 				var status *string
 				if len(proj.Runs) > 0 {
@@ -251,7 +251,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		if err != nil {
 			return nil, fail(ErrCodeOrchestrationError, err.Error())
 		}
-		p, err := b.backend.Engine.AddProject(ctx, orchestrator.AddProjectInput{
+		p, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
 			Title:         cmp.Or(strings.TrimSpace(input.Title), "Scratch"),
 			WorkspaceRoot: dir,
 		})
@@ -299,7 +299,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			OutputSchema: input.OutputSchema,
 		}
 	}
-	proj, err := b.backend.Engine.CreateThread(ctx, createIn)
+	proj, err := b.backend.Engine.Threads.CreateThread(ctx, createIn)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -323,7 +323,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 }
 
 func (b *toolkitBuilder) project(ctx context.Context, id string) (domain.Project, error) {
-	p, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(id), false)
+	p, ok, err := b.backend.Store.Projects().Get(ctx, domain.ProjectID(id), false)
 	if err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}

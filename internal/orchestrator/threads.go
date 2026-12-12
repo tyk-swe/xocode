@@ -1,0 +1,481 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+type Threads struct {
+	*commandExecutor
+	health   context.Context
+	registry *provider.Registry
+}
+
+type CreateThreadInput struct {
+	CommandID       domain.CommandID
+	ThreadID        domain.ThreadID
+	ProjectID       domain.ProjectID
+	Title           string
+	GenerateTitle   bool
+	ModelSelection  domain.ModelSelection
+	RuntimeMode     domain.RuntimeMode
+	InteractionMode domain.InteractionMode
+	Branch          string
+	WorktreePath    string
+	CreateWorktree  bool
+	BaseBranch      string
+	RunSetupScripts bool
+	Lineage         *domain.ThreadLineage
+	ForkedFrom      *domain.ThreadForkOrigin
+	WorkflowOrigin  *domain.ThreadWorkflowOrigin
+	CreatedBy       domain.Actor
+	CreationSource  domain.CreationSource
+	InitialMessage  *domain.InitialMessageInput
+}
+
+func (e *Threads) WaitForCondition(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	pred func(domain.ThreadProjection) bool,
+) (domain.ThreadProjection, error) {
+	sub := e.sink.Subscribe(threadID)
+	defer sub.Close()
+
+	checkPersisted := func() (domain.ThreadProjection, bool, error) {
+		proj, found, err := e.GetThreadProjection(ctx, threadID)
+		switch {
+		case err != nil || !found:
+			return domain.ThreadProjection{}, false, err
+		case pred(proj):
+			return proj, true, nil
+		case proj.Thread.DeletedAt != nil:
+			return proj, true, ErrThreadDeleted
+		}
+		return domain.ThreadProjection{}, false, nil
+	}
+	if proj, done, err := checkPersisted(); done || err != nil {
+		return proj, err
+	}
+
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return domain.ThreadProjection{}, ctx.Err()
+		case <-e.health.Done():
+			return domain.ThreadProjection{}, context.Cause(e.health)
+		case live, ok := <-sub.Events():
+			if !ok {
+				return domain.ThreadProjection{}, ErrEngineClosed
+			}
+			if live.Projection != nil {
+				if pred(*live.Projection) {
+					return *live.Projection, nil
+				}
+				continue
+			}
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
+			}
+		case <-ticker.C:
+			if proj, done, err := checkPersisted(); done {
+				return proj, err
+			}
+		}
+	}
+}
+
+func (e *Threads) ListThreadShells(ctx context.Context, filter store.ThreadListFilter) ([]domain.ThreadShell, error) {
+	return e.store.Projections().ListShells(ctx, filter)
+}
+
+func (e *Threads) GetThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
+	return e.store.Projections().Get(ctx, threadID)
+}
+
+func (e *Threads) RebuildThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
+	events, err := e.store.Events().Read(ctx, store.EventQuery{ThreadID: threadID})
+	if err != nil {
+		return domain.ThreadProjection{}, false, err
+	}
+	if len(events) == 0 {
+		return domain.ThreadProjection{}, false, nil
+	}
+	proj, err := RebuildProjectionFromEvents(events)
+	if err != nil {
+		return domain.ThreadProjection{}, false, err
+	}
+	return proj, true, nil
+}
+
+func (e *Threads) CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error) {
+	res, err := e.createThread(ctx, input)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if res.duplicate {
+		return e.requireThread(ctx, domain.ThreadID(res.receipt.AggregateID))
+	}
+	return res.value, nil
+}
+
+func (e *Threads) createThread(ctx context.Context, input CreateThreadInput) (execution[domain.ThreadProjection], error) {
+	cmdID := cmp.Or(input.CommandID, domain.NewCommandID())
+	threadID := cmp.Or(input.ThreadID, domain.ThreadID(deterministicPrefixedID("thr", cmdID, "", "create")))
+	scope := commandScope{BaseCommand: domain.BaseCommand{CommandID: cmdID, ThreadID: threadID, Type: domain.CmdThreadCreate}, create: threadID, generated: input.ThreadID == ""}
+	return execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.ThreadProjection, error) {
+		if input.InitialMessage != nil {
+			if err := domain.CheckAttachmentLimits(input.InitialMessage.Attachments); err != nil {
+				return domain.ThreadProjection{}, policyErr(ErrCommandRejected, cmdID, input.ThreadID, "", "", err.Error())
+			}
+		}
+
+		project, found, err := e.store.Projects().Get(ctx, input.ProjectID, false)
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		if !found {
+			return domain.ThreadProjection{}, fmt.Errorf("%w: %s", ErrProjectNotFound, input.ProjectID)
+		}
+
+		modelSel := input.ModelSelection
+		if modelSel.InstanceID == "" && project.DefaultModelSelection != nil {
+			modelSel = *project.DefaultModelSelection
+		}
+		adapter, err := e.registry.MustGet(modelSel.InstanceID)
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		modes := domain.StartedModes{
+			RuntimeMode:     cmp.Or(input.RuntimeMode, domain.DefaultRuntimeMode),
+			InteractionMode: cmp.Or(input.InteractionMode, domain.DefaultInteractionMode),
+		}
+		if err := e.policy.validateModes(modes.RuntimeMode, modes.InteractionMode, modelSel.InstanceID, adapter.Capabilities()); err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		workspace, preparation, err := launchWorkspace(ctx, project, threadID, input)
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+
+		state.workspace = workspace
+		return e.policy.DecideThreadCreate(state.target, input, modelSel, modes, workspace, preparation)
+	})
+}
+
+func (p CommandPolicy) DecideThreadCreate(change *threadChange, input CreateThreadInput, modelSel domain.ModelSelection, modes domain.StartedModes, workspace threadWorkspace, preparation *domain.RunPreparation) (domain.ThreadProjection, error) {
+	threadID, cmdID, now := change.proj.Thread.ID, change.cmdID, change.now
+	initial := input.InitialMessage
+	lineage := domain.ThreadLineage{RootThreadID: threadID}
+	if input.Lineage != nil {
+		lineage = *input.Lineage
+		lineage.RootThreadID = cmp.Or(lineage.RootThreadID, threadID)
+	}
+
+	thread := domain.AppThread{
+		ID:                 threadID,
+		ProjectID:          input.ProjectID,
+		Title:              cmp.Or(strings.TrimSpace(input.Title), "New Thread"),
+		GenerateTitle:      input.GenerateTitle,
+		ProviderInstanceID: modelSel.InstanceID,
+		ModelSelection:     modelSel,
+		RuntimeMode:        modes.RuntimeMode,
+		InteractionMode:    modes.InteractionMode,
+		Branch:             workspace.branch,
+		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
+		Lineage:            lineage,
+		ForkedFrom:         input.ForkedFrom,
+		WorkflowOrigin:     input.WorkflowOrigin,
+		CreatedBy:          cmp.Or(input.CreatedBy, domain.ActorUser),
+		CreationSource:     cmp.Or(input.CreationSource, domain.CreationSourceCLI),
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+
+	change.proj.Thread.ProviderInstanceID = modelSel.InstanceID
+	if err := change.emit(domain.EventThreadCreated, thread, nil, nil); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+
+	switch {
+	case startsRun(initial):
+		if _, err := p.startRun(change, cmdID, queuedMessage{
+			message: domain.ConversationMessage{
+				ID:             cmp.Or(initial.MessageID, domain.MessageID(change.id("msg"))),
+				Text:           initial.Text,
+				Attachments:    initial.Attachments,
+				CreatedBy:      thread.CreatedBy,
+				CreationSource: thread.CreationSource,
+			},
+			model:        thread.ModelSelection,
+			outputSchema: initial.OutputSchema,
+			preparation:  preparation,
+		}); err != nil {
+			return domain.ThreadProjection{}, err
+		}
+	case preparation != nil && preparation.RunSetup:
+		change.addEffect(cmdID, domain.OutboxEffectRequest{Type: domain.EffectWorkspacePrepare})
+	}
+
+	return *change.proj, nil
+}
+
+func (e *Threads) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMetadataUpdateCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
+
+		return e.policy.DecideThreadMetadataUpdate(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadMetadataUpdate(change *threadChange, cmd domain.ThreadMetadataUpdateCommand) error {
+	var title *string
+	if cmd.Title != nil {
+		trimmed := strings.TrimSpace(*cmd.Title)
+		if trimmed == "" {
+			return policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", "thread title must not be empty")
+		}
+		title = &trimmed
+	}
+
+	return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
+		Title:        title,
+		Branch:       cmd.Branch,
+		WorktreePath: cmd.WorktreePath,
+	}, nil, nil)
+}
+
+func (e *Threads) archiveThread(ctx context.Context, cmd domain.ThreadArchiveCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadArchive, func(change *threadChange) error {
+
+		return e.policy.DecideThreadArchive(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.ThreadArchiveCommand) error {
+	if busy := busyReason(change.proj); busy != "" {
+		return policyErr(ErrActiveRunInProgress, change.cmdID, cmd.ThreadID, "", "", "cannot archive the thread while "+busy)
+	}
+	if err := cancelQueuedRuns(change, change.cmdID, everyRun); err != nil {
+		return err
+	}
+	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: change.now}, nil, nil); err != nil {
+		return err
+	}
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach})
+	return nil
+}
+
+func (e *Threads) unarchiveThread(ctx context.Context, cmd domain.ThreadUnarchiveCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadUnarchive, func(change *threadChange) error {
+
+		return e.policy.DecideThreadUnarchive(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadUnarchive(change *threadChange, cmd domain.ThreadUnarchiveCommand) error {
+	return change.emit(domain.EventThreadUnarchived, map[string]any{}, nil, nil)
+}
+
+func (e *Threads) deleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
+
+		return e.policy.DecideThreadDelete(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.ThreadDeleteCommand) error {
+	if cmd.OnlyIfUnused && len(change.proj.Runs) > 0 {
+		return fmt.Errorf("%w: thread has runs", ErrCommandRejected)
+	}
+	if err := cancelQueuedRuns(change, change.cmdID, everyRun); err != nil {
+		return err
+	}
+	for _, run := range slices.Clone(change.proj.Runs) {
+		if !domain.IsRunActive(run.Status) {
+			continue
+		}
+		if err := settleRun(change, run.ID, runOutcome{status: domain.RunStatusInterrupted, reason: "Thread deleted"}); err != nil {
+			return err
+		}
+	}
+	if err := endNativeSubagents(change, func(domain.Subagent) bool { return true }, domain.SubagentStatusCancelled); err != nil {
+		return err
+	}
+	if _, err := settleWork(change, workSettlement{
+		status: domain.RunStatusInterrupted,
+		reason: "Thread deleted",
+		covers: func(*domain.RunID) bool { return true },
+	}); err != nil {
+		return err
+	}
+	if change.proj.Thread.RollbackRequestID != nil {
+		if err := change.emit(domain.EventCheckpointRollbackFailed, CheckpointRollbackFailedPayload{
+			RequestID: *change.proj.Thread.RollbackRequestID,
+			Message:   "Thread deleted",
+		}, nil, nil); err != nil {
+			return err
+		}
+	}
+	if err := change.emit(domain.EventThreadDeleted, ThreadDeletedPayload{DeletedAt: change.now}, nil, nil); err != nil {
+		return err
+	}
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})
+	if change.proj.Thread.WorktreeOwned && strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+			Type:         domain.EffectWorktreeCleanup,
+			WorktreePath: change.proj.Thread.WorktreePath,
+		})
+	}
+	all := domain.RunID("")
+	change.cancelStart = &all
+	return nil
+}
+
+func (e *Threads) SetThreadPendingSettle(ctx context.Context, threadID domain.ThreadID, pending bool) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadPendingSettleSet, func(change *threadChange) error {
+		return change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
+			PendingSettle: pending,
+		}, nil, nil)
+	})
+}
+
+func (e *Threads) SnoozeThread(ctx context.Context, threadID domain.ThreadID, until *time.Time) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadSnoozeSet, func(change *threadChange) error {
+		return change.emit(domain.EventThreadSnoozedUpdated, ThreadSnoozedUpdatedPayload{
+			SnoozedUntil: until,
+		}, nil, nil)
+	})
+}
+
+func (e *Threads) MarkThreadUnread(ctx context.Context, threadID domain.ThreadID) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadMarkUnread, func(change *threadChange) error {
+		return change.emit(domain.EventThreadUnreadMarked, struct{}{}, nil, nil)
+	})
+}
+
+func (e *Threads) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID, worktreePath, from, to string) error {
+	_, err := e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBranchSync, func(change *threadChange) error {
+		thread := change.proj.Thread
+		if thread.DeletedAt != nil || thread.WorktreePath != worktreePath || thread.Branch != from {
+			return nil
+		}
+		return change.emit(domain.EventThreadBranchSynced, ThreadBranchSyncedPayload{Branch: to}, nil, nil)
+	})
+	return err
+}
+
+func (e *Threads) UpdateThreadTags(ctx context.Context, threadID domain.ThreadID, tags []string) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadTagsUpdate, func(change *threadChange) error {
+		return change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: tags}, nil, nil)
+	})
+}
+
+type ThreadWaitOptions struct {
+	ThreadID                  domain.ThreadID
+	RunID                     domain.RunID
+	Timeout                   time.Duration
+	UntilDelegatedWorkSettled bool
+	UntilOutput               bool
+}
+
+type ThreadWaitResult struct {
+	ThreadID  domain.ThreadID
+	RunID     *domain.RunID
+	Status    string
+	TimedOut  bool
+	ResultRun *domain.Run
+	Output    any
+}
+
+func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (ThreadWaitResult, error) {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if timeout > 45*time.Second {
+		timeout = 45 * time.Second
+	}
+	sub := e.sink.Subscribe(opts.ThreadID)
+	defer sub.Close()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	check := func() (ThreadWaitResult, bool, error) {
+		proj, ok, err := e.GetThreadProjection(ctx, opts.ThreadID)
+		if err != nil {
+			return ThreadWaitResult{}, false, err
+		}
+		if !ok || proj.Thread.DeletedAt != nil {
+			return ThreadWaitResult{}, false, ErrThreadNotFound
+		}
+		var target *domain.Run
+		if opts.RunID != "" {
+			target = findRun(&proj, opts.RunID)
+			if target == nil {
+				return ThreadWaitResult{}, false, fmt.Errorf("%w: run %s not found", ErrCommandRejected, opts.RunID)
+			}
+		} else if len(proj.Runs) > 0 {
+			r := proj.Runs[len(proj.Runs)-1]
+			target = &r
+		}
+		if target == nil {
+			return ThreadWaitResult{ThreadID: opts.ThreadID, Status: "idle"}, true, nil
+		}
+		id := target.ID
+		res := ThreadWaitResult{ThreadID: opts.ThreadID, RunID: &id, Status: string(target.Status)}
+		if target.Output != nil {
+			res.Output = target.Output.Value
+		}
+		if !domain.IsRunTerminal(target.Status) {
+			return res, opts.UntilOutput && target.Output != nil && !opts.UntilDelegatedWorkSettled, nil
+		}
+		if opts.UntilDelegatedWorkSettled {
+			if len(proj.RunningSubagents()) > 0 || len(proj.Thread.BackgroundWaits) > 0 {
+				return res, false, nil
+			}
+			if e.policy.ActiveRun(&proj) != nil {
+				return res, false, nil
+			}
+			if latest, ok := proj.LatestStartedRun(); ok {
+				res.ResultRun = &latest
+			}
+		}
+		return res, true, nil
+	}
+
+	for {
+		res, done, err := check()
+		if err != nil {
+			return ThreadWaitResult{}, err
+		}
+		if done {
+			return res, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ThreadWaitResult{}, ctx.Err()
+		case <-timer.C:
+			res.TimedOut = true
+			return res, nil
+		case _, ok := <-sub.Events():
+			if !ok {
+				res.TimedOut = true
+				return res, nil
+			}
+		}
+	}
+}

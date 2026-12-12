@@ -1,0 +1,150 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+func (w *Delegation) handleTaskDelivery(ctx context.Context, eff domain.OutboxEffect) error {
+	if eff.Request.ChildThreadID == nil {
+		return fmt.Errorf("effect worker: %s effect %s names no task thread", eff.Request.Type, eff.ID)
+	}
+	child, ok, err := w.threadsService.GetThreadProjection(ctx, *eff.Request.ChildThreadID)
+	if err != nil || !ok || !taskFinished(child) {
+		return err
+	}
+	parent, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	for _, sub := range parent.RunningTasks() {
+		if sub.ChildThreadID == nil || *sub.ChildThreadID != child.Thread.ID {
+			continue
+		}
+		status, result := taskResult(child)
+		_, err := w.completeDelegatedTask(ctx, domain.DelegatedTaskCompleteCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: domain.CommandID(fmt.Sprintf("cmd_sub_done_%s", child.Thread.ID)),
+				ThreadID:  eff.ThreadID,
+				Type:      domain.CmdDelegatedTaskComplete,
+			},
+			ParentThreadID: eff.ThreadID,
+			SubagentID:     sub.ID,
+			Status:         status,
+			Result:         result,
+		})
+		return err
+	}
+	return nil
+}
+
+func (w *Delegation) handleDelegatedTasksStop(ctx context.Context, eff domain.OutboxEffect) error {
+	parent, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	if parent.Thread.DeletedAt != nil {
+		return w.deleteDelegatedThreads(ctx, eff)
+	}
+	var failures []error
+	for _, sub := range parent.RunningTasks() {
+		if !sub.StopRequested || sub.ChildThreadID == nil {
+			continue
+		}
+		failures = append(failures, w.stopTaskThread(ctx, eff, *sub.ChildThreadID,
+			cmp.Or(eff.Request.Reason, "Stopped because parent thread stopped")))
+	}
+	return errors.Join(failures...)
+}
+
+func (w *Delegation) stopTaskThread(ctx context.Context, eff domain.OutboxEffect, childID domain.ThreadID, reason string) error {
+	_, err := w.runsService.stopThread(ctx, domain.ThreadStopCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.CommandID(fmt.Sprintf("cmd_stop_child_%s_%s", eff.ID, childID)),
+			ThreadID:  childID,
+			Type:      domain.CmdThreadStop,
+		},
+		Reason:             reason,
+		StopDelegatedTasks: true,
+	})
+	return err
+}
+
+func (w *Delegation) deleteDelegatedThreads(ctx context.Context, eff domain.OutboxEffect) error {
+	children, err := w.store.Projections().ListShells(ctx, store.ThreadListFilter{
+		ParentThreadID:   eff.ThreadID,
+		IncludeSubagents: true,
+		IncludeArchived:  true,
+	})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, child := range children {
+		if !child.Lineage.IsDelegatedTask() {
+			continue
+		}
+		_, err := w.threadsService.deleteThread(ctx, domain.ThreadDeleteCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: domain.CommandID(fmt.Sprintf("cmd_delete_child_%s_%s", eff.ID, child.ID)),
+				ThreadID:  child.ID,
+				Type:      domain.CmdThreadDelete,
+			},
+		})
+		if err == nil {
+			err = w.sessions.DetachThread(ctx, child.ID)
+		}
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+func (w *Delegation) handleTaskTightening(ctx context.Context, eff domain.OutboxEffect) error {
+	parent, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	var failures []error
+	for _, sub := range parent.RunningTasks() {
+		if sub.ChildThreadID != nil {
+			failures = append(failures, w.tightenTask(ctx, eff, parent.Thread, *sub.ChildThreadID))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (w *Delegation) tightenTask(
+	ctx context.Context,
+	eff domain.OutboxEffect,
+	parent domain.AppThread,
+	childID domain.ThreadID,
+) error {
+	child, ok, err := w.threadsService.GetThreadProjection(ctx, childID)
+	if err != nil || !ok || child.Thread.DeletedAt != nil {
+		return err
+	}
+	runtimeMode := domain.StricterRuntimeMode(child.Thread.RuntimeMode, parent.RuntimeMode)
+	interactionMode := child.Thread.InteractionMode
+	if parent.InteractionMode == domain.InteractionModePlan {
+		interactionMode = parent.InteractionMode
+	}
+	if runtimeMode == child.Thread.RuntimeMode && interactionMode == child.Thread.InteractionMode {
+		return nil
+	}
+	_, err = w.runtimeService.updateRuntimePolicy(ctx, runtimePolicyUpdate{
+		CommandID:       domain.CommandID(fmt.Sprintf("cmd_tighten_child_%s_%s", eff.ID, childID)),
+		ThreadID:        childID,
+		RuntimeMode:     &runtimeMode,
+		InteractionMode: &interactionMode,
+	})
+	if errors.Is(err, ErrCapabilityUnsupported) {
+		return w.stopTaskThread(ctx, eff, childID,
+			"Stopped because its provider cannot follow the parent's tighter permissions")
+	}
+	return err
+}

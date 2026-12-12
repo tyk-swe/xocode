@@ -332,6 +332,16 @@ xocode version
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 
+## New threads and follow-ups
+
+The CLI and TUI use your explicit choices first, followed by project defaults, configured defaults and the provider’s defaults. When you leave the model unset and have no project or configured model default, an ACP agent chooses the model for its session. A new TUI draft starts fresh. Picking a model or changing permissions in one thread leaves the next draft’s defaults alone. If a provider cannot use the current permission or interaction mode, choose a compatible mode before switching.
+
+Use `--worktree=false` or turn off the worktree in the draft to stay in the project checkout even when the project or configuration enables worktrees by default. An explicit `--fast=false` also overrides the saved speed setting.
+
+Without a title, the thread starts with the first line of the prompt, up to 60 characters. With only attachments it uses the first filename. An empty thread starts as `New Thread`. A provider that supports title generation can replace this initial title after the first completed turn.
+
+While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-ups. With `"steer"`, xocode steers when the provider supports live steering and queues otherwise. Use `/queue` or `/steer` in the TUI, or `thread send --queue` or `thread send --steer` in the CLI, to choose how to deliver one message. Sending from a second process still requires an explicit flag.
+
 ## Configuration & Custom ACP Agents
 
 Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`. A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.:

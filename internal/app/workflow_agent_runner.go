@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -12,23 +13,25 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type OrchestratorAgentRunner struct {
-	engine *orchestrator.Engine
-	cfg    config.Config
+	engine   *orchestrator.Engine
+	registry *provider.Registry
+	cfg      config.Config
 }
 
 var _ workflow.AgentRunner = (*OrchestratorAgentRunner)(nil)
 
-func NewOrchestratorAgentRunner(engine *orchestrator.Engine, cfg config.Config) *OrchestratorAgentRunner {
-	return &OrchestratorAgentRunner{engine: engine, cfg: cfg}
+func NewOrchestratorAgentRunner(engine *orchestrator.Engine, registry *provider.Registry, cfg config.Config) *OrchestratorAgentRunner {
+	return &OrchestratorAgentRunner{engine: engine, registry: registry, cfg: cfg}
 }
 
 func (r *OrchestratorAgentRunner) ensureStepProject(ctx context.Context, req workflow.AgentStepRequest) (domain.ProjectID, *domain.Project, error) {
 	if req.ProjectID != "" {
-		if p, ok, err := r.engine.GetProject(ctx, req.ProjectID); err == nil && ok {
+		if p, ok, err := r.engine.Projects.GetProject(ctx, req.ProjectID); err == nil && ok {
 			return req.ProjectID, &p, nil
 		}
 	}
@@ -42,10 +45,10 @@ func (r *OrchestratorAgentRunner) ensureStepProject(ctx context.Context, req wor
 	if err != nil {
 		canon = req.WorkDir
 	}
-	if existing, ok, err := r.engine.Store().Projects().FindActiveByWorkspaceRoot(ctx, canon); err == nil && ok {
+	if existing, ok, err := r.engine.Projects.FindActiveByWorkspaceRoot(ctx, canon); err == nil && ok {
 		return existing.ID, &existing, nil
 	}
-	p, err := r.engine.AddProject(ctx, orchestrator.AddProjectInput{
+	p, err := r.engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
 		Title:         filepath.Base(canon),
 		WorkspaceRoot: canon,
 	})
@@ -65,12 +68,12 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		return workflow.AgentStepResult{}, err
 	}
 
-	modelSel, err := resolveModelSelection(r.cfg, r.engine.Registry(), project, req.Provider, req.Model)
+	modelSel, err := resolveModelSelection(ctx, r.cfg, r.registry, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
 
-	proj, err := r.engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+	proj, err := r.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		CommandID:       domain.NewCommandID(),
 		ThreadID:        req.ThreadID,
 		ProjectID:       projectID,
@@ -109,14 +112,14 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 	if r == nil || r.engine == nil {
 		return workflow.AgentStepResult{}, false, workflow.ErrNoAgentRunner
 	}
-	proj, ok, err := r.engine.GetThreadProjection(ctx, req.ThreadID)
+	proj, ok, err := r.engine.Threads.GetThreadProjection(ctx, req.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{}, false, err
 	}
 	if err := r.awaitThread(ctx, req.ThreadID); err != nil {
 		return workflow.AgentStepResult{}, false, err
 	}
-	proj, ok, err = r.engine.GetThreadProjection(ctx, req.ThreadID)
+	proj, ok, err = r.engine.Threads.GetThreadProjection(ctx, req.ThreadID)
 	if err != nil || !ok || len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{}, false, err
 	}
@@ -145,12 +148,12 @@ func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID doma
 	}
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_, _ = r.engine.Dispatch(stopCtx, domain.ThreadStopCommand{
+	_, stopErr := r.engine.Dispatch(stopCtx, domain.ThreadStopCommand{
 		BaseCommand:        domain.NewBaseCommand(threadID, domain.CmdThreadStop),
 		Reason:             waitErr.Error(),
 		StopDelegatedTasks: true,
 	})
-	return waitErr
+	return errors.Join(waitErr, stopErr)
 }
 
 func (r *OrchestratorAgentRunner) finishStep(
@@ -163,7 +166,7 @@ func (r *OrchestratorAgentRunner) finishStep(
 	if err := r.awaitThread(ctx, threadID); err != nil {
 		return created, err
 	}
-	proj, ok, err := r.engine.GetThreadProjection(context.WithoutCancel(ctx), threadID)
+	proj, ok, err := r.engine.Threads.GetThreadProjection(context.WithoutCancel(ctx), threadID)
 	if err != nil || !ok {
 		return created, fmt.Errorf("workflow agent step %q: read result: %w", stepID, cmp.Or(err, orchestrator.ErrThreadNotFound))
 	}

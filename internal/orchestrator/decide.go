@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,12 +25,14 @@ func newDeterministicEvent(
 	payload any,
 	now time.Time,
 ) (domain.DomainEvent, error) {
-	ev, err := domain.NewDomainEvent(evType, threadID, payload, now)
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return domain.DomainEvent{}, err
 	}
-	ev.ID = domain.EventID(deterministicPrefixedID("evt", cmdID, threadID, slot))
-	return ev, nil
+	return domain.DomainEvent{
+		ID:   domain.EventID(deterministicPrefixedID("evt", cmdID, threadID, slot)),
+		Type: evType, ThreadID: threadID, Payload: raw, OccurredAt: now.UTC(),
+	}, nil
 }
 
 type CommandDecision struct {
@@ -38,24 +41,29 @@ type CommandDecision struct {
 	Effects    []domain.PendingOutboxEffect
 }
 
-type decisionBuilder struct {
-	cmdID   domain.CommandID
-	now     time.Time
-	proj    *domain.ThreadProjection
-	events  []domain.DomainEvent
-	effects []domain.PendingOutboxEffect
+type threadChange struct {
+	cmdID       domain.CommandID
+	driver      domain.ProviderDriverKind
+	cancelStart *domain.RunID
+	secret      *domain.RuntimeRequestRespondCommand
+	now         time.Time
+	proj        *domain.ThreadProjection
+	events      []domain.DomainEvent
+	effects     []domain.PendingOutboxEffect
 }
 
-func newDecisionBuilder(proj domain.ThreadProjection, cmdID domain.CommandID, now time.Time) *decisionBuilder {
+func newThreadChange(proj domain.ThreadProjection, cmdID domain.CommandID, now time.Time) *threadChange {
 	cloned := CloneProjection(proj)
-	return &decisionBuilder{cmdID: cmdID, now: now, proj: &cloned}
+	return &threadChange{cmdID: cmdID, now: now, proj: &cloned}
 }
 
-func (b *decisionBuilder) emit(slot string, evType domain.EventType, payload any, runID *domain.RunID, nodeID *domain.NodeID) error {
+func (b *threadChange) emitAt(slot string, evType domain.EventType, payload any, runID *domain.RunID, nodeID *domain.NodeID) error {
 	ev, err := newDeterministicEvent(b.cmdID, slot, evType, b.proj.Thread.ID, payload, b.now)
 	if err != nil {
 		return err
 	}
+	ev.Driver = b.driver
+	ev.ProviderInstanceID = b.proj.Thread.ProviderInstanceID
 	ev.RunID = runID
 	ev.NodeID = nodeID
 	if err := ApplyEvent(b.proj, ev); err != nil {
@@ -65,16 +73,25 @@ func (b *decisionBuilder) emit(slot string, evType domain.EventType, payload any
 	return nil
 }
 
-func (b *decisionBuilder) addEffect(slot string, req domain.OutboxEffectRequest) {
+func (c *threadChange) id(prefix string) string {
+	return deterministicPrefixedID(prefix, c.cmdID, c.proj.Thread.ID, fmt.Sprint(len(c.events)))
+}
+
+func (c *threadChange) emit(typ domain.EventType, payload any, run *domain.RunID, node *domain.NodeID) error {
+	return c.emitAt(fmt.Sprint(len(c.events)), typ, payload, run, node)
+}
+
+func (b *threadChange) addEffect(cmdID domain.CommandID, req domain.OutboxEffectRequest) {
+	slot := fmt.Sprintf("%s.%d", req.Type, len(b.effects))
 	b.effects = append(b.effects, domain.PendingOutboxEffect{
 		ID:        domain.EffectID(deterministicPrefixedID("eff", b.cmdID, b.proj.Thread.ID, slot)),
-		CommandID: b.cmdID,
+		CommandID: cmdID,
 		ThreadID:  b.proj.Thread.ID,
 		Request:   req,
 	})
 }
 
-func (b *decisionBuilder) result() CommandDecision {
+func (b *threadChange) result() CommandDecision {
 	return CommandDecision{
 		Events:     b.events,
 		Projection: *b.proj,
@@ -101,7 +118,7 @@ func (CommandPolicy) DecideQueuedRunCancel(
 	if err := queueableThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
@@ -113,13 +130,13 @@ func (CommandPolicy) DecideQueuedRunCancel(
 	target.CompletedAt = &now
 
 	runID := target.ID
-	if err := b.emit("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
+	if err := b.emitAt("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	if item := findRunUserTurnItem(b.proj, runID); item != nil {
 		item.Status = domain.TurnItemStatusCancelled
 		item.UpdatedAt = now
-		if err := b.emit("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
+		if err := b.emitAt("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
 			return CommandDecision{}, err
 		}
 	}
@@ -141,7 +158,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", err.Error())
 	}
 
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
@@ -155,7 +172,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
 		target.ModelSelection = *cmd.ModelSelection
 		target.ProviderInstanceID = cmd.ModelSelection.InstanceID
-		if err := b.emit("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
+		if err := b.emitAt("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
 			return CommandDecision{}, err
 		}
 	}
@@ -165,7 +182,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		msg.Attachments = cmd.Attachments
 	}
 	msg.UpdatedAt = now
-	if err := b.emit("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &runID, nil); err != nil {
+	if err := b.emitAt("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &runID, nil); err != nil {
 		return CommandDecision{}, err
 	}
 
@@ -175,7 +192,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 			item.Attachments = cmd.Attachments
 		}
 		item.UpdatedAt = now
-		if err := b.emit("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
+		if err := b.emitAt("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
 			return CommandDecision{}, err
 		}
 	}
@@ -192,7 +209,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		return CommandDecision{}, err
 	}
 
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	queued, err := queuedTarget(b.proj, cmd.CommandID, cmd.QueuedRunID)
 	if err != nil {
 		return CommandDecision{}, err
@@ -245,13 +262,13 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	queued.QueuePosition = nil
 	queued.QueueHeld = false
 	queued.CompletedAt = &now
-	if err := b.emit("run.retired", domain.EventRunUpdated, queued, &queuedID, nil); err != nil {
+	if err := b.emitAt("run.retired", domain.EventRunUpdated, queued, &queuedID, nil); err != nil {
 		return CommandDecision{}, err
 	}
 
 	msg.RunID = &targetID
 	msg.UpdatedAt = now
-	if err := b.emit("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &targetID, nil); err != nil {
+	if err := b.emitAt("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &targetID, nil); err != nil {
 		return CommandDecision{}, err
 	}
 
@@ -279,7 +296,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 			UpdatedAt:      now,
 		}
 	}
-	if err := b.emit("item.steer", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: steerItem}, &targetID, nil); err != nil {
+	if err := b.emitAt("item.steer", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: steerItem}, &targetID, nil); err != nil {
 		return CommandDecision{}, err
 	}
 
@@ -297,7 +314,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		b.effects = append(b.effects, effect)
 		return b.result(), nil
 	}
-	b.addEffect("steer", domain.OutboxEffectRequest{
+	b.addEffect(b.cmdID, domain.OutboxEffectRequest{
 		Type:           domain.EffectProviderTurnSteer,
 		RunID:          &targetID,
 		SourceRunID:    &queuedID,
@@ -320,7 +337,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run before the thread's worktree exists, retry its workspace preparation first")
 	}
 
-	b := &decisionBuilder{cmdID: cmdID, now: now, proj: &next}
+	b := &threadChange{cmdID: cmdID, now: now, proj: &next}
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, next.Thread.ID, "attempt"))
 	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
@@ -339,10 +356,10 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		ptID = *next.Thread.ActiveProviderThreadID
 	}
 	runID := started.ID
-	if err := b.emit("run.started", domain.EventRunUpdated, started, &runID, &rootNodeID); err != nil {
+	if err := b.emitAt("run.started", domain.EventRunUpdated, started, &runID, &rootNodeID); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := b.emit("attempt.created", domain.EventRunAttemptCreated, domain.RunAttempt{
+	if err := b.emitAt("attempt.created", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
 		RunID:              runID,
 		AttemptOrdinal:     1,
@@ -359,7 +376,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	}, &runID, &rootNodeID); err != nil {
 		return CommandDecision{}, err
 	}
-	if err := b.emit("node.created", domain.EventNodeUpdated, domain.ExecutionNode{
+	if err := b.emitAt("node.created", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           rootNodeID,
 		ThreadID:     next.Thread.ID,
 		RunID:        &runID,
@@ -374,13 +391,13 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	if item := findRunUserTurnItem(b.proj, runID); item != nil {
 		item.Status = domain.TurnItemStatusCompleted
 		item.UpdatedAt = now
-		if err := b.emit("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, &rootNodeID); err != nil {
+		if err := b.emitAt("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, &rootNodeID); err != nil {
 			return CommandDecision{}, err
 		}
 	}
 
 	mid := started.UserMessageID
-	b.addEffect("start", domain.OutboxEffectRequest{
+	b.addEffect(b.cmdID, domain.OutboxEffectRequest{
 		Type:      domain.EffectProviderTurnStart,
 		RunID:     &runID,
 		MessageID: &mid,
@@ -396,7 +413,7 @@ func (CommandPolicy) DecideThreadPinSet(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	payload := ThreadPinnedUpdatedPayload{Pinned: cmd.Pinned, PinnedAt: optionalEventTime(cmd.Pinned, nil, now)}
 	return b.threadEvent("thread.pinned", domain.EventThreadPinnedUpdated, payload)
 }
@@ -412,7 +429,7 @@ func (CommandPolicy) DecideThreadOrderSet(
 	if proj.Thread.SettledAt != nil {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "settled threads cannot be reordered")
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	return b.threadEvent("thread.order", domain.EventThreadOrderUpdated, ThreadOrderUpdatedPayload{Order: cmd.Order})
 }
 
@@ -427,14 +444,14 @@ func (CommandPolicy) DecideThreadSettleSet(
 	if busy := busyReason(&proj); cmd.Settled && busy != "" {
 		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+busy)
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	wasSettled := proj.Thread.SettledAt != nil
 	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, nil, now)}
-	if err := b.emit("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
+	if err := b.emitAt("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	if cmd.Settled && !wasSettled {
-		b.addEffect("settle.scripts", domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+		b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	}
 	return b.result(), nil
 }
@@ -447,13 +464,21 @@ func (CommandPolicy) DecideThreadReadMark(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	return b.threadEvent("thread.read", domain.EventThreadReadMarked, ThreadReadMarkedPayload{ReadAt: now})
 }
 
-func (b *decisionBuilder) threadEvent(slot string, typ domain.EventType, payload any) (CommandDecision, error) {
-	if err := b.emit(slot, typ, payload, nil, nil); err != nil {
+func (b *threadChange) threadEvent(slot string, typ domain.EventType, payload any) (CommandDecision, error) {
+	if err := b.emitAt(slot, typ, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	return b.result(), nil
+}
+
+func (c *threadChange) emitItem(item domain.TurnItem) error {
+	return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, item.RunID, item.NodeID)
+}
+
+func (c *threadChange) emitMessage(msg domain.ConversationMessage, appendDelta bool) error {
+	return c.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: appendDelta}, msg.RunID, msg.NodeID)
 }

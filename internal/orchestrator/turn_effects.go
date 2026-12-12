@@ -1,0 +1,446 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
+	"github.com/tyk-swe/xocode/internal/provider"
+)
+
+func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEffect) error {
+	var startRunID domain.RunID
+	if eff.Request.RunID != nil {
+		startRunID = *eff.Request.RunID
+	}
+	startCtx, cancelStart := context.WithCancel(ctx)
+	defer w.worker.registerStartCancel(eff.ThreadID, startRunID, cancelStart)()
+
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		return err
+	}
+	if eff.Request.RunID == nil {
+		return fmt.Errorf("provider-turn.start missing runId")
+	}
+	run := findRun(&proj, *eff.Request.RunID)
+	if run == nil || domain.IsRunTerminal(run.Status) {
+		return nil
+	}
+	if interruptRequested(&proj, run.ID) {
+		return w.settleCancelledStart(ctx, eff, run.ID)
+	}
+	if run.IsContinuation() {
+		return w.continueRun(ctx, proj, *run)
+	}
+
+	restarted := eff.Request.Type == domain.EffectProviderTurnRestart
+	promptID := run.UserMessageID
+	if restarted {
+		promptID = *eff.Request.MessageID
+	}
+	userMsg := findMessage(&proj, promptID)
+	if userMsg == nil {
+		return fmt.Errorf("%s missing user message %s", eff.Request.Type, promptID)
+	}
+	fresh := run.FreshContext && !restarted
+
+	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	if err != nil {
+		return err
+	}
+	if baseline, err := w.checkpointsService.ensureBaselineCheckpoint(startCtx, proj, cwd, ensureDefaultScope(&proj, cwd, w.now())); err == nil {
+		proj = baseline
+	}
+	if startCtx.Err() != nil && ctx.Err() == nil {
+		return w.settleCancelledStart(ctx, eff, run.ID)
+	}
+
+	modelSel := run.ModelSelection
+	if modelSel.InstanceID == "" {
+		modelSel = proj.Thread.ModelSelection
+	}
+	adapter, err := w.registry.MustGet(modelSel.InstanceID)
+	if err != nil {
+		return err
+	}
+	if !restarted {
+		if err := withinPermissionCeiling(proj.Thread, run.PermissionCeiling); err != nil {
+			return err
+		}
+	}
+	runtimePolicy := provider.RuntimePolicy{
+		RuntimeMode:     proj.Thread.RuntimeMode,
+		InteractionMode: proj.Thread.InteractionMode,
+		Cwd:             cwd,
+	}
+
+	providerCtx, cancelProvider := context.WithTimeout(startCtx, w.setupTimeout)
+	defer cancelProvider()
+
+	handle, pt, deliveries, err := w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy)
+	if err != nil {
+		if startCtx.Err() != nil && ctx.Err() == nil {
+			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			return settleErr
+		}
+		return err
+	}
+
+	prepared, found, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !found {
+		return err
+	}
+	preparedRun := findRun(&prepared, run.ID)
+	if prepared.Thread.DeletedAt != nil ||
+		preparedRun == nil ||
+		domain.IsRunTerminal(preparedRun.Status) ||
+		interruptRequested(&prepared, run.ID) ||
+		(startCtx.Err() != nil && ctx.Err() == nil) {
+		settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		return settleErr
+	}
+	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, userMsg.Text)
+
+	attemptID := domain.NewRunAttemptID()
+	if run.ActiveAttemptID != nil {
+		attemptID = *run.ActiveAttemptID
+	}
+	rootNodeID := domain.NewNodeID()
+	if run.RootNodeID != nil {
+		rootNodeID = *run.RootNodeID
+	}
+	if err := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); err != nil {
+		return err
+	}
+
+	if err := handle.StartTurn(providerCtx, provider.StartTurnInput{
+		AppThread:           proj.Thread,
+		ThreadID:            proj.Thread.ID,
+		RunID:               run.ID,
+		RunOrdinal:          run.Ordinal,
+		ProviderTurnOrdinal: countProviderTurnsForThread(&proj, pt.ID) + 1,
+		AttemptID:           attemptID,
+		RootNodeID:          rootNodeID,
+		ProviderThread:      pt,
+		Message: provider.TurnMessage{
+			MessageID:      userMsg.ID,
+			Text:           userMsg.Text,
+			Attachments:    userMsg.Attachments,
+			CreatedBy:      userMsg.CreatedBy,
+			CreationSource: userMsg.CreationSource,
+			SenderThreadID: userMsg.SenderThreadID,
+		},
+		ModelSelection: modelSel,
+		RuntimePolicy:  runtimePolicy,
+		AppContext:     appContext,
+	}); err != nil {
+		if startCtx.Err() != nil && ctx.Err() == nil {
+			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			return settleErr
+		}
+		return err
+	}
+	if len(deliveries) == 0 && !restarted {
+		return nil
+	}
+	persistCtx := context.WithoutCancel(ctx)
+	if err := w.updateThread(persistCtx, proj.Thread.ID, func(change *threadChange) error {
+		if restarted {
+			if err := markSteerDelivered(change, promptID); err != nil {
+				return err
+			}
+		}
+		for _, delivery := range deliveries {
+			if err := delivery.record(change, run.ID, pt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		w.recordPersistenceFailure(err)
+	}
+	return nil
+}
+
+func (w *Runs) prepareTurnSession(
+	ctx context.Context,
+	providerCtx context.Context,
+	proj *domain.ThreadProjection,
+	run domain.Run,
+	promptID domain.MessageID,
+	restarted bool,
+	fresh bool,
+	adapter provider.ProviderAdapter,
+	modelSel domain.ModelSelection,
+	runtimePolicy provider.RuntimePolicy,
+) (provider.SessionHandle, domain.ProviderThread, []contextDelivery, error) {
+	var (
+		pt           domain.ProviderThread
+		ptResolved   bool
+		deliveries   []contextDelivery
+		handle       provider.SessionHandle
+		isNewSession bool
+		err          error
+	)
+
+	existing := activeProviderThread(proj, modelSel.InstanceID)
+	if fresh {
+		existing = nil
+	}
+	if fresh || conversationRetired(proj, modelSel.InstanceID) {
+		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+	}
+
+	if pending := pendingContext(proj); pending != nil && resolvedNatively(*pending) && !fresh {
+		fork, err := w.transfersService.forkPendingContext(providerCtx, *pending, forkTarget{
+			thread:  proj.Thread,
+			adapter: adapter,
+			model:   modelSel,
+			policy:  runtimePolicy,
+		})
+		if err != nil {
+			return nil, pt, nil, err
+		}
+		handle, isNewSession = fork.handle, fork.newSession
+		if fork.providerThread != nil {
+			pt, ptResolved = *fork.providerThread, true
+			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferConsumed}}
+		} else if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+			return fallBackToPortable(change, pending.ID, fork.fallback)
+		}); err != nil {
+			return nil, pt, nil, err
+		}
+	}
+
+	if handle == nil {
+		var existingNative string
+		if existing != nil && existing.NativeThreadRef != nil {
+			existingNative = existing.NativeThreadRef.NativeID
+		}
+		handle, isNewSession, err = w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+			ThreadID:            proj.Thread.ID,
+			ModelSelection:      modelSel,
+			RuntimePolicy:       runtimePolicy,
+			InitialNativeThread: existingNative,
+		})
+		if err != nil {
+			return nil, pt, nil, err
+		}
+	}
+	if isNewSession {
+		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
+			return nil, pt, nil, err
+		}
+	}
+
+	if !ptResolved {
+		tools := w.sessions.ToolsFor(handle, proj.Thread)
+		ensure := provider.EnsureThreadInput{
+			Tools:          tools,
+			ThreadID:       proj.Thread.ID,
+			Title:          proj.Thread.Title,
+			ModelSelection: modelSel,
+			RuntimePolicy:  runtimePolicy,
+		}
+		if existing == nil {
+			pt, err = handle.EnsureThread(providerCtx, ensure)
+		} else {
+			pt, err = handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
+				ProviderThread: *existing,
+				ThreadID:       proj.Thread.ID,
+				ModelSelection: &modelSel,
+				RuntimePolicy:  &runtimePolicy,
+				Tools:          tools,
+			})
+			if errors.Is(err, provider.ErrNativeThreadUnavailable) {
+				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+					history := historyWithout(*change.proj, run.ID)
+					if restarted {
+						history = historyWithoutMessage(*change.proj, promptID)
+					}
+					return w.transfersService.rebuildConversation(change, modelSel.InstanceID, history)
+				}); err != nil {
+					return nil, pt, nil, err
+				}
+				pt, err = handle.EnsureThread(providerCtx, ensure)
+			}
+		}
+		if err != nil {
+			return nil, pt, nil, err
+		}
+	}
+	return handle, pt, deliveries, nil
+}
+
+func collectTurnContext(
+	prepared *domain.ThreadProjection,
+	fresh bool,
+	deliveries []contextDelivery,
+	promptText string,
+) ([]provider.AppContextNote, []contextDelivery) {
+	var appContext []provider.AppContextNote
+	if pending := pendingContext(prepared); pending != nil && len(deliveries) == 0 {
+		history := transferHandoff(prepared, *pending)
+		switch {
+		case fresh:
+			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}}
+		case history != nil && acceptsContext(promptText):
+			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
+			deliveries = []contextDelivery{{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}}
+		}
+	}
+	if acceptsContext(promptText) {
+		for _, merged := range pendingMergeBacks(prepared) {
+			history := transferHandoff(prepared, merged)
+			if history == nil {
+				continue
+			}
+			appContext = append(appContext, handoff.FormatAppContextNote(history))
+			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed})
+		}
+	}
+	return appContext, deliveries
+}
+
+func resolveEffectProviderThread(proj *domain.ThreadProjection, run *domain.Run) *domain.ProviderThread {
+	if run != nil && run.ProviderThreadID != nil {
+		if pt := findProviderThread(proj, *run.ProviderThreadID); pt != nil {
+			return pt
+		}
+	}
+	if proj.Thread.ActiveProviderThreadID != nil {
+		return findProviderThread(proj, *proj.Thread.ActiveProviderThreadID)
+	}
+	return nil
+}
+
+func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		return err
+	}
+	handle, live := w.sessions.GetByThread(eff.ThreadID)
+	if !live {
+		return provider.ErrSessionStopped
+	}
+	if eff.Request.MessageID == nil {
+		return fmt.Errorf("provider-turn.steer missing messageId")
+	}
+	msg := findMessage(&proj, *eff.Request.MessageID)
+	if msg == nil {
+		return fmt.Errorf("provider-turn.steer missing message %s", *eff.Request.MessageID)
+	}
+	run := w.resolveTargetRun(&proj, eff.Request.RunID)
+	if run == nil || !domain.IsRunActive(run.Status) {
+		return provider.ErrSteerDeclined
+	}
+	pt := resolveEffectProviderThread(&proj, run)
+	turnID := findActiveProviderTurnID(&proj, run)
+	if pt == nil || turnID == "" {
+		return provider.ErrSteerDeclined
+	}
+
+	steerCtx, cancelSteer := context.WithTimeout(ctx, w.setupTimeout)
+	defer cancelSteer()
+	return handle.SteerTurn(steerCtx, provider.SteerTurnInput{
+		ThreadID:       eff.ThreadID,
+		RunID:          run.ID,
+		ProviderThread: *pt,
+		ProviderTurnID: turnID,
+		Message: provider.TurnMessage{
+			MessageID:      msg.ID,
+			Text:           msg.Text,
+			Attachments:    msg.Attachments,
+			CreatedBy:      msg.CreatedBy,
+			CreationSource: msg.CreationSource,
+		},
+		ModelSelection: eff.Request.ModelSelection,
+	})
+}
+
+func (w *Runs) handleProviderTurnInterrupt(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok {
+		return err
+	}
+	run := w.resolveTargetRun(&proj, eff.Request.RunID)
+	if run == nil {
+		return nil
+	}
+	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+		return w.runtimeService.handleProviderSubagentsStop(ctx, eff)
+	}
+	if _, requested := proj.StopRequest(run.ID); !requested {
+		return nil
+	}
+	handle, live := w.sessions.GetByThread(eff.ThreadID)
+	if !live {
+		return provider.ErrSessionStopped
+	}
+
+	var pt domain.ProviderThread
+	if found := resolveEffectProviderThread(&proj, run); found != nil {
+		pt = *found
+	}
+	turnID := findActiveProviderTurnID(&proj, run)
+	if turnID == "" && eff.Request.ProviderTurnID != nil {
+		turnID = *eff.Request.ProviderTurnID
+	}
+
+	stopCtx, cancelStop := context.WithTimeout(ctx, w.interruptTimeout)
+	defer cancelStop()
+	stopErr := w.awaitStop(stopCtx, eff.ThreadID, run.ID, handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
+		ProviderThread: pt,
+		ProviderTurnID: turnID,
+	}))
+	if ctx.Err() == nil && (errors.Is(stopErr, provider.ErrInterruptTimeout) || errors.Is(stopErr, context.DeadlineExceeded)) {
+		return w.markStopUnresponsive(ctx, eff, run.ID)
+	}
+	return stopErr
+}
+
+func (w *Runs) awaitStop(stopCtx context.Context, threadID domain.ThreadID, runID domain.RunID, interruptErr error) error {
+	if interruptErr != nil && !isNonRetryableInterruptError(interruptErr) {
+		return interruptErr
+	}
+	_, err := w.threadsService.WaitForCondition(stopCtx, threadID, func(latest domain.ThreadProjection) bool {
+		return !stopPending(findRun(&latest, runID))
+	})
+	return err
+}
+
+func isNonRetryableInterruptError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "not active") ||
+		strings.Contains(lower, "already interrupted") ||
+		strings.Contains(lower, "already stopped")
+}
+
+func (w *Runs) settleCancelledStart(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
+	persistCtx := context.WithoutCancel(ctx)
+	cmdID := domain.CommandID(fmt.Sprintf("cmd_start_cancel_%s", eff.ID))
+	_, err := w.amendThread(persistCtx, eff.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) error {
+		if change.proj.Thread.DeletedAt != nil {
+			return nil
+		}
+		run := findRun(change.proj, runID)
+		if run == nil || domain.IsRunTerminal(run.Status) || !interruptRequested(change.proj, runID) {
+			return nil
+		}
+		return w.policy.concludeRun(change, runID, runOutcome{
+			status: domain.RunStatusInterrupted,
+			reason: "Interrupted before provider turn started",
+		})
+	})
+	return err
+}

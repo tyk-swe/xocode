@@ -41,7 +41,7 @@ type listIssuesInput struct {
 
 func (b *toolkitBuilder) issueProject(ctx context.Context, tid domain.ThreadID, projectID string) (domain.Project, string, error) {
 	if pid := strings.TrimSpace(projectID); pid != "" {
-		proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, domain.ProjectID(pid), false)
+		proj, ok, err := b.backend.Store.Projects().Get(ctx, domain.ProjectID(pid), false)
 		if err != nil {
 			return domain.Project{}, "", mapOrchestratorError(err)
 		}
@@ -54,7 +54,7 @@ func (b *toolkitBuilder) issueProject(ctx context.Context, tid domain.ThreadID, 
 	if err != nil {
 		return domain.Project{}, "", err
 	}
-	proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, view.Thread.ProjectID, false)
+	proj, ok, err := b.backend.Store.Projects().Get(ctx, view.Thread.ProjectID, false)
 	if err != nil {
 		return domain.Project{}, "", mapOrchestratorError(err)
 	}
@@ -206,7 +206,7 @@ func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, i
 
 func (b *toolkitBuilder) storedIssue(ctx context.Context, tid domain.ThreadID, input issueTargetInput) (domain.ThreadLinkedIssue, error) {
 	issue := issueFromURL(input)
-	issues, _ := b.backend.Engine.Store().ThreadLinks().ListIssues(ctx, tid)
+	issues, _ := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
 	matches := slices.DeleteFunc(issues, func(linked domain.ThreadLinkedIssue) bool {
 		return !strings.EqualFold(strings.TrimPrefix(linked.Key, "#"), strings.TrimPrefix(issue.Key, "#")) ||
 			cmp.Or(issue.Scope, linked.Scope) != linked.Scope || cmp.Or(issue.Host, linked.Host) != linked.Host
@@ -230,7 +230,7 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return nil, err
 	}
-	if err := b.backend.Engine.Store().ThreadLinks().UpsertIssue(ctx, tid, domain.ThreadLinkedIssue{
+	if err := b.backend.Store.ThreadLinks().UpsertIssue(ctx, tid, domain.ThreadLinkedIssue{
 		Host: issue.Host, Scope: issue.Scope, Key: issue.Key, URL: issue.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
 	}); err != nil {
 		return nil, mapOrchestratorError(err)
@@ -248,7 +248,7 @@ func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTarge
 		return nil, err
 	}
 	host, scope, key := issue.Host, issue.Scope, issue.Key
-	deleted, err := b.backend.Engine.Store().ThreadLinks().DeleteIssue(ctx, tid, host, scope, key)
+	deleted, err := b.backend.Store.ThreadLinks().DeleteIssue(ctx, tid, host, scope, key)
 	return map[string]any{"host": host, "scope": scope, "key": key, "wasLinked": deleted}, err
 }
 
@@ -257,6 +257,6 @@ func (b *toolkitBuilder) handleListThreadIssues(ctx context.Context, input issue
 	if err != nil {
 		return nil, err
 	}
-	issues, err := b.backend.Engine.Store().ThreadLinks().ListIssues(ctx, tid)
+	issues, err := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
 	return map[string]any{"issues": issues}, err
 }

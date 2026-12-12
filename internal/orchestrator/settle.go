@@ -4,51 +4,9 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
-
-type threadChange struct {
-	proj    *domain.ThreadProjection
-	now     time.Time
-	driver  domain.ProviderDriverKind
-	events  []domain.DomainEvent
-	effects []domain.PendingOutboxEffect
-}
-
-func (c *threadChange) emit(evType domain.EventType, payload any, runID *domain.RunID, nodeID *domain.NodeID) error {
-	ev, err := domain.NewDomainEvent(evType, c.proj.Thread.ID, payload, c.now)
-	if err != nil {
-		return err
-	}
-	ev.RunID = runID
-	ev.NodeID = nodeID
-	ev.Driver = c.driver
-	ev.ProviderInstanceID = c.proj.Thread.ProviderInstanceID
-	if err := ApplyEvent(c.proj, ev); err != nil {
-		return err
-	}
-	c.events = append(c.events, ev)
-	return nil
-}
-
-func (c *threadChange) emitItem(item domain.TurnItem) error {
-	return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, item.RunID, item.NodeID)
-}
-
-func (c *threadChange) emitMessage(msg domain.ConversationMessage, appendDelta bool) error {
-	return c.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: appendDelta}, msg.RunID, msg.NodeID)
-}
-
-func (c *threadChange) addEffect(cmdID domain.CommandID, req domain.OutboxEffectRequest) {
-	c.effects = append(c.effects, domain.PendingOutboxEffect{
-		ID:        domain.NewEffectID(),
-		CommandID: cmdID,
-		ThreadID:  c.proj.Thread.ID,
-		Request:   req,
-	})
-}
 
 type workSettlement struct {
 	status domain.RunStatus
@@ -238,7 +196,7 @@ func settleRun(change *threadChange, runID domain.RunID, outcome runOutcome) err
 	}
 	if outcome.status == domain.RunStatusInterrupted {
 		if err := change.emitItem(domain.TurnItem{
-			ID:          domain.NewTurnItemID(),
+			ID:          domain.TurnItemID(change.id("itm")),
 			Type:        domain.TurnItemRunInterruptResult,
 			ThreadID:    change.proj.Thread.ID,
 			RunID:       &settled.ID,
@@ -262,7 +220,7 @@ func settleRun(change *threadChange, runID domain.RunID, outcome runOutcome) err
 
 func errorItem(change *threadChange, run domain.Run, failure domain.ProviderFailure) domain.TurnItem {
 	return domain.TurnItem{
-		ID:          domain.NewTurnItemID(),
+		ID:          domain.TurnItemID(change.id("itm")),
 		Type:        domain.TurnItemError,
 		ThreadID:    change.proj.Thread.ID,
 		RunID:       &run.ID,
@@ -274,7 +232,7 @@ func errorItem(change *threadChange, run domain.Run, failure domain.ProviderFail
 	}
 }
 
-func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome runOutcome) error {
+func (p CommandPolicy) concludeRun(change *threadChange, runID domain.RunID, outcome runOutcome) error {
 	run := findRun(change.proj, runID)
 	if run == nil || domain.IsRunTerminal(run.Status) {
 		return nil
@@ -291,7 +249,7 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 			return err
 		}
 	}
-	if err := e.promoteQueue(change); err != nil {
+	if err := p.promoteQueue(change); err != nil {
 		return err
 	}
 	if !change.proj.Thread.PendingSettle {
@@ -326,7 +284,7 @@ func (e *Engine) concludeRun(change *threadChange, runID domain.RunID, outcome r
 		return err
 	}
 	if !wasSettled && !slices.ContainsFunc(change.proj.Subagents, domain.Subagent.IsRunning) {
-		change.addEffect(domain.NewCommandID(), domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
 	}
 	return nil
 }

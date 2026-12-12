@@ -17,10 +17,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/secrets"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type Backend struct {
+	Store        *store.Store
+	Registry     *provider.Registry
 	Engine       *orchestrator.Engine
 	Providers    func(context.Context) []provider.ProbeResult
 	Workflows    *workflow.Runner
@@ -253,7 +256,7 @@ func (b *toolkitBuilder) projection(ctx context.Context, threadID domain.ThreadI
 	if b.backend.Engine == nil {
 		return domain.ThreadProjection{}, fail(ErrCodeOrchestrationError, "orchestrator engine is unavailable")
 	}
-	proj, found, err := b.backend.Engine.GetThreadProjection(ctx, threadID)
+	proj, found, err := b.backend.Engine.Threads.GetThreadProjection(ctx, threadID)
 	if err != nil {
 		return domain.ThreadProjection{}, mapOrchestratorError(err)
 	}
@@ -302,7 +305,7 @@ func (b *toolkitBuilder) threadCwd(ctx context.Context, threadID domain.ThreadID
 	if proj.Thread.WorktreePath != "" {
 		return proj.Thread.WorktreePath, nil
 	}
-	project, ok, err := b.backend.Engine.Store().Projects().Get(ctx, proj.Thread.ProjectID, false)
+	project, ok, err := b.backend.Store.Projects().Get(ctx, proj.Thread.ProjectID, false)
 	if err != nil {
 		return "", mapOrchestratorError(err)
 	}

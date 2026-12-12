@@ -295,7 +295,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 
 	var projPtr *domain.Project
 	if backend.Engine != nil && req.ProjectID != "" {
-		if p, ok, err := backend.Engine.Store().Projects().Get(context.Background(), req.ProjectID, false); err == nil && ok {
+		if p, ok, err := backend.Store.Projects().Get(context.Background(), req.ProjectID, false); err == nil && ok {
 			projPtr = &p
 		}
 	}

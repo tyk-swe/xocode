@@ -20,17 +20,18 @@ const (
 )
 
 type Watcher struct {
-	store  *store.Store
-	engine *orchestrator.Engine
-	client Client
+	store   *store.Store
+	threads *orchestrator.Threads
+	runs    *orchestrator.Runs
+	client  Client
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func NewWatcher(st *store.Store, engine *orchestrator.Engine, client Client) *Watcher {
-	return &Watcher{store: st, engine: engine, client: client}
+func NewWatcher(st *store.Store, threads *orchestrator.Threads, runs *orchestrator.Runs, client Client) *Watcher {
+	return &Watcher{store: st, threads: threads, runs: runs, client: client}
 }
 
 func (w *Watcher) Start(ctx context.Context) {
@@ -107,7 +108,7 @@ func (w *Watcher) syncBranches(ctx context.Context, shells []domain.ThreadShell)
 	synced := make([]domain.ThreadShell, 0, len(shells))
 	for _, s := range shells {
 		branch := branches[s.WorktreePath]
-		if branch != "" && branch != s.Branch && w.engine.SyncThreadBranch(ctx, s.ID, s.WorktreePath, s.Branch, branch) == nil {
+		if branch != "" && branch != s.Branch && w.threads.SyncThreadBranch(ctx, s.ID, s.WorktreePath, s.Branch, branch) == nil {
 			s.Branch = branch
 		}
 		synced = append(synced, s)
@@ -225,7 +226,7 @@ func (w *Watcher) apply(ctx context.Context, l store.ThreadPullRequestLink, cur 
 		cur.URL, cur.State, cur.ChecksPassed, cur.ChecksPending, len(cur.ChecksFailed),
 		cur.Mergeability, cur.CommentCount, cur.ReviewCount, cur.ReviewDecision,
 	)
-	_, _ = w.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	_, _ = w.runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:    domain.NewBaseCommand(l.ThreadID, domain.CmdMessageDispatch),
 		MessageID:      domain.NewMessageID(),
 		Text:           notice,

@@ -3,15 +3,15 @@ package orchestrator
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const MaxRunningDelegatedTasks = 8
@@ -56,53 +56,51 @@ type delegation struct {
 	workspace threadWorkspace
 }
 
-func (e *Engine) SpawnSubagent(ctx context.Context, cmd domain.DelegatedTaskRequestCommand) (SpawnSubagentResult, error) {
-	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+func (e *Delegation) SpawnSubagent(ctx context.Context, cmd domain.DelegatedTaskRequestCommand) (SpawnSubagentResult, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdDelegatedTaskRequest)
 	parentID := cmp.Or(cmd.ParentThreadID, cmd.ThreadID)
 	ids := newDelegatedTaskIDs(cmd.CommandID, parentID)
 	childID := cmp.Or(cmd.ChildThreadID, ids.thread)
 
-	unlock := e.lockThreads(parentID, childID)
-	defer unlock()
-
-	existing, found, err := e.store.Receipts().GetByCommandID(ctx, cmd.CommandID)
-	if err != nil {
-		return SpawnSubagentResult{}, err
+	if parentID == childID {
+		return SpawnSubagentResult{}, ErrCommandRejected
 	}
-	if found {
-		return e.spawnedTask(ctx, existing, parentID, ids.node)
-	}
-	parent, err := e.requireThread(ctx, parentID)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	run, err := e.delegatingRun(&parent, cmd)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	settings, err := e.taskSettings(parent.Thread, cmd)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	workspace, err := e.taskWorkspace(ctx, parent, childID, cmd.Workspace)
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
-	result, err := e.commitDelegation(ctx, &parent, delegation{
-		command:   cmd,
-		run:       run,
-		childID:   childID,
-		ids:       ids,
-		settings:  settings,
-		workspace: workspace,
+	scope := commandScope{BaseCommand: domain.BaseCommand{CommandID: cmd.CommandID, Type: cmd.Type, ThreadID: parentID}, create: childID}
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SpawnSubagentResult, error) {
+		parent := *state.target.proj
+		run, err := e.policy.delegatingRun(&parent, cmd)
+		if err != nil {
+			return SpawnSubagentResult{}, err
+		}
+		settings, err := e.taskSettings(parent.Thread, cmd)
+		if err != nil {
+			return SpawnSubagentResult{}, err
+		}
+		workspace, err := e.taskWorkspace(ctx, parent, childID, cmd.Workspace)
+		if err != nil {
+			return SpawnSubagentResult{}, err
+		}
+		state.workspace = workspace
+		return e.policy.DecideDelegatedTask(state.target, state.child, delegation{
+			command:   cmd,
+			run:       run,
+			childID:   childID,
+			ids:       ids,
+			settings:  settings,
+			workspace: workspace})
 	})
 	if err != nil {
-		return SpawnSubagentResult{}, errors.Join(err, workspace.discard(ctx))
+		return SpawnSubagentResult{}, err
 	}
+	if res.duplicate {
+		return e.spawnedTask(ctx, res.receipt, parentID, ids.node)
+	}
+	result := res.value
+	result.Receipt = res.receipt
 	return result, nil
 }
 
-func (e *Engine) spawnedTask(
+func (e *Delegation) spawnedTask(
 	ctx context.Context,
 	receipt domain.CommandReceipt,
 	parentID domain.ThreadID,
@@ -112,7 +110,7 @@ func (e *Engine) spawnedTask(
 	if receipt.CommandType != domain.CmdDelegatedTaskRequest || receipt.AggregateID != string(parentID) {
 		return SpawnSubagentResult{}, reused
 	}
-	parent, _, err := e.store.Projections().Get(ctx, parentID)
+	parent, err := e.requireThread(ctx, parentID)
 	if err != nil {
 		return SpawnSubagentResult{}, err
 	}
@@ -121,7 +119,7 @@ func (e *Engine) spawnedTask(
 		return SpawnSubagentResult{}, reused
 	}
 	childID := *parent.Subagents[i].ChildThreadID
-	child, _, err := e.store.Projections().Get(ctx, childID)
+	child, err := e.requireThread(ctx, childID)
 	if err != nil {
 		return SpawnSubagentResult{}, err
 	}
@@ -132,7 +130,7 @@ func (e *Engine) spawnedTask(
 	return result, nil
 }
 
-func (e *Engine) delegatingRun(parent *domain.ThreadProjection, cmd domain.DelegatedTaskRequestCommand) (domain.Run, error) {
+func (p CommandPolicy) delegatingRun(parent *domain.ThreadProjection, cmd domain.DelegatedTaskRequestCommand) (domain.Run, error) {
 	reject := func(detail string) (domain.Run, error) {
 		return domain.Run{}, fmt.Errorf("%w: %s", ErrCommandRejected, detail)
 	}
@@ -150,7 +148,7 @@ func (e *Engine) delegatingRun(parent *domain.ThreadProjection, cmd domain.Deleg
 	case len(parent.RunningTasks()) >= MaxRunningDelegatedTasks:
 		return reject(fmt.Sprintf("thread %s already has %d delegated tasks running", parent.Thread.ID, MaxRunningDelegatedTasks))
 	}
-	active := e.policy.ActiveRun(parent)
+	active := p.ActiveRun(parent)
 	if active == nil || active.Status == domain.RunStatusWaiting || interruptRequested(parent, active.ID) {
 		return reject("work can only be delegated from a running turn")
 	}
@@ -177,24 +175,28 @@ func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
 	return domain.ModelSelection{InstanceID: instance, Model: parent.Model, Options: options}
 }
 
-func (e *Engine) taskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand) (taskSettings, error) {
+func (e *Delegation) taskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand) (taskSettings, error) {
 	model := taskModel(cmd.ModelSelection, parent.ModelSelection)
 	adapter, err := e.registry.MustGet(model.InstanceID)
 	if err != nil {
 		return taskSettings{}, err
 	}
+	return e.policy.DecideTaskSettings(parent, cmd, model, adapter.Driver(), adapter.Capabilities())
+}
+
+func (p CommandPolicy) DecideTaskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand, model domain.ModelSelection, driver domain.ProviderDriverKind, caps domain.ProviderCapabilities) (taskSettings, error) {
 	runtimeMode := cmp.Or(cmd.RuntimeMode, parent.RuntimeMode)
 	interactionMode := cmp.Or(cmd.InteractionMode, parent.InteractionMode)
-	if err := e.policy.validateModes(runtimeMode, interactionMode, model.InstanceID, adapter.Capabilities()); err != nil {
+	if err := p.validateModes(runtimeMode, interactionMode, model.InstanceID, caps); err != nil {
 		return taskSettings{}, err
 	}
 	if domain.TightensPermissions(runtimeMode, parent.RuntimeMode, interactionMode, parent.InteractionMode) {
 		return taskSettings{}, fmt.Errorf("%w: a delegated task cannot have more permissions than its parent", ErrCommandRejected)
 	}
-	return taskSettings{driver: adapter.Driver(), model: model, runtime: runtimeMode, interaction: interactionMode}, nil
+	return taskSettings{driver: driver, model: model, runtime: runtimeMode, interaction: interactionMode}, nil
 }
 
-func (e *Engine) taskWorkspace(
+func (e *Delegation) taskWorkspace(
 	ctx context.Context,
 	parent domain.ThreadProjection,
 	childID domain.ThreadID,
@@ -213,7 +215,7 @@ func (e *Engine) taskWorkspace(
 	if !ok {
 		return threadWorkspace{}, ErrProjectNotFound
 	}
-	cwd, err := e.worker.resolveThreadCwd(ctx, parent)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, parent)
 	if err != nil {
 		return threadWorkspace{}, err
 	}
@@ -238,12 +240,8 @@ func taskParentNode(requested domain.NodeID, run domain.Run, task domain.NodeID)
 	return task
 }
 
-func (e *Engine) commitDelegation(
-	ctx context.Context,
-	parent *domain.ThreadProjection,
-	d delegation,
-) (SpawnSubagentResult, error) {
-	now := e.now()
+func (p CommandPolicy) DecideDelegatedTask(change, childChange *threadChange, d delegation) (SpawnSubagentResult, error) {
+	now, parent := change.now, change.proj
 	cmd := d.command
 	parentID := parent.Thread.ID
 	childID, nodeID, runID := d.childID, d.ids.node, d.run.ID
@@ -252,8 +250,7 @@ func (e *Engine) commitDelegation(
 	source := cmp.Or(cmd.CreationSource, domain.CreationSourceSystem)
 	relationship := domain.ThreadRelationshipSubagent
 
-	child := domain.ThreadProjection{Thread: domain.AppThread{ID: childID, ProviderInstanceID: d.settings.model.InstanceID}}
-	childChange := &threadChange{proj: &child, now: now}
+	childChange.proj.Thread.ProviderInstanceID = d.settings.model.InstanceID
 	if err := childChange.emit(domain.EventThreadCreated, domain.AppThread{
 		ID:                 childID,
 		ProjectID:          parent.Thread.ProjectID,
@@ -277,7 +274,7 @@ func (e *Engine) commitDelegation(
 	}, nil, nil); err != nil {
 		return SpawnSubagentResult{}, err
 	}
-	childRunID, err := e.startRun(childChange, cmd.CommandID, queuedMessage{
+	childRunID, err := p.startRun(childChange, cmd.CommandID, queuedMessage{
 		message: domain.ConversationMessage{
 			ID:             d.ids.message,
 			Text:           cmd.Task,
@@ -291,7 +288,6 @@ func (e *Engine) commitDelegation(
 		return SpawnSubagentResult{}, err
 	}
 
-	change := &threadChange{proj: parent, now: now}
 	parentNode := taskParentNode(cmd.ParentNodeID, d.run, nodeID)
 	if err := change.emit(domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           nodeID,
@@ -346,36 +342,28 @@ func (e *Engine) commitDelegation(
 		return SpawnSubagentResult{}, err
 	}
 
-	receipt := newThreadReceipt(cmd.CommandID, parentID, domain.CmdDelegatedTaskRequest, now)
-	res, err := e.sink.Commit(ctx, CommitInput{
-		CommandID:   &cmd.CommandID,
-		Receipt:     &receipt,
-		Events:      slices.Concat(childChange.events, change.events),
-		Projections: []domain.ThreadProjection{*parent, child},
-		Effects:     childChange.effects,
-	})
-	if err != nil {
-		return SpawnSubagentResult{}, err
-	}
 	return SpawnSubagentResult{
-		Receipt:       *res.Receipt,
 		SubagentID:    nodeID,
 		ChildThreadID: childID,
 		ChildRunID:    childRunID,
 	}, nil
 }
 
-func (e *Engine) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
-	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+func (e *Delegation) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
-		known := slices.ContainsFunc(change.proj.Subagents, func(sub domain.Subagent) bool {
-			return sub.ID == cmd.SubagentID && sub.Origin == domain.SubagentOriginAppOwned
-		})
-		if !known {
-			return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, cmd.ThreadID, cmd.SubagentID)
-		}
-		return requestTaskStops(change, cmd.CommandID, cmd.SubagentID, "Delegated task stopped by its parent")
+
+		return e.policy.DecideSubagentStop(change, cmd)
 	})
+}
+
+func (p CommandPolicy) DecideSubagentStop(change *threadChange, cmd domain.SubagentStopCommand) error {
+	known := slices.ContainsFunc(change.proj.Subagents, func(sub domain.Subagent) bool {
+		return sub.ID == cmd.SubagentID && sub.Origin == domain.SubagentOriginAppOwned
+	})
+	if !known {
+		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, cmd.ThreadID, cmd.SubagentID)
+	}
+	return requestTaskStops(change, change.cmdID, cmd.SubagentID, "Delegated task stopped by its parent")
 }
 
 func requestTaskStops(change *threadChange, cmdID domain.CommandID, only domain.NodeID, reason string) error {
@@ -412,7 +400,7 @@ func taskTighteningEffects(
 		return nil
 	}
 	return []domain.PendingOutboxEffect{{
-		ID:        domain.NewEffectID(),
+		ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, proj.Thread.ID, "delegation")),
 		CommandID: cmdID,
 		ThreadID:  proj.Thread.ID,
 		Request:   domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksTighten},
@@ -426,12 +414,14 @@ func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 			continue
 		}
 		childID := proj.Thread.ID
-		cmdID := domain.NewCommandID()
+		var cmdID domain.CommandID
 		if input.CommandID != nil {
 			cmdID = *input.CommandID
+		} else {
+			cmdID = domain.NewCommandID()
 		}
 		effects = append(effects, domain.PendingOutboxEffect{
-			ID:        domain.NewEffectID(),
+			ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, childID, "delivery")),
 			CommandID: cmdID,
 			ThreadID:  *proj.Thread.Lineage.ParentThreadID,
 			Request:   domain.OutboxEffectRequest{Type: domain.EffectSubagentDeliver, ChildThreadID: &childID},
@@ -476,18 +466,27 @@ func taskResult(child domain.ThreadProjection) (domain.SubagentStatus, string) {
 	return status, ""
 }
 
-func (e *Engine) completeDelegatedTask(
+func (e *Delegation) completeDelegatedTask(
 	ctx context.Context,
 	cmd domain.DelegatedTaskCompleteCommand,
 ) (domain.CommandReceipt, error) {
-	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+
 	parentID := cmp.Or(cmd.ParentThreadID, cmd.ThreadID)
 	return e.amendThread(ctx, parentID, cmd.CommandID, domain.CmdDelegatedTaskComplete, func(change *threadChange) error {
-		return e.finishTask(ctx, change, cmd)
+		sub := findByID(change.proj.Subagents, cmd.SubagentID, func(s domain.Subagent) domain.NodeID { return s.ID })
+		var child domain.ThreadProjection
+		if sub != nil && sub.IsRunningTask() && sub.ChildThreadID != nil {
+			proj, err := e.requireThread(ctx, *sub.ChildThreadID)
+			if err != nil {
+				return err
+			}
+			child = proj
+		}
+		return e.policy.DecideDelegatedTaskComplete(change, cmd, child, e.recoveredAtTime())
 	})
 }
 
-func (e *Engine) finishTask(ctx context.Context, change *threadChange, cmd domain.DelegatedTaskCompleteCommand) error {
+func (p CommandPolicy) DecideDelegatedTaskComplete(change *threadChange, cmd domain.DelegatedTaskCompleteCommand, child domain.ThreadProjection, recoveredAt time.Time) error {
 	sub := findByID(change.proj.Subagents, cmd.SubagentID, func(s domain.Subagent) domain.NodeID { return s.ID })
 	if sub == nil {
 		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, change.proj.Thread.ID, cmd.SubagentID)
@@ -527,22 +526,18 @@ func (e *Engine) finishTask(ctx context.Context, change *threadChange, cmd domai
 	if sub.DeliveryState == domain.SubagentDeliveryDisposed {
 		return nil
 	}
-	return e.wakeParent(ctx, change, cmd.CommandID, *sub)
+	return p.wakeParent(change, change.cmdID, *sub, child, recoveredAt)
 }
 
 func taskWakeMessageID(parentID domain.ThreadID, taskID domain.NodeID) domain.MessageID {
 	return domain.MessageID(deterministicPrefixedID("msg", "", parentID, "task-result:"+string(taskID)))
 }
 
-func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID domain.CommandID, sub domain.Subagent) error {
-	child, _, err := e.store.Projections().Get(ctx, *sub.ChildThreadID)
-	if err != nil {
-		return err
-	}
+func (p CommandPolicy) wakeParent(change *threadChange, cmdID domain.CommandID, sub domain.Subagent, child domain.ThreadProjection, recoveredAt time.Time) error {
 	last, started := child.LatestStartedRun()
-	recoveredAt := e.recoveredAtTime()
+
 	interrupted := started && last.CompletedAt != nil && !last.CompletedAt.After(recoveredAt)
-	return e.buildFollowUp(change, cmdID, queuedMessage{
+	return p.buildFollowUp(change, cmdID, queuedMessage{
 		message: domain.ConversationMessage{
 			ID: taskWakeMessageID(change.proj.Thread.ID, sub.ID),
 			Text: fmt.Sprintf(
@@ -558,44 +553,60 @@ func (e *Engine) wakeParent(ctx context.Context, change *threadChange, cmdID dom
 	})
 }
 
-func (e *Engine) setTaskCompletionWake(ctx context.Context, cmd domain.DelegatedTaskWakePolicyCommand) (domain.CommandReceipt, error) {
+func (e *Delegation) setTaskCompletionWake(ctx context.Context, cmd domain.DelegatedTaskWakePolicyCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskWakePolicy, func(change *threadChange) error {
+
+		return e.policy.DecideDelegatedTaskWakePolicy(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideDelegatedTaskWakePolicy(change *threadChange, cmd domain.DelegatedTaskWakePolicyCommand) error {
 	if !cmd.CompletionWake.Valid() {
-		return domain.CommandReceipt{}, fmt.Errorf("%w: completion wake must be %s or %s",
+		return fmt.Errorf("%w: completion wake must be %s or %s",
 			ErrCommandRejected, domain.CompletionWakeSettledOnly, domain.CompletionWakeAlways)
 	}
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskWakePolicy, func(change *threadChange) error {
-		sub, err := delegatedTask(change, cmd.SubagentID)
-		if err != nil || sub.CompletionWake == cmd.CompletionWake {
-			return err
-		}
-		sub.CompletionWake = cmd.CompletionWake
-		return recordTaskDelivery(change, cmd.CommandID, sub)
-	})
+
+	sub, err := delegatedTask(change, cmd.SubagentID)
+	if err != nil || sub.CompletionWake == cmd.CompletionWake {
+		return err
+	}
+	sub.CompletionWake = cmd.CompletionWake
+	return recordTaskDelivery(change, change.cmdID, sub)
 }
 
-func (e *Engine) acknowledgeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskAcknowledgeCommand) (domain.CommandReceipt, error) {
+func (e *Delegation) acknowledgeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskAcknowledgeCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskAcknowledge, func(change *threadChange) error {
-		sub, err := delegatedTask(change, cmd.SubagentID)
-		if err != nil || sub.IsRunningTask() || sub.DeliveryState != "" {
-			return err
-		}
-		sub.DeliveryState = domain.SubagentDeliveryAcknowledged
-		if active := e.policy.ActiveRun(change.proj); active != nil {
-			sub.ObservedByRunID = &active.ID
-		}
-		return recordTaskDelivery(change, cmd.CommandID, sub)
+
+		return e.policy.DecideDelegatedTaskAcknowledge(change, cmd)
 	})
 }
 
-func (e *Engine) disposeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskDisposeCommand) (domain.CommandReceipt, error) {
+func (p CommandPolicy) DecideDelegatedTaskAcknowledge(change *threadChange, cmd domain.DelegatedTaskAcknowledgeCommand) error {
+	sub, err := delegatedTask(change, cmd.SubagentID)
+	if err != nil || sub.IsRunningTask() || sub.DeliveryState != "" {
+		return err
+	}
+	sub.DeliveryState = domain.SubagentDeliveryAcknowledged
+	if active := p.ActiveRun(change.proj); active != nil {
+		sub.ObservedByRunID = &active.ID
+	}
+	return recordTaskDelivery(change, change.cmdID, sub)
+}
+
+func (e *Delegation) disposeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskDisposeCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskDispose, func(change *threadChange) error {
-		sub, err := delegatedTask(change, cmd.SubagentID)
-		if err != nil || sub.DeliveryState == domain.SubagentDeliveryDisposed {
-			return err
-		}
-		sub.DeliveryState = domain.SubagentDeliveryDisposed
-		return recordTaskDelivery(change, cmd.CommandID, sub)
+
+		return e.policy.DecideDelegatedTaskDispose(change, cmd)
 	})
+}
+
+func (p CommandPolicy) DecideDelegatedTaskDispose(change *threadChange, cmd domain.DelegatedTaskDisposeCommand) error {
+	sub, err := delegatedTask(change, cmd.SubagentID)
+	if err != nil || sub.DeliveryState == domain.SubagentDeliveryDisposed {
+		return err
+	}
+	sub.DeliveryState = domain.SubagentDeliveryDisposed
+	return recordTaskDelivery(change, change.cmdID, sub)
 }
 
 func delegatedTask(change *threadChange, id domain.NodeID) (*domain.Subagent, error) {
@@ -632,141 +643,99 @@ func dropsWake(sub domain.Subagent) bool {
 	}
 }
 
-func (w *EffectWorker) handleTaskDelivery(ctx context.Context, eff domain.OutboxEffect) error {
-	if eff.Request.ChildThreadID == nil {
-		return fmt.Errorf("effect worker: %s effect %s names no task thread", eff.Request.Type, eff.ID)
+type Delegation struct {
+	*commandExecutor
+	runsService       *Runs
+	runtimeService    *Runtime
+	threadsService    *Threads
+	workspacesService *Workspaces
+	recoveredAtTime   func() time.Time
+	registry          *provider.Registry
+	sessions          *SessionManager
+}
+
+func ComputeSubagentWorkState(task domain.Subagent, child *domain.ThreadProjection) (domain.SubagentWorkState, bool) {
+	if child == nil {
+		if task.IsRunningTask() {
+			return domain.SubagentWorkWorking, false
+		}
+		return domain.SubagentWorkResultAvailable, false
 	}
-	child, ok, err := w.engine.GetThreadProjection(ctx, *eff.Request.ChildThreadID)
-	if err != nil || !ok || !taskFinished(child) {
-		return err
+	active := (CommandPolicy{}).ActiveRun(child)
+	hasRunningSubagents := len(child.RunningSubagents()) > 0
+	hasQueued := slices.ContainsFunc(child.Runs, func(r domain.Run) bool { return isQueued(r) && !isHeld(r) })
+	if active != nil || hasQueued {
+		return domain.SubagentWorkWorking, hasRunningSubagents
 	}
-	parent, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+	if hasRunningSubagents {
+		return domain.SubagentWorkWaitingForChildren, true
+	}
+	if task.IsRunningTask() {
+		return domain.SubagentWorkWorking, false
+	}
+	return domain.SubagentWorkResultAvailable, false
+}
+
+func (e *Delegation) WaitForDelegatedTask(ctx context.Context, parentID domain.ThreadID, taskID domain.NodeID, timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if timeout > 45*time.Second {
+		timeout = 45 * time.Second
+	}
+	parent, ok, err := e.threadsService.GetThreadProjection(ctx, parentID)
 	if err != nil || !ok {
-		return err
+		return false, cmp.Or(err, ErrThreadNotFound)
 	}
-	for _, sub := range parent.RunningTasks() {
-		if sub.ChildThreadID == nil || *sub.ChildThreadID != child.Thread.ID {
-			continue
-		}
-		status, result := taskResult(child)
-		_, err := w.engine.completeDelegatedTask(ctx, domain.DelegatedTaskCompleteCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_sub_done_%s", child.Thread.ID)),
-				ThreadID:  eff.ThreadID,
-				Type:      domain.CmdDelegatedTaskComplete,
-			},
-			ParentThreadID: eff.ThreadID,
-			SubagentID:     sub.ID,
-			Status:         status,
-			Result:         result,
-		})
-		return err
+	idx := slices.IndexFunc(parent.Subagents, func(s domain.Subagent) bool { return s.ID == taskID })
+	if idx < 0 || parent.Subagents[idx].ChildThreadID == nil {
+		return false, fmt.Errorf("%w: delegated task %s not found", ErrCommandRejected, taskID)
 	}
-	return nil
-}
+	childID := *parent.Subagents[idx].ChildThreadID
+	parentSub := e.sink.Subscribe(parentID)
+	defer parentSub.Close()
+	childSub := e.sink.Subscribe(childID)
+	defer childSub.Close()
 
-func (w *EffectWorker) handleDelegatedTasksStop(ctx context.Context, eff domain.OutboxEffect) error {
-	parent, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return err
-	}
-	if parent.Thread.DeletedAt != nil {
-		return w.deleteDelegatedThreads(ctx, eff)
-	}
-	var failures []error
-	for _, sub := range parent.RunningTasks() {
-		if !sub.StopRequested || sub.ChildThreadID == nil {
-			continue
-		}
-		failures = append(failures, w.stopTaskThread(ctx, eff, *sub.ChildThreadID,
-			cmp.Or(eff.Request.Reason, "Stopped because parent thread stopped")))
-	}
-	return errors.Join(failures...)
-}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
-func (w *EffectWorker) stopTaskThread(ctx context.Context, eff domain.OutboxEffect, childID domain.ThreadID, reason string) error {
-	_, err := w.engine.stopThread(ctx, domain.ThreadStopCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: domain.CommandID(fmt.Sprintf("cmd_stop_child_%s_%s", eff.ID, childID)),
-			ThreadID:  childID,
-			Type:      domain.CmdThreadStop,
-		},
-		Reason:             reason,
-		StopDelegatedTasks: true,
-	})
-	return err
-}
-
-func (w *EffectWorker) deleteDelegatedThreads(ctx context.Context, eff domain.OutboxEffect) error {
-	children, err := w.engine.store.Projections().ListShells(ctx, store.ThreadListFilter{
-		ParentThreadID:   eff.ThreadID,
-		IncludeSubagents: true,
-		IncludeArchived:  true,
-	})
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for _, child := range children {
-		if !child.Lineage.IsDelegatedTask() {
-			continue
+	isReady := func() (bool, error) {
+		p, ok, err := e.threadsService.GetThreadProjection(ctx, parentID)
+		if err != nil || !ok {
+			return true, err
 		}
-		_, err := w.engine.deleteThread(ctx, domain.ThreadDeleteCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_delete_child_%s_%s", eff.ID, child.ID)),
-				ThreadID:  child.ID,
-				Type:      domain.CmdThreadDelete,
-			},
-		})
-		if err == nil {
-			err = w.engine.sessions.DetachThread(ctx, child.ID)
+		i := slices.IndexFunc(p.Subagents, func(s domain.Subagent) bool { return s.ID == taskID })
+		if i < 0 || !p.Subagents[i].IsRunningTask() {
+			return true, nil
 		}
-		failures = append(failures, err)
+		c, ok, err := e.threadsService.GetThreadProjection(ctx, childID)
+		if err != nil || !ok {
+			return true, err
+		}
+		for _, req := range c.RuntimeRequests {
+			if req.Status == domain.RuntimeRequestPending {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
-	return errors.Join(failures...)
-}
 
-func (w *EffectWorker) handleTaskTightening(ctx context.Context, eff domain.OutboxEffect) error {
-	parent, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return err
-	}
-	var failures []error
-	for _, sub := range parent.RunningTasks() {
-		if sub.ChildThreadID != nil {
-			failures = append(failures, w.tightenTask(ctx, eff, parent.Thread, *sub.ChildThreadID))
+	for {
+		done, err := isReady()
+		if err != nil {
+			return false, err
+		}
+		if done {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-timer.C:
+			return true, nil
+		case <-parentSub.Events():
+		case <-childSub.Events():
 		}
 	}
-	return errors.Join(failures...)
-}
-
-func (w *EffectWorker) tightenTask(
-	ctx context.Context,
-	eff domain.OutboxEffect,
-	parent domain.AppThread,
-	childID domain.ThreadID,
-) error {
-	child, ok, err := w.engine.GetThreadProjection(ctx, childID)
-	if err != nil || !ok || child.Thread.DeletedAt != nil {
-		return err
-	}
-	runtimeMode := domain.StricterRuntimeMode(child.Thread.RuntimeMode, parent.RuntimeMode)
-	interactionMode := child.Thread.InteractionMode
-	if parent.InteractionMode == domain.InteractionModePlan {
-		interactionMode = parent.InteractionMode
-	}
-	if runtimeMode == child.Thread.RuntimeMode && interactionMode == child.Thread.InteractionMode {
-		return nil
-	}
-	_, err = w.engine.updateRuntimePolicy(ctx, runtimePolicyUpdate{
-		CommandID:       domain.CommandID(fmt.Sprintf("cmd_tighten_child_%s_%s", eff.ID, childID)),
-		ThreadID:        childID,
-		RuntimeMode:     &runtimeMode,
-		InteractionMode: &interactionMode,
-	})
-	if errors.Is(err, ErrCapabilityUnsupported) {
-		return w.stopTaskThread(ctx, eff, childID,
-			"Stopped because its provider cannot follow the parent's tighter permissions")
-	}
-	return err
 }

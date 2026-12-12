@@ -156,12 +156,12 @@ steps:
 	if agentThreadID == "" {
 		t.Fatalf("agent_review step missing")
 	}
-	agentThread, _, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
+	agentThread, _, err := a.Engine().Threads.GetThreadProjection(ctx, agentThreadID)
 	if err != nil || agentThread.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
 		t.Fatalf("agent step should use the configured permission mode, got %q err=%v", agentThread.Thread.RuntimeMode, err)
 	}
 
-	agentProj, ok, err := a.Engine().GetThreadProjection(ctx, agentThreadID)
+	agentProj, ok, err := a.Engine().Threads.GetThreadProjection(ctx, agentThreadID)
 	if err != nil || !ok {
 		t.Fatalf("GetThreadProjection(agentThreadID): ok=%v err=%v", ok, err)
 	}
@@ -172,7 +172,7 @@ steps:
 		t.Fatalf("expected WorkflowOrigin to point to run %s, got %+v", run.ID, agentProj.Thread.WorkflowOrigin)
 	}
 
-	listedShells, err := a.Engine().ListThreadShells(ctx, store.ThreadListFilter{})
+	listedShells, err := a.Engine().Threads.ListThreadShells(ctx, store.ThreadListFilter{})
 	check.NoError(t, err, "ListThreadShells")
 	for _, s := range listedShells {
 		if s.ID == agentThreadID {
@@ -232,7 +232,7 @@ steps:
 	check.NoError(t, a.Close(ctx), "Close")
 	a2 := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(mockAdapter))
 
-	projects, err := a2.Engine().ListProjects(ctx)
+	projects, err := a2.Engine().Projects.ListProjects(ctx)
 	if err != nil || len(projects) != 1 || projects[0].ID != project.ID {
 		t.Fatalf("expected persisted project after restart, got %+v (err=%v)", projects, err)
 	}
@@ -251,7 +251,7 @@ func TestMovedThreadsKeepTheirOrderAcrossRestarts(t *testing.T) {
 	project := ensureProject(t, ctx, a, repoDir)
 	listed := func(a *app.App, filter store.ThreadListFilter) []domain.ThreadID {
 		t.Helper()
-		shells, err := a.Engine().ListThreadShells(ctx, filter)
+		shells, err := a.Engine().Threads.ListThreadShells(ctx, filter)
 		check.NoError(t, err, "ListThreadShells")
 		ids := make([]domain.ThreadID, 0, len(shells))
 		for _, shell := range domain.SortThreadShells(shells) {
@@ -613,7 +613,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 	})
 	check.NoError(t, err, "CreateThread")
 	tid := created.Thread.ID
-	if _, err := a.Engine().WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	if _, err := a.Engine().Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
 			return turn.Status == domain.ProviderTurnRunning
 		})
@@ -702,7 +702,7 @@ func TestAppAndTUIBackendInboxAndQueue(t *testing.T) {
 		t.Fatalf("PromoteQueuedRunToSteer: %v", err)
 	}
 
-	if _, err := a.Engine().WaitForRun(ctx, tid, created.Runs[0].ID); err != nil {
+	if _, err := a.Engine().Runs.WaitForRun(ctx, tid, created.Runs[0].ID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 
@@ -742,14 +742,14 @@ func ensureProject(t *testing.T, ctx context.Context, a *app.App, repo string) d
 
 func addTempProject(t *testing.T, ctx context.Context, a *app.App) domain.Project {
 	t.Helper()
-	project, err := a.Engine().AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
+	project, err := a.Engine().Projects.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: t.TempDir()})
 	check.NoError(t, err, "add project")
 	return project
 }
 
 func createMockThread(t *testing.T, ctx context.Context, a *app.App, projectID domain.ProjectID, title string) domain.ThreadProjection {
 	t.Helper()
-	thread, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	thread, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      projectID,
 		Title:          title,
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -837,7 +837,7 @@ func TestRelayAppliesCommandsOnlyForTheOwnerTheyWereSentTo(t *testing.T) {
 	if err != nil || run.Status != domain.RunStatusCompleted {
 		t.Fatalf("wait for the relayed run: %s (err=%v)", run.Status, err)
 	}
-	proj, _, err := owner.Engine().GetThreadProjection(ctx, created.Thread.ID)
+	proj, _, err := owner.Engine().Threads.GetThreadProjection(ctx, created.Thread.ID)
 	if err != nil || len(proj.Runs) != 1 || proj.Runs[0].UserMessageID != fresh.MessageID {
 		t.Fatalf("only the fresh message should have run, got %+v (err=%v)", proj.Runs, err)
 	}
@@ -1208,7 +1208,7 @@ func TestDeletingAThreadForgetsPromptsRelayedFromAnotherProcess(t *testing.T) {
 		Text:        prompt,
 	})
 	check.NoError(t, err, "relay the message")
-	if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+	if _, err := owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
 			return r.ID == approvalID && r.Status == domain.RuntimeRequestPending
 		})
@@ -1274,7 +1274,7 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 		if _, _, err := earlier.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID); err != nil {
 			t.Fatalf("wait: %v", err)
 		}
-		proj, _, err := earlier.Engine().GetThreadProjection(ctx, created.Thread.ID)
+		proj, _, err := earlier.Engine().Threads.GetThreadProjection(ctx, created.Thread.ID)
 		check.NoError(t, err, "read thread")
 		deletedAt := time.Now().UTC()
 		proj.Thread.DeletedAt = &deletedAt
@@ -1310,7 +1310,7 @@ func TestOpeningAHomePurgesThreadsDeletedBeforeTranscriptsWerePurged(t *testing.
 			t.Errorf("a thread deleted before upgrading still has %q stored", text)
 		}
 	}
-	if tombstone, found, err := upgraded.Engine().GetThreadProjection(ctx, purgeable.ThreadID); err != nil || !found || tombstone.Thread.DeletedAt == nil {
+	if tombstone, found, err := upgraded.Engine().Threads.GetThreadProjection(ctx, purgeable.ThreadID); err != nil || !found || tombstone.Thread.DeletedAt == nil {
 		t.Fatalf("the deleted thread should keep its tombstone: found=%v err=%v", found, err)
 	}
 }
@@ -1325,7 +1325,7 @@ func TestAWorkflowAgentStepWhoseThreadIsDeletedReportsTheDeletion(t *testing.T) 
 	threadID := domain.NewThreadID()
 	finished := make(chan error, 1)
 	go func() {
-		_, err := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Config()).RunAgentStep(ctx, workflow.AgentStepRequest{
+		_, err := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config()).RunAgentStep(ctx, workflow.AgentStepRequest{
 			RunID:        "wfr_deleted",
 			ThreadID:     threadID,
 			WorkflowName: "review",
@@ -1444,7 +1444,7 @@ steps:
 		shells, err := owner.Store().Projections().ListShells(ctx, store.ThreadListFilter{IncludeSubagents: true})
 		check.NoError(t, err, "list threads")
 		for _, shell := range shells {
-			proj, _, err := owner.Engine().GetThreadProjection(ctx, shell.ID)
+			proj, _, err := owner.Engine().Threads.GetThreadProjection(ctx, shell.ID)
 			check.NoError(t, err, "read thread")
 			if slices.ContainsFunc(proj.ProviderTurns, func(turn domain.ProviderTurn) bool {
 				return turn.Status == domain.ProviderTurnRunning
@@ -1587,7 +1587,7 @@ steps:
 	until := func(waitingFor string, ready func(domain.ThreadProjection) bool) {
 		t.Helper()
 		for {
-			proj, _, err := a.Engine().GetThreadProjection(ctx, stepThread)
+			proj, _, err := a.Engine().Threads.GetThreadProjection(ctx, stepThread)
 			check.NoError(t, err, "read step thread")
 			if ready(proj) {
 				return
@@ -1605,7 +1605,7 @@ steps:
 			return turn.Status == domain.ProviderTurnRunning
 		})
 	})
-	if _, err := a.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{ParentThreadID: stepThread, Task: "Look around"}); err != nil {
+	if _, err := a.Engine().Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{ParentThreadID: stepThread, Task: "Look around"}); err != nil {
 		t.Fatalf("delegate from the unrelated prompt: %v", err)
 	}
 	send("finish", domain.DispatchSteerActive)
@@ -1733,7 +1733,7 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			installAgent("1.0.0")
 			project := ensureProject(t, ctx, a, repoDir)
 			engine := a.Engine()
-			thread, err := engine.CreateThread(ctx, orchestrator.CreateThreadInput{
+			thread, err := engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 				ProjectID:       project.ID,
 				ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"},
 				RuntimeMode:     domain.RuntimeModeApprovalRequired,
@@ -1741,15 +1741,15 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			})
 			check.NoError(t, err, "CreateThread")
 			tid := thread.Thread.ID
-			sent, err := engine.SendMessage(ctx, domain.MessageDispatchCommand{
+			sent, err := engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 				BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 				Text:        "hello",
 			})
 			check.NoError(t, err, "SendMessage")
-			if _, err := engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
+			if _, err := engine.Runs.WaitForRun(ctx, tid, *sent.RunID); err != nil {
 				t.Fatalf("WaitForRun: %v", err)
 			}
-			proj, _, err := engine.GetThreadProjection(ctx, tid)
+			proj, _, err := engine.Threads.GetThreadProjection(ctx, tid)
 			check.NoError(t, err, "GetThreadProjection")
 			database := filepath.Base(cfg.EffectiveDBPath())
 			var baseline domain.Checkpoint
@@ -1773,14 +1773,14 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			later, err := vault.Put(ctx, "saved-after-the-snapshot")
 			check.NoError(t, err, "Put")
 			laterAgent := installAgent("2.0.0")
-			if _, err := engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+			if _, err := engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 				CheckpointID: baseline.ID,
 				RestoreFiles: true,
 			}, orchestrator.WithForceRollback(true)); err != nil {
 				t.Fatalf("RollbackToCheckpoint: %v", err)
 			}
-			settled, err := engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
+			settled, err := engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
 			if err != nil || settled.Thread.RollbackFailure != nil {
 				t.Fatalf("rollback: failure=%+v err=%v", settled.Thread.RollbackFailure, err)
 			}
@@ -1839,7 +1839,7 @@ steps:
 	}
 	read := func(threadID domain.ThreadID) domain.ThreadProjection {
 		t.Helper()
-		proj, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
+		proj, _, err := owner.Engine().Threads.GetThreadProjection(ctx, threadID)
 		check.NoError(t, err, "read thread")
 		return proj
 	}
@@ -1857,7 +1857,7 @@ steps:
 		}
 		return hasRunningTurn(parent)
 	})
-	task, err := owner.Engine().SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+	task, err := owner.Engine().Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
 		ParentThreadID: parent.Thread.ID,
 		Task:           "Look closer",
 	})
@@ -1931,7 +1931,7 @@ steps:
 	}
 	report := func() {
 		t.Helper()
-		if err := owner.Engine().IngestProviderEvent(ctx, provider.ProviderEvent{
+		if err := owner.Engine().Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
 			Type: provider.EventSubagentUpdated, ThreadID: parent.Thread.ID, RunID: &run.ID,
 			ProviderSessionID: *attempt.ProviderSessionID, Subagent: &background,
 		}); err != nil {
@@ -2257,5 +2257,82 @@ func TestAppConfigAndUpdateConfigAreRaceFree(t *testing.T) {
 	}
 	if len(final.DisabledSkills) != 1 || final.DisabledSkills[0] != "skill-19" {
 		t.Fatalf("final DisabledSkills = %v, want [skill-19]", final.DisabledSkills)
+	}
+}
+
+func TestFollowUpDuringProviderStartupWaitsForNextTurn(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	opened, release := make(chan struct{}), make(chan struct{})
+	adapter := mock.New(mock.WithOpenHook(func(ctx context.Context) error {
+		close(opened)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}))
+	a := openMockApp(t, ctx, t.TempDir(), adapter, app.WithDisableCheckpoints(true))
+	project := addTempProject(t, ctx, a)
+	backend := a.TUIBackend()
+	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{ProjectID: project.ID, ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()}, InitialMessage: "first"})
+	check.NoError(t, err, "start first turn")
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	id := created.Thread.ID
+	err = backend.SendMessage(ctx, tui.SendMessageInput{ThreadID: id, Text: "second"})
+	check.NoError(t, err, "send during startup")
+	pending, err := backend.GetThread(ctx, id)
+	check.NoError(t, err, "load pending turns")
+	close(release)
+	if len(pending.QueuedPrompts()) != 1 {
+		t.Fatalf("expected the follow-up to queue during startup, got %+v", pending.Runs)
+	}
+	check.NoError(t, a.Drain(ctx), "finish both turns")
+	if len(adapter.StartCalls()) != 2 || len(adapter.SteerCalls()) != 0 {
+		t.Fatalf("expected two turns, got %d starts and %d steers", len(adapter.StartCalls()), len(adapter.SteerCalls()))
+	}
+}
+
+type changingDefaultAdapter struct {
+	*discoveringMockAdapter
+}
+
+func (a changingDefaultAdapter) Probe(ctx context.Context) provider.ProbeResult {
+	probe := a.Adapter.Probe(ctx)
+	if a.discoverCalls.Load() > 0 {
+		probe.DefaultModel = a.catalog.DefaultModel
+	}
+	return probe
+}
+
+func TestACPDiscoveryDoesNotOverrideTheSessionDefault(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	adapter := changingDefaultAdapter{&discoveringMockAdapter{
+		Adapter: mock.New(mock.WithDriver(domain.DriverACP), mock.WithInstanceID("dynamic")),
+		catalog: provider.ModelCatalog{DefaultModel: "discovered", Models: []provider.ModelInfo{{ID: "discovered"}}},
+	}}
+	a := openMockApp(t, ctx, t.TempDir(), adapter, app.WithDisableCheckpoints(true))
+	project := addTempProject(t, ctx, a)
+	before, err := a.ResolveModelSelection(&project, adapter.InstanceID(), "")
+	check.NoError(t, err, "resolve before discovery")
+	backend := a.TUIBackend()
+	_, _, err = a.DiscoverProviderModelsFor(ctx, adapter.InstanceID())
+	check.NoError(t, err, "discover provider models")
+	created, err := backend.CreateThread(ctx, tui.CreateThreadInput{ProjectID: project.ID, ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()}})
+	check.NoError(t, err, "create after discovery")
+	if after := created.Thread.ModelSelection; after.Model != before.Model || after.Model != "" {
+		t.Fatalf("ACP session default was overridden, before %q, after %q", before.Model, after.Model)
+	}
+	explicit, err := a.ResolveModelSelection(&project, adapter.InstanceID(), adapter.catalog.DefaultModel)
+	check.NoError(t, err, "explicit choice")
+	if explicit.Model != adapter.catalog.DefaultModel {
+		t.Fatalf("lost explicit choice, got %q", explicit.Model)
 	}
 }

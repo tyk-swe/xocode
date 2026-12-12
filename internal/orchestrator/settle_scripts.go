@@ -55,12 +55,12 @@ func withLine(output, line string) string {
 	return output + "\n" + line
 }
 
-func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || !proj.Thread.WorktreeOwned {
 		return err
 	}
-	project, found, err := w.engine.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,7 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 			continue
 		}
 		completeID := domain.CommandID(fmt.Sprintf("cmd_settle_script_%s_%d_%x", eff.ID, index, sha256.Sum256([]byte(script.Command))))
-		_, recorded, err := w.engine.store.Receipts().GetByCommandID(ctx, completeID)
+		_, recorded, err := w.store.Receipts().GetByCommandID(ctx, completeID)
 		if err != nil {
 			return err
 		}
@@ -99,7 +99,7 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_, err = w.engine.amendThread(ctx, eff.ThreadID, completeID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
+		_, err = w.amendThread(ctx, eff.ThreadID, completeID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
 			if change.proj.Thread.DeletedAt != nil {
 				return nil
 			}
@@ -113,12 +113,12 @@ func (w *EffectWorker) handleProjectSettleScripts(ctx context.Context, eff domai
 	return nil
 }
 
-func (w *EffectWorker) worktreeSharedWithAnotherThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
+func (w *Workspaces) worktreeSharedWithAnotherThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
 	target, err := checkpoint.CanonicalizePath(worktreePath)
 	if err != nil {
 		return false, err
 	}
-	shells, err := w.engine.store.Projections().ListShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
+	shells, err := w.store.Projections().ListShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
 	if err != nil {
 		return false, err
 	}

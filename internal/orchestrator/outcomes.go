@@ -1,98 +1,15 @@
 package orchestrator
 
 import (
-	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-type threadAmendment func(*threadChange) error
-
-func validateReceiptMatch(existing domain.CommandReceipt, cmdType domain.CommandType, aggID string) error {
-	if existing.CommandType != cmdType || (aggID != "" && existing.AggregateID != aggID) {
-		return fmt.Errorf("%w: command %s was already used for another request", ErrCommandRejected, existing.CommandID)
-	}
-	return nil
-}
-
-func (e *Engine) amendThread(
-	ctx context.Context,
-	threadID domain.ThreadID,
-	cmdID domain.CommandID,
-	cmdType domain.CommandType,
-	amend threadAmendment,
-) (domain.CommandReceipt, error) {
-	base := domain.BaseCommand{CommandID: cmp.Or(cmdID, domain.NewCommandID()), ThreadID: threadID, Type: cmdType}
-	return e.commitThread(ctx, base, func(proj domain.ThreadProjection, now time.Time) (CommitInput, error) {
-		change := &threadChange{proj: &proj, now: now}
-		if err := amend(change); err != nil {
-			return CommitInput{}, err
-		}
-		input := CommitInput{Events: change.events, Effects: change.effects}
-		if len(change.events) > 0 {
-			input.Projections = []domain.ThreadProjection{proj}
-		}
-		return input, nil
-	})
-}
-
-func (e *Engine) amendLiveThread(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, cmdType domain.CommandType, amend threadAmendment) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, threadID, cmdID, cmdType, func(change *threadChange) error {
-		if change.proj.Thread.DeletedAt != nil {
-			return ErrThreadDeleted
-		}
-		return amend(change)
-	})
-}
-
-func (e *Engine) commitThread(ctx context.Context, cmd domain.Command, build func(domain.ThreadProjection, time.Time) (CommitInput, error)) (domain.CommandReceipt, error) {
-	id, threadID := cmd.GetCommandID(), cmd.GetThreadID()
-	unlock := e.lockThread(threadID)
-	defer unlock()
-	if receipt, found, err := e.matchingReceipt(ctx, id, cmd.GetType(), threadID); err != nil || found {
-		return receipt, err
-	}
-	proj, err := e.requireThread(ctx, threadID)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	now := e.now()
-	input, err := build(proj, now)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	receipt := newThreadReceipt(id, threadID, cmd.GetType(), now)
-	input.CommandID, input.Receipt = &id, &receipt
-	res, err := e.sink.Commit(ctx, input)
-	if err != nil {
-		return domain.CommandReceipt{}, err
-	}
-	return *res.Receipt, nil
-}
-
-func (e *Engine) matchingReceipt(ctx context.Context, id domain.CommandID, typ domain.CommandType, thread domain.ThreadID) (domain.CommandReceipt, bool, error) {
-	receipt, found, err := e.store.Receipts().GetByCommandID(ctx, id)
-	if err == nil && found {
-		err = validateReceiptMatch(receipt, typ, string(thread))
-	}
-	if err != nil {
-		return domain.CommandReceipt{}, false, err
-	}
-	return receipt, found, nil
-}
-
-func (e *Engine) requireThread(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, error) {
-	proj, found, err := e.GetThreadProjection(ctx, id)
-	if err == nil && !found {
-		return domain.ThreadProjection{}, ErrThreadNotFound
-	}
-	return proj, err
-}
-
-func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) error {
+func (e *Runs) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) error {
 	if outcome.Succeeded {
 		return nil
 	}
@@ -139,7 +56,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 			return nil
 		}
 		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
-			return e.recordUnconfirmedAnswer(change, *outcome.RequestID, outcome.SessionGone, failure)
+			return e.policy.recordUnconfirmedAnswer(change, *outcome.RequestID, outcome.SessionGone, failure)
 		})
 		return err
 
@@ -147,7 +64,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		if outcome.RunID == nil {
 			return nil
 		}
-		return e.failPreparedRun(ctx, outcome.ThreadID, cmdID, *outcome.RunID, outcome.Error)
+		return e.workspacesService.failPreparedRun(ctx, outcome.ThreadID, cmdID, *outcome.RunID, outcome.Error)
 
 	case domain.EffectProviderTurnInterrupt:
 		if outcome.RunID == nil {
@@ -157,7 +74,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 			if run := findRun(change.proj, *outcome.RunID); run == nil || run.Status == domain.RunStatusWaiting {
 				return nil
 			}
-			return e.concludeRun(change, *outcome.RunID, interruptFailureOutcome(outcome.SessionGone, failure))
+			return e.policy.concludeRun(change, *outcome.RunID, interruptFailureOutcome(outcome.SessionGone, failure))
 		})
 		return err
 
@@ -165,12 +82,12 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 		if outcome.RunID == nil {
 			return nil
 		}
-		proj, ok, err := e.GetThreadProjection(ctx, outcome.ThreadID)
+		proj, ok, err := e.threadsService.GetThreadProjection(ctx, outcome.ThreadID)
 		if err != nil || !ok || proj.Thread.DeletedAt != nil {
 			return err
 		}
 		scope := ensureDefaultScope(&proj, proj.Thread.WorktreePath, e.now())
-		_, err = e.Dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
+		_, err = e.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: cmdID,
 				ThreadID:  outcome.ThreadID,
@@ -183,7 +100,7 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 
 	case domain.EffectProviderThreadRollback, domain.EffectCheckpointRollbackFinish:
 		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
-			return e.abandonRollback(change, failure.Message)
+			return e.checkpointsService.abandonRollback(change, failure.Message)
 		})
 		return err
 
@@ -192,13 +109,18 @@ func (e *Engine) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome)
 	}
 }
 
-func (e *Engine) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.ProviderTurnFailedCommand) (domain.CommandReceipt, error) {
+func (e *Runs) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.ProviderTurnFailedCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) error {
-		return e.concludeRun(change, cmd.RunID, runOutcome{
-			status:  domain.RunStatusFailed,
-			reason:  cmd.Failure.Message,
-			failure: &cmd.Failure,
-		})
+
+		return e.policy.DecideProviderTurnFailed(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideProviderTurnFailed(change *threadChange, cmd domain.ProviderTurnFailedCommand) error {
+	return p.concludeRun(change, cmd.RunID, runOutcome{
+		status:  domain.RunStatusFailed,
+		reason:  cmd.Failure.Message,
+		failure: &cmd.Failure,
 	})
 }
 
@@ -210,7 +132,7 @@ func interruptFailureOutcome(sessionGone bool, failure domain.ProviderFailure) r
 	return runOutcome{status: domain.RunStatusInterrupted, reason: failure.Message, failure: &failure}
 }
 
-func (e *Engine) recordUnconfirmedAnswer(
+func (p CommandPolicy) recordUnconfirmedAnswer(
 	change *threadChange,
 	requestID domain.RuntimeRequestID,
 	sessionGone bool,
@@ -248,7 +170,7 @@ func (e *Engine) recordUnconfirmedAnswer(
 	if !sessionGone || run.Status == domain.RunStatusWaiting {
 		return nil
 	}
-	return e.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusFailed, reason: failure.Message})
+	return p.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusFailed, reason: failure.Message})
 }
 
 func failUndeliveredSteer(change *threadChange, messageID domain.MessageID, failure domain.ProviderFailure) error {
@@ -269,4 +191,34 @@ func failUndeliveredSteer(change *threadChange, messageID domain.MessageID, fail
 		return nil
 	}
 	return nil
+}
+
+func (w *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.OutboxEffect, execErr error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	failure := classifyFailure(execErr)
+	sessionGone := errors.Is(execErr, provider.ErrSessionStopped)
+	steerDeclined := eff.Request.Type == domain.EffectProviderTurnSteer &&
+		(errors.Is(execErr, provider.ErrSteerDeclined) || sessionGone)
+	err := w.RecordEffectOutcome(ctx, EffectOutcome{
+		EffectID:       eff.ID,
+		ThreadID:       eff.ThreadID,
+		Type:           eff.Request.Type,
+		Succeeded:      false,
+		RunID:          eff.Request.RunID,
+		MessageID:      eff.Request.MessageID,
+		RequestID:      eff.Request.RequestID,
+		ModelSelection: eff.Request.ModelSelection,
+		SteerDeclined:  steerDeclined,
+		SessionGone:    sessionGone,
+		Error:          execErr.Error(),
+		Failure:        &failure,
+	})
+	if eff.Request.Type == domain.EffectProviderTurnInterrupt {
+		if handle, live := w.sessions.GetByThread(eff.ThreadID); live {
+			_ = w.sessions.DetachSession(ctx, handle.SessionID())
+		}
+	}
+	return err
 }

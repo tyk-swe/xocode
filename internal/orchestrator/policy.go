@@ -174,7 +174,7 @@ func (CommandPolicy) ValidateRuntimeMode(
 		return policyErr(ErrInvalidMode, "", "", instanceID, "runtime_mode", fmt.Sprintf("unknown runtime mode %q", mode))
 	}
 	if !caps.SupportsRuntimeMode(mode) {
-		return policyErr(ErrCapabilityUnsupported, "", "", instanceID, "runtime_mode", fmt.Sprintf("provider %s does not natively support runtime mode %q", instanceID, mode))
+		return policyErr(ErrCapabilityUnsupported, "", "", instanceID, "runtime_mode", fmt.Sprintf("provider %s does not natively support runtime mode %q, choose a supported permission mode first", instanceID, mode))
 	}
 	return nil
 }
@@ -188,7 +188,7 @@ func (CommandPolicy) ValidateInteractionMode(
 		return policyErr(ErrInvalidMode, "", "", instanceID, "interaction_mode", fmt.Sprintf("unknown interaction mode %q", mode))
 	}
 	if !caps.SupportsInteractionMode(mode) {
-		return policyErr(ErrCapabilityUnsupported, "", "", instanceID, "interaction_mode", fmt.Sprintf("provider %s does not support interaction mode %q", instanceID, mode))
+		return policyErr(ErrCapabilityUnsupported, "", "", instanceID, "interaction_mode", fmt.Sprintf("provider %s does not support interaction mode %q, choose a supported interaction mode first", instanceID, mode))
 	}
 	return nil
 }

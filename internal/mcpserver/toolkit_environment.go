@@ -188,7 +188,7 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 			}
 			p.MCPServerOverrides[name] = override
 		}
-		if err := b.backend.Engine.UpdateProject(ctx, p); err != nil {
+		if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
 			return nil, mapOrchestratorError(err)
 		}
 		return projectServers(p), nil

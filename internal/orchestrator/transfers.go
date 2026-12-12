@@ -1,0 +1,445 @@
+package orchestrator
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/store"
+)
+
+type Transfers struct {
+	*commandExecutor
+	threadsService    *Threads
+	workspacesService *Workspaces
+	maxHandoffChars   int
+	registry          *provider.Registry
+	sessions          *SessionManager
+}
+
+type ForkThreadResult struct {
+	Receipt        domain.CommandReceipt
+	TargetThreadID domain.ThreadID
+	Projection     domain.ThreadProjection
+	Strategy       handoff.ResolutionStrategy
+	Transfer       domain.ContextTransfer
+	Handoff        *domain.ContextHandoff
+	Duplicate      bool
+}
+
+type SwitchProviderResult struct {
+	Receipt   domain.CommandReceipt
+	Strategy  handoff.ResolutionStrategy
+	Transfer  domain.ContextTransfer
+	Handoff   *domain.ContextHandoff
+	Duplicate bool
+}
+
+func (e *Transfers) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand) (ForkThreadResult, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadFork)
+	sourceID := cmp.Or(cmd.SourceThreadID, cmd.ThreadID)
+	targetID := cmp.Or(cmd.TargetThreadID, domain.ThreadID(deterministicPrefixedID("thr", cmd.CommandID, sourceID, "fork")))
+	scope := commandScope{BaseCommand: domain.BaseCommand{CommandID: cmd.CommandID, Type: cmd.Type, ThreadID: targetID}, create: targetID, source: sourceID, generated: cmd.TargetThreadID == ""}
+
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (ForkThreadResult, error) {
+		srcProj := state.source
+		targetModelSel := srcProj.Thread.ModelSelection
+		if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
+			targetModelSel = *cmd.ModelSelection
+		}
+		targetAdapter, err := e.registry.MustGet(targetModelSel.InstanceID)
+		if err != nil {
+			return ForkThreadResult{}, err
+		}
+		sourceAdapter, err := e.registry.MustGet(srcProj.Thread.ProviderInstanceID)
+		if err != nil {
+			return ForkThreadResult{}, err
+		}
+
+		caps := targetAdapter.Capabilities()
+		if err := e.policy.validateModes(srcProj.Thread.RuntimeMode, cmp.Or(srcProj.Thread.InteractionMode, domain.DefaultInteractionMode), targetModelSel.InstanceID, caps); err != nil {
+			return ForkThreadResult{}, err
+		}
+		workspace, err := e.resolveForkWorkspace(ctx, srcProj, targetID, cmd.Workspace)
+		if err != nil {
+			return ForkThreadResult{}, err
+		}
+
+		state.workspace = workspace
+		return e.policy.DecideThreadFork(state.target, srcProj, cmd, targetModelSel, workspace, sourceAdapter.Driver(), targetAdapter.Driver(), caps, e.maxHandoffChars)
+	})
+	if err != nil {
+		return ForkThreadResult{}, err
+	}
+	if res.duplicate {
+		target := domain.ThreadID(res.receipt.AggregateID)
+		proj, err := e.requireThread(ctx, target)
+		if err != nil {
+			return ForkThreadResult{}, err
+		}
+		if forkParentID(proj.Thread) != sourceID {
+			return ForkThreadResult{}, ErrCommandRejected
+		}
+		recorded, err := e.recordedTransfer(ctx, res.receipt)
+		if err != nil {
+			return ForkThreadResult{}, err
+		}
+		return ForkThreadResult{
+			Receipt:        res.receipt,
+			TargetThreadID: target,
+			Projection:     proj,
+			Strategy:       recorded.Strategy,
+			Transfer:       recorded.Transfer,
+			Handoff:        recorded.Handoff,
+			Duplicate:      true,
+		}, nil
+	}
+	result := res.value
+	result.Receipt = res.receipt
+	return result, nil
+}
+
+func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.ThreadProjection, cmd domain.ThreadForkCommand, targetModelSel domain.ModelSelection, workspace threadWorkspace, sourceDriver, targetDriver domain.ProviderDriverKind, caps domain.ProviderCapabilities, maxChars int) (ForkThreadResult, error) {
+	targetID, now := change.proj.Thread.ID, change.now
+	if srcProj.Thread.DeletedAt != nil {
+		return ForkThreadResult{}, ErrThreadDeleted
+	}
+
+	sourceRun, fromSpecificTurn, baselineCheckpoint, err := resolveForkSourcePoint(&srcProj, cmd.SourcePoint)
+	if err != nil {
+		return ForkThreadResult{}, err
+	}
+
+	runtimeMode := srcProj.Thread.RuntimeMode
+	interactionMode := cmp.Or(srcProj.Thread.InteractionMode, domain.DefaultInteractionMode)
+	srcPT := activeProviderThread(&srcProj, srcProj.Thread.ProviderInstanceID)
+	hasNativeTurnBoundary := sourceRun != nil && srcPT != nil && nativeTurnOfRun(&srcProj, sourceRun.ID, srcPT.ID) != nil
+	handoffSource, strategyPT := &srcProj, srcPT
+	if baselineCheckpoint {
+		emptyHistory := domain.ThreadProjection{Thread: srcProj.Thread}
+		handoffSource, strategyPT, hasNativeTurnBoundary = &emptyHistory, nil, false
+	}
+
+	resolution := handoff.ResolveForkStrategy(handoff.ForkStrategyInput{
+		SourceProjection:      handoffSource,
+		SourceDriver:          sourceDriver,
+		SourceInstanceID:      srcProj.Thread.ProviderInstanceID,
+		TargetDriver:          targetDriver,
+		TargetInstanceID:      targetModelSel.InstanceID,
+		TargetCapabilities:    caps,
+		SourceRun:             sourceRun,
+		SourceProviderThread:  strategyPT,
+		FromSpecificTurn:      fromSpecificTurn,
+		HasNativeTurnBoundary: hasNativeTurnBoundary,
+		SourceBusy:            p.ActiveRun(&srcProj) != nil,
+		MaxChars:              maxChars,
+		Now:                   now,
+	})
+
+	rel := domain.ThreadRelationshipFork
+	srcID := srcProj.Thread.ID
+	createdBy := cmp.Or(cmd.CreatedBy, domain.ActorUser)
+	creationSource := cmp.Or(cmd.CreationSource, domain.CreationSourceCLI)
+
+	forkOrigin := &domain.ThreadForkOrigin{Type: "run", ThreadID: srcID}
+	if sourceRun != nil {
+		forkOrigin.RunID = sourceRun.ID
+	}
+	if cmd.SourcePoint.Type == "checkpoint" {
+		forkOrigin.Type = "checkpoint"
+		forkOrigin.CheckpointID = cmd.SourcePoint.CheckpointID
+	}
+
+	targetThread := domain.AppThread{
+		ID:                 targetID,
+		ProjectID:          srcProj.Thread.ProjectID,
+		Title:              cmp.Or(strings.TrimSpace(cmd.Title), srcProj.Thread.Title+" (fork)"),
+		ProviderInstanceID: targetModelSel.InstanceID,
+		ModelSelection:     targetModelSel,
+		RuntimeMode:        runtimeMode,
+		InteractionMode:    interactionMode,
+		Branch:             workspace.branch,
+		WorktreePath:       workspace.worktreePath,
+		WorktreeOwned:      workspace.owned,
+		Lineage: domain.ThreadLineage{
+			ParentThreadID:       &srcID,
+			RelationshipToParent: &rel,
+			RootThreadID:         cmp.Or(srcProj.Thread.Lineage.RootThreadID, srcID),
+		},
+		ForkedFrom:     forkOrigin,
+		CreatedBy:      createdBy,
+		CreationSource: creationSource,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+
+	srcPoint := domain.ContextSourcePoint{ThreadID: srcID}
+	if sourceRun != nil {
+		rid := sourceRun.ID
+		srcPoint.RunID = &rid
+	}
+	if srcPT != nil && srcPT.NativeThreadRef != nil {
+		srcPoint.ProviderThreadRef = cloneProviderRef(srcPT.NativeThreadRef)
+	}
+
+	srcInst, tgtInst := srcProj.Thread.ProviderInstanceID, targetModelSel.InstanceID
+	transfer := domain.ContextTransfer{
+		ID:                       domain.ContextTransferID(change.id("xfr")),
+		Type:                     domain.ContextTransferFork,
+		SourceThreadID:           srcID,
+		TargetThreadID:           targetID,
+		SourcePoint:              srcPoint,
+		SourceProviderInstanceID: &srcInst,
+		TargetProviderInstanceID: &tgtInst,
+		Status:                   domain.ContextTransferResolvedPortable,
+		Resolution:               &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)},
+		CreatedBy:                createdBy,
+		CreatedAt:                now,
+		UpdatedAt:                now,
+	}
+
+	change.proj.Thread.ProviderInstanceID = tgtInst
+	if err := change.emit(domain.EventThreadCreated, targetThread, nil, nil); err != nil {
+		return ForkThreadResult{}, err
+	}
+
+	history := resolution.Handoff
+	if resolution.Strategy == handoff.StrategyNativeFork {
+		transfer.Status = domain.ContextTransferResolvedNative
+		transfer.Resolution.ProviderThreadRef = srcPoint.ProviderThreadRef
+		history = handoff.BuildHandoffAt(&srcProj, srcPoint.RunID, handoff.EffectiveBudget(maxChars, caps), now)
+	}
+	appended, stored, err := appendTransfer(change, transfer, *history, forkOrigin)
+	if err != nil {
+		return ForkThreadResult{}, err
+	}
+	if resolution.Handoff != nil {
+		resolution.Handoff = &stored
+	}
+
+	return ForkThreadResult{
+		TargetThreadID: targetID,
+		Projection:     *change.proj,
+		Strategy:       resolution.Strategy,
+		Transfer:       appended,
+		Handoff:        resolution.Handoff,
+	}, nil
+}
+
+func (e *Transfers) resolveForkWorkspace(
+	ctx context.Context,
+	srcProj domain.ThreadProjection,
+	targetThreadID domain.ThreadID,
+	strategy *domain.WorkspaceStrategy,
+) (threadWorkspace, error) {
+	if strategy == nil || strategy.Type == "" || strategy.Type == "existing_worktree" {
+		wtPath := srcProj.Thread.WorktreePath
+		branch := srcProj.Thread.Branch
+		if strategy != nil {
+			wtPath = cmp.Or(strings.TrimSpace(strategy.WorktreePath), wtPath)
+			branch = cmp.Or(strings.TrimSpace(strategy.Branch), branch)
+		}
+		return threadWorkspace{branch: branch, worktreePath: wtPath, owned: srcProj.Thread.WorktreeOwned && wtPath == srcProj.Thread.WorktreePath}, nil
+	}
+	switch strategy.Type {
+	case "root":
+		return threadWorkspace{}, nil
+	case domain.WorkspaceStrategyWorktree:
+		project, ok, err := e.store.Projects().Get(ctx, srcProj.Thread.ProjectID, false)
+		if err != nil {
+			return threadWorkspace{}, err
+		}
+		if !ok {
+			return threadWorkspace{}, ErrProjectNotFound
+		}
+		baseRef := strings.TrimSpace(strategy.BaseRef)
+		if baseRef == "" {
+			cwd, err := e.workspacesService.resolveThreadCwd(ctx, srcProj)
+			if err != nil {
+				return threadWorkspace{}, err
+			}
+			head, err := checkpoint.HeadCommit(ctx, cwd)
+			if err != nil {
+				return threadWorkspace{}, err
+			}
+			baseRef = head
+		}
+		return provisionThreadWorkspace(ctx, project, targetThreadID, CreateThreadInput{
+			CreateWorktree: true,
+			Branch:         strategy.Branch,
+			BaseBranch:     baseRef,
+			WorktreePath:   strategy.WorktreePath,
+		})
+	default:
+		return threadWorkspace{}, fmt.Errorf("%w: unsupported fork workspace strategy %q", ErrCommandRejected, strategy.Type)
+	}
+}
+
+func resolveForkSourcePoint(srcProj *domain.ThreadProjection, sp domain.ThreadForkSourcePoint) (*domain.Run, bool, bool, error) {
+	switch sp.Type {
+	case "run":
+		run := findRun(srcProj, sp.RunID)
+		if run == nil {
+			return nil, false, false, fmt.Errorf("%w: %s", ErrRunNotFound, sp.RunID)
+		}
+		return run, true, false, nil
+	case "checkpoint":
+		cp := findCheckpoint(srcProj, sp.CheckpointID)
+		if cp == nil {
+			return nil, false, false, fmt.Errorf("%w: %s", ErrCheckpointNotFound, sp.CheckpointID)
+		}
+		if cp.RunID != nil {
+			return findRun(srcProj, *cp.RunID), true, false, nil
+		}
+		return nil, true, cp.OrdinalWithinScope == 0, nil
+	default:
+		for _, r := range slices.Backward(srcProj.Runs) {
+			if r.Status == domain.RunStatusCompleted || r.Status == domain.RunStatusWaiting ||
+				r.Status == domain.RunStatusInterrupted || r.Status == domain.RunStatusFailed {
+				return &r, false, false, nil
+			}
+		}
+		return nil, false, false, nil
+	}
+}
+
+func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitchCommand) (SwitchProviderResult, error) {
+	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdProviderSwitch)
+	scope := commandScope{BaseCommand: cmd.BaseCommand}
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SwitchProviderResult, error) {
+		targetAdapter, err := e.registry.MustGet(cmd.ModelSelection.InstanceID)
+		if err != nil {
+			return SwitchProviderResult{}, err
+		}
+		sourceAdapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return SwitchProviderResult{}, err
+		}
+		return e.policy.DecideProviderSwitch(state.target, cmd, sourceAdapter.InstanceID(), targetAdapter.Capabilities(), e.maxHandoffChars)
+	})
+	if err != nil {
+		return SwitchProviderResult{}, err
+	}
+	if res.duplicate {
+		return e.recordedTransfer(ctx, res.receipt)
+	}
+	result := res.value
+	result.Receipt = res.receipt
+	return result, nil
+}
+
+func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.ProviderSwitchCommand, srcInst domain.ProviderInstanceID, caps domain.ProviderCapabilities, maxChars int) (SwitchProviderResult, error) {
+	proj, now := change.proj, change.now
+	tgtInst := cmd.ModelSelection.InstanceID
+	if proj.Thread.DeletedAt != nil {
+		return SwitchProviderResult{}, ErrThreadDeleted
+	}
+	if active := p.ActiveRun(proj); active != nil {
+		return SwitchProviderResult{}, fmt.Errorf("%w: cannot switch provider while run %s is %s", ErrActiveRunInProgress, active.ID, active.Status)
+	}
+
+	if err := p.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, tgtInst, caps); err != nil {
+		return SwitchProviderResult{}, err
+	}
+
+	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
+		SourceProjection:   proj,
+		SourceInstanceID:   srcInst,
+		TargetInstanceID:   tgtInst,
+		TargetCapabilities: caps,
+		MaxChars:           maxChars,
+		Now:                now,
+	})
+
+	if err := change.emit(domain.EventThreadProviderSwitched, ThreadProviderSwitchedPayload{
+		ProviderInstanceID: tgtInst,
+		ModelSelection:     cmd.ModelSelection,
+		ClearActiveThread:  resolution.Strategy == handoff.StrategyPortableContext,
+	}, nil, nil); err != nil {
+		return SwitchProviderResult{}, err
+	}
+
+	transfer := domain.ContextTransfer{
+		ID:                       domain.ContextTransferID(change.id("xfr")),
+		Type:                     domain.ContextTransferProviderHandoff,
+		SourceThreadID:           cmd.ThreadID,
+		TargetThreadID:           cmd.ThreadID,
+		SourcePoint:              domain.ContextSourcePoint{ThreadID: cmd.ThreadID},
+		SourceProviderInstanceID: &srcInst,
+		TargetProviderInstanceID: &tgtInst,
+		Resolution:               &domain.ContextTransferResolution{Strategy: string(resolution.Strategy)},
+		CreatedBy:                domain.ActorUser,
+		CreatedAt:                now,
+		UpdatedAt:                now,
+	}
+	if resolution.Handoff == nil {
+		transfer.Status = domain.ContextTransferConsumed
+		transfer.ConsumedAt = &now
+		if err := change.emit(domain.EventContextTransferCreated, transfer, nil, nil); err != nil {
+			return SwitchProviderResult{}, err
+		}
+	} else {
+		transfer.Status = domain.ContextTransferResolvedPortable
+		if err := supersedeContext(change); err != nil {
+			return SwitchProviderResult{}, err
+		}
+		appended, history, err := appendTransfer(change, transfer, *resolution.Handoff, nil)
+		if err != nil {
+			return SwitchProviderResult{}, err
+		}
+		transfer, resolution.Handoff = appended, &history
+		if err := retargetQueued(change, cmd.ModelSelection); err != nil {
+			return SwitchProviderResult{}, err
+		}
+		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
+			Type:   domain.EffectProviderSessionDetach,
+			Reason: fmt.Sprintf("Switched provider from %s to %s", srcInst, tgtInst),
+		})
+	}
+
+	return SwitchProviderResult{
+		Strategy: resolution.Strategy,
+		Transfer: transfer,
+		Handoff:  resolution.Handoff,
+	}, nil
+}
+
+func (e *Transfers) recordedTransfer(ctx context.Context, receipt domain.CommandReceipt) (SwitchProviderResult, error) {
+	res := SwitchProviderResult{Receipt: receipt, Duplicate: true}
+	events, err := e.store.Events().Read(ctx, store.EventQuery{CommandID: receipt.CommandID})
+	if err != nil {
+		return SwitchProviderResult{}, err
+	}
+	for _, se := range events {
+		switch se.Event.Type {
+		case domain.EventContextTransferCreated:
+			transfer, err := decodePayload[domain.ContextTransfer](se.Event)
+			if err != nil {
+				return SwitchProviderResult{}, err
+			}
+			res.Transfer = transfer
+			if transfer.Resolution != nil {
+				res.Strategy = handoff.ResolutionStrategy(transfer.Resolution.Strategy)
+			}
+		case domain.EventContextHandoffUpdated:
+			h, err := decodePayload[domain.ContextHandoff](se.Event)
+			if err != nil {
+				return SwitchProviderResult{}, err
+			}
+			res.Handoff = &h
+		}
+	}
+	if res.Transfer.ID == "" {
+		return SwitchProviderResult{}, fmt.Errorf("no transfer recorded for command %s", receipt.CommandID)
+	}
+	if res.Strategy == handoff.StrategyNativeFork {
+		res.Handoff = nil
+	}
+	return res, nil
+}

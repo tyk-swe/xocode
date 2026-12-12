@@ -38,7 +38,7 @@ func (input *workflowInput) UnmarshalJSON(raw []byte) error {
 }
 
 func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput) (any, error) {
-	wfStore := b.backend.Engine.Store().Workflows()
+	wfStore := b.backend.Store.Workflows()
 	switch input.Action {
 	case "list":
 		runs, err := wfStore.ListRuns(ctx, store.WorkflowRunFilter{
@@ -112,7 +112,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		run, err := runner.Signal(ctx, wait, input.Value)
 		return map[string]any{"run": run}, err
 	case "start":
-		proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, b.scope.ProjectID, false)
+		proj, ok, err := b.backend.Store.Projects().Get(ctx, b.scope.ProjectID, false)
 		if err != nil || !ok {
 			return nil, fail(ErrCodeOrchestrationError, "project not found for workflow start")
 		}
@@ -153,7 +153,7 @@ func (b *toolkitBuilder) listHooks(ctx context.Context) (any, error) {
 	if err := requireHostAccessCaller(ctx, b.backend, b.scope, op); err != nil {
 		return nil, err
 	}
-	proj, ok, err := b.backend.Engine.Store().Projects().Get(ctx, b.scope.ProjectID, false)
+	proj, ok, err := b.backend.Store.Projects().Get(ctx, b.scope.ProjectID, false)
 	if err != nil || !ok {
 		return nil, fail(ErrCodeOrchestrationError, "project not found for workflow hooks")
 	}
@@ -185,7 +185,7 @@ func (b *toolkitBuilder) workflowRunner(op string) (*workflow.Runner, error) {
 }
 
 func (b *toolkitBuilder) projectQuestions(ctx context.Context, runID domain.WorkflowRunID) ([]domain.WorkflowAsk, error) {
-	wfStore := b.backend.Engine.Store().Workflows()
+	wfStore := b.backend.Store.Workflows()
 	if runID == "" {
 		asks, err := wfStore.ListProjectPendingAsks(ctx, b.scope.ProjectID)
 		return asks, mapOrchestratorError(err)
@@ -199,7 +199,7 @@ func (b *toolkitBuilder) projectQuestions(ctx context.Context, runID domain.Work
 }
 
 func (b *toolkitBuilder) projectRun(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, error) {
-	run, ok, err := b.backend.Engine.Store().Workflows().GetRun(ctx, runID)
+	run, ok, err := b.backend.Store.Workflows().GetRun(ctx, runID)
 	if err != nil {
 		return domain.WorkflowRun{}, mapOrchestratorError(err)
 	}

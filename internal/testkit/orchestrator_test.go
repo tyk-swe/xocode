@@ -78,7 +78,7 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("expected decoupled turn-end checkpoint linked on completed run")
 	}
 
-	proj, ok, err := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	if err != nil || !ok {
 		t.Fatalf("get projection: %v (ok=%v)", err, ok)
 	}
@@ -109,7 +109,7 @@ func TestScenario1_SendStreamToolsCheckpointAndDiff(t *testing.T) {
 		t.Fatalf("expected hidden refs 0 and 1, got %+v", refs)
 	}
 
-	diffRes, err := h.Engine.DiffCheckpoint(context.Background(), tid, *finalRun.CheckpointID, false)
+	diffRes, err := h.Engine.Checkpoints.DiffCheckpoint(context.Background(), tid, *finalRun.CheckpointID, false)
 	check.NoError(t, err, "DiffCheckpoint")
 	if len(diffRes.Files) != 2 || !strings.Contains(diffRes.Patch, "+version 1") || !strings.Contains(diffRes.Patch, "+hello checkpoint") {
 		t.Fatalf("unexpected diff result: files=%+v patch=%s", diffRes.Files, diffRes.Patch)
@@ -188,13 +188,13 @@ func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 		},
 	}
 
-	res1, err := h.Engine.SendMessage(context.Background(), cmd)
+	res1, err := h.Engine.Runs.SendMessage(context.Background(), cmd)
 	check.NoError(t, err, "first SendMessage")
 	if res1.Duplicate {
 		t.Fatalf("first call must not be duplicate")
 	}
 
-	res2, err := h.Engine.SendMessage(context.Background(), cmd)
+	res2, err := h.Engine.Runs.SendMessage(context.Background(), cmd)
 	check.NoError(t, err, "second SendMessage")
 	if !res2.Duplicate {
 		t.Fatalf("second call with same CommandID must return Duplicate=true")
@@ -205,7 +205,7 @@ func TestScenario2_CommandReceiptIdempotency(t *testing.T) {
 
 	h.WaitForRun(tid, *res1.RunID)
 
-	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	if len(proj.Runs) != 1 {
 		t.Fatalf("expected exactly 1 run despite duplicate command, got %d", len(proj.Runs))
 	}
@@ -264,7 +264,7 @@ func TestScenario3_QueueDrainSteerAndInterrupt(t *testing.T) {
 		t.Fatalf("expected queued run 2 auto-drained and completed, got %s", run2Final.Status)
 	}
 
-	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	var sawSteered, sawTurn2 bool
 	for _, m := range proj.Messages {
 		if m.Role == domain.MessageRoleAssistant && strings.Contains(m.Text, "[steered: Focus on edge cases]") {
@@ -460,14 +460,14 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	h.WriteFile("app.txt", "mutated by non-rollback provider\n")
 	h.WaitForRun(tNoRB.Thread.ID, *rA.RunID)
 
-	projNoRB, _, _ := h.Engine.GetThreadProjection(context.Background(), tNoRB.Thread.ID)
+	projNoRB, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tNoRB.Thread.ID)
 	var baseCPID domain.CheckpointID
 	for _, cp := range projNoRB.Checkpoints {
 		if cp.OrdinalWithinScope == 0 {
 			baseCPID = cp.ID
 		}
 	}
-	_, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	_, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tNoRB.Thread.ID, Type: domain.CmdCheckpointRollback},
 		CheckpointID: baseCPID,
 		RestoreFiles: true,
@@ -505,7 +505,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	h.WriteFile("extra.txt", "should disappear on rollback\n")
 	h.WaitForRun(tid, *r2.RunID)
 
-	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	var cp1 domain.Checkpoint
 	for _, cp := range proj.Checkpoints {
 		if cp.OrdinalWithinScope == 1 {
@@ -517,7 +517,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	}
 
 	sibling := h.CreateThread("Sibling sharing workspace")
-	_, err = h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	_, err = h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		ScopeID:      cp1.ScopeID,
 		CheckpointID: cp1.ID,
@@ -534,7 +534,7 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: sibling.Thread.ID, Type: domain.CmdThreadDelete},
 	})
 
-	_, err = h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	_, err = h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		ScopeID:      cp1.ScopeID,
 		CheckpointID: cp1.ID,
@@ -579,12 +579,12 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	if nextRun.CheckpointID == nil {
 		t.Fatal("expected a checkpoint for the turn after rollback")
 	}
-	turnDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, false)
+	turnDiff, err := h.Engine.Checkpoints.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, false)
 	check.NoError(t, err, "diff after rollback")
 	if !strings.Contains(turnDiff.Patch, "-version 1\n+version 3\n") {
 		t.Fatalf("turn diff did not use the surviving checkpoint:\n%s", turnDiff.Patch)
 	}
-	fullDiff, err := h.Engine.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, true)
+	fullDiff, err := h.Engine.Checkpoints.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, true)
 	check.NoError(t, err, "full diff after rollback")
 	if !strings.Contains(fullDiff.Patch, "-version 0\n+version 3\n") {
 		t.Fatalf("full diff did not use the baseline:\n%s", fullDiff.Patch)
@@ -617,7 +617,7 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	r1 := h.Send(src.Thread.ID, "Analyze authentication module")
 	h.WaitForRun(src.Thread.ID, *r1.RunID)
 
-	nativeFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+	nativeFork, err := h.Engine.Transfers.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdThreadFork),
 		SourceThreadID: src.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -634,7 +634,7 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	}
 
 	acpAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Continued on ACP."}})
-	portableFork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+	portableFork, err := h.Engine.Transfers.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdThreadFork),
 		SourceThreadID: src.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -654,7 +654,7 @@ func TestScenario6_ForkAndMidThreadProviderSwitch(t *testing.T) {
 	}
 
 	codexAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Codex took over cleanly."}})
-	sw, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
+	sw, err := h.Engine.Transfers.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
 		BaseCommand:    domain.NewBaseCommand(src.Thread.ID, domain.CmdProviderSwitch),
 		ModelSelection: domain.ModelSelection{InstanceID: "codex", Model: "gpt-5-codex"},
 	})
@@ -686,7 +686,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 	request := func(c *domain.DelegatedTaskRequestCommand) { c.CommandID = commandID }
 	task := mustDelegate(h, pid, "Audit security headers", request)
 
-	child, ok, err := h.Engine.GetThreadProjection(ctx, task.ChildThreadID)
+	child, ok, err := h.Engine.Threads.GetThreadProjection(ctx, task.ChildThreadID)
 	if err != nil || !ok {
 		t.Fatalf("get child projection: %v", err)
 	}
@@ -694,7 +694,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 	if !lineage.IsDelegatedTask() || lineage.RootThreadID != pid || *lineage.ParentThreadID != pid {
 		t.Fatalf("unexpected child lineage: %+v", lineage)
 	}
-	listed, err := h.Engine.ListThreadShells(ctx, store.ThreadListFilter{})
+	listed, err := h.Engine.Threads.ListThreadShells(ctx, store.ThreadListFilter{})
 	check.NoError(t, err, "ListThreadShells")
 	if len(listed) != 1 || listed[0].ID != pid {
 		t.Fatalf("expected only the parent in the thread list, got %+v", listed)
@@ -725,7 +725,7 @@ func TestScenario7_ADelegatedTaskWakesItsParentOnce(t *testing.T) {
 		t.Fatalf("repeat completion: %v", err)
 	}
 	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
-	settled, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	settled, _, _ := h.Engine.Threads.GetThreadProjection(ctx, pid)
 	if len(settled.Runs) != 2 || settled.Runs[1].Status != domain.RunStatusCompleted ||
 		taskByID(settled, task.SubagentID).Status != domain.SubagentStatusCompleted {
 		t.Fatalf("expected exactly one completed result turn, got runs=%+v tasks=%+v", settled.Runs, settled.Subagents)
@@ -756,7 +756,7 @@ func TestScenario7_ADelegatedTaskWaitsForItsBackgroundSubagents(t *testing.T) {
 	child.finishTurn()
 	waitForSettledEffects(t, h, pid)
 
-	parent, _, _ := h.Engine.GetThreadProjection(context.Background(), pid)
+	parent, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), pid)
 	if status := taskByID(parent, task.SubagentID).Status; status != domain.SubagentStatusRunning {
 		t.Fatalf("expected the task to wait for its background subagent, got %s", status)
 	}
@@ -783,7 +783,7 @@ func TestScenario7_ATaskThatChangesOnlyOptionsKeepsTheParentModel(t *testing.T) 
 		c.ModelSelection = domain.ModelSelection{Options: map[string]any{"effort": "high"}}
 	})
 
-	child, _, err := h.Engine.GetThreadProjection(context.Background(), task.ChildThreadID)
+	child, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), task.ChildThreadID)
 	check.NoError(t, err, "load the task thread")
 	want := domain.ModelSelection{
 		InstanceID: selection.InstanceID,
@@ -857,7 +857,7 @@ func TestScenario7_DelegationStaysWithinTheRunningTurnAndItsPermissions(t *testi
 		}
 	}
 	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
-	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, pid)
 	if len(proj.Runs) != 1 {
 		t.Fatalf("expected an interrupted parent not to be woken, got %+v", proj.Runs)
 	}
@@ -953,7 +953,7 @@ func TestScenario7_AResultTheParentReadWakesItOnlyIfItAskedForAlways(t *testing.
 			t.Fatalf("acknowledge %s: %v", task, err)
 		}
 	}
-	read, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	read, _, _ := h.Engine.Threads.GetThreadProjection(ctx, pid)
 	if reader := taskByID(read, settled.SubagentID).ObservedByRunID; reader == nil || *reader != parentRun {
 		t.Fatalf("expected the running turn to be recorded as the reader, got %v", reader)
 	}
@@ -963,7 +963,7 @@ func TestScenario7_AResultTheParentReadWakesItOnlyIfItAskedForAlways(t *testing.
 	heal()
 	h.Restart()
 
-	restarted, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	restarted, _, _ := h.Engine.Threads.GetThreadProjection(ctx, pid)
 	queued := restarted.QueuedPrompts()
 	wakes := func(run domain.Run) bool {
 		return slices.ContainsFunc(restarted.Messages, func(m domain.ConversationMessage) bool {
@@ -1006,7 +1006,7 @@ func TestScenario7_WaitingOnAThreadCoversItsDelegatedTasks(t *testing.T) {
 
 	h.Send(task.ChildThreadID, "finish", steer)
 	check.NoError(t, <-waited, "WaitThreadSettled")
-	proj, _, _ := h.Engine.GetThreadProjection(ctx, pid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, pid)
 	if len(proj.Runs) != 2 || proj.Runs[1].Status != domain.RunStatusCompleted {
 		t.Fatalf("expected waiting to end after the result turn, got %+v", proj.Runs)
 	}
@@ -1027,7 +1027,7 @@ func TestScenario9_DeletingAParentRemovesItsDelegatedThreadsButNotItsForks(t *te
 		c.Workspace = &domain.WorkspaceStrategy{Type: domain.WorkspaceStrategyWorktree}
 	})
 	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
-	child, _, _ := h.Engine.GetThreadProjection(ctx, task.ChildThreadID)
+	child, _, _ := h.Engine.Threads.GetThreadProjection(ctx, task.ChildThreadID)
 	worktree := child.Thread.WorktreePath
 	if _, err := os.Stat(filepath.Join(worktree, "app.txt")); worktree == "" || worktree == h.RepoDir || err != nil {
 		t.Fatalf("expected the task to get its own checkout of HEAD, got %q: %v", worktree, err)
@@ -1045,7 +1045,7 @@ func TestScenario9_DeletingAParentRemovesItsDelegatedThreadsButNotItsForks(t *te
 	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected the task checkout to be removed, got %v", err)
 	}
-	fork, _, _ := h.Engine.GetThreadProjection(ctx, forkID)
+	fork, _, _ := h.Engine.Threads.GetThreadProjection(ctx, forkID)
 	if fork.Thread.DeletedAt != nil || !h.FileExists("uncommitted.txt") {
 		t.Fatalf("expected the fork and the parent's files to survive, deleted=%v", fork.Thread.DeletedAt)
 	}
@@ -1139,7 +1139,7 @@ func TestScenario9_ADelegatedCheckoutStartsFromTheParentsCommit(t *testing.T) {
 	})
 	waitForRunningTurn(h, task.ChildThreadID, task.ChildRunID)
 
-	child, _, _ := h.Engine.GetThreadProjection(context.Background(), task.ChildThreadID)
+	child, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), task.ChildThreadID)
 	content, err := os.ReadFile(filepath.Join(child.Thread.WorktreePath, "parent.txt"))
 	if err != nil || string(content) != "committed by the parent" || child.Thread.WorktreePath == parent.WorktreePath {
 		t.Fatalf("expected a separate checkout of the parent's commit, got %q %q: %v", child.Thread.WorktreePath, content, err)
@@ -1180,7 +1180,7 @@ func delegateTask(
 	for _, opt := range opts {
 		opt(&cmd)
 	}
-	return h.Engine.SpawnSubagent(context.Background(), cmd)
+	return h.Engine.Delegation.SpawnSubagent(context.Background(), cmd)
 }
 
 func mustDelegate(
@@ -1388,7 +1388,7 @@ func TestScenario8_CrashAndProcessLossRecovery(t *testing.T) {
 		t.Fatalf("expected dead-process effect cancelled, got found=%v status=%s err=%v", found, effRow.Status, err)
 	}
 
-	recovered, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	recovered, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	if recovered.Runs[0].Status != domain.RunStatusInterrupted || recovered.Runs[0].RecoveryNote == "" {
 		t.Fatalf("expected stale run interrupted with recovery note, got %+v", recovered.Runs[0])
 	}
@@ -1481,7 +1481,7 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 	first := h.Send(sourceID, "Work inside the worktree")
 	h.WaitForRun(sourceID, *first.RunID)
 
-	fork, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+	fork, err := h.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: sourceID, Type: domain.CmdThreadFork},
 		SourceThreadID: sourceID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -1496,7 +1496,7 @@ func TestScenario9_SharedWorktreeSurvivesUntilItsLastThreadIsDeleted(t *testing.
 		t.Fatalf("deleting a fork removed the source thread's uncommitted work: %v", err)
 	}
 
-	second, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+	second, err := h.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: sourceID, Type: domain.CmdThreadFork},
 		SourceThreadID: sourceID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -1585,7 +1585,7 @@ func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
 		BaseBranch:     "main",
 		WorktreePath:   filepath.Join(h.TempDir, "wt-doomed"),
 	}
-	if _, err := h.Engine.CreateThread(ctx, input); err == nil {
+	if _, err := h.Engine.Threads.CreateThread(ctx, input); err == nil {
 		t.Fatal("expected the injected storage failure to fail CreateThread")
 	}
 	if _, err := os.Stat(input.WorktreePath); !errors.Is(err, os.ErrNotExist) {
@@ -1595,7 +1595,7 @@ func TestScenario9_FailedCreateRemovesTheWorktreeItMade(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_threads`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
-	if _, err := h.Engine.CreateThread(ctx, input); err != nil {
+	if _, err := h.Engine.Threads.CreateThread(ctx, input); err != nil {
 		t.Fatalf("retrying the same create must work after the failure: %v", err)
 	}
 }
@@ -1649,13 +1649,13 @@ func TestScenario9_DeletingAThreadPurgesItsTranscript(t *testing.T) {
 			t.Errorf("the deleted thread's storage still holds %q", text)
 		}
 	}
-	rebuilt, found, err := h.Engine.RebuildThreadProjection(ctx, id)
+	rebuilt, found, err := h.Engine.Threads.RebuildThreadProjection(ctx, id)
 	if err != nil || !found || rebuilt.Thread.DeletedAt == nil {
 		t.Fatalf("the remaining events should rebuild the tombstone: found=%v err=%v", found, err)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := h.Engine.WaitForRun(waitCtx, id, *sent.RunID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
+	if _, err := h.Engine.Runs.WaitForRun(waitCtx, id, *sent.RunID); !errors.Is(err, orchestrator.ErrThreadDeleted) {
 		t.Fatalf("waiting on a purged thread should report the deletion, got %v", err)
 	}
 }
@@ -1746,7 +1746,7 @@ func TestScenario3_FailedInterruptStopsTheSessionAndSettlesTheRun(t *testing.T) 
 	if run := h.WaitForRun(tid, *next.RunID); run.Status != domain.RunStatusCompleted {
 		t.Fatalf("expected the next turn to complete on a new session, got %s", run.Status)
 	}
-	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	before, after := activeAttempt(proj, *stuck.RunID), activeAttempt(proj, *next.RunID)
 	if before.ProviderSessionID == nil || after.ProviderSessionID == nil || *before.ProviderSessionID == *after.ProviderSessionID {
 		t.Fatalf("expected the stubborn session to be replaced, before=%v after=%v", before.ProviderSessionID, after.ProviderSessionID)
@@ -1768,7 +1768,7 @@ func TestScenario3_AStopTheProviderNeverConfirmsCanBeForced(t *testing.T) {
 			tid := h.CreateThread("Hung", onInstance(hung)).Thread.ID
 			stuck := *h.Send(tid, "never stops").RunID
 			waitForRunningRun(h, tid, stuck)
-			if _, err := h.Engine.SetBackgroundWait(ctx, tid, []string{"bg_watch"}, true); err != nil {
+			if _, err := h.Engine.Runs.SetBackgroundWait(ctx, tid, []string{"bg_watch"}, true); err != nil {
 				t.Fatalf("SetBackgroundWait: %v", err)
 			}
 			if _, err := h.Engine.Dispatch(ctx, domain.RunInterruptCommand{
@@ -1795,7 +1795,7 @@ func TestScenario3_AStopTheProviderNeverConfirmsCanBeForced(t *testing.T) {
 			if run := h.WaitForRun(tid, *next.RunID); run.Status != domain.RunStatusCompleted {
 				t.Fatalf("expected the message sent after the stop to run, got %s", run.Status)
 			}
-			proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+			proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, tid)
 			before, after := activeAttempt(proj, stuck), activeAttempt(proj, *next.RunID)
 			if before.ProviderSessionID == nil || after.ProviderSessionID == nil || *before.ProviderSessionID == *after.ProviderSessionID {
 				t.Fatalf("expected the hung session to be ended, before=%v after=%v", before.ProviderSessionID, after.ProviderSessionID)
@@ -1889,7 +1889,7 @@ func TestScenario4_UnconfirmedAnswerIsReportedWithoutReopeningTheRequest(t *test
 			}
 
 			waitForSettledEffects(t, h, tid)
-			proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+			proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 			if !hasErrorItem(proj, *sent.RunID, "Answer delivery not confirmed") {
 				t.Fatalf("expected the lost answer to be reported, items=%+v", proj.TurnItems)
 			}
@@ -1915,7 +1915,7 @@ func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T
 	if run := h.WaitForRun(tid, *first.RunID); run.Status != domain.RunStatusCompleted {
 		t.Fatalf("expected the run to complete without a checkpoint, got %s", run.Status)
 	}
-	proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	if len(proj.Checkpoints) != 1 || proj.Checkpoints[0].Status != domain.CheckpointStatusError {
 		t.Fatalf("expected one checkpoint recording the failure, got %+v", proj.Checkpoints)
 	}
@@ -1925,7 +1925,7 @@ func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T
 	h.WaitForRun(tid, *second.RunID)
 	third := h.Send(tid, "Third change")
 	h.WaitForRun(tid, *third.RunID)
-	proj, _, _ = h.Engine.GetThreadProjection(context.Background(), tid)
+	proj, _, _ = h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 	var target domain.Checkpoint
 	for _, cp := range proj.Checkpoints {
 		if cp.Status == domain.CheckpointStatusReady && cp.RunID != nil && *cp.RunID == *second.RunID {
@@ -1933,7 +1933,7 @@ func TestScenario5_UnwritableCheckpointResultsDoNotLeaveWorkPending(t *testing.T
 		}
 	}
 	rejectEvents(t, h, "reject_rollbacks", `NEW.event_type = 'checkpoint.rollback-completed'`)
-	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		ScopeID:      target.ScopeID,
 		CheckpointID: target.ID,
@@ -1974,7 +1974,7 @@ func TestScenario8_ARecoveredCheckpointCaptureKeepsTheSnapshotItRecorded(t *test
 	h.Restart()
 	waitForSettledEffects(t, h, tid)
 
-	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, tid)
 	cp := findCheckpointByID(proj, *run.CheckpointID)
 	if cp == nil {
 		t.Fatalf("checkpoint %s is gone after the restart", *run.CheckpointID)
@@ -1997,10 +1997,10 @@ func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T)
 	ingest := func(ev provider.ProviderEvent) domain.Run {
 		t.Helper()
 		ev.ThreadID = tid
-		if err := h.Engine.IngestProviderEvent(context.Background(), ev); err != nil {
+		if err := h.Engine.Runtime.IngestProviderEvent(context.Background(), ev); err != nil {
 			t.Fatalf("ingest %s: %v", ev.Type, err)
 		}
-		proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+		proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 		return runByID(proj, *sent.RunID)
 	}
 
@@ -2036,7 +2036,7 @@ func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
 	source := h.CreateThread("Source").Thread.ID
 	first := h.Send(source, "Investigate")
 	h.WaitForRun(source, *first.RunID)
-	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+	fork, err := h.Engine.Transfers.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: source, Type: domain.CmdThreadFork},
 		SourceThreadID: source,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -2078,7 +2078,7 @@ func TestScenario8_UnwritableProviderEventsFailWaiters(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := h.Engine.WaitForRun(ctx, tid, *sent.RunID); !errors.Is(err, orchestrator.ErrPersistence) {
+	if _, err := h.Engine.Runs.WaitForRun(ctx, tid, *sent.RunID); !errors.Is(err, orchestrator.ErrPersistence) {
 		t.Fatalf("expected ErrPersistence, got %v", err)
 	}
 }
@@ -2172,7 +2172,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 			waitForSettledEffects(t, h, tid)
 
 			agent := h.Send(tid, "from an agent", func(c *domain.MessageDispatchCommand) { c.CreatedBy = domain.ActorAgent })
-			proj, _, _ := h.Engine.GetThreadProjection(context.Background(), tid)
+			proj, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 			for _, id := range []domain.RunID{*second.RunID, *third.RunID, *agent.RunID} {
 				if run := runByID(proj, id); run.Status != domain.RunStatusQueued || !run.QueueHeld {
 					t.Fatalf("expected run %s to stay queued and held, got %s held=%v", id, run.Status, run.QueueHeld)
@@ -2190,7 +2190,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 			if got := startedTexts(h.Mock); !slices.Equal(got, want) {
 				t.Fatalf("turns started as %q, want %q", got, want)
 			}
-			proj, _, _ = h.Engine.GetThreadProjection(context.Background(), tid)
+			proj, _, _ = h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 			order := []domain.RunID{*first.RunID, *second.RunID, *third.RunID, *agent.RunID, *fourth.RunID}
 			latest := 0
 			for _, item := range proj.VisibleTurnItems {
@@ -2242,7 +2242,7 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 	}
 	h.WaitForRun(tid, *third.RunID)
 	waitForSettledEffects(t, h, tid)
-	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, tid)
 	for _, id := range []domain.RunID{*second.RunID, *fourth.RunID} {
 		if run := runByID(proj, id); run.Status != domain.RunStatusQueued || !run.QueueHeld {
 			t.Fatalf("expected run %s to stay held after starting another, got %s held=%v", id, run.Status, run.QueueHeld)
@@ -2260,7 +2260,7 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 	proj = h.WaitFor(tid, "checkpoint of the fourth run", func(p domain.ThreadProjection) bool {
 		return checkpointAfter(p, *fourth.RunID) != ""
 	})
-	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  base,
 		CheckpointID: checkpointAfter(proj, *fourth.RunID),
 		RestoreFiles: true,
@@ -2333,11 +2333,11 @@ func TestScenario3_ArchivingAndSettlingNeedAnIdleThread(t *testing.T) {
 	waitForTask(h, tid, child.SubagentID, domain.SubagentStatusInterrupted)
 
 	check.NoError(t, archive(), "ArchiveThread")
-	proj, _, _ := h.Engine.GetThreadProjection(ctx, tid)
+	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, tid)
 	if run := runByID(proj, *fourth.RunID); run.Status != domain.RunStatusCancelled {
 		t.Fatalf("expected archiving to cancel the queued run, got %s", run.Status)
 	}
-	if _, err := h.Engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := h.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		MessageID:    domain.NewMessageID(),
 		Text:         "too late",
@@ -2386,7 +2386,7 @@ func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
 			proj := h.WaitFor(tid, "checkpoint of the first run", func(p domain.ThreadProjection) bool {
 				return checkpointAfter(p, *first.RunID) != ""
 			})
-			if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+			if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 				CheckpointID: checkpointAfter(proj, *first.RunID),
 				RestoreFiles: true,
@@ -2398,7 +2398,7 @@ func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
 			close(release)
 			h.WaitFor(tid, "rollback to finish", func(p domain.ThreadProjection) bool { return p.Thread.RollbackRequestID == nil })
 			if tc.stayHeld {
-				proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+				proj, _, _ = h.Engine.Threads.GetThreadProjection(ctx, tid)
 				if run := runByID(proj, *third.RunID); run.Status != domain.RunStatusQueued || !run.QueueHeld {
 					t.Fatalf("expected the message to be held after a failed rollback, got %s held=%v", run.Status, run.QueueHeld)
 				}
@@ -2409,7 +2409,7 @@ func TestScenario5_MessagesSentDuringARollbackAreNotLost(t *testing.T) {
 			if run := h.WaitForRun(tid, *third.RunID); run.Status != domain.RunStatusCompleted {
 				t.Fatalf("expected the message sent during the rollback to run, got %s", run.Status)
 			}
-			proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+			proj, _, _ = h.Engine.Threads.GetThreadProjection(ctx, tid)
 			if got := runByID(proj, *second.RunID).Status; got != tc.second {
 				t.Fatalf("second run is %s, want %s", got, tc.second)
 			}
@@ -2439,7 +2439,7 @@ func TestScenario8_RecoveryHoldsQueuedMessagesLeftBehind(t *testing.T) {
 	_ = st.Close()
 
 	h.Restart()
-	proj, _, _ = h.Engine.GetThreadProjection(ctx, tid)
+	proj, _, _ = h.Engine.Threads.GetThreadProjection(ctx, tid)
 	if run := runByID(proj, *second.RunID); run.Status != domain.RunStatusQueued || !run.QueueHeld {
 		t.Fatalf("expected recovery to hold the queued run, got %s held=%v", run.Status, run.QueueHeld)
 	}
@@ -2791,11 +2791,19 @@ func TestScenario6_ForkIsNotForkedNativelyPastItsForkPoint(t *testing.T) {
 	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
 	source := h.CreateThread("Source", onInstance(adapter)).Thread.ID
 	h.WaitForRun(source, *h.Send(source, "before the fork point").RunID)
-	fork := forkLatest(h, source)
+	cmd := domain.ThreadForkCommand{BaseCommand: domain.NewBaseCommand(source, domain.CmdThreadFork), SourceThreadID: source, SourcePoint: domain.ThreadForkSourcePoint{Type: "latest_stable"}}
+	original, err := h.Engine.Transfers.ForkThread(t.Context(), cmd)
+	check.NoError(t, err, "fork")
+	fork := original.TargetThreadID
 	h.WaitForRun(source, *h.Send(source, "after the fork point").RunID)
 
 	h.WaitForRun(fork, *h.Send(fork, "on the fork").RunID)
 
+	retry, err := h.Engine.Transfers.ForkThread(t.Context(), cmd)
+	check.NoError(t, err, "repeat fork after delivery")
+	if !retry.Duplicate || retry.Strategy != original.Strategy || !reflect.DeepEqual(retry.Transfer, original.Transfer) || !reflect.DeepEqual(retry.Handoff, original.Handoff) || len(retry.Projection.Runs) != 1 {
+		t.Fatalf("retry lost the original fork result or current target state, original %s, retry %s", original.Strategy, retry.Strategy)
+	}
 	if forks := adapter.ForkCalls(); len(forks) != 0 {
 		t.Fatalf("provider forked at its head, past the fork point: %+v", forks)
 	}
@@ -2942,13 +2950,13 @@ func TestScenario4_ModeChangesCannotBypassProviderLimits(t *testing.T) {
 	if !errors.Is(err, orchestrator.ErrCommandRejected) {
 		t.Fatalf("changing provider through the model selection = %v, want rejection", err)
 	}
-	_, err = h.Engine.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+	_, err = h.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: thread}, ModelSelection: other,
 	})
 	if !errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
 		t.Fatalf("switching a plan thread to a provider without plan mode = %v", err)
 	}
-	_, err = h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+	_, err = h.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: thread},
 		SourceThreadID: thread,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -2975,7 +2983,7 @@ func setRuntimeMode(h *ScenarioHarness, threadID domain.ThreadID, mode domain.Ru
 
 func forkLatest(h *ScenarioHarness, source domain.ThreadID) domain.ThreadID {
 	h.T.Helper()
-	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+	fork, err := h.Engine.Transfers.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: source},
 		SourceThreadID: source,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -3006,7 +3014,7 @@ func TestScenario8_WaitingReportsAStallInsteadOfHanging(t *testing.T) {
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"slow ", "reply"}, DelayPerStep: 250 * time.Millisecond})
 	slow := *h.Send(healthy, "take your time").RunID
 	check.NoError(t, h.Engine.WaitIdle(ctx), "a slow turn is not a stall")
-	proj, _, err := h.Engine.GetThreadProjection(ctx, healthy)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, healthy)
 	if err != nil || runByID(proj, slow).Status != domain.RunStatusCompleted {
 		t.Fatalf("waiting should last until the run completes, got %s (err=%v)", runByID(proj, slow).Status, err)
 	}
@@ -3298,7 +3306,7 @@ func TestScenario5_RollbackBeyondTheProviderConversationRebuildsIt(t *testing.T)
 	}
 	late := before.ProviderThread
 	late.Status = domain.ProviderThreadIdle
-	if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+	if err := h.Engine.Runtime.IngestProviderEvent(context.Background(), provider.ProviderEvent{
 		Type:           provider.EventThreadUpdated,
 		ThreadID:       switched,
 		ProviderThread: &late,
@@ -3362,7 +3370,7 @@ func TestScenario5_RollbackWithoutTheTargetTurnLeavesTheWorkspaceAlone(t *testin
 		return turn.RunAttemptID != nil && *turn.RunAttemptID == attempt
 	})
 	check.NoError(t, h.Store.Projections().Upsert(context.Background(), proj, 1000), "forget the first turn")
-	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid},
 		CheckpointID: checkpointAfter(proj, first),
 		RestoreFiles: true,
@@ -3383,7 +3391,7 @@ func TestScenario5_RollbackRefusesToRestoreFilesOfASiblingProject(t *testing.T) 
 	threadIn := func(dir string) domain.ThreadID {
 		t.Helper()
 		h.WriteFile(filepath.Join(dir, "README.md"), "# "+dir+"\n")
-		project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, dir)})
+		project, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, dir)})
 		if err != nil {
 			t.Fatalf("AddProject(%s): %v", dir, err)
 		}
@@ -3395,7 +3403,7 @@ func TestScenario5_RollbackRefusesToRestoreFilesOfASiblingProject(t *testing.T) 
 	h.WriteFile("second/draft.txt", "unsaved sibling work\n")
 	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
 
-	_, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	_, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
 		CheckpointID: checkpointAfter(proj, done),
 		RestoreFiles: true,
@@ -3414,7 +3422,7 @@ func TestScenario5_AnUnreadableFolderOfAnUnrelatedProjectDoesNotBlockRollback(t 
 	ctx := context.Background()
 	parent := filepath.Join(t.TempDir(), "elsewhere")
 	check.NoError(t, os.MkdirAll(filepath.Join(parent, "project"), 0o755))
-	unrelated, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(parent, "project")})
+	unrelated, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(parent, "project")})
 	check.NoError(t, err, "AddProject")
 	h.CreateThread("Unrelated", func(in *orchestrator.CreateThreadInput) { in.ProjectID = unrelated.ID })
 	check.NoError(t, os.RemoveAll(parent))
@@ -3423,7 +3431,7 @@ func TestScenario5_AnUnreadableFolderOfAnUnrelatedProjectDoesNotBlockRollback(t 
 	done := completeRun(h, target, "change the main project")
 	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
 
-	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
 		CheckpointID: checkpointAfter(proj, done),
 		RestoreFiles: true,
@@ -3441,7 +3449,7 @@ func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testi
 	h := NewScenarioHarness(t)
 	ctx := context.Background()
 	h.WriteFile("app/README.md", "# app\n")
-	project, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, "app")})
+	project, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{WorkspaceRoot: filepath.Join(h.RepoDir, "app")})
 	check.NoError(t, err, "AddProject")
 	inProject := func(in *orchestrator.CreateThreadInput) { in.ProjectID = project.ID }
 	target := h.CreateThread("Main checkout", inProject).Thread.ID
@@ -3455,7 +3463,7 @@ func TestScenario5_RollbackRestoresFilesBesideAWorktreeOfTheSameProject(t *testi
 	done := completeRun(h, target, "change the app")
 	proj := h.WaitFor(target, "checkpoint", func(p domain.ThreadProjection) bool { return checkpointAfter(p, done) != "" })
 
-	if _, err := h.Engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: target, Type: domain.CmdCheckpointRollback},
 		CheckpointID: checkpointAfter(proj, done),
 		RestoreFiles: true,
@@ -3507,7 +3515,7 @@ func TestScenario5_AnUnfinishedRollbackDoesNotContinueTheRewoundConversation(t *
 				}
 				return exec.Command("git", "-C", h.RepoDir, "update-ref", "-d", string(target.Ref)).Run()
 			}
-			if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+			if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 				CheckpointID: target.ID,
 				RestoreFiles: true,
@@ -3561,7 +3569,7 @@ func TestScenario5_ARollbackStoppedWhileRestoringFilesFinishesAfterARestart(t *t
 	t.Setenv("XOCODE_TEST_RESTORING", restoring)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		CheckpointID: target,
 		RestoreFiles: true,
@@ -3598,7 +3606,7 @@ func findCheckpointByID(proj domain.ThreadProjection, id domain.CheckpointID) *d
 
 func switchTo(h *ScenarioHarness, threadID domain.ThreadID, adapter *mock.Adapter) {
 	h.T.Helper()
-	if _, err := h.Engine.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
+	if _, err := h.Engine.Transfers.SwitchProvider(context.Background(), domain.ProviderSwitchCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: threadID},
 		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-2"},
 	}); err != nil {
@@ -3619,7 +3627,7 @@ func rollbackTo(h *ScenarioHarness, threadID domain.ThreadID, runID domain.RunID
 		}
 	}
 	command := domain.NewCommandID()
-	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: command, ThreadID: threadID},
 		CheckpointID: target,
 		RestoreFiles: true,
@@ -3697,7 +3705,7 @@ func TestScenario9_AttachmentsLastAsLongAsAThreadThatRefersToThem(t *testing.T) 
 
 func forkOnto(h *ScenarioHarness, source domain.ThreadID, adapter *mock.Adapter) domain.ThreadID {
 	h.T.Helper()
-	fork, err := h.Engine.ForkThread(context.Background(), domain.ThreadForkCommand{
+	fork, err := h.Engine.Transfers.ForkThread(context.Background(), domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: source},
 		SourceThreadID: source,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -3710,7 +3718,7 @@ func forkOnto(h *ScenarioHarness, source domain.ThreadID, adapter *mock.Adapter)
 }
 
 func mergeBack(h *ScenarioHarness, fork domain.ThreadID, upTo *domain.RunID) error {
-	_, err := h.Engine.MergeBackThread(context.Background(), domain.ThreadMergeBackCommand{
+	_, err := h.Engine.Transfers.MergeBackThread(context.Background(), domain.ThreadMergeBackCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: fork},
 		SourceRunID: upTo,
 	})
@@ -3877,7 +3885,7 @@ func (n nativeSubagentRun) ingest(ev provider.ProviderEvent) {
 	ev.ThreadID = n.threadID
 	ev.RunID = &n.runID
 	ev.ProviderSessionID = *n.attempt.ProviderSessionID
-	if err := n.h.Engine.IngestProviderEvent(context.Background(), ev); err != nil {
+	if err := n.h.Engine.Runtime.IngestProviderEvent(context.Background(), ev); err != nil {
 		n.h.T.Fatalf("ingest %s: %v", ev.Type, err)
 	}
 }
@@ -3925,7 +3933,7 @@ func (n nativeSubagentRun) finishTurn() {
 
 func (n nativeSubagentRun) projection() domain.ThreadProjection {
 	n.h.T.Helper()
-	proj, found, err := n.h.Engine.GetThreadProjection(context.Background(), n.threadID)
+	proj, found, err := n.h.Engine.Threads.GetThreadProjection(context.Background(), n.threadID)
 	if err != nil || !found {
 		n.h.T.Fatalf("load thread: found=%v %v", found, err)
 	}
@@ -3978,7 +3986,7 @@ func TestScenario7_NativeSubagentsOutliveTheirTurn(t *testing.T) {
 	if err := h.Engine.WaitThreadSettled(short, n.threadID); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting should cover the background subagent, got %v", err)
 	}
-	if _, err := h.Engine.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(context.Background(), domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: n.threadID},
 		CheckpointID: checkpointAfter(proj, n.runID),
 	}); !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
@@ -4159,7 +4167,7 @@ func TestScenario8_NativeSubagentsEndWithTheirProviderSession(t *testing.T) {
 
 func continueAfterBackground(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, sessionID domain.ProviderSessionID) {
 	t.Helper()
-	if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+	if err := h.Engine.Runtime.IngestProviderEvent(context.Background(), provider.ProviderEvent{
 		Type:              provider.EventContinuationRequested,
 		ThreadID:          threadID,
 		ProviderSessionID: sessionID,
@@ -4182,7 +4190,7 @@ func completedRun(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, te
 	t.Helper()
 	runID := *h.Send(threadID, text).RunID
 	h.WaitForRun(threadID, runID)
-	proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 	check.NoError(t, err, "GetThreadProjection")
 	return runID, sessionOf(t, proj, runID)
 }
@@ -4200,7 +4208,7 @@ func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T)
 	session := sessionOf(t, running, first)
 
 	continueAfterBackground(t, h, threadID, session)
-	if during, _, err := h.Engine.GetThreadProjection(context.Background(), threadID); err != nil || len(during.Runs) != 1 {
+	if during, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID); err != nil || len(during.Runs) != 1 {
 		t.Fatalf("a running turn reads its own background results, got %d runs (err=%v)", len(during.Runs), err)
 	}
 	h.Send(threadID, "go on", steer)
@@ -4218,7 +4226,7 @@ func TestScenario7_BackgroundResultsContinueTheThreadInTheirOwnRun(t *testing.T)
 		t.Fatalf("continuation ended %s", run.Status)
 	}
 
-	proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 	if err != nil || len(proj.Runs) != 2 {
 		t.Fatalf("one wake-up should add exactly one run, got %d (err=%v)", len(proj.Runs), err)
 	}
@@ -4283,7 +4291,7 @@ func TestScenario7_ContinuationsLeaveTheQueueAsItWas(t *testing.T) {
 			t.Fatalf("InterruptTurn: %v", err)
 		}
 		h.WaitForRun(threadID, first)
-		proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+		proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 		check.NoError(t, err, "GetThreadProjection")
 
 		continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
@@ -4384,7 +4392,7 @@ func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) 
 				t.Fatalf("InterruptTurn: %v", err)
 			}
 			h.WaitForRun(threadID, first)
-			proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+			proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 			check.NoError(t, err, "GetThreadProjection")
 			continueAfterBackground(t, h, threadID, sessionOf(t, proj, first))
 			proj = h.WaitFor(threadID, "the continuation is running", func(p domain.ThreadProjection) bool {
@@ -4399,7 +4407,7 @@ func TestScenario7_AContinuationDoesNotReleaseAnInterruptedThread(t *testing.T) 
 			report := *h.Send(threadID, "a delegated task finished", queued, func(c *domain.MessageDispatchCommand) {
 				c.CreatedBy = domain.ActorAgent
 			}).RunID
-			proj, _, err = h.Engine.GetThreadProjection(context.Background(), threadID)
+			proj, _, err = h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 			if run := runByID(proj, report); err != nil || run.Status != domain.RunStatusQueued || !run.QueueHeld {
 				t.Fatalf("only the user resumes an interrupted thread, run is %s held=%v (err=%v)", run.Status, run.QueueHeld, err)
 			}
@@ -4418,7 +4426,7 @@ func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T
 			}
 		},
 		"the session exiting": func(t *testing.T, h *ScenarioHarness, threadID domain.ThreadID, session domain.ProviderSessionID) {
-			if err := h.Engine.IngestProviderEvent(context.Background(), provider.ProviderEvent{
+			if err := h.Engine.Runtime.IngestProviderEvent(context.Background(), provider.ProviderEvent{
 				Type: provider.EventSessionExited, ThreadID: threadID, ProviderSessionID: session,
 			}); err != nil {
 				t.Fatalf("ingest the exit: %v", err)
@@ -4442,13 +4450,13 @@ func TestScenario8_AContinuationWaitingForItsTurnEndsWithItsSession(t *testing.T
 			session := sessionOf(t, proj, first)
 			continueAfterBackground(t, h, threadID, session)
 			continueAfterBackground(t, h, threadID, session)
-			proj, _, err := h.Engine.GetThreadProjection(context.Background(), threadID)
+			proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 			if runs := continuations(proj); err != nil || len(runs) != 1 || runs[0].Status != domain.RunStatusQueued {
 				t.Fatalf("expected one queued continuation, got %+v (err=%v)", runs, err)
 			}
 
 			end(t, h, threadID, session)
-			proj, _, err = h.Engine.GetThreadProjection(context.Background(), threadID)
+			proj, _, err = h.Engine.Threads.GetThreadProjection(context.Background(), threadID)
 			if runs := continuations(proj); err != nil || runs[0].Status != domain.RunStatusCancelled {
 				t.Fatalf("expected the continuation to be cancelled, got %+v (err=%v)", runs, err)
 			}
@@ -4577,7 +4585,7 @@ func TestScenario4_MidTurnModelChangeDefersDetachUntilNextTurn(t *testing.T) {
 	}
 
 	run2, session2 := completedRun(t, h, threadID, "second turn")
-	proj, _, err := h.Engine.GetThreadProjection(ctx, threadID)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, threadID)
 	check.NoError(t, err, "GetThreadProjection")
 	session1 := sessionOf(t, proj, run1)
 	if session2 == session1 {
@@ -4691,7 +4699,7 @@ func TestSettleScriptRunsWhenRunCompletionSettlesThread(t *testing.T) {
 		in.CreateWorktree = true
 	})
 	tid := thread.Thread.ID
-	if _, err := h.Engine.SetThreadPendingSettle(ctx, tid, true); err != nil {
+	if _, err := h.Engine.Threads.SetThreadPendingSettle(ctx, tid, true); err != nil {
 		t.Fatalf("SetThreadPendingSettle: %v", err)
 	}
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
@@ -4777,7 +4785,7 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 	h.WaitForRun(src.Thread.ID, *r1.RunID)
 
 	ctx := context.Background()
-	proj, ok, err := h.Engine.GetThreadProjection(ctx, src.Thread.ID)
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, src.Thread.ID)
 	if err != nil || !ok {
 		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
 	}
@@ -4793,7 +4801,7 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 	}
 
 	otherSel := domain.ModelSelection{InstanceID: otherAdapter.InstanceID(), Model: "mock-model-1"}
-	forked, err := h.Engine.ForkThread(ctx, domain.ThreadForkCommand{
+	forked, err := h.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: src.Thread.ID, Type: domain.CmdThreadFork},
 		SourceThreadID: src.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: baselineCP},
@@ -4825,7 +4833,7 @@ func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
 	}).Thread.ID
 	runID := startTurn(h, threadID, "explore the code")
 	n := nativeSubagentRun{h: h, threadID: threadID, runID: runID, attempt: activeAttempt(waitForRunningRun(h, threadID, runID), runID)}
-	if _, err := h.Engine.SetThreadPendingSettle(ctx, threadID, true); err != nil {
+	if _, err := h.Engine.Threads.SetThreadPendingSettle(ctx, threadID, true); err != nil {
 		t.Fatalf("SetThreadPendingSettle: %v", err)
 	}
 	sub := n.start("explore")

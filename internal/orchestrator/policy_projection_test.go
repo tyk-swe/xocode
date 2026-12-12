@@ -657,3 +657,46 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 		}
 	})
 }
+
+func TestMessageDecisionDeterministicThroughRunCreation(t *testing.T) {
+	t.Parallel()
+	proj := domain.ThreadProjection{Thread: domain.AppThread{ID: domain.NewThreadID(), ProviderInstanceID: domain.ProviderInstanceID(domain.DriverMock)}}
+	cmd := domain.MessageDispatchCommand{BaseCommand: domain.NewBaseCommand(proj.Thread.ID, domain.CmdMessageDispatch), Text: "first"}
+	now := time.Now().UTC()
+	decide := func() CommandDecision {
+		change := newThreadChange(proj, cmd.CommandID, now)
+		_, err := (CommandPolicy{}).DecideMessageDispatch(change, cmd, domain.ProviderCapabilities{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return change.result()
+	}
+	first := decide()
+	if len(first.Projection.Attempts) != 1 || len(first.Effects) != 1 || !reflect.DeepEqual(first, decide()) {
+		t.Fatal("message replay changed the run, events or outbox")
+	}
+}
+
+func TestProviderSwitchReplayPreservesHandoffAndQueuedRun(t *testing.T) {
+	t.Parallel()
+	p := CommandPolicy{}
+	id := domain.NewThreadID()
+	proj := domain.ThreadProjection{Thread: domain.AppThread{ID: id, ProviderInstanceID: "source", RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault}}
+	caps := mock.DefaultCapabilities()
+	now := time.Now().UTC()
+	queue := domain.MessageDispatchCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdMessageDispatch), DispatchMode: domain.DispatchMode{Type: domain.DispatchDeferStart}, Text: "pending"}
+	staged := newThreadChange(proj, queue.CommandID, now)
+	_, err := p.DecideMessageDispatch(staged, queue, caps)
+	check.NoError(t, err, "queue message")
+	cmd := domain.ProviderSwitchCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdProviderSwitch), ModelSelection: domain.ModelSelection{InstanceID: "target"}}
+	decide := func() CommandDecision {
+		change := newThreadChange(*staged.proj, cmd.CommandID, now)
+		_, err := p.DecideProviderSwitch(change, cmd, "source", caps, 512)
+		check.NoError(t, err, "switch")
+		return change.result()
+	}
+	first := decide()
+	if len(first.Projection.ContextHandoffs) != 1 || first.Projection.Runs[0].ProviderInstanceID != "target" || !reflect.DeepEqual(first, decide()) {
+		t.Fatal("replaying a provider switch must reproduce the handoff and retarget the queued run")
+	}
+}

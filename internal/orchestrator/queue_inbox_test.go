@@ -73,7 +73,7 @@ func newOrchestratorTestEnv(t *testing.T, withGitRepo bool) *orchestratorTestEnv
 		_ = st.Close()
 	})
 
-	proj, err := engine.AddProject(ctx, AddProjectInput{
+	proj, err := engine.Projects.AddProject(ctx, AddProjectInput{
 		Title:         "Test Repo",
 		WorkspaceRoot: workspace,
 	})
@@ -118,7 +118,7 @@ func initTestGitRepo(t *testing.T, dir string) {
 
 func (env *orchestratorTestEnv) createThread(title string, createWorktree bool) domain.ThreadProjection {
 	env.t.Helper()
-	proj, err := env.engine.CreateThread(context.Background(), CreateThreadInput{
+	proj, err := env.engine.Threads.CreateThread(context.Background(), CreateThreadInput{
 		ProjectID:       env.project.ID,
 		Title:           title,
 		ModelSelection:  domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
@@ -146,7 +146,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	thread := env.createThread("Queue Test", false)
 	tid := thread.Thread.ID
 
-	first, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	first, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "initial prompt",
 	})
@@ -154,12 +154,12 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("send first message: %v (runID=%v)", err, first.RunID)
 	}
 
-	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return CommandPolicy{}.HasRunningProviderTurn(&p, CommandPolicy{}.ActiveRun(&p))
 	})
 	check.NoError(t, err, "wait for running provider turn")
 
-	q1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	q1, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:   domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:          "draft follow-up one",
 		ExplicitQueue: true,
@@ -167,7 +167,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	if err != nil || q1.RunID == nil {
 		t.Fatalf("queue q1: %v", err)
 	}
-	q2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	q2, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:   domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:          "draft follow-up two",
 		ExplicitQueue: true,
@@ -176,7 +176,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("queue q2: %v", err)
 	}
 
-	proj, ok, err := env.engine.GetThreadProjection(ctx, tid)
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
 	if err != nil || !ok {
 		t.Fatalf("get projection: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		TargetRunID: *first.RunID,
 	})
 
-	finalRun, err := env.engine.WaitForRun(ctx, tid, *first.RunID)
+	finalRun, err := env.engine.Runs.WaitForRun(ctx, tid, *first.RunID)
 	check.NoError(t, err, "WaitForRun")
 	if finalRun.Status != domain.RunStatusCompleted {
 		t.Fatalf("expected run 1 completed after promoted steer, got %s", finalRun.Status)
@@ -322,19 +322,19 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 	thread := env.createThread("Steer Decline Recovery", false)
 	tid := thread.Thread.ID
 
-	first, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	first, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "run one",
 	})
 	if err != nil || first.RunID == nil {
 		t.Fatalf("SendMessage 1: %v", err)
 	}
-	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return CommandPolicy{}.HasRunningProviderTurn(&p, CommandPolicy{}.ActiveRun(&p))
 	})
 	check.NoError(t, err, "wait for running provider turn")
 
-	queued, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	queued, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:   domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:          "must not disappear",
 		ExplicitQueue: true,
@@ -349,7 +349,7 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 		TargetRunID: *first.RunID,
 	})
 
-	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		for _, r := range p.Runs {
 			if r.ID == *first.RunID && r.Status == domain.RunStatusCompleted {
 				return true
@@ -369,14 +369,14 @@ func TestDeclinedPromotedSteerPreservesAndDeliversQueuedMessage(t *testing.T) {
 			MessageID: &msgID,
 		},
 	}
-	steerErr := env.engine.worker.handleProviderTurnSteer(ctx, eff)
+	steerErr := env.engine.Runs.handleProviderTurnSteer(ctx, eff)
 	if !errors.Is(steerErr, provider.ErrSteerDeclined) {
 		t.Fatalf("expected ErrSteerDeclined for completed run, got %v", steerErr)
 	}
 	env.engine.worker.reportTerminalEffectFailure(ctx, eff, steerErr)
 	env.engine.worker.Wake()
 
-	proj, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	proj, err := env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		for _, r := range p.Runs {
 			if r.ID != *first.RunID && r.ID != *queued.RunID && r.UserMessageID == msgID && r.Status == domain.RunStatusCompleted {
 				return true
@@ -500,7 +500,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	}
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
-	sendRes, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sendRes, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "wake up thread",
 	})
@@ -513,7 +513,7 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 		t.Fatalf("expected sending a message to auto-unsettle thread, got settled=%v", shell.Settled)
 	}
 
-	if _, err := env.engine.WaitForRun(ctx, tid, *sendRes.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *sendRes.RunID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 	proj = env.projection(ctx, tid)
@@ -575,24 +575,24 @@ func TestThreadSearchRanksMetadataBeforeMessages(t *testing.T) {
 	env := newOrchestratorTestEnv(t, false)
 	title := env.createThread("Release notes", false).Thread
 	branch := env.createThread("Build", false).Thread
-	check.NoError(t, env.engine.SyncThreadBranch(ctx, branch.ID, branch.WorktreePath, branch.Branch, "release-candidate"), "sync branch")
+	check.NoError(t, env.engine.Threads.SyncThreadBranch(ctx, branch.ID, branch.WorktreePath, branch.Branch, "release-candidate"), "sync branch")
 	pr := env.createThread("Review", false).Thread
-	check.NoError(t, env.engine.Store().ThreadLinks().UpsertPullRequest(ctx, pr.ID, domain.ThreadLinkedPullRequest{
+	check.NoError(t, env.engine.store.ThreadLinks().UpsertPullRequest(ctx, pr.ID, domain.ThreadLinkedPullRequest{
 		Host: "example.org", Repository: "org/repo", Number: 42, Title: "Release fixes",
 	}), "link pull request")
 	message := env.createThread("Discuss", false).Thread
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
-	sent, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.NewBaseCommand(message.ID, domain.CmdMessageDispatch),
 		Text:        strings.Repeat("界", 260) + "Release plan",
 	})
 	check.NoError(t, err, "send")
-	_, err = env.engine.WaitForRun(ctx, message.ID, *sent.RunID)
+	_, err = env.engine.Runs.WaitForRun(ctx, message.ID, *sent.RunID)
 	check.NoError(t, err, "wait for run")
 
 	search := func(query string, limit int) []ThreadSearchMatch {
 		t.Helper()
-		matches, err := env.engine.SearchThreads(ctx, query, env.project.ID, limit)
+		matches, err := env.engine.Threads.SearchThreads(ctx, query, env.project.ID, limit)
 		check.NoError(t, err, "search")
 		return matches
 	}
@@ -630,32 +630,32 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 	}
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1 ok"}})
-	res1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res1, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "first turn",
 	})
 	if err != nil || res1.RunID == nil {
 		t.Fatalf("turn 1 send: %v", err)
 	}
-	if _, err := env.engine.WaitForRun(ctx, tid, *res1.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *res1.RunID); err != nil {
 		t.Fatalf("wait turn 1: %v", err)
 	}
 	check.NoError(t, os.WriteFile(filepath.Join(env.repoDir, "app.txt"), []byte("v1\n"), 0o644), "write v1")
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 2 ok"}})
-	res2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	res2, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "second turn",
 	})
 	if err != nil || res2.RunID == nil {
 		t.Fatalf("turn 2 send: %v", err)
 	}
-	if _, err := env.engine.WaitForRun(ctx, tid, *res2.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *res2.RunID); err != nil {
 		t.Fatalf("wait turn 2: %v", err)
 	}
 	check.NoError(t, os.WriteFile(filepath.Join(env.repoDir, "app.txt"), []byte("v2-keep-me\n"), 0o644), "write v2")
 
-	proj, ok, err := env.engine.GetThreadProjection(ctx, tid)
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
 	if err != nil || !ok {
 		t.Fatalf("get projection: %v", err)
 	}
@@ -670,7 +670,7 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected checkpoint ordinal 1, got %+v", proj.Checkpoints)
 	}
 
-	_, err = env.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	_, err = env.engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		CheckpointID: cp1ID,
 		RestoreFiles: true,
@@ -679,18 +679,18 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected ErrSharedWorkspace when RestoreFiles=true on shared checkout, got %v", err)
 	}
 
-	_, err = env.engine.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+	_, err = env.engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 		CheckpointID: cp1ID,
 		RestoreFiles: false,
 	})
 	check.NoError(t, err, "RollbackToCheckpoint(RestoreFiles=false)")
 
-	proj, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	proj, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return p.Thread.RollbackRequestID == nil && p.Thread.RollbackFailure == nil && findRun(&p, *res2.RunID).Status == domain.RunStatusRolledBack
 	})
 	check.NoError(t, err, "wait for rollback completion")
-	if matches, err := env.engine.SearchThreads(ctx, "second turn", env.project.ID, 10); err != nil || len(matches) != 0 {
+	if matches, err := env.engine.Threads.SearchThreads(ctx, "second turn", env.project.ID, 10); err != nil || len(matches) != 0 {
 		t.Fatalf("search after rollback: %+v err=%v", matches, err)
 	}
 
@@ -707,7 +707,7 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 	}
 
 	check.NoError(t, env.engine.WaitThreadSettled(ctx, tid), "wait for rollback cleanup")
-	refs, err := env.engine.checkpoints.ListRefs(ctx, env.repoDir, string(tid))
+	refs, err := env.engine.Checkpoints.checkpoints.ListRefs(ctx, env.repoDir, string(tid))
 	check.NoError(t, err, "ListRefs after conversation-only rollback")
 	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
 		t.Fatalf("expected rolled-back ref ordinal 2 pruned, got %+v", refs)
@@ -728,14 +728,14 @@ func TestForkFromARunStopsTheProviderForkAtThatTurn(t *testing.T) {
 
 	send := func(threadID domain.ThreadID, text string, completed int) domain.ThreadProjection {
 		t.Helper()
-		if _, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+		if _, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{ThreadID: threadID},
 			Text:        text,
 		}); err != nil {
 			t.Fatalf("SendMessage: %v", err)
 		}
 		for {
-			proj, found, err := env.engine.GetThreadProjection(ctx, threadID)
+			proj, found, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
 			if err != nil || !found {
 				t.Fatalf("GetThreadProjection: found=%v err=%v", found, err)
 			}
@@ -766,7 +766,7 @@ func TestForkFromARunStopsTheProviderForkAtThatTurn(t *testing.T) {
 		}
 	}
 
-	forked, err := env.engine.ForkThread(ctx, domain.ThreadForkCommand{
+	forked, err := env.engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		SourceThreadID: source.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "run", RunID: first.ID},
 	})
@@ -789,7 +789,7 @@ func TestWaitForRunRecoversWhenLiveEventsDrop(t *testing.T) {
 	defer cancel()
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
-	created, err := env.engine.CreateThread(ctx, CreateThreadInput{
+	created, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
 		ProjectID:      env.project.ID,
 		Title:          "Drop recovery",
 		ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-1"},
@@ -798,7 +798,7 @@ func TestWaitForRunRecoversWhenLiveEventsDrop(t *testing.T) {
 	})
 	check.NoError(t, err, "CreateThread")
 	tid := created.Thread.ID
-	runningProj, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	runningProj, err := env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusRunning
 	})
 	check.NoError(t, err, "WaitForCondition running")
@@ -812,7 +812,7 @@ func TestWaitForRunRecoversWhenLiveEventsDrop(t *testing.T) {
 	}
 	resCh := make(chan waitResult, 1)
 	go func() {
-		r, err := env.engine.WaitForRun(waitCtx, tid, runID)
+		r, err := env.engine.Runs.WaitForRun(waitCtx, tid, runID)
 		resCh <- waitResult{run: r, err: err}
 	}()
 
@@ -859,10 +859,10 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 
 	env := newOrchestratorTestEnv(t, false)
 	other := mock.New(mock.WithInstanceID("other"))
-	check.NoError(t, env.engine.Registry().Register(other), "Register other")
+	check.NoError(t, env.engine.Runtime.registry.Register(other), "Register other")
 	tid := env.createThread("Validation", false).Thread.ID
 
-	if _, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "   ",
 	}); !errors.Is(err, ErrCommandRejected) {
@@ -870,7 +870,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 	}
 
 	tooMany := slices.Repeat([]domain.ChatAttachment{{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "a.txt", Size: 1}}, domain.MaxAttachmentsPerMessage+1)
-	if _, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "files",
 		Attachments: tooMany,
@@ -878,7 +878,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		t.Fatalf("expected attachment limit rejection, got %v", err)
 	}
 
-	if _, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:           "wrong provider",
 		ModelSelection: &domain.ModelSelection{InstanceID: "other", Model: "other-v1"},
@@ -892,7 +892,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		DispatchMode:   domain.DispatchMode{Type: domain.DispatchDeferStart},
 		ModelSelection: &domain.ModelSelection{Model: "mock-v2"},
 	}
-	deferred, err := env.engine.SendMessage(ctx, deferredCmd)
+	deferred, err := env.engine.Runs.SendMessage(ctx, deferredCmd)
 	if err != nil || deferred.RunID == nil {
 		t.Fatalf("SendMessage defer_start: res=%+v err=%v", deferred, err)
 	}
@@ -917,7 +917,7 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		t.Fatalf("expected cross-provider EditQueuedRun rejected, got %v", err)
 	}
 
-	replay, err := env.engine.SendMessage(ctx, deferredCmd)
+	replay, err := env.engine.Runs.SendMessage(ctx, deferredCmd)
 	if err != nil || !replay.Duplicate {
 		t.Fatalf("duplicate SendMessage: res=%+v err=%v", replay, err)
 	}
@@ -935,9 +935,9 @@ func TestSendMessageValidationModelOverrideDeferStartAndReceiptReplay(t *testing
 		BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdProviderSwitch},
 		ModelSelection: domain.ModelSelection{InstanceID: "other", Model: "other-v1"},
 	}
-	sw1, err := env.engine.SwitchProvider(ctx, switchCmd)
+	sw1, err := env.engine.Transfers.SwitchProvider(ctx, switchCmd)
 	check.NoError(t, err, "SwitchProvider")
-	sw2, err := env.engine.SwitchProvider(ctx, switchCmd)
+	sw2, err := env.engine.Transfers.SwitchProvider(ctx, switchCmd)
 	if err != nil || !sw2.Duplicate || sw2.Strategy != handoff.StrategyPortableContext || sw2.Transfer.ID != sw1.Transfer.ID || sw2.Handoff == nil {
 		t.Fatalf("duplicate SwitchProvider mismatch: sw1=%+v sw2=%+v err=%v", sw1, sw2, err)
 	}
@@ -951,22 +951,22 @@ func TestRebuildThreadProjectionMatchesStoredProjection(t *testing.T) {
 	env := newOrchestratorTestEnv(t, true)
 	tid := env.createThread("Rebuild Parity", true).Thread.ID
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"part 1 ", "part 2"}})
-	sent, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "do work",
 	})
 	if err != nil || sent.RunID == nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
-	if _, err := env.engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *sent.RunID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 
-	stored, ok, err := env.engine.GetThreadProjection(ctx, tid)
+	stored, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
 	if err != nil || !ok {
 		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
 	}
-	rebuilt, ok, err := env.engine.RebuildThreadProjection(ctx, tid)
+	rebuilt, ok, err := env.engine.Threads.RebuildThreadProjection(ctx, tid)
 	if err != nil || !ok {
 		t.Fatalf("RebuildThreadProjection: ok=%v err=%v", ok, err)
 	}
@@ -1034,7 +1034,7 @@ func TestRecoveryCancelsRollbackWithoutReplayAndStartRecoversAfterFailure(t *tes
 	if eff.Status != domain.OutboxStatusCancelled {
 		t.Fatalf("rollback effect status = %s, want cancelled", eff.Status)
 	}
-	proj, _, _ := eng.GetThreadProjection(ctx, tid)
+	proj, _, _ := eng.Threads.GetThreadProjection(ctx, tid)
 	if proj.Thread.RollbackRequestID != nil || proj.Thread.RollbackFailure == nil {
 		t.Fatalf("expected orphaned rollback cleared with failure, req=%v fail=%+v", proj.Thread.RollbackRequestID, proj.Thread.RollbackFailure)
 	}
@@ -1051,20 +1051,20 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	env := newOrchestratorTestEnv(t, false)
 	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	tid := env.createThread("Close Interrupt", false).Thread.ID
-	sent, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "wait until close",
 	})
 	if err != nil || sent.RunID == nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
-	_, err = env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return CommandPolicy{}.HasRunningProviderTurn(&p, CommandPolicy{}.ActiveRun(&p))
 	})
 	check.NoError(t, err, "WaitForCondition running")
 
 	check.NoError(t, env.engine.Close(ctx), "Close")
-	proj, _, err := env.engine.GetThreadProjection(ctx, tid)
+	proj, _, err := env.engine.Threads.GetThreadProjection(ctx, tid)
 	check.NoError(t, err, "GetThreadProjection after Close")
 	run := findRun(&proj, *sent.RunID)
 	if run == nil || run.Status != domain.RunStatusInterrupted {
@@ -1092,7 +1092,7 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("DeleteThread: %v", err)
 	}
-	delProj, _, _ := env2.engine.GetThreadProjection(ctx, delID)
+	delProj, _, _ := env2.engine.Threads.GetThreadProjection(ctx, delID)
 	if delProj.Thread.RollbackRequestID != nil {
 		t.Fatal("expected DeleteThread to clear RollbackRequestID")
 	}
@@ -1111,7 +1111,7 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	if _, err := env2.engine.Dispatch(ctx, domain.SubagentStopCommand{BaseCommand: domain.BaseCommand{ThreadID: delID}, SubagentID: subID}); !errors.Is(err, ErrThreadDeleted) {
 		t.Fatalf("StopSubagent on deleted thread = %v, want ErrThreadDeleted", err)
 	}
-	if err := env2.engine.IngestProviderEvent(ctx, provider.ProviderEvent{
+	if err := env2.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
 		Type:     provider.EventRuntimeRequestUpdate,
 		ThreadID: delID,
 		RuntimeRequest: &domain.RuntimeRequest{
@@ -1120,7 +1120,7 @@ func TestEngineCloseInterruptsActiveRunAndDeletedThreadGuardsHold(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("IngestProviderEvent on deleted thread: %v", err)
 	}
-	afterIngest, _, _ := env2.engine.GetThreadProjection(ctx, delID)
+	afterIngest, _, _ := env2.engine.Threads.GetThreadProjection(ctx, delID)
 	if len(afterIngest.RuntimeRequests) != 0 {
 		t.Fatalf("expected IngestProviderEvent ignored for deleted thread, got %+v", afterIngest.RuntimeRequests)
 	}
@@ -1134,7 +1134,7 @@ func TestForkThreadWorkspaceStrategyAndFailedSubagentRollbackIsolation(t *testin
 	env := newOrchestratorTestEnv(t, true)
 	wtSource := env.createThread("Worktree Source", true)
 
-	isolatedFork, err := env.engine.ForkThread(ctx, domain.ThreadForkCommand{
+	isolatedFork, err := env.engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: wtSource.Thread.ID, Type: domain.CmdThreadFork},
 		SourceThreadID: wtSource.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -1149,12 +1149,12 @@ func TestForkThreadWorkspaceStrategyAndFailedSubagentRollbackIsolation(t *testin
 	if isolatedFork.Projection.Thread.WorktreePath == "" || isolatedFork.Projection.Thread.WorktreePath == wtSource.Thread.WorktreePath {
 		t.Fatalf("expected distinct worktree for isolated fork, src=%q fork=%q", wtSource.Thread.WorktreePath, isolatedFork.Projection.Thread.WorktreePath)
 	}
-	isoRes, err := env.engine.CheckRollbackIsolation(ctx, wtSource.Thread.ID, true)
+	isoRes, err := env.engine.Checkpoints.CheckRollbackIsolation(ctx, wtSource.Thread.ID, true)
 	if err != nil || !isoRes.Isolated {
 		t.Fatalf("expected source worktree still isolated after isolated fork, res=%+v err=%v", isoRes, err)
 	}
 
-	rootFork, err := env.engine.ForkThread(ctx, domain.ThreadForkCommand{
+	rootFork, err := env.engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
 		BaseCommand:    domain.BaseCommand{ThreadID: wtSource.Thread.ID, Type: domain.CmdThreadFork},
 		SourceThreadID: wtSource.Thread.ID,
 		SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -1188,7 +1188,7 @@ func TestForkThreadWorkspaceStrategyAndFailedSubagentRollbackIsolation(t *testin
 	}, 1); err != nil {
 		t.Fatalf("Upsert failed subagent: %v", err)
 	}
-	isoRes, err = env.engine.CheckRollbackIsolation(ctx, wtSource.Thread.ID, true)
+	isoRes, err = env.engine.Checkpoints.CheckRollbackIsolation(ctx, wtSource.Thread.ID, true)
 	if err != nil || !isoRes.Isolated {
 		t.Fatalf("expected failed delegated subagent not to block parent rollback, res=%+v err=%v", isoRes, err)
 	}
@@ -1204,33 +1204,33 @@ func TestCheckpointCaptureParentChainAcrossOrdinalGaps(t *testing.T) {
 	tid := wt.Thread.ID
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1"}})
-	r1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	r1, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "first",
 	})
 	check.NoError(t, err, "SendMessage 1")
-	if _, err := env.engine.WaitForRun(ctx, tid, *r1.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *r1.RunID); err != nil {
 		t.Fatalf("WaitForRun 1: %v", err)
 	}
 	check.NoError(t, os.WriteFile(filepath.Join(wt.Thread.WorktreePath, "app.txt"), []byte("after run 1\n"), 0o644), "write app.txt")
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Class: domain.FailureClassProviderError, Message: "boom"}})
-	r2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	r2, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "second fails",
 	})
 	check.NoError(t, err, "SendMessage 2")
-	if _, err := env.engine.WaitForRun(ctx, tid, *r2.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *r2.RunID); err != nil {
 		t.Fatalf("WaitForRun 2: %v", err)
 	}
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 3"}})
-	r3, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	r3, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "third succeeds",
 	})
 	check.NoError(t, err, "SendMessage 3")
-	if _, err := env.engine.WaitForRun(ctx, tid, *r3.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *r3.RunID); err != nil {
 		t.Fatalf("WaitForRun 3: %v", err)
 	}
 
@@ -1309,7 +1309,7 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 	tid := env.createThread("Hung Start", false).Thread.ID
 	env.engine.worker.Stop()
 
-	sent1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent1, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "first turn",
 	})
@@ -1344,12 +1344,12 @@ func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testin
 
 	unregister1()
 	env.engine.worker.Start(context.Background())
-	if run1, err := env.engine.WaitForRun(ctx, tid, *sent1.RunID); err != nil || run1.Status != domain.RunStatusInterrupted {
+	if run1, err := env.engine.Runs.WaitForRun(ctx, tid, *sent1.RunID); err != nil || run1.Status != domain.RunStatusInterrupted {
 		t.Fatalf("WaitForRun 1: run=%+v err=%v", run1, err)
 	}
 
 	env.engine.worker.Stop()
-	sent2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent2, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "second turn",
 	})
@@ -1417,8 +1417,8 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 
 	env := newOrchestratorTestEnv(t, false)
 	lossy := mock.New(mock.WithInstanceID("lossy-mock"), mock.WithRespondError(errors.New("transport write timeout")))
-	check.NoError(t, env.engine.registry.Register(lossy), "Register lossy")
-	created, err := env.engine.CreateThread(ctx, CreateThreadInput{
+	check.NoError(t, env.engine.Runtime.registry.Register(lossy), "Register lossy")
+	created, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
 		ProjectID:      env.project.ID,
 		Title:          "Unconfirmed And Steer",
 		ModelSelection: domain.ModelSelection{InstanceID: lossy.InstanceID(), Model: "mock-v1"},
@@ -1430,12 +1430,12 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 	lossy.EnqueueScript(mock.TurnScript{
 		Approval: &mock.ApprovalScript{RequestID: reqID, Kind: domain.RequestKindCommand, Prompt: "Run cmd?"},
 	})
-	sent, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "run approval",
 	})
 	check.NoError(t, err, "SendMessage")
-	if _, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	if _, err := env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	}); err != nil {
 		t.Fatalf("wait for pending approval: %v", err)
@@ -1446,7 +1446,7 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 		RequestID:   reqID,
 		Decision:    &accept,
 	})
-	proj, err := env.engine.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+	proj, err := env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && strings.Contains(p.RuntimeRequests[0].Reason, "Answer delivery not confirmed")
 	})
 	check.NoError(t, err, "wait for unconfirmed answer")
@@ -1466,13 +1466,13 @@ func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testin
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdRunInterrupt},
 		Reason:      "cleanup",
 	})
-	if _, err := env.engine.WaitForRun(ctx, tid, *sent.RunID); err != nil {
+	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *sent.RunID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
 	}
 
 	customModel := &domain.ModelSelection{InstanceID: lossy.InstanceID(), Model: "mock-custom-steer"}
 	msgID := sent.MessageID
-	if err := env.engine.RecordEffectOutcome(ctx, EffectOutcome{
+	if err := env.engine.Runs.RecordEffectOutcome(ctx, EffectOutcome{
 		EffectID:       domain.NewEffectID(),
 		ThreadID:       tid,
 		Type:           domain.EffectProviderTurnSteer,
@@ -1504,7 +1504,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	tid := env.createThread("Interrupt Before Start", false).Thread.ID
 
 	env.engine.worker.Stop()
-	sent1, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent1, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "cancelled before start",
 	})
@@ -1517,7 +1517,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	})
 	env.engine.worker.Start(context.Background())
 
-	run1, err := env.engine.WaitForRun(ctx, tid, *sent1.RunID)
+	run1, err := env.engine.Runs.WaitForRun(ctx, tid, *sent1.RunID)
 	check.NoError(t, err, "WaitForRun 1")
 	if run1.Status != domain.RunStatusInterrupted {
 		t.Fatalf("run1 status = %s, want interrupted", run1.Status)
@@ -1527,19 +1527,19 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	}
 
 	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 2 ok"}})
-	sent2, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent2, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "establish live session",
 	})
 	if err != nil || sent2.RunID == nil {
 		t.Fatalf("SendMessage 2: err=%v runID=%v", err, sent2.RunID)
 	}
-	if run2, err := env.engine.WaitForRun(ctx, tid, *sent2.RunID); err != nil || run2.Status != domain.RunStatusCompleted {
+	if run2, err := env.engine.Runs.WaitForRun(ctx, tid, *sent2.RunID); err != nil || run2.Status != domain.RunStatusCompleted {
 		t.Fatalf("WaitForRun 2: run=%+v err=%v", run2, err)
 	}
 
 	env.engine.worker.Stop()
-	sent3, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	sent3, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "cancelled before start on live session",
 	})
@@ -1552,7 +1552,7 @@ func TestInterruptBeforeTurnStartSkipsProviderAndSettlesInterrupted(t *testing.T
 	})
 	env.engine.worker.Start(context.Background())
 
-	run3, err := env.engine.WaitForRun(ctx, tid, *sent3.RunID)
+	run3, err := env.engine.Runs.WaitForRun(ctx, tid, *sent3.RunID)
 	check.NoError(t, err, "WaitForRun 3")
 	if run3.Status != domain.RunStatusInterrupted {
 		t.Fatalf("run3 status = %s, want interrupted", run3.Status)
@@ -1568,7 +1568,7 @@ func TestWorktreeHandoffWithoutAContinuationStartsTheReleasedQueue(t *testing.T)
 
 	env := newOrchestratorTestEnv(t, true)
 	tid := env.createThread("Handoff", false).Thread.ID
-	deferred, err := env.engine.SendMessage(ctx, domain.MessageDispatchCommand{
+	deferred, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:         "run after the move",
 		DispatchMode: domain.DispatchMode{Type: domain.DispatchDeferStart},
@@ -1577,12 +1577,113 @@ func TestWorktreeHandoffWithoutAContinuationStartsTheReleasedQueue(t *testing.T)
 		t.Fatalf("SendMessage defer_start: res=%+v err=%v", deferred, err)
 	}
 
-	res, err := env.engine.HandoffThreadToWorktree(ctx, WorktreeHandoffInput{ThreadID: tid, Branch: "handoff"})
+	res, err := env.engine.Workspaces.HandoffThreadToWorktree(ctx, WorktreeHandoffInput{ThreadID: tid, Branch: "handoff"})
 	if err != nil || res.WorktreePath == "" {
 		t.Fatalf("HandoffThreadToWorktree: res=%+v err=%v", res, err)
 	}
-	run, err := env.engine.WaitForRun(ctx, tid, *deferred.RunID)
+	run, err := env.engine.Runs.WaitForRun(ctx, tid, *deferred.RunID)
 	if err != nil || run.Status != domain.RunStatusCompleted {
 		t.Fatalf("the released prompt should run in the worktree, got status=%s held=%v err=%v", run.Status, run.QueueHeld, err)
+	}
+}
+
+func TestCommandFailureIsAtomicAndRetryCancelsOnce(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+	e := env.engine
+	e.worker.Stop()
+	id := env.createThread("parent", false).Thread.ID
+	sent, err := e.Runs.SendMessage(ctx, domain.MessageDispatchCommand{BaseCommand: domain.BaseCommand{ThreadID: id}, Text: "start"})
+	check.NoError(t, err, "start parent")
+	child := domain.NewThreadID()
+	spawn := domain.DelegatedTaskRequestCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdDelegatedTaskRequest), ChildThreadID: child, Task: "child task"}
+	interrupt := domain.RunInterruptCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdRunInterrupt), RunID: *sent.RunID}
+	cancels := 0
+	defer e.worker.registerStartCancel(id, *sent.RunID, func() { cancels++ })()
+	_, err = e.store.DB().ExecContext(ctx, "CREATE TRIGGER reject_receipt BEFORE INSERT ON command_receipts BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+	check.NoError(t, err, "simulate a failed receipt")
+	if _, err := e.Delegation.SpawnSubagent(ctx, spawn); err == nil {
+		t.Fatal("delegation succeeded without a receipt")
+	}
+	if _, err := e.Dispatch(ctx, interrupt); err == nil || cancels != 0 {
+		t.Fatalf("failed interrupt cancelled work %d times, err %v", cancels, err)
+	}
+	if _, found, err := e.Threads.GetThreadProjection(ctx, child); err != nil || found {
+		t.Fatalf("child survived failed commit, found %t, err %v", found, err)
+	}
+	parent, err := e.requireThread(ctx, id)
+	check.NoError(t, err, "read parent")
+	if len(parent.Subagents) != 0 || interruptRequested(&parent, *sent.RunID) {
+		t.Fatal("failed commands changed parent")
+	}
+	_, err = e.store.DB().ExecContext(ctx, "DROP TRIGGER reject_receipt")
+	check.NoError(t, err, "restore writes")
+	task, err := e.Delegation.SpawnSubagent(ctx, spawn)
+	check.NoError(t, err, "retry delegation")
+	duplicate, err := e.Delegation.SpawnSubagent(ctx, spawn)
+	check.NoError(t, err, "repeat delegation")
+	if !duplicate.Duplicate || duplicate.ChildRunID != task.ChildRunID || duplicate.ChildThreadID != child || duplicate.SubagentID != task.SubagentID {
+		t.Fatalf("lost delegation result %+v", duplicate)
+	}
+	for range 2 {
+		env.dispatch(ctx, interrupt)
+	}
+	if cancels != 1 {
+		t.Fatalf("interrupt cancelled %d times", cancels)
+	}
+}
+
+func TestCreateDispatchReturnsPersistedReceiptAndReplaysNestedRun(t *testing.T) {
+	t.Parallel()
+	env := newOrchestratorTestEnv(t, false)
+	e := env.engine
+	e.worker.Stop()
+	ctx := t.Context()
+	cmd := domain.ThreadCreateCommand{ProjectID: env.project.ID, ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID()}, InitialMessage: &domain.InitialMessageInput{Text: "hello"}}
+	receipt, err := e.Dispatch(ctx, cmd)
+	check.NoError(t, err, "dispatch creation")
+	if receipt.CommandID == "" || receipt.ResultSequence == 0 || receipt.CommandType != domain.CmdThreadCreate {
+		t.Fatalf("missing committed receipt %+v", receipt)
+	}
+	cmd.CommandID = receipt.CommandID
+	retry, err := e.Dispatch(ctx, cmd)
+	check.NoError(t, err, "repeat creation")
+	if !reflect.DeepEqual(receipt, retry) {
+		t.Fatalf("receipt changed %+v %+v", receipt, retry)
+	}
+	id := domain.ThreadID(receipt.AggregateID)
+	proj, err := e.requireThread(ctx, id)
+	check.NoError(t, err, "read thread")
+	replay, ok, err := e.Threads.RebuildThreadProjection(ctx, id)
+	if err != nil || !ok || len(proj.Runs) != 1 || !reflect.DeepEqual(replay, proj) {
+		t.Fatalf("replay differs from committed thread, err %v", err)
+	}
+}
+
+func TestFailedCreateReleasesWorktreeForRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, true)
+	input := CreateThreadInput{ProjectID: env.project.ID, CommandID: domain.NewCommandID(), ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID()}, CreateWorktree: true, WorktreePath: filepath.Join(t.TempDir(), "checkout"), Branch: "retry-create"}
+	_, err := env.engine.store.DB().ExecContext(ctx, "CREATE TRIGGER reject_creation BEFORE INSERT ON command_receipts BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+	check.NoError(t, err, "reject creation")
+	if _, err := env.engine.Threads.CreateThread(ctx, input); err == nil || !strings.Contains(err.Error(), "write failed") {
+		t.Fatalf("expected commit failure, got %v", err)
+	}
+	if _, err := os.Stat(input.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree survived failed commit, stat %v", err)
+	}
+	_, err = env.engine.store.DB().ExecContext(ctx, "DROP TRIGGER reject_creation")
+	check.NoError(t, err, "restore writes")
+	created, err := env.engine.Threads.CreateThread(ctx, input)
+	check.NoError(t, err, "retry with same branch")
+	replay, err := env.engine.Threads.CreateThread(ctx, input)
+	check.NoError(t, err, "repeat creation")
+	if created.Thread.ID != replay.Thread.ID {
+		t.Fatal("repeating creation allocated another thread")
+	}
+	if _, err := os.Stat(input.WorktreePath); err != nil {
+		t.Fatalf("replay lost committed checkout, %v", err)
 	}
 }

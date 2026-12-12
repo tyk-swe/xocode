@@ -14,7 +14,7 @@ func stopPending(run *domain.Run) bool {
 	return run != nil && domain.IsRunActive(run.Status) && run.Status != domain.RunStatusWaiting
 }
 
-func (e *Engine) markStopUnresponsive(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
+func (e *Runs) markStopUnresponsive(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_unresponsive_%s", eff.ID))
 	_, err := e.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) error {
 		request, found := change.proj.StopRequest(runID)
@@ -28,35 +28,35 @@ func (e *Engine) markStopUnresponsive(ctx context.Context, eff domain.OutboxEffe
 	return err
 }
 
-func (e *Engine) forceStopRun(ctx context.Context, cmd domain.RunForceStopCommand) (domain.CommandReceipt, error) {
-	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
-	reason := cmp.Or(cmd.Reason, forceStopReason)
-	var stopped domain.RunID
-	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
-		run := findRun(change.proj, cmd.RunID)
-		if run == nil {
-			return fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
-		}
-		if !stopPending(run) {
-			return nil
-		}
-		stopped = run.ID
-		if err := requestStopOnce(change, *run, reason); err != nil {
-			return err
-		}
-		change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: reason})
-		if err := e.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusInterrupted, reason: reason}); err != nil {
-			return err
-		}
-		if err := dropBackgroundWaits(change); err != nil {
-			return err
-		}
-		return requestTaskStops(change, cmd.CommandID, "", reason)
+func (e *Runs) forceStopRun(ctx context.Context, cmd domain.RunForceStopCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
+
+		return e.policy.DecideRunForceStop(change, cmd)
 	})
-	if err == nil && stopped != "" {
-		e.worker.CancelInFlightStart(cmd.ThreadID, stopped)
+}
+
+func (p CommandPolicy) DecideRunForceStop(change *threadChange, cmd domain.RunForceStopCommand) error {
+	reason := cmp.Or(cmd.Reason, forceStopReason)
+
+	run := findRun(change.proj, cmd.RunID)
+	if run == nil {
+		return fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
 	}
-	return receipt, err
+	if !stopPending(run) {
+		return nil
+	}
+	change.cancelStart = &run.ID
+	if err := requestStopOnce(change, *run, reason); err != nil {
+		return err
+	}
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: reason})
+	if err := p.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusInterrupted, reason: reason}); err != nil {
+		return err
+	}
+	if err := dropBackgroundWaits(change); err != nil {
+		return err
+	}
+	return requestTaskStops(change, change.cmdID, "", reason)
 }
 
 func requestStopOnce(change *threadChange, run domain.Run, reason string) error {

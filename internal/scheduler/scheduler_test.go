@@ -59,7 +59,7 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	sched := New(st, nil)
+	sched := New(st, nil, nil)
 	if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
 		ProjectID: "prj_1",
 		Prompt:    "check",
@@ -95,7 +95,7 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 func dueTaskHarness(t *testing.T, task domain.ScheduledTask) (*testkit.ScenarioHarness, *Scheduler, domain.ScheduledTask, time.Time) {
 	t.Helper()
 	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
-	sched := New(h.Store, h.Engine)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	savedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	sched.clock = func() time.Time { return savedAt }
 	task.ProjectID = h.Project.ID
@@ -168,12 +168,12 @@ func TestAScheduledRunIsNotRepeatedWhenItsResultCannotBeSaved(t *testing.T) {
 }
 
 type afterThreadCreated struct {
-	Engine
+	ThreadCreator
 	hook func()
 }
 
 func (e afterThreadCreated) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
-	proj, err := e.Engine.CreateThread(ctx, input)
+	proj, err := e.ThreadCreator.CreateThread(ctx, input)
 	e.hook()
 	return proj, err
 }
@@ -187,7 +187,7 @@ func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 			Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		var acted atomic.Bool
-		sched.engine = afterThreadCreated{Engine: sched.engine, hook: func() {
+		sched.threads = afterThreadCreated{ThreadCreator: sched.threads, hook: func() {
 			if acted.CompareAndSwap(false, true) {
 				act(sched, task)
 			}
@@ -252,7 +252,7 @@ func TestARunThatStartedIsSavedAfterTheCallerStopsWaiting(t *testing.T) {
 		Schedule: domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
 	})
 	ctx, stopWaiting := context.WithCancel(t.Context())
-	sched.engine = afterThreadCreated{Engine: sched.engine, hook: stopWaiting}
+	sched.threads = afterThreadCreated{ThreadCreator: sched.threads, hook: stopWaiting}
 	_, _ = sched.RunNow(ctx, task.ID, allowAny)
 
 	stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
@@ -299,12 +299,12 @@ func TestABoundTaskDoesNotRunWithPermissionsGrantedAfterItWasScheduled(t *testin
 	ctx := t.Context()
 	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
 	thread := h.CreateThread("Nightly checks").Thread
-	sched := New(h.Store, h.Engine)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	task := dueBoundTask(t, h, sched, thread)
 	grantFullAccess(t, h, thread.ID)
 	sched.tick(ctx)
 
-	proj, _, err := h.Engine.GetThreadProjection(ctx, thread.ID)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, thread.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestABoundTaskWaitingBehindATurnDoesNotStartWithPermissionsGrantedMeanwhile
 	busy := *h.Send(thread.ID, "Fix the build").RunID
 	asking := h.WaitFor(thread.ID, "an approval prompt", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
 
-	sched := New(h.Store, h.Engine)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	task := dueBoundTask(t, h, sched, thread)
 	sched.tick(ctx)
 	waiting := h.WaitFor(thread.ID, "the scheduled prompt waits in the queue", func(p domain.ThreadProjection) bool {
@@ -375,7 +375,7 @@ func TestAUserCanSteerAScheduledRunAfterGivingTheThreadMorePermissions(t *testin
 	thread := h.CreateThread("Nightly checks", func(in *orchestrator.CreateThreadInput) {
 		in.ModelSelection = domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"}
 	}).Thread
-	sched := New(h.Store, h.Engine)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	dueBoundTask(t, h, sched, thread)
 	sched.tick(t.Context())
 	h.WaitFor(thread.ID, "the scheduled run asks for approval", func(p domain.ThreadProjection) bool { return len(p.RuntimeRequests) == 1 })
@@ -426,7 +426,7 @@ func runCount(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID
 }
 
 func schedulerAt(h *testkit.ScenarioHarness, at time.Time, opts ...Option) *Scheduler {
-	s := New(h.Store, h.Engine, opts...)
+	s := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, opts...)
 	s.clock = func() time.Time { return at }
 	return s
 }

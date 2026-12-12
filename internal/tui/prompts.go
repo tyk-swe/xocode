@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
@@ -252,7 +253,7 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 	case dock.PlanImplementInWorktree:
 		return m, m.createThreadCmd(CreateThreadInput{
 			ProjectID:       m.activeProjectID(),
-			Title:           deriveTitleFromPrompt("Implement plan: " + firstLinePreview(markdown, 40)),
+			Title:           choices.Title("Implement plan: "+firstLinePreview(markdown, 40), nil),
 			GenerateTitle:   true,
 			ModelSelection:  thread.ModelSelection,
 			RuntimeMode:     thread.RuntimeMode,

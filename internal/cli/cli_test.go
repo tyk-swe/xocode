@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +37,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
+	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -157,7 +159,7 @@ func TestThreadListShowsMovedThreadsInTheirNewOrder(t *testing.T) {
 	project, _, err := a.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "EnsureProject")
 	for _, title := range []string{"first", "second"} {
-		if _, err := a.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		if _, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
 			Title:          title,
 			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -1012,7 +1014,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	defer func() { _ = owner.Close(context.Background()) }()
 	project, _, err := owner.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "add project")
-	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		Title:          "Owned",
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -1021,7 +1023,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	})
 	check.NoError(t, err, "create thread")
 	threadID := created.Thread.ID
-	waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	waiting, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
 	check.NoError(t, err, "wait for approval request")
@@ -1063,7 +1065,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 		t.Fatalf("a second process should not take over the home, got %v", err)
 	}
 
-	live, _, err := owner.Engine().GetThreadProjection(ctx, threadID)
+	live, _, err := owner.Engine().Threads.GetThreadProjection(ctx, threadID)
 	check.NoError(t, err, "read live thread")
 	if !domain.IsRunActive(live.Runs[0].Status) || live.RuntimeRequests[0].Status != domain.RuntimeRequestPending {
 		t.Fatalf("other commands disturbed the live run: run=%s request=%s", live.Runs[0].Status, live.RuntimeRequests[0].Status)
@@ -1076,18 +1078,18 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("approve in the owner: %v", err)
 	}
-	if run, err := owner.Engine().WaitForRun(ctx, threadID, runID); err != nil || run.Status != domain.RunStatusCompleted {
+	if run, err := owner.Engine().Runs.WaitForRun(ctx, threadID, runID); err != nil || run.Status != domain.RunStatusCompleted {
 		t.Fatalf("the live run should finish, got %s (err=%v)", run.Status, err)
 	}
 
-	if _, err := owner.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+	if _, err := owner.Engine().Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
 		MessageID:   domain.NewMessageID(),
 		Text:        "once more",
 	}); err != nil {
 		t.Fatalf("send a second prompt: %v", err)
 	}
-	if _, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	if _, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 2 && p.RuntimeRequests[1].Status == domain.RuntimeRequestPending
 	}); err != nil {
 		t.Fatalf("wait for the second request: %v", err)
@@ -1097,7 +1099,7 @@ func TestCommandsLeaveTheProcessUsingTheHomeAlone(t *testing.T) {
 	reader, err := open(app.WithSharedRead())
 	check.NoError(t, err, "open reader")
 	defer func() { _ = reader.Close(context.Background()) }()
-	settled, _, err := reader.Engine().GetThreadProjection(ctx, threadID)
+	settled, _, err := reader.Engine().Threads.GetThreadProjection(ctx, threadID)
 	check.NoError(t, err, "read settled thread")
 	if domain.IsRunActive(settled.Runs[1].Status) || settled.RuntimeRequests[1].Status == domain.RuntimeRequestPending {
 		t.Fatalf("a read should settle what the exited process left open: run=%s request=%s", settled.Runs[1].Status, settled.RuntimeRequests[1].Status)
@@ -1128,7 +1130,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
 		TextDeltas: []string{"Tests passed."},
 	})
-	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		Title:          "Owned",
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -1139,7 +1141,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 	threadID := created.Thread.ID
 	wait := func(want string, ready func(domain.ThreadProjection) bool) domain.ThreadProjection {
 		t.Helper()
-		proj, err := owner.Engine().WaitForCondition(ctx, threadID, ready)
+		proj, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, ready)
 		if err != nil {
 			t.Fatalf("wait for %s: %v", want, err)
 		}
@@ -1187,7 +1189,7 @@ func TestASecondTerminalControlsTheRunningProcess(t *testing.T) {
 
 	send := func(text string) {
 		t.Helper()
-		if _, err := owner.Engine().SendMessage(ctx, domain.MessageDispatchCommand{
+		if _, err := owner.Engine().Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: threadID, Type: domain.CmdMessageDispatch},
 			MessageID:   domain.NewMessageID(),
 			Text:        text,
@@ -1246,7 +1248,7 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 	repoDir := newCLIRepo(t, "deploy")
 	project, _, err := owner.EnsureProject(ctx, repoDir)
 	check.NoError(t, err, "add project")
-	created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+	created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		ProjectID:      project.ID,
 		Title:          "Deploy",
 		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -1256,10 +1258,10 @@ func TestASecretAnsweredFromASecondTerminalIsNeverWrittenDown(t *testing.T) {
 	const secret = "tok-relayed-8c1f"
 	answered := make(chan orchestrator.SecretResponse, 1)
 	go func() {
-		_, response, _ := owner.Engine().RequestSecret(ctx, threadID, domain.SecretRequestSpec{Label: "Deploy token", Reason: "publish"}, time.Minute)
+		_, response, _ := owner.Engine().Runtime.RequestSecret(ctx, threadID, domain.SecretRequestSpec{Label: "Deploy token", Reason: "publish"}, time.Minute)
 		answered <- response
 	}()
-	pending, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+	pending, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 	})
 	check.NoError(t, err, "wait for the secret request")
@@ -2155,7 +2157,7 @@ steps:
 
 		project, _, err := owner.EnsureProject(ctx, repoDir)
 		check.NoError(t, err, "EnsureProject")
-		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      project.ID,
 			Title:          "Concurrent approvals",
 			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -2164,7 +2166,7 @@ steps:
 		})
 		check.NoError(t, err, "CreateThread")
 		threadID := created.Thread.ID
-		waiting, err := owner.Engine().WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		waiting, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
 			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 		})
 		check.NoError(t, err, "wait for first approval")
@@ -2445,7 +2447,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 
 		proj, _, err := owner.EnsureProject(ctx, waitRepo)
 		check.NoError(t, err, "EnsureProject")
-		created, err := owner.Engine().CreateThread(ctx, orchestrator.CreateThreadInput{
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			ProjectID:      proj.ID,
 			Title:          "Blocking Thread",
 			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
@@ -2453,7 +2455,7 @@ func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "block"},
 		})
 		check.NoError(t, err, "CreateThread")
-		if _, err := owner.Engine().WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		if _, err := owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
 			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
 		}); err != nil {
 			t.Fatalf("wait for pending approval: %v", err)
@@ -2866,5 +2868,175 @@ func TestProjectTrackerKeepsItsTokenInTheSecretsStoreOnly(t *testing.T) {
 	}
 	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 0 {
 		t.Fatalf("the API key outlived its project in %v", held)
+	}
+}
+
+func TestProjectRenameTimestamps(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), t.TempDir()
+	register := func(title string) domain.Project {
+		t.Helper()
+		out := mustRunCLI(t, home, nil, "project", "add", repo, "--title", title, "--json")
+		var result struct{ Project domain.Project }
+		check.NoError(t, json.Unmarshal([]byte(out), &result), "read registration")
+		return result.Project
+	}
+	first := register("first")
+	second := register("second")
+	same := register(" second ")
+	if second.ID != first.ID || second.Title != "second" || !second.UpdatedAt.After(first.UpdatedAt) || !same.UpdatedAt.Equal(second.UpdatedAt) || !same.CreatedAt.Equal(first.CreatedAt) {
+		t.Fatalf("rename or no-op changed the wrong timestamps, first %+v, renamed %+v, repeated %+v", first, second, same)
+	}
+}
+
+func TestCLIAndTUIThreadDefaults(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	home, repo := t.TempDir(), newCLIRepo(t, "shared")
+	cfg := config.DefaultConfig(home)
+	cfg.Defaults.FastMode = true
+	cfg.Defaults.Effort = "low"
+	cfg.Defaults.FollowUpBehavior = config.FollowUpBehaviorQueue
+	check.NoError(t, config.Save(cfg), "save defaults")
+	adapter := mock.New()
+	restricted := mock.DefaultCapabilities()
+	restricted.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeFullAccess}
+	adapters := []provider.ProviderAdapter{struct{ provider.ProviderAdapter }{adapter}, mock.New(mock.WithInstanceID("restricted"), mock.WithCapabilities(restricted))}
+	open := func() *app.App {
+		a, err := app.Open(ctx, app.WithHomeDir(home), app.WithExtraAdapters(adapters...))
+		check.NoError(t, err, "open app")
+		return a
+	}
+	setup := open()
+	project, _, err := setup.EnsureProject(ctx, repo)
+	check.NoError(t, err, "ensure project")
+	project.DefaultModelSelection = &domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "project-choice", Options: map[string]any{"reasoningEffort": "medium", "serviceTier": "priority"}}
+	project.DefaultUseWorktree = true
+	check.NoError(t, setup.Engine().Projects.UpdateProject(ctx, project), "set project defaults")
+	check.NoError(t, setup.Close(ctx), "close setup")
+	file := filepath.Join(repo, "app.txt")
+	prompt := "First line\nsecond line"
+	out := mustRunCLI(t, home, adapters, "thread", "start", prompt, "--project", repo, "--provider", string(adapter.InstanceID()), "--worktree=false", "--attach", file, "--fast=false", "--effort", "high", "--json")
+	var created struct{ Thread domain.AppThread }
+	check.NoError(t, json.Unmarshal([]byte(out), &created), "read thread")
+	if _, _, err := runCLI(t, home, adapters, "thread", "switch-provider", string(created.Thread.ID), "--provider", "restricted"); err == nil || !strings.Contains(err.Error(), "runtime mode") {
+		t.Fatalf("incompatible CLI switch returned %v", err)
+	}
+	a := open()
+	defer a.Close(context.Background())
+	backend := a.TUIBackend()
+	cliThread, err := backend.GetThread(ctx, created.Thread.ID)
+	check.NoError(t, err, "load CLI thread")
+	uiThread, err := backend.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID: project.ID, InitialMessage: prompt, AttachmentPaths: []string{file}, WorktreeSet: true,
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Options: map[string]any{"effort": "high", "fastMode": false}},
+	})
+	check.NoError(t, err, "create TUI thread")
+	check.NoError(t, a.Drain(ctx), "finish first prompt")
+	if err := backend.SwitchProvider(ctx, uiThread.Thread.ID, domain.ModelSelection{InstanceID: "restricted"}); err == nil || !strings.Contains(err.Error(), "runtime mode") {
+		t.Fatalf("incompatible TUI switch returned %v", err)
+	}
+	for _, id := range []domain.ThreadID{cliThread.Thread.ID, uiThread.Thread.ID} {
+		proj, err := backend.GetThread(ctx, id)
+		check.NoError(t, err, "read thread")
+		thread := proj.Thread
+		sel := thread.ModelSelection
+		if thread.Title != "First line" || thread.RuntimeMode != cfg.Defaults.RuntimeMode || thread.WorktreePath != "" || sel.InstanceID != adapter.InstanceID() || sel.Model != project.DefaultModelSelection.Model || !maps.Equal(sel.Options, map[string]any{"effort": "high", "fastMode": false}) {
+			t.Fatalf("unexpected defaults for %s, %+v", thread.CreationSource, thread)
+		}
+		files := proj.Messages[0].Attachments
+		if len(files) != 1 || files[0].Name != filepath.Base(file) || files[0].Path == file {
+			t.Fatalf("attachment lost for %s, %+v", thread.CreationSource, files)
+		}
+	}
+	adapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	id := uiThread.Thread.ID
+	check.NoError(t, backend.SendMessage(ctx, tui.SendMessageInput{ThreadID: id, Text: "running"}), "start active turn")
+	waitForThread(t, home, adapters, string(id), "running turn", providerTurnRunning(1))
+	check.NoError(t, backend.SendMessage(ctx, tui.SendMessageInput{ThreadID: id, Text: "queue by default"}), "follow up")
+	mustRunCLI(t, home, adapters, "thread", "send", string(id), "explicit queue", "--queue", "--wait=false")
+	if queued := showThread(t, home, adapters, string(id)).QueuedPrompts(); len(queued) != 2 {
+		t.Fatalf("expected both follow-ups queued, got %+v", queued)
+	}
+	mustRunCLI(t, home, adapters, "thread", "send", string(id), "finish", "--steer", "--wait=false")
+	check.NoError(t, a.Drain(ctx), "finish queued turns")
+	if len(adapter.SteerCalls()) != 1 {
+		t.Fatal("only explicit steering should have steered")
+	}
+}
+
+func TestCLIAndTUIShareWorkflowRuns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	home, repo := t.TempDir(), t.TempDir()
+	dir := filepath.Join(repo, ".xocode", "workflows")
+	check.NoError(t, os.MkdirAll(dir, 0700), "workflow folder")
+	check.NoError(t, os.WriteFile(filepath.Join(dir, "review.yaml"), []byte(`version: 1
+name: review
+steps:
+  - id: confirm
+    type: ask
+    prompt: Continue?
+`), 0600), "workflow")
+	start := func() workflow.RunDetail {
+		t.Helper()
+		out := mustRunCLI(t, home, nil, "workflow", "run", "review", "--project", repo, "--key", "same-review", "--json")
+		var detail workflow.RunDetail
+		check.NoError(t, json.Unmarshal([]byte(out), &detail), "read workflow")
+		return detail
+	}
+	first, repeated := start(), start()
+	if first.Run.ID == "" || first.Run.ID != repeated.Run.ID || len(first.Asks) != 1 {
+		t.Fatalf("repeat created a different run or lost its ask, %+v %+v", first, repeated)
+	}
+	a, err := app.Open(ctx, app.WithHomeDir(home))
+	check.NoError(t, err, "open workflow owner")
+	defer a.Close(context.Background())
+	backend := a.TUIBackend()
+	project, err := backend.AddProject(ctx, repo)
+	check.NoError(t, err, "load project")
+	runs, err := backend.ListWorkflows(ctx, project.ID)
+	check.NoError(t, err, "list runs")
+	if len(runs) != 1 || runs[0].Run.ID != first.Run.ID || len(runs[0].Asks) != 1 || runs[0].Asks[0].ID != first.Asks[0].ID {
+		t.Fatalf("backend did not see CLI ask, %+v", runs)
+	}
+	check.NoError(t, backend.AnswerWorkflowAsk(ctx, tui.AnswerWorkflowAskInput{RunID: first.Run.ID, AskID: first.Asks[0].ID, Choice: "yes"}), "answer ask")
+	check.NoError(t, backend.ResumeWorkflow(ctx, first.Run.ID), "resume workflow")
+	out := mustRunCLI(t, home, nil, "workflow", "show", string(first.Run.ID), "--json")
+	var final workflow.RunDetail
+	check.NoError(t, json.Unmarshal([]byte(out), &final), "read completed workflow")
+	if final.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("CLI saw %s after TUI resumed the workflow", final.Run.Status)
+	}
+}
+
+func TestUnsupportedInteractionPreservesRuntimeMode(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), t.TempDir()
+	caps := mock.DefaultCapabilities()
+	caps.RuntimePolicy.SupportedInteractionModes = []domain.InteractionMode{domain.InteractionModeDefault}
+	adapter := mock.New(mock.WithCapabilities(caps))
+	adapters := []provider.ProviderAdapter{adapter}
+	out := mustRunCLI(t, home, adapters, "thread", "start", "--project", repo, "--provider", string(adapter.InstanceID()), "--mode", "approval-required", "--json")
+	var before struct{ Thread domain.AppThread }
+	check.NoError(t, json.Unmarshal([]byte(out), &before), "read thread")
+	id := string(before.Thread.ID)
+	if _, _, err := runCLI(t, home, adapters, "thread", "mode", id, "--mode", "full-access", "--interaction", "plan"); err == nil || !strings.Contains(err.Error(), "interaction mode") {
+		t.Fatalf("expected an unsupported interaction mode error, got %v", err)
+	}
+	after := showThread(t, home, adapters, id).Thread
+	if before.Thread.RuntimeMode != after.RuntimeMode || before.Thread.InteractionMode != after.InteractionMode {
+		t.Fatalf("rejected update left thread in %s / %s", after.RuntimeMode, after.InteractionMode)
+	}
+}
+
+func TestUnsupportedModeReportedBeforeWorktreeCreation(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+	adapter := mock.New(mock.WithCapabilities(caps))
+	_, _, err := runCLI(t, t.TempDir(), []provider.ProviderAdapter{adapter}, "thread", "start", "--project", t.TempDir(), "--provider", string(adapter.InstanceID()), "--mode", "full-access", "--worktree")
+	if err == nil || !strings.Contains(err.Error(), "runtime mode") {
+		t.Fatalf("expected a permission error before Git tried to create a worktree, got %v", err)
 	}
 }

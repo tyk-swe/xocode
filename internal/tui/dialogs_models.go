@@ -246,6 +246,9 @@ func (m Model) catalogModel(instance domain.ProviderInstanceID, modelID string) 
 		return provider.ModelInfo{}, false
 	}
 	_, selection, _, _ := m.currentSelectionSnapshot()
+	if modelID == "" && m.draftMode {
+		return resolveCatalogModelMatch(found.Models, found.DefaultModel)
+	}
 	return resolveCatalogModelMatch(catalogModels(*found, selection), modelID)
 }
 
@@ -273,10 +276,17 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	if m.switchBlocked(change.instance) {
 		return m, m.setToast(toastError, "Stop the run before switching provider")
 	}
-	_, _, currentMode, _ := m.currentSelectionSnapshot()
-	mode := m.reconcileModeForProvider(change.instance, currentMode)
+	_, _, mode, interaction := m.currentSelectionSnapshot()
+	if target := m.findProvider(change.instance); target != nil {
+		caps := target.Capabilities
+		if !caps.SupportsRuntimeMode(mode) {
+			return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s. Choose a supported permission mode first", change.instance, mode))
+		}
+		if !caps.SupportsInteractionMode(interaction) {
+			return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s. Change interaction mode first", change.instance, interaction))
+		}
+	}
 	selection := domain.ModelSelection{InstanceID: change.instance, Model: change.model, Options: cloneOptionMap(change.options)}
-	m.rememberSessionSelection(change.instance, change.model, change.options, mode)
 
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
 		m.draft.ProviderID, m.draft.Model = change.instance, change.model
@@ -289,11 +299,7 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	}
 
 	thread := m.activeProj.Thread
-	changed := mode
-	if mode == thread.RuntimeMode {
-		changed = ""
-	}
-	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, changed, thread.RuntimeMode, change.notice)
+	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, change.notice)
 }
 
 func (m Model) openEffort() (Model, tea.Cmd) {
@@ -354,7 +360,7 @@ func (m Model) optionItems(
 				Intent: func(m Model) (Model, tea.Cmd) {
 					return m.applySelection(selectionChange{
 						instance: instance,
-						model:    model.ID,
+						model:    modelID,
 						options:  withOption(m.optionsFor(instance, model), option, choice.value),
 						notice:   name + ": " + choice.label,
 					})

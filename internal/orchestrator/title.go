@@ -24,7 +24,7 @@ Name the subject and the outcome the user wants. Leave out tools, models, proces
 
 %s`
 
-func (e *Engine) textGenerator(instanceID domain.ProviderInstanceID) (provider.TextGenerator, bool) {
+func (e *Threads) textGenerator(instanceID domain.ProviderInstanceID) (provider.TextGenerator, bool) {
 	adapter, ok := e.registry.Get(instanceID)
 	if !ok {
 		return nil, false
@@ -33,7 +33,7 @@ func (e *Engine) textGenerator(instanceID domain.ProviderInstanceID) (provider.T
 	return generator, ok
 }
 
-func (e *Engine) regenerateThreadTitle(ctx context.Context, cmd domain.ThreadTitleRegenerateCommand) (domain.CommandReceipt, error) {
+func (e *Threads) regenerateThreadTitle(ctx context.Context, cmd domain.ThreadTitleRegenerateCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdThreadTitleRegenerate)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		_, canGenerate := e.textGenerator(proj.Thread.ProviderInstanceID)
@@ -55,8 +55,8 @@ func (CommandPolicy) DecideThreadTitleRegenerate(
 		return CommandDecision{}, policyErr(ErrCapabilityUnsupported, cmd.CommandID, proj.Thread.ID, instanceID, "text_generation",
 			fmt.Sprintf("provider %s cannot generate thread titles", instanceID))
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
-	b.addEffect("title.generate", titleRequest(proj.Thread))
+	b := newThreadChange(proj, cmd.CommandID, now)
+	b.addEffect(b.cmdID, titleRequest(proj.Thread))
 	return b.result(), nil
 }
 
@@ -68,7 +68,7 @@ func (CommandPolicy) DecideThreadTitleGenerated(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	b := newDecisionBuilder(proj, cmd.CommandID, now)
+	b := newThreadChange(proj, cmd.CommandID, now)
 	if proj.Thread.Title != cmd.Replaces || proj.Thread.Title == cmd.Title {
 		return b.result(), nil
 	}
@@ -90,16 +90,16 @@ func queueFirstTitle(change *threadChange) {
 		}
 	}
 	if completed == 1 {
-		change.addEffect(domain.NewCommandID(), titleRequest(change.proj.Thread))
+		change.addEffect(change.cmdID, titleRequest(change.proj.Thread))
 	}
 }
 
-func (w *EffectWorker) handleThreadTitleGenerate(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.engine.GetThreadProjection(ctx, eff.ThreadID)
+func (w *Threads) handleThreadTitleGenerate(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := w.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || proj.Thread.Title != eff.Request.Title {
 		return err
 	}
-	generator, ok := w.engine.textGenerator(proj.Thread.ProviderInstanceID)
+	generator, ok := w.textGenerator(proj.Thread.ProviderInstanceID)
 	if !ok {
 		return nil
 	}
@@ -116,8 +116,8 @@ func (w *EffectWorker) handleThreadTitleGenerate(ctx context.Context, eff domain
 		Title:    title,
 		Replaces: eff.Request.Title,
 	}
-	_, decideErr := w.engine.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return w.engine.policy.DecideThreadTitleGenerated(proj, cmd, now)
+	_, decideErr := w.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return w.policy.DecideThreadTitleGenerated(proj, cmd, now)
 	})
 	return decideErr
 }

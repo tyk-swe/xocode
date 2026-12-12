@@ -1,7 +1,6 @@
 package orchestrator
 
 import (
-	"context"
 	"regexp"
 	"slices"
 	"time"
@@ -17,25 +16,6 @@ type contextDelivery struct {
 	transfer domain.ContextTransferID
 	handoff  *domain.ContextHandoffID
 	outcome  domain.ContextTransferStatus
-}
-
-func (e *Engine) updateThread(ctx context.Context, threadID domain.ThreadID, update func(*threadChange) error) error {
-	unlock := e.lockThread(threadID)
-	defer unlock()
-
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
-	if err != nil || !ok {
-		return err
-	}
-	change := &threadChange{proj: &proj, now: e.now()}
-	if err := update(change); err != nil {
-		return err
-	}
-	if len(change.events) == 0 {
-		return nil
-	}
-	_, err = e.sink.Commit(ctx, CommitInput{Events: change.events, Projections: []domain.ThreadProjection{proj}})
-	return err
 }
 
 func pendingContext(proj *domain.ThreadProjection) *domain.ContextTransfer {
@@ -92,6 +72,7 @@ func transferHandoff(proj *domain.ThreadProjection, transfer domain.ContextTrans
 }
 
 func appendTransfer(change *threadChange, transfer domain.ContextTransfer, history domain.ContextHandoff, origin *domain.ThreadForkOrigin) (domain.ContextTransfer, domain.ContextHandoff, error) {
+	history.ID = domain.ContextHandoffID(change.id("hnd"))
 	history.ThreadID = transfer.TargetThreadID
 	history.TransferID = &transfer.ID
 	resolution := *transfer.Resolution
@@ -103,7 +84,7 @@ func appendTransfer(change *threadChange, transfer domain.ContextTransfer, histo
 	}
 	if !resolvedNatively(transfer) {
 		if err := change.emitItem(domain.TurnItem{
-			ID:               domain.NewTurnItemID(),
+			ID:               domain.TurnItemID(change.id("itm")),
 			Type:             domain.TurnItemHandoff,
 			ThreadID:         transfer.TargetThreadID,
 			Status:           domain.TurnItemStatusCompleted,
@@ -179,25 +160,29 @@ func conversationRetired(proj *domain.ThreadProjection, instanceID domain.Provid
 		})
 }
 
-func (e *Engine) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
-	if err := retireConversation(change, instanceID); err != nil {
-		return err
-	}
-	return e.rebuildPendingContext(change, instanceID, history)
-}
-
-func (e *Engine) appendHistory(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+func (e *Transfers) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
 	adapter, err := e.registry.MustGet(instanceID)
 	if err != nil {
 		return err
 	}
-	summary := handoff.BuildHandoffAt(&history, nil, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()), change.now)
+	return e.policy.rebuildConversation(change, instanceID, history, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+}
+
+func (p CommandPolicy) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
+	if err := retireConversation(change, instanceID); err != nil {
+		return err
+	}
+	return p.rebuildPendingContext(change, instanceID, history, budget)
+}
+
+func (p CommandPolicy) appendHistory(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
+	summary := handoff.BuildHandoffAt(&history, nil, budget, change.now)
 	if len(summary.History.Messages) == 0 {
 		return nil
 	}
 	threadID := change.proj.Thread.ID
-	_, _, err = appendTransfer(change, domain.ContextTransfer{
-		ID:                       domain.NewContextTransferID(),
+	_, _, err := appendTransfer(change, domain.ContextTransfer{
+		ID:                       domain.ContextTransferID(change.id("xfr")),
 		Type:                     domain.ContextTransferProviderHandoff,
 		SourceThreadID:           threadID,
 		TargetThreadID:           threadID,
@@ -212,11 +197,11 @@ func (e *Engine) appendHistory(change *threadChange, instanceID domain.ProviderI
 	return err
 }
 
-func (e *Engine) rebuildPendingContext(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+func (p CommandPolicy) rebuildPendingContext(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
 	if err := supersedeContext(change); err != nil {
 		return err
 	}
-	return e.appendHistory(change, instanceID, history)
+	return p.appendHistory(change, instanceID, history, budget)
 }
 
 func historyWithout(proj domain.ThreadProjection, runID domain.RunID) domain.ThreadProjection {

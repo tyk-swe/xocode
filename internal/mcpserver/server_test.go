@@ -53,7 +53,7 @@ func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.Scenar
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	backend := mcpserver.Backend{
-		Engine: h.Engine,
+		Engine: h.Engine, Store: h.Store, Registry: h.Registry,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			return []provider.ProbeResult{h.Mock.Probe(ctx)}
 		},
@@ -408,7 +408,7 @@ func TestDelegatedTasksOnlyReachTheirOwnThread(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, backend *mcpserver.Backend) {
-		backend.Scheduler = scheduler.New(h.Store, h.Engine)
+		backend.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	})
 	parent, tools := runningThread(t, h, "Parent", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	parentSession := agent(t, overHTTP(tools))
@@ -572,7 +572,7 @@ func TestAgentsCannotAnswerTheQuestionsOfAThreadWithMorePermissions(t *testing.T
 	if text, failed := call(t, agent(t, overHTTP(planner)), "xo_pending_request", answer); !failed {
 		t.Fatalf("a planning agent answered a full-access thread's question: %s", text)
 	}
-	proj, _, err := h.Engine.GetThreadProjection(context.Background(), deploy)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), deploy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +638,7 @@ func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
 	_, tools := runningThread(t, h, "Agent", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(tools))
-	other, err := h.Engine.AddProject(ctx, orchestrator.AddProjectInput{Title: "other", WorkspaceRoot: t.TempDir()})
+	other, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{Title: "other", WorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatalf("AddProject: %v", err)
 	}
@@ -927,7 +927,7 @@ func TestRequestSecretRefusesAValueSuppliedByTheAgent(t *testing.T) {
 		t.Fatalf("secrets store: %v", err)
 	}
 	if err := server.Serve(mcpserver.Backend{
-		Engine:  h.Engine,
+		Engine: h.Engine, Store: h.Store, Registry: h.Registry,
 		Secrets: vault,
 	}); err != nil {
 		t.Fatalf("Serve: %v", err)
@@ -1113,7 +1113,7 @@ func TestShutdownDrainsInFlightToolHandler(t *testing.T) {
 	server := mcpserver.New(mcpserver.Config{RunDir: t.TempDir(), Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	if err := server.Serve(mcpserver.Backend{
-		Engine: h.Engine,
+		Engine: h.Engine, Store: h.Store, Registry: h.Registry,
 		Providers: func(ctx context.Context) []provider.ProbeResult {
 			close(entered)
 			<-release
@@ -1217,7 +1217,7 @@ func TestDeferredExposureSendToUserAndCallOnce(t *testing.T) {
 	if failed || !strings.Contains(msgText, "Draft ready for review") {
 		t.Fatalf("send_to_user failed=%v text=%s", failed, msgText)
 	}
-	proj, ok, err := h.Engine.GetThreadProjection(context.Background(), parent)
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(context.Background(), parent)
 	if err != nil || !ok {
 		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
 	}
@@ -1674,7 +1674,7 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 			t.Errorf("%s showed the agent %s", tool, text)
 		}
 	}
-	ops, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "ops", WorkspaceRoot: t.TempDir()})
+	ops, err := h.Engine.Projects.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "ops", WorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1690,7 +1690,7 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 		t.Errorf("a comment for a thread in the ops project went to %+v", all[len(all)-1])
 	}
 
-	docs, err := h.Engine.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "docs", WorkspaceRoot: t.TempDir()})
+	docs, err := h.Engine.Projects.AddProject(context.Background(), orchestrator.AddProjectInput{Title: "docs", WorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1712,7 +1712,7 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "setup-ran")
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "setup", Command: "touch '" + marker + "'", Setup: true}}
-	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+	if err := h.Engine.Projects.UpdateProject(context.Background(), project); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}
 	handoff := func(title string, modes func(*orchestrator.CreateThreadInput), arguments map[string]any) (string, bool, error) {
@@ -1744,7 +1744,7 @@ func TestThreadLaunchIntoANewWorktreeRunsSetupScriptsOnlyForFullAccessAgents(t *
 	marker := filepath.Join(t.TempDir(), "setup-ran")
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "setup", Command: "pwd >> '" + marker + "'", Setup: true}}
-	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+	if err := h.Engine.Projects.UpdateProject(context.Background(), project); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}
 	launch := func(title string, modes func(*orchestrator.CreateThreadInput)) (string, string) {
@@ -1786,11 +1786,11 @@ func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
 	project := h.Project
 	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: "true", Settle: true}}
-	if err := h.Engine.UpdateProject(context.Background(), project); err != nil {
+	if err := h.Engine.Projects.UpdateProject(context.Background(), project); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}
 	settled := func(thread domain.ThreadID) bool {
-		proj, ok, err := h.Engine.GetThreadProjection(context.Background(), thread)
+		proj, ok, err := h.Engine.Threads.GetThreadProjection(context.Background(), thread)
 		if err != nil || !ok {
 			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
 		}
@@ -1830,7 +1830,7 @@ func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
 func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
-		b.Scheduler = scheduler.New(h.Store, h.Engine)
+		b.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
 	})
 	ctx := context.Background()
 	nextRun := time.Now().Add(time.Hour).UTC()

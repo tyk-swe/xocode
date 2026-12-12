@@ -36,7 +36,7 @@ func (b *toolkitBuilder) handleSendToUser(ctx context.Context, input sendToUserI
 	if err := requireThreadScope(b.scope, "send_to_user"); err != nil {
 		return sendToUserOutput{}, err
 	}
-	if _, err := b.backend.Engine.SendToUser(ctx, b.scope.ThreadID, input.Message); err != nil {
+	if _, err := b.backend.Engine.Runs.SendToUser(ctx, b.scope.ThreadID, input.Message); err != nil {
 		return sendToUserOutput{}, mapOrchestratorError(err)
 	}
 	return sendToUserOutput{SentMessage: input.Message, Message: input.Message}, nil
@@ -71,7 +71,7 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 		return nil, fail(ErrCodeInvalidRequest, "label and reason are required")
 	}
 	timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 600000, 3600000)) * time.Millisecond
-	_, resp, err := b.backend.Engine.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
+	_, resp, err := b.backend.Engine.Runtime.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
 		Label:       input.Label,
 		Reason:      input.Reason,
 		URL:         input.URL,

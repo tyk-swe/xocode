@@ -8,7 +8,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-func (e *Engine) editQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
+func (e *Runs) editQueuedRun(ctx context.Context, cmd domain.QueuedRunEditCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunEdit)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		if cmd.ModelSelection != nil {
@@ -33,7 +33,7 @@ func (e *Engine) editQueuedRun(ctx context.Context, cmd domain.QueuedRunEditComm
 	})
 }
 
-func (e *Engine) promoteQueuedRunToSteer(ctx context.Context, cmd domain.QueuedRunPromoteToSteerCommand) (domain.CommandReceipt, error) {
+func (e *Runs) promoteQueuedRunToSteer(ctx context.Context, cmd domain.QueuedRunPromoteToSteerCommand) (domain.CommandReceipt, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdQueuedRunPromoteToSteer)
 	return e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
 		adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)

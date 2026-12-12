@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -79,7 +80,7 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
 				tid := before.Thread.ID
 				return fmt.Sprintf("Resumed the queue of thread %s", tid),
-					domain.QueueResumeCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueueResume)},
+					choices.ResumeQueue(tid),
 					func(domain.Run) bool { return true },
 					nil
 			})
@@ -100,10 +101,7 @@ func newQueueStartCmd(st *rootState) *cobra.Command {
 					return "", nil, nil, err
 				}
 				return fmt.Sprintf("Started run %s on thread %s", runID, tid),
-					domain.QueuedRunStartCommand{
-						BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunStart),
-						RunID:       runID,
-					},
+					choices.StartQueuedRun(tid, runID),
 					func(run domain.Run) bool { return run.ID == runID },
 					nil
 			})
@@ -124,20 +122,17 @@ func newQueueMoveCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return "", nil, err
 				}
-				command := domain.QueuedRunReorderCommand{
-					BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunReorder),
-					RunID:       runID,
-				}
+				var target *domain.RunID
 				done := fmt.Sprintf("Moved run %s to the end of the queue", runID)
 				if before != "" {
 					beforeID, err := resolveRunID(proj, before)
 					if err != nil {
 						return "", nil, err
 					}
-					command.BeforeRunID = &beforeID
+					target = &beforeID
 					done = fmt.Sprintf("Moved run %s before run %s", runID, beforeID)
 				}
-				return done, command, nil
+				return done, choices.MoveQueuedRun(tid, runID, target), nil
 			})
 		},
 	}
@@ -158,10 +153,7 @@ func newQueueCancelCmd(st *rootState) *cobra.Command {
 					return "", nil, err
 				}
 				return fmt.Sprintf("Cancelled queued run %s", runID),
-					domain.QueuedRunCancelCommand{
-						BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
-						RunID:       runID,
-					},
+					choices.CancelQueuedRun(tid, runID),
 					nil
 			})
 		},

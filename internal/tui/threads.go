@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -70,24 +71,11 @@ func (m Model) setThreadFlagCmd(flag threadFlag, id domain.ThreadID, value bool,
 			Pinned:      value,
 		})
 	case flagSettled:
-		return m.dispatchCmd(notice, domain.ThreadSettleSetCommand{
-			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadSettleSet),
-			Settled:     value,
-		})
+		return m.dispatchCmd(notice, choices.SetSettled(id, value))
 	case flagAutoSettleDisabled:
-		return m.dispatchCmd(notice, domain.ThreadAutoSettleSetCommand{
-			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadAutoSettleSet),
-			Disabled:    value,
-		})
+		return m.dispatchCmd(notice, choices.SetAutoSettleDisabled(id, value))
 	default:
-		if value {
-			return m.dispatchActionCmd(notice, true, domain.ThreadArchiveCommand{
-				BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadArchive),
-			})
-		}
-		return m.dispatchActionCmd(notice, true, domain.ThreadUnarchiveCommand{
-			BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadUnarchive),
-		})
+		return m.dispatchActionCmd(notice, true, choices.SetArchived(id, value))
 	}
 }
 

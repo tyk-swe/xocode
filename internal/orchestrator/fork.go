@@ -23,19 +23,19 @@ type forkOutcome struct {
 	fallback       *domain.ContextHandoff
 }
 
-func (w *EffectWorker) forkPendingContext(
+func (w *Transfers) forkPendingContext(
 	ctx context.Context,
 	pending domain.ContextTransfer,
 	target forkTarget,
 ) (forkOutcome, error) {
-	source, found, err := w.engine.GetThreadProjection(ctx, pending.SourceThreadID)
+	source, found, err := w.threadsService.GetThreadProjection(ctx, pending.SourceThreadID)
 	if err != nil || !found || source.Thread.DeletedAt != nil {
 		return forkOutcome{}, err
 	}
 	return w.forkNativeThread(ctx, source, pending.SourcePoint.RunID, target)
 }
 
-func (w *EffectWorker) forkNativeThread(
+func (w *Transfers) forkNativeThread(
 	ctx context.Context,
 	source domain.ThreadProjection,
 	forkRunID *domain.RunID,
@@ -43,7 +43,7 @@ func (w *EffectWorker) forkNativeThread(
 ) (forkOutcome, error) {
 	capabilities := target.adapter.Capabilities()
 	portable := forkOutcome{
-		fallback: handoff.BuildHandoffAt(&source, forkRunID, handoff.EffectiveBudget(w.engine.maxHandoffChars, capabilities), w.engine.now()),
+		fallback: handoff.BuildHandoffAt(&source, forkRunID, handoff.EffectiveBudget(w.maxHandoffChars, capabilities), w.now()),
 	}
 
 	sourceThread := activeProviderThread(&source, target.adapter.InstanceID())
@@ -67,7 +67,7 @@ func (w *EffectWorker) forkNativeThread(
 		SourceProviderTurns:  providerTurnsForThread(&source, sourceThread.ID),
 		ProviderTurnID:       fromTurn,
 		TargetThreadID:       target.thread.ID,
-		Tools:                w.engine.sessions.ToolsFor(handle, target.thread),
+		Tools:                w.sessions.ToolsFor(handle, target.thread),
 		ModelSelection:       &target.model,
 		RuntimePolicy:        &target.policy,
 	})
@@ -78,17 +78,17 @@ func (w *EffectWorker) forkNativeThread(
 	return forkOutcome{providerThread: &forked, handle: handle, newSession: newSession}, nil
 }
 
-func (w *EffectWorker) forkSession(
+func (w *Transfers) forkSession(
 	ctx context.Context,
 	sourceThreadID domain.ThreadID,
 	target forkTarget,
 ) (provider.SessionHandle, bool, error) {
 	if target.adapter.Capabilities().Sessions.SupportsMultipleProviderThreadsPerSession {
-		if shared, ok := w.engine.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy, target.model.Model); ok {
+		if shared, ok := w.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy, target.model.Model); ok {
 			return shared, false, nil
 		}
 	}
-	return w.engine.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
+	return w.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
 		ThreadID:       target.thread.ID,
 		ModelSelection: target.model,
 		RuntimePolicy:  target.policy,

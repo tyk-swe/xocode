@@ -16,20 +16,20 @@ func isSetupScript(script domain.ProjectScript) bool {
 	return script.Setup && strings.TrimSpace(script.Command) != ""
 }
 
-func (w *EffectWorker) handleWorkspacePrepare(ctx context.Context, eff domain.OutboxEffect) error {
+func (w *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.OutboxEffect) error {
 	if eff.Request.RunID == nil {
-		proj, project, found, err := w.engine.liveThreadProject(ctx, eff.ThreadID)
+		proj, project, found, err := w.liveThreadProject(ctx, eff.ThreadID)
 		if err != nil || !found {
 			return err
 		}
-		_, err = w.engine.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project.Scripts, string(eff.ID))
+		_, err = w.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project.Scripts, string(eff.ID))
 		return err
 	}
 	runID := *eff.Request.RunID
 	prepCtx, cancel := context.WithCancel(ctx)
-	defer w.registerStartCancel(eff.ThreadID, runID, cancel)()
+	defer w.worker.registerStartCancel(eff.ThreadID, runID, cancel)()
 
-	proj, project, found, err := w.engine.liveThreadProject(ctx, eff.ThreadID)
+	proj, project, found, err := w.liveThreadProject(ctx, eff.ThreadID)
 	if err != nil || !found {
 		return err
 	}
@@ -38,25 +38,25 @@ func (w *EffectWorker) handleWorkspacePrepare(ctx context.Context, eff domain.Ou
 		return nil
 	}
 	if interruptRequested(&proj, runID) {
-		w.settleCancelledStart(ctx, eff, runID)
+		w.runsService.settleCancelledStart(ctx, eff, runID)
 		return nil
 	}
-	failure, err := w.engine.prepareWorkspace(prepCtx, eff, proj.Thread, *run, project)
+	failure, err := w.prepareWorkspace(prepCtx, eff, proj.Thread, *run, project)
 	switch {
 	case prepCtx.Err() != nil && ctx.Err() == nil:
-		w.settleCancelledStart(ctx, eff, runID)
+		w.runsService.settleCancelledStart(ctx, eff, runID)
 		return nil
 	case err != nil:
 		return err
 	case failure != "":
-		return w.engine.failPreparedRun(ctx, eff.ThreadID, domain.CommandID("cmd_prepare_fail_"+string(eff.ID)), runID, failure)
+		return w.failPreparedRun(ctx, eff.ThreadID, domain.CommandID("cmd_prepare_fail_"+string(eff.ID)), runID, failure)
 	default:
-		return w.engine.releasePreparedRun(ctx, eff, runID)
+		return w.releasePreparedRun(ctx, eff, runID)
 	}
 }
 
-func (e *Engine) liveThreadProject(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, domain.Project, bool, error) {
-	proj, ok, err := e.GetThreadProjection(ctx, threadID)
+func (e *Workspaces) liveThreadProject(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, domain.Project, bool, error) {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return proj, domain.Project{}, false, err
 	}
@@ -70,7 +70,7 @@ func (e *Engine) liveThreadProject(ctx context.Context, threadID domain.ThreadID
 	return proj, project, true, nil
 }
 
-func (e *Engine) prepareWorkspace(ctx context.Context, eff domain.OutboxEffect, thread domain.AppThread, run domain.Run, project domain.Project) (string, error) {
+func (e *Workspaces) prepareWorkspace(ctx context.Context, eff domain.OutboxEffect, thread domain.AppThread, run domain.Run, project domain.Project) (string, error) {
 	cwd, failure, err := e.prepareWorktree(ctx, eff, thread, run, project)
 	if failure != "" || err != nil || !run.WorkspacePreparation.RunSetup {
 		return failure, err
@@ -78,7 +78,7 @@ func (e *Engine) prepareWorkspace(ctx context.Context, eff domain.OutboxEffect, 
 	return e.runSetupScripts(ctx, thread.ID, &run.ID, cwd, project.Scripts, string(eff.ID))
 }
 
-func (e *Engine) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, thread domain.AppThread, run domain.Run, project domain.Project) (string, string, error) {
+func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, thread domain.AppThread, run domain.Run, project domain.Project) (string, string, error) {
 	prep := *run.WorkspacePreparation
 	if prep.Phase != domain.PreparationPhaseWorktree {
 		return thread.WorktreePath, "", nil
@@ -129,8 +129,8 @@ func (e *Engine) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, t
 	return ws.worktreePath, "", nil
 }
 
-func (e *Engine) runSetupScripts(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, cwd string, scripts []domain.ProjectScript, key string) (string, error) {
-	proj, _, err := e.GetThreadProjection(ctx, threadID)
+func (e *Workspaces) runSetupScripts(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, cwd string, scripts []domain.ProjectScript, key string) (string, error) {
+	proj, _, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil {
 		return "", err
 	}
@@ -198,7 +198,7 @@ func stampedItem(item domain.TurnItem, now time.Time) domain.TurnItem {
 	return stamped
 }
 
-func (e *Engine) recordPreparationItem(ctx context.Context, cmdID domain.CommandID, item domain.TurnItem) error {
+func (e *Workspaces) recordPreparationItem(ctx context.Context, cmdID domain.CommandID, item domain.TurnItem) error {
 	_, err := e.amendThread(ctx, item.ThreadID, cmdID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return nil
@@ -208,14 +208,14 @@ func (e *Engine) recordPreparationItem(ctx context.Context, cmdID domain.Command
 	return err
 }
 
-func (e *Engine) failPreparedRun(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, runID domain.RunID, failure string) error {
+func (e *Workspaces) failPreparedRun(ctx context.Context, threadID domain.ThreadID, cmdID domain.CommandID, runID domain.RunID, failure string) error {
 	_, err := e.amendThread(ctx, threadID, cmdID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		run := findRun(change.proj, runID)
 		if change.proj.Thread.DeletedAt != nil || run == nil || run.Status != domain.RunStatusPreparing {
 			return nil
 		}
 		reason := "Workspace preparation failed: " + failure
-		return e.concludeRun(change, runID, runOutcome{
+		return e.policy.concludeRun(change, runID, runOutcome{
 			status:  domain.RunStatusFailed,
 			reason:  reason,
 			failure: &domain.ProviderFailure{Class: domain.FailureClassValidationError, Message: reason},
@@ -224,7 +224,7 @@ func (e *Engine) failPreparedRun(ctx context.Context, threadID domain.ThreadID, 
 	return err
 }
 
-func (e *Engine) releasePreparedRun(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
+func (e *Workspaces) releasePreparedRun(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
 	cmdID := domain.CommandID("cmd_prepare_release_" + string(eff.ID))
 	_, err := e.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		run := findRun(change.proj, runID)
@@ -242,21 +242,27 @@ func (e *Engine) releasePreparedRun(ctx context.Context, eff domain.OutboxEffect
 	return err
 }
 
-func (e *Engine) retryPreparedRun(ctx context.Context, cmd domain.PreparedRunRetryCommand) (domain.CommandReceipt, error) {
-	cmdID := cmp.Or(cmd.CommandID, domain.NewCommandID())
-	return e.amendThread(ctx, cmd.ThreadID, cmdID, domain.CmdPreparedRunRetry, func(change *threadChange) error {
-		if err := queueableThread(*change.proj); err != nil {
-			return err
-		}
-		run, retriable := change.proj.PreparationToRetry()
-		if !retriable {
-			return policyErr(ErrCommandRejected, cmdID, cmd.ThreadID, "", "", "the thread has no failed workspace preparation to retry")
-		}
-		if active := e.policy.ActiveRun(change.proj); active != nil {
-			return policyErr(ErrActiveRunInProgress, cmdID, cmd.ThreadID, "", "", fmt.Sprintf("run %s is %s", active.ID, active.Status))
-		}
-		return reopenPreparedRun(change, cmdID, run)
+func (e *Workspaces) retryPreparedRun(ctx context.Context, cmd domain.PreparedRunRetryCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdPreparedRunRetry, func(change *threadChange) error {
+
+		return e.policy.DecidePreparedRunRetry(change, cmd)
 	})
+}
+
+func (p CommandPolicy) DecidePreparedRunRetry(change *threadChange, cmd domain.PreparedRunRetryCommand) error {
+	cmdID := change.cmdID
+
+	if err := queueableThread(*change.proj); err != nil {
+		return err
+	}
+	run, retriable := change.proj.PreparationToRetry()
+	if !retriable {
+		return policyErr(ErrCommandRejected, cmdID, cmd.ThreadID, "", "", "the thread has no failed workspace preparation to retry")
+	}
+	if active := p.ActiveRun(change.proj); active != nil {
+		return policyErr(ErrActiveRunInProgress, cmdID, cmd.ThreadID, "", "", fmt.Sprintf("run %s is %s", active.ID, active.Status))
+	}
+	return reopenPreparedRun(change, cmdID, run)
 }
 
 func reopenPreparedRun(change *threadChange, cmdID domain.CommandID, run domain.Run) error {
