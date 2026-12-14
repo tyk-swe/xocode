@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 func TestResolveHomeDirUsesEnvOverride(t *testing.T) {
@@ -59,6 +60,54 @@ func TestLoadFromDirMissingReturnsDefaults(t *testing.T) {
 	}
 	if cfg.Defaults.FollowUpBehavior != FollowUpBehaviorSteer {
 		t.Fatalf("Defaults.FollowUpBehavior = %q, want %q", cfg.Defaults.FollowUpBehavior, FollowUpBehaviorSteer)
+	}
+}
+
+func TestLocalProvidersRespectConfiguredInstances(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin)
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	for _, command := range []string{"opencode", "kiro-cli", "agy", "pi-acp", "cursor-agent"} {
+		check.NoError(t, os.WriteFile(filepath.Join(bin, command+ext), nil, 0o700))
+	}
+	check.NoError(t, os.Link(filepath.Join(bin, "cursor-agent"+ext), filepath.Join(bin, "agent"+ext)))
+	raw := `[defaults]
+provider = "kiro"
+[providers.opencode]
+enabled = false
+[providers.personal]
+driver = "acp"
+command = "agent"
+enabled = false
+[providers.antigravity-acp]
+driver = "acp"
+command = "wrapper"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(home), []byte(raw), 0o600))
+	cfg, err := LoadFromDir(home)
+	check.NoError(t, err)
+	got := cfg.WithLocalProviders(cfg.DiscoverLocalProviders())
+	if p := got.Providers[got.Defaults.Provider]; p.Command != "kiro-cli" || got.Defaults.Model != "" {
+		t.Fatalf("expected the local default agent to choose its model, got %+v", got.DefaultModelSelection())
+	}
+	if got.Providers["opencode"].IsEnabled() {
+		t.Fatal("the disabled agent was rediscovered")
+	}
+	if _, exists := got.Providers["cursor"]; exists {
+		t.Fatal("a second name for the disabled agent re-enabled it")
+	}
+	if p := got.Providers["antigravity-acp"]; p.Command != "wrapper" || p.Driver != domain.DriverACP || len(p.Args) != 0 {
+		t.Fatalf("local launch settings leaked into an explicit instance: %+v", p)
+	}
+	if _, exists := got.Providers["pi-acp"]; exists {
+		t.Fatal("a bridge without its agent should not be offered")
+	}
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "pi"+ext), nil, 0o700))
+	if p := cfg.DiscoverLocalProviders()["pi-acp"]; p.Driver != domain.DriverPi {
+		t.Fatalf("the local bridge must use Pi's permission modes, got %q", p.Driver)
 	}
 }
 

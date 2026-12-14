@@ -31,6 +31,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -336,7 +337,7 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 		DelayPerStep: 5 * time.Millisecond,
 	})
 
-	cfg := config.DefaultConfig(homeDir)
+	cfg := testkit.ConfigWithoutProviderCLIs(homeDir)
 	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
 	check.NoError(t, config.Save(cfg), "save config")
 
@@ -463,17 +464,15 @@ func TestAppProviderConfigModelsDiscoveryCacheAndDefaults(t *testing.T) {
 	defer cancel()
 
 	homeDir := t.TempDir()
-	cfg := config.DefaultConfig(homeDir)
+	cfg := testkit.ConfigWithoutProviderCLIs(homeDir)
 	cfg.Defaults.Effort = "high"
 	cfg.Defaults.FastMode = true
 
 	claudeCfg := cfg.Providers["claude"]
-	claudeCfg.Command = "nonexistent-claude-test-bin"
 	claudeCfg.Models = []string{"custom-claude-slug"}
 	cfg.Providers["claude"] = claudeCfg
 
 	codexCfg := cfg.Providers["codex"]
-	codexCfg.Command = "nonexistent-codex-test-bin"
 	codexCfg.Models = []string{"custom-codex-slug"}
 	cfg.Providers["codex"] = codexCfg
 
@@ -1625,7 +1624,7 @@ func TestAppResolveModelSelectionDoctorGuardAndDiscoverySource(t *testing.T) {
 	defer cancel()
 
 	homeDir := t.TempDir()
-	cfg := config.DefaultConfig(homeDir)
+	cfg := testkit.ConfigWithoutProviderCLIs(homeDir)
 	cfg.Defaults.Provider = "claude"
 	cfg.Defaults.Model = "custom-default-model"
 	disabled := false
@@ -1851,7 +1850,7 @@ func TestCachedProviderModelsCachesAndSkipsUnavailableAdapters(t *testing.T) {
 	}
 
 	a := openTestApp(t, ctx,
-		app.WithHomeDir(t.TempDir()),
+		app.WithConfig(testkit.ConfigWithoutProviderCLIs(t.TempDir())),
 		app.WithExtraAdapters(avail, unavail),
 		app.WithWorkerPollInterval(10*time.Millisecond),
 	)

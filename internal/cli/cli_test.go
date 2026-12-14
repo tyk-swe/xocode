@@ -38,6 +38,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -750,6 +751,59 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 	check.NoError(t, err, "load config")
 	if got := cfg.Providers["vault-acp"].Env["API_TOKEN"]; got != token {
 		t.Fatalf("the provider should still launch with its environment, got %q", got)
+	}
+}
+
+func TestLocalProviderRegistrationFollowsPathAndExplicitSettings(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin)
+	exe := filepath.Join(bin, "opencode")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	check.NoError(t, os.WriteFile(exe, nil, 0o700))
+	probe := func() provider.ProbeResult {
+		t.Helper()
+		out := mustRunCLI(t, home, nil, "provider", "status", "--json")
+		var probes []provider.ProbeResult
+		check.NoError(t, json.Unmarshal([]byte(out), &probes))
+		for _, p := range probes {
+			if p.InstanceID == "opencode" {
+				return p
+			}
+		}
+		return provider.ProbeResult{}
+	}
+	if p := probe(); p.Driver != domain.DriverACP || !p.Available || p.ExecutablePath != exe {
+		t.Fatalf("the server did not register the installed agent, got %+v", p)
+	}
+	if _, err := os.Stat(config.ConfigPath(home)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reading providers should not create config.toml, got %v", err)
+	}
+	mustRunCLI(t, home, nil, "config", "set", "defaults.fast_mode", "true")
+	check.NoError(t, os.Remove(exe))
+	if p := probe(); p.InstanceID != "" {
+		t.Fatalf("an unrelated config change kept the uninstalled provider registered, got %+v", p)
+	}
+	check.NoError(t, os.WriteFile(exe, nil, 0o700))
+	t.Run("disable from a shell without the agent", func(t *testing.T) {
+		serveTest(t, home)
+		t.Setenv("PATH", t.TempDir())
+		mustRunCLI(t, home, nil, "config", "set", "defaults.fast_mode", "false")
+		out := mustRunCLI(t, home, nil, "config", "show", "--json")
+		var cfg config.Config
+		check.NoError(t, json.Unmarshal([]byte(out), &cfg))
+		if cfg.Providers["opencode"].Command != "opencode" {
+			t.Fatalf("config show omitted the server's local provider: %s", out)
+		}
+		mustRunCLI(t, home, nil, "provider", "disable", "opencode")
+	})
+	if probe().InstanceID != "" {
+		t.Fatal("the disabled local agent was still available")
+	}
+	mustRunCLI(t, home, nil, "provider", "enable", "opencode")
+	if !probe().Available {
+		t.Fatal("the local agent was not available after re-enabling it")
 	}
 }
 
@@ -2079,6 +2133,7 @@ steps:
 	t.Run("provider models reports actual fallback source and doctor prints git and providers", func(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
+		check.NoError(t, config.Save(testkit.ConfigWithoutProviderCLIs(homeDir)))
 		adapters := []provider.ProviderAdapter{
 			&cliFailingDiscoverAdapter{Adapter: mock.New(mock.WithInstanceID("mock-fail-live"))},
 		}

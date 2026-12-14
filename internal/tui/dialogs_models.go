@@ -111,8 +111,12 @@ func (m Model) providerModelItems(instance provider.ProbeResult) (listed, starre
 	if instance.Error != "" {
 		failures = []dialog.Item[intent]{{Tabs: tab, Title: instance.Error, Disabled: true}}
 	}
-	for _, model := range catalogModels(instance, selection) {
-		current := instance.InstanceID == currentInstance && resolvedCurrentID != "" && strings.EqualFold(resolvedCurrentID, model.ID)
+	models := catalogModels(instance, selection)
+	if instance.Available && instance.Driver.SpeaksACP() && len(instance.Models) == 0 && instance.DefaultModel == "" {
+		models = append(models, provider.ModelInfo{DisplayName: "Use provider default"})
+	}
+	for _, model := range models {
+		current := instance.InstanceID == currentInstance && strings.EqualFold(resolvedCurrentID, model.ID)
 		item := m.catalogItem(instance, model, current)
 		item.Tabs, item.BrowseOnly = tab, true
 		found := item

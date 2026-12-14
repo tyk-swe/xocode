@@ -87,6 +87,7 @@ const providerModelDiscoveryTimeout = 8 * time.Second
 type App struct {
 	cfgMu       sync.RWMutex
 	moveMu      sync.Mutex
+	discovered  config.LocalProviders
 	cfg         config.Config
 	store       *store.Store
 	checkpoints *checkpoint.Store
@@ -149,17 +150,20 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		}
 	}
 
-	cfg, err := loadOpenConfig(oc)
+	saved, err := loadOpenConfig(oc)
 	if err != nil {
 		return nil, err
 	}
+	locals := saved.DiscoverLocalProviders()
+	cfg := saved.WithLocalProviders(locals)
 
 	st, access, err := openHome(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a := &App{
-		cfg:         cfg,
+		discovered:  locals,
+		cfg:         saved,
 		store:       st,
 		home:        access,
 		checkpoints: checkpoint.NewStore(cfg.PrivatePaths()...),
@@ -273,7 +277,7 @@ func (a *App) Close(ctx context.Context) error {
 func (a *App) Config() config.Config {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	return a.cfg.Clone()
+	return a.cfg.WithLocalProviders(a.discovered).Clone()
 }
 
 func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error) {
@@ -287,7 +291,7 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 		return config.Config{}, err
 	}
 	a.cfg = next.Clone()
-	return next, nil
+	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
 }
 
 func (a *App) Store() *store.Store { return a.store }
