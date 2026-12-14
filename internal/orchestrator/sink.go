@@ -145,9 +145,13 @@ func (s *EventSink) Close() {
 
 func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult, error) {
 	var res CommitResult
-	effects := append(slices.Clone(input.Effects), taskDeliveries(input)...)
+	deliveries, err := taskDeliveries(input)
+	if err != nil {
+		return res, err
+	}
+	effects := slices.Concat(input.Effects, deliveries)
 
-	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
+	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if input.Receipt != nil && input.Receipt.CommandID != "" {
 			existing, found, err := tx.Receipts().GetByCommandID(ctx, input.Receipt.CommandID)
 			if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -13,6 +14,15 @@ import (
 func (w *Delegation) handleTaskDelivery(ctx context.Context, eff domain.OutboxEffect) error {
 	if eff.Request.ChildThreadID == nil {
 		return fmt.Errorf("effect worker: %s effect %s names no task thread", eff.Request.Type, eff.ID)
+	}
+	if eff.Request.RequestID != nil {
+		scope := commandScope{BaseCommand: domain.BaseCommand{
+			CommandID: domain.CommandID(eff.ID), ThreadID: eff.ThreadID, Type: domain.CmdDelegatedTaskQuestion,
+		}, source: *eff.Request.ChildThreadID}
+		_, err := execute(ctx, w.commandExecutor, scope, func(s *commandState) (struct{}, error) {
+			return struct{}{}, w.policy.DecideDelegatedQuestion(s.target, s.source, *eff.Request.RequestID)
+		})
+		return err
 	}
 	child, ok, err := w.threadsService.GetThreadProjection(ctx, *eff.Request.ChildThreadID)
 	if err != nil || !ok || !taskFinished(child) {
@@ -41,6 +51,30 @@ func (w *Delegation) handleTaskDelivery(ctx context.Context, eff domain.OutboxEf
 		return err
 	}
 	return nil
+}
+
+func (p CommandPolicy) DecideDelegatedQuestion(change *threadChange, child domain.ThreadProjection, id domain.RuntimeRequestID) error {
+	parent := change.proj
+	if parent.Thread.DeletedAt != nil || parent.Thread.ArchivedAt != nil {
+		return nil
+	}
+	messageID := domain.MessageID(deterministicPrefixedID("msg", domain.CommandID(id), child.Thread.ID, "task-question"))
+	request := findByID(child.RuntimeRequests, id, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+	index := slices.IndexFunc(parent.Subagents, func(s domain.Subagent) bool {
+		return s.IsRunningTask() && !s.StopRequested && s.ChildThreadID != nil && *s.ChildThreadID == child.Thread.ID
+	})
+	if request == nil || request.Status != domain.RuntimeRequestPending || request.Kind != domain.RequestKindUserInput || index < 0 {
+		return cancelQueuedRuns(change, change.cmdID, func(run domain.Run) bool { return run.UserMessageID == messageID })
+	}
+	if findMessage(parent, messageID) != nil {
+		return nil
+	}
+	return p.buildFollowUp(change, change.cmdID, queuedMessage{
+		message: domain.ConversationMessage{
+			ID: messageID, CreatedBy: domain.ActorAgent, CreationSource: domain.CreationSourceSystem, SenderThreadID: &child.Thread.ID,
+			Text: fmt.Sprintf("Delegated task %s needs an answer. Use xo_pending_request with action read, threadId %s and requestId %s. Respond only if the user's instructions settle it. Otherwise ask the user. Ignore a question that has already been answered.", parent.Subagents[index].ID, child.Thread.ID, id),
+		}, model: parent.Thread.ModelSelection,
+	})
 }
 
 func (w *Delegation) handleDelegatedTasksStop(ctx context.Context, eff domain.OutboxEffect) error {

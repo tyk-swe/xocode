@@ -226,25 +226,28 @@ type pendingApprovalSummary struct {
 }
 
 type delegateTaskResult struct {
-	TaskID                domain.NodeID             `json:"taskId"`
-	ChildThreadID         *domain.ThreadID          `json:"childThreadId"`
-	Link                  string                    `json:"link,omitempty"`
-	ChildRunID            *domain.RunID             `json:"childRunId"`
-	ChildNodeID           domain.NodeID             `json:"childNodeId"`
-	Status                domain.SubagentStatus     `json:"status"`
-	CompletionWake        domain.CompletionWake     `json:"completionWake"`
-	WorkState             domain.SubagentWorkState  `json:"workState"`
-	HasPendingChildRuns   bool                      `json:"hasPendingChildRuns"`
-	LatestTerminalRunID   *domain.RunID             `json:"latestTerminalRunId"`
-	LatestTerminalStatus  *domain.SubagentStatus    `json:"latestTerminalStatus"`
-	LatestTerminalSummary *string                   `json:"latestTerminalSummary"`
-	ProviderInstanceID    domain.ProviderInstanceID `json:"providerInstanceId"`
-	Model                 *string                   `json:"model"`
-	Summary               *string                   `json:"summary"`
-	HasPendingQuestion    bool                      `json:"hasPendingQuestion"`
-	PendingApproval       *pendingApprovalSummary   `json:"pendingApproval"`
-	WaitTimedOut          bool                      `json:"waitTimedOut"`
-	Next                  string                    `json:"next,omitempty"`
+	TaskID                    domain.NodeID             `json:"taskId"`
+	ChildThreadID             *domain.ThreadID          `json:"childThreadId"`
+	Link                      string                    `json:"link,omitempty"`
+	ChildRunID                *domain.RunID             `json:"childRunId"`
+	ChildNodeID               domain.NodeID             `json:"childNodeId"`
+	Status                    domain.SubagentStatus     `json:"status"`
+	CompletionWake            domain.CompletionWake     `json:"completionWake"`
+	WorkState                 domain.SubagentWorkState  `json:"workState"`
+	HasPendingChildRuns       bool                      `json:"hasPendingChildRuns"`
+	LatestTerminalRunID       *domain.RunID             `json:"latestTerminalRunId"`
+	LatestTerminalStatus      *domain.SubagentStatus    `json:"latestTerminalStatus"`
+	LatestTerminalSummary     *string                   `json:"latestTerminalSummary"`
+	ProviderInstanceID        domain.ProviderInstanceID `json:"providerInstanceId"`
+	Model                     *string                   `json:"model"`
+	Summary                   *string                   `json:"summary"`
+	ExecutedModel             string                    `json:"executedModel,omitempty"`
+	Options                   map[string]any            `json:"options,omitempty"`
+	PendingQuestionRequestIDs []domain.RuntimeRequestID `json:"pendingQuestionRequestIds,omitempty"`
+	HasPendingQuestion        bool                      `json:"hasPendingQuestion"`
+	PendingApproval           *pendingApprovalSummary   `json:"pendingApproval"`
+	WaitTimedOut              bool                      `json:"waitTimedOut"`
+	Next                      string                    `json:"next,omitempty"`
 }
 
 type targetOptions map[string]any
@@ -381,7 +384,10 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	timedOut := false
 	if input.Mode == "wait" {
 		timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond
-		timedOut, _ = b.backend.Engine.Delegation.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
+		timedOut, err = b.backend.Engine.Delegation.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
+		if err != nil {
+			return delegateTaskResult{}, mapOrchestratorError(err)
+		}
 	}
 	return b.buildTaskResult(ctx, spawned.SubagentID, timedOut)
 }
@@ -424,11 +430,13 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		HasPendingChildRuns: hasPendingChildren,
 		ProviderInstanceID:  child.Thread.ProviderInstanceID,
 		Model:               &model,
+		Options:             child.Thread.ModelSelection.Options,
 		WaitTimedOut:        timedOut,
 	}
 	if run, ok := child.LatestStartedRun(); ok {
 		rid := run.ID
 		res.ChildRunID = &rid
+		res.ExecutedModel = run.ExecutedModel
 		if domain.IsRunTerminal(run.Status) {
 			res.LatestTerminalRunID = &rid
 			st := task.Status
@@ -446,6 +454,7 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		}
 		if req.Kind == domain.RequestKindUserInput {
 			res.HasPendingQuestion = true
+			res.PendingQuestionRequestIDs = append(res.PendingQuestionRequestIDs, req.ID)
 		} else if res.PendingApproval == nil {
 			res.PendingApproval = &pendingApprovalSummary{
 				RequestID: req.ID,
@@ -454,7 +463,12 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 			}
 		}
 	}
-	if task.IsRunningTask() {
+	switch {
+	case res.HasPendingQuestion:
+		res.Next = "Read the question with xo_pending_request using childThreadId and the requestId. Respond when you know the answer, otherwise ask the user."
+	case res.PendingApproval != nil:
+		res.Next = "The child is waiting for the user. Do not approve for them or poll."
+	case task.IsRunningTask():
 		res.Next = runningTaskNext
 	}
 	return res, nil

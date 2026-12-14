@@ -410,10 +410,31 @@ func taskTighteningEffects(
 	}}
 }
 
-func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
+func taskDeliveries(input CommitInput) ([]domain.PendingOutboxEffect, error) {
 	var effects []domain.PendingOutboxEffect
 	for _, proj := range input.Projections {
-		if !proj.Thread.Lineage.IsDelegatedTask() || !changesTaskWork(input.Events, proj.Thread.ID) || !taskFinished(proj) {
+		if !proj.Thread.Lineage.IsDelegatedTask() {
+			continue
+		}
+		for _, event := range input.Events {
+			if event.ThreadID != proj.Thread.ID || event.Type != domain.EventRuntimeRequestUpdated {
+				continue
+			}
+			request, err := decodePayload[domain.RuntimeRequest](event)
+			if err != nil {
+				return nil, err
+			}
+			if request.Kind != domain.RequestKindUserInput {
+				continue
+			}
+			cmdID := domain.CommandID(event.ID)
+			effects = append(effects, domain.PendingOutboxEffect{
+				ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, proj.Thread.ID, "question")),
+				CommandID: cmdID, ThreadID: *proj.Thread.Lineage.ParentThreadID,
+				Request: domain.OutboxEffectRequest{Type: domain.EffectSubagentDeliver, ChildThreadID: &proj.Thread.ID, RequestID: &request.ID},
+			})
+		}
+		if !changesTaskWork(input.Events, proj.Thread.ID) || !taskFinished(proj) {
 			continue
 		}
 		childID := proj.Thread.ID
@@ -430,7 +451,7 @@ func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 			Request:   domain.OutboxEffectRequest{Type: domain.EffectSubagentDeliver, ChildThreadID: &childID},
 		})
 	}
-	return effects
+	return effects, nil
 }
 
 func changesTaskWork(events []domain.DomainEvent, threadID domain.ThreadID) bool {

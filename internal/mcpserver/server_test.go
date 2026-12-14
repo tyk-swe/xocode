@@ -2343,3 +2343,44 @@ func TestLiveBackgroundWaitEndsWithItsOwnCommand(t *testing.T) {
 		t.Fatalf("remaining waits %v, %v", got.Thread.BackgroundWaits, err)
 	}
 }
+
+func TestAChildQuestionNotifiesTheParentOnlyUntilAnswered(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Parent")
+	client := agent(t, overHTTP(tools))
+	question := domain.NewRuntimeRequestID()
+	h.Mock.EnqueueScript(mock.TurnScript{Question: &mock.QuestionScript{RequestID: question, Questions: []domain.UserInputQuestion{{ID: "language", Question: "Which language?"}}}, TextDeltas: []string{"done"}})
+	task := reply[taskReply](t, client, "delegate_task", map[string]any{"task": "Write the example", "mode": "async"})
+	request := h.WaitFor(task.ChildThreadID, "question asked", func(p domain.ThreadProjection) bool { _, ok := pendingRequest(p); return ok })
+	asking, _ := pendingRequest(request)
+	status := reply[struct {
+		PendingQuestionRequestIDs []domain.RuntimeRequestID
+		Next                      string
+	}](t, client, "task_status", map[string]any{"taskId": task.TaskID})
+	if !slices.Contains(status.PendingQuestionRequestIDs, asking.ID) || !strings.Contains(status.Next, "xo_pending_request") {
+		t.Fatalf("no way to answer %+v", status)
+	}
+	queued := func(p domain.ThreadProjection, needle string) int {
+		count := 0
+		for _, run := range p.QueuedPrompts() {
+			if slices.ContainsFunc(p.Messages, func(m domain.ConversationMessage) bool {
+				return m.ID == run.UserMessageID && strings.Contains(m.Text, needle)
+			}) {
+				count++
+			}
+		}
+		return count
+	}
+	h.WaitFor(parent, "one question notice", func(p domain.ThreadProjection) bool { return queued(p, string(asking.ID)) == 1 })
+	if text, failed := call(t, client, "xo_pending_request", map[string]any{
+		"threadId": task.ChildThreadID, "requestId": asking.ID, "action": "respond", "answers": map[string]string{"language": "Go"},
+	}); failed {
+		t.Fatal(text)
+	}
+	waitForStatus(t, h, parent, task.TaskID, domain.SubagentStatusCompleted)
+	updated, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), parent)
+	if err != nil || queued(updated, string(asking.ID)) != 0 || queued(updated, string(task.TaskID)) != 1 {
+		t.Fatalf("expected just the completion, got %+v, %v", updated.QueuedPrompts(), err)
+	}
+}

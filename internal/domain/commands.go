@@ -62,6 +62,7 @@ const (
 	CmdCheckpointRollbackFail     CommandType = "checkpoint.rollback.fail"
 
 	CmdDelegatedTaskRequest     CommandType = "delegated_task.request"
+	CmdDelegatedTaskQuestion    CommandType = "delegated_task.question"
 	CmdDelegatedTaskComplete    CommandType = "delegated_task.complete"
 	CmdDelegatedTaskWakePolicy  CommandType = "delegated_task.wake-policy"
 	CmdDelegatedTaskAcknowledge CommandType = "delegated_task.completion-delivery.acknowledge"
