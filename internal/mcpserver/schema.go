@@ -157,6 +157,10 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		p["maxCharsPerItem"].Maximum = new(20000.0)
 	case *threadListInput:
 		choices(p["statuses"].Items, "idle", "preparing", "queued", "starting", "running", "waiting", "completed", "interrupted", "failed", "cancelled", "rolled_back")
+	case *threadUpdateInput:
+		choices(p["action"], "rename", "regenerate_title")
+		p["tags"].Items.MinLength = new(1)
+		p["tags"].UniqueItems = true
 	case *threadSendInput:
 		choices(p["mode"], "auto", "queue", "steer", "restart")
 	case *threadTransferInput:
@@ -175,6 +179,8 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	case *requestSecretInput:
 		choices(p["delivery"], "secretRef", "file")
 		p["timeoutMs"].Maximum = new(3600000.0)
+		p["clientRequestId"].Description = "Reuse within this provider session to retry the same prompt without asking again."
+		p["fields"].Description = "Each field needs a unique name and a label. Returns a private file per field."
 		p["fields"].MinItems = new(1)
 		p["fields"].MaxItems = new(8)
 	case *scheduleTaskInput:

@@ -156,9 +156,10 @@ type ThreadDeleteCommand struct {
 
 type ThreadMetadataUpdateCommand struct {
 	BaseCommand
-	Title        *string `json:"title,omitempty"`
-	Branch       *string `json:"branch,omitempty"`
-	WorktreePath *string `json:"worktreePath,omitempty"`
+	Tags         []string `json:"tags,omitzero"`
+	Title        *string  `json:"title,omitempty"`
+	Branch       *string  `json:"branch,omitempty"`
+	WorktreePath *string  `json:"worktreePath,omitempty"`
 }
 
 type ThreadWorkspaceMoveCommand struct {

@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -53,23 +54,80 @@ type requestSecretInput struct {
 	ClientRequestID string                      `json:"clientRequestId,omitempty"`
 }
 
-func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestSecretInput) (any, error) {
+type secretResult struct {
+	Status    orchestrator.SecretResponseStatus `json:"status"`
+	Note      string                            `json:"note,omitempty"`
+	Files     map[string]string                 `json:"files,omitempty"`
+	File      string                            `json:"file,omitempty"`
+	SecretRef domain.SecretRef                  `json:"secretRef,omitempty"`
+}
+
+type secretRequest struct {
+	done   chan struct{}
+	result secretResult
+	err    error
+}
+
+type secretRequests struct {
+	mu       sync.Mutex
+	requests map[string]*secretRequest
+}
+
+func (r *secretRequests) once(ctx context.Context, id string, ask func() (secretResult, error)) (secretResult, error) {
+	r.mu.Lock()
+	if previous, ok := r.requests[id]; ok {
+		r.mu.Unlock()
+		select {
+		case <-previous.done:
+			return previous.result, previous.err
+		case <-ctx.Done():
+			return secretResult{}, ctx.Err()
+		}
+	}
+	request := &secretRequest{done: make(chan struct{})}
+	r.requests[id] = request
+	r.mu.Unlock()
+	request.result, request.err = ask()
+	close(request.done)
+	return request.result, request.err
+}
+
+func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestSecretInput) (secretResult, error) {
 	if err := requireThreadScope(b.scope, "request_secret"); err != nil {
-		return nil, err
+		return secretResult{}, err
 	}
 	if b.backend.Secrets == nil {
-		return nil, fail(ErrCodeCapabilityDenied, "secret store is unavailable")
+		return secretResult{}, fail(ErrCodeCapabilityDenied, "secret store is unavailable")
 	}
 	delivery := strings.TrimSpace(input.Delivery)
 	if delivery == "" {
 		delivery = "secretRef"
 	}
 	if delivery != "secretRef" && delivery != "file" {
-		return nil, fail(ErrCodeInvalidRequest, "delivery must be secretRef or file")
+		return secretResult{}, fail(ErrCodeInvalidRequest, "delivery must be secretRef or file")
 	}
 	if strings.TrimSpace(input.Label) == "" || strings.TrimSpace(input.Reason) == "" {
-		return nil, fail(ErrCodeInvalidRequest, "label and reason are required")
+		return secretResult{}, fail(ErrCodeInvalidRequest, "label and reason are required")
 	}
+	names := make(map[string]bool, len(input.Fields))
+	for _, field := range input.Fields {
+		name := strings.TrimSpace(field.Name)
+		if name == "" || name != field.Name || names[name] || strings.TrimSpace(field.Label) == "" {
+			return secretResult{}, fail(ErrCodeInvalidRequest, "provide a unique field name and a nonempty label for each field")
+		}
+		names[name] = true
+	}
+	if len(input.Fields) > 0 {
+		delivery = "file"
+	}
+	ask := func() (secretResult, error) { return b.askSecret(ctx, input, delivery) }
+	if id := strings.TrimSpace(input.ClientRequestID); id != "" {
+		return b.scope.secrets.once(ctx, id, ask)
+	}
+	return ask()
+}
+
+func (b *toolkitBuilder) askSecret(ctx context.Context, input requestSecretInput, delivery string) (secretResult, error) {
 	timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 600000, 3600000)) * time.Millisecond
 	_, resp, err := b.backend.Engine.Runtime.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
 		Label:       input.Label,
@@ -80,28 +138,28 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 		Fields:      input.Fields,
 	}, timeout)
 	if err != nil {
-		return nil, mapOrchestratorError(err)
+		return secretResult{}, mapOrchestratorError(err)
 	}
 	if resp.Status != orchestrator.SecretStatusSaved {
-		return map[string]any{"status": string(resp.Status), "note": resp.Note}, nil
+		return secretResult{Status: resp.Status, Note: resp.Note}, nil
 	}
 	if len(resp.Values) > 0 {
 		files, err := b.backend.Secrets.WriteTempFiles(ctx, resp.Values)
 		if err != nil {
-			return nil, fail(ErrCodeOrchestrationError, err.Error())
+			return secretResult{}, fail(ErrCodeOrchestrationError, err.Error())
 		}
-		return map[string]any{"status": "saved", "files": files}, nil
+		return secretResult{Status: resp.Status, Files: files}, nil
 	}
 	if delivery == "file" {
 		path, err := b.backend.Secrets.WriteTempFile(ctx, resp.Value)
 		if err != nil {
-			return nil, fail(ErrCodeOrchestrationError, err.Error())
+			return secretResult{}, fail(ErrCodeOrchestrationError, err.Error())
 		}
-		return map[string]any{"status": "saved", "file": path}, nil
+		return secretResult{Status: resp.Status, File: path}, nil
 	}
 	ref, err := b.backend.Secrets.Put(ctx, resp.Value)
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return secretResult{}, fail(ErrCodeOrchestrationError, err.Error())
 	}
-	return map[string]any{"status": "saved", "secretRef": ref}, nil
+	return secretResult{Status: resp.Status, SecretRef: ref}, nil
 }

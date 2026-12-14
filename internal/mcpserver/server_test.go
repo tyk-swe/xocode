@@ -1003,16 +1003,18 @@ func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
 	thread, tools := runningThread(t, h, "Login")
 	session := agent(t, overHTTP(tools))
+	fields := []map[string]any{{"name": "user", "label": "User", "secret": false}, {"name": "password", "label": "Password"}}
+	if !refused(session, "request_secret", map[string]any{"label": "Not valid", "reason": "test", "fields": []map[string]any{fields[0], fields[0]}, "timeoutMs": 1}) {
+		t.Fatal("accepted duplicate fields on the same prompt")
+	}
+	request := map[string]any{"label": "Staging login", "reason": "sign in to staging", "fields": fields, "clientRequestId": "form"}
 	type outcome struct {
 		result *mcp.CallToolResult
 		err    error
 	}
 	answered := make(chan outcome, 1)
 	go func() {
-		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: map[string]any{
-			"label": "Staging login", "reason": "sign in to staging",
-			"fields": []map[string]any{{"name": "user", "label": "User", "secret": false}, {"name": "password", "label": "Password"}},
-		}})
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: request})
 		answered <- outcome{result, err}
 	}()
 	asking, _ := pendingRequest(h.WaitFor(thread, "the secret prompt", func(p domain.ThreadProjection) bool {
@@ -1038,6 +1040,11 @@ func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 	text := got.result.Content[0].(*mcp.TextContent).Text
 	if err := json.Unmarshal([]byte(text), &saved); err != nil {
 		t.Fatalf("request_secret reply %q: %v", text, err)
+	}
+	request["timeoutMs"] = 1
+	retried := reply[struct{ Files map[string]string }](t, session, "request_secret", request)
+	if retried.Files["user"] != saved.Files["user"] || retried.Files["password"] != saved.Files["password"] {
+		t.Fatal("the same request prompted the user twice or created another set of files")
 	}
 	for field, value := range want {
 		data, err := os.ReadFile(saved.Files[field])
@@ -1872,6 +1879,24 @@ func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
 	}](t, agent(t, overHTTP(tools)), "xo_thread_update", map[string]any{"regenerateTitle": true})
 	if updated.Title != "Flaky Login Test" {
 		t.Fatalf("xo_thread_update returned title %q, want the generated one", updated.Title)
+	}
+	session := agent(t, overHTTP(tools))
+	if !refused(session, "xo_thread_update", map[string]any{"action": "regenerate_title", "title": "Should not change"}) {
+		t.Fatal("accepted a conflicting rename and regeneration")
+	}
+	previous := map[string]any{"action": "rename", "title": "First", "tags": []string{"one"}, "clientRequestId": "first"}
+	reply[struct{}](t, session, "xo_thread_update", previous)
+	reply[struct{}](t, session, "xo_thread_update", map[string]any{"title": "Keep this title", "tags": []string{"two"}})
+	got := reply[struct {
+		Title string
+		Tags  []string
+	}](t, session, "xo_thread_update", previous)
+	if got.Title != "Keep this title" || !slices.Equal(got.Tags, []string{"two"}) {
+		t.Fatalf("retry overwrote a later update: %+v", got)
+	}
+	found := reply[struct{ Matches []struct{ Title string } }](t, session, "xo_thread_search", map[string]any{"query": "keep this"})
+	if len(found.Matches) != 1 || found.Matches[0].Title != got.Title {
+		t.Fatalf("could not find the renamed thread: %+v", found)
 	}
 }
 

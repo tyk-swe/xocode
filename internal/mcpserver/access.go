@@ -12,6 +12,7 @@ import (
 )
 
 type InvocationScope struct {
+	secrets            *secretRequests
 	SessionID          domain.ProviderSessionID
 	ThreadID           domain.ThreadID
 	ProjectID          domain.ProjectID

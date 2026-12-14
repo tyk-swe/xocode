@@ -254,6 +254,14 @@ func (p CommandPolicy) DecideThreadMetadataUpdate(change *threadChange, cmd doma
 		title = &trimmed
 	}
 
+	if cmd.Tags != nil {
+		if err := change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: cmd.Tags}, nil, nil); err != nil {
+			return err
+		}
+		if title == nil && cmd.Branch == nil && cmd.WorktreePath == nil {
+			return nil
+		}
+	}
 	return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
 		Title:        title,
 		Branch:       cmd.Branch,
@@ -381,12 +389,6 @@ func (e *Threads) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID
 		return change.emit(domain.EventThreadBranchSynced, ThreadBranchSyncedPayload{Branch: to}, nil, nil)
 	})
 	return err
-}
-
-func (e *Threads) UpdateThreadTags(ctx context.Context, threadID domain.ThreadID, tags []string) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadTagsUpdate, func(change *threadChange) error {
-		return change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: tags}, nil, nil)
-	})
 }
 
 type ThreadWaitOptions struct {

@@ -74,6 +74,7 @@ type ThreadShell struct {
 	ID                        ThreadID                      `json:"id"`
 	ProjectID                 ProjectID                     `json:"projectId"`
 	Title                     string                        `json:"title"`
+	Tags                      []string                      `json:"tags,omitempty"`
 	ProviderInstanceID        ProviderInstanceID            `json:"providerInstanceId"`
 	ModelSelection            ModelSelection                `json:"modelSelection"`
 	RuntimeMode               RuntimeMode                   `json:"runtimeMode"`
@@ -359,6 +360,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		ID:                        p.Thread.ID,
 		ProjectID:                 p.Thread.ProjectID,
 		Title:                     p.Thread.Title,
+		Tags:                      slices.Clone(p.Thread.Tags),
 		ProviderInstanceID:        p.Thread.ProviderInstanceID,
 		ModelSelection:            p.Thread.ModelSelection,
 		RuntimeMode:               p.Thread.RuntimeMode,

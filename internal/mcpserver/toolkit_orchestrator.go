@@ -39,7 +39,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_thread_read", b.handleThreadRead, true, readOnlyAnnotations(),
 		"Read the latest messages by default. For older ones pass beforePosition=earlierPosition. Read forward from afterPosition=-1, then nextPosition. Use activity for commands and file changes. To continue cut text pass itemId and textOffset=nextTextOffset.")
 	addTool(b, "xo_thread_update", b.handleThreadUpdate, true, writeAnnotations(false),
-		"Update a thread's title or tags, or set regenerateTitle to have its provider name it again from the conversation. Omit threadId for this thread.")
+		"Rename with title, replace tags (an empty list clears them), or use action=regenerate_title for a provider-generated title. Omit threadId for this thread.")
 	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
 		"Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.")
 	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
@@ -536,6 +536,7 @@ type threadListInput struct {
 }
 
 type threadListItem struct {
+	Tags               []string                  `json:"tags,omitempty"`
 	ThreadID           domain.ThreadID           `json:"threadId"`
 	ProjectID          domain.ProjectID          `json:"projectId"`
 	Title              string                    `json:"title"`
@@ -604,6 +605,7 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 			ThreadID:           sh.ID,
 			ProjectID:          sh.ProjectID,
 			Title:              sh.Title,
+			Tags:               sh.Tags,
 			Link:               formatThreadLink(sh.ID),
 			Status:             status,
 			ProviderInstanceID: sh.ProviderInstanceID,
@@ -631,6 +633,8 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 }
 
 type threadUpdateInput struct {
+	Action          string   `json:"action,omitempty"`
+	ClientRequestID string   `json:"clientRequestId,omitempty"`
 	ThreadID        string   `json:"threadId,omitempty"`
 	Title           *string  `json:"title,omitempty"`
 	RegenerateTitle bool     `json:"regenerateTitle,omitempty"`
@@ -644,15 +648,22 @@ type threadUpdateOutput struct {
 }
 
 func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpdateInput) (threadUpdateOutput, error) {
-	if input.Title != nil && input.RegenerateTitle {
+	regenerateTitle := input.RegenerateTitle || input.Action == "regenerate_title"
+	if input.Action == "rename" && input.Title == nil {
+		return threadUpdateOutput{}, fail(ErrCodeInvalidRequest, "rename requires title")
+	}
+	if input.Title == nil && input.Tags == nil && !regenerateTitle {
+		return threadUpdateOutput{}, fail(ErrCodeInvalidRequest, "pass title, tags, or action=regenerate_title")
+	}
+	if input.Title != nil && regenerateTitle {
 		return threadUpdateOutput{}, fail(ErrCodeInvalidRequest, "set title or regenerateTitle, not both")
 	}
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
 		return threadUpdateOutput{}, err
 	}
-	if input.RegenerateTitle {
-		regenerate := domain.ThreadTitleRegenerateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTitleRegenerate)}
+	if regenerateTitle {
+		regenerate := domain.ThreadTitleRegenerateCommand{BaseCommand: b.commandForRequest(tid, domain.CmdThreadTitleRegenerate, input.ClientRequestID)}
 		if _, err := b.backend.Engine.Dispatch(ctx, regenerate); err != nil {
 			return threadUpdateOutput{}, mapOrchestratorError(err)
 		}
@@ -660,16 +671,11 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 			return threadUpdateOutput{}, err
 		}
 	}
-	if input.Title != nil {
+	if input.Title != nil || input.Tags != nil {
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
-			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadMetadataUpdate),
-			Title:       input.Title,
+			BaseCommand: b.commandForRequest(tid, domain.CmdThreadMetadataUpdate, input.ClientRequestID),
+			Title:       input.Title, Tags: input.Tags,
 		}); err != nil {
-			return threadUpdateOutput{}, mapOrchestratorError(err)
-		}
-	}
-	if input.Tags != nil {
-		if _, err := b.backend.Engine.Threads.UpdateThreadTags(ctx, tid, input.Tags); err != nil {
 			return threadUpdateOutput{}, mapOrchestratorError(err)
 		}
 	}

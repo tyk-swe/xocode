@@ -343,6 +343,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	}
 	token := rand.Text()
 	scope := InvocationScope{
+		secrets:            &secretRequests{requests: make(map[string]*secretRequest)},
 		SessionID:          req.SessionID,
 		GrantedServers:     granted,
 		ThreadID:           req.ThreadID,
