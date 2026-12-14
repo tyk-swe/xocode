@@ -5,10 +5,10 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 func (b *toolkitBuilder) registerIssueTools() {
@@ -206,7 +206,13 @@ func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, i
 
 func (b *toolkitBuilder) storedIssue(ctx context.Context, tid domain.ThreadID, input issueTargetInput) (domain.ThreadLinkedIssue, error) {
 	issue := issueFromURL(input)
-	issues, _ := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
+	if issue.Key == "" {
+		return domain.ThreadLinkedIssue{}, fail(ErrCodeInvalidRequest, "url or key is required")
+	}
+	issues, err := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
+	if err != nil {
+		return domain.ThreadLinkedIssue{}, err
+	}
 	matches := slices.DeleteFunc(issues, func(linked domain.ThreadLinkedIssue) bool {
 		return !strings.EqualFold(strings.TrimPrefix(linked.Key, "#"), strings.TrimPrefix(issue.Key, "#")) ||
 			cmp.Or(issue.Scope, linked.Scope) != linked.Scope || cmp.Or(issue.Host, linked.Host) != linked.Host
@@ -230,12 +236,26 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return nil, err
 	}
-	if err := b.backend.Store.ThreadLinks().UpsertIssue(ctx, tid, domain.ThreadLinkedIssue{
-		Host: issue.Host, Scope: issue.Scope, Key: issue.Key, URL: issue.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
-	}); err != nil {
+	var linked bool
+	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
+		links := tx.ThreadLinks()
+		current, err := links.ListIssues(ctx, tid)
+		if err != nil {
+			return err
+		}
+		linked = slices.ContainsFunc(current, func(link domain.ThreadLinkedIssue) bool {
+			return link.Host == issue.Host && link.Scope == issue.Scope && link.Key == issue.Key
+		})
+		if linked {
+			return nil
+		}
+		issue.Source = "agent"
+		return links.UpsertIssue(ctx, tid, issue)
+	})
+	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	return map[string]any{"host": issue.Host, "scope": issue.Scope, "key": issue.Key, "url": issue.URL, "alreadyLinked": false}, nil
+	return map[string]any{"host": issue.Host, "scope": issue.Scope, "key": issue.Key, "url": issue.URL, "alreadyLinked": linked}, nil
 }
 
 func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTargetInput) (any, error) {

@@ -749,13 +749,7 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 		})
 	}
 	total := len(filtered)
-	limit := clampPositiveInt(input.Limit, 50, 100)
-	start := min(max(input.Cursor, 0), total)
-	end := min(start+limit, total)
-	var nextCursor *int
-	if end < total {
-		nextCursor = &end
-	}
+	start, end, nextCursor := pageBounds(len(filtered), input.Cursor, input.Limit)
 	return threadListOutput{
 		ProjectID:       optionalString(projectID),
 		CurrentThreadID: optionalString(b.scope.ThreadID),

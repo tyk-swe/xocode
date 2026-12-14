@@ -2440,3 +2440,68 @@ func TestAgentReviewGuidesUseTheDiffAndIdentifyStaleResults(t *testing.T) {
 		t.Fatalf("the old guide still looks current after a push: %+v", updated)
 	}
 }
+
+type stackHost struct{ forge.Client }
+
+func (stackHost) Available(context.Context, string) bool { return true }
+func (stackHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentity, _ []string) (forge.PullRequestReadResult, error) {
+	base, head := "main", "api"
+	if id.Number == 8 {
+		base, head = "api", "client"
+	}
+	state := domain.PullRequestStateOpen
+	if id.Number == 9 {
+		state = domain.PullRequestStateClosed
+	}
+	return forge.PullRequestReadResult{PullRequestIdentity: id, Title: head, State: state, BaseBranch: base, HeadBranch: head, HeadSHA: "test-head", ChecksPending: 1, CommentCount: 7}, nil
+}
+
+func TestRewatchingKeepsTheOriginalWatchAndListsTheStack(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
+	_, tools := runningThread(t, h, "Review")
+	client := agent(t, overHTTP(tools))
+	type watch struct{ Watching, WasWatching bool }
+	url := func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
+	first := reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(7), "until": "merged"})
+	second := reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(7)})
+	if !first.Watching || first.WasWatching || !second.Watching || !second.WasWatching {
+		t.Fatalf("watch retry lost state %+v %+v", first, second)
+	}
+	reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(8)})
+	if !refused(client, "watch_pull_request", map[string]any{"url": url(9)}) {
+		t.Fatal("started a watch on a closed PR")
+	}
+	type page struct {
+		PullRequests []domain.ThreadLinkedPullRequest
+		Chains       []struct{ Numbers []int }
+		NextCursor   *int
+	}
+	start := reply[page](t, client, "list_thread_pull_requests", map[string]any{"limit": 1})
+	if len(start.Chains) != 1 || !slices.Equal(start.Chains[0].Numbers, []int{7, 8}) || start.NextCursor == nil || len(start.PullRequests) != 1 {
+		t.Fatalf("missing chain or page %+v", start)
+	}
+	end := reply[page](t, client, "list_thread_pull_requests", map[string]any{"cursor": *start.NextCursor})
+	if len(end.PullRequests) != 1 || start.PullRequests[0].Number == end.PullRequests[0].Number || end.NextCursor != nil {
+		t.Fatalf("wrong next page %+v", end)
+	}
+	for _, pr := range slices.Concat(start.PullRequests, end.PullRequests) {
+		if pr.Number == 7 && (pr.WatchUntil != domain.PullRequestWatchUntilMerged || pr.LastCommentCount != 7 || pr.HeadSHA != "test-head") {
+			t.Fatalf("lost watch detail %+v", pr)
+		}
+	}
+}
+
+func TestRepeatingAnIssueLinkReportsTheExistingLink(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Triage")
+	client := agent(t, overHTTP(tools))
+	args := map[string]any{"url": "https://github.com/example/app/issues/5"}
+	for _, existing := range []bool{false, true} {
+		got := reply[struct{ AlreadyLinked bool }](t, client, "link_issue", args)
+		if got.AlreadyLinked != existing {
+			t.Fatalf("alreadyLinked returned %v, want %v", got.AlreadyLinked, existing)
+		}
+	}
+}

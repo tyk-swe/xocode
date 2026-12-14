@@ -109,13 +109,7 @@ func (b *toolkitBuilder) handleWorktreeList(ctx context.Context, input worktreeL
 			refs = append(refs, entry)
 		}
 	}
-	limit := clampPositiveInt(input.Limit, 50, 100)
-	start := min(max(input.Cursor, 0), len(refs))
-	end := min(start+limit, len(refs))
-	var next *int
-	if end < len(refs) {
-		next = &end
-	}
+	start, end, next := pageBounds(len(refs), input.Cursor, input.Limit)
 	return map[string]any{"refs": refs[start:end], "nextCursor": next}, nil
 }
 

@@ -32,6 +32,15 @@ func clampPositiveInt(value, defaultVal, maxVal int) int {
 	return value
 }
 
+func pageBounds(total, cursor, limit int) (int, int, *int) {
+	start := min(max(cursor, 0), total)
+	end := min(start+clampPositiveInt(limit, 50, 100), total)
+	if end < total {
+		return start, end, &end
+	}
+	return start, end, nil
+}
+
 func requireThreadScope(scope InvocationScope, op string) error {
 	if scope.ThreadID == "" {
 		return failf(ErrCodeThreadCredentialRequired, "%s acts as the calling xocode thread and needs an agent running inside xocode", op)

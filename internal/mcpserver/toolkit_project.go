@@ -42,13 +42,7 @@ func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectLis
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	limit := clampPositiveInt(input.Limit, 50, 100)
-	start := min(max(input.Cursor, 0), len(projects))
-	end := min(start+limit, len(projects))
-	var next *int
-	if end < len(projects) {
-		next = &end
-	}
+	start, end, next := pageBounds(len(projects), input.Cursor, input.Limit)
 	page := make([]domain.Project, end-start)
 	for i, p := range projects[start:end] {
 		page[i] = withoutTrackerToken(p)
