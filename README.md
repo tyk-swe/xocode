@@ -468,7 +468,7 @@ Kiro installs with `xocode provider install kiro`. Sign in with `kiro-cli login`
 
 Cursor installs with `xocode provider install cursor`. Sign in with its `login` subcommand, then run `xocode config set providers.cursor.auth_method cursor_login` so xocode asks Cursor to use that login.
 
-Google Antigravity installs with `xocode provider install antigravity-acp`, which saves it with the `antigravity` driver. Supervised runs its default mode, Auto-accept edits its `auto_edit` mode, and Full access its `yolo` mode. To use a Gemini API key, set `auth_method = "gemini-api-key"` and put `GEMINI_API_KEY` in the provider's `env`.
+Google Antigravity installs with `xocode provider install antigravity-acp`, which saves it with the `antigravity` driver. Supervised uses the default mode. Auto-accept edits selects `accept-edits`. Full access starts `agy acp` with `--dangerously-skip-permissions`. To use a Gemini API key, set `auth_method = "gemini-api-key"` and put `GEMINI_API_KEY` in the provider's `env`.
 
 fx is not in the ACP registry. Install it with the script at <https://fx.sh/setup.sh> and xocode will use the `fx` driver. Supervised runs its `ask` mode, Auto its `auto` mode, where fx's automatic safety review checks each action, and Full access its `full-access` mode. xocode passes the mode with `--permission-mode` when it starts fx, so a thread's mode does not become the default fx saves for its own sessions.
 
