@@ -549,11 +549,25 @@ func TestThreadInterruptCanForceStopATurnThatIgnoresIt(t *testing.T) {
 	type stopped struct {
 		Status string `json:"status"`
 	}
-	if got := reply[stopped](t, session, "xo_thread_interrupt", map[string]any{"threadId": string(target), "force": true}); got.Status != "force_stopped" {
+	stop := map[string]any{"threadId": string(target), "force": true, "clientRequestId": "hang"}
+	if got := reply[stopped](t, session, "xo_thread_interrupt", stop); got.Status != "force_stopped" {
 		t.Fatalf("force should end the turn, got %+v", got)
 	}
 	if run := h.WaitForRun(target, stuck); run.Status != domain.RunStatusInterrupted {
 		t.Fatalf("force stopped run = %s, want interrupted", run.Status)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	next := *h.Send(target, "different work").RunID
+	h.WaitFor(target, "next turn", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.ID == next && r.Status == domain.RunStatusRunning })
+	})
+	reply[stopped](t, session, "xo_thread_interrupt", stop)
+	if !refused(session, "xo_thread_interrupt", map[string]any{"threadId": target, "runId": "missing"}) {
+		t.Error("an unknown run ID was accepted as the current run")
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), target)
+	if err != nil || !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.ID == next && r.Status == domain.RunStatusRunning }) {
+		t.Fatalf("a retry of the first interrupt stopped the second run: %v", err)
 	}
 }
 
@@ -2407,6 +2421,11 @@ func TestAChildQuestionNotifiesTheParentOnlyUntilAnswered(t *testing.T) {
 		return count
 	}
 	h.WaitFor(parent, "one question notice", func(p domain.ThreadProjection) bool { return queued(p, string(asking.ID)) == 1 })
+	for _, answers := range []map[string]any{{}, {"wrong": "Go"}, {"language": "  "}, {"language": []string{"Go", "Rust"}}} {
+		if !refused(client, "xo_pending_request", map[string]any{"action": "respond", "threadId": task.ChildThreadID, "requestId": asking.ID, "answers": answers}) {
+			t.Fatalf("invalid answer consumed the delegated question: %v", answers)
+		}
+	}
 	if text, failed := call(t, client, "xo_pending_request", map[string]any{
 		"threadId": task.ChildThreadID, "requestId": asking.ID, "action": "respond", "answers": map[string]string{"language": "Go"},
 	}); failed {
@@ -2990,5 +3009,68 @@ func TestWorkflowPagesAndSignalRetriesFollowTheIntendedRun(t *testing.T) {
 	stopped := reply[result](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
 	if stopped.Run.Status != domain.WorkflowRunCancelled {
 		t.Fatalf("workflow was not cancelled: %+v", stopped)
+	}
+}
+
+func TestThreadSendRetryIsScopedToItsSender(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Target")
+	send := func(text string) domain.RunID {
+		_, tools := runningThread(t, h, "Sender")
+		session := agent(t, overHTTP(tools))
+		request := map[string]any{"threadId": target, "message": text, "mode": "queue", "clientRequestId": "same"}
+		first := reply[struct{ RunID domain.RunID }](t, session, "xo_thread_send", request)
+		retry := reply[struct{ RunID domain.RunID }](t, session, "xo_thread_send", request)
+		if first != retry {
+			t.Fatalf("retry created a second run: %v, %v", first, retry)
+		}
+		return first.RunID
+	}
+	if send("first") == send("second") {
+		t.Fatal("two senders were assigned the same run")
+	}
+}
+
+func TestThreadTransferOnlyMergesIntoTheForkParent(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	caller, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	original := h.CreateThread("Original").Thread.ID
+	h.WaitForRun(original, *h.Send(original, "original work").RunID)
+	type target struct{ TargetThreadID domain.ThreadID }
+	fork := reply[target](t, session, "xo_thread_transfer", map[string]any{"action": "fork", "threadId": original, "title": "Research"})
+	h.WaitForRun(fork.TargetThreadID, *h.Send(fork.TargetThreadID, "a finding").RunID)
+	args := map[string]any{"action": "merge_back", "threadId": fork.TargetThreadID, "targetThreadId": caller}
+	if !refused(session, "xo_thread_transfer", args) {
+		t.Fatal("merged into a different thread than the one requested")
+	}
+	args["targetThreadId"] = original
+	merged := reply[target](t, session, "xo_thread_transfer", args)
+	if merged.TargetThreadID != original {
+		t.Fatalf("merged into %q", merged.TargetThreadID)
+	}
+}
+
+func TestUnsettlingCancelsPendingSettleAndMidTurnMessagesKeepMarkdown(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	id, tools := runningThread(t, h, "Publisher")
+	session := agent(t, overHTTP(tools))
+	for _, action := range []string{"settle", "unsettle"} {
+		reply[struct{}](t, session, "xo_thread_organize", map[string]any{"action": action})
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || p.Thread.PendingSettle {
+		t.Errorf("unsettle left a delayed settle: %v", err)
+	}
+	message := "    " + strings.Repeat("文", 1800) + "\n"
+	reply[struct{}](t, session, "send_to_user", map[string]any{"message": message})
+	shown, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || !slices.ContainsFunc(shown.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemSendToUser && item.Markdown == message
+	}) {
+		t.Errorf("the displayed markdown lost formatting: %v", err)
 	}
 }

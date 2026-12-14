@@ -438,6 +438,7 @@ type DelegatedTaskDisposeCommand struct {
 
 type SubagentStopCommand struct {
 	BaseCommand
+	Reason     string `json:"reason,omitempty"`
 	RunID      RunID  `json:"runId"`
 	SubagentID NodeID `json:"subagentId"`
 }

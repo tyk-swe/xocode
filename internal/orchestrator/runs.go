@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -416,8 +417,10 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	var targetRun *domain.Run
 	if cmd.RunID != "" {
 		targetRun = findRun(change.proj, cmd.RunID)
-	}
-	if targetRun == nil {
+		if targetRun == nil {
+			return fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
+		}
+	} else {
 		targetRun = p.ActiveRun(change.proj)
 	}
 	if targetRun == nil || domain.IsRunTerminal(targetRun.Status) {
@@ -597,11 +600,10 @@ func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (
 		return "", ErrThreadDeleted
 	}
 	threadID := change.proj.Thread.ID
-	text := strings.TrimSpace(markdown)
-	if text == "" {
+	if strings.TrimSpace(markdown) == "" {
 		return "", fmt.Errorf("%w: message must not be empty", ErrCommandRejected)
 	}
-	if len(text) > 4000 {
+	if utf8.RuneCountInString(markdown) > 4000 {
 		return "", fmt.Errorf("%w: message exceeds 4000 characters", ErrCommandRejected)
 	}
 	itemID := domain.TurnItemID(change.id("itm"))
@@ -616,8 +618,8 @@ func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (
 		ThreadID:  threadID,
 		RunID:     runID,
 		Status:    domain.TurnItemStatusCompleted,
-		Text:      text,
-		Markdown:  text,
+		Text:      markdown,
+		Markdown:  markdown,
 		CreatedBy: domain.ActorAgent,
 		UpdatedAt: change.now,
 	})

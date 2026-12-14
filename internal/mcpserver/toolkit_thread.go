@@ -8,6 +8,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
@@ -20,7 +21,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
 		"Read a thread's provider, model, and modes, or set its provider, model, and options with modelSelection. Permission modes stay.")
 	addTool(b, "xo_thread_transfer", b.handleThreadTransfer, true, writeAnnotations(true),
-		"Move context between threads. Actions: fork, merge_back, status.")
+		"Fork from a stable point, merge a fork’s findings back into its original parent, or read transfer status. For merge_back, targetThreadId checks the intended parent.")
 	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
 	addTool(b, "xo_submit_output", b.handleSubmitOutput, b.scope.ThreadID != "", readOnlyAnnotations(),
@@ -213,7 +214,7 @@ type pendingRequestInput struct {
 	Action    string                  `json:"action"`
 	ThreadID  string                  `json:"threadId,omitempty"`
 	RequestID string                  `json:"requestId,omitempty"`
-	Answers   domain.UserInputAnswers `json:"answers,omitempty"`
+	Answers   domain.UserInputAnswers `json:"answers,omitempty" jsonschema:"Question IDs from read mapped to a string or a list of selections for a multi-select question."`
 }
 
 func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pendingRequestInput) (any, error) {
@@ -246,10 +247,13 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 				break
 			}
 		}
-		if target == nil || target.Kind != domain.RequestKindUserInput {
+		if target == nil || target.Kind != domain.RequestKindUserInput || target.Status != domain.RuntimeRequestPending {
 			return nil, fail(ErrCodeCapabilityDenied, "only pending user questions can be answered via xo_pending_request")
 		}
 		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
+		}
+		if err := checkAnswers(target.Questions, input.Answers); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
@@ -261,6 +265,37 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown pending_request action %q", input.Action)
 	}
+}
+
+func checkAnswers(questions []domain.UserInputQuestion, answers domain.UserInputAnswers) error {
+	if len(answers) == 0 {
+		return fail(ErrCodeInvalidRequest, "provide answers keyed by question ID")
+	}
+	for id, value := range answers {
+		i := slices.IndexFunc(questions, func(q domain.UserInputQuestion) bool { return q.ID == id })
+		if i < 0 {
+			return failf(ErrCodeInvalidRequest, "unknown question ID %q", id)
+		}
+		q := questions[i]
+		values := provider.AnswerStrings(value)
+		if len(values) > 1 && !q.MultiSelect {
+			return failf(ErrCodeInvalidRequest, "question %q accepts one answer", id)
+		}
+		for _, answer := range values {
+			if strings.TrimSpace(answer) == "" {
+				return failf(ErrCodeInvalidRequest, "empty answer for %q", id)
+			}
+			if len(q.Options) > 0 && !q.AllowCustomAnswer && !slices.ContainsFunc(q.Options, func(opt domain.UserInputQuestionOption) bool { return opt.Label == answer || opt.Value == answer }) {
+				return failf(ErrCodeInvalidRequest, "choose a listed option for %q", id)
+			}
+		}
+	}
+	for _, q := range questions {
+		if q.Required && answers[q.ID] == nil {
+			return failf(ErrCodeInvalidRequest, "missing answer for %q", q.ID)
+		}
+	}
+	return nil
 }
 
 type threadConfigureInput struct {
@@ -325,6 +360,9 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 	}
 	switch input.Action {
 	case "fork":
+		if input.TargetThreadID != "" {
+			return nil, fail(ErrCodeInvalidRequest, "fork creates a new thread. targetThreadId only checks a merge_back destination")
+		}
 		if err := forbidSubagent(b.scope, "xo_thread_transfer fork"); err != nil {
 			return nil, err
 		}
@@ -342,6 +380,20 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 		})
 		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, err
 	case "merge_back":
+		fork, err := b.projection(ctx, tid)
+		if err != nil {
+			return nil, err
+		}
+		parent := fork.Thread.Lineage.ParentThreadID
+		if parent == nil || input.TargetThreadID != "" && *parent != domain.ThreadID(input.TargetThreadID) {
+			return nil, fail(ErrCodeInvalidRequest, "merge_back can only send a fork to its original parent")
+		}
+		if _, err := b.callerCeiling(ctx, *parent); err != nil {
+			return nil, err
+		}
+		if input.SourcePoint != nil && (input.SourcePoint.Type == "checkpoint" || input.SourcePoint.Type == "run" && input.SourcePoint.RunID == "") {
+			return nil, fail(ErrCodeInvalidRequest, "merge_back needs latest_stable or a run with runId")
+		}
 		var runID *domain.RunID
 		if input.SourcePoint != nil && input.SourcePoint.RunID != "" {
 			r := input.SourcePoint.RunID

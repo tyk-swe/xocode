@@ -177,6 +177,14 @@ func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driv
 	return candidates[0], nil
 }
 
+func (b *toolkitBuilder) commandForRequest(thread domain.ThreadID, kind domain.CommandType, request string) domain.BaseCommand {
+	if request == "" {
+		return domain.NewBaseCommand(thread, kind)
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{string(kind), string(b.scope.ThreadID), string(thread), request}, "\x00")))
+	return domain.BaseCommand{ThreadID: thread, Type: kind, CommandID: domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))}
+}
+
 func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
 	if clientRequestID == "" {
 		return domain.NewCommandID()
@@ -395,7 +403,7 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 	task := parent.Subagents[idx]
 	if !task.IsRunningTask() {
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.DelegatedTaskDisposeCommand{
-			BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdDelegatedTaskDispose),
+			BaseCommand: b.commandForRequest(b.scope.ThreadID, domain.CmdDelegatedTaskDispose, input.ClientRequestID),
 			SubagentID:  task.ID,
 		}); err != nil {
 			return taskCancelOutput{}, mapOrchestratorError(err)
@@ -403,10 +411,13 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 		return taskCancelOutput{TaskID: task.ID, Status: string(task.Status)}, nil
 	}
 	if task.ChildThreadID != nil {
-		_ = b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID)
+		if err := b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, *task.ChildThreadID); err != nil {
+			return taskCancelOutput{}, mapOrchestratorError(err)
+		}
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
-		BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdSubagentStop),
+		BaseCommand: b.commandForRequest(b.scope.ThreadID, domain.CmdSubagentStop, input.ClientRequestID),
+		Reason:      input.Reason,
 		SubagentID:  task.ID,
 	}); err != nil {
 		return taskCancelOutput{}, mapOrchestratorError(err)
@@ -708,17 +719,8 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 	if err != nil {
 		return threadSendOutput{}, err
 	}
-	cmdID := domain.NewCommandID()
-	if input.ClientRequestID != "" {
-		sum := sha256.Sum256([]byte("send\x00" + string(tid) + "\x00" + input.ClientRequestID))
-		cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
-	}
 	res, err := b.backend.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand: domain.BaseCommand{
-			CommandID: cmdID,
-			ThreadID:  tid,
-			Type:      domain.CmdMessageDispatch,
-		},
+		BaseCommand:       b.commandForRequest(tid, domain.CmdMessageDispatch, input.ClientRequestID),
 		MessageID:         domain.NewMessageID(),
 		Text:              input.Message,
 		DispatchMode:      delivery.DispatchMode,
@@ -875,10 +877,31 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	if proj.Thread.Lineage.IsDelegatedTask() {
 		return threadInterruptOutput{}, fail(ErrCodeThreadNotInterruptible, "for a delegated child thread, use task_cancel")
 	}
+	if input.Stop && (input.Force || input.RunID != "") {
+		return threadInterruptOutput{}, fail(ErrCodeInvalidRequest, "stop applies to the whole thread. Omit runId and force")
+	}
+	kind := domain.CmdRunInterrupt
 	if input.Stop {
-		_ = b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, tid)
+		kind = domain.CmdThreadStop
+	} else if input.Force {
+		kind = domain.CmdRunForceStop
+	}
+	command := b.commandForRequest(tid, kind, input.ClientRequestID)
+	if input.ClientRequestID != "" {
+		receipt, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, command.CommandID)
+		if err != nil {
+			return threadInterruptOutput{}, mapOrchestratorError(err)
+		}
+		if found && receipt.Status == domain.ReceiptAccepted {
+			return threadInterruptOutput{ThreadID: tid, Status: "already_requested"}, nil
+		}
+	}
+	if input.Stop {
+		if err := b.backend.Store.ThreadLinks().ClearWatchesForThread(ctx, tid); err != nil {
+			return threadInterruptOutput{}, mapOrchestratorError(err)
+		}
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.ThreadStopCommand{
-			BaseCommand:        domain.NewBaseCommand(tid, domain.CmdThreadStop),
+			BaseCommand:        command,
 			Reason:             input.Reason,
 			StopDelegatedTasks: true,
 		}); err != nil {
@@ -886,23 +909,17 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 		}
 		return threadInterruptOutput{ThreadID: tid, Status: "interrupt_requested"}, nil
 	}
-	var runID domain.RunID
-	if input.RunID != "" {
-		runID = domain.RunID(input.RunID)
-	} else {
-		for _, r := range slices.Backward(proj.Runs) {
-			if domain.IsRunActive(r.Status) {
-				runID = r.ID
-				break
-			}
-		}
+	active := (orchestrator.CommandPolicy{}).ActiveRun(&proj)
+	if input.RunID != "" && (active == nil || active.ID != domain.RunID(input.RunID)) {
+		return threadInterruptOutput{}, failf(ErrCodeThreadNotInterruptible, "run %s is not active on this thread", input.RunID)
 	}
-	if runID == "" {
+	if active == nil {
 		return threadInterruptOutput{ThreadID: tid, Status: "no_active_run"}, nil
 	}
+	runID := active.ID
 	if input.Force {
 		if _, err := b.backend.Engine.Dispatch(ctx, domain.RunForceStopCommand{
-			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunForceStop),
+			BaseCommand: command,
 			RunID:       runID,
 			Reason:      input.Reason,
 		}); err != nil {
@@ -911,7 +928,7 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 		return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: "force_stopped"}, nil
 	}
 	if _, err := b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{
-		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		BaseCommand: command,
 		RunID:       runID,
 		Reason:      input.Reason,
 	}); err != nil {

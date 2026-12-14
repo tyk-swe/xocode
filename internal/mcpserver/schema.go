@@ -166,8 +166,12 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		choices(p["action"], "pin", "unpin", "snooze", "unsnooze", "settle", "unsettle", "archive", "unarchive", "mark_unread")
 	case *queueInput:
 		choices(p["action"], "list", "read", "edit", "cancel", "reorder", "promote_to_steer")
+	case *sendToUserInput:
+		p["message"].MaxLength = new(4000)
 	case *pendingRequestInput:
 		choices(p["action"], "list", "read", "respond")
+		answer := &jsonschema.Schema{Type: "string", MinLength: new(1)}
+		p["answers"].AdditionalProperties = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{answer, {Type: "array", MinItems: new(1), Items: answer, UniqueItems: true}}}
 	case *requestSecretInput:
 		choices(p["delivery"], "secretRef", "file")
 		p["timeoutMs"].Maximum = new(3600000.0)

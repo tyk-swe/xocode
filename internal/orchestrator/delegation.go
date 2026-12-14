@@ -366,7 +366,7 @@ func (p CommandPolicy) DecideSubagentStop(change *threadChange, cmd domain.Subag
 	if !known {
 		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, cmd.ThreadID, cmd.SubagentID)
 	}
-	return requestTaskStops(change, change.cmdID, cmd.SubagentID, "Delegated task stopped by its parent")
+	return requestTaskStops(change, change.cmdID, cmd.SubagentID, cmp.Or(cmd.Reason, "Delegated task stopped by its parent"))
 }
 
 func requestTaskStops(change *threadChange, cmdID domain.CommandID, only domain.NodeID, reason string) error {
