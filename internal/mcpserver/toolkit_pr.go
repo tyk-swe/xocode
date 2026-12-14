@@ -9,6 +9,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
@@ -31,7 +32,7 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 	addTool(b, "unwatch_pull_request", b.handleUnwatchPR, !b.scope.IsSubagent, writeAnnotations(false),
 		"Stop watching a PR for this thread. It stays linked.")
 	addTool(b, "write_pull_request_guides", b.handleWritePRGuides, hasForge, openWorldAnnotations(false, false),
-		"Write review guides for up to 20 PRs. Returns once runs start. Read with read_pull_request_guide.")
+		"Review up to 20 PR diffs with the current provider. Providers without text generation get a diff outline. Read the outcome with read_pull_request_guide.")
 	addTool(b, "read_pull_request_guide", b.handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
 		"Read a PR's stored review guide and run state. Never starts a run.")
 	addTool(b, "pull_request_read", b.handlePRRead, hasForge, openWorldAnnotations(true, false),
@@ -333,7 +334,24 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 	if b.backend.PRGuides == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "PR guides are unavailable")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	adapter, err := b.backend.Registry.MustGet(caller.Thread.ProviderInstanceID)
+	if err != nil {
+		return nil, fail(ErrCodeProviderUnavailable, err.Error())
+	}
+	var generate forge.GuideGenerator
+	if generator, ok := adapter.(provider.TextGenerator); ok {
+		generate = func(ctx context.Context, prompt string) (string, error) {
+			return generator.GenerateText(ctx, provider.TextRequest{Model: caller.Thread.ModelSelection.Model, Prompt: prompt})
+		}
+	}
 	outcomes := make([]map[string]any, 0, len(input.PullRequests))
 	for _, t := range input.PullRequests {
 		id, err := resolvePRIdentity(t)
@@ -341,7 +359,7 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 			outcomes = append(outcomes, map[string]any{"outcome": "failed", "detail": err.Error()})
 			continue
 		}
-		outcome, detail := b.backend.PRGuides.StartGuide(ctx, cwd, id)
+		outcome, detail := b.backend.PRGuides.StartGuide(ctx, cwd, id, generate)
 		outcomes = append(outcomes, map[string]any{
 			"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
 			"outcome": outcome, "detail": detail,

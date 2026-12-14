@@ -301,3 +301,18 @@ esac
 		t.Fatalf("expected one GraphQL request for the repository, got %q (err %v)", raw, err)
 	}
 }
+
+func TestReviewGuideRequiresChangedFilesAndWorksWithoutTextGeneration(t *testing.T) {
+	t.Parallel()
+	input := PullRequestReadResult{Title: "Fix bounds", HeadSHA: "first", DiffPatch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -9 +9 @@\n-old\n+new\n"}
+	guide, err := buildGuide(t.Context(), input, nil)
+	if err != nil || guide.Kind != "diff" || len(guide.Sections) != 1 || len(guide.Sections[0].Excerpts) != 1 || !strings.Contains(guide.Sections[0].Excerpts[0], "+new") {
+		t.Fatalf("no usable outline: %+v, %v", guide, err)
+	}
+	_, err = buildGuide(t.Context(), input, func(context.Context, string) (string, error) {
+		return `{"summary":"Example","sections":[{"title":"Unknown","summary":"Inspect","files":["wrong.txt"]}]}`, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "wrong.txt") {
+		t.Fatalf("guide referenced an unchanged file: %v", err)
+	}
+}

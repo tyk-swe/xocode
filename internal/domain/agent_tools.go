@@ -244,12 +244,15 @@ type ThreadLinkedPullRequest struct {
 }
 
 type PullRequestReviewGuideSection struct {
-	Title   string   `json:"title"`
-	Summary string   `json:"summary"`
-	Files   []string `json:"files,omitempty"`
+	Excerpts []string `json:"excerpts,omitempty"`
+	Title    string   `json:"title"`
+	Summary  string   `json:"summary"`
+	Files    []string `json:"files,omitempty"`
 }
 
 type PullRequestReviewGuide struct {
+	Kind       string                          `json:"kind,omitempty"`
+	Truncated  bool                            `json:"truncated,omitempty"`
 	Host       string                          `json:"host"`
 	Repository string                          `json:"repository"`
 	Number     int                             `json:"number"`

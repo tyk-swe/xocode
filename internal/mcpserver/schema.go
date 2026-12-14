@@ -153,6 +153,11 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	case *workflowInput:
 		choices(p["action"], "list", "read", "questions", "store", "hooks", "start", "signal", "resume", "cancel", "store_set", "store_delete")
 		choices(p["status"], "pending", "running", "waiting", "paused", "completed", "failed", "stopped", "cancelled")
+	case *writePRGuidesInput:
+		p["pullRequests"].Type = "array"
+		p["pullRequests"].Types = nil
+		p["pullRequests"].MinItems = new(1)
+		p["pullRequests"].MaxItems = new(20)
 	case *watchPRInput:
 		choices(p["until"], "checks", "merged")
 	case *prListInput:

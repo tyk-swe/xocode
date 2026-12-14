@@ -2384,3 +2384,59 @@ func TestAChildQuestionNotifiesTheParentOnlyUntilAnswered(t *testing.T) {
 		t.Fatalf("expected just the completion, got %+v, %v", updated.QueuedPrompts(), err)
 	}
 }
+
+type reviewGuideHost struct {
+	forge.Client
+	mu   sync.Mutex
+	head string
+}
+
+func (host *reviewGuideHost) Available(context.Context, string) bool { return true }
+func (host *reviewGuideHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentity, include []string) (forge.PullRequestReadResult, error) {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	pr := forge.PullRequestReadResult{PullRequestIdentity: id, HeadSHA: host.head, Title: "Change limits", Body: "Update the setting"}
+	if slices.Contains(include, "diff") {
+		pr.DiffPatch = "diff --git a/limits.go b/limits.go\n--- a/limits.go\n+++ b/limits.go\n@@ -9 +9 @@\n-const limit = 2\n+const limit = 5\n"
+	}
+	return pr, nil
+}
+
+func TestAgentReviewGuidesUseTheDiffAndIdentifyStaleResults(t *testing.T) {
+	t.Parallel()
+	host := &reviewGuideHost{head: "first"}
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = host
+		b.PRGuides = forge.NewGuideRunner(h.Store, host)
+		t.Cleanup(b.PRGuides.Close)
+		h.Mock.SetTextGenerator(func(ctx context.Context, req provider.TextRequest) (string, error) {
+			if !strings.Contains(req.Prompt, "+const limit = 5") || !strings.Contains(req.Prompt, "limits.go") {
+				return "", errors.New("missing patch")
+			}
+			return `{"summary":"Check the new limit","sections":[{"title":"Check the bounds","summary":"Verify the fifth entry fits","files":["limits.go"]}]}`, nil
+		})
+	})
+	_, tools := runningThread(t, h, "Reader")
+	session := agent(t, overHTTP(tools))
+	target := map[string]any{"url": examplePR.URL}
+	reply[struct{}](t, session, "write_pull_request_guides", map[string]any{"pullRequests": []map[string]any{target}})
+	type guide struct {
+		Guide *domain.PullRequestReviewGuide
+		Run   *domain.PullRequestReviewGuideRun
+		Stale bool
+	}
+	read := func() guide { return reply[guide](t, session, "read_pull_request_guide", target) }
+	current := read()
+	for deadline := time.Now().Add(3 * time.Second); current.Run != nil && current.Run.Status == "running" && time.Now().Before(deadline); {
+		current = read()
+	}
+	if current.Run == nil || current.Run.Status != "completed" || current.Guide == nil || len(current.Guide.Sections) != 1 || current.Guide.Sections[0].Summary != "Verify the fifth entry fits" || !slices.Equal(current.Guide.Sections[0].Files, []string{"limits.go"}) {
+		t.Fatalf("no review tied to the patch: guide=%+v run=%+v", current.Guide, current.Run)
+	}
+	host.mu.Lock()
+	host.head = "next"
+	host.mu.Unlock()
+	if updated := read(); !updated.Stale {
+		t.Fatalf("the old guide still looks current after a push: %+v", updated)
+	}
+}

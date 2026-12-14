@@ -250,6 +250,9 @@ func (a *App) Close(ctx context.Context) error {
 			errs = append(errs, a.tools.Shutdown(toolsCtx))
 			toolsCancel()
 		}
+		if a.prGuides != nil {
+			a.prGuides.Close()
+		}
 		if a.workflows != nil {
 			errs = append(errs, a.workflows.Shutdown(ctx))
 		}
