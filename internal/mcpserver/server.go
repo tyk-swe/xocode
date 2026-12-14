@@ -32,7 +32,7 @@ const (
 	uploadPathPrefix  = "/attachments/upload/"
 	readHeaderTimeout = 10 * time.Second
 	instanceDirPrefix = "mcp-pid-"
-	maxUploadBytes    = 50 << 20
+	maxUploadBytes    = domain.MaxFileAttachmentBytes
 )
 
 type Config struct {
@@ -78,45 +78,58 @@ func (u *uploadStore) prepare(token string, up pendingUpload) (string, bool) {
 	return u.baseURL, true
 }
 
-func (u *uploadStore) targetDir(token string) (string, bool) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	_, ok := u.items[token]
-	return u.configDir, ok && u.configDir != ""
-}
-
-func (u *uploadStore) attachFile(token, path string) {
-	u.mu.Lock()
-	if cur, still := u.items[token]; still {
-		cur.Path = path
-		u.items[token] = cur
-	} else {
-		_ = os.Remove(path)
-	}
-	u.mu.Unlock()
-}
-
-func (u *uploadStore) consume(token string) (pendingUpload, bool) {
+func (u *uploadStore) destination(token string) (string, string, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	if ok {
-		delete(u.items, token)
-	}
-	return up, ok
+	return u.configDir, up.Name, ok && up.Path == "" && u.configDir != ""
 }
 
-func (u *uploadStore) discard(token string) bool {
+func (u *uploadStore) attachFile(token, path string) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	if ok {
-		delete(u.items, token)
-		if up.Path != "" {
-			_ = os.Remove(up.Path)
+	if !ok || up.Path != "" {
+		return false
+	}
+	up.Path = path
+	u.items[token] = up
+	return true
+}
+
+func (u *uploadStore) claim(owner domain.ThreadID, ids []string) ([]pendingUpload, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	pending := make([]pendingUpload, len(ids))
+	for i, id := range ids {
+		up, ok := u.items[id]
+		if !ok || up.Owner != owner || up.Path == "" {
+			return nil, failf(ErrCodeInvalidRequest, "attachment %q is not ready in this thread", id)
 		}
+		pending[i] = up
 	}
-	return ok
+	for _, id := range ids {
+		delete(u.items, id)
+	}
+	return pending, nil
+}
+
+func (u *uploadStore) discard(owner domain.ThreadID, id string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	up, ok := u.items[id]
+	if !ok || up.Owner != owner {
+		return false
+	}
+	delete(u.items, id)
+	up.remove()
+	return true
+}
+
+func (up pendingUpload) remove() {
+	if up.Path != "" {
+		_ = os.RemoveAll(filepath.Dir(up.Path))
+	}
 }
 
 type Server struct {
@@ -228,25 +241,30 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimPrefix(r.URL.Path, uploadPathPrefix)
-	configDir, ok := s.uploads.targetDir(token)
+	configDir, name, ok := s.uploads.destination(token)
 	if !ok {
-		http.Error(w, "unknown upload token", http.StatusNotFound)
+		http.Error(w, "unknown or consumed upload token", http.StatusNotFound)
 		return
 	}
-	f, err := os.CreateTemp(configDir, "upload-*")
+	dir, err := os.MkdirTemp(configDir, "upload-*")
 	if err != nil {
-		http.Error(w, "failed to create upload file", http.StatusInternalServerError)
+		http.Error(w, "failed to create upload directory", http.StatusInternalServerError)
 		return
 	}
-	limited := io.LimitReader(r.Body, maxUploadBytes+1)
-	n, err := io.Copy(f, limited)
-	closeErr := f.Close()
-	if err != nil || closeErr != nil || n > maxUploadBytes {
-		_ = os.Remove(f.Name())
-		http.Error(w, "upload failed or exceeded 50 MiB limit", http.StatusBadRequest)
+	path := filepath.Join(dir, name)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		http.Error(w, "failed to create upload", http.StatusBadRequest)
 		return
 	}
-	s.uploads.attachFile(token, f.Name())
+	n, err := io.Copy(file, io.LimitReader(r.Body, maxUploadBytes+1))
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || n == 0 || n > maxUploadBytes || !s.uploads.attachFile(token, path) {
+		_ = os.RemoveAll(dir)
+		http.Error(w, "empty, invalid, duplicate or oversized upload", http.StatusBadRequest)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"uploaded":true}`))
 }

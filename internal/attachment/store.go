@@ -2,6 +2,7 @@ package attachment
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -60,6 +62,28 @@ func (s Store) ListIDs() ([]string, error) {
 		}
 	}
 	return ids, nil
+}
+
+func ImportForCommand[T any](ctx context.Context, files Store, lookup func(context.Context, domain.CommandID) (domain.CommandReceipt, bool, error), commandID domain.CommandID, paths []string, dispatch func([]domain.ChatAttachment) (T, error)) (T, error) {
+	if len(paths) > 0 {
+		defer files.BeginImport()()
+	}
+	var none T
+	attachments, err := files.Import(paths)
+	if err != nil {
+		return none, err
+	}
+	result, failure := dispatch(attachments)
+	if failure == nil {
+		return result, nil
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, mayApply, err := lookup(checkCtx, commandID)
+	if err != nil || mayApply {
+		return result, errors.Join(failure, err)
+	}
+	return result, errors.Join(failure, files.Remove(domain.AttachmentIDsOf(attachments)...))
 }
 
 func (s Store) Import(paths []string) ([]domain.ChatAttachment, error) {

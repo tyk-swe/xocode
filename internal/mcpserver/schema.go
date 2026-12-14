@@ -91,6 +91,13 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	if field := p["outputSchema"]; field != nil {
 		field.Description = "JSON Schema for the result. Starts a separate turn. Read it with xo_thread_wait and untilOutput."
 	}
+	if field := p["attachmentIds"]; field != nil {
+		field.Type = "array"
+		field.Types = nil
+		field.MinItems = new(1)
+		field.MaxItems = new(domain.MaxAttachmentsPerMessage)
+		field.UniqueItems = true
+	}
 	if field := p["number"]; field != nil {
 		field.Minimum = new(1.0)
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
@@ -2543,5 +2544,63 @@ func TestAgentsCanPageThroughPullRequestsIssuesAndReviewThreads(t *testing.T) {
 	}
 	if open, all := read(false), read(true); len(open.ReviewThreads) != 1 || open.ReviewThreads[0].ID != "open" || len(all.ReviewThreads) != 2 {
 		t.Fatalf("unresolved %v, all %v", open, all)
+	}
+}
+
+func TestUploadedFilesSurviveRejectedSendsAndReachTheFirstTurn(t *testing.T) {
+	t.Parallel()
+	files, err := attachment.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Attachments = &files })
+	_, tools := runningThread(t, h, "Sender")
+	client := agent(t, overHTTP(tools))
+	upload := func(name string) string {
+		t.Helper()
+		pending := reply[struct{ UploadURL, AttachmentID string }](t, client, "xo_attachment_prepare_upload", map[string]any{"upload": map[string]any{"name": name}})
+		resp, err := http.Post(pending.UploadURL, "text/plain", strings.NewReader("data for "+name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload status %d", resp.StatusCode)
+		}
+		return pending.AttachmentID
+	}
+	first := upload("notes.txt")
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": []string{first, "missing"}}) {
+		t.Fatal("accepted an incomplete upload batch")
+	}
+	saved, err := files.ListIDs()
+	if err != nil || len(saved) != 0 {
+		t.Fatalf("failed upload left copies %v, %v", saved, err)
+	}
+	next := upload("more.txt")
+	batch := []string{first, next}
+	start := reply[struct {
+		ThreadID domain.ThreadID
+		RunID    domain.RunID
+	}](t, client, "xo_thread_launch", map[string]any{"title": "Review notes", "attachmentIds": batch})
+	h.WaitForRun(start.ThreadID, start.RunID)
+	calls := h.Mock.StartCalls()
+	got := calls[len(calls)-1].Message.Attachments
+	if len(got) != 2 {
+		t.Fatalf("missing uploads %+v", got)
+	}
+	for i, name := range []string{"notes.txt", "more.txt"} {
+		body, err := os.ReadFile(got[i].Path)
+		if err != nil || got[i].Name != name || string(body) != "data for "+name {
+			t.Fatalf("wanted %s, got %+v, %v", name, got[i], err)
+		}
+	}
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": batch}) {
+		t.Fatal("accepted consumed uploads")
+	}
+	last := upload("last.txt")
+	reply[struct{}](t, client, "xo_attachment_discard", map[string]any{"attachmentId": last})
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": []string{last}}) {
+		t.Fatal("a discarded upload could still be sent")
 	}
 }

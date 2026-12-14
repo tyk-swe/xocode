@@ -44,10 +44,10 @@ func (b Backend) homeDir() string {
 }
 
 type pendingUpload struct {
-	ID        string
-	Name      string
-	MediaType string
-	Path      string
+	ID    string
+	Name  string
+	Owner domain.ThreadID
+	Path  string
 }
 
 var implementation = &mcp.Implementation{Name: provider.ToolServerName, Version: "2"}

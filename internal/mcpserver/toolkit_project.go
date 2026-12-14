@@ -196,6 +196,7 @@ type threadLaunchInput struct {
 	InteractionMode   string                    `json:"interactionMode,omitempty"`
 	WorkspaceStrategy *domain.WorkspaceStrategy `json:"workspaceStrategy,omitempty" jsonschema:"Root by default. Choose worktree with baseRef and startFromOrigin to fetch a remote branch. For existing_worktree provide worktreePath."`
 	Message           string                    `json:"message,omitempty"`
+	AttachmentIDs     []string                  `json:"attachmentIds,omitempty" jsonschema:"Pending uploads from xo_attachment_prepare_upload to include in the first turn."`
 	OutputSchema      map[string]any            `json:"outputSchema,omitempty"`
 	ClientRequestID   string                    `json:"clientRequestId,omitempty"`
 }
@@ -309,14 +310,14 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			createIn.Branch = input.WorkspaceStrategy.Branch
 		}
 	}
-	if msg := strings.TrimSpace(input.Message); msg != "" {
-		createIn.InitialMessage = &domain.InitialMessageInput{
-			MessageID:    domain.NewMessageID(),
-			Text:         msg,
-			OutputSchema: input.OutputSchema,
+	proj, err := withUploads(ctx, b, cmdID, input.AttachmentIDs, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
+		if strings.TrimSpace(input.Message) != "" || len(files) > 0 {
+			createIn.InitialMessage = &domain.InitialMessageInput{
+				MessageID: domain.NewMessageID(), Text: input.Message, OutputSchema: input.OutputSchema, Attachments: files,
+			}
 		}
-	}
-	proj, err := b.backend.Engine.Threads.CreateThread(ctx, createIn)
+		return b.backend.Engine.Threads.CreateThread(ctx, createIn)
+	})
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}

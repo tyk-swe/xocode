@@ -3,17 +3,16 @@ package mcpserver
 import (
 	"context"
 	"crypto/rand"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func (b *toolkitBuilder) registerAttachmentTools() {
 	addTool(b, "xo_attachment_prepare_upload", b.handleAttachmentPrepareUpload, true, writeAnnotations(false),
-		"Get an upload URL. POST the file's exact bytes to uploadUrl, then send via xo_thread_send_attachments with the returned attachmentId.")
+		"Get an upload URL. POST the file's exact bytes to uploadUrl, then pass the returned attachmentId in attachmentIds on xo_thread_send_attachments or xo_thread_launch.")
 	addTool(b, "xo_attachment_discard", b.handleAttachmentDiscard, true, writeAnnotations(true),
 		"Discard a pending upload (not a sent attachment).")
 	addTool(b, "xo_thread_send_attachments", b.handleThreadSendAttachments, true, openWorldAnnotations(false, true),
@@ -28,11 +27,18 @@ type prepareUploadInput struct {
 }
 
 func (b *toolkitBuilder) handleAttachmentPrepareUpload(_ context.Context, input prepareUploadInput) (any, error) {
+	name := strings.TrimSpace(input.Upload.Name)
+	if name == "." || !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\") {
+		return nil, fail(ErrCodeInvalidRequest, "upload.name must be a file name without directories")
+	}
+	if b.backend.Attachments == nil {
+		return nil, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
+	}
 	token := rand.Text()
 	baseURL, ok := b.uploads.prepare(token, pendingUpload{
-		ID:        token,
-		Name:      input.Upload.Name,
-		MediaType: input.Upload.MediaType,
+		ID:    token,
+		Name:  name,
+		Owner: b.scope.ThreadID,
 	})
 	if !ok {
 		return nil, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
@@ -50,8 +56,8 @@ type discardUploadInput struct {
 }
 
 func (b *toolkitBuilder) handleAttachmentDiscard(_ context.Context, input discardUploadInput) (map[string]any, error) {
-	b.uploads.discard(input.AttachmentID)
-	return map[string]any{}, nil
+	discarded := b.uploads.discard(b.scope.ThreadID, input.AttachmentID)
+	return map[string]any{"discarded": discarded}, nil
 }
 
 type sendAttachmentsInput struct {
@@ -72,50 +78,40 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 	if err != nil {
 		return nil, err
 	}
-	if b.backend.Attachments != nil {
-		defer b.backend.Attachments.BeginImport()()
-	}
-	var attachments []domain.ChatAttachment
-	for _, id := range input.AttachmentIDs {
-		up, ok := b.uploads.consume(id)
-		if !ok || up.Path == "" {
-			return nil, failf(ErrCodeInvalidRequest, "attachment %q has not been uploaded", id)
-		}
-		if b.backend.Attachments != nil {
-			importPath := up.Path
-			var cleanupDir string
-			if cleanName := filepath.Base(strings.TrimSpace(up.Name)); cleanName != "" && cleanName != "." && cleanName != string(filepath.Separator) {
-				if tmpDir, err := os.MkdirTemp("", "xocode-att-*"); err == nil {
-					namedPath := filepath.Join(tmpDir, cleanName)
-					if err := os.Rename(up.Path, namedPath); err == nil {
-						importPath = namedPath
-						cleanupDir = tmpDir
-					} else {
-						_ = os.RemoveAll(tmpDir)
-					}
-				}
-			}
-			att, err := b.backend.Attachments.Import([]string{importPath})
-			if cleanupDir != "" {
-				_ = os.RemoveAll(cleanupDir)
-			} else {
-				_ = os.Remove(up.Path)
-			}
-			if err != nil {
-				return nil, fail(ErrCodeOrchestrationError, fmt.Sprintf("import attachment: %v", err))
-			}
-			attachments = append(attachments, att...)
-		}
-	}
-	res, err := b.backend.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
-		BaseCommand:       domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
-		MessageID:         domain.NewMessageID(),
-		Text:              input.Message,
-		Attachments:       attachments,
-		DispatchMode:      domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-		CreatedBy:         domain.ActorAgent,
-		CreationSource:    domain.CreationSourceProvider,
-		PermissionCeiling: ceiling,
+	base := domain.NewBaseCommand(tid, domain.CmdMessageDispatch)
+	return withUploads(ctx, b, base.CommandID, input.AttachmentIDs, func(files []domain.ChatAttachment) (map[string]any, error) {
+		res, err := b.backend.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand: base, MessageID: domain.NewMessageID(), Text: input.Message, Attachments: files,
+			DispatchMode: domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+			CreatedBy:    domain.ActorAgent, CreationSource: domain.CreationSourceProvider, SenderThreadID: optionalString(b.scope.ThreadID), PermissionCeiling: ceiling,
+		})
+		return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID, "link": formatThreadLink(tid)}, err
 	})
-	return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID}, err
+}
+
+func withUploads[T any](ctx context.Context, b *toolkitBuilder, commandID domain.CommandID, ids []string, dispatch func([]domain.ChatAttachment) (T, error)) (T, error) {
+	if len(ids) == 0 {
+		return dispatch(nil)
+	}
+	var zero T
+	if b.backend.Attachments == nil {
+		return zero, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
+	}
+	uploads, err := b.uploads.claim(b.scope.ThreadID, ids)
+	if err != nil {
+		return zero, err
+	}
+	paths := make([]string, len(uploads))
+	for i, up := range uploads {
+		paths[i] = up.Path
+	}
+	result, err := attachment.ImportForCommand(ctx, *b.backend.Attachments, b.backend.Store.Receipts().GetByCommandID, commandID, paths, dispatch)
+	for _, up := range uploads {
+		if err != nil {
+			b.uploads.prepare(up.ID, up)
+		} else {
+			up.remove()
+		}
+	}
+	return result, err
 }
