@@ -94,6 +94,7 @@ type WorkflowRun struct {
 }
 
 type WorkflowStep struct {
+	SignalID      string             `json:"signalId,omitempty"`
 	ID            WorkflowStepID     `json:"id"`
 	WorkflowRunID WorkflowRunID      `json:"workflowRunId"`
 	Ordinal       int                `json:"ordinal"`

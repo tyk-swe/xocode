@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -12,24 +13,27 @@ import (
 
 func (b *toolkitBuilder) registerWorkflowTools() {
 	addTool(b, "xo_workflow", b.handleWorkflow, true, writeAnnotations(true),
-		"Durable workflow runs in this project. Actions: start, list, read, questions, hooks, store, store_set, store_delete, signal, withdraw, resume, cancel. hooks lists the URLs that start a run of a workflow declaring `hooks` when POSTed to, with the request's headers, query and body as inputs, and needs a full-access caller outside plan mode. Agents may signal wait steps, but only the user answers or withdraws questions.")
+		"Project workflows. List newest runs by workflow, status, tag and subject. Pass before=nextBefore for older runs. Filter questions by kind. Only the user handles questions. Signal external waits with runId and wait, or workflow and channel. Reuse signalId for retries. Hooks need full access outside plan mode. The key-value store is shared across projects.")
 }
 
 type workflowInput struct {
-	Action         string         `json:"action"`
-	Workflow       string         `json:"workflow,omitempty"`
-	Input          map[string]any `json:"input,omitempty"`
-	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
-	RunID          string         `json:"runId,omitempty"`
-	Wait           string         `json:"wait,omitempty"`
-	Status         string         `json:"status,omitempty"`
-	Tag            string         `json:"tag,omitempty"`
-	Subject        string         `json:"subject,omitempty"`
-	Kind           string         `json:"kind,omitempty"`
-	Key            string         `json:"key,omitempty"`
-	Channel        string         `json:"channel,omitempty"`
-	Value          any            `json:"value,omitempty"`
-	Reason         string         `json:"reason,omitempty"`
+	Before         domain.WorkflowRunID `json:"before,omitempty" jsonschema:"List runs older than this run ID."`
+	Limit          int                  `json:"limit,omitempty"`
+	SignalID       string               `json:"signalId,omitempty" jsonschema:"Unique within this project. Reuse only for retries of the same signal."`
+	Action         string               `json:"action"`
+	Workflow       string               `json:"workflow,omitempty"`
+	Input          map[string]any       `json:"input,omitempty"`
+	IdempotencyKey string               `json:"idempotencyKey,omitempty"`
+	RunID          string               `json:"runId,omitempty"`
+	Wait           string               `json:"wait,omitempty"`
+	Status         string               `json:"status,omitempty"`
+	Tag            string               `json:"tag,omitempty"`
+	Subject        string               `json:"subject,omitempty"`
+	Kind           string               `json:"kind,omitempty"`
+	Key            string               `json:"key,omitempty"`
+	Channel        string               `json:"channel,omitempty"`
+	Value          any                  `json:"value,omitempty"`
+	Reason         string               `json:"reason,omitempty"`
 }
 
 func (input *workflowInput) UnmarshalJSON(raw []byte) error {
@@ -41,11 +45,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	wfStore := b.backend.Store.Workflows()
 	switch input.Action {
 	case "list":
-		runs, err := wfStore.ListRuns(ctx, store.WorkflowRunFilter{
-			ProjectID: b.scope.ProjectID,
-			Status:    domain.WorkflowRunStatus(input.Status),
-		})
-		return map[string]any{"runs": runs}, err
+		return b.listWorkflowRuns(ctx, input)
 	case "read":
 		run, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
 		if err != nil {
@@ -55,6 +55,9 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		return map[string]any{"run": run, "steps": steps}, err
 	case "questions":
 		asks, err := b.projectQuestions(ctx, domain.WorkflowRunID(input.RunID))
+		if input.Kind != "" {
+			asks = slices.DeleteFunc(asks, func(ask domain.WorkflowAsk) bool { return cmp.Or(ask.Kind, "ask") != input.Kind })
+		}
 		return map[string]any{"questions": asks}, err
 	case "hooks":
 		return b.listHooks(ctx)
@@ -73,14 +76,11 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
 		}
-		if _, err := wfStore.DeleteKV(ctx, input.Key); err != nil {
+		deleted, err := wfStore.DeleteKV(ctx, input.Key)
+		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
-		return map[string]any{}, nil
-	case "withdraw":
-		if b.scope.ThreadID != "" {
-			return nil, fail(ErrCodeCapabilityDenied, "agents cannot withdraw workflow questions")
-		}
+		return map[string]any{"deleted": deleted}, nil
 	case "signal", "start", "resume", "cancel":
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)
@@ -90,22 +90,24 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		return nil, err
 	}
 	switch input.Action {
-	case "signal", "withdraw":
-		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait}
-		if input.Action == "signal" {
-			address.Workflow, address.Channel = input.Workflow, input.Channel
+	case "signal":
+		signalID := strings.TrimSpace(input.SignalID)
+		if signalID != "" {
+			if run, found, err := wfStore.SignaledRun(ctx, b.scope.ProjectID, signalID); err != nil {
+				return nil, err
+			} else if found {
+				return map[string]any{"run": run, "duplicate": true}, nil
+			}
 		}
+		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait, Workflow: input.Workflow, Channel: input.Channel}
 		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, address)
 		if err != nil {
 			return nil, err
 		}
-		if input.Action == "withdraw" {
-			run, err := runner.Withdraw(ctx, wait, input.Reason)
-			return map[string]any{"run": run}, err
-		}
-		if b.scope.ThreadID != "" && wait.Step.Kind == domain.WorkflowStepAsk {
+		if wait.Step.Kind == domain.WorkflowStepAsk {
 			return nil, fail(ErrCodeCapabilityDenied, "agents cannot answer workflow questions")
 		}
+		wait.SignalID = signalID
 		if err := b.assertCallerMayResume(ctx, wait.Run); err != nil {
 			return nil, err
 		}
@@ -126,6 +128,10 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
 			return nil, err
 		}
+		if tag := strings.TrimSpace(input.Tag); tag != "" && !slices.Contains(def.Tags, tag) {
+			def.Tags = append(def.Tags, tag)
+		}
+		def.Subject = cmp.Or(strings.TrimSpace(input.Subject), def.Subject)
 		run, err := runner.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
 		return map[string]any{"run": run}, err
 	default:
@@ -143,6 +149,36 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		run, err := runner.Resume(ctx, existing.ID)
 		return map[string]any{"run": run}, err
 	}
+}
+
+func (b *toolkitBuilder) listWorkflowRuns(ctx context.Context, input workflowInput) (any, error) {
+	runs, err := b.backend.Store.Workflows().ListRuns(ctx, store.WorkflowRunFilter{ProjectID: b.scope.ProjectID, Status: domain.WorkflowRunStatus(input.Status)})
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	filtered := slices.DeleteFunc(runs, func(run domain.WorkflowRun) bool {
+		return input.Tag != "" && !slices.Contains(run.Tags, input.Tag) || input.Subject != "" && run.Subject != input.Subject || input.Workflow != "" && input.Workflow != run.WorkflowName
+	})
+	if input.Before != "" {
+		at := slices.IndexFunc(filtered, func(run domain.WorkflowRun) bool { return run.ID == input.Before })
+		if at < 0 {
+			return nil, fail(ErrCodeRunNotFound, "before must be a run from the same project and filters")
+		}
+		filtered = filtered[at+1:]
+	}
+	end := min(len(filtered), clampPositiveInt(input.Limit, 50, 100))
+	page := make([]domain.WorkflowRun, end)
+	for i, run := range filtered[:end] {
+		run.DefinitionRaw = ""
+		run.Inputs = nil
+		run.Result = nil
+		page[i] = run
+	}
+	var next *domain.WorkflowRunID
+	if end < len(filtered) {
+		next = &page[end-1].ID
+	}
+	return map[string]any{"runs": page, "more": next != nil, "nextBefore": next}, nil
 }
 
 func (b *toolkitBuilder) listHooks(ctx context.Context) (any, error) {
@@ -213,8 +249,8 @@ func (b *toolkitBuilder) assertCallerMayResume(ctx context.Context, run domain.W
 	if b.scope.ThreadID == "" {
 		return nil
 	}
-	def, parseErr := workflow.Parse([]byte(run.DefinitionRaw), run.SourcePath)
-	if run.DefinitionRaw != "" && parseErr == nil {
+	def, parseErr := workflow.SavedDefinition(run)
+	if parseErr == nil {
 		return b.assertCallerWorkflowPermissions(ctx, def)
 	}
 	caller, err := b.projection(ctx, b.scope.ThreadID)

@@ -386,6 +386,7 @@ func (s *runState) pauseForAsk(step domain.WorkflowStep, spec StepSpec, stepIdx 
 		WorkflowRunID: s.run.ID,
 		StepID:        step.ID,
 		StepName:      spec.ID,
+		Kind:          cmp.Or(spec.Kind, "ask"),
 		Status:        domain.WorkflowAskPending,
 		Question:      question,
 		Choices:       options,
@@ -784,6 +785,11 @@ func encodePersistedMetadata(def Definition, workDir, dedupeKey string) (string,
 		return "", fmt.Errorf("marshal workflow definition metadata: %w", err)
 	}
 	return string(raw), nil
+}
+
+func SavedDefinition(run domain.WorkflowRun) (Definition, error) {
+	metadata, err := decodePersistedMetadata(run)
+	return metadata.Definition, err
 }
 
 func decodePersistedMetadata(run domain.WorkflowRun) (persistedMetadata, error) {

@@ -42,6 +42,8 @@ const (
 )
 
 type Definition struct {
+	Tags        []string             `yaml:"tags,omitempty" json:"tags,omitempty"`
+	Subject     string               `yaml:"subject,omitempty" json:"subject,omitempty"`
 	Name        string               `yaml:"name" json:"name"`
 	Version     int                  `yaml:"version,omitempty" json:"version,omitempty"`
 	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
@@ -63,6 +65,7 @@ type InputSpec struct {
 }
 
 type StepSpec struct {
+	Kind        string   `yaml:"kind,omitempty" json:"kind,omitempty"`
 	ID          string   `yaml:"id" json:"id"`
 	Name        string   `yaml:"name,omitempty" json:"name,omitempty"`
 	Type        StepType `yaml:"type" json:"type"`

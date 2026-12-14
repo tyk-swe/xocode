@@ -49,7 +49,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "" && b.scope.BackgroundWait, writeAnnotations(false),
 		"Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.")
 	addTool(b, "xo_workflow_stop", b.handleWorkflowStop, true, writeAnnotations(true),
-		"Stop a running subagent/workflow coordinator in this thread without stopping the thread.")
+		"Cancel a project workflow by runId or request cancellation of your own delegated task by subagentId. Leave the calling thread running.")
 }
 
 type delegateTarget struct {
@@ -947,13 +947,17 @@ func (b *toolkitBuilder) handleBackgroundWait(ctx context.Context, input backgro
 
 type workflowStopInput struct {
 	ThreadID   string `json:"threadId,omitempty"`
-	SubagentID string `json:"subagentId"`
+	SubagentID string `json:"subagentId,omitempty"`
+	RunID      string `json:"runId,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 type workflowStopOutput struct {
-	ThreadID   domain.ThreadID `json:"threadId"`
-	SubagentID domain.NodeID   `json:"subagentId"`
-	Stopped    bool            `json:"stopped"`
+	ThreadID   domain.ThreadID      `json:"threadId"`
+	SubagentID domain.NodeID        `json:"subagentId,omitempty"`
+	RunID      domain.WorkflowRunID `json:"runId,omitempty"`
+	Status     string               `json:"status"`
+	Stopped    bool                 `json:"stopped"`
 }
 
 func (b *toolkitBuilder) handleWorkflowStop(ctx context.Context, input workflowStopInput) (workflowStopOutput, error) {
@@ -961,11 +965,27 @@ func (b *toolkitBuilder) handleWorkflowStop(ctx context.Context, input workflowS
 	if err != nil {
 		return workflowStopOutput{}, err
 	}
-	if _, err := b.backend.Engine.Dispatch(ctx, domain.SubagentStopCommand{
-		BaseCommand: domain.NewBaseCommand(tid, domain.CmdSubagentStop),
-		SubagentID:  domain.NodeID(input.SubagentID),
-	}); err != nil {
-		return workflowStopOutput{}, mapOrchestratorError(err)
+	if (input.RunID == "") == (input.SubagentID == "") {
+		return workflowStopOutput{}, fail(ErrCodeInvalidRequest, "pass either runId or subagentId")
 	}
-	return workflowStopOutput{ThreadID: tid, SubagentID: domain.NodeID(input.SubagentID), Stopped: true}, nil
+	if input.RunID != "" {
+		runner, err := b.workflowRunner("xo_workflow_stop")
+		if err != nil {
+			return workflowStopOutput{}, err
+		}
+		existing, err := b.projectRun(ctx, domain.WorkflowRunID(input.RunID))
+		if err != nil {
+			return workflowStopOutput{}, err
+		}
+		run, err := runner.Cancel(ctx, existing.ID, input.Reason)
+		if err != nil {
+			return workflowStopOutput{}, err
+		}
+		return workflowStopOutput{ThreadID: tid, RunID: run.ID, Stopped: domain.IsWorkflowRunTerminal(run.Status), Status: string(run.Status)}, nil
+	}
+	task, err := b.handleTaskCancel(ctx, taskCancelInput{TaskID: input.SubagentID, Reason: input.Reason})
+	if err != nil {
+		return workflowStopOutput{}, err
+	}
+	return workflowStopOutput{ThreadID: tid, SubagentID: task.TaskID, Stopped: task.Status != "cancel_requested", Status: task.Status}, nil
 }

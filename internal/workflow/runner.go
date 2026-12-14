@@ -356,6 +356,8 @@ func (r *Runner) prepareStart(
 			ID:             runID,
 			ProjectID:      projectID,
 			WorkflowName:   def.Name,
+			Tags:           slices.Clone(def.Tags),
+			Subject:        def.Subject,
 			Version:        def.Version,
 			Title:          title,
 			Status:         domain.WorkflowRunRunning,

@@ -676,6 +676,13 @@ func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 	if len(questions.Questions) != 1 || questions.Questions[0].WorkflowRunID != own.ID {
 		t.Errorf("questions should only list this project's open question, got %+v", questions.Questions)
 	}
+	filtered := reply[struct{ Questions []domain.WorkflowAsk }](t, session, "xo_workflow", map[string]any{"action": "questions", "kind": "other"})
+	if len(filtered.Questions) != 0 {
+		t.Fatal("workflow questions ignored the requested kind")
+	}
+	if !refused(session, "xo_workflow_stop", map[string]any{"runId": foreign.ID}) {
+		t.Fatal("stopped another project's workflow")
+	}
 	answer := map[string]any{"choice": "ship"}
 	for _, attempt := range []struct {
 		name      string
@@ -2932,5 +2939,56 @@ func TestProjectDefaultsPersistAndCreationValidatesBeforeWriting(t *testing.T) {
 	updated := reply[domain.Project](t, session, "xo_project_update", map[string]any{"projectId": p.ID, "archived": false, "defaultModelSelection": nil})
 	if updated.DefaultModelSelection != nil || updated.ArchivedAt != nil || !slices.Equal(updated.Scripts, scripts) {
 		t.Fatalf("unexpected settings after update: %+v", updated)
+	}
+}
+
+func TestWorkflowPagesAndSignalRetriesFollowTheIntendedRun(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	path := filepath.Join(t.TempDir(), "gate.yaml")
+	if err := os.WriteFile(path, []byte("name: gate\nsteps:\n  - id: report\n    type: wait\n    channel: build\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type result struct{ Run domain.WorkflowRun }
+	start := func(subject string) domain.WorkflowRun {
+		return reply[result](t, session, "xo_workflow", map[string]any{"action": "start", "workflow": path, "tag": "review", "subject": subject}).Run
+	}
+	first := start("red")
+	other := start("blue")
+	second := start("red")
+	type page struct {
+		Runs       []domain.WorkflowRun
+		More       bool
+		NextBefore domain.WorkflowRunID
+	}
+	list := func(before domain.WorkflowRunID) page {
+		return reply[page](t, session, "xo_workflow", map[string]any{"action": "list", "tag": "review", "subject": "red", "before": before, "limit": 1})
+	}
+	newest := list("")
+	if len(newest.Runs) != 1 || !newest.More || newest.NextBefore != second.ID || newest.Runs[0].ID != second.ID {
+		t.Fatalf("filtered newest page: %+v", newest)
+	}
+	older := list(newest.NextBefore)
+	if len(older.Runs) != 1 || older.More || older.Runs[0].ID != first.ID {
+		t.Fatalf("wrong earlier run: %+v", older)
+	}
+	signal := func(key string) domain.WorkflowRun {
+		return reply[result](t, session, "xo_workflow", map[string]any{"action": "signal", "signalId": key, "workflow": "gate", "channel": "build", "value": "ok"}).Run
+	}
+	if run := signal("first"); run.ID != first.ID || run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal did not reach the first waiting run: %+v", run)
+	}
+	if retry := signal("first"); retry.ID != first.ID || retry.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal retry consumed another run: %+v", retry)
+	}
+	if run := signal("next"); run.ID != other.ID {
+		t.Fatalf("a new signal was routed to %s", run.ID)
+	}
+	reply[struct{}](t, session, "xo_workflow_stop", map[string]any{"runId": second.ID, "reason": "change cancelled"})
+	stopped := reply[result](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
+	if stopped.Run.Status != domain.WorkflowRunCancelled {
+		t.Fatalf("workflow was not cancelled: %+v", stopped)
 	}
 }
