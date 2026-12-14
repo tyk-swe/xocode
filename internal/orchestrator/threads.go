@@ -32,6 +32,7 @@ type CreateThreadInput struct {
 	WorktreePath    string
 	CreateWorktree  bool
 	BaseBranch      string
+	StartFromOrigin bool
 	RunSetupScripts bool
 	Lineage         *domain.ThreadLineage
 	ForkedFrom      *domain.ThreadForkOrigin

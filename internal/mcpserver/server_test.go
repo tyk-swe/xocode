@@ -2255,3 +2255,29 @@ func TestQueueListsDeliveryOrderAndReadsPastThePreview(t *testing.T) {
 		t.Fatal("reading the queued prompt lost the end of the message")
 	}
 }
+
+func TestLaunchAndListWorktreeBranches(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	original := h.ReadFile("app.txt")
+	h.WriteFile("app.txt", "private changes")
+	launched := reply[struct{ ThreadID domain.ThreadID }](t, session, "xo_thread_launch", map[string]any{
+		"title": "Review", "workspaceStrategy": map[string]any{"type": "worktree", "branch": "review", "baseRef": "HEAD", "startFromOrigin": false},
+	})
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), launched.ThreadID)
+	if err != nil || !ok || proj.Thread.WorktreePath == "" {
+		t.Fatalf("missing isolated checkout, %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(proj.Thread.WorktreePath, "app.txt"))
+	if err != nil || string(content) != original || h.ReadFile("app.txt") != "private changes" {
+		t.Fatalf("wrong checkout, %v", err)
+	}
+	list := reply[struct {
+		Refs []struct{ Branch, Path string }
+	}](t, session, "xo_worktree_list", map[string]any{"refKind": "local", "query": "review"})
+	if len(list.Refs) != 1 || list.Refs[0].Path != proj.Thread.WorktreePath || list.Refs[0].Branch != "review" {
+		t.Fatalf("worktree list = %+v", list)
+	}
+}

@@ -1455,3 +1455,29 @@ func TestRestoreRefRestoresSameSizeRacyGitEdit(t *testing.T) {
 		t.Fatalf("same_size.txt = %q, want %q", got, "value 01\n")
 	}
 }
+
+func TestFetchingAWorktreeBaseUsesTheRemoteTipWithoutChangingTheProject(t *testing.T) {
+	t.Parallel()
+	remote := initTestRepo(t)
+	runTestGit(t, remote, "branch", "-m", "stable")
+	project := filepath.Join(t.TempDir(), "local")
+	runTestGit(t, remote, "clone", "--", remote, project)
+	oldHead := runTestGit(t, project, "rev-parse", "HEAD")
+	writeTestFile(t, filepath.Join(project, "README.md"), "local edits")
+	runTestGit(t, project, "add", "README.md")
+	index := runTestGit(t, project, "write-tree")
+	runTestGit(t, remote, "commit", "--allow-empty", "-m", "published")
+	newHead := strings.TrimSpace(runTestGit(t, remote, "rev-parse", "HEAD"))
+	for _, base := range []string{"", "origin/stable", "stable"} {
+		commit, err := FetchWorktreeBase(t.Context(), project, base)
+		if err != nil || commit != newHead {
+			t.Fatalf("base %q resolved to %s, want remote HEAD %s, %v", base, commit, newHead, err)
+		}
+	}
+	if runTestGit(t, project, "rev-parse", "HEAD") != oldHead || runTestGit(t, project, "write-tree") != index || readTestFile(t, filepath.Join(project, "README.md")) != "local edits" {
+		t.Fatal("fetching an independent base altered the shared checkout")
+	}
+	if _, err := FetchWorktreeBase(t.Context(), project, "origin/missing"); err == nil {
+		t.Fatal("a missing remote branch should not fall back to local work")
+	}
+}

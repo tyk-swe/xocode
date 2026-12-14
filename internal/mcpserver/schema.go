@@ -115,6 +115,8 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	case *threadLaunchInput:
 		describeModes(p, false)
 		choices(p["workspaceStrategy"].Properties["type"], "root", "existing_worktree", "worktree")
+	case *worktreeListInput:
+		choices(p["refKind"], "all", "local", "remote")
 	case *threadReadInput:
 		choices(p["view"], "messages", "activity")
 		p["afterPosition"].Minimum = new(-1.0)

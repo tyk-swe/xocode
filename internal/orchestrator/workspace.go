@@ -31,21 +31,26 @@ func provisionThreadWorkspace(ctx context.Context, project domain.Project, threa
 }
 
 func launchWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
-	switch {
-	case !input.CreateWorktree:
+	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
-	case startsRun(input.InitialMessage):
-		planned := plannedWorktree(project, threadID, input)
-		return planned, &domain.RunPreparation{
-			Phase:        domain.PreparationPhaseWorktree,
-			WorktreePath: planned.worktreePath,
-			BaseRef:      input.BaseBranch,
-			RunSetup:     input.RunSetupScripts,
-		}, nil
-	default:
-		ws, err := provisionThreadWorkspace(ctx, project, threadID, input)
-		return ws, &domain.RunPreparation{Phase: domain.PreparationPhaseSetup, RunSetup: input.RunSetupScripts}, err
 	}
+	base := input.BaseBranch
+	if input.StartFromOrigin {
+		commit, err := checkpoint.FetchWorktreeBase(ctx, project.WorkspaceRoot, base)
+		if err != nil {
+			return threadWorkspace{}, nil, err
+		}
+		base = commit
+	}
+	planned := plannedWorktree(project, threadID, input)
+	if startsRun(input.InitialMessage) {
+		return planned, &domain.RunPreparation{
+			Phase: domain.PreparationPhaseWorktree, WorktreePath: planned.worktreePath,
+			BaseRef: base, RunSetup: input.RunSetupScripts,
+		}, nil
+	}
+	ws, err := planned.create(ctx, base)
+	return ws, &domain.RunPreparation{Phase: domain.PreparationPhaseSetup, RunSetup: input.RunSetupScripts}, err
 }
 
 func startsRun(initial *domain.InitialMessageInput) bool {

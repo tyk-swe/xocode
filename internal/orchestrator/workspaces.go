@@ -85,17 +85,18 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 		return WorktreeHandoffResult{}, ErrProjectNotFound
 	}
 	baseRef := strings.TrimSpace(in.BaseRef)
-	startedFromOrigin := false
-	if baseRef == "" && in.StartFromOrigin {
-		if originBase, err := checkpoint.ResolveOriginBaseBranch(ctx, project.WorkspaceRoot); err == nil && originBase != "" {
-			baseRef = originBase
-			startedFromOrigin = true
+	if in.StartFromOrigin {
+		commit, err := checkpoint.FetchWorktreeBase(ctx, project.WorkspaceRoot, baseRef)
+		if err != nil {
+			return WorktreeHandoffResult{}, err
 		}
-	}
-	if baseRef == "" {
-		if head, err := checkpoint.HeadCommit(ctx, project.WorkspaceRoot); err == nil {
-			baseRef = head
+		baseRef = commit
+	} else if baseRef == "" {
+		head, err := checkpoint.HeadCommit(ctx, project.WorkspaceRoot)
+		if err != nil {
+			return WorktreeHandoffResult{}, err
 		}
+		baseRef = head
 	}
 	ws, err := provisionThreadWorkspace(ctx, project, in.ThreadID, CreateThreadInput{
 		CreateWorktree: true,
@@ -123,7 +124,7 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 		WorktreePath:      ws.worktreePath,
 		Branch:            ws.branch,
 		BaseRef:           baseRef,
-		StartedFromOrigin: startedFromOrigin,
+		StartedFromOrigin: in.StartFromOrigin,
 		SetupScriptStatus: setupStatus,
 		SetupScriptDetail: setupDetail,
 		Continuation:      "skipped",

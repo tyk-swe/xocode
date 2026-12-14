@@ -85,10 +85,11 @@ type ThreadForkSourcePoint struct {
 const WorkspaceStrategyWorktree = "worktree"
 
 type WorkspaceStrategy struct {
-	Type         string `json:"type"` // "root" | "existing_worktree" | "worktree"
-	Branch       string `json:"branch,omitempty"`
-	BaseRef      string `json:"baseRef,omitempty"`
-	WorktreePath string `json:"worktreePath,omitempty"`
+	Type            string `json:"type"` // "root" | "existing_worktree" | "worktree"
+	Branch          string `json:"branch,omitempty"`
+	BaseRef         string `json:"baseRef,omitempty"`
+	StartFromOrigin *bool  `json:"startFromOrigin,omitempty"`
+	WorktreePath    string `json:"worktreePath,omitempty"`
 }
 
 type PreparationPhase string

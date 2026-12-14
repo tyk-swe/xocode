@@ -195,11 +195,12 @@ func (b *toolkitBuilder) handleProjectClone(ctx context.Context, input projectCl
 type threadLaunchInput struct {
 	ProjectID         string                    `json:"projectId,omitempty"`
 	Scratch           bool                      `json:"scratch,omitempty"`
-	Title             string                    `json:"title"`
+	Title             string                    `json:"title,omitempty"`
+	GenerateTitle     bool                      `json:"generateTitle,omitempty"`
 	ModelSelection    *domain.ModelSelection    `json:"modelSelection,omitempty"`
 	RuntimeMode       string                    `json:"runtimeMode,omitempty"`
 	InteractionMode   string                    `json:"interactionMode,omitempty"`
-	WorkspaceStrategy *domain.WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
+	WorkspaceStrategy *domain.WorkspaceStrategy `json:"workspaceStrategy,omitempty" jsonschema:"Root by default. Choose worktree with baseRef and startFromOrigin to fetch a remote branch. For existing_worktree provide worktreePath."`
 	Message           string                    `json:"message,omitempty"`
 	OutputSchema      map[string]any            `json:"outputSchema,omitempty"`
 	ClientRequestID   string                    `json:"clientRequestId,omitempty"`
@@ -240,7 +241,13 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
 		return nil, err
 	}
+	if input.Scratch && (input.ProjectID != "" || input.WorkspaceStrategy != nil) {
+		return nil, fail(ErrCodeInvalidRequest, "scratch picks its own project and folder")
+	}
 	if input.WorkspaceStrategy != nil && input.WorkspaceStrategy.Type == "existing_worktree" {
+		if strings.TrimSpace(input.WorkspaceStrategy.WorktreePath) == "" {
+			return nil, fail(ErrCodeInvalidRequest, "existing_worktree requires worktreePath")
+		}
 		if err := assertHostAccess(caller.Thread, "xo_thread_launch into an existing_worktree"); err != nil {
 			return nil, err
 		}
@@ -276,7 +283,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		CommandID:       cmdID,
 		ProjectID:       pid,
 		Title:           cmp.Or(strings.TrimSpace(input.Title), "New thread"),
-		GenerateTitle:   strings.TrimSpace(input.Title) == "",
+		GenerateTitle:   input.GenerateTitle || strings.TrimSpace(input.Title) == "",
 		ModelSelection:  model,
 		RuntimeMode:     rm,
 		InteractionMode: im,
@@ -284,14 +291,27 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		CreationSource:  domain.CreationSourceProvider,
 	}
 	if input.WorkspaceStrategy != nil {
-		switch input.WorkspaceStrategy.Type {
+		ws := input.WorkspaceStrategy
+		if ws.Type != "existing_worktree" && ws.WorktreePath != "" || ws.Type != "worktree" && (ws.BaseRef != "" || ws.StartFromOrigin != nil) {
+			return nil, fail(ErrCodeInvalidRequest, "worktreePath requires existing_worktree, baseRef and startFromOrigin require worktree")
+		}
+		switch ws.Type {
 		case "worktree":
+			project, err := b.project(ctx, string(pid))
+			if err != nil {
+				return nil, err
+			}
+			createIn.StartFromOrigin = b.startFromOrigin(project, ws.StartFromOrigin)
 			createIn.CreateWorktree = true
 			createIn.Branch = input.WorkspaceStrategy.Branch
 			createIn.BaseBranch = input.WorkspaceStrategy.BaseRef
 			createIn.RunSetupScripts = hasHostAccess(caller.Thread)
 		case "existing_worktree":
-			createIn.WorktreePath = input.WorkspaceStrategy.WorktreePath
+			info, err := os.Stat(ws.WorktreePath)
+			if err != nil || !info.IsDir() {
+				return nil, fail(ErrCodeInvalidRequest, "worktreePath must be an existing directory")
+			}
+			createIn.WorktreePath = ws.WorktreePath
 			createIn.Branch = input.WorkspaceStrategy.Branch
 		}
 	}
