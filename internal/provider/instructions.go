@@ -59,8 +59,11 @@ Ordinary coding tasks need no xocode tools.
 	}
 }
 
-func OrchestrationInstructions(nativeSubagents bool) string {
-	return "\n\n" + strings.Join(OrchestrationSections(nativeSubagents), "\n\n") + "\n"
+func AgentInstructions(nativeSubagents, child bool) []string {
+	if child {
+		return []string{"You are a delegated child. Work only on your brief. Use your own thread for questions. Report the result, unresolved work and any PR URL, head and check status to the parent. The parent manages further delegation, scheduling and PR watches."}
+	}
+	return OrchestrationSections(nativeSubagents)
 }
 
 type RuntimeInstructionInfo struct {
@@ -104,10 +107,13 @@ func BuildRuntimeInstructions(info RuntimeInstructionInfo) string {
 }
 
 type ACPInstructionState struct {
-	InteractionMode domain.InteractionMode
-	HasMCP          bool
-	ExposureMode    string
-	ForgeAvailable  bool
+	InteractionMode    domain.InteractionMode
+	HasMCP             bool
+	ExposureMode       string
+	ForgeAvailable     bool
+	IsSubagent         bool
+	CustomInstructions string
+	Model              string
 }
 
 func ACPPromptWithInstructions(prompt string, state ACPInstructionState, prev *ACPInstructionState) string {
@@ -123,10 +129,11 @@ func ACPPromptWithInstructions(prompt string, state ACPInstructionState, prev *A
 	}
 	parts := []string{modeBlock}
 	if state.HasMCP {
-		parts = append(parts, strings.TrimSpace(OrchestrationInstructions(false)))
-		if state.ForgeAvailable {
-			parts = append(parts, PullRequestLinkingInstructions)
-		}
+		parts = append(parts, AgentInstructions(false, state.IsSubagent)...)
+		parts = append(parts, BuildRuntimeInstructions(RuntimeInstructionInfo{
+			Harness: "ACP", Model: state.Model, CustomInstructions: state.CustomInstructions,
+			PullRequestLinking: state.ForgeAvailable,
+		}))
 		if state.ExposureMode == "deferred-proxy" {
 			parts = append(parts, acpDeferredProxyInstructions)
 		}

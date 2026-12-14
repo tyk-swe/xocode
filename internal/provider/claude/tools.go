@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -78,7 +79,7 @@ func buildClaudeSystemPromptAppend(tools *provider.ToolServer) string {
 		return base
 	}
 	return base +
-		provider.OrchestrationInstructions(true) +
+		"\n\n" + strings.Join(provider.AgentInstructions(true, tools.IsSubagent), "\n\n") + "\n" +
 		provider.ClaudeBackgroundWaitInstructions +
 		provider.ClaudeSendToUserInstructions
 }

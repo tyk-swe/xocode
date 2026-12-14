@@ -1362,3 +1362,61 @@ checkSplit:
 		t.Fatalf("completed assistant TurnItems = %q, want %q", completedItems, want)
 	}
 }
+
+func TestToolGuidanceReachesResumedForkedAndCompactedAgents(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"resume", "fork"} {
+		t.Run(kind, func(t *testing.T) {
+			id := domain.NewThreadID()
+			policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+			session := providertest.OpenSession(t, t.Context(), newTestACPAdapter(t, "echo_context"), provider.OpenSessionInput{ThreadID: id, RuntimePolicy: policy})
+			tools := &provider.ToolServer{Bridge: []string{"xocode", "mcp-bridge"}, CustomInstructions: "Use project conventions"}
+			source := domain.ProviderThread{ID: domain.NewProviderThreadID(), NativeThreadRef: &domain.ProviderRef{NativeID: "saved", Strength: domain.NativeRefStrong}}
+			var thread domain.ProviderThread
+			var err error
+			if kind == "resume" {
+				thread, err = session.ResumeThread(t.Context(), provider.ResumeThreadInput{ProviderThread: source, Tools: tools})
+			} else {
+				thread, err = session.ForkThread(t.Context(), provider.ForkThreadInput{SourceProviderThread: source, TargetThreadID: id, Tools: tools})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range []struct {
+				text     string
+				guidance bool
+			}{
+				{"/help", false}, {"check this change", true}, {"continue", false}, {"/compact", false}, {"review", true},
+			} {
+				providertest.StartTurn(t, t.Context(), session, startInput(id, thread, step.text))
+				got := streamedReply(turnEvents(t, session))
+				for _, part := range []string{"tool_search", "tool_call", tools.CustomInstructions} {
+					if !strings.Contains(got, step.text) || strings.Contains(got, part) != step.guidance {
+						t.Fatalf("after %q expected %q presence %v in %s", step.text, part, step.guidance, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestACPForwardsHTTPServersOnlyWhenSupported(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"echo_mcp", "echo_http"} {
+		policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+		id := domain.NewThreadID()
+		sess := providertest.OpenSession(t, t.Context(), newTestACPAdapter(t, scenario), provider.OpenSessionInput{ThreadID: id, RuntimePolicy: policy})
+		tools := &provider.ToolServer{Bridge: []string{"xocode", "mcp-bridge"}, UserServers: []domain.ResolvedMCPServer{
+			{Type: "http", Name: "notes", URL: "https://example.test/notes", Headers: map[string]string{"X-Project": "demo"}},
+		}}
+		thread, err := sess.EnsureThread(t.Context(), provider.EnsureThreadInput{ThreadID: id, RuntimePolicy: policy, Tools: tools})
+		if err != nil {
+			t.Fatal(err)
+		}
+		providertest.StartTurn(t, t.Context(), sess, startInput(id, thread, "list tools"))
+		got := streamedReply(turnEvents(t, sess))
+		if (scenario == "echo_http") != strings.Contains(got, "X-Project") || !strings.Contains(got, "mcp-bridge") {
+			t.Fatalf("%s got %s", scenario, got)
+		}
+	}
+}

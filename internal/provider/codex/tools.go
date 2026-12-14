@@ -62,7 +62,7 @@ func buildCodexAdditionalContext(model, effort string, tools *provider.ToolServe
 		return nil
 	}
 	ctx := make(map[string]AdditionalContextEntry)
-	for i, section := range provider.OrchestrationSections(true) {
+	for i, section := range provider.AgentInstructions(true, tools.IsSubagent) {
 		ctx[fmt.Sprintf("xo_code_orchestration_%02d", i+1)] = AdditionalContextEntry{
 			Kind:  "application",
 			Value: section,
