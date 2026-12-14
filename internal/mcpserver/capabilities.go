@@ -30,6 +30,7 @@ type capabilityModel struct {
 	ID            string                  `json:"id"`
 	Label         string                  `json:"label,omitempty"`
 	Options       []capabilityModelOption `json:"options,omitempty"`
+	Favorite      bool                    `json:"favorite,omitempty"`
 	Default       bool                    `json:"default,omitempty"`
 	Legacy        bool                    `json:"legacy,omitempty"`
 	ContextWindow int                     `json:"contextWindow,omitempty"`
@@ -83,6 +84,10 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 	if err != nil {
 		return capabilitiesOutput{}, err
 	}
+	favorites, err := b.backend.Store.Favorites().List(ctx)
+	if err != nil {
+		return capabilitiesOutput{}, mapOrchestratorError(err)
+	}
 	load := b.backend.Providers
 	if input.Refresh && b.backend.RefreshProviders != nil {
 		load = b.backend.RefreshProviders
@@ -91,7 +96,7 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 	providers := []providerCapability{}
 	if load != nil {
 		for _, probe := range load(ctx) {
-			capItem := describeProviderCap(probe, terms, proj, b.scope.IsSubagent)
+			capItem := describeProviderCap(probe, terms, proj, b.scope.IsSubagent, favorites)
 			if len(terms) == 0 || len(capItem.Models) > 0 || matchesCatalog(terms, probe, provider.ModelInfo{}) {
 				providers = append(providers, capItem)
 			}
@@ -141,23 +146,24 @@ func matchesCatalog(terms []string, probe provider.ProbeResult, model provider.M
 	return true
 }
 
-func describeProviderCap(probe provider.ProbeResult, terms []string, proj domain.ThreadProjection, child bool) providerCapability {
+func describeProviderCap(probe provider.ProbeResult, terms []string, proj domain.ThreadProjection, child bool, favorites []domain.ModelRef) providerCapability {
 	const shortList = 8
 	thread := proj.Thread
 	models := make([]capabilityModel, 0, min(len(probe.Models), shortList))
 	omitted := 0
 	for _, m := range probe.Models {
+		favorite := slices.Contains(favorites, domain.ModelRef{InstanceID: probe.InstanceID, Model: m.ID})
 		isDefault := m.IsDefault || m.ID == probe.DefaultModel
 		current := probe.InstanceID == thread.ProviderInstanceID && m.ID == thread.ModelSelection.Model
 		if len(terms) > 0 {
 			if !matchesCatalog(terms, probe, m) {
 				continue
 			}
-		} else if !isDefault && !current && !m.IsCustom && (len(models) >= shortList || m.IsLegacy) {
+		} else if !isDefault && !current && !favorite && !m.IsCustom && (len(models) >= shortList || m.IsLegacy) {
 			omitted++
 			continue
 		}
-		cm := capabilityModel{ID: m.ID, Default: isDefault, Legacy: m.IsLegacy, ContextWindow: m.ContextWindow}
+		cm := capabilityModel{ID: m.ID, Favorite: favorite, Default: isDefault, Legacy: m.IsLegacy, ContextWindow: m.ContextWindow}
 		if m.DisplayName != "" && m.DisplayName != m.ID {
 			cm.Label = m.DisplayName
 		}

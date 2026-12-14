@@ -3,29 +3,32 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/proc"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 func (b *toolkitBuilder) registerProjectTools() {
 	addTool(b, "xo_project_list", b.handleProjectList, true, readOnlyAnnotations(),
 		"List registered projects.")
 	addTool(b, "xo_project_read", b.handleProjectRead, true, readOnlyAnnotations(),
-		"Read one project: workspace and saved scripts.")
+		"Read the workspace, defaults and scripts. Use xo_mcp_servers_read for project server overrides.")
 	addTool(b, "xo_project_create", b.handleProjectCreate, true, writeAnnotations(true),
-		"Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. workspaceRoot needs a full-access caller outside plan mode.")
+		"Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. Setting workspaceRoot or scripts needs a full-access caller outside plan mode.")
 	addTool(b, "xo_project_update", b.handleProjectUpdate, true, writeAnnotations(true),
-		"Update one project's settings. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.")
+		"Update one project's settings. Pass defaultModelSelection=null to clear. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.")
 	addTool(b, "xo_project_delete", b.handleProjectDelete, true, writeAnnotations(true),
-		"Delete one project registration. Folder on disk stays.")
+		"Remove a project registration and leave the folder on disk. Nonempty projects require force. Finish pending work and remove schedules first.")
 	addHostTool(b, "xo_project_clone", b.handleProjectClone, true, openWorldAnnotations(false, true),
 		"Clone a git repository into a new or empty destinationPath.")
 	addTool(b, "xo_thread_launch", b.handleThreadLaunch, !b.scope.IsSubagent, openWorldAnnotations(false, true),
@@ -62,6 +65,10 @@ func agentProject(p domain.Project) domain.Project {
 
 type projectIDInput struct {
 	ProjectID string `json:"projectId"`
+}
+
+type projectDeleteInput struct {
+	ProjectID string `json:"projectId"`
 	Force     bool   `json:"force,omitempty"`
 }
 
@@ -74,9 +81,13 @@ func (b *toolkitBuilder) handleProjectRead(ctx context.Context, input projectIDI
 }
 
 type projectCreateInput struct {
-	Title                        string `json:"title"`
-	WorkspaceRoot                string `json:"workspaceRoot,omitempty"`
-	CreateWorkspaceRootIfMissing bool   `json:"createWorkspaceRootIfMissing,omitempty"`
+	DefaultModelSelection        *domain.ModelSelection `json:"defaultModelSelection,omitempty"`
+	DefaultUseWorktree           bool                   `json:"defaultUseWorktree,omitempty"`
+	DefaultStartFromOrigin       *bool                  `json:"defaultStartFromOrigin,omitempty"`
+	Scripts                      []domain.ProjectScript `json:"scripts,omitempty"`
+	Title                        string                 `json:"title"`
+	WorkspaceRoot                string                 `json:"workspaceRoot,omitempty"`
+	CreateWorkspaceRootIfMissing bool                   `json:"createWorkspaceRootIfMissing,omitempty"`
 }
 
 func (b *toolkitBuilder) projectWorkspaceRoot(ctx context.Context, input projectCreateInput) (string, error) {
@@ -89,7 +100,10 @@ func (b *toolkitBuilder) projectWorkspaceRoot(ctx context.Context, input project
 		cmd := exec.CommandContext(ctx, "git", "init")
 		cmd.Dir = base
 		proc.KillGroupOnCancel(cmd)
-		_ = cmd.Run()
+		if err := cmd.Run(); err != nil {
+			_ = os.RemoveAll(base)
+			return "", failf(ErrCodeOrchestrationError, "git init failed: %v", err)
+		}
 		return base, nil
 	}
 	if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_create with a workspaceRoot"); err != nil {
@@ -100,17 +114,51 @@ func (b *toolkitBuilder) projectWorkspaceRoot(ctx context.Context, input project
 			return "", fail(ErrCodeOrchestrationError, err.Error())
 		}
 	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return "", fail(ErrCodeInvalidRequest, "workspaceRoot must be an existing folder. Set createWorkspaceRootIfMissing to create it")
+	}
 	return root, nil
 }
 
+func (b *toolkitBuilder) validateProjectSettings(ctx context.Context, model *domain.ModelSelection, scripts []domain.ProjectScript) error {
+	if scripts != nil {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "changing project scripts"); err != nil {
+			return err
+		}
+		for _, script := range scripts {
+			if strings.TrimSpace(script.Name) == "" || strings.TrimSpace(script.Command) == "" {
+				return fail(ErrCodeInvalidRequest, "each project script needs a name and command")
+			}
+		}
+	}
+	if model == nil {
+		return nil
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return err
+	}
+	if _, ok := b.backend.Registry.Get(model.InstanceID); !ok {
+		return failf(ErrCodeProviderUnavailable, "provider %q is not registered", model.InstanceID)
+	}
+	return b.checkModelOptions(ctx, caller.Thread, *model, model.Options)
+}
+
 func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
+	if err := b.validateProjectSettings(ctx, input.DefaultModelSelection, input.Scripts); err != nil {
+		return domain.Project{}, err
+	}
 	root, err := b.projectWorkspaceRoot(ctx, input)
 	if err != nil {
 		return domain.Project{}, err
 	}
 	p, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
-		Title:         cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
-		WorkspaceRoot: root,
+		Title:                  cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
+		WorkspaceRoot:          root,
+		DefaultModelSelection:  input.DefaultModelSelection,
+		DefaultUseWorktree:     input.DefaultUseWorktree,
+		DefaultStartFromOrigin: input.DefaultStartFromOrigin,
+		Scripts:                input.Scripts,
 	})
 	if err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
@@ -119,6 +167,9 @@ func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectC
 }
 
 type projectUpdateInput struct {
+	Archived               *bool                  `json:"archived,omitempty"`
+	DefaultModelSelection  *domain.ModelSelection `json:"defaultModelSelection,omitempty"`
+	clearModel             bool
 	ProjectID              string                  `json:"projectId"`
 	Title                  *string                 `json:"title,omitempty"`
 	DefaultUseWorktree     *bool                   `json:"defaultUseWorktree,omitempty"`
@@ -126,18 +177,50 @@ type projectUpdateInput struct {
 	Scripts                *[]domain.ProjectScript `json:"scripts,omitempty"`
 }
 
+func (in *projectUpdateInput) UnmarshalJSON(raw []byte) error {
+	type fields projectUpdateInput
+	if err := domain.UnmarshalWithNumbers(raw, (*fields)(in)); err != nil {
+		return err
+	}
+	if in.DefaultModelSelection != nil {
+		return nil
+	}
+	var presence struct {
+		Model json.RawMessage `json:"defaultModelSelection"`
+	}
+	if err := json.Unmarshal(raw, &presence); err != nil {
+		return err
+	}
+	in.clearModel = presence.Model != nil
+	return nil
+}
+
 func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectUpdateInput) (domain.Project, error) {
 	p, err := b.project(ctx, input.ProjectID)
 	if err != nil {
 		return domain.Project{}, err
 	}
+	var changed []domain.ProjectScript
 	if input.Scripts != nil && !slices.Equal(*input.Scripts, p.Scripts) {
-		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_update with new scripts"); err != nil {
-			return domain.Project{}, err
+		changed = *input.Scripts
+	}
+	if err := b.validateProjectSettings(ctx, input.DefaultModelSelection, changed); err != nil {
+		return domain.Project{}, err
+	}
+	if input.Archived != nil && *input.Archived != (p.ArchivedAt != nil) {
+		p.ArchivedAt = nil
+		if *input.Archived {
+			p.ArchivedAt = new(time.Now().UTC())
 		}
+	}
+	if input.DefaultModelSelection != nil || input.clearModel {
+		p.DefaultModelSelection = input.DefaultModelSelection
 	}
 	if input.Title != nil {
 		p.Title = strings.TrimSpace(*input.Title)
+		if p.Title == "" {
+			return domain.Project{}, fail(ErrCodeInvalidRequest, "title cannot be blank")
+		}
 	}
 	if input.DefaultUseWorktree != nil {
 		p.DefaultUseWorktree = *input.DefaultUseWorktree
@@ -154,10 +237,38 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	return agentProject(p), nil
 }
 
-func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectIDInput) (map[string]any, error) {
-	p, _, err := b.backend.Store.Projects().Get(ctx, domain.ProjectID(input.ProjectID), false)
+func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectDeleteInput) (map[string]any, error) {
+	p, err := b.project(ctx, input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	shells, err := b.backend.Store.Projections().ListShells(ctx, store.ThreadListFilter{ProjectID: p.ID, IncludeArchived: true, IncludeSubagents: true})
 	if err != nil {
 		return nil, mapOrchestratorError(err)
+	}
+	for _, sh := range shells {
+		if sh.ActiveRunID != nil || sh.QueuedRunCount > 0 || sh.RunningTaskCount > 0 || sh.RunningNativeCount > 0 || sh.ActiveBackgroundWaitCount > 0 || sh.PendingRuntimeRequest != nil {
+			return nil, failf(ErrCodeInvalidRequest, "thread %s still has pending work", sh.ID)
+		}
+	}
+	tasks, err := b.backend.Store.ScheduledTasks().List(ctx, p.ID)
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	if len(tasks) > 0 {
+		return nil, fail(ErrCodeInvalidRequest, "remove the project's scheduled tasks first")
+	}
+	runs, err := b.backend.Store.Workflows().ListRuns(ctx, store.WorkflowRunFilter{ProjectID: p.ID})
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	for _, run := range runs {
+		if !domain.IsWorkflowRunTerminal(run.Status) {
+			return nil, failf(ErrCodeInvalidRequest, "workflow %s is still active", run.ID)
+		}
+	}
+	if !input.Force && (len(shells) > 0 || len(runs) > 0) {
+		return nil, fail(ErrCodeInvalidRequest, "project contains threads or workflows. Set force to remove the registration")
 	}
 	if err := b.backend.Engine.Projects.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
 		return nil, mapOrchestratorError(err)

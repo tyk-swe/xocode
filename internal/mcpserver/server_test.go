@@ -1626,7 +1626,7 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
 		t.Fatal(err)
 	}
-	_, granted := runningThread(t, h, "Linear work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	source, granted := runningThread(t, h, "Linear work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(granted))
 
 	for tool, arguments := range map[string]map[string]any{
@@ -1712,8 +1712,21 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 		t.Errorf("list_issues for a project with no tracker or Git host returned %s", text)
 	}
 
-	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {
-		t.Fatalf("xo_project_delete: %s", text)
+	if !refused(session, "xo_project_delete", map[string]any{"projectId": h.Project.ID, "force": true}) {
+		t.Fatal("forced project removal stranded work in the calling thread")
+	}
+	_, control := runningThread(t, h, "Manage projects", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault), func(in *orchestrator.CreateThreadInput) { in.ProjectID = docs.ID })
+	manager := agent(t, overHTTP(control))
+	stop := reply[struct{ RunID domain.RunID }](t, manager, "xo_thread_interrupt", map[string]any{"threadId": source})
+	h.WaitForRun(source, stop.RunID)
+	if !refused(manager, "xo_project_delete", map[string]any{"projectId": h.Project.ID}) {
+		t.Fatal("a project containing threads was deleted without force")
+	}
+	if text, failed := call(t, manager, "xo_project_delete", map[string]any{"projectId": h.Project.ID, "force": true}); failed {
+		t.Fatal(text)
+	}
+	if _, err := os.Stat(h.RepoDir); err != nil {
+		t.Fatal(err)
 	}
 	if _, found, err := vault.Get(context.Background(), tokenRef); err != nil || found {
 		t.Errorf("the Linear key outlived its project: found=%v err=%v", found, err)
@@ -2681,13 +2694,21 @@ func TestCapabilitiesTellTheAgentWhichSettingsItCanUse(t *testing.T) {
 			return []provider.ProbeResult{probe}
 		}
 	})
+	favorite := domain.ModelRef{InstanceID: h.Mock.InstanceID(), Model: "other-49"}
+	if err := h.Store.Favorites().Set(t.Context(), favorite, true); err != nil {
+		t.Fatal(err)
+	}
 	_, tools := runningThread(t, h, "Restricted", func(in *orchestrator.CreateThreadInput) {
 		in.ModelSelection.Options = map[string]any{"effort": "high"}
 	})
 	session := agent(t, overHTTP(tools))
+	type model struct {
+		ID       string
+		Favorite bool
+	}
 	type capability struct {
 		ProviderInstanceID domain.ProviderInstanceID
-		Models             []struct{ ID string }
+		Models             []model
 		OmittedModels      int
 		RuntimeModes       []domain.RuntimeMode
 		CanRunChildTask    bool
@@ -2709,7 +2730,9 @@ func TestCapabilitiesTellTheAgentWhichSettingsItCanUse(t *testing.T) {
 	}
 	for _, p := range providers {
 		if p.ProviderInstanceID == h.Mock.InstanceID() {
-			if !p.CanRunChildTask || slices.Contains(p.RuntimeModes, domain.RuntimeModeFullAccess) || p.OmittedModels == 0 || !slices.ContainsFunc(p.Models, func(m struct{ ID string }) bool { return m.ID == "mock-model-1" }) {
+			hasCurrent := slices.ContainsFunc(p.Models, func(m model) bool { return m.ID == "mock-model-1" })
+			hasFavorite := slices.Contains(p.Models, model{ID: favorite.Model, Favorite: true})
+			if !p.CanRunChildTask || slices.Contains(p.RuntimeModes, domain.RuntimeModeFullAccess) || p.OmittedModels == 0 || !hasCurrent || !hasFavorite {
 				t.Errorf("short catalog should retain the current model and only usable modes: %+v", p)
 			}
 		} else if p.CanRunChildTask || len(p.Constraints) == 0 {
@@ -2879,5 +2902,35 @@ func TestEnvironmentFollowUpPreferenceReachesTheNextSend(t *testing.T) {
 	sent := reply[struct{ Delivery string }](t, session, "xo_thread_send", map[string]any{"threadId": target, "message": "after this"})
 	if env.Preferences.FollowUpBehavior != "queue" || sent.Delivery != "queued" {
 		t.Fatalf("preference %v, delivery %v", env, sent)
+	}
+}
+
+func TestProjectDefaultsPersistAndCreationValidatesBeforeWriting(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Manager", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	root := filepath.Join(t.TempDir(), "missing")
+	if !refused(session, "xo_project_create", map[string]any{"title": "Missing", "workspaceRoot": root}) {
+		t.Fatal("registered a project without a working directory")
+	}
+	_, supervised := runningThread(t, h, "Restricted")
+	scripts := []domain.ProjectScript{{Name: "Build", Command: "make", Setup: true}}
+	if !refused(agent(t, overHTTP(supervised)), "xo_project_create", map[string]any{"title": "Test", "scripts": scripts}) {
+		t.Fatal("supervised project creation allowed host setup scripts")
+	}
+	selection := domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-2"}
+	p := reply[domain.Project](t, session, "xo_project_create", map[string]any{
+		"title": "Server", "workspaceRoot": root, "createWorkspaceRootIfMissing": true,
+		"defaultModelSelection": selection, "scripts": scripts, "defaultStartFromOrigin": false, "defaultUseWorktree": true,
+	})
+	reply[domain.Project](t, session, "xo_project_update", map[string]any{"projectId": p.ID, "archived": true})
+	got := reply[domain.Project](t, session, "xo_project_read", map[string]any{"projectId": p.ID})
+	if got.DefaultModelSelection == nil || got.DefaultModelSelection.Model != selection.Model || !got.DefaultUseWorktree || got.DefaultStartFromOrigin == nil || *got.DefaultStartFromOrigin || !slices.Equal(got.Scripts, scripts) || got.ArchivedAt == nil {
+		t.Fatalf("project lost its defaults: %+v", got)
+	}
+	updated := reply[domain.Project](t, session, "xo_project_update", map[string]any{"projectId": p.ID, "archived": false, "defaultModelSelection": nil})
+	if updated.DefaultModelSelection != nil || updated.ArchivedAt != nil || !slices.Equal(updated.Scripts, scripts) {
+		t.Fatalf("unexpected settings after update: %+v", updated)
 	}
 }

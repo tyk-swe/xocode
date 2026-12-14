@@ -20,11 +20,13 @@ type Projects struct {
 }
 
 type AddProjectInput struct {
-	ID                    domain.ProjectID
-	Title                 string
-	WorkspaceRoot         string
-	DefaultModelSelection *domain.ModelSelection
-	DefaultUseWorktree    bool
+	ID                     domain.ProjectID
+	Title                  string
+	WorkspaceRoot          string
+	DefaultModelSelection  *domain.ModelSelection
+	DefaultUseWorktree     bool
+	DefaultStartFromOrigin *bool
+	Scripts                []domain.ProjectScript
 }
 
 func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domain.Project, error) {
@@ -41,13 +43,15 @@ func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domai
 
 	now := e.now()
 	proj := domain.Project{
-		ID:                    cmp.Or(input.ID, domain.NewProjectID()),
-		Title:                 cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
-		WorkspaceRoot:         root,
-		DefaultModelSelection: input.DefaultModelSelection,
-		DefaultUseWorktree:    input.DefaultUseWorktree,
-		CreatedAt:             now,
-		UpdatedAt:             now,
+		ID:                     cmp.Or(input.ID, domain.NewProjectID()),
+		Title:                  cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
+		WorkspaceRoot:          root,
+		DefaultModelSelection:  input.DefaultModelSelection,
+		DefaultUseWorktree:     input.DefaultUseWorktree,
+		DefaultStartFromOrigin: input.DefaultStartFromOrigin,
+		Scripts:                input.Scripts,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 	var existing domain.Project
 	err := e.store.WithTx(ctx, func(tx *store.Tx) error {
