@@ -13,7 +13,6 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
-	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -23,7 +22,7 @@ var taskRoles = []string{"implementation", "research", "review", "design", "test
 
 func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "orchestrator_capabilities", b.handleCapabilities, true, readOnlyAnnotations(),
-		"List providers, models, options, and runtime modes for delegate_task. Short list. search finds others. Any catalog model works.")
+		"Check available providers, allowed modes and inherited settings before delegating. Search the full catalog for omitted models. Refresh after changing provider settings.")
 	addTool(b, "delegate_task", b.handleDelegateTask, !b.scope.IsSubagent, openWorldAnnotations(false, true),
 		"Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.")
 	addTool(b, "task_status", b.handleTaskStatus, true, readOnlyAnnotations(),
@@ -50,152 +49,6 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 		"Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.")
 	addTool(b, "xo_workflow_stop", b.handleWorkflowStop, true, writeAnnotations(true),
 		"Stop a running subagent/workflow coordinator in this thread without stopping the thread.")
-}
-
-type capabilitiesInput struct {
-	Search string `json:"search,omitempty" jsonschema:"Match model ids and labels. Replaces the short list."`
-}
-
-type capabilityModelOption struct {
-	ID      string `json:"id"`
-	Values  []any  `json:"values"`
-	Default any    `json:"default,omitempty"`
-}
-
-type capabilityModel struct {
-	ID       string                  `json:"id"`
-	Label    string                  `json:"label,omitempty"`
-	Options  []capabilityModelOption `json:"options,omitempty"`
-	Favorite bool                    `json:"favorite,omitempty"`
-}
-
-type providerCapability struct {
-	ProviderInstanceID           domain.ProviderInstanceID `json:"providerInstanceId"`
-	DriverKind                   domain.ProviderDriverKind `json:"driverKind"`
-	DisplayName                  string                    `json:"displayName,omitempty"`
-	Models                       []capabilityModel         `json:"models"`
-	OmittedModels                int                       `json:"omittedModels,omitempty"`
-	RuntimeModes                 []domain.RuntimeMode      `json:"runtimeModes,omitempty"`
-	CanRunChildTask              bool                      `json:"canRunChildTask"`
-	CanRunCrossProviderChildTask bool                      `json:"canRunCrossProviderChildTask"`
-	Constraints                  []string                  `json:"constraints"`
-}
-
-type capabilitiesFeatures struct {
-	AppOwnedSubagents     bool `json:"appOwnedSubagents"`
-	AsyncPolling          bool `json:"asyncPolling"`
-	Cancellation          bool `json:"cancellation"`
-	BatchThreadCreation   bool `json:"batchThreadCreation"`
-	ThreadManagement      bool `json:"threadManagement"`
-	IncrementalThreadRead bool `json:"incrementalThreadRead"`
-	ScheduledTasks        bool `json:"scheduledTasks"`
-	MaxBatchThreads       int  `json:"maxBatchThreads"`
-}
-
-type capabilitiesOutput struct {
-	ParentThreadID              *domain.ThreadID           `json:"parentThreadId"`
-	InheritedProviderInstanceID *domain.ProviderInstanceID `json:"inheritedProviderInstanceId"`
-	InheritedModel              *string                    `json:"inheritedModel"`
-	RuntimeMode                 domain.RuntimeMode         `json:"runtimeMode"`
-	InteractionMode             domain.InteractionMode     `json:"interactionMode"`
-	Providers                   []providerCapability       `json:"providers"`
-	Features                    capabilitiesFeatures       `json:"features"`
-}
-
-func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilitiesInput) (capabilitiesOutput, error) {
-	proj, err := b.projection(ctx, b.scope.ThreadID)
-	if err != nil {
-		return capabilitiesOutput{}, err
-	}
-	search := strings.ToLower(strings.TrimSpace(input.Search))
-	providers := []providerCapability{}
-	if b.backend.Providers != nil {
-		for _, probe := range b.backend.Providers(ctx) {
-			capItem, matches := describeProviderCap(probe, search)
-			if matches {
-				providers = append(providers, capItem)
-			}
-		}
-	}
-	slices.SortFunc(providers, func(a, b providerCapability) int {
-		return cmp.Compare(a.ProviderInstanceID, b.ProviderInstanceID)
-	})
-	tid := proj.Thread.ID
-	pid := proj.Thread.ProviderInstanceID
-	model := proj.Thread.ModelSelection.Model
-	return capabilitiesOutput{
-		ParentThreadID:              &tid,
-		InheritedProviderInstanceID: &pid,
-		InheritedModel:              &model,
-		RuntimeMode:                 proj.Thread.RuntimeMode,
-		InteractionMode:             proj.Thread.InteractionMode,
-		Providers:                   providers,
-		Features: capabilitiesFeatures{
-			AppOwnedSubagents:     !b.scope.IsSubagent,
-			AsyncPolling:          true,
-			Cancellation:          true,
-			BatchThreadCreation:   !b.scope.IsSubagent,
-			ThreadManagement:      true,
-			IncrementalThreadRead: true,
-			ScheduledTasks:        b.backend.Scheduler != nil && !b.scope.IsSubagent,
-			MaxBatchThreads:       20,
-		},
-	}, nil
-}
-
-func describeProviderCap(probe provider.ProbeResult, search string) (providerCapability, bool) {
-	contains := func(values ...string) bool {
-		if search == "" {
-			return true
-		}
-		return slices.ContainsFunc(values, func(v string) bool {
-			return strings.Contains(strings.ToLower(v), search)
-		})
-	}
-	whole := contains(string(probe.InstanceID), string(probe.Driver), probe.DisplayName)
-	models := make([]capabilityModel, 0, len(probe.Models))
-	for _, m := range probe.Models {
-		if !whole && !contains(m.ID, m.DisplayName) {
-			continue
-		}
-		cm := capabilityModel{ID: m.ID}
-		if m.DisplayName != "" && m.DisplayName != m.ID {
-			cm.Label = m.DisplayName
-		}
-		for _, opt := range m.Options {
-			vals := make([]any, 0, len(opt.Choices))
-			var def any
-			for _, ch := range opt.Choices {
-				vals = append(vals, ch.ID)
-				if ch.IsDefault {
-					def = ch.ID
-				}
-			}
-			if opt.Kind == provider.ModelOptionBoolean {
-				vals = []any{false, true}
-				def = opt.DefaultBool
-			}
-			cm.Options = append(cm.Options, capabilityModelOption{ID: opt.ID, Values: vals, Default: def})
-		}
-		models = append(models, cm)
-	}
-	modes := slices.DeleteFunc([]domain.RuntimeMode{
-		domain.RuntimeModeApprovalRequired,
-		domain.RuntimeModeAutoAcceptEdits,
-		domain.RuntimeModeAuto,
-		domain.RuntimeModeFullAccess,
-	}, func(mode domain.RuntimeMode) bool { return !probe.Capabilities.SupportsRuntimeMode(mode) })
-
-	return providerCapability{
-		ProviderInstanceID:           probe.InstanceID,
-		DriverKind:                   probe.Driver,
-		DisplayName:                  probe.DisplayName,
-		Models:                       models,
-		RuntimeModes:                 modes,
-		CanRunChildTask:              probe.Available,
-		CanRunCrossProviderChildTask: probe.Available,
-		Constraints:                  []string{},
-	}, whole || len(models) > 0
 }
 
 type delegateTarget struct {
@@ -284,22 +137,31 @@ func (b *toolkitBuilder) resolveTargetModel(ctx context.Context, target *delegat
 	if err != nil {
 		return domain.ModelSelection{}, err
 	}
-	if err := b.assertNoModeOptions(ctx, parent, cmp.Or(instance, parent.ProviderInstanceID), opts); err != nil {
+	requested := domain.ModelSelection{InstanceID: instance, Model: target.Model, Options: opts}
+	if err := b.checkModelOptions(ctx, parent, orchestrator.InheritModelSelection(requested, parent.ModelSelection), opts); err != nil {
 		return domain.ModelSelection{}, err
 	}
-	return domain.ModelSelection{InstanceID: instance, Model: target.Model, Options: opts}, nil
+	return requested, nil
 }
 
 func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driver domain.ProviderDriverKind, parent domain.AppThread) (domain.ProviderInstanceID, error) {
-	if instance != "" || driver == "" {
+	if instance != "" {
+		adapter, ok := b.backend.Registry.Get(instance)
+		if !ok {
+			return "", failf(ErrCodeProviderUnavailable, "provider %q is not registered", instance)
+		}
+		if driver != "" && driver != adapter.Driver() {
+			return "", failf(ErrCodeInvalidRequest, "provider %q uses driver %q, not %q", instance, adapter.Driver(), driver)
+		}
 		return instance, nil
 	}
+	if driver == "" {
+		return "", nil
+	}
 	var candidates []domain.ProviderInstanceID
-	if b.backend.Engine != nil {
-		for _, adapter := range b.backend.Registry.List() {
-			if adapter.Driver() == driver {
-				candidates = append(candidates, adapter.InstanceID())
-			}
+	for _, adapter := range b.backend.Registry.List() {
+		if adapter.Driver() == driver {
+			candidates = append(candidates, adapter.InstanceID())
 		}
 	}
 	if len(candidates) == 0 {
@@ -308,7 +170,10 @@ func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driv
 	if slices.Contains(candidates, parent.ProviderInstanceID) {
 		return parent.ProviderInstanceID, nil
 	}
-	return slices.Min(candidates), nil
+	if len(candidates) > 1 {
+		return "", failf(ErrCodeTargetRequired, "multiple providers use %q. Specify a providerInstanceId from orchestrator_capabilities", driver)
+	}
+	return candidates[0], nil
 }
 
 func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
@@ -578,31 +443,23 @@ type createThreadsOutput struct {
 }
 
 func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createThreadsInput) (createThreadsOutput, error) {
-	if len(input.Threads) == 0 || len(input.Threads) > 20 {
+	if len(input.Threads) == 0 || len(input.Threads) > maxBatchThreads {
 		return createThreadsOutput{}, fail(ErrCodeInvalidRequest, "threads must contain between 1 and 20 items")
 	}
 	caller, err := b.projection(ctx, b.scope.ThreadID)
 	if err != nil {
 		return createThreadsOutput{}, err
 	}
-	out := make([]createdThreadSummary, 0, len(input.Threads))
+	requests := make([]orchestrator.CreateThreadInput, len(input.Threads))
 	for i, item := range input.Threads {
 		model, err := b.resolveTargetModel(ctx, item.Target, caller.Thread)
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
-		if model.InstanceID == "" {
-			model.InstanceID = caller.Thread.ProviderInstanceID
-			if model.Model == "" {
-				model.Model = caller.Thread.ModelSelection.Model
-			}
-			if model.Options == nil && model.Model == caller.Thread.ModelSelection.Model {
-				model.Options = caller.Thread.ModelSelection.Options
-			}
-		}
+		selection := orchestrator.InheritModelSelection(model, caller.Thread.ModelSelection)
 		rm := cmp.Or(domain.RuntimeMode(inheritedMode(item.RuntimeMode)), caller.Thread.RuntimeMode)
 		im := cmp.Or(domain.InteractionMode(inheritedMode(item.InteractionMode)), caller.Thread.InteractionMode)
-		if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+		if _, err := b.checkNewThread(caller.Thread, selection, rm, im); err != nil {
 			return createThreadsOutput{}, err
 		}
 		var initial *domain.InitialMessageInput
@@ -614,28 +471,30 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			sum := sha256.Sum256([]byte(fmt.Sprintf("create_threads\x00%s\x00%s\x00%d", b.scope.ThreadID, input.ClientRequestID, i)))
 			cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
 		}
-		proj, err := b.backend.Engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+		requests[i] = orchestrator.CreateThreadInput{
 			CommandID:       cmdID,
 			ProjectID:       caller.Thread.ProjectID,
 			Title:           cmp.Or(strings.TrimSpace(item.Title), "New thread"),
 			GenerateTitle:   strings.TrimSpace(item.Title) == "",
-			ModelSelection:  model,
+			ModelSelection:  selection,
 			RuntimeMode:     rm,
 			InteractionMode: im,
 			CreatedBy:       domain.ActorAgent,
 			CreationSource:  domain.CreationSourceProvider,
 			InitialMessage:  initial,
-		})
+		}
+	}
+	out := make([]createdThreadSummary, 0, len(requests))
+	for _, request := range requests {
+		proj, err := b.backend.Engine.Threads.CreateThread(ctx, request)
 		if err != nil {
 			return createThreadsOutput{}, mapOrchestratorError(err)
 		}
 		status := "idle"
 		var runID *domain.RunID
-		if len(proj.Runs) > 0 {
-			r := proj.Runs[len(proj.Runs)-1]
-			id := r.ID
-			runID = &id
-			status = string(r.Status)
+		if request.InitialMessage != nil && len(proj.Runs) > 0 {
+			runID = &proj.Runs[0].ID
+			status = string(proj.Runs[0].Status)
 		}
 		out = append(out, createdThreadSummary{
 			ThreadID:           proj.Thread.ID,

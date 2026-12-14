@@ -235,6 +235,19 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 			return turn.Status == domain.ProviderTurnRunning
 		})
 	})
+	childTools, offered := h.Mock.ToolServer(slow.ChildThreadID)
+	if !offered {
+		t.Fatal("child is missing scoped tools")
+	}
+	childCaps := reply[struct {
+		Providers []struct {
+			CanRunChildTask bool
+			Constraints     []string
+		}
+	}](t, agent(t, overHTTP(childTools)), "orchestrator_capabilities", nil)
+	if len(childCaps.Providers) == 0 || childCaps.Providers[0].CanRunChildTask || len(childCaps.Providers[0].Constraints) == 0 {
+		t.Fatalf("capabilities should explain why a child cannot delegate: %+v", childCaps)
+	}
 	reply[taskReply](t, session, "task_cancel", map[string]any{"taskId": string(slow.TaskID)})
 	h.WaitFor(parent, "task to stop", func(p domain.ThreadProjection) bool { return len(p.RunningTasks()) == 0 })
 
@@ -2643,5 +2656,139 @@ func TestDeferredBridgeLoadsSearchResultsForTheNextToolCall(t *testing.T) {
 	}
 	if text, failed := call(t, session, name, nil); failed || !strings.Contains(text, "projectWorkspaceRoot") {
 		t.Fatalf("the first search result stopped working after another search: %s", text)
+	}
+}
+
+func TestCapabilitiesTellTheAgentWhichSettingsItCanUse(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Providers = func(ctx context.Context) []provider.ProbeResult {
+			primary := h.Mock.Probe(ctx)
+			catalog := make([]provider.ModelInfo, 50)
+			for i := range catalog {
+				catalog[i].ID = fmt.Sprintf("other-%d", i)
+			}
+			primary.Models = append(catalog, primary.Models...)
+			primary.Models[0].Aliases = []string{"target-alias"}
+			unavailable := h.Mock.Probe(ctx)
+			unavailable.InstanceID = "unavailable"
+			unavailable.Available = false
+			return []provider.ProbeResult{unavailable, primary}
+		}
+		b.RefreshProviders = func(ctx context.Context) []provider.ProbeResult {
+			probe := h.Mock.Probe(ctx)
+			probe.Models = []provider.ModelInfo{{ID: "newly-installed"}}
+			return []provider.ProbeResult{probe}
+		}
+	})
+	_, tools := runningThread(t, h, "Restricted", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection.Options = map[string]any{"effort": "high"}
+	})
+	session := agent(t, overHTTP(tools))
+	type capability struct {
+		ProviderInstanceID domain.ProviderInstanceID
+		Models             []struct{ ID string }
+		OmittedModels      int
+		RuntimeModes       []domain.RuntimeMode
+		CanRunChildTask    bool
+		Constraints        []string
+	}
+	read := func(search string) []capability {
+		c := reply[struct {
+			InheritedOptions map[string]any
+			Providers        []capability
+		}](t, session, "orchestrator_capabilities", map[string]any{"search": search})
+		if c.InheritedOptions["effort"] != "high" {
+			t.Errorf("agent cannot tell which settings it would inherit: %v", c.InheritedOptions)
+		}
+		return c.Providers
+	}
+	providers := read("")
+	if len(providers) != 2 {
+		t.Fatalf("missing provider status: %v", providers)
+	}
+	for _, p := range providers {
+		if p.ProviderInstanceID == h.Mock.InstanceID() {
+			if !p.CanRunChildTask || slices.Contains(p.RuntimeModes, domain.RuntimeModeFullAccess) || p.OmittedModels == 0 || !slices.ContainsFunc(p.Models, func(m struct{ ID string }) bool { return m.ID == "mock-model-1" }) {
+				t.Errorf("short catalog should retain the current model and only usable modes: %+v", p)
+			}
+		} else if p.CanRunChildTask || len(p.Constraints) == 0 {
+			t.Errorf("unavailable provider did not explain its constraint: %+v", p)
+		}
+	}
+	got := read(string(h.Mock.InstanceID()) + " target-alias")
+	if len(got) != 1 || len(got[0].Models) != 1 || got[0].Models[0].ID != "other-0" {
+		t.Fatalf("could not retrieve an omitted model using a provider and its alias: %+v", got)
+	}
+	refreshed := reply[struct{ Providers []capability }](t, session, "orchestrator_capabilities", map[string]any{"refresh": true, "search": "newly-installed"})
+	if len(refreshed.Providers) != 1 || len(refreshed.Providers[0].Models) != 1 || refreshed.Providers[0].Models[0].ID != "newly-installed" {
+		t.Fatalf("refresh did not return new provider catalog: %+v", refreshed)
+	}
+}
+
+func TestBadTargetDoesNotStartEarlierBatchItemsOrPickAnArbitraryAccount(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	for _, id := range []domain.ProviderInstanceID{"east", "west"} {
+		if err := h.Registry.Register(mock.New(mock.WithInstanceID(id), mock.WithDriver("shared-driver"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, tools := runningThread(t, h, "Planner")
+	session := agent(t, overHTTP(tools))
+	for _, target := range []map[string]any{
+		{"providerInstanceId": "missing"},
+		{"driverKind": "shared-driver"},
+		{"driverKind": "shared-driver", "providerInstanceId": h.Mock.InstanceID()},
+		{"options": map[string]any{"fastMode": "misspelled"}},
+		{"options": map[string]any{"effort": "unsupported"}},
+	} {
+		if text, failed := call(t, session, "create_threads", map[string]any{"threads": []any{map[string]any{"title": "Earlier"}, map[string]any{"target": target}}}); !failed {
+			t.Errorf("unexpectedly accepted %v: %s", target, text)
+		}
+	}
+	shells, err := h.Store.Projections().ListShells(t.Context(), store.ThreadListFilter{})
+	if err != nil || len(shells) != 1 {
+		t.Fatalf("invalid batches left %d extra threads: %v", len(shells)-1, err)
+	}
+}
+
+func TestLaunchAndBatchRetriesReturnTheOriginalRunAndInheritTheSameOptions(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Planner", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": true}
+	})
+	session := agent(t, overHTTP(tools))
+	type launched struct {
+		ThreadID domain.ThreadID
+		RunID    domain.RunID
+	}
+	options := map[string]any{"fastMode": false}
+	requests := map[string]func() launched{
+		"batch": func() launched {
+			out := reply[struct{ Threads []launched }](t, session, "create_threads", map[string]any{
+				"clientRequestId": "same",
+				"threads":         []any{map[string]any{"title": "Batch", "prompt": "first", "target": map[string]any{"providerInstanceId": h.Mock.InstanceID(), "options": options}}},
+			})
+			return out.Threads[0]
+		},
+		"launch": func() launched {
+			return reply[launched](t, session, "xo_thread_launch", map[string]any{
+				"clientRequestId": "same", "title": "Launch", "message": "first", "modelSelection": map[string]any{"instanceId": h.Mock.InstanceID(), "model": "mock-model-1", "options": options},
+			})
+		},
+	}
+	for name, request := range requests {
+		first := request()
+		h.WaitForRun(first.ThreadID, first.RunID)
+		h.WaitForRun(first.ThreadID, *h.Send(first.ThreadID, "follow-up").RunID)
+		if got := request(); got != first {
+			t.Errorf("%s retry identified a different run: %v, want %v", name, got, first)
+		}
+		m := reply[struct{ ModelSelection domain.ModelSelection }](t, session, "xo_thread_configure", map[string]any{"threadId": first.ThreadID}).ModelSelection
+		if m.Model != "mock-model-1" || m.Options["fastMode"] != false || m.Options["effort"] != "high" {
+			t.Errorf("%s failed to apply override on top of inherited settings: %+v", name, m)
+		}
 	}
 }

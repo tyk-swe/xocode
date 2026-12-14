@@ -471,6 +471,10 @@ func (a *App) CachedProviderModels(ctx context.Context) []provider.ProbeResult {
 	if allCached {
 		return cached
 	}
+	return a.refreshProviderModels(ctx)
+}
+
+func (a *App) refreshProviderModels(ctx context.Context) []provider.ProbeResult {
 	discovered := a.DiscoverAllProviderModels(ctx)
 	out := make([]provider.ProbeResult, len(discovered))
 	for i, entry := range discovered {

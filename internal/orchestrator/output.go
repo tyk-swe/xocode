@@ -25,7 +25,7 @@ func compileOutputSchema(schema map[string]any) (*jsonschema.Schema, error) {
 	return compiler.Compile(resource)
 }
 
-func validateOutputRequest(text string, schema map[string]any, caps domain.ProviderCapabilities) error {
+func ValidateOutputRequest(text string, schema map[string]any, caps domain.ProviderCapabilities) error {
 	if schema == nil {
 		return nil
 	}

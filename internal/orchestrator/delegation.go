@@ -158,7 +158,7 @@ func (p CommandPolicy) delegatingRun(parent *domain.ThreadProjection, cmd domain
 	return *active, nil
 }
 
-func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
+func InheritModelSelection(requested, parent domain.ModelSelection) domain.ModelSelection {
 	instance := cmp.Or(requested.InstanceID, parent.InstanceID)
 	if instance != parent.InstanceID || cmp.Or(requested.Model, parent.Model) != parent.Model {
 		return domain.ModelSelection{InstanceID: instance, Model: requested.Model, Options: requested.Options}
@@ -179,7 +179,7 @@ func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
 }
 
 func (e *Delegation) taskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand) (taskSettings, error) {
-	model := taskModel(cmd.ModelSelection, parent.ModelSelection)
+	model := InheritModelSelection(cmd.ModelSelection, parent.ModelSelection)
 	adapter, err := e.registry.MustGet(model.InstanceID)
 	if err != nil {
 		return taskSettings{}, err
@@ -190,7 +190,7 @@ func (e *Delegation) taskSettings(parent domain.AppThread, cmd domain.DelegatedT
 func (p CommandPolicy) DecideTaskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand, model domain.ModelSelection, driver domain.ProviderDriverKind, caps domain.ProviderCapabilities) (taskSettings, error) {
 	runtimeMode := cmp.Or(cmd.RuntimeMode, parent.RuntimeMode)
 	interactionMode := cmp.Or(cmd.InteractionMode, parent.InteractionMode)
-	if err := p.validateModes(runtimeMode, interactionMode, model.InstanceID, caps); err != nil {
+	if err := p.ValidateModes(runtimeMode, interactionMode, model.InstanceID, caps); err != nil {
 		return taskSettings{}, err
 	}
 	if domain.TightensPermissions(runtimeMode, parent.RuntimeMode, interactionMode, parent.InteractionMode) {

@@ -161,11 +161,11 @@ func (e *Threads) createThread(ctx context.Context, input CreateThreadInput) (ex
 			RuntimeMode:     cmp.Or(input.RuntimeMode, domain.DefaultRuntimeMode),
 			InteractionMode: cmp.Or(input.InteractionMode, domain.DefaultInteractionMode),
 		}
-		if err := e.policy.validateModes(modes.RuntimeMode, modes.InteractionMode, modelSel.InstanceID, adapter.Capabilities()); err != nil {
+		if err := e.policy.ValidateModes(modes.RuntimeMode, modes.InteractionMode, modelSel.InstanceID, adapter.Capabilities()); err != nil {
 			return domain.ThreadProjection{}, err
 		}
 		if input.InitialMessage != nil {
-			if err := validateOutputRequest(input.InitialMessage.Text, input.InitialMessage.OutputSchema, adapter.Capabilities()); err != nil {
+			if err := ValidateOutputRequest(input.InitialMessage.Text, input.InitialMessage.OutputSchema, adapter.Capabilities()); err != nil {
 				return domain.ThreadProjection{}, err
 			}
 		}

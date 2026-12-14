@@ -63,7 +63,7 @@ func (e *Transfers) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand
 		}
 
 		caps := targetAdapter.Capabilities()
-		if err := e.policy.validateModes(srcProj.Thread.RuntimeMode, cmp.Or(srcProj.Thread.InteractionMode, domain.DefaultInteractionMode), targetModelSel.InstanceID, caps); err != nil {
+		if err := e.policy.ValidateModes(srcProj.Thread.RuntimeMode, cmp.Or(srcProj.Thread.InteractionMode, domain.DefaultInteractionMode), targetModelSel.InstanceID, caps); err != nil {
 			return ForkThreadResult{}, err
 		}
 		workspace, err := e.resolveForkWorkspace(ctx, srcProj, targetID, cmd.Workspace)
@@ -344,7 +344,7 @@ func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.Pro
 		return SwitchProviderResult{}, fmt.Errorf("%w: cannot switch provider while run %s is %s", ErrActiveRunInProgress, active.ID, active.Status)
 	}
 
-	if err := p.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, tgtInst, caps); err != nil {
+	if err := p.ValidateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, tgtInst, caps); err != nil {
 		return SwitchProviderResult{}, err
 	}
 

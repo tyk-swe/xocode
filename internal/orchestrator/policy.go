@@ -193,7 +193,7 @@ func (CommandPolicy) ValidateInteractionMode(
 	return nil
 }
 
-func (p CommandPolicy) validateModes(
+func (p CommandPolicy) ValidateModes(
 	runtimeMode domain.RuntimeMode,
 	interactionMode domain.InteractionMode,
 	instanceID domain.ProviderInstanceID,

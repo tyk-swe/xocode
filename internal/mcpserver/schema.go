@@ -104,6 +104,9 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	if field := p["states"]; field != nil {
 		choices(field.Items, "open", "closed", "merged")
 	}
+	if field := p["modelSelection"]; field != nil {
+		field.Description = "Select a provider instance and model. For the current selection, options override inherited values and an empty options object clears them."
+	}
 	switch any(new(In)).(type) {
 	case *delegateTaskInput:
 		describeTarget(p)
@@ -117,7 +120,7 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		p["threads"].Type = "array"
 		p["threads"].Types = nil
 		p["threads"].MinItems = new(1)
-		p["threads"].MaxItems = new(20)
+		p["threads"].MaxItems = new(maxBatchThreads)
 		describeTarget(p["threads"].Items.Properties)
 	case *threadLaunchInput:
 		describeModes(p, false)

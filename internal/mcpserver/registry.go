@@ -21,19 +21,20 @@ import (
 )
 
 type Backend struct {
-	Store        *store.Store
-	Registry     *provider.Registry
-	Engine       *orchestrator.Engine
-	Providers    func(context.Context) []provider.ProbeResult
-	Workflows    *workflow.Runner
-	Attachments  *attachment.Store
-	Secrets      *secrets.Store
-	Scheduler    *scheduler.Scheduler
-	Forge        forge.Client
-	Trackers     func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
-	PRGuides     *forge.GuideRunner
-	Config       func() config.Config
-	UpdateConfig func(func(*config.Config) error) (config.Config, error)
+	Store            *store.Store
+	Registry         *provider.Registry
+	Engine           *orchestrator.Engine
+	Providers        func(context.Context) []provider.ProbeResult
+	RefreshProviders func(context.Context) []provider.ProbeResult
+	Workflows        *workflow.Runner
+	Attachments      *attachment.Store
+	Secrets          *secrets.Store
+	Scheduler        *scheduler.Scheduler
+	Forge            forge.Client
+	Trackers         func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
+	PRGuides         *forge.GuideRunner
+	Config           func() config.Config
+	UpdateConfig     func(func(*config.Config) error) (config.Config, error)
 }
 
 func (b Backend) homeDir() string {

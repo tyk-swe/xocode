@@ -209,31 +209,29 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	cmdID := domain.NewCommandID()
 	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
 		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", b.scope.ThreadID, reqID))
-		if existing, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, cmdID); err == nil && found && existing.AggregateID != "" {
-			if proj, ok, err := b.backend.Engine.Threads.GetThreadProjection(ctx, domain.ThreadID(existing.AggregateID)); err == nil && ok {
-				var runID *domain.RunID
-				var status *string
-				if len(proj.Runs) > 0 {
-					r := proj.Runs[len(proj.Runs)-1]
-					id := r.ID
-					st := string(r.Status)
-					runID = &id
-					status = &st
-				}
-				return map[string]any{
-					"threadId":       proj.Thread.ID,
-					"link":           formatThreadLink(proj.Thread.ID),
-					"projectId":      proj.Thread.ProjectID,
-					"modelSelection": proj.Thread.ModelSelection,
-					"runId":          runID,
-					"status":         status,
-				}, nil
+		receipt, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, cmdID)
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		if found && receipt.Status == domain.ReceiptAccepted {
+			proj, err := b.projection(ctx, domain.ThreadID(receipt.AggregateID))
+			if err != nil {
+				return nil, err
 			}
+			return launchResult(proj, input), nil
 		}
 	}
 	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
 	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
-	if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+	model := caller.Thread.ModelSelection
+	if input.ModelSelection != nil {
+		model = orchestrator.InheritModelSelection(*input.ModelSelection, caller.Thread.ModelSelection)
+		if err := b.checkModelOptions(ctx, caller.Thread, model, input.ModelSelection.Options); err != nil {
+			return nil, err
+		}
+	}
+	caps, err := b.checkNewThread(caller.Thread, model, rm, im)
+	if err != nil {
 		return nil, err
 	}
 	if input.Scratch && (input.ProjectID != "" || input.WorkspaceStrategy != nil) {
@@ -250,30 +248,12 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	if input.OutputSchema != nil && strings.TrimSpace(input.Message) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "outputSchema requires a message")
 	}
-	pid := domain.ProjectID(input.ProjectID)
 	if input.Scratch {
-		dir, err := os.MkdirTemp("", "xocode-scratch-*")
-		if err != nil {
-			return nil, fail(ErrCodeOrchestrationError, err.Error())
-		}
-		p, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
-			Title:         cmp.Or(strings.TrimSpace(input.Title), "Scratch"),
-			WorkspaceRoot: dir,
-		})
-		if err != nil {
+		if err := orchestrator.ValidateOutputRequest(input.Message, input.OutputSchema, caps); err != nil {
 			return nil, mapOrchestratorError(err)
 		}
-		pid = p.ID
-	} else if pid == "" {
-		pid = caller.Thread.ProjectID
 	}
-	model := caller.Thread.ModelSelection
-	if input.ModelSelection != nil && input.ModelSelection.InstanceID != "" {
-		if err := b.assertNoModeOptions(ctx, caller.Thread, input.ModelSelection.InstanceID, input.ModelSelection.Options); err != nil {
-			return nil, err
-		}
-		model = *input.ModelSelection
-	}
+	pid := cmp.Or(domain.ProjectID(input.ProjectID), caller.Thread.ProjectID)
 	createIn := orchestrator.CreateThreadInput{
 		CommandID:       cmdID,
 		ProjectID:       pid,
@@ -289,6 +269,9 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		ws := input.WorkspaceStrategy
 		if ws.Type != "existing_worktree" && ws.WorktreePath != "" || ws.Type != "worktree" && (ws.BaseRef != "" || ws.StartFromOrigin != nil) {
 			return nil, fail(ErrCodeInvalidRequest, "worktreePath requires existing_worktree, baseRef and startFromOrigin require worktree")
+		}
+		if ws.Type == "root" && ws.Branch != "" {
+			return nil, fail(ErrCodeInvalidRequest, "root uses the current branch. Choose a worktree to set a branch")
 		}
 		switch ws.Type {
 		case "worktree":
@@ -311,6 +294,21 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		}
 	}
 	proj, err := withUploads(ctx, b, cmdID, input.AttachmentIDs, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
+		if input.Scratch {
+			dir, err := os.MkdirTemp("", "xocode-scratch-*")
+			if err != nil {
+				return domain.ThreadProjection{}, err
+			}
+			project, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+				Title:         cmp.Or(strings.TrimSpace(input.Title), "Scratch"),
+				WorkspaceRoot: dir,
+			})
+			if err != nil {
+				_ = os.Remove(dir)
+				return domain.ThreadProjection{}, err
+			}
+			createIn.ProjectID = project.ID
+		}
 		if strings.TrimSpace(input.Message) != "" || len(files) > 0 {
 			createIn.InitialMessage = &domain.InitialMessageInput{
 				MessageID: domain.NewMessageID(), Text: input.Message, OutputSchema: input.OutputSchema, Attachments: files,
@@ -321,14 +319,15 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
+	return launchResult(proj, input), nil
+}
+
+func launchResult(proj domain.ThreadProjection, input threadLaunchInput) map[string]any {
 	var runID *domain.RunID
-	var status *string
-	if len(proj.Runs) > 0 {
-		r := proj.Runs[len(proj.Runs)-1]
-		id := r.ID
-		st := string(r.Status)
-		runID = &id
-		status = &st
+	var status *domain.RunStatus
+	if (strings.TrimSpace(input.Message) != "" || len(input.AttachmentIDs) > 0) && len(proj.Runs) > 0 {
+		runID = &proj.Runs[0].ID
+		status = &proj.Runs[0].Status
 	}
 	return map[string]any{
 		"threadId":       proj.Thread.ID,
@@ -337,7 +336,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 		"modelSelection": proj.Thread.ModelSelection,
 		"runId":          runID,
 		"status":         status,
-	}, nil
+	}
 }
 
 func (b *toolkitBuilder) project(ctx context.Context, id string) (domain.Project, error) {

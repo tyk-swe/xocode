@@ -1,13 +1,13 @@
 package mcpserver
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
@@ -283,26 +283,29 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 			"interactionMode":    proj.Thread.InteractionMode,
 		}, nil
 	}
+	selection := orchestrator.InheritModelSelection(*input.ModelSelection, proj.Thread.ModelSelection)
 	if b.scope.ThreadID != "" {
 		caller, err := b.projection(ctx, b.scope.ThreadID)
 		if err != nil {
 			return nil, err
 		}
-		instance := cmp.Or(input.ModelSelection.InstanceID, proj.Thread.ProviderInstanceID)
-		if err := b.assertNoModeOptions(ctx, caller.Thread, instance, input.ModelSelection.Options); err != nil {
+		if err := assertModeCeiling(caller.Thread, proj.Thread.RuntimeMode, proj.Thread.InteractionMode); err != nil {
+			return nil, err
+		}
+		if err := b.checkModelOptions(ctx, caller.Thread, selection, input.ModelSelection.Options); err != nil {
 			return nil, err
 		}
 	}
-	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
+	if selection.InstanceID != proj.Thread.ProviderInstanceID {
 		sw, err := b.backend.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
 			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
-			ModelSelection: *input.ModelSelection,
+			ModelSelection: selection,
 		})
 		return map[string]any{"sequence": sw.Receipt.ResultSequence}, err
 	}
 	rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
 		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdThreadModelSelectionSet),
-		ModelSelection: *input.ModelSelection,
+		ModelSelection: selection,
 	})
 	return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 }

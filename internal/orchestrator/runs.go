@@ -150,7 +150,7 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
 	}
 
-	if err := validateOutputRequest(cmd.Text, cmd.OutputSchema, caps); err != nil {
+	if err := ValidateOutputRequest(cmd.Text, cmd.OutputSchema, caps); err != nil {
 		return SendMessageResult{}, err
 	}
 	if err := queueableThread(*proj); err != nil {
