@@ -89,6 +89,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	if err != nil {
 		return nil, err
 	}
+	defaults := b.workflowDefaults()
 	switch input.Action {
 	case "signal":
 		signalID := strings.TrimSpace(input.SignalID)
@@ -96,7 +97,11 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			if run, found, err := wfStore.SignaledRun(ctx, b.scope.ProjectID, signalID); err != nil {
 				return nil, err
 			} else if found {
-				return map[string]any{"run": run, "duplicate": true}, nil
+				if err := b.assertCallerMayResume(ctx, run, defaults); err != nil {
+					return nil, err
+				}
+				resumed, err := runner.ResumeWith(ctx, run.ID, workflow.ResumeOptions{AgentDefaults: defaults, SignalID: signalID})
+				return map[string]any{"run": resumed, "duplicate": true}, err
 			}
 		}
 		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait, Workflow: input.Workflow, Channel: input.Channel}
@@ -107,8 +112,8 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if wait.Step.Kind == domain.WorkflowStepAsk {
 			return nil, fail(ErrCodeCapabilityDenied, "agents cannot answer workflow questions")
 		}
-		wait.SignalID = signalID
-		if err := b.assertCallerMayResume(ctx, wait.Run); err != nil {
+		wait.ResumeOptions = workflow.ResumeOptions{AgentDefaults: defaults, SignalID: signalID}
+		if err := b.assertCallerMayResume(ctx, wait.Run, defaults); err != nil {
 			return nil, err
 		}
 		run, err := runner.Signal(ctx, wait, input.Value)
@@ -125,6 +130,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if !found {
 			return nil, failf(ErrCodeInvalidRequest, "workflow %q not found", input.Workflow)
 		}
+		def = def.WithAgentDefaults(defaults)
 		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
 			return nil, err
 		}
@@ -143,10 +149,10 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			run, err := runner.Cancel(ctx, existing.ID, input.Reason)
 			return map[string]any{"run": run}, err
 		}
-		if err := b.assertCallerMayResume(ctx, existing); err != nil {
+		if err := b.assertCallerMayResume(ctx, existing, defaults); err != nil {
 			return nil, err
 		}
-		run, err := runner.Resume(ctx, existing.ID)
+		run, err := runner.ResumeWith(ctx, existing.ID, workflow.ResumeOptions{AgentDefaults: defaults})
 		return map[string]any{"run": run}, err
 	}
 }
@@ -245,13 +251,21 @@ func (b *toolkitBuilder) projectRun(ctx context.Context, runID domain.WorkflowRu
 	return run, nil
 }
 
-func (b *toolkitBuilder) assertCallerMayResume(ctx context.Context, run domain.WorkflowRun) error {
+func (b *toolkitBuilder) workflowDefaults() domain.StartedModes {
+	if b.backend.Config == nil {
+		return domain.StartedModes{RuntimeMode: domain.DefaultRuntimeMode, InteractionMode: domain.DefaultInteractionMode}
+	}
+	defaults := b.backend.Config().Defaults
+	return domain.StartedModes{RuntimeMode: cmp.Or(defaults.RuntimeMode, domain.DefaultRuntimeMode), InteractionMode: cmp.Or(defaults.InteractionMode, domain.DefaultInteractionMode)}
+}
+
+func (b *toolkitBuilder) assertCallerMayResume(ctx context.Context, run domain.WorkflowRun, defaults domain.StartedModes) error {
 	if b.scope.ThreadID == "" {
 		return nil
 	}
 	def, parseErr := workflow.SavedDefinition(run)
 	if parseErr == nil {
-		return b.assertCallerWorkflowPermissions(ctx, def)
+		return b.assertCallerWorkflowPermissions(ctx, def.WithAgentDefaults(defaults))
 	}
 	caller, err := b.projection(ctx, b.scope.ThreadID)
 	if err != nil {
@@ -268,13 +282,6 @@ func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, de
 	if err != nil {
 		return err
 	}
-	var defaultRM domain.RuntimeMode
-	var defaultIM domain.InteractionMode
-	if b.backend.Config != nil {
-		cfg := b.backend.Config()
-		defaultRM = cfg.Defaults.RuntimeMode
-		defaultIM = cfg.Defaults.InteractionMode
-	}
 	for _, step := range def.Steps {
 		switch {
 		case step.Type == workflow.StepTypeShell || step.EffectiveCmd() != "":
@@ -282,9 +289,7 @@ func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, de
 				return err
 			}
 		case step.Type == workflow.StepTypeAgent:
-			rm := cmp.Or(step.RuntimeMode, defaultRM, domain.DefaultRuntimeMode)
-			im := cmp.Or(step.InteractionMode, defaultIM, domain.InteractionModeDefault)
-			if err := assertModeCeiling(caller.Thread, rm, im); err != nil {
+			if err := assertModeCeiling(caller.Thread, step.RuntimeMode, step.InteractionMode); err != nil {
 				return err
 			}
 		}

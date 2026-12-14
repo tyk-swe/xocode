@@ -3222,3 +3222,124 @@ func TestSendingAFollowUpToACompletedChildTracksANewTask(t *testing.T) {
 		t.Fatalf("wrong child result: %+v", got)
 	}
 }
+
+func TestSignalRetryResumesTheDeliveredWaitAfterCapacityReturns(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	def, err := workflow.Parse([]byte("name: gate\nconcurrency: 1\nsteps:\n  - id: report\n    type: wait\n    channel: build\n"), "gate.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := workflow.NewRunner(h.Store, nil).Start(t.Context(), def, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := map[string]any{"action": "signal", "signalId": "retry", "workflow": "gate", "channel": "build", "value": "observed"}
+	block := workflow.NewRunner(h.Store, nil, workflow.WithOnEvent(func(ev workflow.Event) {
+		if ev.Type != workflow.EventRunStarted {
+			return
+		}
+		if text, failed := call(t, session, "xo_workflow", signal); !failed || !strings.Contains(text, "delivered") {
+			t.Fatalf("should have delivered the signal before hitting the concurrency limit: %s", text)
+		}
+	}))
+	second, err := block.Start(t.Context(), def, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", signal)
+	if result.Run.ID != first.ID || result.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("retry left the first workflow %s", result.Run.Status)
+	}
+	other := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
+	if other.Run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("retry reached the next run: %s", other.Run.Status)
+	}
+}
+
+func TestThreadForkCannotInheritMoreAccessThanItsCaller(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	source := h.CreateThread("Private", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	h.WaitForRun(source, *h.Send(source, "work").RunID)
+	_, tools := runningThread(t, h, "Planner", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	if !refused(agent(t, overHTTP(tools)), "xo_thread_transfer", map[string]any{"action": "fork", "threadId": source}) {
+		t.Fatal("created a fork above the caller's permissions")
+	}
+}
+
+func TestConcurrentScratchLaunchRetriesRegisterOneFolder(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TEMP", tmp)
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	type outcome struct {
+		res *mcp.CallToolResult
+		err error
+	}
+	out := make(chan outcome, 4)
+	start := make(chan struct{})
+	for range cap(out) {
+		session := agent(t, overHTTP(tools))
+		go func() {
+			<-start
+			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "xo_thread_launch", Arguments: map[string]any{"scratch": true, "title": "Scratch", "clientRequestId": "same"}})
+			out <- outcome{res, err}
+		}()
+	}
+	close(start)
+	threads := map[domain.ThreadID]bool{}
+	for range cap(out) {
+		got := <-out
+		if got.err != nil || got.res.IsError {
+			t.Fatalf("launch failed: %v %+v", got.err, got.res)
+		}
+		var reply struct{ ThreadID domain.ThreadID }
+		if err := json.Unmarshal([]byte(got.res.Content[0].(*mcp.TextContent).Text), &reply); err != nil {
+			t.Fatal(err)
+		}
+		threads[reply.ThreadID] = true
+	}
+	projects, err := h.Engine.Projects.ListProjects(t.Context())
+	if err != nil || len(threads) != 1 || len(projects) != 2 {
+		t.Fatalf("concurrent retries created %d threads and %d scratch projects: %v", len(threads), len(projects)-1, err)
+	}
+}
+
+func TestDisconnectingFromAMaskedPromptAllowsRetry(t *testing.T) {
+	t.Parallel()
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
+	id, tools := runningThread(t, h, "Login")
+	session := agent(t, overHTTP(tools))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	args := map[string]any{"label": "Value", "reason": "local test", "clientRequestId": "same"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = session.CallTool(ctx, &mcp.CallToolParams{Name: "request_secret", Arguments: args})
+	}()
+	pending, _ := pendingRequest(h.WaitFor(id, "pending prompt", func(p domain.ThreadProjection) bool { _, found := pendingRequest(p); return found }))
+	cancel()
+	<-done
+	declined := domain.ApprovalDecline
+	if _, err := h.Engine.Dispatch(t.Context(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(id, domain.CmdRuntimeRequestRespond),
+		RequestID:   pending.ID, Decision: &declined,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Status string }](t, agent(t, overHTTP(tools)), "request_secret", map[string]any{
+		"label": "Value", "reason": "local test", "clientRequestId": "same", "timeoutMs": 1,
+	})
+	if result.Status != string(orchestrator.SecretStatusDeclined) {
+		t.Fatalf("the retry lost the user response: %s", result.Status)
+	}
+}

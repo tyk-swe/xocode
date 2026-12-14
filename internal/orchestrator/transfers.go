@@ -111,6 +111,9 @@ func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.Thr
 		return ForkThreadResult{}, ErrThreadDeleted
 	}
 
+	if err := withinPermissionCeiling(srcProj.Thread, cmd.PermissionCeiling); err != nil {
+		return ForkThreadResult{}, err
+	}
 	sourceRun, fromSpecificTurn, baselineCheckpoint, err := resolveForkSourcePoint(&srcProj, cmd.SourcePoint)
 	if err != nil {
 		return ForkThreadResult{}, err

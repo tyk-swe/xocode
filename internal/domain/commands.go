@@ -247,14 +247,15 @@ type ThreadStopCommand struct {
 
 type ThreadForkCommand struct {
 	BaseCommand
-	SourceThreadID ThreadID              `json:"sourceThreadId"`
-	TargetThreadID ThreadID              `json:"targetThreadId"`
-	SourcePoint    ThreadForkSourcePoint `json:"sourcePoint"`
-	Title          string                `json:"title,omitempty"`
-	ModelSelection *ModelSelection       `json:"modelSelection,omitempty"`
-	Workspace      *WorkspaceStrategy    `json:"workspace,omitempty"`
-	CreatedBy      Actor                 `json:"createdBy"`
-	CreationSource CreationSource        `json:"creationSource"`
+	PermissionCeiling *PermissionCeiling    `json:"permissionCeiling,omitempty"`
+	SourceThreadID    ThreadID              `json:"sourceThreadId"`
+	TargetThreadID    ThreadID              `json:"targetThreadId"`
+	SourcePoint       ThreadForkSourcePoint `json:"sourcePoint"`
+	Title             string                `json:"title,omitempty"`
+	ModelSelection    *ModelSelection       `json:"modelSelection,omitempty"`
+	Workspace         *WorkspaceStrategy    `json:"workspace,omitempty"`
+	CreatedBy         Actor                 `json:"createdBy"`
+	CreationSource    CreationSource        `json:"creationSource"`
 }
 
 type ThreadMergeBackCommand struct {

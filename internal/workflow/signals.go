@@ -24,9 +24,9 @@ type SignalAddress struct {
 }
 
 type OpenWait struct {
-	SignalID string
-	Run      domain.WorkflowRun
-	Step     domain.WorkflowStep
+	ResumeOptions
+	Run  domain.WorkflowRun
+	Step domain.WorkflowStep
 }
 
 func (r *Runner) FindOpenWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
@@ -89,8 +89,8 @@ func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID
 func (r *Runner) Signal(ctx context.Context, wait OpenWait, value any) (domain.WorkflowRun, error) {
 	if err := r.deliverSignal(ctx, wait, value); err != nil {
 		if wait.SignalID != "" && wait.Step.Kind == domain.WorkflowStepWait {
-			if run, ok, lookupErr := r.workflows.SignaledRun(ctx, wait.Run.ProjectID, wait.SignalID); lookupErr == nil && ok {
-				return run, nil
+			if run, ok, lookupErr := r.workflows.SignaledRun(ctx, wait.Run.ProjectID, wait.SignalID); lookupErr == nil && ok && run.ID == wait.Run.ID {
+				return r.resumeDelivered(ctx, wait)
 			}
 		}
 		return wait.Run, err
@@ -99,7 +99,7 @@ func (r *Runner) Signal(ctx context.Context, wait OpenWait, value any) (domain.W
 }
 
 func (r *Runner) resumeDelivered(ctx context.Context, wait OpenWait) (domain.WorkflowRun, error) {
-	run, err := r.Resume(ctx, wait.Run.ID)
+	run, err := r.ResumeWith(ctx, wait.Run.ID, wait.ResumeOptions)
 	if errors.Is(err, ErrConcurrencyLimit) || errors.Is(err, ErrRunAlreadyActive) {
 		return wait.Run, fmt.Errorf("%q was delivered, but run %s could not continue, so resume it later: %w", wait.Step.Name, wait.Run.ID, err)
 	}

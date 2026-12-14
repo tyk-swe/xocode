@@ -384,15 +384,24 @@ func (r *Runner) prepareStart(
 }
 
 func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, error) {
-	prep, partialRun, err := r.prepareResume(ctx, runID)
-	if err != nil {
+	return r.ResumeWith(ctx, runID, ResumeOptions{})
+}
+
+type ResumeOptions struct {
+	AgentDefaults domain.StartedModes
+	SignalID      string
+}
+
+func (r *Runner) ResumeWith(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (domain.WorkflowRun, error) {
+	prep, partialRun, err := r.prepareResume(ctx, runID, opts)
+	if err != nil || prep == nil {
 		return partialRun, err
 	}
 	r.emit(EventRunResumed, prep.run, nil, nil)
 	return r.executeRun(prep)
 }
 
-func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) (*preparedRun, domain.WorkflowRun, error) {
+func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (*preparedRun, domain.WorkflowRun, error) {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 
@@ -415,6 +424,20 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) 
 			return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
 		}
 		run = loaded
+		if opts.SignalID != "" {
+			if run.Status != domain.WorkflowRunWaiting {
+				return nil
+			}
+			steps, err := ws.ListSteps(ctx, runID)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(steps, func(s domain.WorkflowStep) bool {
+				return s.Ordinal == run.CurrentStep && s.SignalID == opts.SignalID && s.Status == domain.WorkflowStepCompleted
+			}) {
+				return nil
+			}
+		}
 		if run.Status == domain.WorkflowRunRunning {
 			return fmt.Errorf("%w: %s", ErrRunAlreadyActive, runID)
 		}
@@ -427,6 +450,13 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) 
 			return err
 		}
 		def = meta.Definition
+		if opts.AgentDefaults != (domain.StartedModes{}) {
+			def = def.WithAgentDefaults(opts.AgentDefaults)
+			run.DefinitionRaw, err = encodePersistedMetadata(def, meta.WorkDir, meta.DedupeKey)
+			if err != nil {
+				return err
+			}
+		}
 		workDir = meta.WorkDir
 		normalizeDefinition(&def)
 		if err := Validate(def); err != nil {
@@ -455,6 +485,9 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID) 
 			act.cancel()
 		}
 		return nil, run, err
+	}
+	if act == nil {
+		return nil, run, nil
 	}
 	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, run, nil
 }

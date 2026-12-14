@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -137,6 +138,7 @@ func (up pendingUpload) remove() {
 }
 
 type Server struct {
+	scratch  singleflight.Group
 	cfg      Config
 	exposure *exposureTracker
 	uploads  *uploadStore
@@ -347,6 +349,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	}
 	token := rand.Text()
 	scope := InvocationScope{
+		scratch:            &s.scratch,
 		secrets:            &secretRequests{requests: make(map[string]*secretRequest)},
 		SessionID:          req.SessionID,
 		GrantedServers:     granted,

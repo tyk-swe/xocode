@@ -314,6 +314,17 @@ type threadLaunchInput struct {
 }
 
 func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLaunchInput) (any, error) {
+	requestID := strings.TrimSpace(input.ClientRequestID)
+	if !input.Scratch || requestID == "" {
+		return b.launchThread(ctx, input)
+	}
+	out, err, _ := b.scope.scratch.Do(string(b.scope.ThreadID)+"\x00"+requestID, func() (any, error) {
+		return b.launchThread(ctx, input)
+	})
+	return out, err
+}
+
+func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInput) (any, error) {
 	caller, err := b.projection(ctx, b.scope.ThreadID)
 	if err != nil {
 		return nil, err

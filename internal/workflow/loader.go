@@ -57,6 +57,20 @@ type Definition struct {
 	RawYAML    string `yaml:"-" json:"-"`
 }
 
+func (d Definition) WithAgentDefaults(modes domain.StartedModes) Definition {
+	steps := slices.Clone(d.Steps)
+	for i, step := range steps {
+		if step.Type != StepTypeAgent {
+			continue
+		}
+		steps[i].RuntimeMode = cmp.Or(step.RuntimeMode, modes.RuntimeMode)
+		steps[i].InteractionMode = cmp.Or(step.InteractionMode, modes.InteractionMode)
+	}
+	resolved := d
+	resolved.Steps = steps
+	return resolved
+}
+
 type InputSpec struct {
 	Type        InputType `yaml:"type,omitempty" json:"type,omitempty"`
 	Description string    `yaml:"description,omitempty" json:"description,omitempty"`

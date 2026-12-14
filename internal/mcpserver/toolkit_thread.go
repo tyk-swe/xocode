@@ -366,17 +366,22 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 		if err := forbidSubagent(b.scope, "xo_thread_transfer fork"); err != nil {
 			return nil, err
 		}
+		ceiling, err := b.callerCeiling(ctx, tid)
+		if err != nil {
+			return nil, err
+		}
 		sp := domain.ThreadForkSourcePoint{Type: "latest_stable"}
 		if input.SourcePoint != nil {
 			sp = *input.SourcePoint
 		}
 		res, err := b.backend.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
-			BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadFork},
-			SourceThreadID: tid,
-			SourcePoint:    sp,
-			Title:          input.Title,
-			CreatedBy:      domain.ActorAgent,
-			CreationSource: domain.CreationSourceProvider,
+			BaseCommand:       domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadFork},
+			SourceThreadID:    tid,
+			PermissionCeiling: ceiling,
+			SourcePoint:       sp,
+			Title:             input.Title,
+			CreatedBy:         domain.ActorAgent,
+			CreationSource:    domain.CreationSourceProvider,
 		})
 		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, err
 	case "merge_back":

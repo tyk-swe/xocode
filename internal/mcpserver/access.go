@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -12,6 +13,7 @@ import (
 )
 
 type InvocationScope struct {
+	scratch            *singleflight.Group
 	secrets            *secretRequests
 	SessionID          domain.ProviderSessionID
 	ThreadID           domain.ThreadID
