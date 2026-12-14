@@ -22,6 +22,7 @@ type InvocationScope struct {
 	ForgeAvailable     bool
 	IssueTracker       bool
 	ExposureMode       string
+	GrantedServers     []string
 }
 
 func clampPositiveInt(value, defaultVal, maxVal int) int {

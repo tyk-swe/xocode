@@ -337,9 +337,14 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
 	}
 
+	granted := make([]string, len(resolved.Servers))
+	for i, server := range resolved.Servers {
+		granted[i] = server.Name
+	}
 	token := rand.Text()
 	scope := InvocationScope{
 		SessionID:          req.SessionID,
+		GrantedServers:     granted,
 		ThreadID:           req.ThreadID,
 		ProjectID:          req.ProjectID,
 		ProviderInstanceID: req.ProviderInstanceID,

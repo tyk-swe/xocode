@@ -2792,3 +2792,92 @@ func TestLaunchAndBatchRetriesReturnTheOriginalRunAndInheritTheSameOptions(t *te
 		}
 	}
 }
+
+func TestMCPServerEditsPreserveStoredFieldsAndReportTheCurrentGrant(t *testing.T) {
+	t.Parallel()
+	cfg := &memoryConfig{}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = cfg.current
+		b.UpdateConfig = cfg.update
+	})
+	_, tools := runningThread(t, h, "Settings", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	const ref = "fixture-saved-field"
+	update := func(spec any) map[string]any {
+		return map[string]any{"name": "docs", "projectId": h.Project.ID, "server": spec}
+	}
+	type serverList struct {
+		Servers map[string]map[string]any
+		Granted []string
+	}
+	read := func(s *mcp.ClientSession) serverList {
+		return reply[serverList](t, s, "xo_mcp_servers_read", map[string]any{"projectId": h.Project.ID})
+	}
+	initial := update(map[string]any{"url": "https://example.invalid/mcp", "headers": map[string]any{"X-Example": map[string]any{"secretRef": ref, "prefix": "example "}}})
+	if text, failed := call(t, session, "xo_mcp_server_update", initial); failed || strings.Contains(text, ref) {
+		t.Fatalf("update exposed private settings or failed: %s", text)
+	}
+	for tool, args := range map[string]map[string]any{"xo_project_list": {}, "xo_project_read": {"projectId": h.Project.ID}, "xo_project_update": {"projectId": h.Project.ID, "title": "Updated"}} {
+		if text, failed := call(t, session, tool, args); failed || strings.Contains(text, ref) {
+			t.Errorf("%s did not keep private settings out of the result", tool)
+		}
+	}
+	seen := read(session)
+	if slices.Contains(seen.Granted, "docs") {
+		t.Error("an old provider session claimed newly configured tools")
+	}
+	server := seen.Servers["docs"]
+	headers := server["headers"].(map[string]any)
+	headers["X-Public"] = "second"
+	if text, failed := call(t, session, "xo_mcp_server_update", update(server)); failed || strings.Contains(text, ref) {
+		t.Fatalf("editing a public header: %s", text)
+	}
+	for _, invalid := range []map[string]any{
+		{"url": "bad-url"},
+		{"url": "https://example.invalid", "command": "bad"},
+		{"command": "fixture", "env": map[string]any{"X": true}},
+		{"url": "https://elsewhere.invalid", "headers": headers},
+		{"url": "https://example.invalid/mcp", "headers": map[string]any{"Missing": map[string]bool{"stored": true}}},
+	} {
+		if !refused(session, "xo_mcp_server_update", update(invalid)) {
+			t.Errorf("accepted invalid server edit %v", invalid)
+		}
+	}
+	project, ok, err := h.Store.Projects().Get(t.Context(), h.Project.ID, false)
+	tr := project.MCPServerOverrides["docs"].Transport
+	if err != nil || !ok || tr == nil || len(tr.Headers) != 2 || !slices.ContainsFunc(tr.Headers, func(v domain.MCPServerVariable) bool { return v.SecretRef == ref && v.Prefix == "example " }) {
+		t.Fatalf("lost previously stored header or accepted a bad replacement: %v", err)
+	}
+	_, next := runningThread(t, h, "New grant")
+	if !slices.Contains(read(agent(t, overHTTP(next))).Granted, "docs") {
+		t.Error("the new grant did not include the configured server")
+	}
+	if text, failed := call(t, session, "xo_mcp_server_update", update(nil)); failed || len(read(session).Servers) != 0 {
+		t.Fatalf("could not remove the project override: %s", text)
+	}
+}
+
+func TestEnvironmentFollowUpPreferenceReachesTheNextSend(t *testing.T) {
+	t.Parallel()
+	cfg := &memoryConfig{}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = cfg.current
+		b.UpdateConfig = cfg.update
+	})
+	_, tools := runningThread(t, h, "Settings", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	target, _ := runningThread(t, h, "Target")
+	if text, failed := call(t, session, "xo_environment_preferences_update", map[string]any{"followUpBehavior": "queue"}); failed {
+		t.Fatal(text)
+	}
+	if !refused(session, "xo_environment_preferences_update", map[string]any{"followUpBehavior": "typo"}) {
+		t.Fatal("accepted an unknown follow-up mode")
+	}
+	env := reply[struct {
+		Preferences struct{ FollowUpBehavior string }
+	}](t, session, "xo_environment_read", nil)
+	sent := reply[struct{ Delivery string }](t, session, "xo_thread_send", map[string]any{"threadId": target, "message": "after this"})
+	if env.Preferences.FollowUpBehavior != "queue" || sent.Delivery != "queued" {
+		t.Fatalf("preference %v, delivery %v", env, sent)
+	}
+}

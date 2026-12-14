@@ -45,16 +45,17 @@ func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectLis
 	start, end, next := pageBounds(len(projects), input.Cursor, input.Limit)
 	page := make([]domain.Project, end-start)
 	for i, p := range projects[start:end] {
-		page[i] = withoutTrackerToken(p)
+		page[i] = agentProject(p)
 	}
 	return map[string]any{"projects": page, "nextCursor": next}, nil
 }
 
-func withoutTrackerToken(p domain.Project) domain.Project {
-	if p.IssueTracker == nil {
-		return p
-	}
+func agentProject(p domain.Project) domain.Project {
 	view := p
+	view.MCPServerOverrides = nil
+	if p.IssueTracker == nil {
+		return view
+	}
 	view.IssueTracker = &domain.IssueTracker{Kind: p.IssueTracker.Kind, Scope: p.IssueTracker.Scope, Site: p.IssueTracker.Site, Email: p.IssueTracker.Email}
 	return view
 }
@@ -69,7 +70,7 @@ func (b *toolkitBuilder) handleProjectRead(ctx context.Context, input projectIDI
 	if err != nil {
 		return domain.Project{}, err
 	}
-	return withoutTrackerToken(p), nil
+	return agentProject(p), nil
 }
 
 type projectCreateInput struct {
@@ -114,7 +115,7 @@ func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectC
 	if err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
-	return withoutTrackerToken(p), nil
+	return agentProject(p), nil
 }
 
 type projectUpdateInput struct {
@@ -150,7 +151,7 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 	if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
-	return withoutTrackerToken(p), nil
+	return agentProject(p), nil
 }
 
 func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectIDInput) (map[string]any, error) {

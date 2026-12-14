@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -694,7 +695,11 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 	if strings.TrimSpace(input.Message) == "" {
 		return threadSendOutput{}, fail(ErrCodeInvalidRequest, "message must not be empty")
 	}
-	mode, err := sendMode(input.Mode)
+	requestedMode := input.Mode
+	if requestedMode == "" && b.backend.Config != nil && b.backend.Config().Defaults.FollowUpBehavior == config.FollowUpBehaviorQueue {
+		requestedMode = "queue"
+	}
+	mode, err := sendMode(requestedMode)
 	if err != nil {
 		return threadSendOutput{}, err
 	}

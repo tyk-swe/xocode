@@ -9,6 +9,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	validator "github.com/santhosh-tekuri/jsonschema/v6"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -108,6 +109,24 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		field.Description = "Select a provider instance and model. For the current selection, options override inherited values and an empty options object clears them."
 	}
 	switch any(new(In)).(type) {
+	case *envPrefsUpdateInput:
+		choices(p["followUpBehavior"], config.FollowUpBehaviorSteer, config.FollowUpBehaviorQueue)
+	case *mcpServerUpdateInput:
+		server := p["server"]
+		value := &jsonschema.Schema{AnyOf: []*jsonschema.Schema{
+			{Type: "string"},
+			{Type: "object", Required: []string{"secretRef"}, AdditionalProperties: server.AdditionalProperties, Properties: map[string]*jsonschema.Schema{
+				"secretRef": {Type: "string", MinLength: new(1)}, "prefix": {Type: "string"},
+			}},
+			{Type: "object", Required: []string{"stored"}, AdditionalProperties: server.AdditionalProperties, Properties: map[string]*jsonschema.Schema{
+				"stored": {Enum: []any{true}},
+			}},
+		}}
+		for _, key := range []string{"env", "headers"} {
+			field := server.Properties[key]
+			field.AdditionalProperties = value
+			field.PropertyNames = &jsonschema.Schema{Type: "string", Pattern: `^[^=\s\x00]+$`}
+		}
 	case *delegateTaskInput:
 		describeTarget(p)
 		choices(p["role"], taskRoles...)
