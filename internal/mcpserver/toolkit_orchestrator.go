@@ -199,24 +199,24 @@ func describeProviderCap(probe provider.ProbeResult, search string) (providerCap
 }
 
 type delegateTarget struct {
-	ProviderInstanceID string `json:"providerInstanceId,omitempty"`
-	DriverKind         string `json:"driverKind,omitempty"`
-	Model              string `json:"model,omitempty"`
-	Options            any    `json:"options,omitempty"`
+	ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId,omitempty" jsonschema:"Instance ID returned by orchestrator_capabilities. Omit to inherit."`
+	DriverKind         domain.ProviderDriverKind `json:"driverKind,omitempty" jsonschema:"Use providerInstanceId when more than one instance has this driver."`
+	Model              string                    `json:"model,omitempty"`
+	Options            targetOptions             `json:"options,omitempty"`
 }
 
 type delegateTaskInput struct {
-	Task            string `json:"task" jsonschema:"what the sub-agent should do, with all the context it needs"`
-	Target          any    `json:"target,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Role            string `json:"role,omitempty"`
-	Isolation       string `json:"isolation,omitempty"`
-	Mode            string `json:"mode,omitempty"`
-	TimeoutMs       int    `json:"timeoutMs,omitempty"`
-	ClientRequestID string `json:"clientRequestId,omitempty"`
-	RuntimeMode     string `json:"runtimeMode,omitempty"`
-	InteractionMode string `json:"interactionMode,omitempty"`
-	CompletionWake  string `json:"completionWake,omitempty" jsonschema:"settled_only (default): its completion wakes this thread unless you read the result with task_status before that wake starts. always: it wakes this thread even then."`
+	Task            string          `json:"task" jsonschema:"what the sub-agent should do, with all the context it needs"`
+	Target          *delegateTarget `json:"target,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	Role            string          `json:"role,omitempty"`
+	Isolation       string          `json:"isolation,omitempty" jsonschema:"Default shared. A worktree starts at the parent commit without local edits."`
+	Mode            string          `json:"mode,omitempty" jsonschema:"Default async. Use wait only if this turn needs the result. Questions and approvals end a wait."`
+	TimeoutMs       int             `json:"timeoutMs,omitempty"`
+	ClientRequestID string          `json:"clientRequestId,omitempty"`
+	RuntimeMode     string          `json:"runtimeMode,omitempty"`
+	InteractionMode string          `json:"interactionMode,omitempty"`
+	CompletionWake  string          `json:"completionWake,omitempty" jsonschema:"settled_only (default): its completion wakes this thread unless you read the result with task_status before that wake starts. always: it wakes this thread even then."`
 }
 
 type pendingApprovalSummary struct {
@@ -247,62 +247,37 @@ type delegateTaskResult struct {
 	Next                  string                    `json:"next,omitempty"`
 }
 
-func parseTarget(rawAny any) (*delegateTarget, error) {
-	if rawAny == nil {
-		return nil, nil
-	}
-	var raw []byte
-	if s, ok := rawAny.(string); ok {
-		raw = []byte(s)
-	} else {
-		var err error
-		raw, err = json.Marshal(rawAny)
-		if err != nil {
-			return nil, failf(ErrCodeInvalidRequest, "invalid target: %v", err)
-		}
-	}
-	var t delegateTarget
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, failf(ErrCodeInvalidRequest, "invalid target: %v", err)
-	}
-	return &t, nil
-}
+type targetOptions map[string]any
 
-func parseTargetOptions(rawAny any) (map[string]any, error) {
-	if rawAny == nil {
-		return nil, nil
-	}
-	raw, err := json.Marshal(rawAny)
-	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, "target.options must be an object or array of {id, value}")
-	}
-	var asMap map[string]any
-	if err := json.Unmarshal(raw, &asMap); err == nil {
-		return asMap, nil
-	}
-	var asList []struct {
-		ID    string `json:"id"`
-		Value any    `json:"value"`
-	}
-	if err := json.Unmarshal(raw, &asList); err == nil {
-		out := make(map[string]any, len(asList))
-		for _, item := range asList {
-			out[item.ID] = item.Value
+func (o *targetOptions) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 0 && raw[0] == '[' {
+		type option struct {
+			ID    string `json:"id"`
+			Value any    `json:"value"`
 		}
-		return out, nil
+		entries, err := domain.DecodeJSONWithNumbers[[]option](raw)
+		if err != nil {
+			return err
+		}
+		values := make(targetOptions, len(entries))
+		for _, entry := range entries {
+			if _, ok := values[entry.ID]; ok {
+				return fmt.Errorf("duplicate target option %q", entry.ID)
+			}
+			values[entry.ID] = entry.Value
+		}
+		*o = values
+		return nil
 	}
-	return nil, fail(ErrCodeInvalidRequest, "target.options must be an object or array of {id, value}")
+	return domain.UnmarshalWithNumbers(raw, (*map[string]any)(o))
 }
 
 func (b *toolkitBuilder) resolveTargetModel(ctx context.Context, target *delegateTarget, parent domain.AppThread) (domain.ModelSelection, error) {
 	if target == nil {
 		return domain.ModelSelection{}, nil
 	}
-	opts, err := parseTargetOptions(target.Options)
-	if err != nil {
-		return domain.ModelSelection{}, err
-	}
-	instance, err := b.targetInstance(domain.ProviderInstanceID(target.ProviderInstanceID), domain.ProviderDriverKind(target.DriverKind), parent)
+	opts := target.Options
+	instance, err := b.targetInstance(target.ProviderInstanceID, target.DriverKind, parent)
 	if err != nil {
 		return domain.ModelSelection{}, err
 	}
@@ -374,11 +349,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
-	target, err := parseTarget(input.Target)
-	if err != nil {
-		return delegateTaskResult{}, err
-	}
-	model, err := b.resolveTargetModel(ctx, target, parent.Thread)
+	model, err := b.resolveTargetModel(ctx, input.Target, parent.Thread)
 	if err != nil {
 		return delegateTaskResult{}, err
 	}
@@ -564,11 +535,11 @@ func (b *toolkitBuilder) handleTaskCancel(ctx context.Context, input taskCancelI
 }
 
 type createThreadItem struct {
-	Prompt          string `json:"prompt,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Target          any    `json:"target,omitempty"`
-	RuntimeMode     string `json:"runtimeMode,omitempty"`
-	InteractionMode string `json:"interactionMode,omitempty"`
+	Prompt          string          `json:"prompt,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	Target          *delegateTarget `json:"target,omitempty"`
+	RuntimeMode     string          `json:"runtimeMode,omitempty"`
+	InteractionMode string          `json:"interactionMode,omitempty"`
 }
 
 type createThreadsInput struct {
@@ -602,11 +573,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 	}
 	out := make([]createdThreadSummary, 0, len(input.Threads))
 	for i, item := range input.Threads {
-		target, err := parseTarget(item.Target)
-		if err != nil {
-			return createThreadsOutput{}, err
-		}
-		model, err := b.resolveTargetModel(ctx, target, caller.Thread)
+		model, err := b.resolveTargetModel(ctx, item.Target, caller.Thread)
 		if err != nil {
 			return createThreadsOutput{}, err
 		}
@@ -615,7 +582,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			if model.Model == "" {
 				model.Model = caller.Thread.ModelSelection.Model
 			}
-			if len(model.Options) == 0 && model.Model == caller.Thread.ModelSelection.Model {
+			if model.Options == nil && model.Model == caller.Thread.ModelSelection.Model {
 				model.Options = caller.Thread.ModelSelection.Options
 			}
 		}

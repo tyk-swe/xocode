@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
@@ -22,33 +21,15 @@ func (b *toolkitBuilder) registerScheduleTools() {
 }
 
 type scheduleTaskInput struct {
-	ScheduledTaskID     string `json:"scheduledTaskId,omitempty"`
-	ProjectID           string `json:"projectId,omitempty"`
-	Prompt              string `json:"prompt,omitempty"`
-	Schedule            any    `json:"schedule,omitempty"`
-	Title               string `json:"title,omitempty"`
-	Enabled             *bool  `json:"enabled,omitempty"`
-	BindToCurrentThread *bool  `json:"bindToCurrentThread,omitempty"`
-	FreshSession        *bool  `json:"freshSession,omitempty"`
-	ClientRequestID     string `json:"clientRequestId,omitempty"`
-}
-
-func parseSchedule(rawAny any) (domain.ScheduledTaskSchedule, error) {
-	var raw []byte
-	if s, ok := rawAny.(string); ok {
-		raw = []byte(s)
-	} else {
-		var err error
-		raw, err = json.Marshal(rawAny)
-		if err != nil {
-			return domain.ScheduledTaskSchedule{}, failf(ErrCodeInvalidRequest, "invalid schedule: %v", err)
-		}
-	}
-	var sched domain.ScheduledTaskSchedule
-	if err := json.Unmarshal(raw, &sched); err != nil {
-		return domain.ScheduledTaskSchedule{}, failf(ErrCodeInvalidRequest, "invalid schedule: %v", err)
-	}
-	return sched, nil
+	ScheduledTaskID     string                        `json:"scheduledTaskId,omitempty"`
+	ProjectID           string                        `json:"projectId,omitempty"`
+	Prompt              string                        `json:"prompt,omitempty"`
+	Schedule            *domain.ScheduledTaskSchedule `json:"schedule,omitempty" jsonschema:"Use everyMs for an interval, timeOfDay (HH:mm) and optional weekdays for fixed_time, or runAt in RFC3339 for once."`
+	Title               string                        `json:"title,omitempty"`
+	Enabled             *bool                         `json:"enabled,omitempty"`
+	BindToCurrentThread *bool                         `json:"bindToCurrentThread,omitempty"`
+	FreshSession        *bool                         `json:"freshSession,omitempty"`
+	ClientRequestID     string                        `json:"clientRequestId,omitempty"`
 }
 
 func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleTaskInput) (domain.ScheduledTask, error) {
@@ -103,11 +84,7 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		task.FreshSession = *input.FreshSession
 	}
 	if input.Schedule != nil {
-		sched, err := parseSchedule(input.Schedule)
-		if err != nil {
-			return domain.ScheduledTask{}, err
-		}
-		task.Schedule = sched
+		task.Schedule = *input.Schedule
 	}
 	if task.Prompt == "" {
 		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "prompt is required")

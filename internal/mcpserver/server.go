@@ -144,6 +144,10 @@ func New(cfg Config) *Server {
 }
 
 func (s *Server) Serve(backend Backend) error {
+	contracts, err := toolContracts()
+	if err != nil {
+		return err
+	}
 	configDir, err := prepareToolConfigDir(s.cfg.RunDir)
 	if err != nil {
 		return err
@@ -157,7 +161,6 @@ func (s *Server) Serve(backend Backend) error {
 	s.uploads.configure(baseURL, configDir)
 	s.hooks.configure(baseURL)
 
-	schemas := mcp.NewSchemaCache()
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)
 		if !ok {
@@ -166,7 +169,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, schemas, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, contracts, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()

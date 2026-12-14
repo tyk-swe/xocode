@@ -2062,3 +2062,80 @@ func TestStructuredAndFreshMessagesNeedSeparateRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectAndDeferredToolsRejectBadInputsBeforeExecuting(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	direct := agent(t, overHTTP(tools))
+	proxy := agent(t, &mcp.StreamableClientTransport{
+		Endpoint:             tools.URL,
+		HTTPClient:           &http.Client{Transport: headerTransport{auth: tools.Authorization(), exposure: "deferred-proxy"}},
+		DisableStandaloneSSE: true,
+	})
+	for _, bad := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"xo_thread_launch", map[string]any{"title": "Bad checkout", "workspaceStrategy": map[string]string{"type": "typo"}}},
+		{"xo_thread_launch", map[string]any{"title": "Unknown field", "workspaceStrategy": map[string]string{"type": "root", "base": "ignored"}}},
+		{"delegate_task", map[string]any{"task": "Check", "mode": "later"}},
+		{"delegate_task", map[string]any{"task": "Check", "target": map[string]any{"provider": "typo"}}},
+		{"create_threads", map[string]any{"threads": []map[string]string{{"prompt": "First"}, {"prompt": "Second", "interactionMode": "invalid"}}}},
+		{"xo_thread_read", map[string]any{"view": "invalid"}},
+		{"xo_thread_transfer", map[string]any{"action": "fork", "sourcePoint": map[string]string{"type": "unknown"}}},
+	} {
+		if !refused(direct, bad.name, bad.args) {
+			t.Errorf("direct %s accepted %v", bad.name, bad.args)
+		}
+		if !refused(proxy, "tool_call", map[string]any{"name": bad.name, "arguments": bad.args}) {
+			t.Errorf("proxy %s accepted %v", bad.name, bad.args)
+		}
+	}
+	shells, err := h.Store.Projections().ListShells(t.Context(), store.ThreadListFilter{IncludeSubagents: true})
+	if err != nil || len(shells) != 1 {
+		t.Fatalf("invalid calls created work, %d threads, %v", len(shells), err)
+	}
+}
+
+func TestAgentCanDiscoverAndUseDelegationSettings(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Mode   struct{ Enum []string }
+			Target struct{ Properties map[string]json.RawMessage }
+		}
+	}
+	for _, tool := range listed.Tools {
+		if tool.Name == "delegate_task" {
+			wire, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(wire, &schema); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !slices.Contains(schema.Properties.Mode.Enum, "wait") || schema.Properties.Target.Properties["options"] == nil || schema.Properties.Target.Properties["providerInstanceId"] == nil {
+		t.Fatalf("the agent cannot discover a target with options or a blocking wait from %+v", schema)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	task := reply[taskReply](t, session, "delegate_task", map[string]any{"mode": "wait", "task": "check", "target": map[string]any{
+		"providerInstanceId": h.Mock.InstanceID(), "options": []map[string]string{{"id": "effort", "value": "high"}},
+	}})
+	if task.Status != domain.SubagentStatusCompleted || task.Summary != "done" {
+		t.Fatalf("delegation returned %+v", task)
+	}
+	child, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), task.ChildThreadID)
+	if err != nil || !ok || child.Thread.ModelSelection.Options["effort"] != "high" {
+		t.Fatalf("child options %v, %v", child.Thread.ModelSelection.Options, err)
+	}
+}

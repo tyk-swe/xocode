@@ -163,8 +163,11 @@ func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
 	if instance != parent.InstanceID || cmp.Or(requested.Model, parent.Model) != parent.Model {
 		return domain.ModelSelection{InstanceID: instance, Model: requested.Model, Options: requested.Options}
 	}
-	if len(requested.Options) == 0 {
+	if requested.Options == nil {
 		return parent
+	}
+	if len(requested.Options) == 0 {
+		return domain.ModelSelection{InstanceID: instance, Model: parent.Model}
 	}
 	options := maps.Clone(requested.Options)
 	for name, value := range parent.Options {
