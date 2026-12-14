@@ -3,13 +3,10 @@ package orchestrator
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -153,6 +150,9 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
 	}
 
+	if err := validateOutputRequest(cmd.Text, cmd.OutputSchema, caps); err != nil {
+		return SendMessageResult{}, err
+	}
 	if err := queueableThread(*proj); err != nil {
 		return SendMessageResult{}, err
 	}
@@ -509,23 +509,6 @@ func (e *Runs) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome) 
 	return err
 }
 
-func (e *Runs) handleRunOutputSubmit(ctx context.Context, cmd domain.RunOutputSubmitCommand) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunOutputSubmit, func(change *threadChange) error {
-
-		return e.policy.DecideRunOutputSubmit(change, cmd)
-	})
-}
-
-func (p CommandPolicy) DecideRunOutputSubmit(change *threadChange, cmd domain.RunOutputSubmitCommand) error {
-	return change.emit(domain.EventRunOutputSubmitted, RunOutputSubmittedPayload{
-		RunID: cmd.RunID,
-		Output: domain.RunOutput{
-			Value:       cmd.Value,
-			SubmittedAt: change.now,
-		},
-	}, nil, nil)
-}
-
 func nextRunOrdinal(proj *domain.ThreadProjection) int {
 	maxOrd := 0
 	for _, r := range proj.Runs {
@@ -606,42 +589,4 @@ func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (
 		CreatedBy: domain.ActorAgent,
 		UpdatedAt: change.now,
 	})
-}
-
-func (e *Runs) SubmitValidatedRunOutput(ctx context.Context, threadID domain.ThreadID, rawJSON string) (domain.RunID, error) {
-	scope := commandScope{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunOutputSubmit)}
-	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.RunID, error) {
-		return e.policy.DecideValidatedRunOutput(state.target, rawJSON)
-	})
-	return result.value, err
-}
-
-func (p CommandPolicy) DecideValidatedRunOutput(change *threadChange, rawJSON string) (domain.RunID, error) {
-	threadID := change.proj.Thread.ID
-	active := p.ActiveRun(change.proj)
-	if active == nil {
-		return "", fmt.Errorf("%w: no active run on thread %s", ErrCommandRejected, threadID)
-	}
-	parsed, err := domain.DecodeJSONWithNumbers[any]([]byte(rawJSON))
-	if err != nil {
-		return "", fmt.Errorf("%w: invalid JSON: %v", ErrCommandRejected, err)
-	}
-	if len(active.OutputSchema) > 0 {
-		schemaBytes, err := json.Marshal(active.OutputSchema)
-		if err != nil {
-			return "", fmt.Errorf("encode run output schema: %w", err)
-		}
-		var schema jsonschema.Schema
-		if err := json.Unmarshal(schemaBytes, &schema); err != nil {
-			return "", fmt.Errorf("decode run output schema: %w", err)
-		}
-		resolved, err := schema.Resolve(nil)
-		if err != nil {
-			return "", fmt.Errorf("resolve run output schema: %w", err)
-		}
-		if err := resolved.Validate(parsed); err != nil {
-			return "", fmt.Errorf("%w: output does not match schema: %v", ErrCommandRejected, err)
-		}
-	}
-	return active.ID, p.DecideRunOutputSubmit(change, domain.RunOutputSubmitCommand{RunID: active.ID, Value: parsed})
 }

@@ -346,7 +346,7 @@ type Run struct {
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *RunPreparation    `json:"workspacePreparation,omitempty"`
-	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema               map[string]any     `json:"outputSchema,omitzero"`
 	PermissionCeiling          *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	ExecutedModel              string             `json:"executedModel,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`

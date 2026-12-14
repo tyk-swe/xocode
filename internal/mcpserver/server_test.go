@@ -1973,3 +1973,92 @@ func TestProjectCloneReadsItsInputsAsARepositoryAndAPath(t *testing.T) {
 		t.Fatalf("git read the clone inputs as options and ran a command: failed=%v marker=%v: %s", failed, err, text)
 	}
 }
+
+func TestStructuredOutputReachesTheReviewerAndReturnsToTheCaller(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	caller := agent(t, overHTTP(tools))
+	for _, invalid := range []map[string]any{
+		{"title": "No message", "outputSchema": map[string]string{"type": "object"}},
+		{"title": "Invalid schema", "message": "Check", "outputSchema": map[string]string{"type": "invalid"}},
+		{"title": "Native command", "message": "/compact", "outputSchema": map[string]string{"type": "string"}},
+	} {
+		if !refused(caller, "xo_thread_launch", invalid) {
+			t.Fatalf("accepted an unusable output request %v", invalid)
+		}
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	target := reply[struct{ ThreadID domain.ThreadID }](t, caller, "xo_thread_launch", map[string]any{
+		"title": "Review", "message": "Check this change",
+		"outputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"verdictCode": map[string]any{"enum": []string{"ready", "revise"}},
+			"build":       map[string]string{"type": "integer"},
+		}, "required": []string{"verdictCode", "build"}},
+	})
+	proj := h.WaitFor(target.ThreadID, "reviewer started", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool { return turn.Status == domain.ProviderTurnRunning })
+	})
+	started := h.Mock.StartCalls()
+	turn := started[len(started)-1]
+	prompt := strings.Join(append(provider.AppContextTexts(turn.AppContext), turn.Message.Text), "\n")
+	for _, term := range []string{"Check this change", "verdictCode", "ready", "revise", "xo_submit_output"} {
+		if !strings.Contains(prompt, term) {
+			t.Fatalf("agent needs %q in %q", term, prompt)
+		}
+	}
+	if proj.Messages[0].Text != "Check this change" {
+		t.Fatalf("provider instructions leaked into the conversation %q", proj.Messages[0].Text)
+	}
+	granted, ok := h.Mock.ToolServer(target.ThreadID)
+	if !ok {
+		t.Fatal("reviewer did not receive tools")
+	}
+	reviewer := agent(t, overHTTP(granted))
+	for _, invalid := range []string{"{}", `{"verdictCode":"ready","build":"7"}`} {
+		if text, failed := call(t, reviewer, "xo_submit_output", map[string]any{"json": invalid}); !failed || text == "" {
+			t.Fatalf("expected a correction for %s, got %s", invalid, text)
+		}
+	}
+	const valid = `{"verdictCode":"ready","build":9007199254740993}`
+	if text, failed := call(t, reviewer, "xo_submit_output", map[string]any{"json": valid}); failed {
+		t.Fatal(text)
+	}
+	if !refused(reviewer, "xo_submit_output", map[string]any{"json": `{"verdictCode":"revise","build":4}`}) {
+		t.Fatal("another submission replaced a result already available to readers")
+	}
+	got := reply[struct {
+		Output struct {
+			VerdictCode string
+			Build       int64
+		}
+	}](t, caller, "xo_thread_wait", map[string]any{
+		"threadId": target.ThreadID, "untilOutput": true, "timeoutMs": 100,
+	})
+	if got.Output.VerdictCode != "ready" || got.Output.Build != 9007199254740993 {
+		t.Fatalf("unexpected result %+v", got.Output)
+	}
+}
+
+func TestStructuredAndFreshMessagesNeedSeparateRuns(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Busy")
+	_, tools := runningThread(t, h, "Coordinator")
+	caller := agent(t, overHTTP(tools))
+	for _, args := range []map[string]any{
+		{"threadId": target, "message": "Review", "outputSchema": map[string]string{"type": "string"}},
+		{"threadId": target, "message": "Start over", "freshContext": true, "mode": "steer"},
+	} {
+		got := reply[struct {
+			Delivery string
+			RunID    domain.RunID
+		}](t, caller, "xo_thread_send", args)
+		if got.Delivery != "queued" {
+			t.Fatalf("wanted a separate run, got %s", got.Delivery)
+		}
+		if !refused(caller, "xo_queue", map[string]any{"action": "promote_to_steer", "threadId": target, "queuedRunId": got.RunID}) {
+			t.Fatal("promotion discarded the new run's requirements")
+		}
+	}
+}

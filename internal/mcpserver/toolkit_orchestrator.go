@@ -43,7 +43,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
 		"Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.")
 	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
-		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. On timeout, end your turn if next is set, otherwise call again.")
+		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. outputMissing means a requested result never arrived. On timeout, follow next when present.")
 	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
 		"Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.")
 	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "", writeAnnotations(false),
@@ -1047,12 +1047,20 @@ type threadWaitInput struct {
 	UntilOutput               bool   `json:"untilOutput,omitempty"`
 }
 
+type waitedRun struct {
+	RunID  domain.RunID     `json:"runId"`
+	Status domain.RunStatus `json:"status"`
+}
+
 type threadWaitOutput struct {
-	ThreadID domain.ThreadID `json:"threadId"`
-	RunID    *domain.RunID   `json:"runId"`
-	Status   string          `json:"status"`
-	TimedOut bool            `json:"timedOut"`
-	Output   any             `json:"output,omitempty"`
+	ThreadID      domain.ThreadID `json:"threadId"`
+	RunID         *domain.RunID   `json:"runId"`
+	Status        string          `json:"status"`
+	TimedOut      bool            `json:"timedOut"`
+	Output        any             `json:"output,omitempty"`
+	OutputMissing bool            `json:"outputMissing,omitempty"`
+	ResultRun     *waitedRun      `json:"resultRun,omitempty"`
+	Next          string          `json:"next,omitempty"`
 }
 
 func (b *toolkitBuilder) handleThreadWait(ctx context.Context, input threadWaitInput) (threadWaitOutput, error) {
@@ -1070,13 +1078,30 @@ func (b *toolkitBuilder) handleThreadWait(ctx context.Context, input threadWaitI
 	if err != nil {
 		return threadWaitOutput{}, mapOrchestratorError(err)
 	}
-	return threadWaitOutput{
-		ThreadID: res.ThreadID,
-		RunID:    res.RunID,
-		Status:   res.Status,
-		TimedOut: res.TimedOut,
-		Output:   res.Output,
-	}, nil
+	result := threadWaitOutput{
+		ThreadID: res.ThreadID, RunID: res.RunID, Status: res.Status, TimedOut: res.TimedOut,
+		OutputMissing: res.OutputRequested && res.Output == nil && domain.IsRunTerminal(domain.RunStatus(res.Status)),
+	}
+	if res.Output != nil {
+		result.Output = res.Output.Value
+		if res.Output.Value == nil {
+			result.Output = json.RawMessage("null")
+		}
+	}
+	if res.ResultRun != nil {
+		result.ResultRun = &waitedRun{RunID: res.ResultRun.ID, Status: res.ResultRun.Status}
+	}
+	if res.TimedOut && tid != b.scope.ThreadID {
+		child, err := b.projection(ctx, tid)
+		if err != nil {
+			return threadWaitOutput{}, err
+		}
+		if child.Thread.Lineage.IsDelegatedTask() && child.Thread.Lineage.ParentThreadID != nil && *child.Thread.Lineage.ParentThreadID == b.scope.ThreadID &&
+			!slices.ContainsFunc(child.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending }) {
+			result.Next = runningTaskNext
+		}
+	}
+	return result, nil
 }
 
 type threadInterruptInput struct {

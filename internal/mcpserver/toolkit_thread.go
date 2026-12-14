@@ -24,7 +24,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
 	addTool(b, "xo_submit_output", b.handleSubmitOutput, b.scope.ThreadID != "", readOnlyAnnotations(),
-		"Return this turn's result as JSON data matching the run's outputSchema.")
+		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
 }
 
 type threadOrganizeInput struct {

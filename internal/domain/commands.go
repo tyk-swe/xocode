@@ -137,7 +137,7 @@ type InitialMessageInput struct {
 	Text              string             `json:"text"`
 	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
 	WorkspaceStrategy *WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
-	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitzero"`
 }
 
 type ThreadArchiveCommand struct {
@@ -275,7 +275,7 @@ type MessageDispatchCommand struct {
 	DeliveryIntent    string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
 	ExplicitQueue     bool               `json:"explicitQueue,omitempty"`
 	FreshContext      bool               `json:"freshContext,omitempty"`
-	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitzero"`
 	CreatedBy         Actor              `json:"createdBy"`
 	CreationSource    CreationSource     `json:"creationSource"`
 	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`

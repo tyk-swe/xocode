@@ -163,6 +163,11 @@ func (e *Threads) createThread(ctx context.Context, input CreateThreadInput) (ex
 		if err := e.policy.validateModes(modes.RuntimeMode, modes.InteractionMode, modelSel.InstanceID, adapter.Capabilities()); err != nil {
 			return domain.ThreadProjection{}, err
 		}
+		if input.InitialMessage != nil {
+			if err := validateOutputRequest(input.InitialMessage.Text, input.InitialMessage.OutputSchema, adapter.Capabilities()); err != nil {
+				return domain.ThreadProjection{}, err
+			}
+		}
 		workspace, preparation, err := launchWorkspace(ctx, project, threadID, input)
 		if err != nil {
 			return domain.ThreadProjection{}, err
@@ -392,12 +397,13 @@ type ThreadWaitOptions struct {
 }
 
 type ThreadWaitResult struct {
-	ThreadID  domain.ThreadID
-	RunID     *domain.RunID
-	Status    string
-	TimedOut  bool
-	ResultRun *domain.Run
-	Output    any
+	ThreadID        domain.ThreadID
+	RunID           *domain.RunID
+	Status          string
+	TimedOut        bool
+	ResultRun       *domain.Run
+	Output          *domain.RunOutput
+	OutputRequested bool
 }
 
 func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (ThreadWaitResult, error) {
@@ -436,22 +442,20 @@ func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (Th
 			return ThreadWaitResult{ThreadID: opts.ThreadID, Status: "idle"}, true, nil
 		}
 		id := target.ID
-		res := ThreadWaitResult{ThreadID: opts.ThreadID, RunID: &id, Status: string(target.Status)}
-		if target.Output != nil {
-			res.Output = target.Output.Value
+		res := ThreadWaitResult{
+			ThreadID: opts.ThreadID, RunID: &id, Status: string(target.Status),
+			Output: target.Output, OutputRequested: target.OutputSchema != nil,
 		}
 		if !domain.IsRunTerminal(target.Status) {
 			return res, opts.UntilOutput && target.Output != nil && !opts.UntilDelegatedWorkSettled, nil
 		}
 		if opts.UntilDelegatedWorkSettled {
-			if len(proj.RunningSubagents()) > 0 || len(proj.Thread.BackgroundWaits) > 0 {
+			if proj.AwaitsDelegatedWork(*target) || len(proj.Thread.BackgroundWaits) > 0 {
 				return res, false, nil
 			}
-			if e.policy.ActiveRun(&proj) != nil {
-				return res, false, nil
-			}
-			if latest, ok := proj.LatestStartedRun(); ok {
-				res.ResultRun = &latest
+			res.ResultRun = target
+			if completed := proj.TaskResultRunsAfter(*target); len(completed) > 0 {
+				res.ResultRun = &completed[len(completed)-1]
 			}
 		}
 		return res, true, nil
@@ -466,6 +470,8 @@ func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (Th
 			return res, nil
 		}
 		select {
+		case <-e.health.Done():
+			return ThreadWaitResult{}, context.Cause(e.health)
 		case <-ctx.Done():
 			return ThreadWaitResult{}, ctx.Err()
 		case <-timer.C:

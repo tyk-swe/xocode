@@ -245,6 +245,9 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			return nil, err
 		}
 	}
+	if input.OutputSchema != nil && strings.TrimSpace(input.Message) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "outputSchema requires a message")
+	}
 	pid := domain.ProjectID(input.ProjectID)
 	if input.Scratch {
 		dir, err := os.MkdirTemp("", "xocode-scratch-*")

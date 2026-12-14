@@ -108,7 +108,7 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		}, nil
 	}
 
-	if cmd.ExplicitQueue || cmd.DispatchMode.Type == domain.DispatchQueueAfterActive {
+	if cmd.ExplicitQueue || cmd.DispatchMode.Type == domain.DispatchQueueAfterActive || cmd.OutputSchema != nil || cmd.FreshContext {
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
