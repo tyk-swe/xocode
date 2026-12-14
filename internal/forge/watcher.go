@@ -304,14 +304,19 @@ func syncedLink(prev domain.ThreadLinkedPullRequest, cur PullRequestReadResult, 
 }
 
 func (pr PullRequestReadResult) Watch(previous domain.ThreadLinkedPullRequest, until domain.PullRequestWatchUntil, now time.Time) domain.ThreadLinkedPullRequest {
+	goal := cmp.Or(until, domain.PullRequestWatchUntilChecks)
 	if previous.Watching {
 		updated := previous
 		updated.WatchUntil = cmp.Or(until, previous.WatchUntil)
+		if updated.WatchUntil == domain.PullRequestWatchUntilChecks && checksState(pr) != domain.PullRequestChecksPending {
+			current, _ := syncedLink(updated, pr, false, now)
+			return current
+		}
 		return updated
 	}
-	link, _ := syncedLink(domain.ThreadLinkedPullRequest{Host: pr.Host, Repository: pr.Repository, Number: pr.Number, Source: "agent"}, pr, false, now)
-	link.Watching = true
-	link.WatchStartedAt = &now
-	link.WatchUntil = cmp.Or(until, domain.PullRequestWatchUntilChecks)
+	link, _ := syncedLink(domain.ThreadLinkedPullRequest{
+		Host: pr.Host, Repository: pr.Repository, Number: pr.Number, Source: "agent",
+		Watching: true, WatchStartedAt: &now, WatchUntil: goal,
+	}, pr, false, now)
 	return link
 }

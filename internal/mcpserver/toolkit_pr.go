@@ -30,7 +30,7 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 	addTool(b, "list_thread_pull_requests", b.handleListThreadPRs, true, readOnlyAnnotations(),
 		"List a thread's PRs, with last known state and stack order.")
 	addTool(b, "watch_pull_request", b.handleWatchPR, !b.scope.IsSubagent, writeAnnotations(false),
-		"Watch an open PR for this thread, linking it if needed. xocode wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and merge/close.")
+		"Watch an open PR for checks (default) or until merged. If watching is false, act on the returned checks now. Otherwise xocode wakes you for changes to checks, comments, reviews, conflicts or state.")
 	addTool(b, "unwatch_pull_request", b.handleUnwatchPR, !b.scope.IsSubagent, writeAnnotations(false),
 		"Stop watching a PR for this thread. It stays linked.")
 	addTool(b, "write_pull_request_guides", b.handleWritePRGuides, hasForge, openWorldAnnotations(false, false),

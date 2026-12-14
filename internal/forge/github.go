@@ -73,10 +73,18 @@ func prArgs(action string, target PullRequestIdentity) []string {
 	if ref := prRefArg(target); ref != "" {
 		args = append(args, ref)
 	}
-	if target.Repository != "" {
-		args = append(args, "--repo", target.Repository)
+	return appendGHRepoArg(args, target)
+}
+
+func appendGHRepoArg(args []string, target PullRequestIdentity) []string {
+	if target.Repository == "" {
+		return args
 	}
-	return args
+	repo := target.Repository
+	if target.Host != "" && !strings.EqualFold(target.Host, "github.com") {
+		repo = target.Host + "/" + repo
+	}
+	return append(args, "--repo", repo)
 }
 
 func prRefArg(target PullRequestIdentity) string {
@@ -757,7 +765,8 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 	if tailLines > 2000 {
 		tailLines = 2000
 	}
-	out, err := g.runGH(ctx, cwd, "pr", "checks", prRefArg(target), "--json", "name,state,link")
+	args := append(prArgs("checks", target), "--json", "name,state,link")
+	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -782,9 +791,11 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 			if jobID != "" {
 				logArgs = []string{"run", "view", "--job", jobID, "--log"}
 			}
-			if rawLog, err := g.runGH(ctx, cwd, logArgs...); err == nil {
+			if rawLog, err := g.runGH(ctx, cwd, appendGHRepoArg(logArgs, target)...); err == nil {
 				log, cut := tailLog(string(rawLog), tailLines)
 				logPtr, truncated = &log, cut
+			} else {
+				detail = fmt.Sprintf("%s, log unavailable: %v", c.State, err)
 			}
 		}
 		entries = append(entries, CheckLogEntry{
@@ -834,10 +845,7 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 			}
 			seen["job:"+jobID] = true
 			rerunArgs := []string{"run", "rerun", "--job", jobID}
-			if target.Repository != "" {
-				rerunArgs = append(rerunArgs, "--repo", target.Repository)
-			}
-			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+			if _, err := g.runGH(ctx, cwd, appendGHRepoArg(rerunArgs, target)...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
@@ -851,10 +859,7 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 			}
 			seen["run:"+runID] = true
 			rerunArgs := []string{"run", "rerun", runID, "--failed"}
-			if target.Repository != "" {
-				rerunArgs = append(rerunArgs, "--repo", target.Repository)
-			}
-			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+			if _, err := g.runGH(ctx, cwd, appendGHRepoArg(rerunArgs, target)...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
