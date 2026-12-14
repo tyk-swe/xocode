@@ -571,7 +571,7 @@ func (p CommandPolicy) DecideDelegatedTaskComplete(change *threadChange, cmd dom
 	if sub == nil {
 		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, change.proj.Thread.ID, cmd.SubagentID)
 	}
-	if change.proj.Thread.DeletedAt != nil || !sub.IsRunningTask() {
+	if change.proj.Thread.DeletedAt != nil || !sub.IsRunningTask() || !taskFinished(child) {
 		return nil
 	}
 	if latest, ok := child.LatestStartedRun(); ok {

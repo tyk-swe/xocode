@@ -15,42 +15,28 @@ func (w *Delegation) handleTaskDelivery(ctx context.Context, eff domain.OutboxEf
 	if eff.Request.ChildThreadID == nil {
 		return fmt.Errorf("effect worker: %s effect %s names no task thread", eff.Request.Type, eff.ID)
 	}
+	kind := domain.CmdDelegatedTaskComplete
 	if eff.Request.RequestID != nil {
-		scope := commandScope{BaseCommand: domain.BaseCommand{
-			CommandID: domain.CommandID(eff.ID), ThreadID: eff.ThreadID, Type: domain.CmdDelegatedTaskQuestion,
-		}, source: *eff.Request.ChildThreadID}
-		_, err := execute(ctx, w.commandExecutor, scope, func(s *commandState) (struct{}, error) {
-			return struct{}{}, w.policy.DecideDelegatedQuestion(s.target, s.source, *eff.Request.RequestID)
-		})
-		return err
+		kind = domain.CmdDelegatedTaskQuestion
 	}
-	child, ok, err := w.threadsService.GetThreadProjection(ctx, *eff.Request.ChildThreadID)
-	if err != nil || !ok || !taskFinished(child) {
-		return err
-	}
-	parent, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok {
-		return err
-	}
-	for _, sub := range parent.RunningTasks() {
-		if sub.ChildThreadID == nil || *sub.ChildThreadID != child.Thread.ID {
-			continue
+	scope := commandScope{BaseCommand: domain.BaseCommand{
+		CommandID: domain.CommandID(eff.ID), ThreadID: eff.ThreadID, Type: kind,
+	}, source: *eff.Request.ChildThreadID}
+	_, err := execute(ctx, w.commandExecutor, scope, func(s *commandState) (struct{}, error) {
+		if id := eff.Request.RequestID; id != nil {
+			return struct{}{}, w.policy.DecideDelegatedQuestion(s.target, s.source, *id)
 		}
-		status, result := taskResult(child)
-		_, err := w.completeDelegatedTask(ctx, domain.DelegatedTaskCompleteCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("cmd_sub_done_%s", sub.ID)),
-				ThreadID:  eff.ThreadID,
-				Type:      domain.CmdDelegatedTaskComplete,
-			},
-			ParentThreadID: eff.ThreadID,
-			SubagentID:     sub.ID,
-			Status:         status,
-			Result:         result,
-		})
-		return err
-	}
-	return nil
+		for _, sub := range s.target.proj.RunningTasks() {
+			if sub.ChildThreadID == nil || *sub.ChildThreadID != s.source.Thread.ID {
+				continue
+			}
+			status, result := taskResult(s.source)
+			cmd := domain.DelegatedTaskCompleteCommand{BaseCommand: scope.BaseCommand, ParentThreadID: eff.ThreadID, SubagentID: sub.ID, Status: status, Result: result}
+			return struct{}{}, w.policy.DecideDelegatedTaskComplete(s.target, cmd, s.source, w.recoveredAtTime())
+		}
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func (p CommandPolicy) DecideDelegatedQuestion(change *threadChange, child domain.ThreadProjection, id domain.RuntimeRequestID) error {
