@@ -272,6 +272,15 @@ func LoadFromDir(homeDir string) (Config, error) {
 	cfg.Defaults.AutoCheckpoint = cmp.Or(parsed.Defaults.AutoCheckpoint, cfg.Defaults.AutoCheckpoint)
 	cfg.Defaults.UsageLimitRetry = cmp.Or(parsed.Defaults.UsageLimitRetry, cfg.Defaults.UsageLimitRetry)
 
+	for id, preset := range localProviderPresets() {
+		override, configured := parsed.Providers[id]
+		if !configured && parsed.Defaults.Provider != id {
+			continue
+		}
+		if override.Driver == "" || override.Driver == preset.Driver && override.Command == "" {
+			cfg.Providers[id] = preset
+		}
+	}
 	for id, inst := range parsed.Providers {
 		if existing, ok := cfg.Providers[id]; ok {
 			merged := mergeProviderConfig(existing, inst)

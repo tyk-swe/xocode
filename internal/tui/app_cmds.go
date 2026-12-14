@@ -277,7 +277,7 @@ func (m Model) implementPlanCmd(threadID domain.ThreadID, plan, prompt string) t
 func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelection, switchProvider bool, notice string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		var err error
-		defaultNotice := "Model set to " + sel.Model
+		defaultNotice := "Model set to " + cmp.Or(sel.Model, "provider default")
 		if switchProvider {
 			err = b.SwitchProvider(ctx, threadID, sel)
 			defaultNotice = fmt.Sprintf("Switched provider to %s", sel.InstanceID)

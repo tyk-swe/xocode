@@ -426,10 +426,11 @@ func newProviderRemoveCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, ok := cfg.Providers[id]; !ok {
+			if _, ok := cfg.ProviderForEdit(id); !ok {
 				return fmt.Errorf("provider %q is not configured", id)
 			}
-			if _, isBuiltIn := config.DefaultConfig(homeDir).Providers[id]; isBuiltIn {
+			_, saved := cfg.Providers[id]
+			if _, isBuiltIn := config.DefaultConfig(homeDir).Providers[id]; isBuiltIn || !saved {
 				return fmt.Errorf("cannot remove built-in provider %q (use `xocode provider disable %s` instead)", id, id)
 			}
 			delete(cfg.Providers, id)
@@ -469,7 +470,7 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			p, ok := cfg.Providers[id]
+			p, ok := cfg.ProviderForEdit(id)
 			if !ok {
 				return fmt.Errorf("provider %q is not configured", id)
 			}

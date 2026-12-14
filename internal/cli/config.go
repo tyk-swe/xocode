@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -43,6 +44,22 @@ func newConfigCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func effectiveConfig(ctx context.Context, homeDir string) (config.Config, error) {
+	c, err := client.Dial(ctx, homeDir)
+	if errors.Is(err, client.ErrStopped) {
+		cfg, err := config.LoadFromDir(homeDir)
+		if err != nil {
+			return config.Config{}, err
+		}
+		return cfg.WithLocalProviders(cfg.DiscoverLocalProviders()), nil
+	}
+	if err != nil {
+		return config.Config{}, err
+	}
+	defer c.Close()
+	return c.Config(ctx)
+}
+
 func newConfigShowCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show",
@@ -53,7 +70,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
+			cfg, err := effectiveConfig(cmd.Context(), homeDir)
 			if err != nil {
 				return err
 			}
@@ -193,11 +210,12 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 	switch normalized {
 	case "defaults.provider", "provider":
 		id := domain.ProviderInstanceID(value)
-		target, ok := cfg.Providers[id]
+		target, ok := cfg.ProviderForEdit(id)
 		if !ok {
 			return fmt.Errorf("provider %q is not configured", value)
 		}
 		if cfg.Defaults.Provider != id {
+			cfg.Providers[id] = target
 			cfg.Defaults.Provider = id
 			cfg.Defaults.Model = target.DefaultModel
 		}
@@ -302,7 +320,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
 			id := domain.ProviderInstanceID(strings.TrimSpace(parts[0]))
 			field := strings.ToLower(strings.TrimSpace(parts[1]))
-			p, exists := cfg.Providers[id]
+			p, exists := cfg.ProviderForEdit(id)
 			if !exists {
 				return fmt.Errorf("provider %q is not configured", id)
 			}

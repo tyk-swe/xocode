@@ -293,6 +293,31 @@ func TestModelsDialogFoldsOlderModelsIntoOneRow(t *testing.T) {
 	}
 }
 
+func TestHomeCanSwitchToALocalAgentWithoutAListedModel(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	for i, p := range fb.providers {
+		fb.providers[i].Available = p.Driver == domain.DriverACP
+		fb.providers[i].DefaultModel = ""
+		fb.providers[i].Models = nil
+	}
+	m := bootWithOptions(t, fb, 140, 44)
+	defer m.Close()
+	assertScreen(t, m, []string{"ctrl+x m"}, []string{"provider add-acp"})
+	m = leader(t, m, 'm')
+	m = clickOn(t, m, "ACP Local")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "/model custom")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = leader(t, m, 'm')
+	m = clickOn(t, m, "Use provider default")
+	m = typeText(t, m, "use the local agent")
+	sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.createdInputs) != 1 || fb.createdInputs[0].ModelSelection.InstanceID != "acp-local" || fb.createdInputs[0].ModelSelection.Model != "" {
+		t.Fatalf("expected the local agent to choose its model, got %+v", fb.createdInputs)
+	}
+}
+
 func TestModelsDialogTabsScopeTheListAndSearchSpansThem(t *testing.T) {
 	t.Parallel()
 	primary := domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}

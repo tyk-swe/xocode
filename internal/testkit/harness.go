@@ -9,12 +9,22 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
 )
+
+func ConfigWithoutProviderCLIs(home string) config.Config {
+	cfg := config.DefaultConfig(home)
+	for id, p := range cfg.WithLocalProviders(cfg.DiscoverLocalProviders()).Providers {
+		p.Command = filepath.Join(home, "missing", string(id))
+		cfg.Providers[id] = p
+	}
+	return cfg
+}
 
 type HarnessOption func(*harnessConfig)
 

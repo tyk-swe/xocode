@@ -15,11 +15,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-var registryDrivers = map[string]domain.ProviderDriverKind{
-	"antigravity-acp": domain.DriverAntigravity,
-	"pi-acp":          domain.DriverPi,
-}
-
 type registryAgentEntry struct {
 	ID          string           `json:"id"`
 	Name        string           `json:"name"`
@@ -92,7 +87,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}
 			id := domain.ProviderInstanceID(agent.ID)
 			existing := cfg.Providers[id]
-			driver := cmp.Or(registryDrivers[agent.ID], domain.DriverACP)
+			driver := config.ACPDriver(id)
 			if existing.Driver != "" && existing.Driver != domain.DriverACP && existing.Driver != driver {
 				return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
 			}
