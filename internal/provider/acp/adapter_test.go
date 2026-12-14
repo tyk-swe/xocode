@@ -964,9 +964,9 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 		{fx, domain.RuntimeModeApprovalRequired, "full-access", "mode=ask"},
 		{fx, domain.RuntimeModeAuto, "full-access", "mode=auto"},
 		{fx, domain.RuntimeModeFullAccess, "ask", "mode=full-access"},
-		{antigravity, domain.RuntimeModeApprovalRequired, "yolo", "mode=default"},
-		{antigravity, domain.RuntimeModeAutoAcceptEdits, "yolo", "mode=auto_edit"},
-		{antigravity, domain.RuntimeModeFullAccess, "default", "mode=yolo"},
+		{antigravity, domain.RuntimeModeApprovalRequired, "plan", "mode=default"},
+		{antigravity, domain.RuntimeModeAutoAcceptEdits, "plan", "mode=accept-edits"},
+		{antigravity, domain.RuntimeModeFullAccess, "plan", "skip mode=default"},
 	} {
 		got, err := run(tc.agent, tc.mode, tc.modeOption)
 		if err != nil || got != tc.want {

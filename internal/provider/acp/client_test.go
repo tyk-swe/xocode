@@ -554,7 +554,7 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 var fakeAgentModes = map[string][]string{
 	"fx_modes":          {"auto", "ask", "full-access"},
 	"fx_modes_no_flag":  {"auto", "ask", "full-access"},
-	"antigravity_modes": {"default", "auto_edit", "yolo"},
+	"antigravity_modes": {"default", "accept-edits", "plan"},
 }
 
 func fakeModelOption(models ...string) map[string]any {
@@ -948,6 +948,9 @@ func runFakeACPAgent(scenario string) {
 				if len(modes) > 0 {
 					if strings.Contains(text, "switch to auto") {
 						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})
+					}
+					if scenario == "antigravity_modes" && slices.Contains(os.Args, "--dangerously-skip-permissions") {
+						sendText("skip ")
 					}
 					sendText("mode=" + mode)
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})

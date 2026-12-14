@@ -12,10 +12,11 @@ type agentMode struct {
 }
 
 type profile struct {
-	modeOption string
-	modeFlag   string
-	modes      []agentMode
-	noTools    bool
+	modeOption     string
+	modeFlag       string
+	fullAccessFlag string
+	modes          []agentMode
+	noTools        bool
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
@@ -24,10 +25,10 @@ var profiles = map[domain.ProviderDriverKind]profile{
 		{domain.RuntimeModeAuto, "auto"},
 		{domain.RuntimeModeFullAccess, "full-access"},
 	}},
-	domain.DriverAntigravity: {modeOption: "mode", modes: []agentMode{
+	domain.DriverAntigravity: {modeOption: "mode", fullAccessFlag: "--dangerously-skip-permissions", modes: []agentMode{
 		{domain.RuntimeModeApprovalRequired, "default"},
-		{domain.RuntimeModeAutoAcceptEdits, "auto_edit"},
-		{domain.RuntimeModeFullAccess, "yolo"},
+		{domain.RuntimeModeAutoAcceptEdits, "accept-edits"},
+		{domain.RuntimeModeFullAccess, "default"},
 	}},
 	domain.DriverPi: {noTools: true, modes: []agentMode{
 		{domain.RuntimeModeFullAccess, ""},
@@ -61,6 +62,9 @@ func (p profile) agentModeFor(mode domain.RuntimeMode) (string, bool) {
 }
 
 func (p profile) launchArgs(args []string, mode domain.RuntimeMode) []string {
+	if mode == domain.RuntimeModeFullAccess && p.fullAccessFlag != "" {
+		return slices.Concat(args, []string{p.fullAccessFlag})
+	}
 	agentMode, ok := p.agentModeFor(mode)
 	if p.modeFlag == "" || !ok {
 		return args
