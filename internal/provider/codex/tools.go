@@ -2,6 +2,7 @@ package codex
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -68,15 +69,24 @@ func buildCodexAdditionalContext(model, effort string, tools *provider.ToolServe
 			Value: section,
 		}
 	}
-	ctx["xo_code_runtime"] = AdditionalContextEntry{
-		Kind: "application",
-		Value: provider.BuildRuntimeInstructions(provider.RuntimeInstructionInfo{
-			Harness:            "Codex",
-			Model:              model,
-			ReasoningEffort:    effort,
-			PullRequestLinking: tools.ForgeAvailable,
-			CustomInstructions: tools.CustomInstructions,
-		}),
+	runtime := provider.BuildRuntimeInstructions(provider.RuntimeInstructionInfo{
+		Harness:            "Codex",
+		Model:              model,
+		ReasoningEffort:    effort,
+		PullRequestLinking: tools.ForgeAvailable,
+		CustomInstructions: tools.CustomInstructions,
+	})
+	for start, index := 0, 0; start < len(runtime); index++ {
+		end := min(start+provider.CodexAdditionalContextValueMaxBytes, len(runtime))
+		for end < len(runtime) && !utf8.RuneStart(runtime[end]) {
+			end--
+		}
+		key := "xo_code_runtime"
+		if index > 0 {
+			key = fmt.Sprintf("xo_code_runtime_%04d", index)
+		}
+		ctx[key] = AdditionalContextEntry{Kind: "application", Value: runtime[start:end]}
+		start = end
 	}
 	return ctx
 }

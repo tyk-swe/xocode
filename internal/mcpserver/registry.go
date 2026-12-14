@@ -239,7 +239,7 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 	b.buildAll()
 
 	mode := scope.ExposureMode
-	sessionKey := string(scope.SessionID)
+	sessionKey := string(scope.SessionID) + "\x00" + string(scope.ThreadID)
 
 	if mode == "deferred" || mode == "deferred-proxy" {
 		mcp.AddTool(server, &mcp.Tool{

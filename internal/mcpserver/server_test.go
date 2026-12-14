@@ -2604,3 +2604,44 @@ func TestUploadedFilesSurviveRejectedSendsAndReachTheFirstTurn(t *testing.T) {
 		t.Fatal("a discarded upload could still be sent")
 	}
 }
+
+func TestDeferredBridgeLoadsSearchResultsForTheNextToolCall(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Deferred bridge")
+	tools.ExposureMode = "deferred"
+	fromAgent, toBridge := io.Pipe()
+	fromBridge, toAgent := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
+	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
+	lists := func(name string) bool {
+		for item, err := range session.Tools(ctx, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if item.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	const name = "xo_worktree_status"
+	if lists(name) {
+		t.Fatal("the initial tool list included worktree status before search")
+	}
+	search := func(query string) []mcpserver.ListedTool {
+		return reply[struct{ Tools []mcpserver.ListedTool }](t, session, mcpserver.ToolSearchName, map[string]any{"query": query}).Tools
+	}
+	found := search(name)
+	if len(found) == 0 || found[0].Name != name || !lists(name) {
+		t.Fatalf("search found %v but the bridge did not make the tool available", found)
+	}
+	if got := search("mcp__xo-code__xo_thread_read"); len(got) == 0 || got[0].Name != "xo_thread_read" || !lists("xo_thread_read") {
+		t.Fatalf("tool search could not resolve a provider-qualified name: %v", got)
+	}
+	if text, failed := call(t, session, name, nil); failed || !strings.Contains(text, "projectWorkspaceRoot") {
+		t.Fatalf("the first search result stopped working after another search: %s", text)
+	}
+}

@@ -711,6 +711,7 @@ func TestHelperProcess(t *testing.T) {
 				}
 				report, _ := json.Marshal(map[string]any{
 					"offered": offered,
+					"context": p.AdditionalContext,
 					"answers": []string{
 						elicit(provider.ToolServerName, map[string]any{}),
 						elicit(provider.ToolServerName, map[string]any{"title": map[string]any{"type": "string"}}),
@@ -2219,7 +2220,8 @@ func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *tes
 	t.Parallel()
 	ctx := context.Background()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
-	for _, tools := range []*provider.ToolServer{{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret"}, nil} {
+	custom := strings.Repeat("保留上下文", provider.CodexAdditionalContextValueMaxBytes/5) + " end of instructions"
+	for _, tools := range []*provider.ToolServer{{ForgeAvailable: true, CustomInstructions: custom, URL: "http://127.0.0.1:4/mcp", Token: "tool-secret"}, nil} {
 		t.Run(fmt.Sprintf("offered=%t", tools != nil), func(t *testing.T) {
 			threadID := domain.NewThreadID()
 			sess := providertest.OpenSession(t, ctx, newFakeCodexAdapter(t, "tool_server"), provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
@@ -2244,11 +2246,26 @@ func TestAgentToolsReachCodexThreadsAndOnlyTheirConfirmationsAreAutomatic(t *tes
 			providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, thread, "delegate this", policy, ""))
 			text, asked, notices := finishCodexTurn(t, sess, domain.ApprovalDecline)
 			var report struct {
-				Offered []string `json:"offered"`
-				Answers []string `json:"answers"`
+				Offered []string                          `json:"offered"`
+				Context map[string]AdditionalContextEntry `json:"context"`
+				Answers []string                          `json:"answers"`
 			}
 			if err := json.Unmarshal([]byte(text), &report); err != nil {
 				t.Fatalf("decode report %q: %v", text, err)
+			}
+
+			if tools != nil {
+				var instructions strings.Builder
+				for _, key := range slices.Sorted(maps.Keys(report.Context)) {
+					entry := report.Context[key]
+					if len(entry.Value) > provider.CodexAdditionalContextValueMaxBytes {
+						t.Fatalf("context %s is too large to send (%d bytes)", key, len(entry.Value))
+					}
+					instructions.WriteString(entry.Value)
+				}
+				if !strings.Contains(instructions.String(), custom) {
+					t.Fatal("the provider did not receive the complete custom instructions")
+				}
 			}
 
 			wantAnswers, wantAsked := []string{"accept", "cancel", "decline"}, 1

@@ -24,7 +24,7 @@ const ClaudeSendToUserInstructions = `
 
 Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with ` + "`send_to_user`" + `. Put everything else in your final reply.`
 
-const acpDeferredProxyInstructions = "Deferred xocode tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any xocode tool not declared directly (such as `xo_thread_*`, `xo_project_*`, `xo_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it."
+const acpDeferredProxyInstructions = "Deferred xocode tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. Use `tool_search` for tools available to this thread and `tool_call({ name, arguments })` to run them. Search by exact name for a missing schema."
 
 const acpMCPFallbackInstructions = "ACP fallback: if the xocode tools are absent and `XOCODE_ACP_MCP_BIN` is present, call them through the terminal: `\"$XOCODE_ACP_MCP_BIN\" acp-mcp-call orchestrator_capabilities '{}'`."
 
