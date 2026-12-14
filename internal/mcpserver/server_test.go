@@ -3343,3 +3343,29 @@ func TestDisconnectingFromAMaskedPromptAllowsRetry(t *testing.T) {
 		t.Fatalf("the retry lost the user response: %s", result.Status)
 	}
 }
+
+func TestMaskedPromptCanRetryWhenTheFirstRequestWasNeverSaved(t *testing.T) {
+	t.Parallel()
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
+	id, tools := runningThread(t, h, "Login")
+	session := agent(t, overHTTP(tools))
+	args := map[string]any{"label": "Value", "reason": "local test", "clientRequestId": "retry", "timeoutMs": 1}
+	if _, err := h.Store.DB().ExecContext(t.Context(), "PRAGMA query_only=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if !refused(session, "request_secret", args) {
+		t.Fatal("request succeeded when it could not be persisted")
+	}
+	if _, err := h.Store.DB().ExecContext(t.Context(), "PRAGMA query_only=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Status string }](t, session, "request_secret", args)
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || result.Status != string(orchestrator.SecretStatusTimedOut) || len(p.RuntimeRequests) != 1 || p.RuntimeRequests[0].Status != domain.RuntimeRequestExpired {
+		t.Fatalf("retry did not open exactly one prompt: %s, %d requests, %v", result.Status, len(p.RuntimeRequests), err)
+	}
+}

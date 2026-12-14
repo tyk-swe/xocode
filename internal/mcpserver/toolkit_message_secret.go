@@ -92,6 +92,12 @@ func (r *secretRequests) once(ctx context.Context, id string, ask func() (secret
 	return request.result, request.err
 }
 
+func (r *secretRequests) forget(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.requests, id)
+}
+
 func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestSecretInput) (secretResult, error) {
 	if err := requireThreadScope(b.scope, "request_secret"); err != nil {
 		return secretResult{}, err
@@ -129,7 +135,7 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 
 func (b *toolkitBuilder) askSecret(ctx context.Context, input requestSecretInput, delivery string) (secretResult, error) {
 	timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 600000, 3600000)) * time.Millisecond
-	_, resp, err := b.backend.Engine.Runtime.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
+	requestID, resp, err := b.backend.Engine.Runtime.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
 		Label:       input.Label,
 		Reason:      input.Reason,
 		URL:         input.URL,
@@ -138,6 +144,9 @@ func (b *toolkitBuilder) askSecret(ctx context.Context, input requestSecretInput
 		Fields:      input.Fields,
 	}, timeout)
 	if err != nil {
+		if requestID == "" && input.ClientRequestID != "" {
+			b.scope.secrets.forget(strings.TrimSpace(input.ClientRequestID))
+		}
 		return secretResult{}, mapOrchestratorError(err)
 	}
 	if resp.Status != orchestrator.SecretStatusSaved {
