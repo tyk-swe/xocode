@@ -204,7 +204,7 @@ func TestResolveProviderSwitchStrategy(t *testing.T) {
 	}
 }
 
-func TestBuildHandoffContiguousTruncationFileItemsAndDedup(t *testing.T) {
+func TestBuildHandoffKeepsTheRequestFileItemsAndDistinctReplies(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()
 	tid := domain.NewThreadID()
@@ -253,8 +253,8 @@ func TestBuildHandoffContiguousTruncationFileItemsAndDedup(t *testing.T) {
 	}
 
 	bounded := BuildHandoff(proj, 450)
-	if strings.Contains(bounded.SummaryText, "older small prompt") && !strings.Contains(bounded.SummaryText, "MIDDLE_HUGE_") {
-		t.Fatalf("truncation skipped a middle item and kept an older item before the gap:\n%s", bounded.SummaryText)
+	if !strings.Contains(bounded.SummaryText, "older small prompt") || !strings.Contains(bounded.SummaryText, "unique reply once") || !strings.Contains(bounded.SummaryText, "xo_thread_read") {
+		t.Fatalf("truncation must keep the original request, latest answer and a way to recover the gap:\n%s", bounded.SummaryText)
 	}
 
 	singleBig := &domain.ThreadProjection{
@@ -369,5 +369,26 @@ func TestBuildHandoffFidelityPendingMergeBackMissingThroughRunAndAttachmentCaps(
 	}
 	if capped.Attachments[len(capped.Attachments)-1].ID != manyAtts[len(manyAtts)-1].ID {
 		t.Fatalf("expected newest attachments kept when capped")
+	}
+}
+
+func TestHandoffPreservesOriginalAndLatestRequestsAroundAnOversizeReply(t *testing.T) {
+	t.Parallel()
+	tid := domain.NewThreadID()
+	middle := domain.NewTurnItemID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, Text: "Keep the stable API"},
+			{ID: middle, Type: domain.TurnItemAssistantMessage, ThreadID: tid, Text: strings.Repeat("long response ", 1000)},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tid, Text: "Continue the port"},
+		},
+	}
+	const budget = 1400
+	text := FormatAppContextNote(BuildHandoff(&proj, budget)).Text
+	for _, wanted := range []string{"Keep the stable API", "Continue the port", string(tid), string(middle), "xo_thread_read"} {
+		if !strings.Contains(text, wanted) || len(text) > budget {
+			t.Fatalf("missing %q or exceeded the budget: %s", wanted, text)
+		}
 	}
 }

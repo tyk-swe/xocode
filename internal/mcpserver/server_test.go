@@ -2173,3 +2173,85 @@ func TestSchedulingRetriesKeepEditsAndBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestReadingRecentDecisionsAndPagingBackThroughActivity(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Reader")
+	session := agent(t, overHTTP(tools))
+	target := h.CreateThread("Decisions").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"initial answer"}})
+	h.WaitForRun(target, *h.Send(target, "initial question").RunID)
+	h.Mock.EnqueueScript(mock.TurnScript{ToolCalls: []mock.ToolCallScript{{
+		Type: domain.TurnItemCommandExecution, Command: "cat notes", OutputChunks: []string{"abc한글XYZ"},
+	}}, TextDeltas: []string{"latest answer"}})
+	h.WaitForRun(target, *h.Send(target, "latest question").RunID)
+	type item struct {
+		Text           string
+		ItemID         string
+		Command        string
+		NextTextOffset *int
+	}
+	type page struct {
+		Items           []item
+		NextPosition    *int
+		EarlierPosition *int
+		HasMore         bool
+	}
+	newest := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "limit": 2})
+	if len(newest.Items) != 2 || newest.Items[0].Text != "latest question" || newest.Items[1].Text != "latest answer" || newest.EarlierPosition == nil || newest.HasMore {
+		t.Fatalf("expected the latest exchange with a cursor to older messages, got %+v", newest)
+	}
+	older := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "beforePosition": *newest.EarlierPosition, "limit": 2})
+	if len(older.Items) != 2 || older.Items[1].Text != "initial answer" || older.EarlierPosition != nil || older.NextPosition == nil {
+		t.Fatalf("older page %+v", older)
+	}
+	forward := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "afterPosition": *older.NextPosition, "limit": 1})
+	if !forward.HasMore || len(forward.Items) != 1 || forward.Items[0].Text != "latest question" {
+		t.Fatalf("forward page %+v", forward)
+	}
+	activity := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "view": "activity", "maxCharsPerItem": 4})
+	index := slices.IndexFunc(activity.Items, func(it item) bool { return it.Command == "cat notes" })
+	if index < 0 || activity.Items[index].NextTextOffset == nil {
+		t.Fatalf("command missing or cut off without a cursor %+v", activity)
+	}
+	part := activity.Items[index]
+	rest := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "itemId": part.ItemID, "textOffset": *part.NextTextOffset})
+	if len(rest.Items) != 1 || part.Text+rest.Items[0].Text != "abc한글XYZ" || rest.HasMore || rest.EarlierPosition != nil {
+		t.Fatalf("could not recover %q with %+v", part.Text, rest)
+	}
+}
+
+func TestQueueListsDeliveryOrderAndReadsPastThePreview(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Target")
+	_, tools := runningThread(t, h, "Sender")
+	session := agent(t, overHTTP(tools))
+	type sent struct{ RunID domain.RunID }
+	send := func(message string) domain.RunID {
+		return reply[sent](t, session, "xo_thread_send", map[string]any{"threadId": target, "mode": "queue", "message": message}).RunID
+	}
+	first := send("first")
+	prompt := strings.Repeat("文", 16001)
+	second := send(prompt)
+	if text, failed := call(t, session, "xo_queue", map[string]any{"action": "reorder", "threadId": target, "queuedRunId": second, "beforeRunId": first}); failed {
+		t.Fatal(text)
+	}
+	type entry struct {
+		QueuedRunID domain.RunID
+		Text        string
+		Truncated   bool
+	}
+	list := reply[struct {
+		Items      []entry
+		NextCursor *int
+	}](t, session, "xo_queue", map[string]any{"action": "list", "threadId": target, "limit": 1})
+	if len(list.Items) != 1 || list.Items[0].QueuedRunID != second || !list.Items[0].Truncated || !strings.HasPrefix(prompt, list.Items[0].Text) || list.NextCursor == nil {
+		t.Fatal("list should expose the next queued prompt and a complete Unicode prefix")
+	}
+	got := reply[entry](t, session, "xo_queue", map[string]any{"action": "read", "threadId": target, "queuedRunId": second})
+	if got.Text != prompt || got.Truncated {
+		t.Fatal("reading the queued prompt lost the end of the message")
+	}
+}

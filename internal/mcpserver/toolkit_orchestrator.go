@@ -37,7 +37,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_thread_list", b.handleThreadList, !b.scope.IsSubagent, readOnlyAnnotations(),
 		"List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.")
 	addTool(b, "xo_thread_read", b.handleThreadRead, true, readOnlyAnnotations(),
-		"Read a thread's details, recent runs, and paged messages or activity timeline.")
+		"Read the latest messages by default. For older ones pass beforePosition=earlierPosition. Read forward from afterPosition=-1, then nextPosition. Use activity for commands and file changes. To continue cut text pass itemId and textOffset=nextTextOffset.")
 	addTool(b, "xo_thread_update", b.handleThreadUpdate, true, writeAnnotations(false),
 		"Update a thread's title or tags, or set regenerateTitle to have its provider name it again from the conversation. Omit threadId for this thread.")
 	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
@@ -660,6 +660,12 @@ type threadListItem struct {
 	Model              string                    `json:"model"`
 	RuntimeMode        domain.RuntimeMode        `json:"runtimeMode"`
 	InteractionMode    domain.InteractionMode    `json:"interactionMode"`
+	Branch             string                    `json:"branch,omitempty"`
+	WorktreePath       string                    `json:"worktreePath,omitempty"`
+	ActiveRunID        *domain.RunID             `json:"activeRunId,omitempty"`
+	ParentThreadID     *domain.ThreadID          `json:"parentThreadId,omitempty"`
+	NeedsInput         bool                      `json:"needsInput,omitempty"`
+	QueuedRunCount     int                       `json:"queuedRunCount,omitempty"`
 	Settled            bool                      `json:"settled"`
 	Snoozed            bool                      `json:"snoozed"`
 	Pinned             bool                      `json:"pinned"`
@@ -719,11 +725,13 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 			Model:              sh.ModelSelection.Model,
 			RuntimeMode:        sh.RuntimeMode,
 			InteractionMode:    sh.InteractionMode,
-			Settled:            settled,
-			Snoozed:            snoozed,
-			Pinned:             sh.PinnedAt != nil,
-			CreatedAt:          sh.CreatedAt,
-			UpdatedAt:          sh.UpdatedAt,
+			Branch:             sh.Branch, WorktreePath: sh.WorktreePath, ActiveRunID: sh.ActiveRunID,
+			ParentThreadID: sh.Lineage.ParentThreadID, NeedsInput: sh.PendingRuntimeRequest != nil, QueuedRunCount: sh.QueuedRunCount,
+			Settled:   settled,
+			Snoozed:   snoozed,
+			Pinned:    sh.PinnedAt != nil,
+			CreatedAt: sh.CreatedAt,
+			UpdatedAt: sh.UpdatedAt,
 		})
 	}
 	total := len(filtered)
@@ -740,106 +748,6 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 		Threads:         filtered[start:end],
 		NextCursor:      nextCursor,
 		Total:           total,
-	}, nil
-}
-
-type threadReadInput struct {
-	ThreadID        string `json:"threadId"`
-	ItemID          string `json:"itemId,omitempty"`
-	TextOffset      int    `json:"textOffset,omitempty"`
-	View            string `json:"view,omitempty"`
-	AfterPosition   *int   `json:"afterPosition,omitempty"`
-	BeforePosition  *int   `json:"beforePosition,omitempty"`
-	Limit           int    `json:"limit,omitempty"`
-	RunLimit        int    `json:"runLimit,omitempty"`
-	MaxCharsPerItem int    `json:"maxCharsPerItem,omitempty"`
-}
-
-type threadReadTimelineItem struct {
-	Position       int                   `json:"position"`
-	ItemID         domain.TurnItemID     `json:"itemId"`
-	RunID          *domain.RunID         `json:"runId"`
-	Type           string                `json:"type"`
-	Status         domain.TurnItemStatus `json:"status"`
-	Title          string                `json:"title,omitempty"`
-	Text           string                `json:"text,omitempty"`
-	TextTruncated  bool                  `json:"textTruncated"`
-	NextTextOffset *int                  `json:"nextTextOffset,omitempty"`
-	UpdatedAt      time.Time             `json:"updatedAt"`
-}
-
-type threadReadOutput struct {
-	Thread       domain.AppThread         `json:"thread"`
-	Link         string                   `json:"link"`
-	RecentRuns   []domain.Run             `json:"recentRuns"`
-	Items        []threadReadTimelineItem `json:"items"`
-	NextPosition *int                     `json:"nextPosition"`
-	HasMore      bool                     `json:"hasMore"`
-}
-
-func (b *toolkitBuilder) handleThreadRead(ctx context.Context, input threadReadInput) (threadReadOutput, error) {
-	proj, err := b.targetProjection(ctx, input.ThreadID)
-	if err != nil {
-		return threadReadOutput{}, err
-	}
-	maxChars := clampPositiveInt(input.MaxCharsPerItem, 4000, 20000)
-	limit := clampPositiveInt(input.Limit, 50, 100)
-	runLimit := clampPositiveInt(input.RunLimit, 10, 50)
-
-	runs := proj.Runs[max(0, len(proj.Runs)-runLimit):]
-
-	items := make([]threadReadTimelineItem, 0, len(proj.TurnItems))
-	for pos, item := range proj.TurnItems {
-		if input.ItemID != "" && string(item.ID) != input.ItemID {
-			continue
-		}
-		if input.View == "messages" && item.Type != domain.TurnItemUserMessage && item.Type != domain.TurnItemAssistantMessage && item.Type != domain.TurnItemSendToUser {
-			continue
-		}
-		if input.AfterPosition != nil && pos <= *input.AfterPosition {
-			continue
-		}
-		if input.BeforePosition != nil && pos >= *input.BeforePosition {
-			continue
-		}
-		text := cmp.Or(item.Text, item.Output)
-		offset := min(max(input.TextOffset, 0), len(text))
-		sliceText := text[offset:]
-		var nextOff *int
-		if len(sliceText) > maxChars {
-			sliceText = sliceText[:maxChars]
-			nextOff = new(offset + maxChars)
-		}
-		items = append(items, threadReadTimelineItem{
-			Position:       pos,
-			ItemID:         item.ID,
-			RunID:          item.RunID,
-			Type:           string(item.Type),
-			Status:         item.Status,
-			Title:          item.Title,
-			Text:           sliceText,
-			TextTruncated:  nextOff != nil,
-			NextTextOffset: nextOff,
-			UpdatedAt:      item.UpdatedAt,
-		})
-		if len(items) >= limit {
-			break
-		}
-	}
-	var nextPos *int
-	if len(items) > 0 {
-		lastPos := items[len(items)-1].Position
-		if lastPos+1 < len(proj.TurnItems) {
-			nextPos = &lastPos
-		}
-	}
-	return threadReadOutput{
-		Thread:       proj.Thread,
-		Link:         formatThreadLink(proj.Thread.ID),
-		RecentRuns:   runs,
-		Items:        items,
-		NextPosition: nextPos,
-		HasMore:      nextPos != nil,
 	}, nil
 }
 

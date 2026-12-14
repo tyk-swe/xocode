@@ -14,7 +14,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_organize", b.handleThreadOrganize, true, writeAnnotations(true),
 		"Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.")
 	addTool(b, "xo_queue", b.handleQueue, true, writeAnnotations(true),
-		"Manage a thread's queued messages. Actions: list, read, edit, cancel, reorder, promote_to_steer.")
+		"List queued messages in delivery order. Read a full prompt by queuedRunId. Edit keeps attachments. Reorder before another run, or omit beforeRunId to move to the end. Only ordinary turns can steer.")
 	addTool(b, "xo_pending_request", b.handlePendingRequest, true, writeAnnotations(true),
 		"Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.")
 	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
@@ -111,23 +111,22 @@ type queueInput struct {
 }
 
 type queueEntry struct {
-	QueuedRunID domain.RunID `json:"queuedRunId"`
-	Text        string       `json:"text"`
-	Truncated   bool         `json:"truncated"`
+	QueuedRunID     domain.RunID `json:"queuedRunId"`
+	Text            string       `json:"text"`
+	Truncated       bool         `json:"truncated"`
+	Held            bool         `json:"held"`
+	FreshContext    bool         `json:"freshContext,omitempty"`
+	RequiresOutput  bool         `json:"requiresOutput,omitempty"`
+	AttachmentCount int          `json:"attachmentCount,omitempty"`
 }
 
-func queuedRunEntry(run domain.Run, messages []domain.ConversationMessage) queueEntry {
-	const previewLimit = 16000
-	for _, message := range messages {
-		if message.ID == run.UserMessageID {
-			return queueEntry{
-				QueuedRunID: run.ID,
-				Text:        message.Text[:min(len(message.Text), previewLimit)],
-				Truncated:   len(message.Text) > previewLimit,
-			}
-		}
+func queuedRunEntry(run domain.Run, message domain.ConversationMessage, preview bool) queueEntry {
+	entry := queueEntry{QueuedRunID: run.ID, Text: message.Text, Held: run.QueueHeld, FreshContext: run.FreshContext, RequiresOutput: run.OutputSchema != nil, AttachmentCount: len(message.Attachments)}
+	if preview {
+		text, next := textWindow(message.Text, 0, 16000)
+		entry.Text, entry.Truncated = text, next != nil
 	}
-	return queueEntry{QueuedRunID: run.ID}
+	return entry
 }
 
 func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any, error) {
@@ -141,28 +140,34 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		if err != nil {
 			return nil, err
 		}
-		items := []queueEntry{}
-		for _, r := range proj.Runs {
-			if r.Status == domain.RunStatusQueued {
-				items = append(items, queuedRunEntry(r, proj.Messages))
-			}
+		queued := proj.QueuedPrompts()
+		start := min(input.Cursor, len(queued))
+		end := min(start+clampPositiveInt(input.Limit, 50, 100), len(queued))
+		messages := make(map[domain.MessageID]domain.ConversationMessage, len(proj.Messages))
+		for _, m := range proj.Messages {
+			messages[m.ID] = m
 		}
-		limit := clampPositiveInt(input.Limit, 50, 100)
-		start := min(max(input.Cursor, 0), len(items))
-		end := min(start+limit, len(items))
+		items := make([]queueEntry, 0, end-start)
+		for _, r := range queued[start:end] {
+			items = append(items, queuedRunEntry(r, messages[r.UserMessageID], true))
+		}
 		var next *int
-		if end < len(items) {
+		if end < len(queued) {
 			next = &end
 		}
-		return map[string]any{"items": items[start:end], "nextCursor": next}, nil
+		return map[string]any{"items": items, "nextCursor": next}, nil
 	case "read":
 		proj, err := b.projection(ctx, tid)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range proj.Runs {
-			if string(r.ID) == input.QueuedRunID && r.Status == domain.RunStatusQueued {
-				return queuedRunEntry(r, proj.Messages), nil
+		for _, r := range proj.QueuedPrompts() {
+			if string(r.ID) == input.QueuedRunID {
+				for _, message := range proj.Messages {
+					if message.ID == r.UserMessageID {
+						return queuedRunEntry(r, message, false), nil
+					}
+				}
 			}
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
