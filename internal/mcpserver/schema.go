@@ -99,6 +99,14 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		field.MaxItems = new(domain.MaxAttachmentsPerMessage)
 		field.UniqueItems = true
 	}
+	if field := p["attachments"]; field != nil {
+		field.Types = nil
+		field.Type = "array"
+		field.MinItems = new(1)
+		field.MaxItems = new(domain.MaxAttachmentsPerMessage)
+		field.Items.Properties["id"].MinLength = new(1)
+		describeUpload(field.Items.Properties)
+	}
 	if field := p["number"]; field != nil {
 		field.Minimum = new(1.0)
 	}
@@ -109,6 +117,8 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		field.Description = "Select a provider instance and model. For the current selection, options override inherited values and an empty options object clears them."
 	}
 	switch any(new(In)).(type) {
+	case *prepareUploadInput:
+		describeUpload(p["upload"].Properties)
 	case *envPrefsUpdateInput:
 		choices(p["followUpBehavior"], config.FollowUpBehaviorSteer, config.FollowUpBehaviorQueue)
 	case *mcpServerUpdateInput:
@@ -220,6 +230,14 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	case *commentIssueInput:
 		choices(p["audience"], "internal", "public")
 	}
+}
+
+func describeUpload(p map[string]*jsonschema.Schema) {
+	choices(p["type"], string(domain.AttachmentKindImage), string(domain.AttachmentKindFile))
+	p["name"].MinLength = new(1)
+	p["name"].MaxLength = new(255)
+	p["sizeBytes"].Minimum = new(1.0)
+	p["sizeBytes"].Maximum = new(float64(domain.MaxFileAttachmentBytes))
 }
 
 func describeModes(fields map[string]*jsonschema.Schema, inherit bool) {

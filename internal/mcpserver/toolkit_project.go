@@ -308,9 +308,9 @@ type threadLaunchInput struct {
 	InteractionMode   string                    `json:"interactionMode,omitempty"`
 	WorkspaceStrategy *domain.WorkspaceStrategy `json:"workspaceStrategy,omitempty" jsonschema:"Root by default. Choose worktree with baseRef and startFromOrigin to fetch a remote branch. For existing_worktree provide worktreePath."`
 	Message           string                    `json:"message,omitempty"`
-	AttachmentIDs     []string                  `json:"attachmentIds,omitempty" jsonschema:"Pending uploads from xo_attachment_prepare_upload to include in the first turn."`
-	OutputSchema      map[string]any            `json:"outputSchema,omitempty"`
-	ClientRequestID   string                    `json:"clientRequestId,omitempty"`
+	messageUploads
+	OutputSchema    map[string]any `json:"outputSchema,omitempty"`
+	ClientRequestID string         `json:"clientRequestId,omitempty"`
 }
 
 func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLaunchInput) (any, error) {
@@ -405,7 +405,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 			createIn.Branch = input.WorkspaceStrategy.Branch
 		}
 	}
-	proj, err := withUploads(ctx, b, cmdID, input.AttachmentIDs, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
+	proj, err := withUploads(ctx, b, cmdID, input.messageUploads, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		if input.Scratch {
 			dir, err := os.MkdirTemp("", "xocode-scratch-*")
 			if err != nil {
@@ -437,7 +437,7 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 func launchResult(proj domain.ThreadProjection, input threadLaunchInput) map[string]any {
 	var runID *domain.RunID
 	var status *domain.RunStatus
-	if (strings.TrimSpace(input.Message) != "" || len(input.AttachmentIDs) > 0) && len(proj.Runs) > 0 {
+	if (strings.TrimSpace(input.Message) != "" || len(input.AttachmentIDs)+len(input.Attachments) > 0) && len(proj.Runs) > 0 {
 		runID = &proj.Runs[0].ID
 		status = &proj.Runs[0].Status
 	}

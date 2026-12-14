@@ -1898,6 +1898,15 @@ func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
 	if len(found.Matches) != 1 || found.Matches[0].Title != got.Title {
 		t.Fatalf("could not find the renamed thread: %+v", found)
 	}
+	list := reply[struct {
+		Threads []struct {
+			Title string
+			Tags  []string
+		}
+	}](t, session, "xo_thread_list", map[string]any{"titleContains": "keep this"})
+	if len(list.Threads) != 1 || list.Threads[0].Title != got.Title || !slices.Equal(list.Threads[0].Tags, got.Tags) {
+		t.Fatalf("thread list lost metadata after a rename: %+v", list)
+	}
 }
 
 func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
@@ -2232,6 +2241,12 @@ func TestSchedulingRetriesKeepEditsAndBindings(t *testing.T) {
 	if edit.BoundThreadID != nil || again.ID != task.ID || again.Enabled || again.Prompt != edit.Prompt || again.BoundThreadID != nil {
 		t.Fatalf("replaying a create should leave the edited task alone, got %+v", again)
 	}
+	type savedTasks struct{ Tasks []domain.ScheduledTask }
+	listed := reply[savedTasks](t, client, "list_scheduled_tasks", nil)
+	detail := reply[savedTasks](t, client, "list_scheduled_tasks", map[string]any{"scheduledTaskId": task.ID})
+	if len(listed.Tasks) != 1 || listed.Tasks[0].Prompt != "" || len(detail.Tasks) != 1 || detail.Tasks[0].Prompt != edit.Prompt || detail.Tasks[0].Enabled {
+		t.Fatalf("list and detail should describe one edited task without listing its prompt: %+v %+v", listed, detail)
+	}
 	_, second := runningThread(t, h, "Second")
 	if other := reply[domain.ScheduledTask](t, agent(t, overHTTP(second)), "schedule_task", args); other.ID == task.ID {
 		t.Fatal("different callers shared a retry key")
@@ -2534,6 +2549,13 @@ func (stackHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentit
 	return forge.PullRequestReadResult{PullRequestIdentity: id, Title: head, State: state, BaseBranch: base, HeadBranch: head, HeadSHA: "test-head", ChecksPending: 1, CommentCount: 7, ReviewThreads: []forge.PullRequestReviewThread{{ID: "resolved", IsResolved: true}, {ID: "open"}}}, nil
 }
 
+func (stackHost) CILogs(_ context.Context, _ string, id forge.PullRequestIdentity, check string, lines int) ([]forge.CheckLogEntry, error) {
+	if id != examplePR || check != "build" || lines != 12 {
+		return nil, errors.New("wrong job or line range")
+	}
+	return []forge.CheckLogEntry{{Name: check, Log: new("build failed"), Truncated: true}}, nil
+}
+
 func TestRewatchingKeepsTheOriginalWatchAndListsTheStack(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
@@ -2567,6 +2589,26 @@ func TestRewatchingKeepsTheOriginalWatchAndListsTheStack(t *testing.T) {
 		if pr.Number == 7 && (pr.WatchUntil != domain.PullRequestWatchUntilMerged || pr.LastCommentCount != 7 || pr.HeadSHA != "test-head") {
 			t.Fatalf("lost watch detail %+v", pr)
 		}
+	}
+	log := reply[struct{ Checks []forge.CheckLogEntry }](t, client, "ci_logs", map[string]any{"url": url(7), "check": "build", "tailLines": 12})
+	if len(log.Checks) != 1 || log.Checks[0].Log == nil || *log.Checks[0].Log != "build failed" || !log.Checks[0].Truncated {
+		t.Fatalf("agent lost the tail or truncation flag: %v", log.Checks)
+	}
+	off := reply[watch](t, client, "unwatch_pull_request", map[string]any{"number": 7})
+	if off.Watching || !off.WasWatching {
+		t.Fatalf("unwatch failed: %+v", off)
+	}
+	linked := reply[struct {
+		LinkedCount, AlreadyLinkedCount int
+		InvalidURLs                     []string
+	}](t, client, "link_pull_requests", map[string]any{"urls": []string{url(7), url(8), url(9), "bad"}})
+	if linked.LinkedCount != 1 || linked.AlreadyLinkedCount != 2 || !slices.Equal(linked.InvalidURLs, []string{"bad"}) {
+		t.Fatalf("batch link result: %+v", linked)
+	}
+	cleanup := reply[struct{ UnlinkedCount, Remaining int }](t, client, "unlink_pull_requests", map[string]any{"states": []string{"open"}})
+	remaining := reply[page](t, client, "list_thread_pull_requests", nil)
+	if cleanup.UnlinkedCount != 2 || cleanup.Remaining != 1 || len(remaining.PullRequests) != 1 || remaining.PullRequests[0].Number != 9 {
+		t.Fatalf("bulk unlink lost a PR with unknown state: %+v %+v", cleanup, remaining)
 	}
 }
 
@@ -2674,6 +2716,43 @@ func TestUploadedFilesSurviveRejectedSendsAndReachTheFirstTurn(t *testing.T) {
 	}
 	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": batch}) {
 		t.Fatal("accepted consumed uploads")
+	}
+	name := "followup.txt"
+	content := "data for " + name
+	prepared := reply[struct {
+		UploadURL, AttachmentID string
+		ExpiresAt               int64
+	}](t, client, "xo_attachment_prepare_upload", map[string]any{
+		"upload": map[string]any{"type": "file", "name": name, "sizeBytes": len(content), "mimeType": "text/plain"},
+	})
+	if prepared.ExpiresAt <= time.Now().UnixMilli() {
+		t.Fatal("upload URL was already expired")
+	}
+	for _, body := range []string{"partial", content} {
+		resp, err := http.Post(prepared.UploadURL, "text/plain", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if (resp.StatusCode == http.StatusOK) != (body == content) {
+			t.Fatalf("upload of %d bytes got %d", len(body), resp.StatusCode)
+		}
+	}
+	ref := map[string]any{"type": "file", "id": prepared.AttachmentID, "name": name, "mimeType": "text/plain", "sizeBytes": 1}
+	attached := map[string]any{"threadId": start.ThreadID, "attachments": []map[string]any{ref}}
+	if !refused(client, "xo_thread_send_attachments", attached) {
+		t.Fatal("accepted a descriptor for the wrong number of bytes")
+	}
+	ref["sizeBytes"] = len(content)
+	sent := reply[struct {
+		RunID  domain.RunID
+		Status string
+	}](t, client, "xo_thread_send_attachments", attached)
+	h.WaitForRun(start.ThreadID, sent.RunID)
+	deliveries := h.Mock.StartCalls()
+	followup := deliveries[len(deliveries)-1].Message.Attachments
+	if sent.Status == "" || len(followup) != 1 || followup[0].Name != "followup.txt" {
+		t.Fatalf("attachment did not reach an existing thread: %+v %v", sent, followup)
 	}
 	last := upload("last.txt")
 	reply[struct{}](t, client, "xo_attachment_discard", map[string]any{"attachmentId": last})

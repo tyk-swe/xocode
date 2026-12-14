@@ -74,6 +74,10 @@ func (u *uploadStore) prepare(token string, up pendingUpload) (string, bool) {
 	if u.baseURL == "" {
 		return "", false
 	}
+	now := time.Now()
+	maps.DeleteFunc(u.items, func(_ string, previous pendingUpload) bool {
+		return previous.Path == "" && !previous.ExpiresAt.After(now)
+	})
 	u.items[token] = up
 	return u.baseURL, true
 }
@@ -82,14 +86,14 @@ func (u *uploadStore) destination(token string) (string, string, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	return u.configDir, up.Name, ok && up.Path == "" && u.configDir != ""
+	return u.configDir, up.Name, ok && up.Path == "" && u.configDir != "" && up.ExpiresAt.After(time.Now())
 }
 
-func (u *uploadStore) attachFile(token, path string) bool {
+func (u *uploadStore) attachFile(token, path string, size int64) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	if !ok || up.Path != "" {
+	if !ok || up.Path != "" || up.SizeBytes > 0 && up.SizeBytes != size || up.Type == domain.AttachmentKindImage && size > domain.MaxImageAttachmentBytes {
 		return false
 	}
 	up.Path = path
@@ -260,9 +264,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := io.Copy(file, io.LimitReader(r.Body, maxUploadBytes+1))
 	closeErr := file.Close()
-	if err != nil || closeErr != nil || n == 0 || n > maxUploadBytes || !s.uploads.attachFile(token, path) {
+	if err != nil || closeErr != nil || n == 0 || n > maxUploadBytes || !s.uploads.attachFile(token, path, n) {
 		_ = os.RemoveAll(dir)
-		http.Error(w, "empty, invalid, duplicate or oversized upload", http.StatusBadRequest)
+		http.Error(w, "empty, wrong size, duplicate or oversized upload", http.StatusBadRequest)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

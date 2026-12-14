@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -45,10 +46,11 @@ func (b Backend) homeDir() string {
 }
 
 type pendingUpload struct {
-	ID    string
-	Name  string
-	Owner domain.ThreadID
-	Path  string
+	uploadInfo
+	ID        string
+	ExpiresAt time.Time
+	Owner     domain.ThreadID
+	Path      string
 }
 
 var implementation = &mcp.Implementation{Name: provider.ToolServerName, Version: "2"}
