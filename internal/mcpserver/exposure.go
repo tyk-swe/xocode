@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
@@ -94,7 +96,7 @@ func (e *exposureTracker) markLoaded(sessionID string, names []string) {
 
 func (e *exposureTracker) search(sessionID, query, mode string, catalog []SearchableTool) []ListedTool {
 	terms := tokenizeQuery(query)
-	if mode == "deferred-proxy" && slices.ContainsFunc(terms, func(t string) bool {
+	if slices.ContainsFunc(terms, func(t string) bool {
 		return t == "remind" || t == "reminder" || t == "reminders"
 	}) {
 		terms = append(terms, "schedule_task")
@@ -159,7 +161,11 @@ func (e *exposureTracker) search(sessionID, query, mode string, catalog []Search
 }
 
 func tokenizeQuery(query string) []string {
-	return strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+	lower := strings.ToLower(query)
+	for _, server := range []string{provider.ToolServerName, provider.ToolDirectServerName} {
+		lower = strings.ReplaceAll(lower, "mcp__"+server+"__", "")
+	}
+	return strings.FieldsFunc(lower, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	})
 }

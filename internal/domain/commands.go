@@ -62,6 +62,7 @@ const (
 	CmdCheckpointRollbackFail     CommandType = "checkpoint.rollback.fail"
 
 	CmdDelegatedTaskRequest     CommandType = "delegated_task.request"
+	CmdDelegatedTaskQuestion    CommandType = "delegated_task.question"
 	CmdDelegatedTaskComplete    CommandType = "delegated_task.complete"
 	CmdDelegatedTaskWakePolicy  CommandType = "delegated_task.wake-policy"
 	CmdDelegatedTaskAcknowledge CommandType = "delegated_task.completion-delivery.acknowledge"
@@ -137,7 +138,7 @@ type InitialMessageInput struct {
 	Text              string             `json:"text"`
 	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
 	WorkspaceStrategy *WorkspaceStrategy `json:"workspaceStrategy,omitempty"`
-	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitzero"`
 }
 
 type ThreadArchiveCommand struct {
@@ -155,9 +156,10 @@ type ThreadDeleteCommand struct {
 
 type ThreadMetadataUpdateCommand struct {
 	BaseCommand
-	Title        *string `json:"title,omitempty"`
-	Branch       *string `json:"branch,omitempty"`
-	WorktreePath *string `json:"worktreePath,omitempty"`
+	Tags         []string `json:"tags,omitzero"`
+	Title        *string  `json:"title,omitempty"`
+	Branch       *string  `json:"branch,omitempty"`
+	WorktreePath *string  `json:"worktreePath,omitempty"`
 }
 
 type ThreadWorkspaceMoveCommand struct {
@@ -245,14 +247,15 @@ type ThreadStopCommand struct {
 
 type ThreadForkCommand struct {
 	BaseCommand
-	SourceThreadID ThreadID              `json:"sourceThreadId"`
-	TargetThreadID ThreadID              `json:"targetThreadId"`
-	SourcePoint    ThreadForkSourcePoint `json:"sourcePoint"`
-	Title          string                `json:"title,omitempty"`
-	ModelSelection *ModelSelection       `json:"modelSelection,omitempty"`
-	Workspace      *WorkspaceStrategy    `json:"workspace,omitempty"`
-	CreatedBy      Actor                 `json:"createdBy"`
-	CreationSource CreationSource        `json:"creationSource"`
+	PermissionCeiling *PermissionCeiling    `json:"permissionCeiling,omitempty"`
+	SourceThreadID    ThreadID              `json:"sourceThreadId"`
+	TargetThreadID    ThreadID              `json:"targetThreadId"`
+	SourcePoint       ThreadForkSourcePoint `json:"sourcePoint"`
+	Title             string                `json:"title,omitempty"`
+	ModelSelection    *ModelSelection       `json:"modelSelection,omitempty"`
+	Workspace         *WorkspaceStrategy    `json:"workspace,omitempty"`
+	CreatedBy         Actor                 `json:"createdBy"`
+	CreationSource    CreationSource        `json:"creationSource"`
 }
 
 type ThreadMergeBackCommand struct {
@@ -275,7 +278,7 @@ type MessageDispatchCommand struct {
 	DeliveryIntent    string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
 	ExplicitQueue     bool               `json:"explicitQueue,omitempty"`
 	FreshContext      bool               `json:"freshContext,omitempty"`
-	OutputSchema      map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema      map[string]any     `json:"outputSchema,omitzero"`
 	CreatedBy         Actor              `json:"createdBy"`
 	CreationSource    CreationSource     `json:"creationSource"`
 	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
@@ -437,6 +440,7 @@ type DelegatedTaskDisposeCommand struct {
 
 type SubagentStopCommand struct {
 	BaseCommand
+	Reason     string `json:"reason,omitempty"`
 	RunID      RunID  `json:"runId"`
 	SubagentID NodeID `json:"subagentId"`
 }

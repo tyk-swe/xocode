@@ -149,6 +149,9 @@ func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderE
 	case provider.EventTurnTerminal:
 		return e.ingestTurnTerminal(change, ev)
 
+	case provider.EventBackgroundTasksEnded:
+		return endBackgroundWaits(change, ev.ProviderSessionID, ev.EndedTaskIDs)
+
 	case provider.EventSessionExited:
 		return e.ingestSessionExited(change, ev)
 
@@ -462,6 +465,9 @@ func (e *Runtime) ingestTurnTerminal(change *threadChange, ev provider.ProviderE
 }
 
 func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
+	if err := endBackgroundWaits(change, ev.ProviderSessionID, nil); err != nil {
+		return err
+	}
 	det := domain.ProviderSessionDetached{
 		ProviderSessionID: ev.ProviderSessionID,
 		DetachedAt:        change.now,

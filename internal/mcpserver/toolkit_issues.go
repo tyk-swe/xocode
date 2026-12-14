@@ -5,17 +5,17 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 func (b *toolkitBuilder) registerIssueTools() {
 	hasIssues := b.backend.Forge != nil && b.scope.ForgeAvailable || b.scope.IssueTracker
 
 	addTool(b, "list_issues", b.handleListIssues, hasIssues, openWorldAnnotations(true, false),
-		"List issues in a project's tracker, newest updated first.")
+		"List the most recently updated issues. Continue with nextCursor. If truncated without a cursor, narrow the query.")
 	addTool(b, "read_issue", b.handleReadIssue, hasIssues, openWorldAnnotations(true, false),
 		"Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.")
 	addHostTool(b, "create_issue", b.handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
@@ -33,6 +33,7 @@ func (b *toolkitBuilder) registerIssueTools() {
 }
 
 type listIssuesInput struct {
+	Cursor    int    `json:"cursor,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
 	State     string `json:"state,omitempty"`
 	Query     string `json:"query,omitempty"`
@@ -87,11 +88,13 @@ func (b *toolkitBuilder) handleListIssues(ctx context.Context, input listIssuesI
 	if err != nil {
 		return nil, err
 	}
-	items, err := issues.ListIssues(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
+	items, next, more, err := hostPage(input.Cursor, input.Limit, func(n int) ([]forge.IssueItem, error) {
+		return issues.ListIssues(ctx, cwd, input.State, input.Query, n)
+	})
 	if err != nil {
-		return nil, forgeFailure(err)
+		return nil, err
 	}
-	return map[string]any{"issues": items}, nil
+	return map[string]any{"issues": items, "nextCursor": next, "truncated": more}, nil
 }
 
 type issueTargetInput struct {
@@ -206,7 +209,13 @@ func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, i
 
 func (b *toolkitBuilder) storedIssue(ctx context.Context, tid domain.ThreadID, input issueTargetInput) (domain.ThreadLinkedIssue, error) {
 	issue := issueFromURL(input)
-	issues, _ := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
+	if issue.Key == "" {
+		return domain.ThreadLinkedIssue{}, fail(ErrCodeInvalidRequest, "url or key is required")
+	}
+	issues, err := b.backend.Store.ThreadLinks().ListIssues(ctx, tid)
+	if err != nil {
+		return domain.ThreadLinkedIssue{}, err
+	}
 	matches := slices.DeleteFunc(issues, func(linked domain.ThreadLinkedIssue) bool {
 		return !strings.EqualFold(strings.TrimPrefix(linked.Key, "#"), strings.TrimPrefix(issue.Key, "#")) ||
 			cmp.Or(issue.Scope, linked.Scope) != linked.Scope || cmp.Or(issue.Host, linked.Host) != linked.Host
@@ -230,12 +239,26 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return nil, err
 	}
-	if err := b.backend.Store.ThreadLinks().UpsertIssue(ctx, tid, domain.ThreadLinkedIssue{
-		Host: issue.Host, Scope: issue.Scope, Key: issue.Key, URL: issue.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
-	}); err != nil {
+	var linked bool
+	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
+		links := tx.ThreadLinks()
+		current, err := links.ListIssues(ctx, tid)
+		if err != nil {
+			return err
+		}
+		linked = slices.ContainsFunc(current, func(link domain.ThreadLinkedIssue) bool {
+			return link.Host == issue.Host && link.Scope == issue.Scope && link.Key == issue.Key
+		})
+		if linked {
+			return nil
+		}
+		issue.Source = "agent"
+		return links.UpsertIssue(ctx, tid, issue)
+	})
+	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	return map[string]any{"host": issue.Host, "scope": issue.Scope, "key": issue.Key, "url": issue.URL, "alreadyLinked": false}, nil
+	return map[string]any{"host": issue.Host, "scope": issue.Scope, "key": issue.Key, "url": issue.URL, "alreadyLinked": linked}, nil
 }
 
 func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTargetInput) (any, error) {

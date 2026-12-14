@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -257,4 +258,76 @@ func parseWorktreeListPorcelainZ(data []byte) []WorktreeInfo {
 	}
 	flush()
 	return result
+}
+
+func FetchWorktreeBase(ctx context.Context, repo, base string) (string, error) {
+	configured, err := runGitArgs(ctx, repo, "worktree.remotes", 0, "remote")
+	if err != nil {
+		return "", err
+	}
+	remotes := strings.Fields(string(configured.stdout))
+	remote, branch := "origin", strings.TrimPrefix(strings.TrimSpace(base), "refs/remotes/")
+	if prefix, rest, ok := strings.Cut(branch, "/"); ok && slices.Contains(remotes, prefix) {
+		remote, branch = prefix, rest
+	}
+	if !slices.Contains(remotes, remote) {
+		return "", fmt.Errorf("worktree base needs a configured remote %q", remote)
+	}
+	if branch == "" || branch == "HEAD" {
+		head, err := runGitArgs(ctx, repo, "worktree.remote-head", 0, "ls-remote", "--symref", "--", remote, "HEAD")
+		if err != nil {
+			return "", err
+		}
+		name, _, _ := strings.Cut(string(head.stdout), "\t")
+		ref, ok := strings.CutPrefix(name, "ref: refs/heads/")
+		if !ok {
+			return "", fmt.Errorf("could not determine the default branch of %s", remote)
+		}
+		branch = ref
+	}
+	source := "refs/heads/" + branch
+	if _, err := runGitArgs(ctx, repo, "worktree.base", 0, "check-ref-format", source); err != nil {
+		return "", fmt.Errorf("invalid remote branch %q", branch)
+	}
+	tracking := "refs/remotes/" + remote + "/" + branch
+	if _, err := runGitArgs(ctx, repo, "worktree.fetch", 0, "fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", remote, "+"+source+":"+tracking); err != nil {
+		return "", err
+	}
+	commit, found, err := resolveCommitRef(ctx, repo, tracking, defaultCommandTimeout)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("no commit for %s/%s", remote, branch)
+	}
+	return commit, nil
+}
+
+type BranchRef struct {
+	Branch string `json:"branch"`
+	Path   string `json:"path,omitempty"`
+	Head   string `json:"head"`
+	Remote bool   `json:"remote"`
+}
+
+func ListBranches(ctx context.Context, repo string) ([]BranchRef, error) {
+	res, err := runGitArgs(ctx, repo, "worktree.branches", 0, "--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)%00%(worktreepath)%00", "refs/heads/", "refs/remotes/")
+	if err != nil {
+		return nil, err
+	}
+	var refs []BranchRef
+	for data := res.stdout; len(data) > 0; {
+		fields := bytes.SplitN(data, []byte{0}, 5)
+		if len(fields) < 5 {
+			return nil, fmt.Errorf("incomplete branch information from git")
+		}
+		data = bytes.TrimPrefix(fields[4], []byte("\n"))
+		if len(fields[2]) != 0 {
+			continue
+		}
+		ref := string(fields[0])
+		name, remote := strings.CutPrefix(ref, "refs/remotes/")
+		refs = append(refs, BranchRef{Branch: strings.TrimPrefix(name, "refs/heads/"), Path: string(fields[3]), Head: string(fields[1]), Remote: remote})
+	}
+	return refs, nil
 }

@@ -74,6 +74,7 @@ type ThreadShell struct {
 	ID                        ThreadID                      `json:"id"`
 	ProjectID                 ProjectID                     `json:"projectId"`
 	Title                     string                        `json:"title"`
+	Tags                      []string                      `json:"tags,omitempty"`
 	ProviderInstanceID        ProviderInstanceID            `json:"providerInstanceId"`
 	ModelSelection            ModelSelection                `json:"modelSelection"`
 	RuntimeMode               RuntimeMode                   `json:"runtimeMode"`
@@ -297,6 +298,14 @@ func (p ThreadProjection) followsUp(run Run, chain []RunID, interleaved bool) bo
 }
 
 func (p ThreadProjection) taskSpawnerOfReport(run Run) (RunID, bool) {
+	if run.DelegatedTaskID != nil {
+		for _, task := range p.Subagents {
+			if task.ID == *run.DelegatedTaskID && task.RunID != nil {
+				return *task.RunID, true
+			}
+		}
+		return "", false
+	}
 	report := slices.IndexFunc(p.Messages, func(message ConversationMessage) bool {
 		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
 	})
@@ -318,6 +327,9 @@ func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
 }
 
 func (p ThreadProjection) AwaitsDelegatedWork(sent Run) bool {
+	if slices.ContainsFunc(p.Thread.BackgroundWaits, func(wait BackgroundWaitTask) bool { return wait.Awaited && wait.RunID == sent.ID }) {
+		return true
+	}
 	followUps := p.FollowUpRuns(sent)
 	if slices.ContainsFunc(followUps, func(run Run) bool { return IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld }) {
 		return true
@@ -356,6 +368,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		ID:                        p.Thread.ID,
 		ProjectID:                 p.Thread.ProjectID,
 		Title:                     p.Thread.Title,
+		Tags:                      slices.Clone(p.Thread.Tags),
 		ProviderInstanceID:        p.Thread.ProviderInstanceID,
 		ModelSelection:            p.Thread.ModelSelection,
 		RuntimeMode:               p.Thread.RuntimeMode,

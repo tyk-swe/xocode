@@ -5,13 +5,51 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 type OutboxStore struct {
-	exec dbExecutor
+	exec       dbExecutor
+	mu         sync.Mutex
+	statements map[string]*sql.Stmt
+}
+
+func (s *OutboxStore) poll(ctx context.Context, query string, args ...any) (*sql.Row, error) {
+	db, ok := s.exec.(*sql.DB)
+	if !ok {
+		return s.exec.QueryRowContext(ctx, query, args...), nil
+	}
+	stmt, err := s.preparePoll(ctx, db, query)
+	if err != nil {
+		return nil, err
+	}
+	return stmt.QueryRowContext(ctx, args...), nil
+}
+
+func (s *OutboxStore) preparePoll(ctx context.Context, db *sql.DB, query string) (*sql.Stmt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stmt := s.statements[query]; stmt != nil {
+		return stmt, nil
+	}
+	stmt, err := db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	s.statements[query] = stmt
+	return stmt, nil
+}
+
+func (s *OutboxStore) closeStatements() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, stmt := range s.statements {
+		_ = stmt.Close()
+	}
+	clear(s.statements)
 }
 
 type ProcessLossReconcileResult struct {
@@ -151,9 +189,7 @@ func (s *OutboxStore) claimNextFiltered(
 			args = append(args, string(t))
 		}
 	}
-	return queryOne(
-		ctx, s.exec, "outbox claim next", scanOutboxRow,
-		`UPDATE outbox_effects
+	row, err := s.poll(ctx, `UPDATE outbox_effects
 		SET
 			status = 'running',
 			attempt_count = attempt_count + 1,
@@ -169,9 +205,11 @@ func (s *OutboxStore) claimNextFiltered(
 			ORDER BY candidate.available_at ASC, candidate.seq ASC
 			LIMIT 1
 		)
-		RETURNING `+outboxColumns,
-		args...,
-	)
+		RETURNING `+outboxColumns, args...)
+	if err != nil {
+		return domain.OutboxEffect{}, false, fmt.Errorf("outbox claim next: %w", err)
+	}
+	return scanOne(row, "outbox claim next", scanOutboxRow)
 }
 
 func (s *OutboxStore) NextClaimableAtOfTypes(ctx context.Context, types []domain.OutboxEffectType) (*time.Time, error) {
@@ -185,14 +223,15 @@ func (s *OutboxStore) NextClaimableAtOfTypes(ctx context.Context, types []domain
 		}
 	}
 	var avail sql.NullString
-	err := s.exec.QueryRowContext(
-		ctx,
-		`SELECT MIN(candidate.available_at)
+	row, err := s.poll(ctx, `SELECT MIN(candidate.available_at)
 		FROM outbox_effects AS candidate
 		WHERE candidate.status = 'pending'`+typeFilter+` AND `+outboxLaneUnblockedSQL,
 		args...,
-	).Scan(&avail)
+	)
 	if err != nil {
+		return nil, fmt.Errorf("outbox next claimable at: %w", err)
+	}
+	if err := row.Scan(&avail); err != nil {
 		return nil, fmt.Errorf("outbox next claimable at: %w", err)
 	}
 	return parseNullTime(avail)

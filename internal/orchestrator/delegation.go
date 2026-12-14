@@ -158,13 +158,16 @@ func (p CommandPolicy) delegatingRun(parent *domain.ThreadProjection, cmd domain
 	return *active, nil
 }
 
-func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
+func InheritModelSelection(requested, parent domain.ModelSelection) domain.ModelSelection {
 	instance := cmp.Or(requested.InstanceID, parent.InstanceID)
 	if instance != parent.InstanceID || cmp.Or(requested.Model, parent.Model) != parent.Model {
 		return domain.ModelSelection{InstanceID: instance, Model: requested.Model, Options: requested.Options}
 	}
-	if len(requested.Options) == 0 {
+	if requested.Options == nil {
 		return parent
+	}
+	if len(requested.Options) == 0 {
+		return domain.ModelSelection{InstanceID: instance, Model: parent.Model}
 	}
 	options := maps.Clone(requested.Options)
 	for name, value := range parent.Options {
@@ -176,7 +179,7 @@ func taskModel(requested, parent domain.ModelSelection) domain.ModelSelection {
 }
 
 func (e *Delegation) taskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand) (taskSettings, error) {
-	model := taskModel(cmd.ModelSelection, parent.ModelSelection)
+	model := InheritModelSelection(cmd.ModelSelection, parent.ModelSelection)
 	adapter, err := e.registry.MustGet(model.InstanceID)
 	if err != nil {
 		return taskSettings{}, err
@@ -187,7 +190,7 @@ func (e *Delegation) taskSettings(parent domain.AppThread, cmd domain.DelegatedT
 func (p CommandPolicy) DecideTaskSettings(parent domain.AppThread, cmd domain.DelegatedTaskRequestCommand, model domain.ModelSelection, driver domain.ProviderDriverKind, caps domain.ProviderCapabilities) (taskSettings, error) {
 	runtimeMode := cmp.Or(cmd.RuntimeMode, parent.RuntimeMode)
 	interactionMode := cmp.Or(cmd.InteractionMode, parent.InteractionMode)
-	if err := p.validateModes(runtimeMode, interactionMode, model.InstanceID, caps); err != nil {
+	if err := p.ValidateModes(runtimeMode, interactionMode, model.InstanceID, caps); err != nil {
 		return taskSettings{}, err
 	}
 	if domain.TightensPermissions(runtimeMode, parent.RuntimeMode, interactionMode, parent.InteractionMode) {
@@ -244,7 +247,7 @@ func (p CommandPolicy) DecideDelegatedTask(change, childChange *threadChange, d 
 	now, parent := change.now, change.proj
 	cmd := d.command
 	parentID := parent.Thread.ID
-	childID, nodeID, runID := d.childID, d.ids.node, d.run.ID
+	childID := d.childID
 	title := cmp.Or(strings.TrimSpace(cmd.Title), "Subagent Task")
 	createdBy := cmp.Or(cmd.CreatedBy, domain.ActorAgent)
 	source := cmp.Or(cmd.CreationSource, domain.CreationSourceSystem)
@@ -288,6 +291,61 @@ func (p CommandPolicy) DecideDelegatedTask(change, childChange *threadChange, d 
 		return SpawnSubagentResult{}, err
 	}
 
+	return recordDelegation(change, d, childRunID)
+}
+
+func (p CommandPolicy) DecideChildFollowUp(parent, child *threadChange, cmd domain.MessageDispatchCommand, driver domain.ProviderDriverKind, caps domain.ProviderCapabilities) (SendMessageResult, error) {
+	target := child.proj.Thread
+	caller := parent.proj.Thread
+	if target.Lineage.ParentThreadID == nil || *target.Lineage.ParentThreadID != caller.ID {
+		return SendMessageResult{}, fmt.Errorf("%w: only the parent can send a follow-up to a delegated task", ErrCommandRejected)
+	}
+	if domain.TightensPermissions(target.RuntimeMode, caller.RuntimeMode, target.InteractionMode, caller.InteractionMode) {
+		return SendMessageResult{}, fmt.Errorf("%w: a delegated task cannot have more permissions than its parent", ErrCommandRejected)
+	}
+	for _, task := range parent.proj.RunningTasks() {
+		if task.ChildThreadID == nil || *task.ChildThreadID != target.ID {
+			continue
+		}
+		if task.StopRequested {
+			return SendMessageResult{}, fmt.Errorf("%w: the task is stopping", ErrCommandRejected)
+		}
+		return p.DecideMessageDispatch(child, cmd, caps)
+	}
+	if !taskFinished(*child.proj) || queueIsHeld(child.proj) {
+		return SendMessageResult{}, fmt.Errorf("%w: finish or release the child's pending work first", ErrCommandRejected)
+	}
+	brief := cmd.Text
+	if strings.TrimSpace(brief) == "" && len(cmd.Attachments) > 0 {
+		brief = cmd.Attachments[0].Name
+	}
+	task := domain.DelegatedTaskRequestCommand{Task: brief, Title: target.Title, CreatedBy: cmd.CreatedBy}
+	run, err := p.delegatingRun(parent.proj, task)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	sent, err := p.DecideMessageDispatch(child, cmd, caps)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	created, err := recordDelegation(parent, delegation{
+		command: task, run: run, childID: target.ID,
+		ids:      newDelegatedTaskIDs(cmd.CommandID, caller.ID),
+		settings: taskSettings{driver: driver, model: target.ModelSelection},
+	}, *sent.RunID)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	sent.TaskID = &created.SubagentID
+	return sent, nil
+}
+
+func recordDelegation(change *threadChange, d delegation, childRunID domain.RunID) (SpawnSubagentResult, error) {
+	now, parentID := change.now, change.proj.Thread.ID
+	cmd := d.command
+	childID, nodeID, runID := d.childID, d.ids.node, d.run.ID
+	title := cmp.Or(strings.TrimSpace(cmd.Title), "Subagent Task")
+	createdBy := cmp.Or(cmd.CreatedBy, domain.ActorAgent)
 	parentNode := taskParentNode(cmd.ParentNodeID, d.run, nodeID)
 	if err := change.emit(domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           nodeID,
@@ -311,6 +369,7 @@ func (p CommandPolicy) DecideDelegatedTask(change, childChange *threadChange, d 
 		Driver:             d.settings.driver,
 		ProviderInstanceID: d.settings.model.InstanceID,
 		ChildThreadID:      &childID,
+		ChildRunID:         childRunID,
 		Prompt:             cmd.Task,
 		Title:              title,
 		Model:              d.settings.model.Model,
@@ -363,7 +422,7 @@ func (p CommandPolicy) DecideSubagentStop(change *threadChange, cmd domain.Subag
 	if !known {
 		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, cmd.ThreadID, cmd.SubagentID)
 	}
-	return requestTaskStops(change, change.cmdID, cmd.SubagentID, "Delegated task stopped by its parent")
+	return requestTaskStops(change, change.cmdID, cmd.SubagentID, cmp.Or(cmd.Reason, "Delegated task stopped by its parent"))
 }
 
 func requestTaskStops(change *threadChange, cmdID domain.CommandID, only domain.NodeID, reason string) error {
@@ -407,10 +466,31 @@ func taskTighteningEffects(
 	}}
 }
 
-func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
+func taskDeliveries(input CommitInput) ([]domain.PendingOutboxEffect, error) {
 	var effects []domain.PendingOutboxEffect
 	for _, proj := range input.Projections {
-		if !proj.Thread.Lineage.IsDelegatedTask() || !changesTaskWork(input.Events, proj.Thread.ID) || !taskFinished(proj) {
+		if !proj.Thread.Lineage.IsDelegatedTask() {
+			continue
+		}
+		for _, event := range input.Events {
+			if event.ThreadID != proj.Thread.ID || event.Type != domain.EventRuntimeRequestUpdated {
+				continue
+			}
+			request, err := decodePayload[domain.RuntimeRequest](event)
+			if err != nil {
+				return nil, err
+			}
+			if request.Kind != domain.RequestKindUserInput {
+				continue
+			}
+			cmdID := domain.CommandID(event.ID)
+			effects = append(effects, domain.PendingOutboxEffect{
+				ID:        domain.EffectID(deterministicPrefixedID("eff", cmdID, proj.Thread.ID, "question")),
+				CommandID: cmdID, ThreadID: *proj.Thread.Lineage.ParentThreadID,
+				Request: domain.OutboxEffectRequest{Type: domain.EffectSubagentDeliver, ChildThreadID: &proj.Thread.ID, RequestID: &request.ID},
+			})
+		}
+		if !changesTaskWork(input.Events, proj.Thread.ID) || !taskFinished(proj) {
 			continue
 		}
 		childID := proj.Thread.ID
@@ -427,13 +507,13 @@ func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 			Request:   domain.OutboxEffectRequest{Type: domain.EffectSubagentDeliver, ChildThreadID: &childID},
 		})
 	}
-	return effects
+	return effects, nil
 }
 
 func changesTaskWork(events []domain.DomainEvent, threadID domain.ThreadID) bool {
 	return slices.ContainsFunc(events, func(ev domain.DomainEvent) bool {
 		return ev.ThreadID == threadID && (ev.Type == domain.EventRunCreated || ev.Type == domain.EventRunUpdated ||
-			ev.Type == domain.EventSubagentUpdated || ev.Type == domain.EventThreadDeleted)
+			ev.Type == domain.EventSubagentUpdated || ev.Type == domain.EventThreadBackgroundWaitsUpdated || ev.Type == domain.EventThreadDeleted)
 	})
 }
 
@@ -443,7 +523,7 @@ func taskFinished(child domain.ThreadProjection) bool {
 	}
 	return (CommandPolicy{}).ActiveRun(&child) == nil &&
 		child.Thread.RollbackRequestID == nil &&
-		len(child.RunningSubagents()) == 0 &&
+		len(child.RunningSubagents()) == 0 && len(child.Thread.BackgroundWaits) == 0 &&
 		!slices.ContainsFunc(child.Runs, func(run domain.Run) bool { return isQueued(run) && !isHeld(run) })
 }
 
@@ -491,8 +571,11 @@ func (p CommandPolicy) DecideDelegatedTaskComplete(change *threadChange, cmd dom
 	if sub == nil {
 		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, change.proj.Thread.ID, cmd.SubagentID)
 	}
-	if change.proj.Thread.DeletedAt != nil || !sub.IsRunningTask() {
+	if change.proj.Thread.DeletedAt != nil || !sub.IsRunningTask() || !taskFinished(child) {
 		return nil
+	}
+	if latest, ok := child.LatestStartedRun(); ok {
+		sub.ChildRunID = latest.ID
 	}
 	sub.Status = cmd.Status
 	sub.Result = cmd.Result
@@ -548,8 +631,9 @@ func (p CommandPolicy) wakeParent(change *threadChange, cmdID domain.CommandID, 
 			CreationSource: domain.CreationSourceSystem,
 			SenderThreadID: sub.ChildThreadID,
 		},
-		model: change.proj.Thread.ModelSelection,
-		hold:  interrupted,
+		model:  change.proj.Thread.ModelSelection,
+		taskID: &sub.ID,
+		hold:   interrupted,
 	})
 }
 
@@ -655,14 +739,14 @@ type Delegation struct {
 }
 
 func ComputeSubagentWorkState(task domain.Subagent, child *domain.ThreadProjection) (domain.SubagentWorkState, bool) {
-	if child == nil {
-		if task.IsRunningTask() {
-			return domain.SubagentWorkWorking, false
-		}
+	if !task.IsRunningTask() {
 		return domain.SubagentWorkResultAvailable, false
 	}
+	if child == nil {
+		return domain.SubagentWorkWorking, false
+	}
 	active := (CommandPolicy{}).ActiveRun(child)
-	hasRunningSubagents := len(child.RunningSubagents()) > 0
+	hasRunningSubagents := len(child.RunningSubagents()) > 0 || len(child.Thread.BackgroundWaits) > 0
 	hasQueued := slices.ContainsFunc(child.Runs, func(r domain.Run) bool { return isQueued(r) && !isHeld(r) })
 	if active != nil || hasQueued {
 		return domain.SubagentWorkWorking, hasRunningSubagents
@@ -670,10 +754,7 @@ func ComputeSubagentWorkState(task domain.Subagent, child *domain.ThreadProjecti
 	if hasRunningSubagents {
 		return domain.SubagentWorkWaitingForChildren, true
 	}
-	if task.IsRunningTask() {
-		return domain.SubagentWorkWorking, false
-	}
-	return domain.SubagentWorkResultAvailable, false
+	return domain.SubagentWorkWorking, false
 }
 
 func (e *Delegation) WaitForDelegatedTask(ctx context.Context, parentID domain.ThreadID, taskID domain.NodeID, timeout time.Duration) (bool, error) {

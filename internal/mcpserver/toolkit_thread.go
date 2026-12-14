@@ -1,30 +1,31 @@
 package mcpserver
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_organize", b.handleThreadOrganize, true, writeAnnotations(true),
 		"Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.")
 	addTool(b, "xo_queue", b.handleQueue, true, writeAnnotations(true),
-		"Manage a thread's queued messages. Actions: list, read, edit, cancel, reorder, promote_to_steer.")
+		"List queued messages in delivery order. Read a full prompt by queuedRunId. Edit keeps attachments. Reorder before another run, or omit beforeRunId to move to the end. Only ordinary turns can steer.")
 	addTool(b, "xo_pending_request", b.handlePendingRequest, true, writeAnnotations(true),
 		"Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.")
 	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
 		"Read a thread's provider, model, and modes, or set its provider, model, and options with modelSelection. Permission modes stay.")
 	addTool(b, "xo_thread_transfer", b.handleThreadTransfer, true, writeAnnotations(true),
-		"Move context between threads. Actions: fork, merge_back, status.")
+		"Fork from a stable point, merge a fork’s findings back into its original parent, or read transfer status. For merge_back, targetThreadId checks the intended parent.")
 	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
 	addTool(b, "xo_submit_output", b.handleSubmitOutput, b.scope.ThreadID != "", readOnlyAnnotations(),
-		"Return this turn's result as JSON data matching the run's outputSchema.")
+		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
 }
 
 type threadOrganizeInput struct {
@@ -111,23 +112,22 @@ type queueInput struct {
 }
 
 type queueEntry struct {
-	QueuedRunID domain.RunID `json:"queuedRunId"`
-	Text        string       `json:"text"`
-	Truncated   bool         `json:"truncated"`
+	QueuedRunID     domain.RunID `json:"queuedRunId"`
+	Text            string       `json:"text"`
+	Truncated       bool         `json:"truncated"`
+	Held            bool         `json:"held"`
+	FreshContext    bool         `json:"freshContext,omitempty"`
+	RequiresOutput  bool         `json:"requiresOutput,omitempty"`
+	AttachmentCount int          `json:"attachmentCount,omitempty"`
 }
 
-func queuedRunEntry(run domain.Run, messages []domain.ConversationMessage) queueEntry {
-	const previewLimit = 16000
-	for _, message := range messages {
-		if message.ID == run.UserMessageID {
-			return queueEntry{
-				QueuedRunID: run.ID,
-				Text:        message.Text[:min(len(message.Text), previewLimit)],
-				Truncated:   len(message.Text) > previewLimit,
-			}
-		}
+func queuedRunEntry(run domain.Run, message domain.ConversationMessage, preview bool) queueEntry {
+	entry := queueEntry{QueuedRunID: run.ID, Text: message.Text, Held: run.QueueHeld, FreshContext: run.FreshContext, RequiresOutput: run.OutputSchema != nil, AttachmentCount: len(message.Attachments)}
+	if preview {
+		text, next := textWindow(message.Text, 0, 16000)
+		entry.Text, entry.Truncated = text, next != nil
 	}
-	return queueEntry{QueuedRunID: run.ID}
+	return entry
 }
 
 func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any, error) {
@@ -141,28 +141,29 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		if err != nil {
 			return nil, err
 		}
-		items := []queueEntry{}
-		for _, r := range proj.Runs {
-			if r.Status == domain.RunStatusQueued {
-				items = append(items, queuedRunEntry(r, proj.Messages))
-			}
+		queued := proj.QueuedPrompts()
+		start, end, next := pageBounds(len(queued), input.Cursor, input.Limit)
+		messages := make(map[domain.MessageID]domain.ConversationMessage, len(proj.Messages))
+		for _, m := range proj.Messages {
+			messages[m.ID] = m
 		}
-		limit := clampPositiveInt(input.Limit, 50, 100)
-		start := min(max(input.Cursor, 0), len(items))
-		end := min(start+limit, len(items))
-		var next *int
-		if end < len(items) {
-			next = &end
+		items := make([]queueEntry, 0, end-start)
+		for _, r := range queued[start:end] {
+			items = append(items, queuedRunEntry(r, messages[r.UserMessageID], true))
 		}
-		return map[string]any{"items": items[start:end], "nextCursor": next}, nil
+		return map[string]any{"items": items, "nextCursor": next}, nil
 	case "read":
 		proj, err := b.projection(ctx, tid)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range proj.Runs {
-			if string(r.ID) == input.QueuedRunID && r.Status == domain.RunStatusQueued {
-				return queuedRunEntry(r, proj.Messages), nil
+		for _, r := range proj.QueuedPrompts() {
+			if string(r.ID) == input.QueuedRunID {
+				for _, message := range proj.Messages {
+					if message.ID == r.UserMessageID {
+						return queuedRunEntry(r, message, false), nil
+					}
+				}
 			}
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
@@ -213,7 +214,7 @@ type pendingRequestInput struct {
 	Action    string                  `json:"action"`
 	ThreadID  string                  `json:"threadId,omitempty"`
 	RequestID string                  `json:"requestId,omitempty"`
-	Answers   domain.UserInputAnswers `json:"answers,omitempty"`
+	Answers   domain.UserInputAnswers `json:"answers,omitempty" jsonschema:"Question IDs from read mapped to a string or a list of selections for a multi-select question."`
 }
 
 func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pendingRequestInput) (any, error) {
@@ -246,10 +247,13 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 				break
 			}
 		}
-		if target == nil || target.Kind != domain.RequestKindUserInput {
+		if target == nil || target.Kind != domain.RequestKindUserInput || target.Status != domain.RuntimeRequestPending {
 			return nil, fail(ErrCodeCapabilityDenied, "only pending user questions can be answered via xo_pending_request")
 		}
 		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
+		}
+		if err := checkAnswers(target.Questions, input.Answers); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
@@ -261,6 +265,37 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown pending_request action %q", input.Action)
 	}
+}
+
+func checkAnswers(questions []domain.UserInputQuestion, answers domain.UserInputAnswers) error {
+	if len(answers) == 0 {
+		return fail(ErrCodeInvalidRequest, "provide answers keyed by question ID")
+	}
+	for id, value := range answers {
+		i := slices.IndexFunc(questions, func(q domain.UserInputQuestion) bool { return q.ID == id })
+		if i < 0 {
+			return failf(ErrCodeInvalidRequest, "unknown question ID %q", id)
+		}
+		q := questions[i]
+		values := provider.AnswerStrings(value)
+		if len(values) > 1 && !q.MultiSelect {
+			return failf(ErrCodeInvalidRequest, "question %q accepts one answer", id)
+		}
+		for _, answer := range values {
+			if strings.TrimSpace(answer) == "" {
+				return failf(ErrCodeInvalidRequest, "empty answer for %q", id)
+			}
+			if len(q.Options) > 0 && !q.AllowCustomAnswer && !slices.ContainsFunc(q.Options, func(opt domain.UserInputQuestionOption) bool { return opt.Label == answer || opt.Value == answer }) {
+				return failf(ErrCodeInvalidRequest, "choose a listed option for %q", id)
+			}
+		}
+	}
+	for _, q := range questions {
+		if q.Required && answers[q.ID] == nil {
+			return failf(ErrCodeInvalidRequest, "missing answer for %q", q.ID)
+		}
+	}
+	return nil
 }
 
 type threadConfigureInput struct {
@@ -283,26 +318,29 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 			"interactionMode":    proj.Thread.InteractionMode,
 		}, nil
 	}
+	selection := orchestrator.InheritModelSelection(*input.ModelSelection, proj.Thread.ModelSelection)
 	if b.scope.ThreadID != "" {
 		caller, err := b.projection(ctx, b.scope.ThreadID)
 		if err != nil {
 			return nil, err
 		}
-		instance := cmp.Or(input.ModelSelection.InstanceID, proj.Thread.ProviderInstanceID)
-		if err := b.assertNoModeOptions(ctx, caller.Thread, instance, input.ModelSelection.Options); err != nil {
+		if err := assertModeCeiling(caller.Thread, proj.Thread.RuntimeMode, proj.Thread.InteractionMode); err != nil {
+			return nil, err
+		}
+		if err := b.checkModelOptions(ctx, caller.Thread, selection, input.ModelSelection.Options); err != nil {
 			return nil, err
 		}
 	}
-	if input.ModelSelection.InstanceID != "" && input.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
+	if selection.InstanceID != proj.Thread.ProviderInstanceID {
 		sw, err := b.backend.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
 			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
-			ModelSelection: *input.ModelSelection,
+			ModelSelection: selection,
 		})
 		return map[string]any{"sequence": sw.Receipt.ResultSequence}, err
 	}
 	rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadModelSelectionSetCommand{
 		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdThreadModelSelectionSet),
-		ModelSelection: *input.ModelSelection,
+		ModelSelection: selection,
 	})
 	return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 }
@@ -322,7 +360,14 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 	}
 	switch input.Action {
 	case "fork":
+		if input.TargetThreadID != "" {
+			return nil, fail(ErrCodeInvalidRequest, "fork creates a new thread. targetThreadId only checks a merge_back destination")
+		}
 		if err := forbidSubagent(b.scope, "xo_thread_transfer fork"); err != nil {
+			return nil, err
+		}
+		ceiling, err := b.callerCeiling(ctx, tid)
+		if err != nil {
 			return nil, err
 		}
 		sp := domain.ThreadForkSourcePoint{Type: "latest_stable"}
@@ -330,15 +375,30 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 			sp = *input.SourcePoint
 		}
 		res, err := b.backend.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
-			BaseCommand:    domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadFork},
-			SourceThreadID: tid,
-			SourcePoint:    sp,
-			Title:          input.Title,
-			CreatedBy:      domain.ActorAgent,
-			CreationSource: domain.CreationSourceProvider,
+			BaseCommand:       domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdThreadFork},
+			SourceThreadID:    tid,
+			PermissionCeiling: ceiling,
+			SourcePoint:       sp,
+			Title:             input.Title,
+			CreatedBy:         domain.ActorAgent,
+			CreationSource:    domain.CreationSourceProvider,
 		})
 		return map[string]any{"sequence": res.Receipt.ResultSequence, "targetThreadId": res.TargetThreadID}, err
 	case "merge_back":
+		fork, err := b.projection(ctx, tid)
+		if err != nil {
+			return nil, err
+		}
+		parent := fork.Thread.Lineage.ParentThreadID
+		if parent == nil || input.TargetThreadID != "" && *parent != domain.ThreadID(input.TargetThreadID) {
+			return nil, fail(ErrCodeInvalidRequest, "merge_back can only send a fork to its original parent")
+		}
+		if _, err := b.callerCeiling(ctx, *parent); err != nil {
+			return nil, err
+		}
+		if input.SourcePoint != nil && (input.SourcePoint.Type == "checkpoint" || input.SourcePoint.Type == "run" && input.SourcePoint.RunID == "") {
+			return nil, fail(ErrCodeInvalidRequest, "merge_back needs latest_stable or a run with runId")
+		}
 		var runID *domain.RunID
 		if input.SourcePoint != nil && input.SourcePoint.RunID != "" {
 			r := input.SourcePoint.RunID

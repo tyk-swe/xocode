@@ -250,6 +250,9 @@ func (a *App) Close(ctx context.Context) error {
 			errs = append(errs, a.tools.Shutdown(toolsCtx))
 			toolsCancel()
 		}
+		if a.prGuides != nil {
+			a.prGuides.Close()
+		}
 		if a.workflows != nil {
 			errs = append(errs, a.workflows.Shutdown(ctx))
 		}
@@ -468,6 +471,10 @@ func (a *App) CachedProviderModels(ctx context.Context) []provider.ProbeResult {
 	if allCached {
 		return cached
 	}
+	return a.refreshProviderModels(ctx)
+}
+
+func (a *App) refreshProviderModels(ctx context.Context) []provider.ProbeResult {
 	discovered := a.DiscoverAllProviderModels(ctx)
 	out := make([]provider.ProbeResult, len(discovered))
 	for i, entry := range discovered {

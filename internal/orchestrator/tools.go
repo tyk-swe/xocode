@@ -12,6 +12,7 @@ type ToolGrantRequest struct {
 	ProviderInstanceID domain.ProviderInstanceID
 	Driver             domain.ProviderDriverKind
 	IsSubagent         bool
+	BackgroundWait     bool
 	ToolOverrides      *domain.ThreadToolOverrides
 }
 
@@ -36,6 +37,7 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 		ProviderInstanceID: thread.ProviderInstanceID,
 		Driver:             handle.Driver(),
 		IsSubagent:         thread.Lineage.IsDelegatedTask(),
+		BackgroundWait:     handle.ProviderSession().Capabilities.Tools.SupportsBackgroundWait,
 		ToolOverrides:      thread.ToolOverrides,
 	})
 	if !ok {

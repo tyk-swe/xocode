@@ -85,11 +85,12 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			EmitsMessageCompleted: true,
 		},
 		Tools: domain.ToolCapabilities{
-			ExposesToolItemIDs: true,
-			EmitsToolStarted:   true,
-			EmitsToolCompleted: true,
-			EmitsToolOutput:    true,
-			SupportsMCPTools:   true,
+			ExposesToolItemIDs:     true,
+			EmitsToolStarted:       true,
+			EmitsToolCompleted:     true,
+			EmitsToolOutput:        true,
+			SupportsMCPTools:       true,
+			SupportsBackgroundWait: true,
 		},
 		Approvals: domain.ApprovalCapabilities{
 			SupportsCommandApproval:           true,

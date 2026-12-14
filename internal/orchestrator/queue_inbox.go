@@ -24,7 +24,7 @@ func (e *Runs) editQueuedRun(ctx context.Context, cmd domain.QueuedRunEditComman
 			if err != nil {
 				return CommandDecision{}, err
 			}
-			if err := e.policy.validateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, ms.InstanceID, adapter.Capabilities()); err != nil {
+			if err := e.policy.ValidateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, ms.InstanceID, adapter.Capabilities()); err != nil {
 				return CommandDecision{}, err
 			}
 			cmd.ModelSelection = &ms

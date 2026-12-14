@@ -253,12 +253,13 @@ type EnvVariable struct {
 }
 
 type MCPServer struct {
-	Type    string        `json:"type,omitempty"`
-	Name    string        `json:"name"`
-	Command string        `json:"command,omitempty"`
-	Args    []string      `json:"args,omitempty"`
-	Env     []EnvVariable `json:"env,omitempty"`
-	URL     string        `json:"url,omitempty"`
+	Type    string         `json:"type,omitempty"`
+	Name    string         `json:"name"`
+	Command string         `json:"command,omitempty"`
+	Args    []string       `json:"args,omitempty"`
+	Env     []EnvVariable  `json:"env,omitempty"`
+	Headers *[]EnvVariable `json:"headers,omitempty"`
+	URL     string         `json:"url,omitempty"`
 }
 
 type NewSessionRequest struct {

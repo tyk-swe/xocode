@@ -85,10 +85,11 @@ type ThreadForkSourcePoint struct {
 const WorkspaceStrategyWorktree = "worktree"
 
 type WorkspaceStrategy struct {
-	Type         string `json:"type"` // "root" | "existing_worktree" | "worktree"
-	Branch       string `json:"branch,omitempty"`
-	BaseRef      string `json:"baseRef,omitempty"`
-	WorktreePath string `json:"worktreePath,omitempty"`
+	Type            string `json:"type"` // "root" | "existing_worktree" | "worktree"
+	Branch          string `json:"branch,omitempty"`
+	BaseRef         string `json:"baseRef,omitempty"`
+	StartFromOrigin *bool  `json:"startFromOrigin,omitempty"`
+	WorktreePath    string `json:"worktreePath,omitempty"`
 }
 
 type PreparationPhase string
@@ -346,7 +347,7 @@ type Run struct {
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *RunPreparation    `json:"workspacePreparation,omitempty"`
-	OutputSchema               map[string]any     `json:"outputSchema,omitempty"`
+	OutputSchema               map[string]any     `json:"outputSchema,omitzero"`
 	PermissionCeiling          *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	ExecutedModel              string             `json:"executedModel,omitempty"`
 	Output                     *RunOutput         `json:"output,omitempty"`
@@ -752,6 +753,7 @@ const (
 )
 
 type Subagent struct {
+	ChildRunID              RunID                 `json:"childRunId,omitempty"`
 	ID                      NodeID                `json:"id"`
 	ThreadID                ThreadID              `json:"threadId"`
 	RunID                   *RunID                `json:"runId,omitempty"`

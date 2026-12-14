@@ -59,7 +59,7 @@
   - A rollback to a point that the current provider conversation does not cover, such as one before a provider switch, starts a new conversation from the remaining history. Conversations on other providers that still hold the undone turns are not resumed.
   - A rollback that xocode stops while it restores files finishes on the next start. A rollback that cannot finish keeps every checkpoint and starts a new provider conversation from the full history, since the provider may already have rewound the old one.
 - **Subagents & Durable Workflows**
-  - Claude Code, Codex and ACP agents get the `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel` and `task_wake_policy` tools from an MCP server that xocode runs on `127.0.0.1`. Agents can call them without asking for approval. Delegated threads do not get these tools.
+  - Claude Code, Codex and compatible ACP agents get [agent tools](#agent-tools) from an MCP server that xocode runs on `127.0.0.1`. Top-level agents can delegate and manage their own tasks. A child can inspect its capabilities and work in its own thread. It cannot start a delegate, create another thread, schedule work or watch a PR.
   - Each provider session has its own token, which stops working when the session ends. Claude Code reads it from a private file in `~/.xocode/run`, Codex receives it in its thread settings, and ACP agents start `xocode mcp-bridge` with it in the environment. Any program running as your user that can read the token can call these tools for that thread.
   - Tools that act as you outside the agent's sandbox without an approval prompt only work for threads in Full access outside Plan mode. That covers opening, editing, reviewing and merging pull requests, rerunning checks, filing and changing issues, cloning a repository, registering a project folder, saving project scripts, adding or changing MCP servers, changing the custom instructions every agent gets, reading the URLs that start workflow runs, and starting a thread in an existing folder. A worktree handoff or a thread launched into a new worktree from any other thread skips the project's setup scripts, and Plan mode threads cannot hand off at all.
   - When a scheduled task fires in a thread that has since been given more permissions than the task was saved with, that run fails with a note instead of starting. A prompt that waits behind a turn already running is checked again when it starts or is moved into the running turn, so raising the thread's permissions while it waits makes it fail the same way. If you raise the thread's permissions while a scheduled run is going, your own messages to that run are still delivered. Only a thread with at least the task's permissions can run, change or delete a task, and a run that xocode was starting when it stopped shows as failed after the restart.
@@ -69,7 +69,7 @@
   - A finished task wakes its parent with a turn queued behind any turn that is running. If the parent reads the result with `task_status` before that turn starts, a task started with `completionWake: "settled_only"`, the default, no longer wakes it, while one started with `completionWake: "always"` still does. The parent can change this later with `task_wake_policy`, and `task_cancel` on a finished task drops a wake that has not started. A result the parent read or dropped this way is not delivered again after a restart or rollback.
   - Waiting commands and workflow steps also wait for delegated tasks. In the terminal interface, the subagents dialog opens a task's thread, and a task that needs an approval or an answer is listed with the other threads.
   - Subagents that Claude Code and Codex start themselves appear in the transcript, the subagents dialog and `thread show` with their status and final report. xocode does not record their transcripts, their tool calls stay out of the parent's, and their approval requests name the subagent that is asking. One can keep running after its turn ends. Stopping the thread or interrupting a turn stops it, and waiting commands, workflow steps and rollback wait for it.
-  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. Background shell commands are not waited for, and they stop when the server exits. Outside Linux, force-quitting xocode can leave them running until they finish.
+  - When Claude Code answers the result of background work after a turn has ended, xocode records the reply in a new run labelled "Continuing after background work finished". That run goes ahead of queued messages, follows the thread's current permissions and is included by waiting commands and workflow steps. If it fails, the queue is not held. When a provider tracks live background commands, an agent can call `xo_background_wait` with the IDs it needs. Waiting ends when those commands finish or their provider session closes. Background shell commands stop when the server exits. Outside Linux, force-quitting xocode can leave them running until they finish.
   - Resumable YAML workflows (`.yaml` or `.yml` files in `.xocode/workflows/` and `~/.xocode/workflows/`) combining `shell`, `agent`, and human `ask` approval gates persisted step-by-step in SQLite.
 
 ## Installation & Build
@@ -346,6 +346,43 @@ Without a title, the thread starts with the first line of the prompt, up to 60 c
 
 While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-ups. With `"steer"`, xocode steers when the provider supports live steering and queues otherwise. Use `/queue` or `/steer` in the TUI, or `thread send --queue` or `thread send --steer` in the CLI, to choose how to deliver one message.
 
+## Agent tools
+
+Ask the agent to check `orchestrator_capabilities` before it delegates. The reply includes the settings it would inherit, available modes, limits and reasons a provider cannot run a task. The short list keeps the current model, defaults, custom models and favorites. Search by provider, model or alias to find others. Use `refresh` after changing providers. Specify `target.providerInstanceId` to select an account when providers share a driver.
+
+An ACP agent may see only a few tools at first. It can use `tool_search` with an exact name to get the full input schema, then pass `name` and `arguments` to `tool_call`. In deferred mode without a proxy, search adds matching tools to the list. The tools available depend on the thread, provider and connected services. In `xo_mcp_servers_read`, `servers` shows saved settings and `granted` names the user servers offered when the current session started. A provider may support only some transports.
+
+### Getting a result from another thread
+
+Use `delegate_task` for a separate assignment. The child gets the brief you write. Its parent receives a notice when the child needs an answer, and can use `xo_pending_request` with the child thread and request IDs to read the question and answer by question ID. Approvals and workflow questions stay with the user. A follow-up sent by the parent to a completed child with `xo_thread_send` returns a new `taskId` in the same child thread. Keep each task ID to retrieve its own result.
+
+For a structured result in a new top-level thread, an agent can call `xo_thread_launch` with these arguments.
+
+```json
+{
+  "title": "Check the API",
+  "message": "Review the staged API changes and report your verdict.",
+  "clientRequestId": "api-review-1",
+  "outputSchema": {
+    "type": "object",
+    "required": ["verdict"],
+    "properties": { "verdict": { "enum": ["ready", "revise"] } }
+  }
+}
+```
+
+The reviewer receives the schema and submits JSON text with `xo_submit_output`. Pass the returned `threadId` and `runId` to `xo_thread_wait` with `untilOutput` set to true. A submitted result can arrive before the turn finishes. Check `timedOut` and `outputMissing` separately. An `outputSchema` or `freshContext` on a message to a busy thread queues a separate turn.
+
+To send files, call `xo_attachment_prepare_upload` for each file, POST the bytes before the upload URL expires and pass the returned IDs in `attachmentIds` on `xo_thread_launch` or `xo_thread_send_attachments`. The same thread can retry a rejected batch or discard a pending upload.
+
+### Finding earlier work
+
+`xo_thread_read` opens on the latest messages. Pass `earlierPosition` back as `beforePosition` for the previous page. Set `view` to `activity` for commands and file changes. Continue a long item with its `itemId` and `nextTextOffset` as `textOffset`.
+
+`pull_request_read` filters out resolved review threads unless you set `includeResolved`. Use `nextCursor` for list pages and `nextDiffOffset` for patch text. A review guide uses the PR diff and records the head it reviewed. Check `stale` after a push. Providers without text generation get a diff outline.
+
+When retrying a tool that accepts `clientRequestId`, keep that ID for the same operation in the same calling thread. Use a fresh ID for new work. Masked prompts reuse the previous response only within the current provider grant. For `xo_workflow`, use `idempotencyKey` when starting a run and `signalId` when waking a wait. That way a retried signal cannot advance another run waiting on the same channel.
+
 ## Configuration & Custom ACP Agents
 
 Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`), and you can inspect effective defaults and configured providers anytime with `xocode config show`. Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`. A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.:
@@ -482,7 +519,7 @@ steps:
     cmd: 'echo Release {{shellQuote .Steps.published.Value}} approved for {{shellQuote .Inputs.target}}'
 ```
 
-Other fields: a workflow takes `concurrency`, an input takes `description` and `required`, and any step takes `description` and `retries`. A shell step takes `cwd` and `env` (and `command` as another name for `cmd`). An agent step takes `model`, `runtime_mode`, `interaction_mode` and `worktree`. A wait step takes `channel`, and its signal is available to later steps as `.Steps.<step>.Value` and `.Output`. An `on_choice` target is `continue`, `stop`, `cancel`, or the `id` of a later step.
+A workflow takes `concurrency`, `tags` and `subject`. An input takes `description` and `required`, and any step takes `description` and `retries`. Set `kind` on an ask step to filter pending questions in `xo_workflow`. A shell step takes `cwd` and `env` (and `command` as another name for `cmd`). An agent step takes `model`, `runtime_mode`, `interaction_mode` and `worktree`. A wait step takes `channel`, and its signal is available to later steps as `.Steps.<step>.Value` and `.Output`. An `on_choice` target is `continue`, `stop`, `cancel`, or the `id` of a later step.
 
 Run and resume across interruptions:
 

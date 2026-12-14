@@ -163,6 +163,9 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	if err != nil {
 		return CommandDecision{}, err
 	}
+	if target.OutputSchema != nil && !acceptsContext(cmd.Text) {
+		return CommandDecision{}, fmt.Errorf("%w: an output request cannot be a slash command", ErrCommandRejected)
+	}
 	msg := findMessage(b.proj, target.UserMessageID)
 	if msg == nil {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("queued run %s is missing user message %s", cmd.RunID, target.UserMessageID))
@@ -239,6 +242,9 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		return p.decidePromoteQueuedRunToStart(*b.proj, queued, cmd.CommandID, now)
 	}
 
+	if queued.OutputSchema != nil || queued.FreshContext {
+		return CommandDecision{}, fmt.Errorf("%w: a message with outputSchema or freshContext needs a separate turn", ErrCommandRejected)
+	}
 	inst := proj.Thread.ProviderInstanceID
 	if target.Status == domain.RunStatusWaiting {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is waiting on checkpoint capture and cannot be steered", target.ID))
@@ -445,6 +451,11 @@ func (CommandPolicy) DecideThreadSettleSet(
 		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+busy)
 	}
 	b := newThreadChange(proj, cmd.CommandID, now)
+	if !cmd.Settled && proj.Thread.PendingSettle {
+		if err := b.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{PendingSettle: false}, nil, nil); err != nil {
+			return CommandDecision{}, err
+		}
+	}
 	wasSettled := proj.Thread.SettledAt != nil
 	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, nil, now)}
 	if err := b.emitAt("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {

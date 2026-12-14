@@ -2,23 +2,30 @@ package mcpserver
 
 import (
 	"context"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type InvocationScope struct {
+	scratch            *singleflight.Group
+	secrets            *secretRequests
 	SessionID          domain.ProviderSessionID
 	ThreadID           domain.ThreadID
 	ProjectID          domain.ProjectID
 	ProviderInstanceID domain.ProviderInstanceID
 	Driver             domain.ProviderDriverKind
 	IsSubagent         bool
+	BackgroundWait     bool
 	ForgeAvailable     bool
 	IssueTracker       bool
 	ExposureMode       string
+	GrantedServers     []string
 }
 
 func clampPositiveInt(value, defaultVal, maxVal int) int {
@@ -29,6 +36,15 @@ func clampPositiveInt(value, defaultVal, maxVal int) int {
 		return maxVal
 	}
 	return value
+}
+
+func pageBounds(total, cursor, limit int) (int, int, *int) {
+	start := min(max(cursor, 0), total)
+	end := min(start+clampPositiveInt(limit, 50, 100), total)
+	if end < total {
+		return start, end, &end
+	}
+	return start, end, nil
 }
 
 func requireThreadScope(scope InvocationScope, op string) error {
@@ -101,23 +117,57 @@ func assertHostAccess(caller domain.AppThread, op string) error {
 	return failf(ErrCodeRuntimeModeEscalation, "%s acts as the user outside the sandbox without an approval prompt, so it needs a full-access thread outside plan mode. Ask the user for full access, or use your own tools so the user can approve it", op)
 }
 
-func (b *toolkitBuilder) assertNoModeOptions(ctx context.Context, caller domain.AppThread, instance domain.ProviderInstanceID, options map[string]any) error {
-	if len(options) == 0 || b.backend.Providers == nil || hasHostAccess(caller) {
+func (b *toolkitBuilder) checkModelOptions(ctx context.Context, caller domain.AppThread, model domain.ModelSelection, requested map[string]any) error {
+	if len(requested) == 0 || b.backend.Providers == nil {
 		return nil
 	}
 	for _, probe := range b.backend.Providers(ctx) {
-		if probe.InstanceID != instance {
+		if probe.InstanceID != model.InstanceID {
 			continue
 		}
-		for _, model := range probe.Models {
-			for _, option := range model.Options {
-				if _, set := options[option.ID]; set && option.Role == provider.ModelOptionRoleMode {
-					return failf(ErrCodeRuntimeModeEscalation, "option %q sets the permission mode of %s, which needs a full-access thread outside plan mode. Ask the user to choose it", option.ID, instance)
+		for _, candidate := range probe.Models {
+			matches := candidate.ID == model.Model || slices.Contains(candidate.Aliases, model.Model) || provider.NormalizeModelSlug(model.Model) == "" && (candidate.IsDefault || candidate.ID == probe.DefaultModel)
+			for _, option := range candidate.Options {
+				value, set := requested[option.ID]
+				if !set {
+					continue
+				}
+				if option.Role == provider.ModelOptionRoleMode && !hasHostAccess(caller) {
+					return failf(ErrCodeRuntimeModeEscalation, "option %q sets the permission mode of %s, which needs a full-access thread outside plan mode. Ask the user to choose it", option.ID, model.InstanceID)
+				}
+				if matches && !allowedOptionValue(option, value) {
+					return failf(ErrCodeInvalidRequest, "invalid value for option %q on %s. Check orchestrator_capabilities for the available values", option.ID, candidate.ID)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func allowedOptionValue(option provider.ModelOptionDescriptor, value any) bool {
+	switch option.Kind {
+	case provider.ModelOptionBoolean:
+		_, ok := value.(bool)
+		return ok
+	case provider.ModelOptionSelect:
+		return len(option.Choices) == 0 || slices.ContainsFunc(option.Choices, func(choice provider.ModelOptionChoice) bool { return choice.ID == value })
+	default:
+		return true
+	}
+}
+
+func (b *toolkitBuilder) checkNewThread(caller domain.AppThread, model domain.ModelSelection, runtime domain.RuntimeMode, interaction domain.InteractionMode) (domain.ProviderCapabilities, error) {
+	if err := assertModeCeiling(caller, runtime, interaction); err != nil {
+		return domain.ProviderCapabilities{}, err
+	}
+	caps, err := b.backend.Registry.Capabilities(model.InstanceID)
+	if err != nil {
+		return domain.ProviderCapabilities{}, fail(ErrCodeProviderUnavailable, err.Error())
+	}
+	if err := (orchestrator.CommandPolicy{}).ValidateModes(runtime, interaction, model.InstanceID, caps); err != nil {
+		return domain.ProviderCapabilities{}, mapOrchestratorError(err)
+	}
+	return caps, nil
 }
 
 func requireHostAccessCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) error {

@@ -201,8 +201,7 @@ func buildHandoff(
 	coveredFrom, coveredTo := ordinalBounds(entries)
 
 	header := buildHandoffHeader(title, proj.Thread, coveredFrom, coveredTo)
-	const omittedMarker = "\n[... earlier conversation history omitted to fit context budget ...]\n"
-	kept, omittedIDs, truncatedLatest := fitEntriesToBudget(entries, max(0, maxChars-len(header)-2), omittedMarker)
+	kept, omittedIDs, marker := fitEntriesToBudget(entries, max(0, maxChars-len(header)-1))
 
 	histMessages := make([]domain.HistoricalMessage, len(kept))
 	for i, e := range kept {
@@ -213,7 +212,7 @@ func buildHandoff(
 	switch {
 	case len(entries) == 0:
 		coverage = "empty"
-	case len(omittedIDs) > 0 || truncatedLatest:
+	case len(omittedIDs) > 0:
 		coverage = "truncated"
 	}
 
@@ -225,7 +224,7 @@ func buildHandoff(
 		CoveredToOrdinal:      coveredTo,
 		Strategy:              strategy,
 		Status:                domain.ContextHandoffReady,
-		SummaryText:           renderHandoffSummary(header, omittedMarker, kept, len(omittedIDs) > 0, maxChars),
+		SummaryText:           renderHandoffSummary(header, marker, kept, maxChars),
 		Attachments:           carriedAttachments(proj, visibleRuns, carried, kept, len(omittedIDs) > 0),
 		History: &domain.ContextHandoffHistory{
 			Messages:       histMessages,
@@ -400,71 +399,86 @@ func ordinalBounds(entries []historyEntry) (int, int) {
 	return from, to
 }
 
-func fitEntriesToBudget(entries []historyEntry, bodyBudget int, omittedMarker string) ([]historyEntry, []domain.TurnItemID, bool) {
-	if len(entries) == 0 {
-		return nil, nil, false
+func fitEntriesToBudget(entries []historyEntry, budget int) ([]historyEntry, []domain.TurnItemID, string) {
+	total := 0
+	for _, entry := range entries {
+		total += len(entry.line) + 1
 	}
-	totalLen := len(entries) - 1
-	for _, e := range entries {
-		totalLen += len(e.line)
-	}
-	if totalLen <= bodyBudget {
-		return entries, nil, false
+	if total <= budget {
+		return entries, nil, ""
 	}
 
-	avail := max(0, bodyBudget-len(omittedMarker))
-	var kept []historyEntry
-	var omittedIDs []domain.TurnItemID
-	truncatedLatest := false
-	used := 0
-
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
-		cost := len(e.line)
-		if len(kept) > 0 {
-			cost++
+	const hint = "[Omitted history. Use xo_thread_read with view=activity and threadId/itemId"
+	reserve := min(budget/3, len(hint)+1024)
+	remaining := budget - reserve
+	chosen := make([]bool, len(entries))
+	take := func(i int) {
+		if i < 0 || chosen[i] {
+			return
 		}
-		if used+cost <= avail {
-			kept = append(kept, e)
-			used += cost
+		cost := len(entries[i].line) + 1
+		if cost <= remaining {
+			chosen[i] = true
+			remaining -= cost
+		}
+	}
+	lastOfKind := func(kind domain.TurnItemType) int {
+		for i, entry := range slices.Backward(entries) {
+			if entry.msg.Kind == kind {
+				return i
+			}
+		}
+		return -1
+	}
+	take(lastOfKind(domain.TurnItemUserMessage))
+	take(slices.IndexFunc(entries, func(entry historyEntry) bool { return entry.msg.Kind == domain.TurnItemUserMessage }))
+	take(lastOfKind(domain.TurnItemAssistantMessage))
+	take(len(entries) - 1)
+	take(lastOfKind(domain.TurnItemFileChange))
+	for i := range slices.Backward(entries) {
+		take(i)
+	}
+
+	var kept []historyEntry
+	var omitted []domain.TurnItemID
+	marker := "[History shortened"
+	if reserve >= len(hint)+2 {
+		marker = hint
+	}
+	for i, entry := range entries {
+		if chosen[i] {
+			kept = append(kept, entry)
 			continue
 		}
-		if len(kept) == 0 && avail > 16 {
-			truncated := e
-			truncated.line = truncateUTF8(e.line, avail)
-			truncated.msg.Text = truncateUTF8(e.msg.Text, avail)
-			kept = append(kept, truncated)
-			truncatedLatest = true
-		} else {
-			omittedIDs = append(omittedIDs, e.msg.ItemID)
+		omitted = append(omitted, entry.msg.ItemID)
+		if entry.msg.ThreadID != "" && entry.msg.ItemID != "" && reserve >= len(hint)+2 {
+			pair := " " + string(entry.msg.ThreadID) + "/" + string(entry.msg.ItemID)
+			if len(marker)+len(pair)+2 <= reserve {
+				marker += pair
+			}
 		}
-		for j := i - 1; j >= 0; j-- {
-			omittedIDs = append(omittedIDs, entries[j].msg.ItemID)
-		}
-		break
 	}
-	slices.Reverse(kept)
-	slices.Reverse(omittedIDs)
-	return kept, omittedIDs, truncatedLatest
+	if len(kept) == 0 && remaining > 16 {
+		last := entries[len(entries)-1]
+		last.line = truncateUTF8(last.line, remaining-1)
+		last.msg.Text = truncateUTF8(last.msg.Text, remaining-1)
+		kept = append(kept, last)
+	}
+	return kept, omitted, marker + "]"
 }
 
-func renderHandoffSummary(header, omittedMarker string, kept []historyEntry, hasOmitted bool, maxChars int) string {
+func renderHandoffSummary(header, marker string, kept []historyEntry, maxChars int) string {
 	var b strings.Builder
 	b.WriteString(header)
-	if len(kept) == 0 {
+	if marker != "" {
+		b.WriteByte('\n')
+		b.WriteString(marker)
+	} else if len(kept) == 0 {
 		b.WriteString("\nNo prior conversation turns.")
-	} else {
-		if hasOmitted {
-			b.WriteString(omittedMarker)
-		} else {
-			b.WriteByte('\n')
-		}
-		for i, e := range kept {
-			if i > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(e.line)
-		}
+	}
+	for _, entry := range kept {
+		b.WriteByte('\n')
+		b.WriteString(entry.line)
 	}
 	return truncateUTF8(b.String(), maxChars)
 }
@@ -763,7 +777,7 @@ func buildHandoffHeader(title string, thread domain.AppThread, fromOrd, toOrd in
 	if fromOrd > 0 && toOrd >= fromOrd {
 		fmt.Fprintf(&b, "Covered runs: %d-%d\n", fromOrd, toOrd)
 	}
-	b.WriteString("Conversation history:")
+	b.WriteString("Prior context only. Some entries may be omitted.")
 	return b.String()
 }
 

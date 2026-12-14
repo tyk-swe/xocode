@@ -37,8 +37,9 @@ type rowScanner interface {
 }
 
 type Store struct {
-	db   *sql.DB
-	path string
+	outbox OutboxStore
+	db     *sql.DB
+	path   string
 }
 
 type Tx struct {
@@ -82,7 +83,7 @@ func open(ctx context.Context, dbPath string, prepareSchema func(*Store, context
 		return nil, fmt.Errorf("store: connect sqlite %s: %w", dbPath, err)
 	}
 
-	s := &Store{db: db, path: dbPath}
+	s := &Store{db: db, path: dbPath, outbox: OutboxStore{exec: db, statements: make(map[string]*sql.Stmt)}}
 	if err := prepareSchema(s, ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -167,6 +168,7 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	s.outbox.closeStatements()
 	return s.db.Close()
 }
 
@@ -228,7 +230,7 @@ func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
 func (s *Store) Events() *EventStore                 { return &EventStore{exec: s.db} }
 func (s *Store) Projections() *ProjectionStore       { return &ProjectionStore{exec: s.db} }
 func (s *Store) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: s.db} }
-func (s *Store) Outbox() *OutboxStore                { return &OutboxStore{exec: s.db} }
+func (s *Store) Outbox() *OutboxStore                { return &s.outbox }
 func (s *Store) Projects() *ProjectStore             { return &ProjectStore{exec: s.db} }
 func (s *Store) Workflows() *WorkflowStore           { return &WorkflowStore{exec: s.db} }
 func (s *Store) Favorites() *FavoriteModelStore      { return &FavoriteModelStore{exec: s.db} }
@@ -389,7 +391,11 @@ func queryOne[T any](
 	query string,
 	args ...any,
 ) (T, bool, error) {
-	item, err := scan(exec.QueryRowContext(ctx, query, args...))
+	return scanOne(exec.QueryRowContext(ctx, query, args...), op, scan)
+}
+
+func scanOne[T any](row rowScanner, op string, scan func(rowScanner) (T, error)) (T, bool, error) {
+	item, err := scan(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		var zero T
 		return zero, false, nil

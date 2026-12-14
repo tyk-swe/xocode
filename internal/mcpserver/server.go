@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -32,7 +33,7 @@ const (
 	uploadPathPrefix  = "/attachments/upload/"
 	readHeaderTimeout = 10 * time.Second
 	instanceDirPrefix = "mcp-pid-"
-	maxUploadBytes    = 50 << 20
+	maxUploadBytes    = domain.MaxFileAttachmentBytes
 )
 
 type Config struct {
@@ -74,52 +75,70 @@ func (u *uploadStore) prepare(token string, up pendingUpload) (string, bool) {
 	if u.baseURL == "" {
 		return "", false
 	}
+	now := time.Now()
+	maps.DeleteFunc(u.items, func(_ string, previous pendingUpload) bool {
+		return previous.Path == "" && !previous.ExpiresAt.After(now)
+	})
 	u.items[token] = up
 	return u.baseURL, true
 }
 
-func (u *uploadStore) targetDir(token string) (string, bool) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	_, ok := u.items[token]
-	return u.configDir, ok && u.configDir != ""
-}
-
-func (u *uploadStore) attachFile(token, path string) {
-	u.mu.Lock()
-	if cur, still := u.items[token]; still {
-		cur.Path = path
-		u.items[token] = cur
-	} else {
-		_ = os.Remove(path)
-	}
-	u.mu.Unlock()
-}
-
-func (u *uploadStore) consume(token string) (pendingUpload, bool) {
+func (u *uploadStore) destination(token string) (string, string, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	if ok {
-		delete(u.items, token)
-	}
-	return up, ok
+	return u.configDir, up.Name, ok && up.Path == "" && u.configDir != "" && up.ExpiresAt.After(time.Now())
 }
 
-func (u *uploadStore) discard(token string) bool {
+func (u *uploadStore) attachFile(token, path string, size int64) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	up, ok := u.items[token]
-	if ok {
-		delete(u.items, token)
-		if up.Path != "" {
-			_ = os.Remove(up.Path)
+	if !ok || up.Path != "" || up.SizeBytes > 0 && up.SizeBytes != size || up.Type == domain.AttachmentKindImage && size > domain.MaxImageAttachmentBytes {
+		return false
+	}
+	up.Path = path
+	u.items[token] = up
+	return true
+}
+
+func (u *uploadStore) claim(owner domain.ThreadID, ids []string) ([]pendingUpload, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	pending := make([]pendingUpload, len(ids))
+	for i, id := range ids {
+		up, ok := u.items[id]
+		if !ok || up.Owner != owner || up.Path == "" {
+			return nil, failf(ErrCodeInvalidRequest, "attachment %q is not ready in this thread", id)
 		}
+		pending[i] = up
 	}
-	return ok
+	for _, id := range ids {
+		delete(u.items, id)
+	}
+	return pending, nil
+}
+
+func (u *uploadStore) discard(owner domain.ThreadID, id string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	up, ok := u.items[id]
+	if !ok || up.Owner != owner {
+		return false
+	}
+	delete(u.items, id)
+	up.remove()
+	return true
+}
+
+func (up pendingUpload) remove() {
+	if up.Path != "" {
+		_ = os.RemoveAll(filepath.Dir(up.Path))
+	}
 }
 
 type Server struct {
+	scratch  singleflight.Group
 	cfg      Config
 	exposure *exposureTracker
 	uploads  *uploadStore
@@ -144,6 +163,10 @@ func New(cfg Config) *Server {
 }
 
 func (s *Server) Serve(backend Backend) error {
+	contracts, err := toolContracts()
+	if err != nil {
+		return err
+	}
 	configDir, err := prepareToolConfigDir(s.cfg.RunDir)
 	if err != nil {
 		return err
@@ -157,7 +180,6 @@ func (s *Server) Serve(backend Backend) error {
 	s.uploads.configure(baseURL, configDir)
 	s.hooks.configure(baseURL)
 
-	schemas := mcp.NewSchemaCache()
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)
 		if !ok {
@@ -166,7 +188,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, schemas, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, contracts, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()
@@ -225,25 +247,30 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimPrefix(r.URL.Path, uploadPathPrefix)
-	configDir, ok := s.uploads.targetDir(token)
+	configDir, name, ok := s.uploads.destination(token)
 	if !ok {
-		http.Error(w, "unknown upload token", http.StatusNotFound)
+		http.Error(w, "unknown or consumed upload token", http.StatusNotFound)
 		return
 	}
-	f, err := os.CreateTemp(configDir, "upload-*")
+	dir, err := os.MkdirTemp(configDir, "upload-*")
 	if err != nil {
-		http.Error(w, "failed to create upload file", http.StatusInternalServerError)
+		http.Error(w, "failed to create upload directory", http.StatusInternalServerError)
 		return
 	}
-	limited := io.LimitReader(r.Body, maxUploadBytes+1)
-	n, err := io.Copy(f, limited)
-	closeErr := f.Close()
-	if err != nil || closeErr != nil || n > maxUploadBytes {
-		_ = os.Remove(f.Name())
-		http.Error(w, "upload failed or exceeded 50 MiB limit", http.StatusBadRequest)
+	path := filepath.Join(dir, name)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		http.Error(w, "failed to create upload", http.StatusBadRequest)
 		return
 	}
-	s.uploads.attachFile(token, f.Name())
+	n, err := io.Copy(file, io.LimitReader(r.Body, maxUploadBytes+1))
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || n == 0 || n > maxUploadBytes || !s.uploads.attachFile(token, path, n) {
+		_ = os.RemoveAll(dir)
+		http.Error(w, "empty, wrong size, duplicate or oversized upload", http.StatusBadRequest)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"uploaded":true}`))
 }
@@ -316,14 +343,22 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
 	}
 
+	granted := make([]string, len(resolved.Servers))
+	for i, server := range resolved.Servers {
+		granted[i] = server.Name
+	}
 	token := rand.Text()
 	scope := InvocationScope{
+		scratch:            &s.scratch,
+		secrets:            &secretRequests{requests: make(map[string]*secretRequest)},
 		SessionID:          req.SessionID,
+		GrantedServers:     granted,
 		ThreadID:           req.ThreadID,
 		ProjectID:          req.ProjectID,
 		ProviderInstanceID: req.ProviderInstanceID,
 		Driver:             req.Driver,
 		IsSubagent:         req.IsSubagent,
+		BackgroundWait:     req.BackgroundWait,
 		ForgeAvailable:     forgeAvailable,
 		IssueTracker:       projPtr != nil && projPtr.IssueTracker != nil,
 	}

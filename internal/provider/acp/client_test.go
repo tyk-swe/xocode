@@ -700,7 +700,7 @@ func runFakeACPAgent(scenario string) {
 			continue
 		}
 
-		if msg.Method == MethodSessionNew || msg.Method == MethodSessionLoad {
+		if msg.Method == MethodSessionNew || msg.Method == MethodSessionLoad || msg.Method == MethodSessionFork {
 			var params struct {
 				MCPServers json.RawMessage `json:"mcpServers"`
 			}
@@ -716,6 +716,15 @@ func runFakeACPAgent(scenario string) {
 					"protocolVersion": 2,
 					"info":            map[string]any{"name": "fake-v2", "version": "2.0.0"},
 					"capabilities":    map[string]any{},
+				}
+			} else if scenario == "echo_http" || scenario == "echo_context" {
+				result = map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"loadSession":         true,
+						"mcpCapabilities":     map[string]bool{"http": true},
+						"sessionCapabilities": map[string]any{"fork": map[string]any{}},
+					},
 				}
 			} else if scenario == "auth_required" {
 				result = map[string]any{
@@ -897,6 +906,8 @@ func runFakeACPAgent(scenario string) {
 			}
 			sendResult(msg.ID, map[string]any{})
 
+		case MethodSessionFork:
+			sendResult(msg.ID, map[string]string{"sessionId": "forked"})
 		case MethodSessionResume:
 			sendResult(msg.ID, map[string]any{})
 
@@ -928,7 +939,7 @@ func runFakeACPAgent(scenario string) {
 					})
 				}
 
-				if scenario == "echo_mcp" {
+				if scenario == "echo_mcp" || scenario == "echo_http" {
 					sendText(string(offered))
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					return
@@ -943,7 +954,10 @@ func runFakeACPAgent(scenario string) {
 					return
 				}
 
-				if scenario == "echo_prompt" {
+				if scenario == "echo_context" && text == "/compact" {
+					sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "compaction_update", "status": "completed"})
+				}
+				if scenario == "echo_prompt" || scenario == "echo_context" {
 					blocks, _ := json.Marshal(req.Prompt)
 					sendText(string(blocks))
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/attachment"
@@ -22,19 +22,20 @@ import (
 )
 
 type Backend struct {
-	Store        *store.Store
-	Registry     *provider.Registry
-	Engine       *orchestrator.Engine
-	Providers    func(context.Context) []provider.ProbeResult
-	Workflows    *workflow.Runner
-	Attachments  *attachment.Store
-	Secrets      *secrets.Store
-	Scheduler    *scheduler.Scheduler
-	Forge        forge.Client
-	Trackers     func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
-	PRGuides     *forge.GuideRunner
-	Config       func() config.Config
-	UpdateConfig func(func(*config.Config) error) (config.Config, error)
+	Store            *store.Store
+	Registry         *provider.Registry
+	Engine           *orchestrator.Engine
+	Providers        func(context.Context) []provider.ProbeResult
+	RefreshProviders func(context.Context) []provider.ProbeResult
+	Workflows        *workflow.Runner
+	Attachments      *attachment.Store
+	Secrets          *secrets.Store
+	Scheduler        *scheduler.Scheduler
+	Forge            forge.Client
+	Trackers         func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
+	PRGuides         *forge.GuideRunner
+	Config           func() config.Config
+	UpdateConfig     func(func(*config.Config) error) (config.Config, error)
 }
 
 func (b Backend) homeDir() string {
@@ -45,9 +46,10 @@ func (b Backend) homeDir() string {
 }
 
 type pendingUpload struct {
+	uploadInfo
 	ID        string
-	Name      string
-	MediaType string
+	ExpiresAt time.Time
+	Owner     domain.ThreadID
 	Path      string
 }
 
@@ -56,21 +58,19 @@ var implementation = &mcp.Implementation{Name: provider.ToolServerName, Version:
 const instructions = "xocode orchestrates threads, sub-agents, worktrees, workflows, pull requests, issues, and scheduled tasks. Call orchestrator_capabilities before delegating work."
 
 type registeredTool struct {
-	name        string
-	description string
-	enabled     bool
-	inputSchema any
-	register    func(s *mcp.Server)
-	callRaw     func(ctx context.Context, args json.RawMessage) (*mcp.CallToolResult, error)
+	*mcp.Tool
+	enabled  bool
+	contract func() (toolContract, error)
+	call     mcp.ToolHandler
 }
 
 type toolkitBuilder struct {
-	backend  Backend
-	scope    InvocationScope
-	exposure *exposureTracker
-	uploads  *uploadStore
-	hooks    *hookStore
-	tools    []registeredTool
+	backend   Backend
+	scope     InvocationScope
+	contracts map[string]toolContract
+	uploads   *uploadStore
+	hooks     *hookStore
+	tools     []registeredTool
 }
 
 func addTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
@@ -83,47 +83,89 @@ func addTypedTool[In, Out any](
 	enabled bool,
 	fn func(ctx context.Context, input In) (Out, error),
 ) {
-	schema := tool.InputSchema
-	if schema == nil {
-		if inferred, err := jsonschema.For[In](nil); err == nil {
-			schema = inferred
+	contract, ok := b.contracts[tool.Name]
+	if !ok {
+		b.tools = append(b.tools, registeredTool{Tool: tool, contract: contractFor[In, Out]})
+		return
+	}
+	declared := *tool
+	declared.InputSchema = contract.input
+	if tool.Name == "xo_background_wait" || tool.Name == "request_secret" {
+		declared.Meta = mcp.Meta{"anthropic/alwaysLoad": true}
+	}
+	if contract.output != nil {
+		declared.OutputSchema = contract.output
+	}
+	call := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		in, err := decodeArguments[In](tool.Name, contract, req.Params.Arguments)
+		if err != nil {
+			return errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err)), nil
+		}
+		out, err := fn(ctx, in)
+		if err != nil {
+			return errorToolResult(err), nil
+		}
+		encoded, err := json.Marshal(out)
+		if err != nil {
+			return errorToolResult(err), nil
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
+			StructuredContent: json.RawMessage(encoded),
+		}, nil
+	}
+	b.tools = append(b.tools, registeredTool{Tool: &declared, enabled: enabled, call: call})
+}
+
+func decodeArguments[In any](name string, contract toolContract, raw json.RawMessage) (In, error) {
+	var zero In
+	input := raw
+	if len(raw) == 0 || string(raw) == "null" {
+		input = json.RawMessage("{}")
+	}
+	args, err := domain.DecodeJSONWithNumbers[map[string]any](input)
+	if err != nil {
+		return zero, err
+	}
+	key := "target"
+	rows := []map[string]any{args}
+	switch name {
+	case "schedule_task":
+		key = "schedule"
+	case "create_threads":
+		rows = nil
+		items, _ := args["threads"].([]any)
+		for _, item := range items {
+			if entry, ok := item.(map[string]any); ok {
+				rows = append(rows, entry)
+			}
+		}
+	case "delegate_task":
+	default:
+		rows = nil
+	}
+	changed := false
+	for _, row := range rows {
+		if text, ok := row[key].(string); ok {
+			nested, err := domain.DecodeJSONWithNumbers[map[string]any]([]byte(text))
+			if err != nil || nested == nil {
+				return zero, fmt.Errorf("%s must be a JSON object", key)
+			}
+			row[key] = nested
+			changed = true
 		}
 	}
-	b.tools = append(b.tools, registeredTool{
-		name:        tool.Name,
-		description: tool.Description,
-		enabled:     enabled,
-		inputSchema: schema,
-		register: func(s *mcp.Server) {
-			mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error) {
-				out, err := fn(ctx, input)
-				if err != nil {
-					var zero Out
-					return errorToolResult(err), zero, nil
-				}
-				return nil, out, nil
-			})
-		},
-		callRaw: func(ctx context.Context, raw json.RawMessage) (*mcp.CallToolResult, error) {
-			var input In
-			if len(raw) > 0 && string(raw) != "null" {
-				if err := json.Unmarshal(raw, &input); err != nil {
-					return errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments for %s: %v", tool.Name, err)), nil
-				}
-			}
-			out, err := fn(ctx, input)
-			if err != nil {
-				return errorToolResult(err), nil
-			}
-			encoded, err := json.Marshal(out)
-			if err != nil {
-				return errorToolResult(err), nil
-			}
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
-			}, nil
-		},
-	})
+	if err := contract.check.Validate(args); err != nil {
+		return zero, err
+	}
+	if changed {
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			return zero, err
+		}
+		return domain.DecodeJSONWithNumbers[In](encoded)
+	}
+	return domain.DecodeJSONWithNumbers[In](input)
 }
 
 func readOnlyAnnotations() *mcp.ToolAnnotations {
@@ -159,9 +201,9 @@ func (b *toolkitBuilder) searchableCatalog() []SearchableTool {
 	out := make([]SearchableTool, 0, len(b.tools))
 	for _, t := range b.tools {
 		out = append(out, SearchableTool{
-			Name:        t.name,
-			Description: t.description,
-			InputSchema: t.inputSchema,
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.InputSchema,
 			Enabled:     t.enabled,
 		})
 	}
@@ -186,22 +228,21 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, schemas *mcp.SchemaCache, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
 	server := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Instructions: instructions,
-		SchemaCache:  schemas,
 	})
 	b := &toolkitBuilder{
-		backend:  backend,
-		scope:    scope,
-		exposure: exposure,
-		uploads:  uploads,
-		hooks:    hooks,
+		backend:   backend,
+		scope:     scope,
+		contracts: contracts,
+		uploads:   uploads,
+		hooks:     hooks,
 	}
 	b.buildAll()
 
 	mode := scope.ExposureMode
-	sessionKey := string(scope.SessionID)
+	sessionKey := string(scope.SessionID) + "\x00" + string(scope.ThreadID)
 
 	if mode == "deferred" || mode == "deferred-proxy" {
 		mcp.AddTool(server, &mcp.Tool{
@@ -220,19 +261,15 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 			Description: "Run a deferred xocode tool by name with its JSON arguments.",
 			Annotations: openWorldAnnotations(false, true),
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
-			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.name == in.Name })
+			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
 			if idx < 0 || !b.tools[idx].enabled {
 				return errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name)), nil, nil
 			}
-			var rawArgs json.RawMessage
-			if in.Arguments != nil {
-				encoded, err := json.Marshal(in.Arguments)
-				if err != nil {
-					return errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err)), nil, nil
-				}
-				rawArgs = encoded
+			rawArgs, err := json.Marshal(in.Arguments)
+			if err != nil {
+				return errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err)), nil, nil
 			}
-			res, err := b.tools[idx].callRaw(ctx, rawArgs)
+			res, err := b.tools[idx].call(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
 			return res, nil, err
 		})
 	}
@@ -241,13 +278,13 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		if !t.enabled {
 			continue
 		}
-		if request.listing() && !exposure.isListed(sessionKey, t.name, mode) {
+		if request.listing() && !exposure.isListed(sessionKey, t.Name, mode) {
 			continue
 		}
-		if called := request.calledTool(); called != "" && called != t.name {
+		if called := request.calledTool(); called != "" && called != t.Name {
 			continue
 		}
-		t.register(server)
+		server.AddTool(t.Tool, t.call)
 	}
 	return server
 }

@@ -33,14 +33,13 @@ func newToolServer(homeDir string) (*mcpserver.Server, error) {
 func (a *App) serveTools() error {
 	return a.tools.Serve(mcpserver.Backend{
 		Engine: a.engine, Store: a.store, Registry: a.registry,
-		Providers: func(ctx context.Context) []provider.ProbeResult {
-			return a.CachedProviderModels(ctx)
-		},
-		Workflows:   a.workflows,
-		Attachments: &a.attachments,
-		Secrets:     a.secrets,
-		Scheduler:   a.scheduler,
-		Forge:       a.forgeClient,
+		Providers:        a.CachedProviderModels,
+		RefreshProviders: a.refreshProviderModels,
+		Workflows:        a.workflows,
+		Attachments:      &a.attachments,
+		Secrets:          a.secrets,
+		Scheduler:        a.scheduler,
+		Forge:            a.forgeClient,
 		Trackers: func(ctx context.Context, tracker domain.IssueTracker) (forge.IssueTracker, error) {
 			return a.openTracker(ctx, tracker)
 		},

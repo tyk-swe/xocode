@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -17,9 +19,9 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 	addTool(b, "xo_environment_preferences_update", b.handleEnvironmentPreferencesUpdate, true, writeAnnotations(true),
 		"Update environment-wide preferences. Caller outside plan mode only, and changing customInstructions, which every agent gets, needs a full-access caller. Omitted fields are unchanged; customInstructions: '' clears it.")
 	addTool(b, "xo_mcp_servers_read", b.handleMCPServersRead, true, readOnlyAnnotations(),
-		"List the MCP servers this environment gives agents, or with projectId that project's own entries. A secret shows as { stored: true }.")
+		"Read saved environment or projectId overrides. granted lists the user servers offered when this session started. A provider can decline a transport. New settings apply on the next grant.")
 	addHostTool(b, "xo_mcp_server_update", b.handleMCPServerUpdate, true, writeAnnotations(true),
-		"Add, replace, or remove (server: null) an MCP server this environment gives agents.")
+		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. A project can override only enabled. Use {stored:true} to keep a private field on the same endpoint.")
 }
 
 func (b *toolkitBuilder) handleEnvironmentRead(_ context.Context, _ emptyInput) (any, error) {
@@ -44,6 +46,7 @@ func (b *toolkitBuilder) handleEnvironmentRead(_ context.Context, _ emptyInput) 
 }
 
 type envPrefsUpdateInput struct {
+	FollowUpBehavior            *string `json:"followUpBehavior,omitempty" jsonschema:"Default delivery of a follow-up to an active thread."`
 	NewWorktreesStartFromOrigin *bool   `json:"newWorktreesStartFromOrigin,omitempty"`
 	CustomInstructions          *string `json:"customInstructions,omitempty"`
 }
@@ -67,6 +70,9 @@ func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context,
 			}
 			cfg.CustomInstructions = *input.CustomInstructions
 		}
+		if input.FollowUpBehavior != nil {
+			cfg.Defaults.FollowUpBehavior = *input.FollowUpBehavior
+		}
 		if input.NewWorktreesStartFromOrigin != nil {
 			cfg.NewWorktreesStartFromOrigin = *input.NewWorktreesStartFromOrigin
 		}
@@ -76,6 +82,7 @@ func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context,
 		return nil, mapOrchestratorError(err)
 	}
 	return map[string]any{
+		"followUpBehavior":            cfg.Defaults.FollowUpBehavior,
 		"newWorktreesStartFromOrigin": cfg.NewWorktreesStartFromOrigin,
 		"customInstructions":          cfg.CustomInstructions,
 	}, nil
@@ -94,13 +101,13 @@ func redactMCPServers(servers map[string]domain.MCPServerConfig) map[string]any 
 		if tr.Type == "stdio" {
 			entry["command"], entry["args"] = tr.Command, tr.Args
 			key, vars = "env", tr.Env
-		} else {
+		} else if tr.Type == "http" {
 			entry["url"] = tr.URL
 		}
 		if len(vars) > 0 {
 			values := make(map[string]any, len(vars))
 			for _, v := range vars {
-				if v.Sensitive || v.SecretRef != "" {
+				if v.Sensitive || v.ValueRedacted || v.SecretRef != "" {
 					values[v.Name] = map[string]bool{"stored": true}
 				} else {
 					values[v.Name] = v.Value
@@ -119,21 +126,36 @@ func (b *toolkitBuilder) handleMCPServersRead(ctx context.Context, input mcpServ
 		if err != nil {
 			return nil, err
 		}
-		return projectServers(p), nil
+		return b.projectServers(p), nil
 	}
 	if b.backend.Config == nil {
 		return nil, fail(ErrCodeOrchestrationError, "config is unavailable")
 	}
-	return map[string]any{"servers": redactMCPServers(b.backend.Config().MCPServers)}, nil
+	return b.serverSettings(b.backend.Config().MCPServers), nil
+}
+
+type mcpVariable struct {
+	Value     string           `json:"-"`
+	SecretRef domain.SecretRef `json:"secretRef,omitempty"`
+	Prefix    string           `json:"prefix,omitempty"`
+	Stored    bool             `json:"stored,omitempty"`
+}
+
+func (v *mcpVariable) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 0 && raw[0] == '"' {
+		return json.Unmarshal(raw, &v.Value)
+	}
+	type fields mcpVariable
+	return json.Unmarshal(raw, (*fields)(v))
 }
 
 type mcpServerWriteSpec struct {
-	Enabled *bool          `json:"enabled,omitempty"`
-	Command string         `json:"command,omitempty"`
-	Args    []string       `json:"args,omitempty"`
-	Env     map[string]any `json:"env,omitempty"`
-	URL     string         `json:"url,omitempty"`
-	Headers map[string]any `json:"headers,omitempty"`
+	Enabled *bool                  `json:"enabled,omitempty"`
+	Command string                 `json:"command,omitempty"`
+	Args    []string               `json:"args,omitempty"`
+	Env     map[string]mcpVariable `json:"env,omitempty"`
+	URL     string                 `json:"url,omitempty"`
+	Headers map[string]mcpVariable `json:"headers,omitempty"`
 }
 
 type mcpServerUpdateInput struct {
@@ -142,27 +164,23 @@ type mcpServerUpdateInput struct {
 	Server    *mcpServerWriteSpec `json:"server"`
 }
 
-func parseMCPVars(raw map[string]any) []domain.MCPServerVariable {
-	if len(raw) == 0 {
-		return nil
-	}
+func parseMCPVars(raw map[string]mcpVariable, existing []domain.MCPServerVariable) ([]domain.MCPServerVariable, error) {
 	out := make([]domain.MCPServerVariable, 0, len(raw))
-	for k, v := range raw {
-		if s, ok := v.(string); ok {
-			out = append(out, domain.MCPServerVariable{Name: k, Value: s})
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		v := raw[name]
+		if v.Stored {
+			i := slices.IndexFunc(existing, func(previous domain.MCPServerVariable) bool {
+				return previous.Name == name && (previous.SecretRef != "" || previous.Sensitive || previous.ValueRedacted)
+			})
+			if i < 0 {
+				return nil, failf(ErrCodeInvalidRequest, "no stored value for %q at this endpoint", name)
+			}
+			out = append(out, existing[i])
 			continue
 		}
-		if b, err := json.Marshal(v); err == nil {
-			var ref struct {
-				SecretRef domain.SecretRef `json:"secretRef"`
-				Prefix    string           `json:"prefix"`
-			}
-			if err := json.Unmarshal(b, &ref); err == nil && ref.SecretRef != "" {
-				out = append(out, domain.MCPServerVariable{Name: k, Sensitive: true, SecretRef: ref.SecretRef, Prefix: ref.Prefix})
-			}
-		}
+		out = append(out, domain.MCPServerVariable{Name: name, Value: v.Value, SecretRef: v.SecretRef, Prefix: v.Prefix, Sensitive: v.SecretRef != ""})
 	}
-	return out
+	return out, nil
 }
 
 func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpServerUpdateInput) (any, error) {
@@ -181,17 +199,21 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 		if input.Server == nil {
 			delete(p.MCPServerOverrides, name)
 		} else {
-			server := input.Server.config()
-			override := domain.MCPServerProjectOverride{Enabled: server.Enabled}
-			if server.Transport.Command != "" || server.Transport.URL != "" {
-				override.Transport = &server.Transport
+			previous := p.MCPServerOverrides[name]
+			transport, err := input.Server.transport(previous.Transport)
+			if err != nil {
+				return nil, err
+			}
+			override := domain.MCPServerProjectOverride{
+				Enabled:   input.Server.Enabled == nil || *input.Server.Enabled,
+				Transport: transport,
 			}
 			p.MCPServerOverrides[name] = override
 		}
 		if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
 			return nil, mapOrchestratorError(err)
 		}
-		return projectServers(p), nil
+		return b.projectServers(p), nil
 	}
 	cfg, err := b.updateConfig(func(cfg *config.Config) error {
 		next := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers)+1)
@@ -199,18 +221,30 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 		if input.Server == nil {
 			delete(next, name)
 		} else {
-			next[name] = input.Server.config()
+			previous := next[name]
+			transport, err := input.Server.transport(&previous.Transport)
+			if err != nil {
+				return err
+			}
+			if transport == nil || transport.Type == "" {
+				return fail(ErrCodeInvalidRequest, "a new environment server needs a command or url")
+			}
+			next[name] = domain.MCPServerConfig{Enabled: input.Server.Enabled == nil || *input.Server.Enabled, Transport: *transport}
 		}
 		cfg.MCPServers = next
 		return nil
 	})
 	if err != nil {
-		return nil, fail(ErrCodeOrchestrationError, err.Error())
+		return nil, mapOrchestratorError(err)
 	}
-	return map[string]any{"servers": redactMCPServers(cfg.MCPServers)}, nil
+	return b.serverSettings(cfg.MCPServers), nil
 }
 
-func projectServers(p domain.Project) map[string]any {
+func (b *toolkitBuilder) serverSettings(servers map[string]domain.MCPServerConfig) map[string]any {
+	return map[string]any{"servers": redactMCPServers(servers), "granted": b.scope.GrantedServers}
+}
+
+func (b *toolkitBuilder) projectServers(p domain.Project) map[string]any {
 	converted := make(map[string]domain.MCPServerConfig, len(p.MCPServerOverrides))
 	for k, v := range p.MCPServerOverrides {
 		var tr domain.MCPServerTransport
@@ -219,13 +253,44 @@ func projectServers(p domain.Project) map[string]any {
 		}
 		converted[k] = domain.MCPServerConfig{Enabled: v.Enabled, Transport: tr}
 	}
-	return map[string]any{"servers": redactMCPServers(converted)}
+	return b.serverSettings(converted)
 }
 
-func (s mcpServerWriteSpec) config() domain.MCPServerConfig {
-	enabled := s.Enabled == nil || *s.Enabled
-	if command := strings.TrimSpace(s.Command); command != "" {
-		return domain.MCPServerConfig{Enabled: enabled, Transport: domain.MCPServerTransport{Type: "stdio", Command: command, Args: s.Args, Env: parseMCPVars(s.Env)}}
+func (s mcpServerWriteSpec) transport(previous *domain.MCPServerTransport) (*domain.MCPServerTransport, error) {
+	command, address := strings.TrimSpace(s.Command), strings.TrimSpace(s.URL)
+	if command == "" && address == "" && s.Enabled != nil && len(s.Args)+len(s.Env)+len(s.Headers) == 0 {
+		return previous, nil
 	}
-	return domain.MCPServerConfig{Enabled: enabled, Transport: domain.MCPServerTransport{Type: "http", URL: strings.TrimSpace(s.URL), Headers: parseMCPVars(s.Headers)}}
+	if command != "" {
+		if address != "" || len(s.Headers) > 0 {
+			return nil, fail(ErrCodeInvalidRequest, "a command cannot have a URL or HTTP headers")
+		}
+		var existing []domain.MCPServerVariable
+		if previous != nil && command == previous.Command && slices.Equal(s.Args, previous.Args) {
+			existing = previous.Env
+		}
+		env, err := parseMCPVars(s.Env, existing)
+		if err != nil {
+			return nil, err
+		}
+		return &domain.MCPServerTransport{Type: "stdio", Command: command, Args: s.Args, Env: env}, nil
+	}
+	endpoint, err := url.Parse(address)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Scheme != "http" && endpoint.Scheme != "https" {
+		return nil, fail(ErrCodeInvalidRequest, "provide a command or an absolute HTTP(S) URL without embedded credentials")
+	}
+	if len(s.Args)+len(s.Env) > 0 {
+		return nil, fail(ErrCodeInvalidRequest, "args and env require a command")
+	}
+	var existing []domain.MCPServerVariable
+	var oauth *domain.MCPOAuthConfig
+	if previous != nil && previous.URL == address {
+		existing = previous.Headers
+		oauth = previous.OAuth
+	}
+	headers, err := parseMCPVars(s.Headers, existing)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.MCPServerTransport{Type: "http", URL: address, Headers: headers, OAuth: oauth}, nil
 }

@@ -64,6 +64,13 @@ func (s *WorkflowStore) GetRun(ctx context.Context, runID domain.WorkflowRunID) 
 	)
 }
 
+func (s *WorkflowStore) SignaledRun(ctx context.Context, projectID domain.ProjectID, signalID string) (domain.WorkflowRun, bool, error) {
+	return queryOne(ctx, s.exec, "workflow signal lookup", scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]),
+		`SELECT r.payload_json FROM workflow_runs r JOIN workflow_steps s ON s.workflow_run_id = r.run_id
+		WHERE r.project_id = ? AND s.kind = 'wait' AND json_extract(s.payload_json, '$.signalId') = ?`,
+		string(projectID), signalID)
+}
+
 func (s *WorkflowStore) ListRuns(ctx context.Context, filter WorkflowRunFilter) ([]domain.WorkflowRun, error) {
 	var where []string
 	var args []any

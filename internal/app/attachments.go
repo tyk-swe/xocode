@@ -2,9 +2,8 @@ package app
 
 import (
 	"context"
-	"errors"
-	"time"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -33,23 +32,5 @@ func Attaching[T any](
 	paths []string,
 	dispatch func([]domain.ChatAttachment) (T, error),
 ) (T, error) {
-	if len(paths) > 0 {
-		defer a.attachments.BeginImport()()
-	}
-	var none T
-	attachments, err := a.attachments.Import(paths)
-	if err != nil {
-		return none, err
-	}
-	result, failure := dispatch(attachments)
-	if failure == nil {
-		return result, nil
-	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	_, mayApply, err := a.store.Receipts().GetByCommandID(checkCtx, commandID)
-	if err != nil || mayApply {
-		return result, errors.Join(failure, err)
-	}
-	return result, errors.Join(failure, a.attachments.Remove(domain.AttachmentIDsOf(attachments)...))
+	return attachment.ImportForCommand(ctx, a.attachments, a.store.Receipts().GetByCommandID, commandID, paths, dispatch)
 }

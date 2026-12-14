@@ -129,7 +129,6 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		attachments:     cfg.Attachments,
 		checkpoints:     cpStore,
 		handoffActive:   make(map[domain.ThreadID]bool),
-		sessions:        e.sessions,
 		worker:          e.worker,
 	}
 	e.Checkpoints = Checkpoints{

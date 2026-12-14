@@ -106,6 +106,13 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		return settleErr
 	}
 	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, userMsg.Text)
+	if run.OutputSchema != nil && run.Output == nil {
+		note, err := outputInstructions(*run)
+		if err != nil {
+			return err
+		}
+		appContext = append(appContext, note)
+	}
 
 	attemptID := domain.NewRunAttemptID()
 	if run.ActiveAttemptID != nil {

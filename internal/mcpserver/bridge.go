@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -52,19 +53,53 @@ func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, o
 	}
 	defer func() { _ = upstream.Close() }()
 
-	local := mcp.NewServer(implementation, &mcp.ServerOptions{Instructions: instructions})
-	for tool, err := range upstream.Tools(ctx, nil) {
+	bridge := &toolBridge{
+		local:    mcp.NewServer(implementation, &mcp.ServerOptions{Instructions: instructions}),
+		upstream: upstream,
+		deferred: server.ExposureMode == "deferred",
+		loaded:   make(map[string]bool),
+	}
+	if err := bridge.refresh(ctx); err != nil {
+		return err
+	}
+	return bridge.local.Run(ctx, &mcp.IOTransport{Reader: in, Writer: out})
+}
+
+type toolBridge struct {
+	local    *mcp.Server
+	upstream *mcp.ClientSession
+	deferred bool
+	mu       sync.Mutex
+	loaded   map[string]bool
+}
+
+func (b *toolBridge) refresh(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for tool, err := range b.upstream.Tools(ctx, nil) {
 		if err != nil {
 			return fmt.Errorf("list xocode tools: %w", err)
 		}
-		local.AddTool(tool, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return upstream.CallTool(ctx, &mcp.CallToolParams{
-				Name:      request.Params.Name,
-				Arguments: request.Params.Arguments,
-			})
-		})
+		if !b.loaded[tool.Name] {
+			b.local.AddTool(tool, b.call)
+			b.loaded[tool.Name] = true
+		}
 	}
-	return local.Run(ctx, &mcp.IOTransport{Reader: in, Writer: out})
+	return nil
+}
+
+func (b *toolBridge) call(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	result, err := b.upstream.CallTool(ctx, &mcp.CallToolParams{
+		Name:      request.Params.Name,
+		Arguments: request.Params.Arguments,
+	})
+	if err != nil || result.IsError || !b.deferred || request.Params.Name != ToolSearchName {
+		return result, err
+	}
+	if err := b.refresh(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func CallOnce(ctx context.Context, server provider.ToolServer, toolName, argsJSON string) (string, error) {

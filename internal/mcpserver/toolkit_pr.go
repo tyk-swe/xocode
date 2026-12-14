@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
@@ -27,17 +30,17 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 	addTool(b, "list_thread_pull_requests", b.handleListThreadPRs, true, readOnlyAnnotations(),
 		"List a thread's PRs, with last known state and stack order.")
 	addTool(b, "watch_pull_request", b.handleWatchPR, !b.scope.IsSubagent, writeAnnotations(false),
-		"Watch an open PR for this thread, linking it if needed. xocode wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and merge/close.")
+		"Watch an open PR for checks (default) or until merged. If watching is false, act on the returned checks now. Otherwise xocode wakes you for changes to checks, comments, reviews, conflicts or state.")
 	addTool(b, "unwatch_pull_request", b.handleUnwatchPR, !b.scope.IsSubagent, writeAnnotations(false),
 		"Stop watching a PR for this thread. It stays linked.")
 	addTool(b, "write_pull_request_guides", b.handleWritePRGuides, hasForge, openWorldAnnotations(false, false),
-		"Write review guides for up to 20 PRs. Returns once runs start. Read with read_pull_request_guide.")
+		"Review up to 20 PR diffs with the current provider. Providers without text generation get a diff outline. Read the outcome with read_pull_request_guide.")
 	addTool(b, "read_pull_request_guide", b.handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
 		"Read a PR's stored review guide and run state. Never starts a run.")
 	addTool(b, "pull_request_read", b.handlePRRead, hasForge, openWorldAnnotations(true, false),
-		"Read a PR's state and check counts. include adds detail (body, checks, threads, comments, diff).")
+		"Read one PR. Request detail with include. Only unresolved review threads by default. Continue lists with cursor and diff text with diffOffset.")
 	addTool(b, "pull_request_list", b.handlePRList, hasForge, openWorldAnnotations(true, false),
-		"List PRs in this thread's repository, recently updated first.")
+		"List recent PRs in this repository. Continue with nextCursor. If truncated without a cursor, narrow the query.")
 	addHostTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
 		"Push this thread's branch, or head, then open its PR and link it.")
 	addHostTool(b, "pull_request_update", b.handlePRUpdate, hasForge, openWorldAnnotations(false, false),
@@ -69,6 +72,22 @@ func resolvePRIdentity(in prTargetInput) (forge.PullRequestIdentity, error) {
 	return forge.PullRequestIdentity{Host: in.Host, Repository: in.Repository, Number: in.Number}, nil
 }
 
+func (b *toolkitBuilder) prTarget(ctx context.Context, input prTargetInput) (string, forge.PullRequestIdentity, error) {
+	tid, err := b.targetThreadID(input.ThreadID)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, err
+	}
+	cwd, err := b.threadCwd(ctx, tid)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, err
+	}
+	id, err := resolvePRIdentity(input)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	return cwd, id, nil
+}
+
 func (b *toolkitBuilder) linkedPRIdentity(ctx context.Context, tid domain.ThreadID, in prTargetInput) (forge.PullRequestIdentity, error) {
 	id, err := resolvePRIdentity(in)
 	if err != nil || id.Number == 0 {
@@ -80,7 +99,10 @@ func (b *toolkitBuilder) linkedPRIdentity(ctx context.Context, tid domain.Thread
 	if b.backend.Forge == nil {
 		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass the pull request's full url")
 	}
-	cwd, _ := b.threadCwd(ctx, tid)
+	cwd, err := b.threadCwd(ctx, tid)
+	if err != nil {
+		return forge.PullRequestIdentity{}, err
+	}
 	pr, err := b.backend.Forge.ReadPR(ctx, cwd, id, nil)
 	if err != nil {
 		return forge.PullRequestIdentity{}, forgeFailure(err)
@@ -93,7 +115,10 @@ func (b *toolkitBuilder) storedPRIdentity(ctx context.Context, tid domain.Thread
 	if err != nil || id.Number == 0 {
 		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "pass a valid pull request url or repository+number")
 	}
-	prs, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
+	prs, err := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
+	if err != nil {
+		return forge.PullRequestIdentity{}, err
+	}
 	matches := slices.DeleteFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
 		return pr.Number != id.Number || cmp.Or(id.Repository, pr.Repository) != pr.Repository || cmp.Or(id.Host, pr.Host) != pr.Host
 	})
@@ -116,29 +141,8 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
-	var rec domain.ThreadLinkedPullRequest
-	already := false
-	for _, p := range existing {
-		if p.Host == id.Host && p.Repository == id.Repository && p.Number == id.Number {
-			rec = p
-			already = true
-			break
-		}
-	}
-	if !already {
-		rec = domain.ThreadLinkedPullRequest{
-			Host:       id.Host,
-			Repository: id.Repository,
-			Number:     id.Number,
-			Source:     "agent",
-		}
-	}
-	if id.URL != "" {
-		rec.URL = id.URL
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, rec); err != nil {
+	already, err := b.linkPullRequest(ctx, tid, id)
+	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	res := map[string]any{
@@ -151,6 +155,22 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 	return res, nil
 }
 
+func (b *toolkitBuilder) linkPullRequest(ctx context.Context, tid domain.ThreadID, id forge.PullRequestIdentity) (bool, error) {
+	var already bool
+	err := b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
+		links := tx.ThreadLinks()
+		_, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
+		if err != nil || found {
+			already = found
+			return err
+		}
+		return links.UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
+			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent",
+		})
+	})
+	return already, err
+}
+
 type linkPRsInput struct {
 	ThreadID string   `json:"threadId,omitempty"`
 	URLs     []string `json:"urls"`
@@ -161,36 +181,25 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
-	var invalid []string
-	linkedCount := 0
+	invalid := []string{}
+	linked, already := 0, 0
 	for _, raw := range input.URLs {
 		id, err := forge.ParsePullRequestURL(raw)
 		if err != nil {
 			invalid = append(invalid, raw)
 			continue
 		}
-		rec := domain.ThreadLinkedPullRequest{
-			Host:       id.Host,
-			Repository: id.Repository,
-			Number:     id.Number,
-			Source:     "agent",
+		exists, err := b.linkPullRequest(ctx, tid, id)
+		if err != nil {
+			return nil, mapOrchestratorError(err)
 		}
-		for _, p := range existing {
-			if p.Host == id.Host && p.Repository == id.Repository && p.Number == id.Number {
-				rec = p
-				break
-			}
-		}
-		if id.URL != "" {
-			rec.URL = id.URL
-		}
-		rec.UpdatedAt = time.Now().UTC()
-		if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, rec); err == nil {
-			linkedCount++
+		if exists {
+			already++
+		} else {
+			linked++
 		}
 	}
-	res := map[string]any{"linkedCount": linkedCount, "invalidUrls": invalid}
+	res := map[string]any{"linkedCount": linked, "alreadyLinkedCount": already, "invalidUrls": invalid}
 	if b.scope.IsSubagent {
 		res["next"] = childPRReportNext
 	}
@@ -227,7 +236,11 @@ func (b *toolkitBuilder) handleUnlinkPRs(ctx context.Context, input unlinkPRsInp
 	unlinked := 0
 	for _, pr := range prs {
 		if pr.State != nil && slices.Contains(input.States, *pr.State) {
-			if ok, _ := b.backend.Store.ThreadLinks().DeletePullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number); ok {
+			deleted, err := b.backend.Store.ThreadLinks().DeletePullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number)
+			if err != nil {
+				return nil, mapOrchestratorError(err)
+			}
+			if deleted {
 				unlinked++
 			}
 		}
@@ -236,6 +249,8 @@ func (b *toolkitBuilder) handleUnlinkPRs(ctx context.Context, input unlinkPRsInp
 }
 
 type listThreadPRsInput struct {
+	Cursor   int                       `json:"cursor,omitempty"`
+	Limit    int                       `json:"limit,omitempty"`
 	ThreadID string                    `json:"threadId,omitempty"`
 	States   []domain.PullRequestState `json:"states,omitempty"`
 }
@@ -256,7 +271,8 @@ func (b *toolkitBuilder) handleListThreadPRs(ctx context.Context, input listThre
 		}
 		out = append(out, pr)
 	}
-	return map[string]any{"pullRequests": out, "chains": []any{}, "nextCursor": nil}, nil
+	start, end, next := pageBounds(len(out), input.Cursor, input.Limit)
+	return map[string]any{"pullRequests": out[start:end], "chains": pullRequestChains(out), "nextCursor": next}, nil
 }
 
 type watchPRInput struct {
@@ -272,28 +288,42 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if err != nil {
 		return nil, err
 	}
-	id, err := b.linkedPRIdentity(ctx, tid, input.prTargetInput)
+	if b.backend.Forge == nil {
+		return nil, fail(ErrCodeCapabilityDenied, "a watch requires a connected Git host")
+	}
+	id, err := resolvePRIdentity(input.prTargetInput)
+	if err != nil || id.Number <= 0 {
+		return nil, fail(ErrCodeInvalidRequest, "pass a pull request URL or number")
+	}
+	cwd, err := b.threadCwd(ctx, tid)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	until := cmp.Or(input.Until, domain.PullRequestWatchUntilChecks)
-	if err := b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
-		Host:           id.Host,
-		Repository:     id.Repository,
-		Number:         id.Number,
-		URL:            id.URL,
-		Source:         "agent",
-		Watching:       true,
-		WatchUntil:     until,
-		WatchStartedAt: &now,
-		UpdatedAt:      now,
-	}); err != nil {
+	pr, err := b.backend.Forge.ReadPR(ctx, cwd, id, nil)
+	if err != nil {
+		return nil, forgeFailure(err)
+	}
+	if pr.State != domain.PullRequestStateOpen {
+		return nil, fail(ErrCodeInvalidRequest, "only an open pull request can be watched")
+	}
+	var watch domain.ThreadLinkedPullRequest
+	var wasWatching bool
+	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
+		links := tx.ThreadLinks()
+		existing, _, err := links.GetPullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number)
+		if err != nil {
+			return err
+		}
+		wasWatching = existing.Watching
+		watch = pr.Watch(existing, input.Until, time.Now().UTC())
+		return links.UpsertPullRequest(ctx, tid, watch)
+	})
+	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
 	return map[string]any{
-		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-		"watching": true, "wasWatching": false,
+		"host": watch.Host, "repository": watch.Repository, "number": watch.Number, "url": watch.URL,
+		"watching": watch.Watching, "wasWatching": wasWatching, "until": watch.WatchUntil, "checks": watch.LastChecks, "headSha": watch.HeadSHA,
 	}, nil
 }
 
@@ -309,15 +339,19 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	if err != nil {
 		return nil, err
 	}
-	prs, _ := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
-	wasWatching := false
-	for _, pr := range prs {
-		if pr.Host == id.Host && pr.Repository == id.Repository && pr.Number == id.Number {
-			wasWatching = pr.Watching
-			pr.Watching, pr.WatchUntil = false, ""
-			_ = b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, tid, pr)
-			break
+	var wasWatching bool
+	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
+		links := tx.ThreadLinks()
+		pr, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
+		if err != nil || !found {
+			return err
 		}
+		wasWatching = pr.Watching
+		pr.Watching, pr.WatchUntil, pr.WatchStartedAt = false, "", nil
+		return links.UpsertPullRequest(ctx, tid, pr)
+	})
+	if err != nil {
+		return nil, mapOrchestratorError(err)
 	}
 	return map[string]any{
 		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
@@ -333,7 +367,24 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 	if b.backend.PRGuides == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "PR guides are unavailable")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	adapter, err := b.backend.Registry.MustGet(caller.Thread.ProviderInstanceID)
+	if err != nil {
+		return nil, fail(ErrCodeProviderUnavailable, err.Error())
+	}
+	var generate forge.GuideGenerator
+	if generator, ok := adapter.(provider.TextGenerator); ok {
+		generate = func(ctx context.Context, prompt string) (string, error) {
+			return generator.GenerateText(ctx, provider.TextRequest{Model: caller.Thread.ModelSelection.Model, Prompt: prompt})
+		}
+	}
 	outcomes := make([]map[string]any, 0, len(input.PullRequests))
 	for _, t := range input.PullRequests {
 		id, err := resolvePRIdentity(t)
@@ -341,7 +392,7 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 			outcomes = append(outcomes, map[string]any{"outcome": "failed", "detail": err.Error()})
 			continue
 		}
-		outcome, detail := b.backend.PRGuides.StartGuide(ctx, cwd, id)
+		outcome, detail := b.backend.PRGuides.StartGuide(ctx, cwd, id, generate)
 		outcomes = append(outcomes, map[string]any{
 			"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
 			"outcome": outcome, "detail": detail,
@@ -354,11 +405,10 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 	if b.backend.PRGuides == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "PR guides are unavailable")
 	}
-	id, err := resolvePRIdentity(input)
+	cwd, id, err := b.prTarget(ctx, input)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	rec, headSHA, stale, err := b.backend.PRGuides.ReadGuide(ctx, cwd, id)
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -371,31 +421,59 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 
 type prReadInput struct {
 	prTargetInput
-	Include []string `json:"include,omitempty"`
+	Include         []string `json:"include,omitempty"`
+	IncludeResolved bool     `json:"includeResolved,omitempty"`
+	Cursor          int      `json:"cursor,omitempty"`
+	Limit           int      `json:"limit,omitempty"`
+	DiffOffset      int      `json:"diffOffset,omitempty" jsonschema:"Character offset from nextDiffOffset. Include diff."`
 }
 
-func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (forge.PullRequestReadResult, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+type prPage struct {
+	forge.PullRequestReadResult
+	NextCursor     *int `json:"nextCursor"`
+	NextDiffOffset *int `json:"nextDiffOffset,omitempty"`
+}
+
+func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (prPage, error) {
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return forge.PullRequestReadResult{}, fail(ErrCodeInvalidRequest, err.Error())
+		return prPage{}, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	return forgeResult(b.backend.Forge.ReadPR(ctx, cwd, id, input.Include))
+	pr, err := b.backend.Forge.ReadPR(ctx, cwd, id, input.Include)
+	if err != nil {
+		return prPage{}, forgeFailure(err)
+	}
+	if !input.IncludeResolved {
+		pr.ReviewThreads = slices.DeleteFunc(slices.Clone(pr.ReviewThreads), func(t forge.PullRequestReviewThread) bool { return t.IsResolved })
+	}
+	start, end, next := pageBounds(max(len(pr.ReviewThreads), len(pr.Comments), len(pr.CheckRuns)), input.Cursor, input.Limit)
+	pr.ReviewThreads = pr.ReviewThreads[min(start, len(pr.ReviewThreads)):min(end, len(pr.ReviewThreads))]
+	pr.Comments = pr.Comments[min(start, len(pr.Comments)):min(end, len(pr.Comments))]
+	pr.CheckRuns = pr.CheckRuns[min(start, len(pr.CheckRuns)):min(end, len(pr.CheckRuns))]
+	patch, offset := textWindow(pr.DiffPatch, input.DiffOffset, 32000)
+	pr.DiffPatch = patch
+	return prPage{PullRequestReadResult: pr, NextCursor: next, NextDiffOffset: offset}, nil
 }
 
 type prListInput struct {
-	State string `json:"state,omitempty"`
-	Query string `json:"query,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	Cursor int    `json:"cursor,omitempty"`
+	State  string `json:"state,omitempty"`
+	Query  string `json:"query,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }
 
 func (b *toolkitBuilder) handlePRList(ctx context.Context, input prListInput) (any, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	prs, err := b.backend.Forge.ListPRs(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
 	if err != nil {
-		return nil, forgeFailure(err)
+		return nil, err
 	}
-	return map[string]any{"pullRequests": prs, "truncated": false, "nextCursor": nil}, nil
+	prs, next, more, err := hostPage(input.Cursor, input.Limit, func(n int) ([]forge.PullRequestSummary, error) {
+		return b.backend.Forge.ListPRs(ctx, cwd, input.State, input.Query, n)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"pullRequests": prs, "truncated": more, "nextCursor": next}, nil
 }
 
 type prCreateInput struct {
@@ -408,14 +486,17 @@ type prCreateInput struct {
 }
 
 func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput) (any, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
 	id, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
 	if created && b.scope.ThreadID != "" {
-		_ = b.backend.Store.ThreadLinks().UpsertPullRequest(ctx, b.scope.ThreadID, domain.ThreadLinkedPullRequest{
-			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent", UpdatedAt: time.Now().UTC(),
-		})
+		if _, linkErr := b.linkPullRequest(ctx, b.scope.ThreadID, id); linkErr != nil {
+			return nil, failf(ErrCodeOrchestrationError, "created %s but linking failed: %v", id.URL, linkErr)
+		}
 	}
 	if err != nil && created {
 		return nil, forgeFailure(fmt.Errorf("created %s, then %w", id.URL, err))
@@ -445,11 +526,10 @@ type prUpdateInput struct {
 }
 
 func (b *toolkitBuilder) handlePRUpdate(ctx context.Context, input prUpdateInput) (forge.PullRequestIdentity, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+		return forge.PullRequestIdentity{}, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	return forgeResult(b.backend.Forge.UpdatePR(ctx, forge.UpdatePRInput{
 		Cwd: cwd, Target: id, Title: input.Title, Body: input.Body, Ready: input.Ready,
 		State: input.State, AddLabels: input.AddLabels, RemoveLabels: input.RemoveLabels, RequestReviewers: input.RequestReviewers,
@@ -464,11 +544,13 @@ type prRespondInput struct {
 }
 
 func (b *toolkitBuilder) handlePRRespond(ctx context.Context, input prRespondInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+	if input.Resolved != nil && input.ReviewThreadID == "" || input.Resolved == nil && strings.TrimSpace(input.Body) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "supply a comment or a resolution with reviewThreadId")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
+	if err != nil {
+		return nil, err
+	}
 	replied, resolved, err := b.backend.Forge.RespondPR(ctx, cwd, id, input.ReviewThreadID, input.Body, input.Resolved)
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -488,11 +570,13 @@ type prReviewInput struct {
 }
 
 func (b *toolkitBuilder) handlePRReview(ctx context.Context, input prReviewInput) (forge.PullRequestIdentity, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+	if input.Verdict == "approve" && strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "approving requires expectedHeadSha from a current pull request read")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
+	if err != nil {
+		return forge.PullRequestIdentity{}, err
+	}
 	return forgeResult(b.backend.Forge.ReviewPR(ctx, forge.ReviewPRInput{
 		Cwd: cwd, Target: id, Verdict: input.Verdict, ExpectedHeadSHA: input.ExpectedHeadSHA, Body: input.Body, Comments: input.Comments,
 	}))
@@ -506,14 +590,13 @@ type prMergeInput struct {
 }
 
 func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) (any, error) {
-	if !slices.Contains([]string{"", "merge", "squash", "rebase"}, input.Method) {
-		return nil, fail(ErrCodeInvalidRequest, "method must be merge, squash or rebase")
+	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
 	}
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	out, state, err := b.backend.Forge.MergePR(ctx, forge.MergePRInput{
 		Cwd: cwd, Target: id, ExpectedHeadSHA: input.ExpectedHeadSHA, Method: input.Method, Auto: input.Auto,
 	})
@@ -533,11 +616,10 @@ type ciLogsInput struct {
 }
 
 func (b *toolkitBuilder) handleCILogs(ctx context.Context, input ciLogsInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CILogs(ctx, cwd, id, input.Check, clampPositiveInt(input.TailLines, 200, 2000))
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -551,14 +633,60 @@ type ciRerunInput struct {
 }
 
 func (b *toolkitBuilder) handleCIRerun(ctx context.Context, input ciRerunInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CIRerun(ctx, cwd, id, input.Check)
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
 	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
+}
+
+type prChain struct {
+	Kind       string `json:"kind"`
+	Host       string `json:"host"`
+	Repository string `json:"repository"`
+	Numbers    []int  `json:"numbers"`
+}
+
+func pullRequestChains(prs []domain.ThreadLinkedPullRequest) []prChain {
+	type branch struct{ host, repo, ref string }
+	heads := make(map[branch]int)
+	for i, pr := range prs {
+		if pr.HeadBranch == "" {
+			continue
+		}
+		key := branch{pr.Host, pr.Repository, pr.HeadBranch}
+		if _, exists := heads[key]; exists {
+			heads[key] = -1
+		} else {
+			heads[key] = i
+		}
+	}
+	children := make(map[int][]int)
+	linked := make(map[int]bool)
+	for i, pr := range prs {
+		parent, ok := heads[branch{pr.Host, pr.Repository, pr.BaseBranch}]
+		if ok && parent >= 0 && parent != i {
+			children[parent] = append(children[parent], i)
+			linked[i] = true
+		}
+	}
+	chains := []prChain{}
+	for i, pr := range prs {
+		if linked[i] || len(children[i]) == 0 {
+			continue
+		}
+		chain := prChain{Kind: "derived", Host: pr.Host, Repository: pr.Repository}
+		order := []int{i}
+		for j := 0; j < len(order); j++ {
+			index := order[j]
+			chain.Numbers = append(chain.Numbers, prs[index].Number)
+			order = append(order, children[index]...)
+		}
+		chains = append(chains, chain)
+	}
+	return chains
 }

@@ -1,24 +1,35 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
-	"os/exec"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
-	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 func (b *toolkitBuilder) registerWorktreeTools() {
 	addTool(b, "xo_worktree_status", b.handleWorktreeStatus, b.scope.ThreadID != "", readOnlyAnnotations(),
 		"Report this thread's worktree: attached or not, path, branch, project root, and the startFromOrigin default. Check before xo_worktree_handoff.")
 	addTool(b, "xo_worktree_list", b.handleWorktreeList, true, readOnlyAnnotations(),
-		"List branch refs and checkout paths for a thread's workspace. Omit threadId for this thread. Detached worktrees with no branch are left out.")
+		"List local and remote branches with commit IDs and checkout paths. Matching remote branches are hidden unless requested. Omit threadId for this thread.")
 	addTool(b, "xo_worktree_handoff", b.handleWorktreeHandoff, b.scope.ThreadID != "", openWorldAnnotations(false, true),
 		"Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn. Not in plan mode. Setup scripts run only for a full-access caller.")
 }
 
 type emptyInput struct{}
+
+func (b *toolkitBuilder) startFromOrigin(project domain.Project, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	if project.DefaultStartFromOrigin != nil {
+		return *project.DefaultStartFromOrigin
+	}
+	return b.backend.Config != nil && b.backend.Config().NewWorktreesStartFromOrigin
+}
 
 func (b *toolkitBuilder) handleWorktreeStatus(ctx context.Context, _ emptyInput) (any, error) {
 	if err := requireThreadScope(b.scope, "xo_worktree_status"); err != nil {
@@ -35,27 +46,32 @@ func (b *toolkitBuilder) handleWorktreeStatus(ctx context.Context, _ emptyInput)
 	if !ok {
 		return nil, fail(ErrCodeOrchestrationError, "project not found")
 	}
-	defaultStart := false
-	if b.backend.Config != nil {
-		defaultStart = b.backend.Config().NewWorktreesStartFromOrigin
+	defaultStart := b.startFromOrigin(project, nil)
+	branch := proj.Thread.Branch
+	if current, err := checkpoint.CurrentBranch(ctx, cmp.Or(proj.Thread.WorktreePath, project.WorkspaceRoot)); err == nil {
+		branch = current
 	}
-	if project.DefaultStartFromOrigin != nil {
-		defaultStart = *project.DefaultStartFromOrigin
+	remoteDefault, err := checkpoint.ResolveOriginBaseBranch(ctx, project.WorkspaceRoot)
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
+		"originBase":             optionalString(remoteDefault),
 		"attached":               proj.Thread.IsIsolatedWorktree(),
 		"worktreePath":           optionalString(proj.Thread.WorktreePath),
-		"branch":                 optionalString(proj.Thread.Branch),
+		"branch":                 optionalString(branch),
 		"projectWorkspaceRoot":   project.WorkspaceRoot,
 		"defaultStartFromOrigin": defaultStart,
 	}, nil
 }
 
 type worktreeListInput struct {
-	ThreadID string `json:"threadId,omitempty"`
-	Query    string `json:"query,omitempty"`
-	Cursor   int    `json:"cursor,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	ThreadID                  string `json:"threadId,omitempty"`
+	Query                     string `json:"query,omitempty"`
+	RefKind                   string `json:"refKind,omitempty"`
+	IncludeMatchingRemoteRefs bool   `json:"includeMatchingRemoteRefs,omitempty"`
+	Cursor                    int    `json:"cursor,omitempty"`
+	Limit                     int    `json:"limit,omitempty"`
 }
 
 func (b *toolkitBuilder) handleWorktreeList(ctx context.Context, input worktreeListInput) (any, error) {
@@ -67,46 +83,33 @@ func (b *toolkitBuilder) handleWorktreeList(ctx context.Context, input worktreeL
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "git", "worktree", "list", "--porcelain")
-	cmd.Dir = cwd
-	proc.KillGroupOnCancel(cmd)
-	out, err := cmd.Output()
+	branches, err := checkpoint.ListBranches(ctx, cwd)
 	if err != nil {
-		return nil, failf(ErrCodeOrchestrationError, "git worktree list failed: %v", err)
+		return nil, failf(ErrCodeOrchestrationError, "list branches: %v", err)
 	}
-	type wtRef struct {
-		Branch string `json:"branch"`
-		Path   string `json:"path"`
+	locals := make(map[string]bool)
+	for _, branch := range branches {
+		if !branch.Remote {
+			locals[branch.Branch] = true
+		}
 	}
-	var refs []wtRef
-	var curPath, curBranch string
-	flush := func() {
-		if curPath != "" && curBranch != "" {
-			if input.Query == "" || strings.Contains(strings.ToLower(curBranch), strings.ToLower(input.Query)) {
-				refs = append(refs, wtRef{Branch: curBranch, Path: curPath})
+	refs := []checkpoint.BranchRef{}
+	query := strings.ToLower(strings.TrimSpace(input.Query))
+	for _, entry := range branches {
+		if entry.Remote && input.RefKind == "local" || !entry.Remote && input.RefKind == "remote" {
+			continue
+		}
+		if entry.Remote && !input.IncludeMatchingRemoteRefs && input.RefKind != "remote" {
+			_, short, _ := strings.Cut(entry.Branch, "/")
+			if locals[short] && !strings.Contains(query, "/") {
+				continue
 			}
 		}
-		curPath, curBranch = "", ""
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case line == "":
-			flush()
-		case strings.HasPrefix(line, "worktree "):
-			curPath = strings.TrimPrefix(line, "worktree ")
-		case strings.HasPrefix(line, "branch refs/heads/"):
-			curBranch = strings.TrimPrefix(line, "branch refs/heads/")
+		if strings.Contains(strings.ToLower(entry.Branch), query) {
+			refs = append(refs, entry)
 		}
 	}
-	flush()
-	limit := clampPositiveInt(input.Limit, 50, 100)
-	start := min(max(input.Cursor, 0), len(refs))
-	end := min(start+limit, len(refs))
-	var next *int
-	if end < len(refs) {
-		next = &end
-	}
+	start, end, next := pageBounds(len(refs), input.Cursor, input.Limit)
 	return map[string]any{"refs": refs[start:end], "nextCursor": next}, nil
 }
 
@@ -130,12 +133,11 @@ func (b *toolkitBuilder) handleWorktreeHandoff(ctx context.Context, input worktr
 	if setupDenied != nil && input.RunSetupScript != nil && *input.RunSetupScript {
 		return nil, setupDenied
 	}
-	startOrigin := false
-	if input.StartFromOrigin != nil {
-		startOrigin = *input.StartFromOrigin
-	} else if b.backend.Config != nil {
-		startOrigin = b.backend.Config().NewWorktreesStartFromOrigin
+	project, err := b.project(ctx, string(caller.Thread.ProjectID))
+	if err != nil {
+		return nil, err
 	}
+	startOrigin := b.startFromOrigin(project, input.StartFromOrigin)
 	runSetup := setupDenied == nil && (input.RunSetupScript == nil || *input.RunSetupScript)
 	res, err := b.backend.Engine.Workspaces.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
 		ThreadID:           b.scope.ThreadID,

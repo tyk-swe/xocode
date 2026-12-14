@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -1975,5 +1976,53 @@ func TestACPDiscoveryDoesNotOverrideTheSessionDefault(t *testing.T) {
 	check.NoError(t, err, "explicit choice")
 	if explicit.Model != adapter.catalog.DefaultModel {
 		t.Fatalf("lost explicit choice, got %q", explicit.Model)
+	}
+}
+
+func TestAgentWorkflowRunsWithTheModesCheckedAtStart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	adapter := mock.New()
+	cfg := config.DefaultConfig(t.TempDir())
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
+	owner := openMockApp(t, ctx, cfg.HomeDir, adapter, app.WithConfig(cfg))
+	project := addTempProject(t, ctx, owner)
+	id := createMockThread(t, ctx, owner, project.ID, "Coordinator").Thread.ID
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{TextDeltas: []string{"done"}})
+	_, err := owner.SendPrompt(ctx, app.MessageInput{ThreadID: id, Text: "coordinate"})
+	check.NoError(t, err, "start coordinator")
+	_, err = owner.Engine().Threads.WaitForCondition(ctx, id, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool { return turn.Status == domain.ProviderTurnRunning })
+	})
+	check.NoError(t, err, "wait for coordinator")
+	tools, ok := adapter.ToolServer(id)
+	if !ok {
+		t.Fatal("coordinator did not receive tools")
+	}
+	mode := func(m domain.RuntimeMode) {
+		_, err := owner.UpdateConfig(func(c *config.Config) error { c.Defaults.RuntimeMode = m; return nil })
+		check.NoError(t, err, "change defaults")
+	}
+	mode(domain.RuntimeModeApprovalRequired)
+	path := filepath.Join(project.WorkspaceRoot, "check.yaml")
+	check.NoError(t, os.WriteFile(path, []byte("name: check\nsteps:\n  - id: gate\n    type: wait\n    channel: ready\n  - id: verify\n    type: agent\n    provider: mock\n    prompt: check\n"), 0o600), "save workflow")
+	call := func(args string) {
+		raw, err := mcpserver.CallOnce(ctx, tools, "xo_workflow", args)
+		check.NoError(t, err, "call workflow")
+		var result struct{ IsError bool }
+		check.NoError(t, json.Unmarshal([]byte(raw), &result), "decode result")
+		if result.IsError {
+			t.Fatalf("workflow refused: %s", raw)
+		}
+	}
+	call(fmt.Sprintf(`{"action":"start","workflow":%q}`, path))
+	mode(domain.RuntimeModeFullAccess)
+	call(`{"action":"signal","workflow":"check","channel":"ready","value":true}`)
+	calls := adapter.StartCalls()
+	if len(calls) != 2 {
+		t.Fatalf("wanted coordinator and workflow step, got %d calls", len(calls))
+	}
+	if got := calls[1].RuntimePolicy.RuntimeMode; got != domain.RuntimeModeApprovalRequired {
+		t.Fatalf("expected the mode checked when the workflow started, got %s", got)
 	}
 }

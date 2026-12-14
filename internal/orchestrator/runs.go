@@ -3,13 +3,11 @@ package orchestrator
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/google/jsonschema-go/jsonschema"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -33,6 +31,7 @@ type Runs struct {
 }
 
 type SendMessageResult struct {
+	TaskID       *domain.NodeID
 	Receipt      domain.CommandReceipt
 	DispatchMode domain.DispatchMode
 	RunID        *domain.RunID
@@ -60,6 +59,10 @@ func (e *Runs) MessageResult(ctx context.Context, receipt domain.CommandReceipt)
 	}
 	for _, se := range events {
 		switch se.Event.Type {
+		case domain.EventSubagentUpdated:
+			if se.Event.ThreadID != domain.ThreadID(receipt.AggregateID) {
+				res.TaskID = se.Event.NodeID
+			}
 		case domain.EventRunCreated:
 			run, err := decodePayload[domain.Run](se.Event)
 			if err != nil {
@@ -117,10 +120,17 @@ func (e *Runs) MessageResult(ctx context.Context, receipt domain.CommandReceipt)
 func (e *Runs) SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (SendMessageResult, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdMessageDispatch)
 	scope := commandScope{BaseCommand: cmd.BaseCommand}
+	if cmd.CreatedBy == domain.ActorAgent && cmd.SenderThreadID != nil && *cmd.SenderThreadID != cmd.ThreadID {
+		scope.source = *cmd.SenderThreadID
+	}
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SendMessageResult, error) {
 		adapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return SendMessageResult{}, err
+		}
+		if scope.source != "" && state.target.proj.Thread.Lineage.IsDelegatedTask() {
+			state.child = &threadChange{cmdID: cmd.CommandID, proj: &state.source, now: state.target.now}
+			return e.policy.DecideChildFollowUp(state.child, state.target, cmd, adapter.Driver(), adapter.Capabilities())
 		}
 		return e.policy.DecideMessageDispatch(state.target, cmd, adapter.Capabilities())
 	})
@@ -153,6 +163,9 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
 	}
 
+	if err := ValidateOutputRequest(cmd.Text, cmd.OutputSchema, caps); err != nil {
+		return SendMessageResult{}, err
+	}
 	if err := queueableThread(*proj); err != nil {
 		return SendMessageResult{}, err
 	}
@@ -326,6 +339,7 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		FreshContext:         input.freshContext,
 		WorkspacePreparation: input.preparation,
 		OutputSchema:         input.outputSchema,
+		DelegatedTaskID:      input.taskID,
 		PermissionCeiling:    input.ceiling,
 		RequestedAt:          now,
 		StartedAt:            &now,
@@ -416,12 +430,17 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	var targetRun *domain.Run
 	if cmd.RunID != "" {
 		targetRun = findRun(change.proj, cmd.RunID)
-	}
-	if targetRun == nil {
+		if targetRun == nil {
+			return fmt.Errorf("%w: %s", ErrRunNotFound, cmd.RunID)
+		}
+	} else {
 		targetRun = p.ActiveRun(change.proj)
 	}
 	if targetRun == nil || domain.IsRunTerminal(targetRun.Status) {
 		return nil
+	}
+	if err := dropBackgroundWaits(change); err != nil {
+		return err
 	}
 	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
 		return err
@@ -444,6 +463,9 @@ func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (do
 }
 
 func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadStopCommand) error {
+	if err := dropBackgroundWaits(change); err != nil {
+		return err
+	}
 	if active := p.ActiveRun(change.proj); active != nil {
 		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
 			return err
@@ -509,23 +531,6 @@ func (e *Runs) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome) 
 	return err
 }
 
-func (e *Runs) handleRunOutputSubmit(ctx context.Context, cmd domain.RunOutputSubmitCommand) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunOutputSubmit, func(change *threadChange) error {
-
-		return e.policy.DecideRunOutputSubmit(change, cmd)
-	})
-}
-
-func (p CommandPolicy) DecideRunOutputSubmit(change *threadChange, cmd domain.RunOutputSubmitCommand) error {
-	return change.emit(domain.EventRunOutputSubmitted, RunOutputSubmittedPayload{
-		RunID: cmd.RunID,
-		Output: domain.RunOutput{
-			Value:       cmd.Value,
-			SubmittedAt: change.now,
-		},
-	}, nil, nil)
-}
-
 func nextRunOrdinal(proj *domain.ThreadProjection) int {
 	maxOrd := 0
 	for _, r := range proj.Runs {
@@ -535,38 +540,64 @@ func nextRunOrdinal(proj *domain.ThreadProjection) int {
 }
 
 func (e *Runs) SetBackgroundWait(ctx context.Context, threadID domain.ThreadID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
+	return e.SetProviderBackgroundWait(ctx, threadID, "", taskIDs, waiting)
+}
+
+func (e *Runs) SetProviderBackgroundWait(ctx context.Context, threadID domain.ThreadID, sessionID domain.ProviderSessionID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBackgroundWaitSet, func(change *threadChange) error {
-		return e.policy.DecideBackgroundWait(change, taskIDs, waiting)
+		if !waiting {
+			return endBackgroundWaits(change, sessionID, taskIDs)
+		}
+		if sessionID != "" {
+			handle, ok := e.sessions.GetByThread(threadID)
+			if !ok || handle.SessionID() != sessionID {
+				return provider.ErrSessionStopped
+			}
+			source, ok := handle.(provider.BackgroundTaskSource)
+			if !ok {
+				return ErrCapabilityUnsupported
+			}
+			live := source.BackgroundTaskIDs()
+			for _, id := range taskIDs {
+				if !slices.Contains(live, id) {
+					return fmt.Errorf("%w: %q is not running", ErrBackgroundTaskNotFound, id)
+				}
+			}
+		}
+		return e.policy.DecideBackgroundWait(change, sessionID, taskIDs)
 	})
 }
 
-func (CommandPolicy) DecideBackgroundWait(change *threadChange, taskIDs []string, waiting bool) error {
+func (p CommandPolicy) DecideBackgroundWait(change *threadChange, sessionID domain.ProviderSessionID, ids []string) error {
 	current := slices.Clone(change.proj.Thread.BackgroundWaits)
-	if waiting {
-		for _, id := range taskIDs {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			idx := slices.IndexFunc(current, func(t domain.BackgroundWaitTask) bool { return t.TaskID == id })
-			if idx >= 0 {
-				current[idx].Awaited = true
-			} else {
-				current = append(current, domain.BackgroundWaitTask{
-					TaskID:  id,
-					Kind:    "background_task",
-					Awaited: true,
-				})
-			}
-		}
-	} else {
-		current = slices.DeleteFunc(current, func(t domain.BackgroundWaitTask) bool {
-			return slices.Contains(taskIDs, t.TaskID)
-		})
+	var runID domain.RunID
+	if run := p.ActiveRun(change.proj); run != nil {
+		runID = run.ID
 	}
-	return change.emit(domain.EventThreadBackgroundWaitsUpdated, ThreadBackgroundWaitsUpdatedPayload{
-		BackgroundWaits: current,
-	}, nil, nil)
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("%w: taskIds cannot be blank", ErrCommandRejected)
+		}
+		if slices.ContainsFunc(current, func(t domain.BackgroundWaitTask) bool { return t.TaskID == id && t.SessionID == sessionID }) {
+			continue
+		}
+		current = append(current, domain.BackgroundWaitTask{SessionID: sessionID, RunID: runID, TaskID: id, Kind: "command", Awaited: true})
+	}
+	return storeBackgroundWaits(change, current)
+}
+
+func endBackgroundWaits(change *threadChange, sessionID domain.ProviderSessionID, ids []string) error {
+	current := slices.DeleteFunc(slices.Clone(change.proj.Thread.BackgroundWaits), func(t domain.BackgroundWaitTask) bool {
+		return t.SessionID == sessionID && (ids == nil || slices.Contains(ids, t.TaskID))
+	})
+	return storeBackgroundWaits(change, current)
+}
+
+func storeBackgroundWaits(change *threadChange, current []domain.BackgroundWaitTask) error {
+	if slices.Equal(current, change.proj.Thread.BackgroundWaits) {
+		return nil
+	}
+	return change.emit(domain.EventThreadBackgroundWaitsUpdated, ThreadBackgroundWaitsUpdatedPayload{BackgroundWaits: current}, nil, nil)
 }
 
 func (e *Runs) SendToUser(ctx context.Context, threadID domain.ThreadID, markdown string) (domain.TurnItemID, error) {
@@ -582,11 +613,10 @@ func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (
 		return "", ErrThreadDeleted
 	}
 	threadID := change.proj.Thread.ID
-	text := strings.TrimSpace(markdown)
-	if text == "" {
+	if strings.TrimSpace(markdown) == "" {
 		return "", fmt.Errorf("%w: message must not be empty", ErrCommandRejected)
 	}
-	if len(text) > 4000 {
+	if utf8.RuneCountInString(markdown) > 4000 {
 		return "", fmt.Errorf("%w: message exceeds 4000 characters", ErrCommandRejected)
 	}
 	itemID := domain.TurnItemID(change.id("itm"))
@@ -601,47 +631,9 @@ func (p CommandPolicy) DecideSendToUser(change *threadChange, markdown string) (
 		ThreadID:  threadID,
 		RunID:     runID,
 		Status:    domain.TurnItemStatusCompleted,
-		Text:      text,
-		Markdown:  text,
+		Text:      markdown,
+		Markdown:  markdown,
 		CreatedBy: domain.ActorAgent,
 		UpdatedAt: change.now,
 	})
-}
-
-func (e *Runs) SubmitValidatedRunOutput(ctx context.Context, threadID domain.ThreadID, rawJSON string) (domain.RunID, error) {
-	scope := commandScope{BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRunOutputSubmit)}
-	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.RunID, error) {
-		return e.policy.DecideValidatedRunOutput(state.target, rawJSON)
-	})
-	return result.value, err
-}
-
-func (p CommandPolicy) DecideValidatedRunOutput(change *threadChange, rawJSON string) (domain.RunID, error) {
-	threadID := change.proj.Thread.ID
-	active := p.ActiveRun(change.proj)
-	if active == nil {
-		return "", fmt.Errorf("%w: no active run on thread %s", ErrCommandRejected, threadID)
-	}
-	parsed, err := domain.DecodeJSONWithNumbers[any]([]byte(rawJSON))
-	if err != nil {
-		return "", fmt.Errorf("%w: invalid JSON: %v", ErrCommandRejected, err)
-	}
-	if len(active.OutputSchema) > 0 {
-		schemaBytes, err := json.Marshal(active.OutputSchema)
-		if err != nil {
-			return "", fmt.Errorf("encode run output schema: %w", err)
-		}
-		var schema jsonschema.Schema
-		if err := json.Unmarshal(schemaBytes, &schema); err != nil {
-			return "", fmt.Errorf("decode run output schema: %w", err)
-		}
-		resolved, err := schema.Resolve(nil)
-		if err != nil {
-			return "", fmt.Errorf("resolve run output schema: %w", err)
-		}
-		if err := resolved.Validate(parsed); err != nil {
-			return "", fmt.Errorf("%w: output does not match schema: %v", ErrCommandRejected, err)
-		}
-	}
-	return active.ID, p.DecideRunOutputSubmit(change, domain.RunOutputSubmitCommand{RunID: active.ID, Value: parsed})
 }

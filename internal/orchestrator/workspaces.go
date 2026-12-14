@@ -20,7 +20,6 @@ type Workspaces struct {
 	checkpoints    *checkpoint.Store
 	handoffActive  map[domain.ThreadID]bool
 	handoffMu      sync.Mutex
-	sessions       *SessionManager
 	worker         *EffectWorker
 }
 
@@ -85,17 +84,18 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 		return WorktreeHandoffResult{}, ErrProjectNotFound
 	}
 	baseRef := strings.TrimSpace(in.BaseRef)
-	startedFromOrigin := false
-	if baseRef == "" && in.StartFromOrigin {
-		if originBase, err := checkpoint.ResolveOriginBaseBranch(ctx, project.WorkspaceRoot); err == nil && originBase != "" {
-			baseRef = originBase
-			startedFromOrigin = true
+	if in.StartFromOrigin {
+		commit, err := checkpoint.FetchWorktreeBase(ctx, project.WorkspaceRoot, baseRef)
+		if err != nil {
+			return WorktreeHandoffResult{}, err
 		}
-	}
-	if baseRef == "" {
-		if head, err := checkpoint.HeadCommit(ctx, project.WorkspaceRoot); err == nil {
-			baseRef = head
+		baseRef = commit
+	} else if baseRef == "" {
+		head, err := checkpoint.HeadCommit(ctx, project.WorkspaceRoot)
+		if err != nil {
+			return WorktreeHandoffResult{}, err
 		}
+		baseRef = head
 	}
 	ws, err := provisionThreadWorkspace(ctx, project, in.ThreadID, CreateThreadInput{
 		CreateWorktree: true,
@@ -105,36 +105,22 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 	if err != nil {
 		return WorktreeHandoffResult{}, err
 	}
-	if _, err := e.amendThread(ctx, in.ThreadID, domain.NewCommandID(), domain.CmdThreadWorktreeAttach, func(change *threadChange) error {
-		b := ws.branch
-		w := ws.worktreePath
-		return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
-			Branch:        &b,
-			WorktreePath:  &w,
-			WorktreeOwned: ws.owned,
-		}, nil, nil)
-	}); err != nil {
-		return WorktreeHandoffResult{}, errors.Join(err, ws.discard(ctx))
-	}
-	_ = e.sessions.DetachThread(ctx, in.ThreadID)
-
 	setupStatus, setupDetail := e.runHandoffSetup(ctx, in, ws.worktreePath, project)
 	res := WorktreeHandoffResult{
 		WorktreePath:      ws.worktreePath,
 		Branch:            ws.branch,
 		BaseRef:           baseRef,
-		StartedFromOrigin: startedFromOrigin,
+		StartedFromOrigin: in.StartFromOrigin,
 		SetupScriptStatus: setupStatus,
 		SetupScriptDetail: setupDetail,
 		Continuation:      "skipped",
 	}
 	scope := commandScope{BaseCommand: domain.NewBaseCommand(in.ThreadID, domain.CmdThreadWorktreeAttach)}
 	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.DispatchModeType, error) {
-		return e.policy.DecideWorktreeContinuation(state.target, strings.TrimSpace(in.ContinuationPrompt))
+		return e.policy.DecideWorktreeHandoff(state.target, ws, strings.TrimSpace(in.ContinuationPrompt))
 	})
 	if err != nil {
-		res.Continuation = "failed"
-		return res, err
+		return WorktreeHandoffResult{}, errors.Join(err, ws.discard(ctx))
 	}
 	if result.value != "" {
 		res.Continuation = "scheduled"
@@ -143,7 +129,19 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 	return res, nil
 }
 
-func (p CommandPolicy) DecideWorktreeContinuation(change *threadChange, prompt string) (domain.DispatchModeType, error) {
+func (p CommandPolicy) DecideWorktreeHandoff(change *threadChange, ws threadWorkspace, prompt string) (domain.DispatchModeType, error) {
+	if err := liveThread(*change.proj); err != nil {
+		return "", err
+	}
+	if change.proj.Thread.IsIsolatedWorktree() {
+		return "", fmt.Errorf("%w: thread is already in a worktree", ErrCommandRejected)
+	}
+	if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
+		Branch: &ws.branch, WorktreePath: &ws.worktreePath, WorktreeOwned: ws.owned,
+	}, nil, nil); err != nil {
+		return "", err
+	}
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "worktree handoff"})
 	if active := p.ActiveRun(change.proj); active != nil {
 		if err := settleRun(change, active.ID, runOutcome{
 			status: domain.RunStatusInterrupted,

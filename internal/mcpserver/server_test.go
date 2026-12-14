@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
@@ -234,6 +235,19 @@ func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 			return turn.Status == domain.ProviderTurnRunning
 		})
 	})
+	childTools, offered := h.Mock.ToolServer(slow.ChildThreadID)
+	if !offered {
+		t.Fatal("child is missing scoped tools")
+	}
+	childCaps := reply[struct {
+		Providers []struct {
+			CanRunChildTask bool
+			Constraints     []string
+		}
+	}](t, agent(t, overHTTP(childTools)), "orchestrator_capabilities", nil)
+	if len(childCaps.Providers) == 0 || childCaps.Providers[0].CanRunChildTask || len(childCaps.Providers[0].Constraints) == 0 {
+		t.Fatalf("capabilities should explain why a child cannot delegate: %+v", childCaps)
+	}
 	reply[taskReply](t, session, "task_cancel", map[string]any{"taskId": string(slow.TaskID)})
 	h.WaitFor(parent, "task to stop", func(p domain.ThreadProjection) bool { return len(p.RunningTasks()) == 0 })
 
@@ -535,11 +549,25 @@ func TestThreadInterruptCanForceStopATurnThatIgnoresIt(t *testing.T) {
 	type stopped struct {
 		Status string `json:"status"`
 	}
-	if got := reply[stopped](t, session, "xo_thread_interrupt", map[string]any{"threadId": string(target), "force": true}); got.Status != "force_stopped" {
+	stop := map[string]any{"threadId": string(target), "force": true, "clientRequestId": "hang"}
+	if got := reply[stopped](t, session, "xo_thread_interrupt", stop); got.Status != "force_stopped" {
 		t.Fatalf("force should end the turn, got %+v", got)
 	}
 	if run := h.WaitForRun(target, stuck); run.Status != domain.RunStatusInterrupted {
 		t.Fatalf("force stopped run = %s, want interrupted", run.Status)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	next := *h.Send(target, "different work").RunID
+	h.WaitFor(target, "next turn", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.ID == next && r.Status == domain.RunStatusRunning })
+	})
+	reply[stopped](t, session, "xo_thread_interrupt", stop)
+	if !refused(session, "xo_thread_interrupt", map[string]any{"threadId": target, "runId": "missing"}) {
+		t.Error("an unknown run ID was accepted as the current run")
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), target)
+	if err != nil || !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.ID == next && r.Status == domain.RunStatusRunning }) {
+		t.Fatalf("a retry of the first interrupt stopped the second run: %v", err)
 	}
 }
 
@@ -661,6 +689,13 @@ func TestAgentsCannotAnswerWorkflowQuestionsOrReachOtherProjects(t *testing.T) {
 	}](t, session, "xo_workflow", map[string]any{"action": "questions"})
 	if len(questions.Questions) != 1 || questions.Questions[0].WorkflowRunID != own.ID {
 		t.Errorf("questions should only list this project's open question, got %+v", questions.Questions)
+	}
+	filtered := reply[struct{ Questions []domain.WorkflowAsk }](t, session, "xo_workflow", map[string]any{"action": "questions", "kind": "other"})
+	if len(filtered.Questions) != 0 {
+		t.Fatal("workflow questions ignored the requested kind")
+	}
+	if !refused(session, "xo_workflow_stop", map[string]any{"runId": foreign.ID}) {
+		t.Fatal("stopped another project's workflow")
 	}
 	answer := map[string]any{"choice": "ship"}
 	for _, attempt := range []struct {
@@ -968,16 +1003,18 @@ func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
 	thread, tools := runningThread(t, h, "Login")
 	session := agent(t, overHTTP(tools))
+	fields := []map[string]any{{"name": "user", "label": "User", "secret": false}, {"name": "password", "label": "Password"}}
+	if !refused(session, "request_secret", map[string]any{"label": "Not valid", "reason": "test", "fields": []map[string]any{fields[0], fields[0]}, "timeoutMs": 1}) {
+		t.Fatal("accepted duplicate fields on the same prompt")
+	}
+	request := map[string]any{"label": "Staging login", "reason": "sign in to staging", "fields": fields, "clientRequestId": "form"}
 	type outcome struct {
 		result *mcp.CallToolResult
 		err    error
 	}
 	answered := make(chan outcome, 1)
 	go func() {
-		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: map[string]any{
-			"label": "Staging login", "reason": "sign in to staging",
-			"fields": []map[string]any{{"name": "user", "label": "User", "secret": false}, {"name": "password", "label": "Password"}},
-		}})
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "request_secret", Arguments: request})
 		answered <- outcome{result, err}
 	}()
 	asking, _ := pendingRequest(h.WaitFor(thread, "the secret prompt", func(p domain.ThreadProjection) bool {
@@ -1003,6 +1040,11 @@ func TestRequestSecretReturnsEveryFieldTheUserFilledIn(t *testing.T) {
 	text := got.result.Content[0].(*mcp.TextContent).Text
 	if err := json.Unmarshal([]byte(text), &saved); err != nil {
 		t.Fatalf("request_secret reply %q: %v", text, err)
+	}
+	request["timeoutMs"] = 1
+	retried := reply[struct{ Files map[string]string }](t, session, "request_secret", request)
+	if retried.Files["user"] != saved.Files["user"] || retried.Files["password"] != saved.Files["password"] {
+		t.Fatal("the same request prompted the user twice or created another set of files")
 	}
 	for field, value := range want {
 		data, err := os.ReadFile(saved.Files[field])
@@ -1612,7 +1654,7 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
 		t.Fatal(err)
 	}
-	_, granted := runningThread(t, h, "Linear work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	source, granted := runningThread(t, h, "Linear work", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(granted))
 
 	for tool, arguments := range map[string]map[string]any{
@@ -1698,8 +1740,21 @@ func TestIssueToolsUseTheProjectsIssueTracker(t *testing.T) {
 		t.Errorf("list_issues for a project with no tracker or Git host returned %s", text)
 	}
 
-	if text, failed := call(t, session, "xo_project_delete", map[string]any{"projectId": string(h.Project.ID)}); failed {
-		t.Fatalf("xo_project_delete: %s", text)
+	if !refused(session, "xo_project_delete", map[string]any{"projectId": h.Project.ID, "force": true}) {
+		t.Fatal("forced project removal stranded work in the calling thread")
+	}
+	_, control := runningThread(t, h, "Manage projects", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault), func(in *orchestrator.CreateThreadInput) { in.ProjectID = docs.ID })
+	manager := agent(t, overHTTP(control))
+	stop := reply[struct{ RunID domain.RunID }](t, manager, "xo_thread_interrupt", map[string]any{"threadId": source})
+	h.WaitForRun(source, stop.RunID)
+	if !refused(manager, "xo_project_delete", map[string]any{"projectId": h.Project.ID}) {
+		t.Fatal("a project containing threads was deleted without force")
+	}
+	if text, failed := call(t, manager, "xo_project_delete", map[string]any{"projectId": h.Project.ID, "force": true}); failed {
+		t.Fatal(text)
+	}
+	if _, err := os.Stat(h.RepoDir); err != nil {
+		t.Fatal(err)
 	}
 	if _, found, err := vault.Get(context.Background(), tokenRef); err != nil || found {
 		t.Errorf("the Linear key outlived its project: found=%v err=%v", found, err)
@@ -1824,6 +1879,33 @@ func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
 	}](t, agent(t, overHTTP(tools)), "xo_thread_update", map[string]any{"regenerateTitle": true})
 	if updated.Title != "Flaky Login Test" {
 		t.Fatalf("xo_thread_update returned title %q, want the generated one", updated.Title)
+	}
+	session := agent(t, overHTTP(tools))
+	if !refused(session, "xo_thread_update", map[string]any{"action": "regenerate_title", "title": "Should not change"}) {
+		t.Fatal("accepted a conflicting rename and regeneration")
+	}
+	previous := map[string]any{"action": "rename", "title": "First", "tags": []string{"one"}, "clientRequestId": "first"}
+	reply[struct{}](t, session, "xo_thread_update", previous)
+	reply[struct{}](t, session, "xo_thread_update", map[string]any{"title": "Keep this title", "tags": []string{"two"}})
+	got := reply[struct {
+		Title string
+		Tags  []string
+	}](t, session, "xo_thread_update", previous)
+	if got.Title != "Keep this title" || !slices.Equal(got.Tags, []string{"two"}) {
+		t.Fatalf("retry overwrote a later update: %+v", got)
+	}
+	found := reply[struct{ Matches []struct{ Title string } }](t, session, "xo_thread_search", map[string]any{"query": "keep this"})
+	if len(found.Matches) != 1 || found.Matches[0].Title != got.Title {
+		t.Fatalf("could not find the renamed thread: %+v", found)
+	}
+	list := reply[struct {
+		Threads []struct {
+			Title string
+			Tags  []string
+		}
+	}](t, session, "xo_thread_list", map[string]any{"titleContains": "keep this"})
+	if len(list.Threads) != 1 || list.Threads[0].Title != got.Title || !slices.Equal(list.Threads[0].Tags, got.Tags) {
+		t.Fatalf("thread list lost metadata after a rename: %+v", list)
 	}
 }
 
@@ -1971,5 +2053,1319 @@ func TestProjectCloneReadsItsInputsAsARepositoryAndAPath(t *testing.T) {
 	})
 	if _, err := os.Stat(marker); !failed || !os.IsNotExist(err) {
 		t.Fatalf("git read the clone inputs as options and ran a command: failed=%v marker=%v: %s", failed, err, text)
+	}
+}
+
+func TestStructuredOutputReachesTheReviewerAndReturnsToTheCaller(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	caller := agent(t, overHTTP(tools))
+	for _, invalid := range []map[string]any{
+		{"title": "No message", "outputSchema": map[string]string{"type": "object"}},
+		{"title": "Invalid schema", "message": "Check", "outputSchema": map[string]string{"type": "invalid"}},
+		{"title": "Native command", "message": "/compact", "outputSchema": map[string]string{"type": "string"}},
+	} {
+		if !refused(caller, "xo_thread_launch", invalid) {
+			t.Fatalf("accepted an unusable output request %v", invalid)
+		}
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	target := reply[struct{ ThreadID domain.ThreadID }](t, caller, "xo_thread_launch", map[string]any{
+		"title": "Review", "message": "Check this change",
+		"outputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"verdictCode": map[string]any{"enum": []string{"ready", "revise"}},
+			"build":       map[string]string{"type": "integer"},
+		}, "required": []string{"verdictCode", "build"}},
+	})
+	proj := h.WaitFor(target.ThreadID, "reviewer started", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool { return turn.Status == domain.ProviderTurnRunning })
+	})
+	started := h.Mock.StartCalls()
+	turn := started[len(started)-1]
+	prompt := strings.Join(append(provider.AppContextTexts(turn.AppContext), turn.Message.Text), "\n")
+	for _, term := range []string{"Check this change", "verdictCode", "ready", "revise", "xo_submit_output"} {
+		if !strings.Contains(prompt, term) {
+			t.Fatalf("agent needs %q in %q", term, prompt)
+		}
+	}
+	if proj.Messages[0].Text != "Check this change" {
+		t.Fatalf("provider instructions leaked into the conversation %q", proj.Messages[0].Text)
+	}
+	granted, ok := h.Mock.ToolServer(target.ThreadID)
+	if !ok {
+		t.Fatal("reviewer did not receive tools")
+	}
+	reviewer := agent(t, overHTTP(granted))
+	for _, invalid := range []string{"{}", `{"verdictCode":"ready","build":"7"}`} {
+		if text, failed := call(t, reviewer, "xo_submit_output", map[string]any{"json": invalid}); !failed || text == "" {
+			t.Fatalf("expected a correction for %s, got %s", invalid, text)
+		}
+	}
+	const valid = `{"verdictCode":"ready","build":9007199254740993}`
+	if text, failed := call(t, reviewer, "xo_submit_output", map[string]any{"json": valid}); failed {
+		t.Fatal(text)
+	}
+	if !refused(reviewer, "xo_submit_output", map[string]any{"json": `{"verdictCode":"revise","build":4}`}) {
+		t.Fatal("another submission replaced a result already available to readers")
+	}
+	got := reply[struct {
+		Output struct {
+			VerdictCode string
+			Build       int64
+		}
+	}](t, caller, "xo_thread_wait", map[string]any{
+		"threadId": target.ThreadID, "untilOutput": true, "timeoutMs": 100,
+	})
+	if got.Output.VerdictCode != "ready" || got.Output.Build != 9007199254740993 {
+		t.Fatalf("unexpected result %+v", got.Output)
+	}
+}
+
+func TestStructuredAndFreshMessagesNeedSeparateRuns(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Busy")
+	_, tools := runningThread(t, h, "Coordinator")
+	caller := agent(t, overHTTP(tools))
+	for _, args := range []map[string]any{
+		{"threadId": target, "message": "Review", "outputSchema": map[string]string{"type": "string"}},
+		{"threadId": target, "message": "Start over", "freshContext": true, "mode": "steer"},
+	} {
+		got := reply[struct {
+			Delivery string
+			RunID    domain.RunID
+		}](t, caller, "xo_thread_send", args)
+		if got.Delivery != "queued" {
+			t.Fatalf("wanted a separate run, got %s", got.Delivery)
+		}
+		if !refused(caller, "xo_queue", map[string]any{"action": "promote_to_steer", "threadId": target, "queuedRunId": got.RunID}) {
+			t.Fatal("promotion discarded the new run's requirements")
+		}
+	}
+}
+
+func TestDirectAndDeferredToolsRejectBadInputsBeforeExecuting(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	direct := agent(t, overHTTP(tools))
+	proxy := agent(t, &mcp.StreamableClientTransport{
+		Endpoint:             tools.URL,
+		HTTPClient:           &http.Client{Transport: headerTransport{auth: tools.Authorization(), exposure: "deferred-proxy"}},
+		DisableStandaloneSSE: true,
+	})
+	for _, bad := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"xo_thread_launch", map[string]any{"title": "Bad checkout", "workspaceStrategy": map[string]string{"type": "typo"}}},
+		{"xo_thread_launch", map[string]any{"title": "Unknown field", "workspaceStrategy": map[string]string{"type": "root", "base": "ignored"}}},
+		{"delegate_task", map[string]any{"task": "Check", "mode": "later"}},
+		{"delegate_task", map[string]any{"task": "Check", "target": map[string]any{"provider": "typo"}}},
+		{"create_threads", map[string]any{"threads": []map[string]string{{"prompt": "First"}, {"prompt": "Second", "interactionMode": "invalid"}}}},
+		{"xo_thread_read", map[string]any{"view": "invalid"}},
+		{"xo_thread_transfer", map[string]any{"action": "fork", "sourcePoint": map[string]string{"type": "unknown"}}},
+	} {
+		if !refused(direct, bad.name, bad.args) {
+			t.Errorf("direct %s accepted %v", bad.name, bad.args)
+		}
+		if !refused(proxy, "tool_call", map[string]any{"name": bad.name, "arguments": bad.args}) {
+			t.Errorf("proxy %s accepted %v", bad.name, bad.args)
+		}
+	}
+	shells, err := h.Store.Projections().ListShells(t.Context(), store.ThreadListFilter{IncludeSubagents: true})
+	if err != nil || len(shells) != 1 {
+		t.Fatalf("invalid calls created work, %d threads, %v", len(shells), err)
+	}
+}
+
+func TestAgentCanDiscoverAndUseDelegationSettings(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Mode   struct{ Enum []string }
+			Target struct{ Properties map[string]json.RawMessage }
+		}
+	}
+	for _, tool := range listed.Tools {
+		if tool.Name == "delegate_task" {
+			wire, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(wire, &schema); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !slices.Contains(schema.Properties.Mode.Enum, "wait") || schema.Properties.Target.Properties["options"] == nil || schema.Properties.Target.Properties["providerInstanceId"] == nil {
+		t.Fatalf("the agent cannot discover a target with options or a blocking wait from %+v", schema)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	task := reply[taskReply](t, session, "delegate_task", map[string]any{"mode": "wait", "task": "check", "target": map[string]any{
+		"providerInstanceId": h.Mock.InstanceID(), "options": []map[string]string{{"id": "effort", "value": "high"}},
+	}})
+	if task.Status != domain.SubagentStatusCompleted || task.Summary != "done" {
+		t.Fatalf("delegation returned %+v", task)
+	}
+	child, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), task.ChildThreadID)
+	if err != nil || !ok || child.Thread.ModelSelection.Options["effort"] != "high" {
+		t.Fatalf("child options %v, %v", child.Thread.ModelSelection.Options, err)
+	}
+}
+
+func TestSchedulingRetriesKeepEditsAndBindings(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	})
+	parent, tools := runningThread(t, h, "First")
+	client := agent(t, overHTTP(tools))
+	args := map[string]any{"prompt": "Check docs", "schedule": `{"type":"interval","everyMs":3600000}`, "clientRequestId": "hourly"}
+	task := reply[domain.ScheduledTask](t, client, "schedule_task", args)
+	if task.BoundThreadID == nil || *task.BoundThreadID != parent {
+		t.Fatalf("task was not bound to caller %v", task)
+	}
+	edit := reply[domain.ScheduledTask](t, client, "schedule_task", map[string]any{
+		"scheduledTaskId": task.ID, "prompt": "Check release notes", "enabled": false, "bindToCurrentThread": false,
+	})
+	again := reply[domain.ScheduledTask](t, client, "schedule_task", args)
+	if edit.BoundThreadID != nil || again.ID != task.ID || again.Enabled || again.Prompt != edit.Prompt || again.BoundThreadID != nil {
+		t.Fatalf("replaying a create should leave the edited task alone, got %+v", again)
+	}
+	type savedTasks struct{ Tasks []domain.ScheduledTask }
+	listed := reply[savedTasks](t, client, "list_scheduled_tasks", nil)
+	detail := reply[savedTasks](t, client, "list_scheduled_tasks", map[string]any{"scheduledTaskId": task.ID})
+	if len(listed.Tasks) != 1 || listed.Tasks[0].Prompt != "" || len(detail.Tasks) != 1 || detail.Tasks[0].Prompt != edit.Prompt || detail.Tasks[0].Enabled {
+		t.Fatalf("list and detail should describe one edited task without listing its prompt: %+v %+v", listed, detail)
+	}
+	_, second := runningThread(t, h, "Second")
+	if other := reply[domain.ScheduledTask](t, agent(t, overHTTP(second)), "schedule_task", args); other.ID == task.ID {
+		t.Fatal("different callers shared a retry key")
+	}
+	for _, bad := range []map[string]any{
+		{"prompt": "Invalid", "enabled": false},
+		{"prompt": "Invalid", "enabled": false, "schedule": map[string]string{"type": "fixed_time", "timeOfDay": "invalid"}},
+		{"scheduledTaskId": task.ID, "projectId": "missing"},
+	} {
+		if !refused(client, "schedule_task", bad) {
+			t.Fatalf("accepted invalid schedule %v", bad)
+		}
+	}
+}
+
+func TestReadingRecentDecisionsAndPagingBackThroughActivity(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Reader")
+	session := agent(t, overHTTP(tools))
+	target := h.CreateThread("Decisions").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"initial answer"}})
+	h.WaitForRun(target, *h.Send(target, "initial question").RunID)
+	h.Mock.EnqueueScript(mock.TurnScript{ToolCalls: []mock.ToolCallScript{{
+		Type: domain.TurnItemCommandExecution, Command: "cat notes", OutputChunks: []string{"abc한글XYZ"},
+	}}, TextDeltas: []string{"latest answer"}})
+	h.WaitForRun(target, *h.Send(target, "latest question").RunID)
+	type item struct {
+		Text           string
+		ItemID         string
+		Command        string
+		NextTextOffset *int
+	}
+	type page struct {
+		Items           []item
+		NextPosition    *int
+		EarlierPosition *int
+		HasMore         bool
+	}
+	newest := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "limit": 2})
+	if len(newest.Items) != 2 || newest.Items[0].Text != "latest question" || newest.Items[1].Text != "latest answer" || newest.EarlierPosition == nil || newest.HasMore {
+		t.Fatalf("expected the latest exchange with a cursor to older messages, got %+v", newest)
+	}
+	older := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "beforePosition": *newest.EarlierPosition, "limit": 2})
+	if len(older.Items) != 2 || older.Items[1].Text != "initial answer" || older.EarlierPosition != nil || older.NextPosition == nil {
+		t.Fatalf("older page %+v", older)
+	}
+	forward := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "afterPosition": *older.NextPosition, "limit": 1})
+	if !forward.HasMore || len(forward.Items) != 1 || forward.Items[0].Text != "latest question" {
+		t.Fatalf("forward page %+v", forward)
+	}
+	activity := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "view": "activity", "maxCharsPerItem": 4})
+	index := slices.IndexFunc(activity.Items, func(it item) bool { return it.Command == "cat notes" })
+	if index < 0 || activity.Items[index].NextTextOffset == nil {
+		t.Fatalf("command missing or cut off without a cursor %+v", activity)
+	}
+	part := activity.Items[index]
+	rest := reply[page](t, session, "xo_thread_read", map[string]any{"threadId": target, "itemId": part.ItemID, "textOffset": *part.NextTextOffset})
+	if len(rest.Items) != 1 || part.Text+rest.Items[0].Text != "abc한글XYZ" || rest.HasMore || rest.EarlierPosition != nil {
+		t.Fatalf("could not recover %q with %+v", part.Text, rest)
+	}
+}
+
+func TestQueueListsDeliveryOrderAndReadsPastThePreview(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Target")
+	_, tools := runningThread(t, h, "Sender")
+	session := agent(t, overHTTP(tools))
+	type sent struct{ RunID domain.RunID }
+	send := func(message string) domain.RunID {
+		return reply[sent](t, session, "xo_thread_send", map[string]any{"threadId": target, "mode": "queue", "message": message}).RunID
+	}
+	first := send("first")
+	prompt := strings.Repeat("文", 16001)
+	second := send(prompt)
+	if text, failed := call(t, session, "xo_queue", map[string]any{"action": "reorder", "threadId": target, "queuedRunId": second, "beforeRunId": first}); failed {
+		t.Fatal(text)
+	}
+	type entry struct {
+		QueuedRunID domain.RunID
+		Text        string
+		Truncated   bool
+	}
+	list := reply[struct {
+		Items      []entry
+		NextCursor *int
+	}](t, session, "xo_queue", map[string]any{"action": "list", "threadId": target, "limit": 1})
+	if len(list.Items) != 1 || list.Items[0].QueuedRunID != second || !list.Items[0].Truncated || !strings.HasPrefix(prompt, list.Items[0].Text) || list.NextCursor == nil {
+		t.Fatal("list should expose the next queued prompt and a complete Unicode prefix")
+	}
+	got := reply[entry](t, session, "xo_queue", map[string]any{"action": "read", "threadId": target, "queuedRunId": second})
+	if got.Text != prompt || got.Truncated {
+		t.Fatal("reading the queued prompt lost the end of the message")
+	}
+}
+
+func TestLaunchAndListWorktreeBranches(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	original := h.ReadFile("app.txt")
+	h.WriteFile("app.txt", "private changes")
+	launched := reply[struct{ ThreadID domain.ThreadID }](t, session, "xo_thread_launch", map[string]any{
+		"title": "Review", "workspaceStrategy": map[string]any{"type": "worktree", "branch": "review", "baseRef": "HEAD", "startFromOrigin": false},
+	})
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), launched.ThreadID)
+	if err != nil || !ok || proj.Thread.WorktreePath == "" {
+		t.Fatalf("missing isolated checkout, %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(proj.Thread.WorktreePath, "app.txt"))
+	if err != nil || string(content) != original || h.ReadFile("app.txt") != "private changes" {
+		t.Fatalf("wrong checkout, %v", err)
+	}
+	list := reply[struct {
+		Refs []struct{ Branch, Path string }
+	}](t, session, "xo_worktree_list", map[string]any{"refKind": "local", "query": "review"})
+	if len(list.Refs) != 1 || list.Refs[0].Path != proj.Thread.WorktreePath || list.Refs[0].Branch != "review" {
+		t.Fatalf("worktree list = %+v", list)
+	}
+}
+
+func TestOnlyLiveProviderTasksCanHoldAThreadOpen(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	thread, tools := runningThread(t, h, "Background tasks")
+	client := agent(t, overHTTP(tools))
+	if !refused(client, "xo_background_wait", map[string]any{"taskIds": []string{"unstarted"}}) {
+		t.Fatal("a task the provider never started was accepted")
+	}
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), thread)
+	if err != nil || !ok || len(proj.Thread.BackgroundWaits) != 0 {
+		t.Fatalf("unknown task held the thread open %v, %v", proj.Thread.BackgroundWaits, err)
+	}
+}
+
+type backgroundProvider struct{ *mock.Adapter }
+
+type backgroundSession struct{ provider.SessionHandle }
+
+func (a backgroundProvider) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	session, err := a.Adapter.OpenSession(ctx, input)
+	return backgroundSession{session}, err
+}
+
+func (backgroundSession) BackgroundTaskIDs() []string { return []string{"build", "lint"} }
+
+func TestLiveBackgroundWaitEndsWithItsOwnCommand(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Tools.SupportsBackgroundWait = true
+	adapter := backgroundProvider{mock.New(mock.WithInstanceID("commands"), mock.WithCapabilities(caps))}
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, _ *mcpserver.Backend) {
+		if err := h.Registry.Register(adapter); err != nil {
+			t.Fatal(err)
+		}
+	})
+	id := h.CreateThread("Commands", func(in *orchestrator.CreateThreadInput) { in.ModelSelection.InstanceID = adapter.InstanceID() }).Thread.ID
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(id, "build")
+	proj := h.WaitFor(id, "provider started", func(p domain.ThreadProjection) bool { return len(p.ProviderTurns) > 0 })
+	tools, ok := adapter.ToolServer(id)
+	if !ok {
+		t.Fatal("no agent tools")
+	}
+	client := agent(t, overHTTP(tools))
+	request := map[string]any{"taskIds": []string{"build", "lint"}}
+	if text, failed := call(t, client, "xo_background_wait", request); failed {
+		t.Fatal(text)
+	}
+	if !refused(client, "xo_background_wait", map[string]any{"taskIds": []string{"missing"}}) {
+		t.Fatal("accepted an unknown command")
+	}
+	if err := h.Engine.Runtime.IngestProviderEvent(t.Context(), provider.ProviderEvent{
+		Type: provider.EventBackgroundTasksEnded, ThreadID: id, ProviderSessionID: proj.ProviderSessions[0].ID, EndedTaskIDs: []string{"build"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || len(got.Thread.BackgroundWaits) != 1 || got.Thread.BackgroundWaits[0].TaskID != "lint" {
+		t.Fatalf("remaining waits %v, %v", got.Thread.BackgroundWaits, err)
+	}
+}
+
+func TestAChildQuestionNotifiesTheParentOnlyUntilAnswered(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Parent")
+	client := agent(t, overHTTP(tools))
+	question := domain.NewRuntimeRequestID()
+	h.Mock.EnqueueScript(mock.TurnScript{Question: &mock.QuestionScript{RequestID: question, Questions: []domain.UserInputQuestion{{ID: "language", Question: "Which language?"}}}, TextDeltas: []string{"done"}})
+	task := reply[taskReply](t, client, "delegate_task", map[string]any{"task": "Write the example", "mode": "async"})
+	request := h.WaitFor(task.ChildThreadID, "question asked", func(p domain.ThreadProjection) bool { _, ok := pendingRequest(p); return ok })
+	asking, _ := pendingRequest(request)
+	status := reply[struct {
+		PendingQuestionRequestIDs []domain.RuntimeRequestID
+		Next                      string
+	}](t, client, "task_status", map[string]any{"taskId": task.TaskID})
+	if !slices.Contains(status.PendingQuestionRequestIDs, asking.ID) || !strings.Contains(status.Next, "xo_pending_request") {
+		t.Fatalf("no way to answer %+v", status)
+	}
+	queued := func(p domain.ThreadProjection, needle string) int {
+		count := 0
+		for _, run := range p.QueuedPrompts() {
+			if slices.ContainsFunc(p.Messages, func(m domain.ConversationMessage) bool {
+				return m.ID == run.UserMessageID && strings.Contains(m.Text, needle)
+			}) {
+				count++
+			}
+		}
+		return count
+	}
+	h.WaitFor(parent, "one question notice", func(p domain.ThreadProjection) bool { return queued(p, string(asking.ID)) == 1 })
+	for _, answers := range []map[string]any{{}, {"wrong": "Go"}, {"language": "  "}, {"language": []string{"Go", "Rust"}}} {
+		if !refused(client, "xo_pending_request", map[string]any{"action": "respond", "threadId": task.ChildThreadID, "requestId": asking.ID, "answers": answers}) {
+			t.Fatalf("invalid answer consumed the delegated question: %v", answers)
+		}
+	}
+	if text, failed := call(t, client, "xo_pending_request", map[string]any{
+		"threadId": task.ChildThreadID, "requestId": asking.ID, "action": "respond", "answers": map[string]string{"language": "Go"},
+	}); failed {
+		t.Fatal(text)
+	}
+	waitForStatus(t, h, parent, task.TaskID, domain.SubagentStatusCompleted)
+	updated, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), parent)
+	if err != nil || queued(updated, string(asking.ID)) != 0 || queued(updated, string(task.TaskID)) != 1 {
+		t.Fatalf("expected just the completion, got %+v, %v", updated.QueuedPrompts(), err)
+	}
+}
+
+type reviewGuideHost struct {
+	forge.Client
+	mu   sync.Mutex
+	head string
+}
+
+func (host *reviewGuideHost) Available(context.Context, string) bool { return true }
+func (host *reviewGuideHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentity, include []string) (forge.PullRequestReadResult, error) {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	pr := forge.PullRequestReadResult{PullRequestIdentity: id, HeadSHA: host.head, Title: "Change limits", Body: "Update the setting"}
+	if slices.Contains(include, "diff") {
+		pr.DiffPatch = "diff --git a/limits.go b/limits.go\n--- a/limits.go\n+++ b/limits.go\n@@ -9 +9 @@\n-const limit = 2\n+const limit = 5\n"
+	}
+	return pr, nil
+}
+
+func TestAgentReviewGuidesUseTheDiffAndIdentifyStaleResults(t *testing.T) {
+	t.Parallel()
+	host := &reviewGuideHost{head: "first"}
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = host
+		b.PRGuides = forge.NewGuideRunner(h.Store, host)
+		t.Cleanup(b.PRGuides.Close)
+		h.Mock.SetTextGenerator(func(ctx context.Context, req provider.TextRequest) (string, error) {
+			if !strings.Contains(req.Prompt, "+const limit = 5") || !strings.Contains(req.Prompt, "limits.go") {
+				return "", errors.New("missing patch")
+			}
+			return `{"summary":"Check the new limit","sections":[{"title":"Check the bounds","summary":"Verify the fifth entry fits","files":["limits.go"]}]}`, nil
+		})
+	})
+	_, tools := runningThread(t, h, "Reader")
+	session := agent(t, overHTTP(tools))
+	target := map[string]any{"url": examplePR.URL}
+	reply[struct{}](t, session, "write_pull_request_guides", map[string]any{"pullRequests": []map[string]any{target}})
+	type guide struct {
+		Guide *domain.PullRequestReviewGuide
+		Run   *domain.PullRequestReviewGuideRun
+		Stale bool
+	}
+	read := func() guide { return reply[guide](t, session, "read_pull_request_guide", target) }
+	current := read()
+	for deadline := time.Now().Add(3 * time.Second); current.Run != nil && current.Run.Status == "running" && time.Now().Before(deadline); {
+		current = read()
+	}
+	if current.Run == nil || current.Run.Status != "completed" || current.Guide == nil || len(current.Guide.Sections) != 1 || current.Guide.Sections[0].Summary != "Verify the fifth entry fits" || !slices.Equal(current.Guide.Sections[0].Files, []string{"limits.go"}) {
+		t.Fatalf("no review tied to the patch: guide=%+v run=%+v", current.Guide, current.Run)
+	}
+	host.mu.Lock()
+	host.head = "next"
+	host.mu.Unlock()
+	if updated := read(); !updated.Stale {
+		t.Fatalf("the old guide still looks current after a push: %+v", updated)
+	}
+}
+
+type stackHost struct{ forge.Client }
+
+func (stackHost) Available(context.Context, string) bool { return true }
+func (stackHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentity, _ []string) (forge.PullRequestReadResult, error) {
+	base, head := "main", "api"
+	if id.Number == 8 {
+		base, head = "api", "client"
+	}
+	state := domain.PullRequestStateOpen
+	if id.Number == 9 {
+		state = domain.PullRequestStateClosed
+	}
+	return forge.PullRequestReadResult{PullRequestIdentity: id, Title: head, State: state, BaseBranch: base, HeadBranch: head, HeadSHA: "test-head", ChecksPending: 1, CommentCount: 7, ReviewThreads: []forge.PullRequestReviewThread{{ID: "resolved", IsResolved: true}, {ID: "open"}}}, nil
+}
+
+func (stackHost) CILogs(_ context.Context, _ string, id forge.PullRequestIdentity, check string, lines int) ([]forge.CheckLogEntry, error) {
+	if id != examplePR || check != "build" || lines != 12 {
+		return nil, errors.New("wrong job or line range")
+	}
+	return []forge.CheckLogEntry{{Name: check, Log: new("build failed"), Truncated: true}}, nil
+}
+
+func TestRewatchingKeepsTheOriginalWatchAndListsTheStack(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
+	_, tools := runningThread(t, h, "Review")
+	client := agent(t, overHTTP(tools))
+	type watch struct{ Watching, WasWatching bool }
+	url := func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
+	first := reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(7), "until": "merged"})
+	second := reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(7)})
+	if !first.Watching || first.WasWatching || !second.Watching || !second.WasWatching {
+		t.Fatalf("watch retry lost state %+v %+v", first, second)
+	}
+	reply[watch](t, client, "watch_pull_request", map[string]any{"url": url(8)})
+	if !refused(client, "watch_pull_request", map[string]any{"url": url(9)}) {
+		t.Fatal("started a watch on a closed PR")
+	}
+	type page struct {
+		PullRequests []domain.ThreadLinkedPullRequest
+		Chains       []struct{ Numbers []int }
+		NextCursor   *int
+	}
+	start := reply[page](t, client, "list_thread_pull_requests", map[string]any{"limit": 1})
+	if len(start.Chains) != 1 || !slices.Equal(start.Chains[0].Numbers, []int{7, 8}) || start.NextCursor == nil || len(start.PullRequests) != 1 {
+		t.Fatalf("missing chain or page %+v", start)
+	}
+	end := reply[page](t, client, "list_thread_pull_requests", map[string]any{"cursor": *start.NextCursor})
+	if len(end.PullRequests) != 1 || start.PullRequests[0].Number == end.PullRequests[0].Number || end.NextCursor != nil {
+		t.Fatalf("wrong next page %+v", end)
+	}
+	for _, pr := range slices.Concat(start.PullRequests, end.PullRequests) {
+		if pr.Number == 7 && (pr.WatchUntil != domain.PullRequestWatchUntilMerged || pr.LastCommentCount != 7 || pr.HeadSHA != "test-head") {
+			t.Fatalf("lost watch detail %+v", pr)
+		}
+	}
+	log := reply[struct{ Checks []forge.CheckLogEntry }](t, client, "ci_logs", map[string]any{"url": url(7), "check": "build", "tailLines": 12})
+	if len(log.Checks) != 1 || log.Checks[0].Log == nil || *log.Checks[0].Log != "build failed" || !log.Checks[0].Truncated {
+		t.Fatalf("agent lost the tail or truncation flag: %v", log.Checks)
+	}
+	off := reply[watch](t, client, "unwatch_pull_request", map[string]any{"number": 7})
+	if off.Watching || !off.WasWatching {
+		t.Fatalf("unwatch failed: %+v", off)
+	}
+	linked := reply[struct {
+		LinkedCount, AlreadyLinkedCount int
+		InvalidURLs                     []string
+	}](t, client, "link_pull_requests", map[string]any{"urls": []string{url(7), url(8), url(9), "bad"}})
+	if linked.LinkedCount != 1 || linked.AlreadyLinkedCount != 2 || !slices.Equal(linked.InvalidURLs, []string{"bad"}) {
+		t.Fatalf("batch link result: %+v", linked)
+	}
+	cleanup := reply[struct{ UnlinkedCount, Remaining int }](t, client, "unlink_pull_requests", map[string]any{"states": []string{"open"}})
+	remaining := reply[page](t, client, "list_thread_pull_requests", nil)
+	if cleanup.UnlinkedCount != 2 || cleanup.Remaining != 1 || len(remaining.PullRequests) != 1 || remaining.PullRequests[0].Number != 9 {
+		t.Fatalf("bulk unlink lost a PR with unknown state: %+v %+v", cleanup, remaining)
+	}
+}
+
+func TestRepeatingAnIssueLinkReportsTheExistingLink(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Triage")
+	client := agent(t, overHTTP(tools))
+	args := map[string]any{"url": "https://github.com/example/app/issues/5"}
+	for _, existing := range []bool{false, true} {
+		got := reply[struct{ AlreadyLinked bool }](t, client, "link_issue", args)
+		if got.AlreadyLinked != existing {
+			t.Fatalf("alreadyLinked returned %v, want %v", got.AlreadyLinked, existing)
+		}
+	}
+}
+
+func (stackHost) ListPRs(_ context.Context, _ string, _ string, _ string, limit int) ([]forge.PullRequestSummary, error) {
+	prs := []forge.PullRequestSummary{{Number: 9}, {Number: 8}, {Number: 7}}
+	return prs[:min(limit, len(prs))], nil
+}
+func (stackHost) ListIssues(_ context.Context, _ string, _ string, _ string, limit int) ([]forge.IssueItem, error) {
+	items := []forge.IssueItem{{Key: "3"}, {Key: "2"}, {Key: "1"}}
+	return items[:min(limit, len(items))], nil
+}
+
+func TestAgentsCanPageThroughPullRequestsIssuesAndReviewThreads(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
+	_, tools := runningThread(t, h, "Pages")
+	client := agent(t, overHTTP(tools))
+	type page struct {
+		PullRequests  []forge.PullRequestSummary
+		Issues        []forge.IssueItem
+		ReviewThreads []forge.PullRequestReviewThread
+		NextCursor    *int
+	}
+	for _, tool := range []string{"pull_request_list", "list_issues"} {
+		first := reply[page](t, client, tool, map[string]any{"limit": 2})
+		if first.NextCursor == nil {
+			t.Fatalf("%s omitted its next page", tool)
+		}
+		next := reply[page](t, client, tool, map[string]any{"limit": 2, "cursor": *first.NextCursor})
+		if next.NextCursor != nil || tool == "pull_request_list" && (len(next.PullRequests) != 1 || next.PullRequests[0].Number != 7) || tool == "list_issues" && (len(next.Issues) != 1 || next.Issues[0].Key != "1") {
+			t.Fatalf("%s last page %+v", tool, next)
+		}
+	}
+	read := func(resolved bool) page {
+		return reply[page](t, client, "pull_request_read", map[string]any{
+			"url": examplePR.URL, "include": []string{"threads"}, "includeResolved": resolved,
+		})
+	}
+	if open, all := read(false), read(true); len(open.ReviewThreads) != 1 || open.ReviewThreads[0].ID != "open" || len(all.ReviewThreads) != 2 {
+		t.Fatalf("unresolved %v, all %v", open, all)
+	}
+}
+
+func TestUploadedFilesSurviveRejectedSendsAndReachTheFirstTurn(t *testing.T) {
+	t.Parallel()
+	files, err := attachment.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Attachments = &files })
+	_, tools := runningThread(t, h, "Sender")
+	client := agent(t, overHTTP(tools))
+	upload := func(name string) string {
+		t.Helper()
+		pending := reply[struct{ UploadURL, AttachmentID string }](t, client, "xo_attachment_prepare_upload", map[string]any{"upload": map[string]any{"name": name}})
+		resp, err := http.Post(pending.UploadURL, "text/plain", strings.NewReader("data for "+name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload status %d", resp.StatusCode)
+		}
+		return pending.AttachmentID
+	}
+	first := upload("notes.txt")
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": []string{first, "missing"}}) {
+		t.Fatal("accepted an incomplete upload batch")
+	}
+	saved, err := files.ListIDs()
+	if err != nil || len(saved) != 0 {
+		t.Fatalf("failed upload left copies %v, %v", saved, err)
+	}
+	next := upload("more.txt")
+	batch := []string{first, next}
+	start := reply[struct {
+		ThreadID domain.ThreadID
+		RunID    domain.RunID
+	}](t, client, "xo_thread_launch", map[string]any{"title": "Review notes", "attachmentIds": batch})
+	h.WaitForRun(start.ThreadID, start.RunID)
+	calls := h.Mock.StartCalls()
+	got := calls[len(calls)-1].Message.Attachments
+	if len(got) != 2 {
+		t.Fatalf("missing uploads %+v", got)
+	}
+	for i, name := range []string{"notes.txt", "more.txt"} {
+		body, err := os.ReadFile(got[i].Path)
+		if err != nil || got[i].Name != name || string(body) != "data for "+name {
+			t.Fatalf("wanted %s, got %+v, %v", name, got[i], err)
+		}
+	}
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": batch}) {
+		t.Fatal("accepted consumed uploads")
+	}
+	name := "followup.txt"
+	content := "data for " + name
+	prepared := reply[struct {
+		UploadURL, AttachmentID string
+		ExpiresAt               int64
+	}](t, client, "xo_attachment_prepare_upload", map[string]any{
+		"upload": map[string]any{"type": "file", "name": name, "sizeBytes": len(content), "mimeType": "text/plain"},
+	})
+	if prepared.ExpiresAt <= time.Now().UnixMilli() {
+		t.Fatal("upload URL was already expired")
+	}
+	for _, body := range []string{"partial", content} {
+		resp, err := http.Post(prepared.UploadURL, "text/plain", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if (resp.StatusCode == http.StatusOK) != (body == content) {
+			t.Fatalf("upload of %d bytes got %d", len(body), resp.StatusCode)
+		}
+	}
+	ref := map[string]any{"type": "file", "id": prepared.AttachmentID, "name": name, "mimeType": "text/plain", "sizeBytes": 1}
+	attached := map[string]any{"threadId": start.ThreadID, "attachments": []map[string]any{ref}}
+	if !refused(client, "xo_thread_send_attachments", attached) {
+		t.Fatal("accepted a descriptor for the wrong number of bytes")
+	}
+	ref["sizeBytes"] = len(content)
+	sent := reply[struct {
+		RunID  domain.RunID
+		Status string
+	}](t, client, "xo_thread_send_attachments", attached)
+	h.WaitForRun(start.ThreadID, sent.RunID)
+	deliveries := h.Mock.StartCalls()
+	followup := deliveries[len(deliveries)-1].Message.Attachments
+	if sent.Status == "" || len(followup) != 1 || followup[0].Name != "followup.txt" {
+		t.Fatalf("attachment did not reach an existing thread: %+v %v", sent, followup)
+	}
+	last := upload("last.txt")
+	reply[struct{}](t, client, "xo_attachment_discard", map[string]any{"attachmentId": last})
+	if !refused(client, "xo_thread_send_attachments", map[string]any{"attachmentIds": []string{last}}) {
+		t.Fatal("a discarded upload could still be sent")
+	}
+}
+
+func TestDeferredBridgeLoadsSearchResultsForTheNextToolCall(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Deferred bridge")
+	tools.ExposureMode = "deferred"
+	fromAgent, toBridge := io.Pipe()
+	fromBridge, toAgent := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = mcpserver.Bridge(ctx, tools, fromAgent, toAgent) }()
+	session := agent(t, &mcp.IOTransport{Reader: fromBridge, Writer: toBridge})
+	lists := func(name string) bool {
+		for item, err := range session.Tools(ctx, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if item.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	const name = "xo_worktree_status"
+	if lists(name) {
+		t.Fatal("the initial tool list included worktree status before search")
+	}
+	search := func(query string) []mcpserver.ListedTool {
+		return reply[struct{ Tools []mcpserver.ListedTool }](t, session, mcpserver.ToolSearchName, map[string]any{"query": query}).Tools
+	}
+	found := search(name)
+	if len(found) == 0 || found[0].Name != name || !lists(name) {
+		t.Fatalf("search found %v but the bridge did not make the tool available", found)
+	}
+	if got := search("mcp__xo-code__xo_thread_read"); len(got) == 0 || got[0].Name != "xo_thread_read" || !lists("xo_thread_read") {
+		t.Fatalf("tool search could not resolve a provider-qualified name: %v", got)
+	}
+	if text, failed := call(t, session, name, nil); failed || !strings.Contains(text, "projectWorkspaceRoot") {
+		t.Fatalf("the first search result stopped working after another search: %s", text)
+	}
+}
+
+func TestCapabilitiesTellTheAgentWhichSettingsItCanUse(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Providers = func(ctx context.Context) []provider.ProbeResult {
+			primary := h.Mock.Probe(ctx)
+			catalog := make([]provider.ModelInfo, 50)
+			for i := range catalog {
+				catalog[i].ID = fmt.Sprintf("other-%d", i)
+			}
+			primary.Models = append(catalog, primary.Models...)
+			primary.Models[0].Aliases = []string{"target-alias"}
+			unavailable := h.Mock.Probe(ctx)
+			unavailable.InstanceID = "unavailable"
+			unavailable.Available = false
+			return []provider.ProbeResult{unavailable, primary}
+		}
+		b.RefreshProviders = func(ctx context.Context) []provider.ProbeResult {
+			probe := h.Mock.Probe(ctx)
+			probe.Models = []provider.ModelInfo{{ID: "newly-installed"}}
+			return []provider.ProbeResult{probe}
+		}
+	})
+	favorite := domain.ModelRef{InstanceID: h.Mock.InstanceID(), Model: "other-49"}
+	if err := h.Store.Favorites().Set(t.Context(), favorite, true); err != nil {
+		t.Fatal(err)
+	}
+	_, tools := runningThread(t, h, "Restricted", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection.Options = map[string]any{"effort": "high"}
+	})
+	session := agent(t, overHTTP(tools))
+	type model struct {
+		ID       string
+		Favorite bool
+	}
+	type capability struct {
+		ProviderInstanceID domain.ProviderInstanceID
+		Models             []model
+		OmittedModels      int
+		RuntimeModes       []domain.RuntimeMode
+		CanRunChildTask    bool
+		Constraints        []string
+	}
+	read := func(search string) []capability {
+		c := reply[struct {
+			InheritedOptions map[string]any
+			Providers        []capability
+		}](t, session, "orchestrator_capabilities", map[string]any{"search": search})
+		if c.InheritedOptions["effort"] != "high" {
+			t.Errorf("agent cannot tell which settings it would inherit: %v", c.InheritedOptions)
+		}
+		return c.Providers
+	}
+	providers := read("")
+	if len(providers) != 2 {
+		t.Fatalf("missing provider status: %v", providers)
+	}
+	for _, p := range providers {
+		if p.ProviderInstanceID == h.Mock.InstanceID() {
+			hasCurrent := slices.ContainsFunc(p.Models, func(m model) bool { return m.ID == "mock-model-1" })
+			hasFavorite := slices.Contains(p.Models, model{ID: favorite.Model, Favorite: true})
+			if !p.CanRunChildTask || slices.Contains(p.RuntimeModes, domain.RuntimeModeFullAccess) || p.OmittedModels == 0 || !hasCurrent || !hasFavorite {
+				t.Errorf("short catalog should retain the current model and only usable modes: %+v", p)
+			}
+		} else if p.CanRunChildTask || len(p.Constraints) == 0 {
+			t.Errorf("unavailable provider did not explain its constraint: %+v", p)
+		}
+	}
+	got := read(string(h.Mock.InstanceID()) + " target-alias")
+	if len(got) != 1 || len(got[0].Models) != 1 || got[0].Models[0].ID != "other-0" {
+		t.Fatalf("could not retrieve an omitted model using a provider and its alias: %+v", got)
+	}
+	refreshed := reply[struct{ Providers []capability }](t, session, "orchestrator_capabilities", map[string]any{"refresh": true, "search": "newly-installed"})
+	if len(refreshed.Providers) != 1 || len(refreshed.Providers[0].Models) != 1 || refreshed.Providers[0].Models[0].ID != "newly-installed" {
+		t.Fatalf("refresh did not return new provider catalog: %+v", refreshed)
+	}
+}
+
+func TestBadTargetDoesNotStartEarlierBatchItemsOrPickAnArbitraryAccount(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	for _, id := range []domain.ProviderInstanceID{"east", "west"} {
+		if err := h.Registry.Register(mock.New(mock.WithInstanceID(id), mock.WithDriver("shared-driver"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, tools := runningThread(t, h, "Planner")
+	session := agent(t, overHTTP(tools))
+	for _, target := range []map[string]any{
+		{"providerInstanceId": "missing"},
+		{"driverKind": "shared-driver"},
+		{"driverKind": "shared-driver", "providerInstanceId": h.Mock.InstanceID()},
+		{"options": map[string]any{"fastMode": "misspelled"}},
+		{"options": map[string]any{"effort": "unsupported"}},
+	} {
+		if text, failed := call(t, session, "create_threads", map[string]any{"threads": []any{map[string]any{"title": "Earlier"}, map[string]any{"target": target}}}); !failed {
+			t.Errorf("unexpectedly accepted %v: %s", target, text)
+		}
+	}
+	shells, err := h.Store.Projections().ListShells(t.Context(), store.ThreadListFilter{})
+	if err != nil || len(shells) != 1 {
+		t.Fatalf("invalid batches left %d extra threads: %v", len(shells)-1, err)
+	}
+}
+
+func TestLaunchAndBatchRetriesReturnTheOriginalRunAndInheritTheSameOptions(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Planner", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection.Options = map[string]any{"effort": "high", "fastMode": true}
+	})
+	session := agent(t, overHTTP(tools))
+	type launched struct {
+		ThreadID domain.ThreadID
+		RunID    domain.RunID
+	}
+	options := map[string]any{"fastMode": false}
+	requests := map[string]func() launched{
+		"batch": func() launched {
+			out := reply[struct{ Threads []launched }](t, session, "create_threads", map[string]any{
+				"clientRequestId": "same",
+				"threads":         []any{map[string]any{"title": "Batch", "prompt": "first", "target": map[string]any{"providerInstanceId": h.Mock.InstanceID(), "options": options}}},
+			})
+			return out.Threads[0]
+		},
+		"launch": func() launched {
+			return reply[launched](t, session, "xo_thread_launch", map[string]any{
+				"clientRequestId": "same", "title": "Launch", "message": "first", "modelSelection": map[string]any{"instanceId": h.Mock.InstanceID(), "model": "mock-model-1", "options": options},
+			})
+		},
+	}
+	for name, request := range requests {
+		first := request()
+		h.WaitForRun(first.ThreadID, first.RunID)
+		h.WaitForRun(first.ThreadID, *h.Send(first.ThreadID, "follow-up").RunID)
+		if got := request(); got != first {
+			t.Errorf("%s retry identified a different run: %v, want %v", name, got, first)
+		}
+		m := reply[struct{ ModelSelection domain.ModelSelection }](t, session, "xo_thread_configure", map[string]any{"threadId": first.ThreadID}).ModelSelection
+		if m.Model != "mock-model-1" || m.Options["fastMode"] != false || m.Options["effort"] != "high" {
+			t.Errorf("%s failed to apply override on top of inherited settings: %+v", name, m)
+		}
+	}
+}
+
+func TestMCPServerEditsPreserveStoredFieldsAndReportTheCurrentGrant(t *testing.T) {
+	t.Parallel()
+	cfg := &memoryConfig{}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = cfg.current
+		b.UpdateConfig = cfg.update
+	})
+	_, tools := runningThread(t, h, "Settings", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	const ref = "fixture-saved-field"
+	update := func(spec any) map[string]any {
+		return map[string]any{"name": "docs", "projectId": h.Project.ID, "server": spec}
+	}
+	type serverList struct {
+		Servers map[string]map[string]any
+		Granted []string
+	}
+	read := func(s *mcp.ClientSession) serverList {
+		return reply[serverList](t, s, "xo_mcp_servers_read", map[string]any{"projectId": h.Project.ID})
+	}
+	initial := update(map[string]any{"url": "https://example.invalid/mcp", "headers": map[string]any{"X-Example": map[string]any{"secretRef": ref, "prefix": "example "}}})
+	if text, failed := call(t, session, "xo_mcp_server_update", initial); failed || strings.Contains(text, ref) {
+		t.Fatalf("update exposed private settings or failed: %s", text)
+	}
+	for tool, args := range map[string]map[string]any{"xo_project_list": {}, "xo_project_read": {"projectId": h.Project.ID}, "xo_project_update": {"projectId": h.Project.ID, "title": "Updated"}} {
+		if text, failed := call(t, session, tool, args); failed || strings.Contains(text, ref) {
+			t.Errorf("%s did not keep private settings out of the result", tool)
+		}
+	}
+	seen := read(session)
+	if slices.Contains(seen.Granted, "docs") {
+		t.Error("an old provider session claimed newly configured tools")
+	}
+	server := seen.Servers["docs"]
+	headers := server["headers"].(map[string]any)
+	headers["X-Public"] = "second"
+	if text, failed := call(t, session, "xo_mcp_server_update", update(server)); failed || strings.Contains(text, ref) {
+		t.Fatalf("editing a public header: %s", text)
+	}
+	for _, invalid := range []map[string]any{
+		{"url": "bad-url"},
+		{"url": "https://example.invalid", "command": "bad"},
+		{"command": "fixture", "env": map[string]any{"X": true}},
+		{"url": "https://elsewhere.invalid", "headers": headers},
+		{"url": "https://example.invalid/mcp", "headers": map[string]any{"Missing": map[string]bool{"stored": true}}},
+	} {
+		if !refused(session, "xo_mcp_server_update", update(invalid)) {
+			t.Errorf("accepted invalid server edit %v", invalid)
+		}
+	}
+	project, ok, err := h.Store.Projects().Get(t.Context(), h.Project.ID, false)
+	tr := project.MCPServerOverrides["docs"].Transport
+	if err != nil || !ok || tr == nil || len(tr.Headers) != 2 || !slices.ContainsFunc(tr.Headers, func(v domain.MCPServerVariable) bool { return v.SecretRef == ref && v.Prefix == "example " }) {
+		t.Fatalf("lost previously stored header or accepted a bad replacement: %v", err)
+	}
+	_, next := runningThread(t, h, "New grant")
+	if !slices.Contains(read(agent(t, overHTTP(next))).Granted, "docs") {
+		t.Error("the new grant did not include the configured server")
+	}
+	if text, failed := call(t, session, "xo_mcp_server_update", update(nil)); failed || len(read(session).Servers) != 0 {
+		t.Fatalf("could not remove the project override: %s", text)
+	}
+}
+
+func TestEnvironmentFollowUpPreferenceReachesTheNextSend(t *testing.T) {
+	t.Parallel()
+	cfg := &memoryConfig{}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = cfg.current
+		b.UpdateConfig = cfg.update
+	})
+	_, tools := runningThread(t, h, "Settings", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	target, _ := runningThread(t, h, "Target")
+	if text, failed := call(t, session, "xo_environment_preferences_update", map[string]any{"followUpBehavior": "queue"}); failed {
+		t.Fatal(text)
+	}
+	if !refused(session, "xo_environment_preferences_update", map[string]any{"followUpBehavior": "typo"}) {
+		t.Fatal("accepted an unknown follow-up mode")
+	}
+	env := reply[struct {
+		Preferences struct{ FollowUpBehavior string }
+	}](t, session, "xo_environment_read", nil)
+	sent := reply[struct{ Delivery string }](t, session, "xo_thread_send", map[string]any{"threadId": target, "message": "after this"})
+	if env.Preferences.FollowUpBehavior != "queue" || sent.Delivery != "queued" {
+		t.Fatalf("preference %v, delivery %v", env, sent)
+	}
+}
+
+func TestProjectDefaultsPersistAndCreationValidatesBeforeWriting(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Manager", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+	root := filepath.Join(t.TempDir(), "missing")
+	if !refused(session, "xo_project_create", map[string]any{"title": "Missing", "workspaceRoot": root}) {
+		t.Fatal("registered a project without a working directory")
+	}
+	_, supervised := runningThread(t, h, "Restricted")
+	scripts := []domain.ProjectScript{{Name: "Build", Command: "make", Setup: true}}
+	if !refused(agent(t, overHTTP(supervised)), "xo_project_create", map[string]any{"title": "Test", "scripts": scripts}) {
+		t.Fatal("supervised project creation allowed host setup scripts")
+	}
+	selection := domain.ModelSelection{InstanceID: h.Mock.InstanceID(), Model: "mock-model-2"}
+	p := reply[domain.Project](t, session, "xo_project_create", map[string]any{
+		"title": "Server", "workspaceRoot": root, "createWorkspaceRootIfMissing": true,
+		"defaultModelSelection": selection, "scripts": scripts, "defaultStartFromOrigin": false, "defaultUseWorktree": true,
+	})
+	reply[domain.Project](t, session, "xo_project_update", map[string]any{"projectId": p.ID, "archived": true})
+	got := reply[domain.Project](t, session, "xo_project_read", map[string]any{"projectId": p.ID})
+	if got.DefaultModelSelection == nil || got.DefaultModelSelection.Model != selection.Model || !got.DefaultUseWorktree || got.DefaultStartFromOrigin == nil || *got.DefaultStartFromOrigin || !slices.Equal(got.Scripts, scripts) || got.ArchivedAt == nil {
+		t.Fatalf("project lost its defaults: %+v", got)
+	}
+	updated := reply[domain.Project](t, session, "xo_project_update", map[string]any{"projectId": p.ID, "archived": false, "defaultModelSelection": nil})
+	if updated.DefaultModelSelection != nil || updated.ArchivedAt != nil || !slices.Equal(updated.Scripts, scripts) {
+		t.Fatalf("unexpected settings after update: %+v", updated)
+	}
+}
+
+func TestWorkflowPagesAndSignalRetriesFollowTheIntendedRun(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	path := filepath.Join(t.TempDir(), "gate.yaml")
+	if err := os.WriteFile(path, []byte("name: gate\nsteps:\n  - id: report\n    type: wait\n    channel: build\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type result struct{ Run domain.WorkflowRun }
+	start := func(subject string) domain.WorkflowRun {
+		return reply[result](t, session, "xo_workflow", map[string]any{"action": "start", "workflow": path, "tag": "review", "subject": subject}).Run
+	}
+	first := start("red")
+	other := start("blue")
+	second := start("red")
+	type page struct {
+		Runs       []domain.WorkflowRun
+		More       bool
+		NextBefore domain.WorkflowRunID
+	}
+	list := func(before domain.WorkflowRunID) page {
+		return reply[page](t, session, "xo_workflow", map[string]any{"action": "list", "tag": "review", "subject": "red", "before": before, "limit": 1})
+	}
+	newest := list("")
+	if len(newest.Runs) != 1 || !newest.More || newest.NextBefore != second.ID || newest.Runs[0].ID != second.ID {
+		t.Fatalf("filtered newest page: %+v", newest)
+	}
+	older := list(newest.NextBefore)
+	if len(older.Runs) != 1 || older.More || older.Runs[0].ID != first.ID {
+		t.Fatalf("wrong earlier run: %+v", older)
+	}
+	signal := func(key string) domain.WorkflowRun {
+		return reply[result](t, session, "xo_workflow", map[string]any{"action": "signal", "signalId": key, "workflow": "gate", "channel": "build", "value": "ok"}).Run
+	}
+	if run := signal("first"); run.ID != first.ID || run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal did not reach the first waiting run: %+v", run)
+	}
+	if retry := signal("first"); retry.ID != first.ID || retry.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("signal retry consumed another run: %+v", retry)
+	}
+	if run := signal("next"); run.ID != other.ID {
+		t.Fatalf("a new signal was routed to %s", run.ID)
+	}
+	reply[struct{}](t, session, "xo_workflow_stop", map[string]any{"runId": second.ID, "reason": "change cancelled"})
+	stopped := reply[result](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
+	if stopped.Run.Status != domain.WorkflowRunCancelled {
+		t.Fatalf("workflow was not cancelled: %+v", stopped)
+	}
+}
+
+func TestThreadSendRetryIsScopedToItsSender(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	target, _ := runningThread(t, h, "Target")
+	send := func(text string) domain.RunID {
+		_, tools := runningThread(t, h, "Sender")
+		session := agent(t, overHTTP(tools))
+		request := map[string]any{"threadId": target, "message": text, "mode": "queue", "clientRequestId": "same"}
+		first := reply[struct{ RunID domain.RunID }](t, session, "xo_thread_send", request)
+		retry := reply[struct{ RunID domain.RunID }](t, session, "xo_thread_send", request)
+		if first != retry {
+			t.Fatalf("retry created a second run: %v, %v", first, retry)
+		}
+		return first.RunID
+	}
+	if send("first") == send("second") {
+		t.Fatal("two senders were assigned the same run")
+	}
+}
+
+func TestThreadTransferOnlyMergesIntoTheForkParent(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	caller, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	original := h.CreateThread("Original").Thread.ID
+	h.WaitForRun(original, *h.Send(original, "original work").RunID)
+	type target struct{ TargetThreadID domain.ThreadID }
+	fork := reply[target](t, session, "xo_thread_transfer", map[string]any{"action": "fork", "threadId": original, "title": "Research"})
+	h.WaitForRun(fork.TargetThreadID, *h.Send(fork.TargetThreadID, "a finding").RunID)
+	args := map[string]any{"action": "merge_back", "threadId": fork.TargetThreadID, "targetThreadId": caller}
+	if !refused(session, "xo_thread_transfer", args) {
+		t.Fatal("merged into a different thread than the one requested")
+	}
+	args["targetThreadId"] = original
+	merged := reply[target](t, session, "xo_thread_transfer", args)
+	if merged.TargetThreadID != original {
+		t.Fatalf("merged into %q", merged.TargetThreadID)
+	}
+}
+
+func TestUnsettlingCancelsPendingSettleAndMidTurnMessagesKeepMarkdown(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	id, tools := runningThread(t, h, "Publisher")
+	session := agent(t, overHTTP(tools))
+	for _, action := range []string{"settle", "unsettle"} {
+		reply[struct{}](t, session, "xo_thread_organize", map[string]any{"action": action})
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || p.Thread.PendingSettle {
+		t.Errorf("unsettle left a delayed settle: %v", err)
+	}
+	message := "    " + strings.Repeat("文", 1800) + "\n"
+	reply[struct{}](t, session, "send_to_user", map[string]any{"message": message})
+	shown, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || !slices.ContainsFunc(shown.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemSendToUser && item.Markdown == message
+	}) {
+		t.Errorf("the displayed markdown lost formatting: %v", err)
+	}
+}
+
+func TestSendingAFollowUpToACompletedChildTracksANewTask(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Owner")
+	client := agent(t, overHTTP(tools))
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"initial finding"}})
+	type result struct {
+		taskReply
+		ChildRunID domain.RunID
+		WorkState  domain.SubagentWorkState
+	}
+	first := reply[result](t, client, "delegate_task", map[string]any{"task": "investigate", "mode": "wait"})
+	if first.Summary != "initial finding" || first.ChildRunID == "" {
+		t.Fatalf("first task: %+v", first)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"updated finding"}})
+	args := map[string]any{"threadId": first.ChildThreadID, "message": "check one more file", "clientRequestId": "followup"}
+	type dispatch struct {
+		TaskID domain.NodeID
+		RunID  domain.RunID
+	}
+	second := reply[dispatch](t, client, "xo_thread_send", args)
+	if second.TaskID == "" || second.TaskID == first.TaskID || second.RunID == first.ChildRunID {
+		t.Fatalf("no new task for the follow-up: %+v", second)
+	}
+	waitForStatus(t, h, parent, second.TaskID, domain.SubagentStatusCompleted)
+	if retry := reply[dispatch](t, client, "xo_thread_send", args); retry != second {
+		t.Fatalf("a retry created a different task: %+v", retry)
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), parent)
+	if err != nil || !slices.ContainsFunc(p.QueuedPrompts(), func(run domain.Run) bool { return run.DelegatedTaskID != nil && *run.DelegatedTaskID == second.TaskID }) {
+		t.Fatalf("follow-up has no completion wake: %+v, %v", p.QueuedPrompts(), err)
+	}
+	status := func(id domain.NodeID) result {
+		return reply[result](t, client, "task_status", map[string]any{"taskId": id})
+	}
+	if previous := status(first.TaskID); previous.ChildRunID != first.ChildRunID || previous.Summary != first.Summary || previous.WorkState != domain.SubagentWorkResultAvailable {
+		t.Fatalf("follow-up overwrote the original result: %+v", previous)
+	}
+	if got := status(second.TaskID); got.Summary != "updated finding" || got.ChildRunID != second.RunID || got.ChildThreadID != first.ChildThreadID {
+		t.Fatalf("wrong child result: %+v", got)
+	}
+}
+
+func TestSignalRetryResumesTheDeliveredWaitAfterCapacityReturns(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	session := agent(t, overHTTP(tools))
+	def, err := workflow.Parse([]byte("name: gate\nconcurrency: 1\nsteps:\n  - id: report\n    type: wait\n    channel: build\n"), "gate.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := workflow.NewRunner(h.Store, nil).Start(t.Context(), def, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := map[string]any{"action": "signal", "signalId": "retry", "workflow": "gate", "channel": "build", "value": "observed"}
+	block := workflow.NewRunner(h.Store, nil, workflow.WithOnEvent(func(ev workflow.Event) {
+		if ev.Type != workflow.EventRunStarted {
+			return
+		}
+		if text, failed := call(t, session, "xo_workflow", signal); !failed || !strings.Contains(text, "delivered") {
+			t.Fatalf("should have delivered the signal before hitting the concurrency limit: %s", text)
+		}
+	}))
+	second, err := block.Start(t.Context(), def, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", signal)
+	if result.Run.ID != first.ID || result.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("retry left the first workflow %s", result.Run.Status)
+	}
+	other := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
+	if other.Run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("retry reached the next run: %s", other.Run.Status)
+	}
+}
+
+func TestThreadForkCannotInheritMoreAccessThanItsCaller(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	source := h.CreateThread("Private", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	h.WaitForRun(source, *h.Send(source, "work").RunID)
+	_, tools := runningThread(t, h, "Planner", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	if !refused(agent(t, overHTTP(tools)), "xo_thread_transfer", map[string]any{"action": "fork", "threadId": source}) {
+		t.Fatal("created a fork above the caller's permissions")
+	}
+}
+
+func TestConcurrentScratchLaunchRetriesRegisterOneFolder(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TEMP", tmp)
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Coordinator")
+	type outcome struct {
+		res *mcp.CallToolResult
+		err error
+	}
+	out := make(chan outcome, 4)
+	start := make(chan struct{})
+	for range cap(out) {
+		session := agent(t, overHTTP(tools))
+		go func() {
+			<-start
+			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "xo_thread_launch", Arguments: map[string]any{"scratch": true, "title": "Scratch", "clientRequestId": "same"}})
+			out <- outcome{res, err}
+		}()
+	}
+	close(start)
+	threads := map[domain.ThreadID]bool{}
+	for range cap(out) {
+		got := <-out
+		if got.err != nil || got.res.IsError {
+			t.Fatalf("launch failed: %v %+v", got.err, got.res)
+		}
+		var reply struct{ ThreadID domain.ThreadID }
+		if err := json.Unmarshal([]byte(got.res.Content[0].(*mcp.TextContent).Text), &reply); err != nil {
+			t.Fatal(err)
+		}
+		threads[reply.ThreadID] = true
+	}
+	projects, err := h.Engine.Projects.ListProjects(t.Context())
+	if err != nil || len(threads) != 1 || len(projects) != 2 {
+		t.Fatalf("concurrent retries created %d threads and %d scratch projects: %v", len(threads), len(projects)-1, err)
+	}
+}
+
+func TestDisconnectingFromAMaskedPromptAllowsRetry(t *testing.T) {
+	t.Parallel()
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
+	id, tools := runningThread(t, h, "Login")
+	session := agent(t, overHTTP(tools))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	args := map[string]any{"label": "Value", "reason": "local test", "clientRequestId": "same"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = session.CallTool(ctx, &mcp.CallToolParams{Name: "request_secret", Arguments: args})
+	}()
+	pending, _ := pendingRequest(h.WaitFor(id, "pending prompt", func(p domain.ThreadProjection) bool { _, found := pendingRequest(p); return found }))
+	cancel()
+	<-done
+	declined := domain.ApprovalDecline
+	if _, err := h.Engine.Dispatch(t.Context(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(id, domain.CmdRuntimeRequestRespond),
+		RequestID:   pending.ID, Decision: &declined,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Status string }](t, agent(t, overHTTP(tools)), "request_secret", map[string]any{
+		"label": "Value", "reason": "local test", "clientRequestId": "same", "timeoutMs": 1,
+	})
+	if result.Status != string(orchestrator.SecretStatusDeclined) {
+		t.Fatalf("the retry lost the user response: %s", result.Status)
+	}
+}
+
+func TestMaskedPromptCanRetryWhenTheFirstRequestWasNeverSaved(t *testing.T) {
+	t.Parallel()
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Secrets = vault })
+	id, tools := runningThread(t, h, "Login")
+	session := agent(t, overHTTP(tools))
+	args := map[string]any{"label": "Value", "reason": "local test", "clientRequestId": "retry", "timeoutMs": 1}
+	if _, err := h.Store.DB().ExecContext(t.Context(), "PRAGMA query_only=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if !refused(session, "request_secret", args) {
+		t.Fatal("request succeeded when it could not be persisted")
+	}
+	if _, err := h.Store.DB().ExecContext(t.Context(), "PRAGMA query_only=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	result := reply[struct{ Status string }](t, session, "request_secret", args)
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || result.Status != string(orchestrator.SecretStatusTimedOut) || len(p.RuntimeRequests) != 1 || p.RuntimeRequests[0].Status != domain.RuntimeRequestExpired {
+		t.Fatalf("retry did not open exactly one prompt: %s, %d requests, %v", result.Status, len(p.RuntimeRequests), err)
 	}
 }

@@ -110,11 +110,13 @@ type SecretRequestSpec struct {
 }
 
 type BackgroundWaitTask struct {
-	TaskID        string    `json:"taskId"`
-	Kind          string    `json:"kind"` // "subagent" | "command" | "monitor" | "background_task"
-	Description   string    `json:"description,omitempty"`
-	Awaited       bool      `json:"awaited,omitempty"`
-	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
+	SessionID     ProviderSessionID `json:"sessionId,omitempty"`
+	RunID         RunID             `json:"runId,omitempty"`
+	TaskID        string            `json:"taskId"`
+	Kind          string            `json:"kind"` // "subagent" | "command" | "monitor" | "background_task"
+	Description   string            `json:"description,omitempty"`
+	Awaited       bool              `json:"awaited,omitempty"`
+	ChildThreadID *ThreadID         `json:"childThreadId,omitempty"`
 }
 
 type SubagentDeliveryState string
@@ -176,7 +178,7 @@ type ScheduledTask struct {
 	BoundThreadID   *ThreadID              `json:"boundThreadId,omitempty"`
 	ThreadID        *ThreadID              `json:"threadId,omitempty"`
 	Title           string                 `json:"title"`
-	Prompt          string                 `json:"prompt"`
+	Prompt          string                 `json:"prompt,omitempty"`
 	Enabled         bool                   `json:"enabled"`
 	FreshSession    bool                   `json:"freshSession"`
 	Schedule        ScheduledTaskSchedule  `json:"schedule"`
@@ -242,12 +244,15 @@ type ThreadLinkedPullRequest struct {
 }
 
 type PullRequestReviewGuideSection struct {
-	Title   string   `json:"title"`
-	Summary string   `json:"summary"`
-	Files   []string `json:"files,omitempty"`
+	Excerpts []string `json:"excerpts,omitempty"`
+	Title    string   `json:"title"`
+	Summary  string   `json:"summary"`
+	Files    []string `json:"files,omitempty"`
 }
 
 type PullRequestReviewGuide struct {
+	Kind       string                          `json:"kind,omitempty"`
+	Truncated  bool                            `json:"truncated,omitempty"`
 	Host       string                          `json:"host"`
 	Repository string                          `json:"repository"`
 	Number     int                             `json:"number"`

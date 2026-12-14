@@ -726,7 +726,7 @@ func TestHelperProcess(t *testing.T) {
 		case <-time.After(30 * time.Second):
 		}
 
-	case "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming", "interrupt_turn2_early", "close_mid_turn":
+	case "watch_shell", "wake", "wake_absorbed", "wake_absorbed_unreported", "late_steer", "interrupt_queued", "interrupt_streaming", "interrupt_turn2_early", "close_mid_turn":
 		prompt := readFrame()
 		if prompt == nil {
 			return
@@ -765,6 +765,15 @@ func TestHelperProcess(t *testing.T) {
 			return request
 		}
 		switch mode {
+		case "watch_shell":
+			system("init", nil)
+			system("task_started", map[string]any{"task_id": "compile", "task_type": "local_bash"})
+			result(nil)
+			if readFrame() == nil {
+				return
+			}
+			system("background_tasks_changed", map[string]any{"tasks": []any{}})
+			result(nil)
 		case "interrupt_queued":
 			lifecycle(prompt["uuid"], "queued")
 			if acknowledge(readFrame())["message_uuid"] != prompt["uuid"] {
@@ -3077,5 +3086,28 @@ func TestEarlyInterruptOnTurn2DoesNotTimeout(t *testing.T) {
 	res2 := followTurn(t, sess, turn2.RunID, false)
 	if res2.status != domain.RunStatusInterrupted {
 		t.Fatalf("expected Turn 2 settled as interrupted, got %+v", res2)
+	}
+}
+
+func TestACommandLeavesTheWaitListWhenItsProviderStopsReportingIt(t *testing.T) {
+	t.Parallel()
+	sess, input := startBackgroundAgentTurn(t, "watch_shell")
+	followTurn(t, sess, input.RunID, false)
+	tasks := sess.(provider.BackgroundTaskSource)
+	if !slices.Contains(tasks.BackgroundTaskIDs(), "compile") {
+		t.Fatal("the running shell cannot be awaited")
+	}
+	providertest.StartTurn(t, t.Context(), sess, nextRun(input, "continue", false))
+	for {
+		ev := providertest.NextEvent(t, sess)
+		if ev.Type == provider.EventTurnTerminal {
+			t.Fatal("missed the end of the command")
+		}
+		if ev.Type == provider.EventBackgroundTasksEnded && slices.Contains(ev.EndedTaskIDs, "compile") {
+			if slices.Contains(tasks.BackgroundTaskIDs(), "compile") {
+				t.Fatal("still offering a finished command")
+			}
+			break
+		}
 	}
 }

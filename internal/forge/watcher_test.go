@@ -160,3 +160,21 @@ func TestAPushFromTheThreadWatchesTheNewChecksOfAnAnsweredWatch(t *testing.T) {
 		return slices.ContainsFunc(p.Messages, func(m domain.ConversationMessage) bool { return strings.Contains(m.Text, "failed=1") })
 	})
 }
+
+func TestWatchReturnsTheResultIfChecksAlreadyFinished(t *testing.T) {
+	t.Parallel()
+	pr := PullRequestReadResult{PullRequestIdentity: PullRequestIdentity{Host: "example.test", Repository: "team/app", Number: 1}, State: domain.PullRequestStateOpen, HeadSHA: "current", ChecksPassed: 2}
+	for _, state := range []domain.PullRequestChecksState{domain.PullRequestChecksPassed, domain.PullRequestChecksFailed} {
+		if state == domain.PullRequestChecksFailed {
+			pr.ChecksFailed = []string{"build"}
+		}
+		watch := pr.Watch(domain.ThreadLinkedPullRequest{}, "", time.Now())
+		if watch.Watching || watch.LastChecks != state {
+			t.Errorf("checks already %s but watch reported %+v", state, watch)
+		}
+		untilMerge := pr.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilMerged, time.Now())
+		if !untilMerge.Watching {
+			t.Error("a completed check cannot finish a watch for merge")
+		}
+	}
+}

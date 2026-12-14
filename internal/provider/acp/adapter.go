@@ -301,6 +301,7 @@ type Session struct {
 	nativeSessionID  string
 	tools            *provider.ToolServer
 	instructionState *provider.ACPInstructionState
+	skippedHTTP      bool
 	activeTurn       *turnState
 	lastTurn         *turnState
 	turnsByID        map[domain.ProviderTurnID]*turnState
@@ -402,16 +403,11 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.cwd)
 	tools := s.offeredTools(input.Tools)
-	resp, err := s.client.NewSession(ctx, cwd, mcpServers(tools))
-	if tools != nil {
-		cp := *tools
-		s.mu.Lock()
-		s.tools = &cp
-		s.mu.Unlock()
-	}
+	resp, err := s.client.NewSession(ctx, cwd, s.mcpServers(tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
+	s.rememberTools(tools)
 	s.syncDiscoveredCatalog()
 	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 	return s.newProviderThread(input.ThreadID, resp.SessionID, nil), nil
@@ -448,9 +444,11 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 			cwd = input.RuntimePolicy.Cwd
 		}
-		if _, err := s.client.LoadSession(ctx, nativeID, cwd, mcpServers(s.offeredTools(input.Tools))); err != nil {
+		tools := s.offeredTools(input.Tools)
+		if _, err := s.client.LoadSession(ctx, nativeID, cwd, s.mcpServers(tools)); err != nil {
 			return domain.ProviderThread{}, classifyResumeError(s.driver, err)
 		}
+		s.rememberTools(tools)
 		s.syncDiscoveredCatalog()
 	}
 
@@ -544,6 +542,11 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		turnCancel()
 		return provider.ErrSessionStopped
 	}
+	skippedHTTP := s.skippedHTTP
+	s.skippedHTTP = false
+	if skippedHTTP {
+		ts.nextOrdinal = 1
+	}
 	s.activeTurn, s.lastTurn = ts, ts
 	s.turnsByID[turnID] = ts
 	s.nativeSessionID = nativeID
@@ -561,6 +564,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	evStart.Timestamp = now
 	evStart.ProviderTurn = ts.scope.ProviderTurn(domain.ProviderTurnRunning, ts.model, nil, "")
 	s.emit(evStart)
+	if skippedHTTP {
+		s.emit(ts.scope.SystemNoticeEvent(1, "This agent does not support HTTP MCP servers. xocode only sent command servers.", "warning", now))
+	}
 
 	s.turnWg.Add(1)
 	go func() {
@@ -667,10 +673,12 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		cwd = input.RuntimePolicy.Cwd
 	}
 
-	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, mcpServers(s.offeredTools(input.Tools)))
+	tools := s.offeredTools(input.Tools)
+	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, s.mcpServers(tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
+	s.rememberTools(tools)
 	s.syncDiscoveredCatalog()
 	if input.ModelSelection != nil {
 		_ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
@@ -844,35 +852,7 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 		return supportsImages && provider.IsImageAttachment(attachment)
 	})
 
-	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
-	if input.Message.Text != "" {
-		s.mu.Lock()
-		hasMCP := s.tools != nil
-		promptText := input.Message.Text
-		if hasMCP {
-			exposure := s.tools.ExposureMode
-			if exposure == "" {
-				exposure = "deferred-proxy"
-			}
-			curState := provider.ACPInstructionState{
-				InteractionMode: input.RuntimePolicy.InteractionMode,
-				HasMCP:          true,
-				ExposureMode:    exposure,
-				ForgeAvailable:  s.tools.ForgeAvailable,
-			}
-			promptText = provider.ACPPromptWithInstructions(input.Message.Text, curState, s.instructionState)
-			if !strings.HasPrefix(strings.TrimLeft(input.Message.Text, " \t\r\n"), "/") {
-				s.instructionState = &curState
-			}
-		}
-		s.mu.Unlock()
-		textParts = append(textParts, promptText)
-	}
-
-	blocks := make([]ContentBlock, 0, 1+len(images))
-	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(images) == 0 {
-		blocks = append(blocks, ContentBlock{Type: "text", Text: combined})
-	}
+	blocks := make([]ContentBlock, 0, len(images)+1)
 	for _, image := range images {
 		data, err := provider.ReadAttachment(image)
 		if err != nil {
@@ -880,13 +860,50 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 		}
 		blocks = append(blocks, ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: image.MimeType})
 	}
+	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
+	if prompt := s.promptWithInstructions(input); prompt != "" {
+		textParts = append(textParts, prompt)
+	}
+	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(images) == 0 {
+		return slices.Insert(blocks, 0, ContentBlock{Type: "text", Text: combined}), nil
+	}
 	return blocks, nil
 }
 
-func (s *Session) handleSessionUpdate(_ SessionNotification, upd *SessionUpdateEnvelope) {
+func (s *Session) promptWithInstructions(input provider.StartTurnInput) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	text := input.Message.Text
+	if s.tools == nil || strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return text
+	}
+	current := provider.ACPInstructionState{
+		InteractionMode:    input.RuntimePolicy.InteractionMode,
+		HasMCP:             true,
+		ExposureMode:       cmp.Or(s.tools.ExposureMode, "deferred-proxy"),
+		ForgeAvailable:     s.tools.ForgeAvailable,
+		IsSubagent:         s.tools.IsSubagent,
+		CustomInstructions: s.tools.CustomInstructions,
+		Model:              input.ModelSelection.Model,
+	}
+	prompt := provider.ACPPromptWithInstructions(text, current, s.instructionState)
+	s.instructionState = &current
+	return prompt
+}
+
+func (s *Session) handleSessionUpdate(notification SessionNotification, upd *SessionUpdateEnvelope) {
 	now := time.Now().UTC()
 
 	switch upd.SessionUpdate {
+	case "compaction_update":
+		if upd.Status != nil && *upd.Status == "completed" {
+			s.mu.Lock()
+			if s.nativeSessionID == notification.SessionID {
+				s.instructionState = nil
+			}
+			s.mu.Unlock()
+		}
+		return
 	case "available_commands_update", "current_mode_update", "config_option_update":
 		if upd.SessionUpdate == "config_option_update" {
 			s.syncDiscoveredCatalog()

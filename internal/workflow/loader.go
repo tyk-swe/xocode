@@ -42,6 +42,8 @@ const (
 )
 
 type Definition struct {
+	Tags        []string             `yaml:"tags,omitempty" json:"tags,omitempty"`
+	Subject     string               `yaml:"subject,omitempty" json:"subject,omitempty"`
 	Name        string               `yaml:"name" json:"name"`
 	Version     int                  `yaml:"version,omitempty" json:"version,omitempty"`
 	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
@@ -55,6 +57,20 @@ type Definition struct {
 	RawYAML    string `yaml:"-" json:"-"`
 }
 
+func (d Definition) WithAgentDefaults(modes domain.StartedModes) Definition {
+	steps := slices.Clone(d.Steps)
+	for i, step := range steps {
+		if step.Type != StepTypeAgent {
+			continue
+		}
+		steps[i].RuntimeMode = cmp.Or(step.RuntimeMode, modes.RuntimeMode)
+		steps[i].InteractionMode = cmp.Or(step.InteractionMode, modes.InteractionMode)
+	}
+	resolved := d
+	resolved.Steps = steps
+	return resolved
+}
+
 type InputSpec struct {
 	Type        InputType `yaml:"type,omitempty" json:"type,omitempty"`
 	Description string    `yaml:"description,omitempty" json:"description,omitempty"`
@@ -63,6 +79,7 @@ type InputSpec struct {
 }
 
 type StepSpec struct {
+	Kind        string   `yaml:"kind,omitempty" json:"kind,omitempty"`
 	ID          string   `yaml:"id" json:"id"`
 	Name        string   `yaml:"name,omitempty" json:"name,omitempty"`
 	Type        StepType `yaml:"type" json:"type"`

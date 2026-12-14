@@ -141,30 +141,47 @@ func (s *Scheduler) tick(ctx context.Context) {
 }
 
 func (s *Scheduler) SaveTask(ctx context.Context, task domain.ScheduledTask) (domain.ScheduledTask, error) {
+	return s.SaveTaskForRequest(ctx, task, "")
+}
+
+func (s *Scheduler) SaveTaskForRequest(ctx context.Context, task domain.ScheduledTask, creationID domain.ScheduledTaskID) (domain.ScheduledTask, error) {
 	if task.Schedule.Type == domain.ScheduleTypeWebhook {
 		return domain.ScheduledTask{}, fmt.Errorf("webhook schedules require an external relay and are not supported in local xocode")
 	}
 	now := s.clock()
+	next, err := ComputeNextRun(task.Schedule, now)
+	if err != nil {
+		return domain.ScheduledTask{}, err
+	}
+	saved := task
 	if task.ID == "" {
-		task.ID = domain.NewScheduledTaskID()
-		task.CreatedAt = now
-		task.LastRunStatus = domain.ScheduledTaskStatusIdle
+		saved.ID = cmp.Or(creationID, domain.NewScheduledTaskID())
+		saved.CreatedAt = now
+		saved.LastRunStatus = domain.ScheduledTaskStatusIdle
 	}
-	task.UpdatedAt = now
-	if task.Enabled {
-		next, err := ComputeNextRun(task.Schedule, now)
-		if err != nil {
-			return domain.ScheduledTask{}, err
+	saved.UpdatedAt = now
+	saved.NextRunAt = nil
+	if saved.Enabled {
+		saved.NextRunAt = next
+	}
+	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
+		if creationID != "" {
+			existing, found, err := tx.ScheduledTasks().Get(ctx, creationID)
+			if err != nil {
+				return err
+			}
+			if found {
+				saved = existing
+				return nil
+			}
 		}
-		task.NextRunAt = next
-	} else {
-		task.NextRunAt = nil
-	}
-	if err := s.store.ScheduledTasks().Upsert(ctx, task); err != nil {
+		return tx.ScheduledTasks().Upsert(ctx, saved)
+	})
+	if err != nil {
 		return domain.ScheduledTask{}, err
 	}
 	s.Wake()
-	return task, nil
+	return saved, nil
 }
 
 func (s *Scheduler) ListTasks(ctx context.Context, projectID domain.ProjectID, taskID domain.ScheduledTaskID) ([]domain.ScheduledTask, error) {

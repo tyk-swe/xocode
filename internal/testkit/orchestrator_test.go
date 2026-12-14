@@ -755,6 +755,12 @@ func TestScenario7_ADelegatedTaskWaitsForItsBackgroundSubagents(t *testing.T) {
 	helper := child.start("helper")
 	child.finishTurn()
 	waitForSettledEffects(t, h, pid)
+	_, err := h.Engine.Dispatch(t.Context(), domain.DelegatedTaskCompleteCommand{
+		BaseCommand:    domain.NewBaseCommand(pid, domain.CmdDelegatedTaskComplete),
+		ParentThreadID: pid, SubagentID: task.SubagentID,
+		Status: domain.SubagentStatusCompleted, Result: "early result",
+	})
+	check.NoError(t, err, "delayed completion")
 
 	parent, _, _ := h.Engine.Threads.GetThreadProjection(context.Background(), pid)
 	if status := taskByID(parent, task.SubagentID).Status; status != domain.SubagentStatusRunning {
@@ -5115,5 +5121,69 @@ func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
 	}
 	if got, want := startedTexts(h.Mock), []string{"start working", "and then this"}; !slices.Equal(got, want) {
 		t.Fatalf("started turns = %q, want %q", got, want)
+	}
+}
+
+func TestScenario8_RecoveryReleasesWaitsOnDeadProviderCommands(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Background work").Thread.ID
+	if _, err := h.Engine.Runs.SetBackgroundWait(t.Context(), tid, []string{"old-command"}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+	proj, found, err := h.Engine.Threads.GetThreadProjection(t.Context(), tid)
+	if err != nil || !found || domain.BuildThreadShell(proj).ActiveBackgroundWaitCount != 0 {
+		t.Fatalf("a dead command is still awaited: %v, %v", proj.Thread.BackgroundWaits, err)
+	}
+}
+
+type disconnectOnCloseProvider struct {
+	*mock.Adapter
+	disconnect context.CancelFunc
+}
+
+type disconnectOnCloseSession struct {
+	provider.SessionHandle
+	disconnect context.CancelFunc
+}
+
+func (a disconnectOnCloseProvider) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	handle, err := a.Adapter.OpenSession(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return disconnectOnCloseSession{handle, a.disconnect}, nil
+}
+
+func (s disconnectOnCloseSession) Close(ctx context.Context) error {
+	s.disconnect()
+	return s.SessionHandle.Close(ctx)
+}
+
+func TestWorktreeContinuationSurvivesTheCallingProviderDisconnecting(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	adapter := disconnectOnCloseProvider{mock.New(mock.WithInstanceID("handoff")), cancel}
+	h := NewScenarioHarness(t, WithAdapters(adapter))
+	thread := h.CreateThread("Handoff", func(in *orchestrator.CreateThreadInput) { in.ModelSelection.InstanceID = adapter.InstanceID() }).Thread.ID
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{TextDeltas: []string{"continued"}})
+	first := startTurn(h, thread, "begin")
+	result, err := h.Engine.Workspaces.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
+		ThreadID: thread, Branch: "isolated", ContinuationPrompt: "finish in the new checkout",
+	})
+	if err != nil || result.Continuation != "scheduled" {
+		t.Fatalf("handoff lost the continuation: %+v, %v", result, err)
+	}
+	if ended := h.WaitForRun(thread, first); ended.Status != domain.RunStatusInterrupted {
+		t.Fatalf("original turn %s", ended.Status)
+	}
+	h.WaitFor(thread, "continuation", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	starts := adapter.StartCalls()
+	if ctx.Err() == nil || len(starts) != 2 || starts[1].RuntimePolicy.Cwd != result.WorktreePath || starts[1].Message.Text != "finish in the new checkout" {
+		t.Fatalf("continuation was not delivered in the new checkout after disconnect, got %d turns", len(starts))
 	}
 }
