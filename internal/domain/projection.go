@@ -318,6 +318,9 @@ func (p ThreadProjection) TaskResultRunsAfter(sent Run) []Run {
 }
 
 func (p ThreadProjection) AwaitsDelegatedWork(sent Run) bool {
+	if slices.ContainsFunc(p.Thread.BackgroundWaits, func(wait BackgroundWaitTask) bool { return wait.Awaited && wait.RunID == sent.ID }) {
+		return true
+	}
 	followUps := p.FollowUpRuns(sent)
 	if slices.ContainsFunc(followUps, func(run Run) bool { return IsRunActive(run.Status) || run.Status == RunStatusQueued && !run.QueueHeld }) {
 		return true

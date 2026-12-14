@@ -8,6 +8,7 @@ import (
 )
 
 var (
+	ErrBackgroundTaskNotFound = errors.New("orchestrator: background task not found")
 	ErrThreadNotFound         = errors.New("orchestrator: thread not found")
 	ErrProjectNotFound        = errors.New("orchestrator: project not found")
 	ErrRunNotFound            = errors.New("orchestrator: run not found")

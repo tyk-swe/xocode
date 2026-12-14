@@ -110,11 +110,13 @@ type SecretRequestSpec struct {
 }
 
 type BackgroundWaitTask struct {
-	TaskID        string    `json:"taskId"`
-	Kind          string    `json:"kind"` // "subagent" | "command" | "monitor" | "background_task"
-	Description   string    `json:"description,omitempty"`
-	Awaited       bool      `json:"awaited,omitempty"`
-	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
+	SessionID     ProviderSessionID `json:"sessionId,omitempty"`
+	RunID         RunID             `json:"runId,omitempty"`
+	TaskID        string            `json:"taskId"`
+	Kind          string            `json:"kind"` // "subagent" | "command" | "monitor" | "background_task"
+	Description   string            `json:"description,omitempty"`
+	Awaited       bool              `json:"awaited,omitempty"`
+	ChildThreadID *ThreadID         `json:"childThreadId,omitempty"`
 }
 
 type SubagentDeliveryState string

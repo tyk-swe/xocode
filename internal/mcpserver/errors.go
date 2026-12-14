@@ -79,6 +79,10 @@ func mapOrchestratorError(err error) error {
 		return fail(ErrCodeThreadNotFound, err.Error())
 	case errors.Is(err, orchestrator.ErrThreadArchived):
 		return fail(ErrCodeThreadNotSendable, err.Error())
+	case errors.Is(err, orchestrator.ErrRunNotFound):
+		return fail(ErrCodeRunNotFound, err.Error())
+	case errors.Is(err, orchestrator.ErrBackgroundTaskNotFound):
+		return fail(ErrCodeTaskNotFound, err.Error())
 	case errors.Is(err, orchestrator.ErrCapabilityUnsupported):
 		return fail(ErrCodeCapabilityDenied, err.Error())
 	case errors.Is(err, orchestrator.ErrCommandRejected):

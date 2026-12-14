@@ -261,6 +261,7 @@ const (
 	EventNodeUpdated           ProviderEventType = "node.updated"
 	EventSteerUpdated          ProviderEventType = "steer.updated"
 	EventTokenUsageUpdated     ProviderEventType = "token_usage.updated"
+	EventBackgroundTasksEnded  ProviderEventType = "background_tasks.ended"
 	EventSessionExited         ProviderEventType = "session.exited"
 	EventContinuationRequested ProviderEventType = "continuation.requested"
 )
@@ -293,6 +294,7 @@ type ProviderEvent struct {
 	Subagent        *domain.Subagent            `json:"subagent,omitempty"`
 	Node            *domain.ExecutionNode       `json:"node,omitempty"`
 	TokenUsage      *domain.TokenUsage          `json:"tokenUsage,omitempty"`
+	EndedTaskIDs    []string                    `json:"endedTaskIds,omitempty"`
 
 	// Streaming delta fields (EventTextDelta, EventReasoningDelta, EventCommandOutputDelta)
 	MessageID *domain.MessageID  `json:"messageId,omitempty"`
@@ -331,6 +333,10 @@ type SessionHandle interface {
 	RollbackThread(ctx context.Context, input RollbackThreadInput) error
 	ForkThread(ctx context.Context, input ForkThreadInput) (domain.ProviderThread, error)
 	Close(ctx context.Context) error
+}
+
+type BackgroundTaskSource interface {
+	BackgroundTaskIDs() []string
 }
 
 type ProviderAdapter interface {

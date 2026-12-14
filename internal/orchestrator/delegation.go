@@ -436,7 +436,7 @@ func taskDeliveries(input CommitInput) []domain.PendingOutboxEffect {
 func changesTaskWork(events []domain.DomainEvent, threadID domain.ThreadID) bool {
 	return slices.ContainsFunc(events, func(ev domain.DomainEvent) bool {
 		return ev.ThreadID == threadID && (ev.Type == domain.EventRunCreated || ev.Type == domain.EventRunUpdated ||
-			ev.Type == domain.EventSubagentUpdated || ev.Type == domain.EventThreadDeleted)
+			ev.Type == domain.EventSubagentUpdated || ev.Type == domain.EventThreadBackgroundWaitsUpdated || ev.Type == domain.EventThreadDeleted)
 	})
 }
 
@@ -446,7 +446,7 @@ func taskFinished(child domain.ThreadProjection) bool {
 	}
 	return (CommandPolicy{}).ActiveRun(&child) == nil &&
 		child.Thread.RollbackRequestID == nil &&
-		len(child.RunningSubagents()) == 0 &&
+		len(child.RunningSubagents()) == 0 && len(child.Thread.BackgroundWaits) == 0 &&
 		!slices.ContainsFunc(child.Runs, func(run domain.Run) bool { return isQueued(run) && !isHeld(run) })
 }
 
@@ -665,7 +665,7 @@ func ComputeSubagentWorkState(task domain.Subagent, child *domain.ThreadProjecti
 		return domain.SubagentWorkResultAvailable, false
 	}
 	active := (CommandPolicy{}).ActiveRun(child)
-	hasRunningSubagents := len(child.RunningSubagents()) > 0
+	hasRunningSubagents := len(child.RunningSubagents()) > 0 || len(child.Thread.BackgroundWaits) > 0
 	hasQueued := slices.ContainsFunc(child.Runs, func(r domain.Run) bool { return isQueued(r) && !isHeld(r) })
 	if active != nil || hasQueued {
 		return domain.SubagentWorkWorking, hasRunningSubagents

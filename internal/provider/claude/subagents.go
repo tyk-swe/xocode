@@ -73,6 +73,14 @@ func (s *Session) hasRunningTaskLocked() bool {
 func (s *Session) handleTask(msg *TaskMessage) {
 	switch msg.Subtype {
 	case "task_started":
+		if msg.TaskType == shellTask && msg.TaskID != "" {
+			s.mu.Lock()
+			if !slices.Contains(s.shells, msg.TaskID) {
+				s.shells = append(s.shells, msg.TaskID)
+			}
+			s.mu.Unlock()
+			return
+		}
 		s.startTask(msg)
 	case "task_progress":
 		s.updateTask(msg.TaskID, func(sub *domain.Subagent) {
@@ -142,6 +150,12 @@ func (s *Session) endTask(taskID, nativeStatus, result string) {
 	}
 	s.mu.Lock()
 	task, known := s.tasks[taskID]
+	if !known && slices.Contains(s.shells, taskID) {
+		shells := slices.DeleteFunc(slices.Clone(s.shells), func(id string) bool { return id == taskID })
+		s.mu.Unlock()
+		s.replaceShells(shells)
+		return
+	}
 	if !known {
 		s.mu.Unlock()
 		return

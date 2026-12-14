@@ -327,6 +327,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		ProviderInstanceID: req.ProviderInstanceID,
 		Driver:             req.Driver,
 		IsSubagent:         req.IsSubagent,
+		BackgroundWait:     req.BackgroundWait,
 		ForgeAvailable:     forgeAvailable,
 		IssueTracker:       projPtr != nil && projPtr.IssueTracker != nil,
 	}

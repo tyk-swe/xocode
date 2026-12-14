@@ -46,7 +46,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. outputMissing means a requested result never arrived. On timeout, follow next when present.")
 	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
 		"Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.")
-	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "", writeAnnotations(false),
+	addTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.ThreadID != "" && b.scope.BackgroundWait, writeAnnotations(false),
 		"Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.")
 	addTool(b, "xo_workflow_stop", b.handleWorkflowStop, true, writeAnnotations(true),
 		"Stop a running subagent/workflow coordinator in this thread without stopping the thread.")
@@ -1067,7 +1067,7 @@ func (b *toolkitBuilder) handleBackgroundWait(ctx context.Context, input backgro
 		return backgroundWaitOutput{}, fail(ErrCodeInvalidRequest, "taskIds must not be empty")
 	}
 	waiting := input.Waiting == nil || *input.Waiting
-	if _, err := b.backend.Engine.Runs.SetBackgroundWait(ctx, b.scope.ThreadID, input.TaskIDs, waiting); err != nil {
+	if _, err := b.backend.Engine.Runs.SetProviderBackgroundWait(ctx, b.scope.ThreadID, b.scope.SessionID, input.TaskIDs, waiting); err != nil {
 		return backgroundWaitOutput{}, mapOrchestratorError(err)
 	}
 	return backgroundWaitOutput{ThreadID: b.scope.ThreadID, Waiting: waiting, TaskIDs: input.TaskIDs}, nil

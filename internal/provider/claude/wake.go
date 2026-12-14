@@ -212,9 +212,24 @@ func (s *Session) trackShells(msg *BackgroundTasksMessage) {
 			shells = append(shells, task.TaskID)
 		}
 	}
+	s.replaceShells(shells)
+}
+
+func (s *Session) BackgroundTaskIDs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return slices.Clone(s.shells)
+}
+
+func (s *Session) replaceShells(shells []string) {
+	s.mu.Lock()
+	prior := s.shells
 	s.shells = shells
+	s.mu.Unlock()
+	ended := slices.DeleteFunc(prior, func(id string) bool { return slices.Contains(shells, id) })
+	if len(ended) > 0 {
+		s.emit(provider.ProviderEvent{Type: provider.EventBackgroundTasksEnded, ThreadID: s.threadID, EndedTaskIDs: ended})
+	}
 }
 
 func (s *Session) noticeShells(turn *activeTurnState) {

@@ -5117,3 +5117,17 @@ func TestQueuedMessageCannotSteerARunStillPreparingItsWorktree(t *testing.T) {
 		t.Fatalf("started turns = %q, want %q", got, want)
 	}
 }
+
+func TestScenario8_RecoveryReleasesWaitsOnDeadProviderCommands(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Background work").Thread.ID
+	if _, err := h.Engine.Runs.SetBackgroundWait(t.Context(), tid, []string{"old-command"}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+	proj, found, err := h.Engine.Threads.GetThreadProjection(t.Context(), tid)
+	if err != nil || !found || domain.BuildThreadShell(proj).ActiveBackgroundWaitCount != 0 {
+		t.Fatalf("a dead command is still awaited: %v, %v", proj.Thread.BackgroundWaits, err)
+	}
+}

@@ -90,6 +90,10 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: e.now()}
 
+	if err := dropBackgroundWaits(change); err != nil {
+		return summary, err
+	}
+
 	for _, ps := range proj.ProviderSessions {
 		if ps.Status == domain.ProviderSessionStopped || ps.Status == domain.ProviderSessionError {
 			continue

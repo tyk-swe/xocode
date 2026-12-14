@@ -423,6 +423,9 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	if targetRun == nil || domain.IsRunTerminal(targetRun.Status) {
 		return nil
 	}
+	if err := dropBackgroundWaits(change); err != nil {
+		return err
+	}
 	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
 		return err
 	}
@@ -444,6 +447,9 @@ func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (do
 }
 
 func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadStopCommand) error {
+	if err := dropBackgroundWaits(change); err != nil {
+		return err
+	}
 	if active := p.ActiveRun(change.proj); active != nil {
 		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
 			return err
@@ -518,38 +524,64 @@ func nextRunOrdinal(proj *domain.ThreadProjection) int {
 }
 
 func (e *Runs) SetBackgroundWait(ctx context.Context, threadID domain.ThreadID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
+	return e.SetProviderBackgroundWait(ctx, threadID, "", taskIDs, waiting)
+}
+
+func (e *Runs) SetProviderBackgroundWait(ctx context.Context, threadID domain.ThreadID, sessionID domain.ProviderSessionID, taskIDs []string, waiting bool) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBackgroundWaitSet, func(change *threadChange) error {
-		return e.policy.DecideBackgroundWait(change, taskIDs, waiting)
+		if !waiting {
+			return endBackgroundWaits(change, sessionID, taskIDs)
+		}
+		if sessionID != "" {
+			handle, ok := e.sessions.GetByThread(threadID)
+			if !ok || handle.SessionID() != sessionID {
+				return provider.ErrSessionStopped
+			}
+			source, ok := handle.(provider.BackgroundTaskSource)
+			if !ok {
+				return ErrCapabilityUnsupported
+			}
+			live := source.BackgroundTaskIDs()
+			for _, id := range taskIDs {
+				if !slices.Contains(live, id) {
+					return fmt.Errorf("%w: %q is not running", ErrBackgroundTaskNotFound, id)
+				}
+			}
+		}
+		return e.policy.DecideBackgroundWait(change, sessionID, taskIDs)
 	})
 }
 
-func (CommandPolicy) DecideBackgroundWait(change *threadChange, taskIDs []string, waiting bool) error {
+func (p CommandPolicy) DecideBackgroundWait(change *threadChange, sessionID domain.ProviderSessionID, ids []string) error {
 	current := slices.Clone(change.proj.Thread.BackgroundWaits)
-	if waiting {
-		for _, id := range taskIDs {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			idx := slices.IndexFunc(current, func(t domain.BackgroundWaitTask) bool { return t.TaskID == id })
-			if idx >= 0 {
-				current[idx].Awaited = true
-			} else {
-				current = append(current, domain.BackgroundWaitTask{
-					TaskID:  id,
-					Kind:    "background_task",
-					Awaited: true,
-				})
-			}
-		}
-	} else {
-		current = slices.DeleteFunc(current, func(t domain.BackgroundWaitTask) bool {
-			return slices.Contains(taskIDs, t.TaskID)
-		})
+	var runID domain.RunID
+	if run := p.ActiveRun(change.proj); run != nil {
+		runID = run.ID
 	}
-	return change.emit(domain.EventThreadBackgroundWaitsUpdated, ThreadBackgroundWaitsUpdatedPayload{
-		BackgroundWaits: current,
-	}, nil, nil)
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("%w: taskIds cannot be blank", ErrCommandRejected)
+		}
+		if slices.ContainsFunc(current, func(t domain.BackgroundWaitTask) bool { return t.TaskID == id && t.SessionID == sessionID }) {
+			continue
+		}
+		current = append(current, domain.BackgroundWaitTask{SessionID: sessionID, RunID: runID, TaskID: id, Kind: "command", Awaited: true})
+	}
+	return storeBackgroundWaits(change, current)
+}
+
+func endBackgroundWaits(change *threadChange, sessionID domain.ProviderSessionID, ids []string) error {
+	current := slices.DeleteFunc(slices.Clone(change.proj.Thread.BackgroundWaits), func(t domain.BackgroundWaitTask) bool {
+		return t.SessionID == sessionID && (ids == nil || slices.Contains(ids, t.TaskID))
+	})
+	return storeBackgroundWaits(change, current)
+}
+
+func storeBackgroundWaits(change *threadChange, current []domain.BackgroundWaitTask) error {
+	if slices.Equal(current, change.proj.Thread.BackgroundWaits) {
+		return nil
+	}
+	return change.emit(domain.EventThreadBackgroundWaitsUpdated, ThreadBackgroundWaitsUpdatedPayload{BackgroundWaits: current}, nil, nil)
 }
 
 func (e *Runs) SendToUser(ctx context.Context, threadID domain.ThreadID, markdown string) (domain.TurnItemID, error) {

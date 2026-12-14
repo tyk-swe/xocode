@@ -87,6 +87,9 @@ func addTypedTool[In, Out any](
 	}
 	declared := *tool
 	declared.InputSchema = contract.input
+	if tool.Name == "xo_background_wait" || tool.Name == "request_secret" {
+		declared.Meta = mcp.Meta{"anthropic/alwaysLoad": true}
+	}
 	if contract.output != nil {
 		declared.OutputSchema = contract.output
 	}

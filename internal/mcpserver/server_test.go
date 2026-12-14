@@ -2281,3 +2281,65 @@ func TestLaunchAndListWorktreeBranches(t *testing.T) {
 		t.Fatalf("worktree list = %+v", list)
 	}
 }
+
+func TestOnlyLiveProviderTasksCanHoldAThreadOpen(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	thread, tools := runningThread(t, h, "Background tasks")
+	client := agent(t, overHTTP(tools))
+	if !refused(client, "xo_background_wait", map[string]any{"taskIds": []string{"unstarted"}}) {
+		t.Fatal("a task the provider never started was accepted")
+	}
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), thread)
+	if err != nil || !ok || len(proj.Thread.BackgroundWaits) != 0 {
+		t.Fatalf("unknown task held the thread open %v, %v", proj.Thread.BackgroundWaits, err)
+	}
+}
+
+type backgroundProvider struct{ *mock.Adapter }
+
+type backgroundSession struct{ provider.SessionHandle }
+
+func (a backgroundProvider) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	session, err := a.Adapter.OpenSession(ctx, input)
+	return backgroundSession{session}, err
+}
+
+func (backgroundSession) BackgroundTaskIDs() []string { return []string{"build", "lint"} }
+
+func TestLiveBackgroundWaitEndsWithItsOwnCommand(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Tools.SupportsBackgroundWait = true
+	adapter := backgroundProvider{mock.New(mock.WithInstanceID("commands"), mock.WithCapabilities(caps))}
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, _ *mcpserver.Backend) {
+		if err := h.Registry.Register(adapter); err != nil {
+			t.Fatal(err)
+		}
+	})
+	id := h.CreateThread("Commands", func(in *orchestrator.CreateThreadInput) { in.ModelSelection.InstanceID = adapter.InstanceID() }).Thread.ID
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(id, "build")
+	proj := h.WaitFor(id, "provider started", func(p domain.ThreadProjection) bool { return len(p.ProviderTurns) > 0 })
+	tools, ok := adapter.ToolServer(id)
+	if !ok {
+		t.Fatal("no agent tools")
+	}
+	client := agent(t, overHTTP(tools))
+	request := map[string]any{"taskIds": []string{"build", "lint"}}
+	if text, failed := call(t, client, "xo_background_wait", request); failed {
+		t.Fatal(text)
+	}
+	if !refused(client, "xo_background_wait", map[string]any{"taskIds": []string{"missing"}}) {
+		t.Fatal("accepted an unknown command")
+	}
+	if err := h.Engine.Runtime.IngestProviderEvent(t.Context(), provider.ProviderEvent{
+		Type: provider.EventBackgroundTasksEnded, ThreadID: id, ProviderSessionID: proj.ProviderSessions[0].ID, EndedTaskIDs: []string{"build"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), id)
+	if err != nil || len(got.Thread.BackgroundWaits) != 1 || got.Thread.BackgroundWaits[0].TaskID != "lint" {
+		t.Fatalf("remaining waits %v, %v", got.Thread.BackgroundWaits, err)
+	}
+}

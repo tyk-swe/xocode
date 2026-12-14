@@ -16,6 +16,7 @@ type InvocationScope struct {
 	ProviderInstanceID domain.ProviderInstanceID
 	Driver             domain.ProviderDriverKind
 	IsSubagent         bool
+	BackgroundWait     bool
 	ForgeAvailable     bool
 	IssueTracker       bool
 	ExposureMode       string
