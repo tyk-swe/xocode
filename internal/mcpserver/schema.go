@@ -163,6 +163,8 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 	case *prListInput:
 		choices(p["state"], "open", "closed", "merged", "all")
 	case *prReadInput:
+		p["diffOffset"].Minimum = new(0.0)
+		p["include"].UniqueItems = true
 		choices(p["include"].Items, "body", "checks", "threads", "comments", "diff")
 	case *prMergeInput:
 		choices(p["method"], "merge", "squash", "rebase")

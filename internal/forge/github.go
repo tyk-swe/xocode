@@ -198,107 +198,110 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 				})
 			}
 		case "threads":
-			if owner, repo, ok := strings.Cut(res.Repository, "/"); ok && res.Number > 0 {
-				const q = `query($owner:String!, $repo:String!, $number:Int!) {
-					repository(owner:$owner, name:$repo) {
-						pullRequest(number:$number) {
-							reviewThreads(first:100) {
-								nodes {
-									id
-									path
-									line
-									isResolved
-									isOutdated
-									comments(first:20) {
-										nodes {
-											id
-											body
-											createdAt
-											author { login }
-										}
-										pageInfo { hasNextPage }
-									}
-								}
-							}
-						}
+			threads, err := g.reviewThreads(ctx, cwd, res.PullRequestIdentity)
+			if err != nil {
+				return PullRequestReadResult{}, err
+			}
+			res.ReviewThreads = threads
+			for _, thread := range threads {
+				if !thread.IsResolved {
+					res.UnresolvedThreads++
+				}
+			}
+		case "diff":
+			diffOut, err := g.runGH(ctx, cwd, prArgs("diff", res.PullRequestIdentity)...)
+			if err != nil {
+				return PullRequestReadResult{}, err
+			}
+			res.DiffPatch = string(diffOut)
+		}
+	}
+	return res, nil
+}
+
+type ghReviewThread struct {
+	ID, Path               string
+	Line                   *int
+	IsResolved, IsOutdated bool
+	Comments               struct {
+		Nodes []struct {
+			ID, Body, CreatedAt string
+			Author              struct{ Login string }
+		}
+		PageInfo struct{ HasNextPage bool }
+	}
+}
+
+func (t ghReviewThread) thread() PullRequestReviewThread {
+	comments := make([]PullRequestReadComment, len(t.Comments.Nodes))
+	for i, c := range t.Comments.Nodes {
+		comments[i] = PullRequestReadComment{ID: c.ID, Author: c.Author.Login, Body: c.Body, CreatedAt: c.CreatedAt, Kind: "review_comment", Path: t.Path}
+	}
+	return PullRequestReviewThread{ID: t.ID, Path: t.Path, Line: t.Line, IsResolved: t.IsResolved, IsOutdated: t.IsOutdated, Comments: comments, MoreComments: t.Comments.PageInfo.HasNextPage}
+}
+
+func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullRequestIdentity) ([]PullRequestReviewThread, error) {
+	owner, repo, ok := strings.Cut(id.Repository, "/")
+	if !ok || id.Number <= 0 {
+		return nil, fmt.Errorf("review threads need a repository and pull request number")
+	}
+	const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
+		repository(owner:$owner, name:$repo) {
+			pullRequest(number:$number) {
+				reviewThreads(first:100, after:$cursor) {
+					pageInfo { hasNextPage endCursor }
+					nodes { id path line isResolved isOutdated
+						comments(first:20) { nodes { id body createdAt author { login } } pageInfo { hasNextPage } }
 					}
-				}`
-				threadArgs := appendGHHostArg([]string{"api", "graphql"}, res.Host)
-				threadArgs = append(threadArgs,
-					"-f", "query="+q,
-					"-f", "owner="+owner,
-					"-f", "repo="+repo,
-					"-F", fmt.Sprintf("number=%d", res.Number),
-				)
-				if tOut, err := g.runGH(ctx, cwd, threadArgs...); err == nil {
-					var gq struct {
-						Data struct {
-							Repository struct {
-								PullRequest struct {
-									ReviewThreads struct {
-										Nodes []struct {
-											ID         string `json:"id"`
-											Path       string `json:"path"`
-											Line       *int   `json:"line"`
-											IsResolved bool   `json:"isResolved"`
-											IsOutdated bool   `json:"isOutdated"`
-											Comments   struct {
-												Nodes []struct {
-													ID        string                 `json:"id"`
-													Body      string                 `json:"body"`
-													CreatedAt string                 `json:"createdAt"`
-													Author    struct{ Login string } `json:"author"`
-												} `json:"nodes"`
-												PageInfo struct {
-													HasNextPage bool `json:"hasNextPage"`
-												} `json:"pageInfo"`
-											} `json:"comments"`
-										} `json:"nodes"`
-									} `json:"reviewThreads"`
-								} `json:"pullRequest"`
-							} `json:"repository"`
-						} `json:"data"`
-					}
-					if err := json.Unmarshal(tOut, &gq); err == nil {
-						for _, n := range gq.Data.Repository.PullRequest.ReviewThreads.Nodes {
-							if !n.IsResolved {
-								res.UnresolvedThreads++
+				}
+			}
+		}
+	}`
+	args := appendGHHostArg([]string{"api", "graphql"}, id.Host)
+	base := append(args, "-f", "query="+query, "-f", "owner="+owner, "-f", "repo="+repo, "-F", fmt.Sprintf("number=%d", id.Number))
+	var out []PullRequestReviewThread
+	for cursor := ""; ; {
+		pageArgs := base
+		if cursor != "" {
+			pageArgs = append(base, "-f", "cursor="+cursor)
+		}
+		raw, err := g.runGH(ctx, cwd, pageArgs...)
+		if err != nil {
+			return nil, err
+		}
+		var response struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads *struct {
+							Nodes    []ghReviewThread
+							PageInfo struct {
+								HasNextPage bool
+								EndCursor   string
 							}
-							tComments := make([]PullRequestReadComment, 0, len(n.Comments.Nodes))
-							for _, c := range n.Comments.Nodes {
-								tComments = append(tComments, PullRequestReadComment{
-									ID:        c.ID,
-									Author:    c.Author.Login,
-									Body:      c.Body,
-									CreatedAt: c.CreatedAt,
-									Kind:      "review_comment",
-									Path:      n.Path,
-								})
-							}
-							res.ReviewThreads = append(res.ReviewThreads, PullRequestReviewThread{
-								ID:           n.ID,
-								Path:         n.Path,
-								Line:         n.Line,
-								IsResolved:   n.IsResolved,
-								IsOutdated:   n.IsOutdated,
-								Comments:     tComments,
-								MoreComments: n.Comments.PageInfo.HasNextPage,
-							})
 						}
 					}
 				}
 			}
-		case "diff":
-			diffArgs := []string{"pr", "diff"}
-			if ref := prRefArg(res.PullRequestIdentity); ref != "" {
-				diffArgs = append(diffArgs, ref)
-			}
-			if diffOut, err := g.runGH(ctx, cwd, diffArgs...); err == nil {
-				res.DiffPatch = string(diffOut)
-			}
 		}
+		if err := json.Unmarshal(raw, &response); err != nil {
+			return nil, fmt.Errorf("read review threads: %w", err)
+		}
+		page := response.Data.Repository.PullRequest.ReviewThreads
+		if page == nil {
+			return nil, errors.New("missing review threads in Git host response")
+		}
+		for _, node := range page.Nodes {
+			out = append(out, node.thread())
+		}
+		if !page.PageInfo.HasNextPage {
+			return out, nil
+		}
+		if page.PageInfo.EndCursor == "" || page.PageInfo.EndCursor == cursor {
+			return nil, errors.New("incomplete review threads, missing next page cursor")
+		}
+		cursor = page.PageInfo.EndCursor
 	}
-	return res, nil
 }
 
 const pullRequestFragment = `fragment pr on PullRequest {

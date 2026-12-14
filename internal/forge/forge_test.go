@@ -316,3 +316,34 @@ func TestReviewGuideRequiresChangedFilesAndWorksWithoutTextGeneration(t *testing
 		t.Fatalf("guide referenced an unchanged file: %v", err)
 	}
 }
+
+func TestGitHubPRReadsReturnLaterThreadsAndReportUnavailableSections(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+case "$1 $2" in
+  "pr view") echo '{"number":7,"url":"https://github.com/example/repo/pull/7"}' ;;
+  "pr diff") echo "diff too large" >&2; exit 1 ;;
+  "api graphql")
+    case "$*" in
+      *"cursor=remaining"*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"b"}],"pageInfo":{"hasNextPage":false}}}}}}' ;;
+      *) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"a","isResolved":true}],"pageInfo":{"hasNextPage":true,"endCursor":"remaining"}}}}}}' ;;
+    esac ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	result, err := client.ReadPR(t.Context(), dir, PullRequestIdentity{Number: 7}, []string{"threads"})
+	if err != nil || len(result.ReviewThreads) != 2 || result.UnresolvedThreads != 1 || result.ReviewThreads[1].ID != "b" {
+		t.Errorf("missing a review page: %v %v", result.ReviewThreads, err)
+	}
+	if _, err := client.ReadPR(t.Context(), dir, PullRequestIdentity{Number: 7}, []string{"diff"}); err == nil || !strings.Contains(err.Error(), "diff too large") {
+		t.Fatalf("silently missing diff: %v", err)
+	}
+}

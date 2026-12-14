@@ -51,6 +51,20 @@ func failf(code FailureCode, format string, args ...any) error {
 	return Failure{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+func hostPage[T any](cursor, limit int, fetch func(int) ([]T, error)) ([]T, *int, bool, error) {
+	const maximum = 100
+	size := clampPositiveInt(limit, 30, maximum)
+	if cursor >= maximum {
+		return nil, nil, false, fail(ErrCodeInvalidRequest, "narrow the query after 100 results")
+	}
+	items, err := fetch(min(maximum, cursor+size+1))
+	if err != nil {
+		return nil, nil, false, forgeFailure(err)
+	}
+	start, end, next := pageBounds(len(items), cursor, size)
+	return items[start:end], next, next != nil || len(items) >= maximum, nil
+}
+
 func forgeResult[T any](result T, err error) (T, error) {
 	if err != nil {
 		var zero T

@@ -15,7 +15,7 @@ func (b *toolkitBuilder) registerIssueTools() {
 	hasIssues := b.backend.Forge != nil && b.scope.ForgeAvailable || b.scope.IssueTracker
 
 	addTool(b, "list_issues", b.handleListIssues, hasIssues, openWorldAnnotations(true, false),
-		"List issues in a project's tracker, newest updated first.")
+		"List the most recently updated issues. Continue with nextCursor. If truncated without a cursor, narrow the query.")
 	addTool(b, "read_issue", b.handleReadIssue, hasIssues, openWorldAnnotations(true, false),
 		"Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.")
 	addHostTool(b, "create_issue", b.handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
@@ -33,6 +33,7 @@ func (b *toolkitBuilder) registerIssueTools() {
 }
 
 type listIssuesInput struct {
+	Cursor    int    `json:"cursor,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
 	State     string `json:"state,omitempty"`
 	Query     string `json:"query,omitempty"`
@@ -87,11 +88,13 @@ func (b *toolkitBuilder) handleListIssues(ctx context.Context, input listIssuesI
 	if err != nil {
 		return nil, err
 	}
-	items, err := issues.ListIssues(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
+	items, next, more, err := hostPage(input.Cursor, input.Limit, func(n int) ([]forge.IssueItem, error) {
+		return issues.ListIssues(ctx, cwd, input.State, input.Query, n)
+	})
 	if err != nil {
-		return nil, forgeFailure(err)
+		return nil, err
 	}
-	return map[string]any{"issues": items}, nil
+	return map[string]any{"issues": items, "nextCursor": next, "truncated": more}, nil
 }
 
 type issueTargetInput struct {

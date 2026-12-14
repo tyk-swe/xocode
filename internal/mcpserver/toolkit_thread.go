@@ -141,8 +141,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 			return nil, err
 		}
 		queued := proj.QueuedPrompts()
-		start := min(input.Cursor, len(queued))
-		end := min(start+clampPositiveInt(input.Limit, 50, 100), len(queued))
+		start, end, next := pageBounds(len(queued), input.Cursor, input.Limit)
 		messages := make(map[domain.MessageID]domain.ConversationMessage, len(proj.Messages))
 		for _, m := range proj.Messages {
 			messages[m.ID] = m
@@ -150,10 +149,6 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		items := make([]queueEntry, 0, end-start)
 		for _, r := range queued[start:end] {
 			items = append(items, queuedRunEntry(r, messages[r.UserMessageID], true))
-		}
-		var next *int
-		if end < len(queued) {
-			next = &end
 		}
 		return map[string]any{"items": items, "nextCursor": next}, nil
 	case "read":

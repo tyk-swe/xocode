@@ -2453,7 +2453,7 @@ func (stackHost) ReadPR(_ context.Context, _ string, id forge.PullRequestIdentit
 	if id.Number == 9 {
 		state = domain.PullRequestStateClosed
 	}
-	return forge.PullRequestReadResult{PullRequestIdentity: id, Title: head, State: state, BaseBranch: base, HeadBranch: head, HeadSHA: "test-head", ChecksPending: 1, CommentCount: 7}, nil
+	return forge.PullRequestReadResult{PullRequestIdentity: id, Title: head, State: state, BaseBranch: base, HeadBranch: head, HeadSHA: "test-head", ChecksPending: 1, CommentCount: 7, ReviewThreads: []forge.PullRequestReviewThread{{ID: "resolved", IsResolved: true}, {ID: "open"}}}, nil
 }
 
 func TestRewatchingKeepsTheOriginalWatchAndListsTheStack(t *testing.T) {
@@ -2503,5 +2503,45 @@ func TestRepeatingAnIssueLinkReportsTheExistingLink(t *testing.T) {
 		if got.AlreadyLinked != existing {
 			t.Fatalf("alreadyLinked returned %v, want %v", got.AlreadyLinked, existing)
 		}
+	}
+}
+
+func (stackHost) ListPRs(_ context.Context, _ string, _ string, _ string, limit int) ([]forge.PullRequestSummary, error) {
+	prs := []forge.PullRequestSummary{{Number: 9}, {Number: 8}, {Number: 7}}
+	return prs[:min(limit, len(prs))], nil
+}
+func (stackHost) ListIssues(_ context.Context, _ string, _ string, _ string, limit int) ([]forge.IssueItem, error) {
+	items := []forge.IssueItem{{Key: "3"}, {Key: "2"}, {Key: "1"}}
+	return items[:min(limit, len(items))], nil
+}
+
+func TestAgentsCanPageThroughPullRequestsIssuesAndReviewThreads(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
+	_, tools := runningThread(t, h, "Pages")
+	client := agent(t, overHTTP(tools))
+	type page struct {
+		PullRequests  []forge.PullRequestSummary
+		Issues        []forge.IssueItem
+		ReviewThreads []forge.PullRequestReviewThread
+		NextCursor    *int
+	}
+	for _, tool := range []string{"pull_request_list", "list_issues"} {
+		first := reply[page](t, client, tool, map[string]any{"limit": 2})
+		if first.NextCursor == nil {
+			t.Fatalf("%s omitted its next page", tool)
+		}
+		next := reply[page](t, client, tool, map[string]any{"limit": 2, "cursor": *first.NextCursor})
+		if next.NextCursor != nil || tool == "pull_request_list" && (len(next.PullRequests) != 1 || next.PullRequests[0].Number != 7) || tool == "list_issues" && (len(next.Issues) != 1 || next.Issues[0].Key != "1") {
+			t.Fatalf("%s last page %+v", tool, next)
+		}
+	}
+	read := func(resolved bool) page {
+		return reply[page](t, client, "pull_request_read", map[string]any{
+			"url": examplePR.URL, "include": []string{"threads"}, "includeResolved": resolved,
+		})
+	}
+	if open, all := read(false), read(true); len(open.ReviewThreads) != 1 || open.ReviewThreads[0].ID != "open" || len(all.ReviewThreads) != 2 {
+		t.Fatalf("unresolved %v, all %v", open, all)
 	}
 }

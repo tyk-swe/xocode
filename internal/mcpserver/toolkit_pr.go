@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -37,9 +38,9 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 	addTool(b, "read_pull_request_guide", b.handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
 		"Read a PR's stored review guide and run state. Never starts a run.")
 	addTool(b, "pull_request_read", b.handlePRRead, hasForge, openWorldAnnotations(true, false),
-		"Read a PR's state and check counts. include adds detail (body, checks, threads, comments, diff).")
+		"Read one PR. Request detail with include. Only unresolved review threads by default. Continue lists with cursor and diff text with diffOffset.")
 	addTool(b, "pull_request_list", b.handlePRList, hasForge, openWorldAnnotations(true, false),
-		"List PRs in this thread's repository, recently updated first.")
+		"List recent PRs in this repository. Continue with nextCursor. If truncated without a cursor, narrow the query.")
 	addHostTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
 		"Push this thread's branch, or head, then open its PR and link it.")
 	addHostTool(b, "pull_request_update", b.handlePRUpdate, hasForge, openWorldAnnotations(false, false),
@@ -69,6 +70,22 @@ func resolvePRIdentity(in prTargetInput) (forge.PullRequestIdentity, error) {
 		return forge.ParsePullRequestURL(in.URL)
 	}
 	return forge.PullRequestIdentity{Host: in.Host, Repository: in.Repository, Number: in.Number}, nil
+}
+
+func (b *toolkitBuilder) prTarget(ctx context.Context, input prTargetInput) (string, forge.PullRequestIdentity, error) {
+	tid, err := b.targetThreadID(input.ThreadID)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, err
+	}
+	cwd, err := b.threadCwd(ctx, tid)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, err
+	}
+	id, err := resolvePRIdentity(input)
+	if err != nil {
+		return "", forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	return cwd, id, nil
 }
 
 func (b *toolkitBuilder) linkedPRIdentity(ctx context.Context, tid domain.ThreadID, in prTargetInput) (forge.PullRequestIdentity, error) {
@@ -388,11 +405,10 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 	if b.backend.PRGuides == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "PR guides are unavailable")
 	}
-	id, err := resolvePRIdentity(input)
+	cwd, id, err := b.prTarget(ctx, input)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	rec, headSHA, stale, err := b.backend.PRGuides.ReadGuide(ctx, cwd, id)
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -405,31 +421,59 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 
 type prReadInput struct {
 	prTargetInput
-	Include []string `json:"include,omitempty"`
+	Include         []string `json:"include,omitempty"`
+	IncludeResolved bool     `json:"includeResolved,omitempty"`
+	Cursor          int      `json:"cursor,omitempty"`
+	Limit           int      `json:"limit,omitempty"`
+	DiffOffset      int      `json:"diffOffset,omitempty" jsonschema:"Character offset from nextDiffOffset. Include diff."`
 }
 
-func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (forge.PullRequestReadResult, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+type prPage struct {
+	forge.PullRequestReadResult
+	NextCursor     *int `json:"nextCursor"`
+	NextDiffOffset *int `json:"nextDiffOffset,omitempty"`
+}
+
+func (b *toolkitBuilder) handlePRRead(ctx context.Context, input prReadInput) (prPage, error) {
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return forge.PullRequestReadResult{}, fail(ErrCodeInvalidRequest, err.Error())
+		return prPage{}, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	return forgeResult(b.backend.Forge.ReadPR(ctx, cwd, id, input.Include))
+	pr, err := b.backend.Forge.ReadPR(ctx, cwd, id, input.Include)
+	if err != nil {
+		return prPage{}, forgeFailure(err)
+	}
+	if !input.IncludeResolved {
+		pr.ReviewThreads = slices.DeleteFunc(slices.Clone(pr.ReviewThreads), func(t forge.PullRequestReviewThread) bool { return t.IsResolved })
+	}
+	start, end, next := pageBounds(max(len(pr.ReviewThreads), len(pr.Comments), len(pr.CheckRuns)), input.Cursor, input.Limit)
+	pr.ReviewThreads = pr.ReviewThreads[min(start, len(pr.ReviewThreads)):min(end, len(pr.ReviewThreads))]
+	pr.Comments = pr.Comments[min(start, len(pr.Comments)):min(end, len(pr.Comments))]
+	pr.CheckRuns = pr.CheckRuns[min(start, len(pr.CheckRuns)):min(end, len(pr.CheckRuns))]
+	patch, offset := textWindow(pr.DiffPatch, input.DiffOffset, 32000)
+	pr.DiffPatch = patch
+	return prPage{PullRequestReadResult: pr, NextCursor: next, NextDiffOffset: offset}, nil
 }
 
 type prListInput struct {
-	State string `json:"state,omitempty"`
-	Query string `json:"query,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	Cursor int    `json:"cursor,omitempty"`
+	State  string `json:"state,omitempty"`
+	Query  string `json:"query,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }
 
 func (b *toolkitBuilder) handlePRList(ctx context.Context, input prListInput) (any, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
-	prs, err := b.backend.Forge.ListPRs(ctx, cwd, input.State, input.Query, clampPositiveInt(input.Limit, 30, 100))
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
 	if err != nil {
-		return nil, forgeFailure(err)
+		return nil, err
 	}
-	return map[string]any{"pullRequests": prs, "truncated": false, "nextCursor": nil}, nil
+	prs, next, more, err := hostPage(input.Cursor, input.Limit, func(n int) ([]forge.PullRequestSummary, error) {
+		return b.backend.Forge.ListPRs(ctx, cwd, input.State, input.Query, n)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"pullRequests": prs, "truncated": more, "nextCursor": next}, nil
 }
 
 type prCreateInput struct {
@@ -442,7 +486,10 @@ type prCreateInput struct {
 }
 
 func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput) (any, error) {
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
 	id, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
@@ -479,11 +526,10 @@ type prUpdateInput struct {
 }
 
 func (b *toolkitBuilder) handlePRUpdate(ctx context.Context, input prUpdateInput) (forge.PullRequestIdentity, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+		return forge.PullRequestIdentity{}, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	return forgeResult(b.backend.Forge.UpdatePR(ctx, forge.UpdatePRInput{
 		Cwd: cwd, Target: id, Title: input.Title, Body: input.Body, Ready: input.Ready,
 		State: input.State, AddLabels: input.AddLabels, RemoveLabels: input.RemoveLabels, RequestReviewers: input.RequestReviewers,
@@ -498,11 +544,13 @@ type prRespondInput struct {
 }
 
 func (b *toolkitBuilder) handlePRRespond(ctx context.Context, input prRespondInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+	if input.Resolved != nil && input.ReviewThreadID == "" || input.Resolved == nil && strings.TrimSpace(input.Body) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "supply a comment or a resolution with reviewThreadId")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
+	if err != nil {
+		return nil, err
+	}
 	replied, resolved, err := b.backend.Forge.RespondPR(ctx, cwd, id, input.ReviewThreadID, input.Body, input.Resolved)
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -522,11 +570,13 @@ type prReviewInput struct {
 }
 
 func (b *toolkitBuilder) handlePRReview(ctx context.Context, input prReviewInput) (forge.PullRequestIdentity, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil {
-		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, err.Error())
+	if input.Verdict == "approve" && strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return forge.PullRequestIdentity{}, fail(ErrCodeInvalidRequest, "approving requires expectedHeadSha from a current pull request read")
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
+	if err != nil {
+		return forge.PullRequestIdentity{}, err
+	}
 	return forgeResult(b.backend.Forge.ReviewPR(ctx, forge.ReviewPRInput{
 		Cwd: cwd, Target: id, Verdict: input.Verdict, ExpectedHeadSHA: input.ExpectedHeadSHA, Body: input.Body, Comments: input.Comments,
 	}))
@@ -540,14 +590,13 @@ type prMergeInput struct {
 }
 
 func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) (any, error) {
-	if !slices.Contains([]string{"", "merge", "squash", "rebase"}, input.Method) {
-		return nil, fail(ErrCodeInvalidRequest, "method must be merge, squash or rebase")
+	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
 	}
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	out, state, err := b.backend.Forge.MergePR(ctx, forge.MergePRInput{
 		Cwd: cwd, Target: id, ExpectedHeadSHA: input.ExpectedHeadSHA, Method: input.Method, Auto: input.Auto,
 	})
@@ -567,11 +616,10 @@ type ciLogsInput struct {
 }
 
 func (b *toolkitBuilder) handleCILogs(ctx context.Context, input ciLogsInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CILogs(ctx, cwd, id, input.Check, clampPositiveInt(input.TailLines, 200, 2000))
 	if err != nil {
 		return nil, forgeFailure(err)
@@ -585,11 +633,10 @@ type ciRerunInput struct {
 }
 
 func (b *toolkitBuilder) handleCIRerun(ctx context.Context, input ciRerunInput) (any, error) {
-	id, err := resolvePRIdentity(input.prTargetInput)
+	cwd, id, err := b.prTarget(ctx, input.prTargetInput)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return nil, err
 	}
-	cwd, _ := b.threadCwd(ctx, b.scope.ThreadID)
 	checks, err := b.backend.Forge.CIRerun(ctx, cwd, id, input.Check)
 	if err != nil {
 		return nil, forgeFailure(err)
