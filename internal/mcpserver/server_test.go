@@ -3178,3 +3178,47 @@ func TestUnsettlingCancelsPendingSettleAndMidTurnMessagesKeepMarkdown(t *testing
 		t.Errorf("the displayed markdown lost formatting: %v", err)
 	}
 }
+
+func TestSendingAFollowUpToACompletedChildTracksANewTask(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Owner")
+	client := agent(t, overHTTP(tools))
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"initial finding"}})
+	type result struct {
+		taskReply
+		ChildRunID domain.RunID
+		WorkState  domain.SubagentWorkState
+	}
+	first := reply[result](t, client, "delegate_task", map[string]any{"task": "investigate", "mode": "wait"})
+	if first.Summary != "initial finding" || first.ChildRunID == "" {
+		t.Fatalf("first task: %+v", first)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"updated finding"}})
+	args := map[string]any{"threadId": first.ChildThreadID, "message": "check one more file", "clientRequestId": "followup"}
+	type dispatch struct {
+		TaskID domain.NodeID
+		RunID  domain.RunID
+	}
+	second := reply[dispatch](t, client, "xo_thread_send", args)
+	if second.TaskID == "" || second.TaskID == first.TaskID || second.RunID == first.ChildRunID {
+		t.Fatalf("no new task for the follow-up: %+v", second)
+	}
+	waitForStatus(t, h, parent, second.TaskID, domain.SubagentStatusCompleted)
+	if retry := reply[dispatch](t, client, "xo_thread_send", args); retry != second {
+		t.Fatalf("a retry created a different task: %+v", retry)
+	}
+	p, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), parent)
+	if err != nil || !slices.ContainsFunc(p.QueuedPrompts(), func(run domain.Run) bool { return run.DelegatedTaskID != nil && *run.DelegatedTaskID == second.TaskID }) {
+		t.Fatalf("follow-up has no completion wake: %+v, %v", p.QueuedPrompts(), err)
+	}
+	status := func(id domain.NodeID) result {
+		return reply[result](t, client, "task_status", map[string]any{"taskId": id})
+	}
+	if previous := status(first.TaskID); previous.ChildRunID != first.ChildRunID || previous.Summary != first.Summary || previous.WorkState != domain.SubagentWorkResultAvailable {
+		t.Fatalf("follow-up overwrote the original result: %+v", previous)
+	}
+	if got := status(second.TaskID); got.Summary != "updated finding" || got.ChildRunID != second.RunID || got.ChildThreadID != first.ChildThreadID {
+		t.Fatalf("wrong child result: %+v", got)
+	}
+}

@@ -753,6 +753,7 @@ const (
 )
 
 type Subagent struct {
+	ChildRunID              RunID                 `json:"childRunId,omitempty"`
 	ID                      NodeID                `json:"id"`
 	ThreadID                ThreadID              `json:"threadId"`
 	RunID                   *RunID                `json:"runId,omitempty"`

@@ -298,6 +298,14 @@ func (p ThreadProjection) followsUp(run Run, chain []RunID, interleaved bool) bo
 }
 
 func (p ThreadProjection) taskSpawnerOfReport(run Run) (RunID, bool) {
+	if run.DelegatedTaskID != nil {
+		for _, task := range p.Subagents {
+			if task.ID == *run.DelegatedTaskID && task.RunID != nil {
+				return *task.RunID, true
+			}
+		}
+		return "", false
+	}
 	report := slices.IndexFunc(p.Messages, func(message ConversationMessage) bool {
 		return message.ID == run.UserMessageID && message.CreatedBy == ActorAgent && message.SenderThreadID != nil
 	})

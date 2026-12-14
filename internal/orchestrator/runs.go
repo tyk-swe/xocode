@@ -31,6 +31,7 @@ type Runs struct {
 }
 
 type SendMessageResult struct {
+	TaskID       *domain.NodeID
 	Receipt      domain.CommandReceipt
 	DispatchMode domain.DispatchMode
 	RunID        *domain.RunID
@@ -58,6 +59,10 @@ func (e *Runs) MessageResult(ctx context.Context, receipt domain.CommandReceipt)
 	}
 	for _, se := range events {
 		switch se.Event.Type {
+		case domain.EventSubagentUpdated:
+			if se.Event.ThreadID != domain.ThreadID(receipt.AggregateID) {
+				res.TaskID = se.Event.NodeID
+			}
 		case domain.EventRunCreated:
 			run, err := decodePayload[domain.Run](se.Event)
 			if err != nil {
@@ -115,10 +120,17 @@ func (e *Runs) MessageResult(ctx context.Context, receipt domain.CommandReceipt)
 func (e *Runs) SendMessage(ctx context.Context, cmd domain.MessageDispatchCommand) (SendMessageResult, error) {
 	cmd.BaseCommand = normalizedBase(cmd.BaseCommand, domain.CmdMessageDispatch)
 	scope := commandScope{BaseCommand: cmd.BaseCommand}
+	if cmd.CreatedBy == domain.ActorAgent && cmd.SenderThreadID != nil && *cmd.SenderThreadID != cmd.ThreadID {
+		scope.source = *cmd.SenderThreadID
+	}
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SendMessageResult, error) {
 		adapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return SendMessageResult{}, err
+		}
+		if scope.source != "" && state.target.proj.Thread.Lineage.IsDelegatedTask() {
+			state.child = &threadChange{cmdID: cmd.CommandID, proj: &state.source, now: state.target.now}
+			return e.policy.DecideChildFollowUp(state.child, state.target, cmd, adapter.Driver(), adapter.Capabilities())
 		}
 		return e.policy.DecideMessageDispatch(state.target, cmd, adapter.Capabilities())
 	})
@@ -327,6 +339,7 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		FreshContext:         input.freshContext,
 		WorkspacePreparation: input.preparation,
 		OutputSchema:         input.outputSchema,
+		DelegatedTaskID:      input.taskID,
 		PermissionCeiling:    input.ceiling,
 		RequestedAt:          now,
 		StartedAt:            &now,

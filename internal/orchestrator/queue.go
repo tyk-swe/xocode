@@ -111,6 +111,7 @@ func (p CommandPolicy) promoteQueue(change *threadChange) error {
 }
 
 type queuedMessage struct {
+	taskID            *domain.NodeID
 	message           domain.ConversationMessage
 	model             domain.ModelSelection
 	explicitQueue     bool
@@ -169,6 +170,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		ExplicitQueue:      queued.explicitQueue,
 		FreshContext:       queued.freshContext,
 		OutputSchema:       queued.outputSchema,
+		DelegatedTaskID:    queued.taskID,
 		PermissionCeiling:  queued.ceiling,
 		RequestedAt:        now,
 	}

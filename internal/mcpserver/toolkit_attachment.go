@@ -137,7 +137,7 @@ func (b *toolkitBuilder) handleThreadSendAttachments(ctx context.Context, input 
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID, "status": b.runStatus(ctx, tid, res.RunID), "link": formatThreadLink(tid)}, nil
+		return map[string]any{"threadId": tid, "messageId": res.MessageID, "runId": res.RunID, "taskId": res.TaskID, "status": b.runStatus(ctx, tid, res.RunID), "link": formatThreadLink(tid)}, nil
 	})
 }
 

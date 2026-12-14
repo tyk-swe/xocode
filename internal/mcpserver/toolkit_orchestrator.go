@@ -41,7 +41,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addTool(b, "xo_thread_update", b.handleThreadUpdate, true, writeAnnotations(false),
 		"Rename with title, replace tags (an empty list clears them), or use action=regenerate_title for a provider-generated title. Omit threadId for this thread.")
 	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
-		"Send a message to a thread. Supports mode (auto, queue, steer, restart), freshContext, outputSchema, and clientRequestId.")
+		"Message a thread. Omit mode to honor follow-up preferences. A follow-up to your completed child starts another tracked task in the same thread. Keep the returned taskId.")
 	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
 		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. outputMissing means a requested result never arrived. On timeout, follow next when present.")
 	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
@@ -307,7 +307,10 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		Options:             child.Thread.ModelSelection.Options,
 		WaitTimedOut:        timedOut,
 	}
-	if run, ok := child.LatestStartedRun(); ok {
+	if run, ok := taskRun(task, child); ok {
+		res.ProviderInstanceID = run.ProviderInstanceID
+		res.Options = run.ModelSelection.Options
+		res.Model = &run.ModelSelection.Model
 		rid := run.ID
 		res.ChildRunID = &rid
 		res.ExecutedModel = run.ExecutedModel
@@ -321,6 +324,9 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		s := task.Result
 		res.Summary = &s
 		res.LatestTerminalSummary = &s
+	}
+	if !task.IsRunningTask() {
+		return res, nil
 	}
 	for _, req := range child.RuntimeRequests {
 		if req.Status != domain.RuntimeRequestPending {
@@ -346,6 +352,24 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		res.Next = runningTaskNext
 	}
 	return res, nil
+}
+
+func taskRun(task domain.Subagent, child domain.ThreadProjection) (domain.Run, bool) {
+	if task.IsRunningTask() {
+		return child.LatestStartedRun()
+	}
+	for _, run := range slices.Backward(child.Runs) {
+		if task.ChildRunID != "" {
+			if task.ChildRunID == run.ID {
+				return run, true
+			}
+			continue
+		}
+		if run.Started() && (task.CompletedAt == nil || run.RequestedAt.Before(*task.CompletedAt)) {
+			return run, true
+		}
+	}
+	return domain.Run{}, false
 }
 
 type taskStatusInput struct {
@@ -696,6 +720,7 @@ type threadSendInput struct {
 }
 
 type threadSendOutput struct {
+	TaskID    *domain.NodeID   `json:"taskId,omitempty"`
 	ThreadID  domain.ThreadID  `json:"threadId"`
 	Link      string           `json:"link"`
 	MessageID domain.MessageID `json:"messageId"`
@@ -746,6 +771,7 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 		ThreadID:  tid,
 		Link:      formatThreadLink(tid),
 		MessageID: res.MessageID,
+		TaskID:    res.TaskID,
 		RunID:     res.RunID,
 		Status:    b.runStatus(ctx, tid, res.RunID),
 		Delivery:  sendOutcome(res.DispatchMode.Type),
