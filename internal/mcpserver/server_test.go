@@ -2139,3 +2139,37 @@ func TestAgentCanDiscoverAndUseDelegationSettings(t *testing.T) {
 		t.Fatalf("child options %v, %v", child.Thread.ModelSelection.Options, err)
 	}
 }
+
+func TestSchedulingRetriesKeepEditsAndBindings(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	})
+	parent, tools := runningThread(t, h, "First")
+	client := agent(t, overHTTP(tools))
+	args := map[string]any{"prompt": "Check docs", "schedule": `{"type":"interval","everyMs":3600000}`, "clientRequestId": "hourly"}
+	task := reply[domain.ScheduledTask](t, client, "schedule_task", args)
+	if task.BoundThreadID == nil || *task.BoundThreadID != parent {
+		t.Fatalf("task was not bound to caller %v", task)
+	}
+	edit := reply[domain.ScheduledTask](t, client, "schedule_task", map[string]any{
+		"scheduledTaskId": task.ID, "prompt": "Check release notes", "enabled": false, "bindToCurrentThread": false,
+	})
+	again := reply[domain.ScheduledTask](t, client, "schedule_task", args)
+	if edit.BoundThreadID != nil || again.ID != task.ID || again.Enabled || again.Prompt != edit.Prompt || again.BoundThreadID != nil {
+		t.Fatalf("replaying a create should leave the edited task alone, got %+v", again)
+	}
+	_, second := runningThread(t, h, "Second")
+	if other := reply[domain.ScheduledTask](t, agent(t, overHTTP(second)), "schedule_task", args); other.ID == task.ID {
+		t.Fatal("different callers shared a retry key")
+	}
+	for _, bad := range []map[string]any{
+		{"prompt": "Invalid", "enabled": false},
+		{"prompt": "Invalid", "enabled": false, "schedule": map[string]string{"type": "fixed_time", "timeOfDay": "invalid"}},
+		{"scheduledTaskId": task.ID, "projectId": "missing"},
+	} {
+		if !refused(client, "schedule_task", bad) {
+			t.Fatalf("accepted invalid schedule %v", bad)
+		}
+	}
+}

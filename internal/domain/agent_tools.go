@@ -176,7 +176,7 @@ type ScheduledTask struct {
 	BoundThreadID   *ThreadID              `json:"boundThreadId,omitempty"`
 	ThreadID        *ThreadID              `json:"threadId,omitempty"`
 	Title           string                 `json:"title"`
-	Prompt          string                 `json:"prompt"`
+	Prompt          string                 `json:"prompt,omitempty"`
 	Enabled         bool                   `json:"enabled"`
 	FreshSession    bool                   `json:"freshSession"`
 	Schedule        ScheduledTaskSchedule  `json:"schedule"`

@@ -3,7 +3,10 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -11,11 +14,11 @@ import (
 
 func (b *toolkitBuilder) registerScheduleTools() {
 	addTool(b, "schedule_task", b.handleScheduleTask, !b.scope.IsSubagent, writeAnnotations(true),
-		"Create or update scheduled work that runs while xocode is running, from prompt and schedule ({type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}).")
+		"Create with prompt and schedule. Reuse clientRequestId to retry a creation. Edit by scheduledTaskId. Runs while the server is running. By default a same-project task continues this thread.")
 	addTool(b, "list_scheduled_tasks", b.handleListScheduledTasks, !b.scope.IsSubagent, readOnlyAnnotations(),
-		"List scheduled tasks. Omit projectId for this thread's project.")
+		"List scheduled tasks in a project, defaulting to this one. Pass scheduledTaskId to include the full prompt.")
 	addTool(b, "delete_scheduled_task", b.handleDeleteScheduledTask, !b.scope.IsSubagent, writeAnnotations(true),
-		"Delete one scheduled task by scheduledTaskId. It stops at once. Needs a caller with at least the task's permissions.")
+		"Remove a schedule by scheduledTaskId. Any already started work continues. Needs a caller with at least the task's permissions.")
 	addTool(b, "run_scheduled_task_now", b.handleRunScheduledTaskNow, !b.scope.IsSubagent, openWorldAnnotations(false, true),
 		"Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.")
 }
@@ -41,6 +44,7 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		return domain.ScheduledTask{}, err
 	}
 	var task domain.ScheduledTask
+	var creationID domain.ScheduledTaskID
 	if input.ScheduledTaskID != "" {
 		existing, ok, err := b.backend.Store.ScheduledTasks().Get(ctx, domain.ScheduledTaskID(input.ScheduledTaskID))
 		if err != nil {
@@ -52,9 +56,19 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		if err := b.assertCanManageTask(ctx, caller.Thread, existing); err != nil {
 			return domain.ScheduledTask{}, err
 		}
+		if input.ProjectID != "" && domain.ProjectID(input.ProjectID) != existing.ProjectID {
+			return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "an existing task cannot move to another project")
+		}
 		task = existing
 	} else {
 		pid := cmp.Or(domain.ProjectID(input.ProjectID), caller.Thread.ProjectID)
+		if _, err := b.project(ctx, string(pid)); err != nil {
+			return domain.ScheduledTask{}, err
+		}
+		if key := strings.TrimSpace(input.ClientRequestID); key != "" {
+			digest := sha256.Sum256([]byte(string(b.scope.ThreadID) + "\x00" + key))
+			creationID = domain.ScheduledTaskID("stsk_" + hex.EncodeToString(digest[:16]))
+		}
 		task = domain.ScheduledTask{
 			ProjectID:       pid,
 			Enabled:         true,
@@ -62,13 +76,20 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 			RuntimeMode:     caller.Thread.RuntimeMode,
 			InteractionMode: caller.Thread.InteractionMode,
 		}
-		bind := pid == caller.Thread.ProjectID
+	}
+	if task.ID == "" || input.BindToCurrentThread != nil {
+		bind := caller.Thread.ProjectID == task.ProjectID
 		if input.BindToCurrentThread != nil {
 			bind = *input.BindToCurrentThread
 		}
+		if bind && caller.Thread.ProjectID != task.ProjectID {
+			return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "cannot bind a task from another project to this thread")
+		}
 		if bind {
-			tid := caller.Thread.ID
-			task.BoundThreadID = &tid
+			task.BoundThreadID = &caller.Thread.ID
+		} else if task.BoundThreadID != nil {
+			task.BoundThreadID = nil
+			task.ThreadID = nil
 		}
 	}
 	if p := strings.TrimSpace(input.Prompt); p != "" {
@@ -89,12 +110,21 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 	if task.Prompt == "" {
 		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "prompt is required")
 	}
-	saved, err := b.backend.Scheduler.SaveTask(ctx, task)
+	if task.Title == "" {
+		first, _, _ := strings.Cut(task.Prompt, "\n")
+		task.Title = fmt.Sprintf("%.80s", first)
+	}
+	saved, err := b.backend.Scheduler.SaveTaskForRequest(ctx, task, creationID)
 	if err != nil {
 		if task.Schedule.Type == domain.ScheduleTypeWebhook {
 			return domain.ScheduledTask{}, fail(ErrCodeCapabilityDenied, err.Error())
 		}
 		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	if creationID != "" {
+		if err := b.assertCanManageTask(ctx, caller.Thread, saved); err != nil {
+			return domain.ScheduledTask{}, err
+		}
 	}
 	return saved, nil
 }
@@ -131,7 +161,28 @@ func (b *toolkitBuilder) handleListScheduledTasks(ctx context.Context, input lis
 		pid = b.scope.ProjectID
 	}
 	tasks, err := b.backend.Scheduler.ListTasks(ctx, pid, domain.ScheduledTaskID(input.ScheduledTaskID))
-	return map[string]any{"tasks": tasks}, err
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]domain.ScheduledTask, 0, len(tasks))
+	for _, task := range tasks {
+		if err := b.assertCanManageTask(ctx, caller.Thread, task); err != nil {
+			var denied Failure
+			if errors.As(err, &denied) && (denied.Code == ErrCodeRuntimeModeEscalation || denied.Code == ErrCodeInteractionModeEscalation) {
+				continue
+			}
+			return nil, err
+		}
+		if input.ScheduledTaskID == "" {
+			task.Prompt = ""
+		}
+		visible = append(visible, task)
+	}
+	return map[string]any{"tasks": visible}, nil
 }
 
 type deleteScheduledTaskInput struct {
