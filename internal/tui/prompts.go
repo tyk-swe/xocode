@@ -35,11 +35,11 @@ func requestItem(projection *domain.ThreadProjection, id *domain.TurnItemID) *do
 		return nil
 	}
 	items := transcript.Items(*projection)
-	i := slices.IndexFunc(items, func(item domain.TurnItem) bool { return item.ID == *id })
+	i := slices.IndexFunc(items, func(item *domain.TurnItem) bool { return item.ID == *id })
 	if i < 0 {
 		return nil
 	}
-	return &items[i]
+	return items[i]
 }
 
 func (m Model) readyPlan() (string, string, bool) {

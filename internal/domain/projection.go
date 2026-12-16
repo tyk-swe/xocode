@@ -197,20 +197,27 @@ func (p ThreadProjection) CompactsContext(run Run) bool {
 	return ok && prompt.IsCompactCommand()
 }
 
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 func (p ThreadProjection) UserActivityAt() time.Time {
-	times := []time.Time{p.Thread.CreatedAt, p.Thread.UpdatedAt}
+	latest := later(p.Thread.CreatedAt, p.Thread.UpdatedAt)
 	for _, message := range p.Messages {
 		if message.Role == MessageRoleUser && message.CreationSource != CreationSourceSystem {
-			times = append(times, message.CreatedAt, message.UpdatedAt)
+			latest = later(latest, later(message.CreatedAt, message.UpdatedAt))
 		}
 	}
-	return slices.MaxFunc(times, time.Time.Compare)
+	return latest
 }
 
 func (p ThreadProjection) ActivityAt() time.Time {
-	times := []time.Time{p.UserActivityAt()}
+	latest := p.UserActivityAt()
 	if p.Thread.SnoozedUntil != nil {
-		times = append(times, *p.Thread.SnoozedUntil)
+		latest = later(latest, *p.Thread.SnoozedUntil)
 	}
 	systemCompactions := make(map[MessageID]bool)
 	for _, message := range p.Messages {
@@ -222,12 +229,12 @@ func (p ThreadProjection) ActivityAt() time.Time {
 		if systemCompactions[run.UserMessageID] {
 			continue
 		}
-		times = append(times, run.RequestedAt)
+		latest = later(latest, run.RequestedAt)
 		if run.CompletedAt != nil {
-			times = append(times, *run.CompletedAt)
+			latest = later(latest, *run.CompletedAt)
 		}
 	}
-	return slices.MaxFunc(times, time.Time.Compare)
+	return latest
 }
 
 func (p ThreadProjection) ActiveContextUsage() TokenUsage {
@@ -265,9 +272,12 @@ func (p ThreadProjection) AwaitsWorktree() bool {
 }
 
 func (p ThreadProjection) QueuedPrompts() []Run {
-	queued := slices.DeleteFunc(slices.Clone(p.Runs), func(run Run) bool {
-		return run.Status != RunStatusQueued || run.IsContinuation()
-	})
+	queued := p.Runs[:0:0]
+	for _, run := range p.Runs {
+		if run.Status == RunStatusQueued && !run.IsContinuation() {
+			queued = append(queued, run)
+		}
+	}
 	slices.SortFunc(queued, CompareQueueOrder)
 	return queued
 }
@@ -483,7 +493,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 
 	clearedByCompletion := latestFinishedRun != nil && latestFinishedRun.Status == RunStatusCompleted
 	for i := len(p.TurnItems) - 1; i >= 0; i-- {
-		item := p.TurnItems[i]
+		item := &p.TurnItems[i]
 		if item.Type != TurnItemError || item.Failure == nil {
 			continue
 		}

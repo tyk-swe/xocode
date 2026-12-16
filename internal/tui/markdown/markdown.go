@@ -862,11 +862,13 @@ func (r Renderer) renderInline(s string, baseStyle *lipgloss.Style) string {
 			}
 		}
 
-		if inner, nextIdx, style, ok := r.matchInlineDelim(s, i); ok {
-			flushPlain()
-			out.WriteString(r.renderInline(inner, &style))
-			i = nextIdx
-			continue
+		if ch == '*' || ch == '_' || ch == '~' {
+			if inner, nextIdx, style, ok := r.matchInlineDelim(s, i); ok {
+				flushPlain()
+				out.WriteString(r.renderInline(inner, &style))
+				i = nextIdx
+				continue
+			}
 		}
 
 		_, size := utf8.DecodeRuneInString(s[i:])

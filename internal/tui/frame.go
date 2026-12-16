@@ -56,7 +56,7 @@ func (m *Model) recalculateLayout() {
 	}
 	maxRows := max(min(max(h/3, 6), h-chrome-statusRows-1), 1)
 	m.composer = m.composer.SetPlaceholder(m.placeholder()).Resize(cw, maxRows)
-	ch := len(m.composerBox(cw).Lines)
+	ch := m.composer.InputHeight() + chrome
 	queueH := min(len(m.queuedRuns()), 1)
 	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect, m.headerRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}, paneRect{}
 	if home {

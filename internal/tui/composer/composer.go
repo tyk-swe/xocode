@@ -71,6 +71,8 @@ func (m Model) Resize(width, maxRows int) Model {
 	return m
 }
 
+func (m Model) InputHeight() int { return m.input.Height() }
+
 func (m Model) SetPlaceholder(placeholder string) Model {
 	m.input.Placeholder = placeholder
 	return m

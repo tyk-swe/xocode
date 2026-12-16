@@ -4184,6 +4184,42 @@ func TestEffortCycleWalksTheModelChoices(t *testing.T) {
 	}
 }
 
+func BenchmarkLiveTranscriptFrame(b *testing.B) {
+	p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thread", Title: "Build"}}
+	output := strings.Repeat("\x1b[32mok\x1b[0m   internal/example\n", 40)
+	for i := range 300 {
+		id := domain.RunID(fmt.Sprintf("run-%d", i))
+		attempt := domain.RunAttemptID(fmt.Sprintf("attempt-%d", i))
+		p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, ActiveAttemptID: &attempt, Status: domain.RunStatusCompleted})
+		p.Attempts = append(p.Attempts, domain.RunAttempt{ID: attempt, RunID: id})
+		p.TurnItems = append(p.TurnItems,
+			domain.TurnItem{ID: domain.TurnItemID("prompt-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: "Check the build"},
+			domain.TurnItem{ID: domain.TurnItemID("tool-" + id), RunID: &id, Type: domain.TurnItemCommandExecution, Command: "make check", Output: output},
+			domain.TurnItem{ID: domain.TurnItemID("reply-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: "All **checks** passed."},
+		)
+	}
+	m := NewModel(nil, WithInitialThread(p.Thread.ID))
+	defer m.Close()
+	withReply := func(text string) *domain.ThreadProjection {
+		next := p
+		next.TurnItems = append(slices.Clip(p.TurnItems), domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: text, Streaming: true})
+		return &next
+	}
+	replies := []*domain.ThreadProjection{withReply("Building"), withReply("Checking")}
+	m, _ = m.applyThreadProjection(p, 1)
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		reply := replies[i%len(replies)]
+		next, _ := m.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, Projection: reply}})
+		m = next.(Model)
+		if !strings.Contains(m.View().Content, reply.TurnItems[len(p.TurnItems)].Text) {
+			b.Fatal("missing latest reply")
+		}
+		i++
+	}
+}
+
 func TestTranscriptScrollKeysWorkFromTheComposer(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

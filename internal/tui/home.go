@@ -7,6 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -107,19 +108,34 @@ func (m Model) homeRecentThreads(width int) string {
 	}
 	muted := ui.Fg(m.palette.Muted)
 	text := ui.Fg(m.palette.Text)
-	recent := m.listedThreads(false)
-	if len(recent) == 0 {
+	typing := !m.composer.Empty()
+	var first, second *domain.ThreadShell
+	for i := range m.threads {
+		thread := &m.threads[i]
+		if !thread.IsListed() {
+			continue
+		}
+		if typing {
+			return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads")+"  "+keyHint(m.palette, "?", "help"), width)
+		}
+		switch {
+		case first == nil || thread.UpdatedAt.After(first.UpdatedAt):
+			first, second = thread, first
+		case second == nil || thread.UpdatedAt.After(second.UpdatedAt):
+			second = thread
+		}
+	}
+	if first == nil {
 		return ui.Truncate(keyHint(m.palette, "ctrl+o", "open")+"  "+keyHint(m.palette, "?", "help"), width)
 	}
-	if !m.composer.Empty() {
-		return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads")+"  "+keyHint(m.palette, "?", "help"), width)
+	name := func(th *domain.ThreadShell) string {
+		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
 	}
-	shown := recent[:min(len(recent), 2)]
-	names := make([]string, len(shown))
-	for i, th := range shown {
-		names[i] = ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
+	names := name(first)
+	if second != nil {
+		names += " · " + name(second)
 	}
-	line := muted.Render("Recent: ") + text.Render(strings.Join(names, " · ")) +
+	line := muted.Render("Recent: ") + text.Render(names) +
 		muted.Render("  ("+keymap.LeaderKey+" l · ? help)")
 	return ui.Truncate(line, width)
 }

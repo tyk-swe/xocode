@@ -362,9 +362,11 @@ func (r Run) Hidden() bool {
 }
 
 func HiddenRuns(runs []Run) func(*RunID) bool {
-	hidden := make(map[RunID]bool, len(runs))
-	for _, r := range runs {
-		hidden[r.ID] = r.Hidden()
+	hidden := make(map[RunID]bool)
+	for i := range runs {
+		if runs[i].Hidden() {
+			hidden[runs[i].ID] = true
+		}
 	}
 	return func(id *RunID) bool { return id != nil && hidden[*id] }
 }
