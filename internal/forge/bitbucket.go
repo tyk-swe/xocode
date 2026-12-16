@@ -429,16 +429,16 @@ func bitbucketBranch(name string) map[string]any {
 	return map[string]any{"branch": map[string]string{"name": name}}
 }
 
-func (b *bitbucketClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (b *bitbucketClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	if len(in.Labels) > 0 {
-		return PullRequestIdentity{}, false, unsupported(KindBitbucket, "labels on pull requests")
+		return CreatePRResult{}, false, unsupported(KindBitbucket, "labels on pull requests")
 	}
 	head, err := headBranch(ctx, in.Cwd, in.Head)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	if err := pushBranch(ctx, in.Cwd, head); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	create := map[string]any{"title": in.Title, "description": in.Body, "draft": in.Draft, "source": bitbucketBranch(head)}
 	if in.Base != "" {
@@ -446,9 +446,9 @@ func (b *bitbucketClient) CreatePR(ctx context.Context, in CreatePRInput) (PullR
 	}
 	var pr bitbucketPR
 	if _, err := b.api.do(ctx, http.MethodPost, b.repoPath()+"/pullrequests", create, &pr); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
-	return b.identity(pr), true, nil
+	return CreatePRResult{PullRequestIdentity: b.identity(pr), HeadBranch: head}, true, nil
 }
 
 func (b *bitbucketClient) reviewerUUIDs(ctx context.Context, names []string) ([]string, error) {

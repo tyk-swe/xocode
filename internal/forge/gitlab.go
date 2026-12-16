@@ -385,13 +385,13 @@ func (g *gitLabClient) ListPRs(ctx context.Context, _ string, state, query strin
 
 var gitLabDraftPrefix = regexp.MustCompile(`(?i)^\s*((\[draft\]|\(draft\)|draft:)\s*)+`)
 
-func (g *gitLabClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (g *gitLabClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	head, err := headBranch(ctx, in.Cwd, in.Head)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	if err := pushBranch(ctx, in.Cwd, head); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	base := in.Base
 	if base == "" {
@@ -399,7 +399,7 @@ func (g *gitLabClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequ
 			DefaultBranch string `json:"default_branch"`
 		}
 		if _, err := g.api.do(ctx, http.MethodGet, g.project(), nil, &project); err != nil {
-			return PullRequestIdentity{}, false, err
+			return CreatePRResult{}, false, err
 		}
 		base = project.DefaultBranch
 	}
@@ -411,9 +411,9 @@ func (g *gitLabClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequ
 	if _, err := g.api.do(ctx, http.MethodPost, g.project()+"/merge_requests", map[string]any{
 		"source_branch": head, "target_branch": base, "title": title, "description": in.Body, "labels": strings.Join(in.Labels, ","),
 	}, &mr); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
-	return g.identity(mr), true, nil
+	return CreatePRResult{PullRequestIdentity: g.identity(mr), HeadBranch: head}, true, nil
 }
 
 func (g *gitLabClient) userIDs(ctx context.Context, usernames []string) ([]int, error) {

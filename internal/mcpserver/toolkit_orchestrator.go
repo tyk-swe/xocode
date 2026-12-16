@@ -316,7 +316,7 @@ func (b *toolkitBuilder) buildTaskResult(ctx context.Context, taskID domain.Node
 		res.ExecutedModel = run.ExecutedModel
 		if domain.IsRunTerminal(run.Status) {
 			res.LatestTerminalRunID = &rid
-			st := task.Status
+			st := orchestrator.MapRunToSubagentStatus(run.Status)
 			res.LatestTerminalStatus = &st
 		}
 	}
@@ -515,6 +515,8 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 			ModelSelection:  selection,
 			RuntimeMode:     rm,
 			InteractionMode: im,
+			WorktreePath:    caller.Thread.WorktreePath,
+			Branch:          caller.Thread.Branch,
 			CreatedBy:       domain.ActorAgent,
 			CreationSource:  domain.CreationSourceProvider,
 			InitialMessage:  initial,

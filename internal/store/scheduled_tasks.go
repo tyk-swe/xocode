@@ -54,6 +54,38 @@ func (s *ScheduledTaskStore) Upsert(ctx context.Context, task domain.ScheduledTa
 	return nil
 }
 
+func (s *ScheduledTaskStore) UpdateExisting(ctx context.Context, task domain.ScheduledTask) (bool, error) {
+	if task.ID == "" {
+		return false, fmt.Errorf("scheduled task store update: empty task id")
+	}
+	now := time.Now().UTC()
+	if task.UpdatedAt.IsZero() {
+		task.UpdatedAt = now
+	}
+	raw, err := json.Marshal(task)
+	if err != nil {
+		return false, fmt.Errorf("scheduled task store marshal: %w", err)
+	}
+	enabled := 0
+	if task.Enabled {
+		enabled = 1
+	}
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("scheduled task store update (%s)", task.ID),
+		`UPDATE scheduled_tasks SET
+			project_id = ?,
+			bound_thread_id = ?,
+			enabled = ?,
+			next_run_at = ?,
+			payload_json = ?,
+			updated_at = ?
+		WHERE task_id = ?`,
+		string(task.ProjectID), nullStringPtr(task.BoundThreadID),
+		enabled, formatNullTime(task.NextRunAt), string(raw),
+		formatTime(task.UpdatedAt), string(task.ID),
+	)
+}
+
 func (s *ScheduledTaskStore) Get(ctx context.Context, id domain.ScheduledTaskID) (domain.ScheduledTask, bool, error) {
 	return queryOne(
 		ctx, s.exec, fmt.Sprintf("scheduled task store get (%s)", id),

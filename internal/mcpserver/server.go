@@ -29,29 +29,81 @@ import (
 )
 
 const (
-	endpointPath      = "/mcp"
-	uploadPathPrefix  = "/attachments/upload/"
-	readHeaderTimeout = 10 * time.Second
-	instanceDirPrefix = "mcp-pid-"
-	maxUploadBytes    = domain.MaxFileAttachmentBytes
+	endpointPath       = "/mcp"
+	uploadPathPrefix   = "/attachments/upload/"
+	readHeaderTimeout  = 10 * time.Second
+	instanceDirPrefix  = "mcp-pid-"
+	maxUploadBytes     = domain.MaxFileAttachmentBytes
+	completedUploadTTL = 30 * time.Minute
+	uploadSweepPeriod  = time.Minute
 )
 
 type Config struct {
-	RunDir string
-	Bridge []string
+	RunDir             string
+	Bridge             []string
+	CompletedUploadTTL time.Duration
+	UploadSweepPeriod  time.Duration
 }
 
 type callerKey struct{}
 
 type uploadStore struct {
-	mu        sync.Mutex
-	baseURL   string
-	configDir string
-	items     map[string]pendingUpload
+	mu           sync.Mutex
+	baseURL      string
+	configDir    string
+	items        map[string]pendingUpload
+	revoked      map[domain.ProviderSessionID]time.Time
+	completedTTL time.Duration
+	clock        func() time.Time
 }
 
 func newUploadStore() *uploadStore {
-	return &uploadStore{items: map[string]pendingUpload{}}
+	return &uploadStore{
+		items:        map[string]pendingUpload{},
+		revoked:      map[domain.ProviderSessionID]time.Time{},
+		completedTTL: completedUploadTTL,
+		clock:        time.Now,
+	}
+}
+
+func (u *uploadStore) now() time.Time {
+	if u.clock != nil {
+		return u.clock()
+	}
+	return time.Now()
+}
+
+func (u *uploadStore) completedExpiry(now time.Time) time.Time {
+	ttl := u.completedTTL
+	if ttl <= 0 {
+		ttl = completedUploadTTL
+	}
+	return now.Add(ttl)
+}
+
+func (u *uploadStore) pruneLocked(now time.Time) []pendingUpload {
+	var expired []pendingUpload
+	for id, item := range u.items {
+		if !item.ExpiresAt.After(now) {
+			expired = append(expired, item)
+			delete(u.items, id)
+		}
+	}
+	for sess, until := range u.revoked {
+		if !until.After(now) {
+			delete(u.revoked, sess)
+		}
+	}
+	return expired
+}
+
+func (u *uploadStore) pruneExpired() {
+	u.mu.Lock()
+	expired := u.pruneLocked(u.now())
+	u.mu.Unlock()
+	for _, up := range expired {
+		up.remove()
+	}
 }
 
 func (u *uploadStore) configure(baseURL, configDir string) {
@@ -65,50 +117,99 @@ func (u *uploadStore) clear() {
 	u.mu.Lock()
 	u.baseURL = ""
 	u.configDir = ""
+	removed := make([]pendingUpload, 0, len(u.items))
+	for _, item := range u.items {
+		removed = append(removed, item)
+	}
 	clear(u.items)
+	clear(u.revoked)
 	u.mu.Unlock()
+	for _, up := range removed {
+		up.remove()
+	}
 }
 
 func (u *uploadStore) prepare(token string, up pendingUpload) (string, bool) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if u.baseURL == "" {
+		u.mu.Unlock()
 		return "", false
 	}
-	now := time.Now()
-	maps.DeleteFunc(u.items, func(_ string, previous pendingUpload) bool {
-		return previous.Path == "" && !previous.ExpiresAt.After(now)
-	})
+	expired := u.pruneLocked(u.now())
 	u.items[token] = up
-	return u.baseURL, true
+	baseURL := u.baseURL
+	u.mu.Unlock()
+	for _, item := range expired {
+		item.remove()
+	}
+	return baseURL, true
+}
+
+func (u *uploadStore) restore(up pendingUpload) {
+	now := u.now()
+	u.mu.Lock()
+	expired := u.pruneLocked(now)
+	_, sessionRevoked := u.revoked[up.SessionID]
+	keep := u.baseURL != "" && up.ExpiresAt.After(now) && !(up.SessionID != "" && sessionRevoked)
+	if keep {
+		u.items[up.ID] = up
+	}
+	u.mu.Unlock()
+	for _, item := range expired {
+		item.remove()
+	}
+	if !keep {
+		up.remove()
+	}
 }
 
 func (u *uploadStore) destination(token string) (string, string, bool) {
+	now := u.now()
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	expired := u.pruneLocked(now)
 	up, ok := u.items[token]
-	return u.configDir, up.Name, ok && up.Path == "" && u.configDir != "" && up.ExpiresAt.After(time.Now())
+	configDir := u.configDir
+	ready := ok && up.Path == "" && configDir != "" && up.ExpiresAt.After(now)
+	u.mu.Unlock()
+	for _, item := range expired {
+		item.remove()
+	}
+	return configDir, up.Name, ready
 }
 
 func (u *uploadStore) attachFile(token, path string, size int64) bool {
+	now := u.now()
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	expired := u.pruneLocked(now)
 	up, ok := u.items[token]
-	if !ok || up.Path != "" || up.SizeBytes > 0 && up.SizeBytes != size || up.Type == domain.AttachmentKindImage && size > domain.MaxImageAttachmentBytes {
-		return false
+	attached := false
+	if ok && up.Path == "" && up.ExpiresAt.After(now) &&
+		(up.SizeBytes == 0 || up.SizeBytes == size) &&
+		(up.Type != domain.AttachmentKindImage || size <= domain.MaxImageAttachmentBytes) {
+		up.Path = path
+		up.ExpiresAt = u.completedExpiry(now)
+		u.items[token] = up
+		attached = true
 	}
-	up.Path = path
-	u.items[token] = up
-	return true
+	u.mu.Unlock()
+	for _, item := range expired {
+		item.remove()
+	}
+	return attached
 }
 
 func (u *uploadStore) claim(owner domain.ThreadID, ids []string) ([]pendingUpload, error) {
+	now := u.now()
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	expired := u.pruneLocked(now)
 	pending := make([]pendingUpload, len(ids))
 	for i, id := range ids {
 		up, ok := u.items[id]
-		if !ok || up.Owner != owner || up.Path == "" {
+		if !ok || up.Owner != owner || up.Path == "" || !up.ExpiresAt.After(now) {
+			u.mu.Unlock()
+			for _, item := range expired {
+				item.remove()
+			}
 			return nil, failf(ErrCodeInvalidRequest, "attachment %q is not ready in this thread", id)
 		}
 		pending[i] = up
@@ -116,19 +217,44 @@ func (u *uploadStore) claim(owner domain.ThreadID, ids []string) ([]pendingUploa
 	for _, id := range ids {
 		delete(u.items, id)
 	}
+	u.mu.Unlock()
+	for _, item := range expired {
+		item.remove()
+	}
 	return pending, nil
 }
 
 func (u *uploadStore) discard(owner domain.ThreadID, id string) bool {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	up, ok := u.items[id]
 	if !ok || up.Owner != owner {
+		u.mu.Unlock()
 		return false
 	}
 	delete(u.items, id)
+	u.mu.Unlock()
 	up.remove()
 	return true
+}
+
+func (u *uploadStore) revokeSession(session domain.ProviderSessionID) {
+	if session == "" {
+		return
+	}
+	now := u.now()
+	u.mu.Lock()
+	u.revoked[session] = u.completedExpiry(now)
+	var removed []pendingUpload
+	for id, item := range u.items {
+		if item.SessionID == session {
+			removed = append(removed, item)
+			delete(u.items, id)
+		}
+	}
+	u.mu.Unlock()
+	for _, up := range removed {
+		up.remove()
+	}
 }
 
 func (up pendingUpload) remove() {
@@ -150,13 +276,18 @@ type Server struct {
 	http      *http.Server
 	backend   Backend
 	callers   map[[sha256.Size]byte]InvocationScope
+	stopSweep chan struct{}
 }
 
 func New(cfg Config) *Server {
+	uploads := newUploadStore()
+	if cfg.CompletedUploadTTL > 0 {
+		uploads.completedTTL = cfg.CompletedUploadTTL
+	}
 	return &Server{
 		cfg:      cfg,
 		exposure: newExposureTracker(),
-		uploads:  newUploadStore(),
+		uploads:  uploads,
 		hooks:    newHookStore(),
 		callers:  map[[sha256.Size]byte]InvocationScope{},
 	}
@@ -198,13 +329,31 @@ func (s *Server) Serve(backend Backend) error {
 	mux.Handle("POST "+hookPathPrefix+"{token}", sameOrigin.Handler(hookEndpoint{backend: backend, hooks: s.hooks}))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 
+	stopSweep := make(chan struct{})
 	s.mu.Lock()
 	s.http = server
 	s.url = baseURL + endpointPath
 	s.configDir = configDir
 	s.backend = backend
+	s.stopSweep = stopSweep
 	s.mu.Unlock()
 
+	sweepPeriod := s.cfg.UploadSweepPeriod
+	if sweepPeriod <= 0 {
+		sweepPeriod = uploadSweepPeriod
+	}
+	go func() {
+		ticker := time.NewTicker(sweepPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				s.uploads.pruneExpired()
+			case <-stopSweep:
+				return
+			}
+		}
+	}()
 	go func() { _ = server.Serve(listener) }()
 	return nil
 }
@@ -385,8 +534,9 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 
 func (s *Server) Revoke(session domain.ProviderSessionID) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	maps.DeleteFunc(s.callers, func(_ [sha256.Size]byte, c InvocationScope) bool { return c.SessionID == session })
+	s.mu.Unlock()
+	s.uploads.revokeSession(session)
 }
 
 func (s *Server) authenticated(next http.Handler) http.Handler {
@@ -407,9 +557,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.configDir = nil, "", ""
+	stopSweep := s.stopSweep
+	s.http, s.url, s.configDir, s.stopSweep = nil, "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
+	if stopSweep != nil {
+		close(stopSweep)
+	}
 	s.uploads.clear()
 	s.hooks.clear()
 	if configDir != "" {
@@ -431,9 +585,13 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http
 	configDir := s.configDir
-	s.http, s.url, s.configDir = nil, "", ""
+	stopSweep := s.stopSweep
+	s.http, s.url, s.configDir, s.stopSweep = nil, "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
+	if stopSweep != nil {
+		close(stopSweep)
+	}
 	s.uploads.clear()
 	s.hooks.clear()
 	if configDir != "" {

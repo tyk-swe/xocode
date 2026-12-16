@@ -1,17 +1,166 @@
 package mcpserver
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/provider"
 )
+
+const (
+	bridgeParseErrorLine      = `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}` + "\n"
+	bridgeInvalidRequestLine  = `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` + "\n"
+	maxBridgeLineBytes        = 16 * 1024 * 1024
+	bridgeBatchCutoffProtoVer = "2025-06-18"
+)
+
+type lockedWriteCloser struct {
+	mu             sync.Mutex
+	w              io.WriteCloser
+	batchForbidden *atomic.Bool
+}
+
+func (l *lockedWriteCloser) Write(p []byte) (int, error) {
+	if l.batchForbidden != nil {
+		var resp struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(p), &resp) == nil && resp.Result.ProtocolVersion >= bridgeBatchCutoffProtoVer {
+			l.batchForbidden.Store(true)
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func (l *lockedWriteCloser) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Close()
+}
+
+func validBridgeRPCFrame(line []byte, batchForbidden bool) bool {
+	if len(line) == 0 {
+		return false
+	}
+	if line[0] == '[' {
+		if batchForbidden {
+			return false
+		}
+		var batch []json.RawMessage
+		if err := json.Unmarshal(line, &batch); err != nil || len(batch) == 0 {
+			return false
+		}
+		seenIDs := make(map[any]struct{}, len(batch))
+		for _, elem := range batch {
+			msg, err := jsonrpc.DecodeMessage(elem)
+			if err != nil {
+				return false
+			}
+			if req, ok := msg.(*jsonrpc.Request); ok && req.ID.IsValid() {
+				key := req.ID.Raw()
+				if _, dup := seenIDs[key]; dup {
+					return false
+				}
+				seenIDs[key] = struct{}{}
+			}
+		}
+		return true
+	}
+	_, err := jsonrpc.DecodeMessage(line)
+	return err == nil
+}
+
+func readBoundedBridgeLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var out []byte
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(out)+len(frag) > maxBytes {
+				oversized = true
+				out = nil
+			} else if len(frag) > 0 {
+				out = append(out, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return out, oversized, err
+	}
+}
+
+type bridgeInputReader struct {
+	pr  *io.PipeReader
+	src io.Closer
+}
+
+func (r *bridgeInputReader) Read(p []byte) (int, error) { return r.pr.Read(p) }
+
+func (r *bridgeInputReader) Close() error {
+	prErr := r.pr.Close()
+	srcErr := r.src.Close()
+	if prErr != nil {
+		return prErr
+	}
+	return srcErr
+}
+
+func filterBridgeInput(in io.ReadCloser, out io.Writer, batchForbidden *atomic.Bool) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		defer func() { _ = pw.Close() }()
+		reader := bufio.NewReaderSize(in, 64*1024)
+		for {
+			line, oversized, err := readBoundedBridgeLine(reader, maxBridgeLineBytes)
+			if oversized {
+				if _, writeErr := out.Write([]byte(bridgeParseErrorLine)); writeErr != nil {
+					return
+				}
+			} else if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				switch {
+				case !json.Valid(trimmed):
+					if _, writeErr := out.Write([]byte(bridgeParseErrorLine)); writeErr != nil {
+						return
+					}
+				case !validBridgeRPCFrame(trimmed, batchForbidden != nil && batchForbidden.Load()):
+					if _, writeErr := out.Write([]byte(bridgeInvalidRequestLine)); writeErr != nil {
+						return
+					}
+				default:
+					frame := make([]byte, len(trimmed)+1)
+					copy(frame, trimmed)
+					frame[len(trimmed)] = '\n'
+					if _, writeErr := pw.Write(frame); writeErr != nil {
+						return
+					}
+				}
+			}
+			if err != nil {
+				if err != io.EOF {
+					_ = pw.CloseWithError(err)
+				}
+				return
+			}
+		}
+	}()
+	return &bridgeInputReader{pr: pr, src: in}
+}
 
 type authorized struct {
 	header   string
@@ -62,7 +211,10 @@ func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, o
 	if err := bridge.refresh(ctx); err != nil {
 		return err
 	}
-	return bridge.local.Run(ctx, &mcp.IOTransport{Reader: in, Writer: out})
+	var batchForbidden atomic.Bool
+	safeOut := &lockedWriteCloser{w: out, batchForbidden: &batchForbidden}
+	filteredIn := filterBridgeInput(in, safeOut, &batchForbidden)
+	return bridge.local.Run(ctx, &mcp.IOTransport{Reader: filteredIn, Writer: safeOut})
 }
 
 type toolBridge struct {

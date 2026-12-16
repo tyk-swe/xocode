@@ -134,7 +134,99 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, in threadReadInpu
 	if len(page.Items) > 0 {
 		page.NextPosition = new(page.Items[len(page.Items)-1].Position)
 	}
+	readPastEnd := in.TextOffset > 0 && !slices.ContainsFunc(page.Items, func(item threadReadTimelineItem) bool { return item.Text != "" })
+	if !readPastEnd && len(page.Items) > 0 && b.scope.ThreadID != "" && proj.Thread.ID != b.scope.ThreadID {
+		if err := b.acknowledgeReadChildTasks(ctx, proj, page.Items); err != nil {
+			return threadReadOutput{}, err
+		}
+	}
 	return page, nil
+}
+
+func (b *toolkitBuilder) acknowledgeReadChildTasks(ctx context.Context, child domain.ThreadProjection, items []threadReadTimelineItem) error {
+	parent, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return err
+	}
+	for _, task := range parent.Subagents {
+		if task.Origin != domain.SubagentOriginAppOwned || task.ChildThreadID == nil || *task.ChildThreadID != child.Thread.ID {
+			continue
+		}
+		if task.IsRunningTask() || task.DeliveryState != "" {
+			continue
+		}
+		if !pageCoversTerminalTaskResult(task, child, items) {
+			continue
+		}
+		if _, err := b.backend.Engine.Dispatch(ctx, domain.DelegatedTaskAcknowledgeCommand{
+			BaseCommand: domain.NewBaseCommand(b.scope.ThreadID, domain.CmdDelegatedTaskAcknowledge),
+			SubagentID:  task.ID,
+		}); err != nil {
+			return mapOrchestratorError(err)
+		}
+	}
+	return nil
+}
+
+func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProjection, items []threadReadTimelineItem) bool {
+	run, ok := taskRun(task, child)
+	if !ok || !domain.IsRunTerminal(run.Status) {
+		return false
+	}
+	var targetItem *domain.TurnItem
+	var targetMsgID *domain.MessageID
+	for i := len(child.VisibleTurnItems) - 1; i >= 0; i-- {
+		it := child.VisibleTurnItems[i].Item
+		if it.RunID == nil || *it.RunID != run.ID {
+			continue
+		}
+		if it.Type == domain.TurnItemAssistantMessage && strings.TrimSpace(it.Text) != "" {
+			copyItem := it
+			targetItem = &copyItem
+			break
+		}
+	}
+	if targetItem == nil {
+		for i := len(child.Messages) - 1; i >= 0; i-- {
+			msg := child.Messages[i]
+			if msg.Role == domain.MessageRoleAssistant && msg.RunID != nil && *msg.RunID == run.ID && strings.TrimSpace(msg.Text) != "" {
+				id := msg.ID
+				targetMsgID = &id
+				break
+			}
+		}
+	}
+	if targetItem == nil && targetMsgID == nil {
+		for i := len(child.VisibleTurnItems) - 1; i >= 0; i-- {
+			it := child.VisibleTurnItems[i].Item
+			if it.RunID == nil || *it.RunID != run.ID {
+				continue
+			}
+			if it.Type == domain.TurnItemError && (it.Failure != nil || strings.TrimSpace(it.Text) != "") {
+				copyItem := it
+				targetItem = &copyItem
+				break
+			}
+		}
+	}
+	if targetItem == nil && targetMsgID == nil {
+		return false
+	}
+	for _, shown := range items {
+		if targetItem != nil {
+			if shown.ItemID == targetItem.ID {
+				return true
+			}
+			if targetItem.MessageID != nil && shown.MessageID != nil && *shown.MessageID == *targetItem.MessageID {
+				return true
+			}
+			continue
+		}
+		if shown.MessageID != nil && *shown.MessageID == *targetMsgID {
+			return true
+		}
+	}
+	return false
 }
 
 func (in threadReadInput) matches(row domain.ProjectedTurnItem) bool {

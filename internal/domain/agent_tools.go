@@ -181,6 +181,9 @@ type ScheduledTask struct {
 	Prompt          string                 `json:"prompt,omitempty"`
 	Enabled         bool                   `json:"enabled"`
 	FreshSession    bool                   `json:"freshSession"`
+	UseWorktree     bool                   `json:"useWorktree,omitempty"`
+	StartFromOrigin bool                   `json:"startFromOrigin,omitempty"`
+	BaseBranch      string                 `json:"baseBranch,omitempty"`
 	Schedule        ScheduledTaskSchedule  `json:"schedule"`
 	ModelSelection  ModelSelection         `json:"modelSelection"`
 	RuntimeMode     RuntimeMode            `json:"runtimeMode"`

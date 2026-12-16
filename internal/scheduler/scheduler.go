@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -19,7 +20,7 @@ import (
 const tickInterval = 5 * time.Second
 
 var (
-	errTaskNotFound   = errors.New("scheduled task not found")
+	ErrTaskNotFound   = errors.New("scheduled task not found")
 	errTaskRunning    = errors.New("scheduled task is already running")
 	errTaskNotDue     = errors.New("scheduled task is not due")
 	errRunInterrupted = errors.New("xocode stopped before it saved whether this run started")
@@ -165,6 +166,16 @@ func (s *Scheduler) SaveTaskForRequest(ctx context.Context, task domain.Schedule
 		saved.NextRunAt = next
 	}
 	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
+		if task.ID != "" {
+			updated, err := tx.ScheduledTasks().UpdateExisting(ctx, saved)
+			if err != nil {
+				return err
+			}
+			if !updated {
+				return fmt.Errorf("%w: %s", ErrTaskNotFound, saved.ID)
+			}
+			return nil
+		}
 		if creationID != "" {
 			existing, found, err := tx.ScheduledTasks().Get(ctx, creationID)
 			if err != nil {
@@ -262,7 +273,7 @@ func (s *Scheduler) claim(ctx context.Context, id domain.ScheduledTaskID, admit 
 		return domain.ScheduledTask{}, err
 	}
 	if !found {
-		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
+		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 	}
 	return claimed, nil
 }
@@ -297,6 +308,33 @@ func dispatchTarget(task domain.ScheduledTask) *domain.ThreadID {
 
 func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*domain.ThreadID, error) {
 	target := dispatchTarget(task)
+	useWorktree := task.UseWorktree
+	baseBranch := task.BaseBranch
+	startFromOrigin := task.StartFromOrigin
+	if task.BoundThreadID == nil && !useWorktree && baseBranch == "" {
+		project, found, err := s.store.Projects().Get(ctx, task.ProjectID, false)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			resolvedBase, hasRemote, isGit, err := checkpoint.ResolveScheduledBaseBranch(ctx, project.WorkspaceRoot)
+			if err != nil {
+				return nil, err
+			}
+			useWorktree = isGit
+			baseBranch = resolvedBase
+			startFromOrigin = isGit && hasRemote
+		}
+	}
+	if task.BoundThreadID == nil && useWorktree && target != nil {
+		proj, found, err := s.store.Projections().Get(ctx, *target)
+		if err != nil {
+			return nil, err
+		}
+		if !found || proj.Thread.DeletedAt != nil || !proj.Thread.IsIsolatedWorktree() {
+			target = nil
+		}
+	}
 	if target == nil {
 		proj, err := s.threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID:       domain.NewCommandID(),
@@ -305,6 +343,9 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 			ModelSelection:  task.ModelSelection,
 			RuntimeMode:     task.RuntimeMode,
 			InteractionMode: task.InteractionMode,
+			CreateWorktree:  useWorktree,
+			BaseBranch:      baseBranch,
+			StartFromOrigin: startFromOrigin,
 			CreatedBy:       domain.ActorSystem,
 			CreationSource:  domain.CreationSourceSystem,
 			InitialMessage: &domain.InitialMessageInput{

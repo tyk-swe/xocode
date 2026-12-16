@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -34,11 +35,19 @@ type workflowInput struct {
 	Channel        string               `json:"channel,omitempty"`
 	Value          any                  `json:"value,omitempty"`
 	Reason         string               `json:"reason,omitempty"`
+	hasValue       bool
 }
 
 func (input *workflowInput) UnmarshalJSON(raw []byte) error {
 	type fields workflowInput
-	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
+	if err := domain.UnmarshalWithNumbers(raw, (*fields)(input)); err != nil {
+		return err
+	}
+	var present map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &present); err == nil {
+		_, input.hasValue = present["value"]
+	}
+	return nil
 }
 
 func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput) (any, error) {
@@ -67,6 +76,9 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	case "store_set":
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
+		}
+		if !input.hasValue {
+			return nil, fail(ErrCodeInvalidRequest, "value is required for store_set")
 		}
 		if err := wfStore.SetKV(ctx, input.Key, input.Value); err != nil {
 			return nil, mapOrchestratorError(err)

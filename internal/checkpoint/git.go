@@ -314,7 +314,7 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (re
 		if isContextError(err) {
 			return repoDirs{}, err
 		}
-		if isNotGitRepoStderr(string(res.stderr)) || res.exitCode == 128 {
+		if isNotGitRepoStderr(string(res.stderr)) {
 			return repoDirs{}, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
 		}
 		return repoDirs{}, err

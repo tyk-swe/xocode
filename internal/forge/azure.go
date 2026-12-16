@@ -598,29 +598,30 @@ func (c *azureClient) ListPRs(ctx context.Context, _ string, state, query string
 	return out, nil
 }
 
-func (c *azureClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (c *azureClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	head, err := headBranch(ctx, in.Cwd, in.Head)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	if err := pushBranch(ctx, in.Cwd, head); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	base, err := c.baseBranch(ctx, in.Base)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	var pr azurePR
 	if _, err := c.api.do(ctx, http.MethodPost, azureVersioned(c.repoPath()+"/pullrequests"), map[string]any{
 		"sourceRefName": "refs/heads/" + head, "targetRefName": "refs/heads/" + base,
 		"title": in.Title, "description": in.Body, "isDraft": in.Draft,
 	}, &pr); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
+	res := CreatePRResult{PullRequestIdentity: c.identity(pr.PullRequestID), HeadBranch: head}
 	if err := c.addLabels(ctx, pr.PullRequestID, in.Labels); err != nil {
-		return c.identity(pr.PullRequestID), true, err
+		return res, true, err
 	}
-	return c.identity(pr.PullRequestID), true, nil
+	return res, true, nil
 }
 
 func (c *azureClient) baseBranch(ctx context.Context, base string) (string, error) {

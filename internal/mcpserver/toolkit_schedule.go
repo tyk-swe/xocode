@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 )
 
 func (b *toolkitBuilder) registerScheduleTools() {
@@ -87,8 +89,28 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 		}
 		if bind {
 			task.BoundThreadID = &caller.Thread.ID
+			task.UseWorktree = false
+			task.StartFromOrigin = false
+			task.BaseBranch = ""
 		} else if task.BoundThreadID != nil {
 			task.BoundThreadID = nil
+			task.ThreadID = nil
+		}
+	}
+	if task.BoundThreadID == nil && (task.ID == "" || input.BindToCurrentThread != nil || (!task.UseWorktree && task.BaseBranch == "")) {
+		proj, err := b.project(ctx, string(task.ProjectID))
+		if err != nil {
+			return domain.ScheduledTask{}, err
+		}
+		baseRef, hasRemote, isGit, err := checkpoint.ResolveScheduledBaseBranch(ctx, proj.WorkspaceRoot)
+		if err != nil {
+			return domain.ScheduledTask{}, mapOrchestratorError(err)
+		}
+		upgradingWorktree := isGit && !task.UseWorktree
+		task.UseWorktree = isGit
+		task.StartFromOrigin = isGit && hasRemote
+		task.BaseBranch = baseRef
+		if upgradingWorktree {
 			task.ThreadID = nil
 		}
 	}
@@ -116,6 +138,9 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 	}
 	saved, err := b.backend.Scheduler.SaveTaskForRequest(ctx, task, creationID)
 	if err != nil {
+		if errors.Is(err, scheduler.ErrTaskNotFound) {
+			return domain.ScheduledTask{}, failf(ErrCodeTaskNotFound, "scheduled task %q not found", input.ScheduledTaskID)
+		}
 		if task.Schedule.Type == domain.ScheduleTypeWebhook {
 			return domain.ScheduledTask{}, fail(ErrCodeCapabilityDenied, err.Error())
 		}
