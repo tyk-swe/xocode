@@ -252,10 +252,14 @@ func (p CommandPolicy) concludeRun(change *threadChange, runID domain.RunID, out
 	if err := p.promoteQueue(change); err != nil {
 		return err
 	}
+	return p.applyPendingSettle(change, outcome.status)
+}
+
+func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.RunStatus) error {
 	if !change.proj.Thread.PendingSettle {
 		return nil
 	}
-	if outcome.status != domain.RunStatusCompleted {
+	if status != domain.RunStatusCompleted {
 		return change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
 			PendingSettle: false,
 		}, nil, nil)
@@ -284,7 +288,7 @@ func (p CommandPolicy) concludeRun(change *threadChange, runID domain.RunID, out
 		return err
 	}
 	if !wasSettled && !slices.ContainsFunc(change.proj.Subagents, domain.Subagent.IsRunning) {
-		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &now})
 	}
 	return nil
 }

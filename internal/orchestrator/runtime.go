@@ -374,6 +374,36 @@ func (w *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.Ou
 		})
 		return err
 	}
+	if eff.Request.RunID != nil && w.sessions.IsShared(eff.ThreadID) {
+		if handle, live := w.sessions.GetByThread(eff.ThreadID); live {
+			var pt domain.ProviderThread
+			if proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID); err == nil && ok {
+				if eff.Request.ProviderThreadID != nil {
+					if found := findByID(proj.ProviderThreads, *eff.Request.ProviderThreadID, func(p domain.ProviderThread) domain.ProviderThreadID { return p.ID }); found != nil {
+						pt = *found
+					}
+				} else if run := findRun(&proj, *eff.Request.RunID); run != nil {
+					if found := resolveEffectProviderThread(&proj, run); found != nil {
+						pt = *found
+					}
+				}
+			}
+			var turnID domain.ProviderTurnID
+			if eff.Request.ProviderTurnID != nil {
+				turnID = *eff.Request.ProviderTurnID
+			}
+			timeout := w.interruptTimeout
+			if timeout <= 0 {
+				timeout = 5 * time.Second
+			}
+			stopCtx, cancelStop := context.WithTimeout(ctx, timeout)
+			_ = handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
+				ProviderThread: pt,
+				ProviderTurnID: turnID,
+			})
+			cancelStop()
+		}
+	}
 	_ = w.sessions.DetachThread(ctx, eff.ThreadID)
 	return nil
 }

@@ -52,8 +52,14 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 		expected = ""
 	}
 	receipt, found, err := e.matchingReceipt(ctx, base.CommandID, base.Type, expected)
-	if err != nil || found {
-		return execution[T]{receipt: receipt, duplicate: found}, err
+	if err != nil {
+		return execution[T]{}, err
+	}
+	if found {
+		if receipt.Status == domain.ReceiptRejected {
+			return execution[T]{receipt: receipt, duplicate: true}, rejectedReceiptError(receipt)
+		}
+		return execution[T]{receipt: receipt, duplicate: true}, nil
 	}
 	if scope.create != "" {
 		if _, exists, err := e.store.Projections().Get(ctx, scope.create); err != nil {
@@ -85,7 +91,27 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 	}
 	value, err := decide(&state)
 	if err != nil {
-		return execution[T]{}, errors.Join(err, state.workspace.discard(ctx))
+		cleanupErr := state.workspace.discard(ctx)
+		if scope.BaseCommand.CommandID != "" && shouldPersistRejection(err) {
+			rejected := newRejectedThreadReceipt(base.CommandID, base.ThreadID, base.Type, now, err.Error())
+			inserted, persistErr := e.store.Receipts().InsertIfAbsent(ctx, rejected)
+			if persistErr != nil {
+				return execution[T]{}, errors.Join(err, cleanupErr, persistErr)
+			}
+			if !inserted {
+				existing, found, lookupErr := e.matchingReceipt(ctx, base.CommandID, base.Type, expected)
+				if lookupErr != nil {
+					return execution[T]{}, errors.Join(err, cleanupErr, lookupErr)
+				}
+				if found {
+					if existing.Status == domain.ReceiptRejected {
+						return execution[T]{receipt: existing, duplicate: true}, errors.Join(rejectedReceiptError(existing), cleanupErr)
+					}
+					return execution[T]{receipt: existing, duplicate: true}, cleanupErr
+				}
+			}
+		}
+		return execution[T]{}, errors.Join(err, cleanupErr)
 	}
 	accepted := newThreadReceipt(base.CommandID, base.ThreadID, base.Type, now)
 	input := CommitInput{CommandID: &base.CommandID, Receipt: &accepted}
@@ -98,6 +124,9 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 		cleanup := state.workspace.discard(ctx)
 		if err != nil || cleanup != nil {
 			return execution[T]{}, errors.Join(err, cleanup)
+		}
+		if res.Receipt != nil && res.Receipt.Status == domain.ReceiptRejected {
+			return execution[T]{receipt: *res.Receipt, duplicate: true}, rejectedReceiptError(*res.Receipt)
 		}
 		return execution[T]{receipt: *res.Receipt, duplicate: true}, nil
 	}
@@ -208,6 +237,41 @@ func newThreadReceipt(cmdID domain.CommandID, threadID domain.ThreadID, cmdType 
 		AcceptedAt:    now,
 		Status:        domain.ReceiptAccepted,
 	}
+}
+
+func newRejectedThreadReceipt(cmdID domain.CommandID, threadID domain.ThreadID, cmdType domain.CommandType, now time.Time, errMsg string) domain.CommandReceipt {
+	return domain.CommandReceipt{
+		CommandID:     cmdID,
+		AggregateKind: domain.AggregateThread,
+		AggregateID:   string(threadID),
+		CommandType:   cmdType,
+		AcceptedAt:    now,
+		Status:        domain.ReceiptRejected,
+		Error:         errMsg,
+	}
+}
+
+func shouldPersistRejection(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, ErrCommandRejected) ||
+		errors.Is(err, ErrActiveRunInProgress) ||
+		errors.Is(err, ErrThreadDeleted) ||
+		errors.Is(err, ErrThreadArchived) ||
+		errors.Is(err, ErrRunNotFound) ||
+		errors.Is(err, ErrRuntimeRequestNotFound) ||
+		errors.Is(err, ErrCapabilityUnsupported) ||
+		errors.Is(err, ErrInvalidMode) ||
+		errors.Is(err, ErrCheckpointNotFound) ||
+		errors.Is(err, ErrRollbackNotAllowed)
+}
+
+func rejectedReceiptError(r domain.CommandReceipt) error {
+	if r.Error == "" {
+		return ErrCommandRejected
+	}
+	return fmt.Errorf("%w: %s", ErrCommandRejected, r.Error)
 }
 
 func applyDecision[C domain.Command](ctx context.Context, e *commandExecutor, cmd C, decide func(domain.ThreadProjection, C, time.Time) (CommandDecision, error)) (domain.CommandReceipt, error) {

@@ -3369,3 +3369,87 @@ func TestMaskedPromptCanRetryWhenTheFirstRequestWasNeverSaved(t *testing.T) {
 		t.Fatalf("retry did not open exactly one prompt: %s, %d requests, %v", result.Status, len(p.RuntimeRequests), err)
 	}
 }
+
+func TestThreadSendRetryOnHeldQueueReportsQueued(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	ctx := t.Context()
+
+	target := h.CreateThread("Held target").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: &domain.ProviderFailure{Class: domain.FailureClassProviderError, Message: "boom"}})
+	failed := h.Send(target, "trigger failure")
+	h.WaitForRun(target, *failed.RunID)
+
+	caller, tools := runningThread(t, h, "Caller")
+	session := agent(t, overHTTP(tools))
+	args := map[string]any{
+		"threadId":        string(target),
+		"message":         "follow up while held",
+		"clientRequestId": "held-retry-1",
+	}
+	type sendReply struct {
+		Delivery string `json:"delivery"`
+		RunID    string `json:"runId"`
+	}
+	first := reply[sendReply](t, session, "xo_thread_send", args)
+	second := reply[sendReply](t, session, "xo_thread_send", args)
+	if first.Delivery != "queued" || second.Delivery != "queued" || first.RunID != second.RunID {
+		t.Fatalf("held queue retry delivery mismatch (caller=%s): first=%+v second=%+v", caller, first, second)
+	}
+	_ = ctx
+}
+
+func TestProjectUpdateConcurrentDisjointFieldsPreserveBoth(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Project updater")
+	session := agent(t, overHTTP(tools))
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+			Name: "xo_project_update",
+			Arguments: map[string]any{
+				"projectId": string(h.Project.ID),
+				"title":     "Renamed Project",
+			},
+		})
+		if err != nil {
+			errs[0] = err
+		} else if res.IsError {
+			errs[0] = fmt.Errorf("title update failed: %+v", res.Content)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+			Name: "xo_project_update",
+			Arguments: map[string]any{
+				"projectId":          string(h.Project.ID),
+				"defaultUseWorktree": true,
+			},
+		})
+		if err != nil {
+			errs[1] = err
+		} else if res.IsError {
+			errs[1] = fmt.Errorf("worktree update failed: %+v", res.Content)
+		}
+	}()
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent update %d failed: %v", i, err)
+		}
+	}
+
+	got, ok, err := h.Engine.Projects.GetProject(t.Context(), h.Project.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetProject: ok=%v err=%v", ok, err)
+	}
+	if got.Title != "Renamed Project" || !got.DefaultUseWorktree {
+		t.Fatalf("concurrent project updates clobbered a field: title=%q defaultUseWorktree=%v", got.Title, got.DefaultUseWorktree)
+	}
+}

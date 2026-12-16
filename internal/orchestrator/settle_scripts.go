@@ -56,8 +56,14 @@ func withLine(output, line string) string {
 }
 
 func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
+	settledMatches := func(p domain.ThreadProjection) bool {
+		if p.Thread.DeletedAt != nil || !p.Thread.WorktreeOwned || p.Thread.SettledAt == nil {
+			return false
+		}
+		return eff.Request.SettledAt == nil || p.Thread.SettledAt.Equal(*eff.Request.SettledAt)
+	}
 	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
-	if err != nil || !ok || proj.Thread.DeletedAt != nil || !proj.Thread.WorktreeOwned {
+	if err != nil || !ok || !settledMatches(proj) {
 		return err
 	}
 	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
@@ -80,12 +86,27 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 		if !script.Settle || strings.TrimSpace(script.Command) == "" {
 			continue
 		}
-		completeID := domain.CommandID(fmt.Sprintf("cmd_settle_script_%s_%d_%x", eff.ID, index, sha256.Sum256([]byte(script.Command))))
+		if index > 0 {
+			latest, stillFound, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+			if err != nil || !stillFound || !settledMatches(latest) {
+				return err
+			}
+		}
+		hash := sha256.Sum256([]byte(script.Command))
+		completeID := domain.CommandID(fmt.Sprintf("cmd_settle_script_%s_%d_%x", eff.ID, index, hash))
 		_, recorded, err := w.store.Receipts().GetByCommandID(ctx, completeID)
 		if err != nil {
 			return err
 		}
 		if recorded {
+			continue
+		}
+		startID := domain.CommandID(fmt.Sprintf("cmd_settle_script_start_%s_%d_%x", eff.ID, index, hash))
+		started, err := w.store.Receipts().InsertIfAbsent(ctx, newThreadReceipt(startID, eff.ThreadID, domain.CmdProjectSettleScriptComplete, w.now()))
+		if err != nil {
+			return err
+		}
+		if !started {
 			continue
 		}
 

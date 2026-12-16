@@ -21,15 +21,14 @@ func (a *App) RegisterProject(ctx context.Context, path, title string) (domain.P
 	if err != nil || trimmed == "" || trimmed == project.Title {
 		return project, created, err
 	}
-	project.Title = trimmed
-	if err := a.engine.Projects.UpdateProject(ctx, project); err != nil {
+	updated, err := a.engine.Projects.MutateProject(ctx, project.ID, func(p *domain.Project) error {
+		p.Title = trimmed
+		return nil
+	})
+	if err != nil {
 		return domain.Project{}, false, err
 	}
-	updated, found, err := a.engine.Projects.GetProject(ctx, project.ID)
-	if err == nil && !found {
-		return domain.Project{}, false, orchestrator.ErrProjectNotFound
-	}
-	return updated, created, err
+	return updated, created, nil
 }
 
 func (a *App) ListProjects(ctx context.Context) ([]domain.Project, error) {

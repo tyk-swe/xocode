@@ -700,3 +700,135 @@ func TestProviderSwitchReplayPreservesHandoffAndQueuedRun(t *testing.T) {
 		t.Fatal("replaying a provider switch must reproduce the handoff and retarget the queued run")
 	}
 }
+
+func TestCheckpointCaptureCompleteAppliesPendingSettle(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	rid := domain.NewRunID()
+	scID := domain.NewCheckpointScopeID()
+	cpID := domain.NewCheckpointID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:            tid,
+			PendingSettle: true,
+			WorktreeOwned: true,
+		},
+		Runs: []domain.Run{
+			{ID: rid, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusWaiting, RequestedAt: now},
+		},
+		CheckpointScopes: []domain.CheckpointScope{
+			{ID: scID, ThreadID: tid, Kind: domain.CheckpointScopeRootRun},
+		},
+	}
+	change := newThreadChange(proj, domain.NewCommandID(), now)
+	err := (CommandPolicy{}).DecideCheckpointCaptureComplete(change, domain.CheckpointCaptureCompleteCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdCheckpointCaptureComplete),
+		Checkpoint: domain.Checkpoint{
+			ID:                 cpID,
+			ThreadID:           tid,
+			ScopeID:            scID,
+			RunID:              &rid,
+			OrdinalWithinScope: 1,
+			Status:             domain.CheckpointStatusReady,
+			CapturedAt:         now,
+		},
+	})
+	check.NoError(t, err, "DecideCheckpointCaptureComplete")
+	if change.proj.Thread.PendingSettle {
+		t.Fatal("expected PendingSettle to clear once checkpoint capture completed the run")
+	}
+	if change.proj.Thread.SettledAt == nil {
+		t.Fatal("expected SettledAt to be recorded after checkpoint capture completed a pending-settle run")
+	}
+	var settleEffect *domain.PendingOutboxEffect
+	for i := range change.effects {
+		if change.effects[i].Request.Type == domain.EffectProjectSettleScripts {
+			settleEffect = &change.effects[i]
+			break
+		}
+	}
+	if settleEffect == nil || settleEffect.Request.SettledAt == nil || !settleEffect.Request.SettledAt.Equal(*change.proj.Thread.SettledAt) {
+		t.Fatalf("expected EffectProjectSettleScripts carrying SettledAt=%v, got %+v", change.proj.Thread.SettledAt, settleEffect)
+	}
+}
+
+func TestResolveMessageDispatchAutoDoesNotSteerDuringInterruptOrBehindSameSenderQueue(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	sender := domain.NewThreadID()
+	activeID := domain.NewRunID()
+	attemptID := domain.NewRunAttemptID()
+	queuedID := domain.NewRunID()
+	queuedMsgID := domain.NewMessageID()
+	ptID := domain.NewProviderThreadID()
+	caps := mock.DefaultCapabilities()
+	caps.Turns.SupportsActiveSteering = true
+	caps.Turns.SupportsQueuedMessages = true
+
+	baseProj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+		ProviderThreads: []domain.ProviderThread{
+			{ID: ptID, ProviderInstanceID: "mock", Status: domain.ProviderThreadActive},
+		},
+		Runs: []domain.Run{
+			{ID: activeID, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, ActiveAttemptID: &attemptID, RequestedAt: now},
+		},
+		Attempts: []domain.RunAttempt{
+			{ID: attemptID, RunID: activeID, AttemptOrdinal: 1, Status: domain.RunAttemptStatusRunning},
+		},
+		ProviderTurns: []domain.ProviderTurn{
+			{ID: domain.NewProviderTurnID(), RunAttemptID: &attemptID, ProviderThreadID: ptID, Status: domain.ProviderTurnRunning},
+		},
+	}
+
+	baselineMode, err := (CommandPolicy{}).ResolveMessageDispatch(&baseProj, domain.MessageDispatchCommand{
+		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+		Text:           "baseline steer",
+		DeliveryIntent: "auto",
+		CreatedBy:      domain.ActorUser,
+	}, caps)
+	check.NoError(t, err, "baseline ResolveMessageDispatch")
+	if baselineMode.Type != domain.DispatchSteerActive {
+		t.Fatalf("baseline mode = %s, want %s", baselineMode.Type, domain.DispatchSteerActive)
+	}
+
+	t.Run("active run with pending interrupt queues instead of steering", func(t *testing.T) {
+		proj := CloneProjection(baseProj)
+		proj.TurnItems = []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemRunInterruptRequest, ThreadID: tid, RunID: &activeID, Status: domain.TurnItemStatusPending},
+		}
+		mode, err := (CommandPolicy{}).ResolveMessageDispatch(&proj, domain.MessageDispatchCommand{
+			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+			Text:           "next prompt",
+			DeliveryIntent: "auto",
+			CreatedBy:      domain.ActorUser,
+		}, caps)
+		check.NoError(t, err, "ResolveMessageDispatch")
+		if mode.Type != domain.DispatchQueueAfterActive {
+			t.Fatalf("mode = %s, want %s when active run is interrupting", mode.Type, domain.DispatchQueueAfterActive)
+		}
+	})
+
+	t.Run("same sender with unheld implicit queued run queues behind it", func(t *testing.T) {
+		proj := CloneProjection(baseProj)
+		proj.Runs = append(proj.Runs, domain.Run{
+			ID: queuedID, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusQueued, UserMessageID: queuedMsgID, RequestedAt: now,
+		})
+		proj.Messages = []domain.ConversationMessage{
+			{ID: queuedMsgID, ThreadID: tid, RunID: &queuedID, Role: domain.MessageRoleUser, Text: "first", CreatedBy: domain.ActorAgent, SenderThreadID: &sender},
+		}
+		mode, err := (CommandPolicy{}).ResolveMessageDispatch(&proj, domain.MessageDispatchCommand{
+			BaseCommand:    domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+			Text:           "second",
+			DeliveryIntent: "auto",
+			CreatedBy:      domain.ActorAgent,
+			SenderThreadID: &sender,
+		}, caps)
+		check.NoError(t, err, "ResolveMessageDispatch")
+		if mode.Type != domain.DispatchQueueAfterActive {
+			t.Fatalf("mode = %s, want %s when same sender already has an unheld queued message", mode.Type, domain.DispatchQueueAfterActive)
+		}
+	})
+}

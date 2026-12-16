@@ -49,7 +49,21 @@ func (p CommandPolicy) DecideRunForceStop(change *threadChange, cmd domain.RunFo
 	if err := requestStopOnce(change, *run, reason); err != nil {
 		return err
 	}
-	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: reason})
+	rid := run.ID
+	detachReq := domain.OutboxEffectRequest{
+		Type:   domain.EffectProviderSessionDetach,
+		RunID:  &rid,
+		Reason: reason,
+	}
+	if pt := resolveEffectProviderThread(change.proj, run); pt != nil {
+		ptid := pt.ID
+		detachReq.ProviderThreadID = &ptid
+	}
+	if turnID := findActiveProviderTurnID(change.proj, run); turnID != "" {
+		tid := turnID
+		detachReq.ProviderTurnID = &tid
+	}
+	change.addEffect(change.cmdID, detachReq)
 	if err := p.concludeRun(change, run.ID, runOutcome{status: domain.RunStatusInterrupted, reason: reason}); err != nil {
 		return err
 	}

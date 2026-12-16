@@ -42,11 +42,25 @@ func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadI
 		if failure := context.Cause(e.health); failure != nil {
 			return domain.Run{}, domain.ThreadProjection{}, failure
 		}
-		proj, err := e.Threads.requireThread(ctx, threadID)
-		if err != nil {
-			return domain.Run{}, domain.ThreadProjection{}, err
-		}
-		effects, err := e.store.Outbox().ListByThread(ctx, threadID, true)
+		var (
+			proj    domain.ThreadProjection
+			effects []domain.OutboxEffect
+		)
+		err := e.store.WithTx(ctx, func(tx *store.Tx) error {
+			loaded, found, err := tx.Projections().Get(ctx, threadID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrThreadNotFound
+			}
+			outbox, err := tx.Outbox().ListByThread(ctx, threadID, true)
+			if err != nil {
+				return err
+			}
+			proj, effects = loaded, outbox
+			return nil
+		})
 		if err != nil {
 			return domain.Run{}, domain.ThreadProjection{}, err
 		}

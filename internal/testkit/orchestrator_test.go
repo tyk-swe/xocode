@@ -4750,15 +4750,20 @@ func TestSettleScriptRunsWhenRunCompletionSettlesThread(t *testing.T) {
 	}
 }
 
-func TestSettleScriptRunsAgainAfterRestart(t *testing.T) {
+func TestSettleScriptDoesNotReplayAfterStartOnRestart(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
 
 	countFile := filepath.Join(h.TempDir, "settle-count")
-	command := fmt.Sprintf(`count=$(cat %q 2>/dev/null || printf 0); count=$((count + 1)); printf %%s "$count" > %q; if [ "$count" -lt 2 ]; then while :; do sleep 1; done; fi`, countFile, countFile)
+	secondFile := filepath.Join(h.TempDir, "settle-second")
+	firstCmd := fmt.Sprintf(`count=$(cat %q 2>/dev/null || printf 0); count=$((count + 1)); printf %%s "$count" > %q; while :; do sleep 1; done`, countFile, countFile)
+	secondCmd := fmt.Sprintf(`printf done > %q`, secondFile)
 	project := h.Project
-	project.Scripts = []domain.ProjectScript{{Name: "restartable cleanup", Command: command, Settle: true}}
+	project.Scripts = []domain.ProjectScript{
+		{Name: "already started cleanup", Command: firstCmd, Settle: true},
+		{Name: "remaining cleanup", Command: secondCmd, Settle: true},
+	}
 	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
 
 	thread := h.CreateThread("Restart settle script", func(in *orchestrator.CreateThreadInput) {
@@ -4782,21 +4787,19 @@ func TestSettleScriptRunsAgainAfterRestart(t *testing.T) {
 	}
 
 	h.Restart()
-	proj := h.WaitFor(tid, "rerun settle script result", func(p domain.ThreadProjection) bool {
+	h.WaitFor(tid, "remaining settle script result", func(p domain.ThreadProjection) bool {
 		for _, item := range p.TurnItems {
-			if item.Type == domain.TurnItemCommandExecution && item.Command == command && item.Status == domain.TurnItemStatusCompleted {
+			if item.Type == domain.TurnItemCommandExecution && item.Command == secondCmd && item.Status == domain.TurnItemStatusCompleted {
 				return true
 			}
 		}
 		return false
 	})
-	if data, err := os.ReadFile(countFile); err != nil || string(data) != "2" {
-		t.Fatalf("settle script run count = %q, err=%v, want 2", string(data), err)
+	if data, err := os.ReadFile(countFile); err != nil || string(data) != "1" {
+		t.Fatalf("already-started settle script replayed on restart: count=%q err=%v, want 1", string(data), err)
 	}
-	for _, item := range proj.TurnItems {
-		if item.Command == command && (item.ExitCode == nil || *item.ExitCode != 0 || item.Output != "") {
-			t.Fatalf("unexpected rerun settle script result: %+v", item)
-		}
+	if data, err := os.ReadFile(secondFile); err != nil || string(data) != "done" {
+		t.Fatalf("unstarted second settle script did not run after restart: data=%q err=%v", string(data), err)
 	}
 }
 
@@ -5185,5 +5188,234 @@ func TestWorktreeContinuationSurvivesTheCallingProviderDisconnecting(t *testing.
 	starts := adapter.StartCalls()
 	if ctx.Err() == nil || len(starts) != 2 || starts[1].RuntimePolicy.Cwd != result.WorktreePath || starts[1].Message.Text != "finish in the new checkout" {
 		t.Fatalf("continuation was not delivered in the new checkout after disconnect, got %d turns", len(starts))
+	}
+}
+
+func TestPendingSettleAppliesWithAutomaticCheckpointsEnabled(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	marker := filepath.Join(h.TempDir, "settled-with-cp")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: fmt.Sprintf("printf ok > %q", marker), Settle: true}}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
+
+	thread := h.CreateThread("Pending settle with checkpoints", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	tid := thread.Thread.ID
+	if _, err := h.Engine.Threads.SetThreadPendingSettle(ctx, tid, true); err != nil {
+		t.Fatalf("SetThreadPendingSettle: %v", err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	res := h.Send(tid, "finish and settle")
+	h.WaitForRun(tid, *res.RunID)
+
+	h.WaitFor(tid, "settled after checkpoint", func(p domain.ThreadProjection) bool {
+		if p.Thread.SettledAt == nil || p.Thread.PendingSettle {
+			return false
+		}
+		for _, item := range p.TurnItems {
+			if item.Type == domain.TurnItemCommandExecution && item.Status == domain.TurnItemStatusCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "ok" {
+		t.Fatalf("settle script did not execute with checkpoints enabled: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestSettleScriptsDoNotRunAfterThreadReopened(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	marker := filepath.Join(h.TempDir, "should-not-run")
+	project := h.Project
+	project.Scripts = []domain.ProjectScript{{Name: "cleanup", Command: fmt.Sprintf("printf ran > %q", marker), Settle: true}}
+	check.NoError(t, h.Store.Projects().Upsert(ctx, project), "save project scripts")
+
+	thread := h.CreateThread("Reopened before settle script", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	tid := thread.Thread.ID
+	h.Close()
+
+	st, err := store.Open(ctx, h.DBPath)
+	check.NoError(t, err, "reopen store")
+	reg := provider.NewRegistry()
+	check.NoError(t, reg.Register(mock.New()), "register mock")
+	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{Store: st, Registry: reg, DisableCheckpoints: true})
+	check.NoError(t, err, "new engine without worker")
+	if _, err := eng.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: true}); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	if _, err := eng.Dispatch(ctx, domain.ThreadSettleSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Settled: false}); err != nil {
+		t.Fatalf("unsettle: %v", err)
+	}
+	check.NoError(t, st.Close(), "close store")
+
+	h.Restart()
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("settle script executed on reopened thread (stat err=%v)", err)
+	}
+}
+
+func TestCrashRecoveryMarksUndeliveredRuntimeResponseUnconfirmed(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	h.Mock.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "Approve?"},
+		TextDeltas: []string{"done"},
+	})
+	tid := h.CreateThread("Crash after answer commit").Thread.ID
+	res := h.Send(tid, "need approval")
+	proj := h.WaitFor(tid, "pending approval", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	reqID := proj.RuntimeRequests[0].ID
+
+	crashDB := filepath.Join(t.TempDir(), "crash.db")
+	_, err := h.Store.DB().ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(crashDB, "'", "''")))
+	check.NoError(t, err, "snapshot db before shutdown")
+
+	st, err := store.Open(ctx, crashDB)
+	check.NoError(t, err, "open crash db")
+	reg := provider.NewRegistry()
+	check.NoError(t, reg.Register(mock.New()), "register mock")
+	eng, err := orchestrator.NewEngine(orchestrator.EngineConfig{Store: st, Registry: reg, DisableCheckpoints: true})
+	check.NoError(t, err, "new engine without worker")
+	decision := domain.ApprovalAccept
+	if _, err := eng.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+		RequestID:   reqID,
+		Decision:    &decision,
+	}); err != nil {
+		t.Fatalf("respond: %v", err)
+	}
+	check.NoError(t, st.Close(), "close crash db")
+
+	recoveredStore, err := store.Open(ctx, crashDB)
+	check.NoError(t, err, "reopen crash db")
+	t.Cleanup(func() { _ = recoveredStore.Close() })
+	recoveredReg := provider.NewRegistry()
+	check.NoError(t, recoveredReg.Register(mock.New()), "register recovered mock")
+	recoveredEng, err := orchestrator.NewEngine(orchestrator.EngineConfig{Store: recoveredStore, Registry: recoveredReg, DisableCheckpoints: true})
+	check.NoError(t, err, "new recovered engine")
+	_, err = recoveredEng.Start(ctx)
+	check.NoError(t, err, "start recovered engine")
+	t.Cleanup(func() { _ = recoveredEng.Close(context.Background()) })
+
+	after, ok, err := recoveredEng.Threads.GetThreadProjection(ctx, tid)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	if after.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled {
+		t.Fatalf("undelivered runtime request status = %s, want cancelled", after.RuntimeRequests[0].Status)
+	}
+	if !strings.Contains(after.RuntimeRequests[0].Reason, "Answer delivery not confirmed") {
+		t.Fatalf("undelivered runtime request reason = %q, want delivery warning", after.RuntimeRequests[0].Reason)
+	}
+	var foundFailedItem bool
+	for _, item := range after.TurnItems {
+		if item.RequestID != nil && *item.RequestID == reqID && item.Status == domain.TurnItemStatusFailed {
+			foundFailedItem = true
+		}
+	}
+	if !foundFailedItem {
+		t.Fatalf("expected runtime request turn item to be marked failed after undelivered crash recovery (run %s)", *res.RunID)
+	}
+}
+
+func TestForceStopInterruptsSharedSessionFork(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Sessions.SupportsMultipleProviderThreadsPerSession = true
+	adapter := mock.New(mock.WithInstanceID("shared-codex"), mock.WithDriver(domain.DriverCodex), mock.WithCapabilities(caps))
+	h := NewScenarioHarness(t, WithAdapters(adapter), WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"source done"}})
+	src := h.CreateThread("Source", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection.InstanceID = adapter.InstanceID()
+	})
+	r1 := h.Send(src.Thread.ID, "first turn")
+	h.WaitForRun(src.Thread.ID, *r1.RunID)
+
+	forked, err := h.Engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.NewBaseCommand("", domain.CmdThreadFork),
+		SourceThreadID: src.Thread.ID,
+		Title:          "Fork",
+	})
+	check.NoError(t, err, "ForkThread")
+
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	forkRun := startTurn(h, forked.TargetThreadID, "stuck fork turn")
+	if _, err := h.Engine.Dispatch(ctx, domain.RunForceStopCommand{
+		BaseCommand: domain.NewBaseCommand(forked.TargetThreadID, domain.CmdRunForceStop),
+		RunID:       forkRun,
+		Reason:      "force stop fork",
+	}); err != nil {
+		t.Fatalf("RunForceStop: %v", err)
+	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
+	forkProj, found, err := h.Engine.Threads.GetThreadProjection(ctx, forked.TargetThreadID)
+	if err != nil || !found || len(forkProj.ProviderThreads) == 0 || len(forkProj.ProviderTurns) == 0 {
+		t.Fatalf("expected fork provider thread/turn, found=%v err=%v", found, err)
+	}
+	wantThread := forkProj.ProviderThreads[len(forkProj.ProviderThreads)-1].ID
+	wantTurn := forkProj.ProviderTurns[len(forkProj.ProviderTurns)-1].ID
+	var matched bool
+	for _, call := range adapter.InterruptCalls() {
+		if call.ProviderThread.ID == wantThread && call.ProviderTurnID == wantTurn {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatalf("expected force stop on shared-session fork to interrupt thread=%s turn=%s, got calls=%+v", wantThread, wantTurn, adapter.InterruptCalls())
+	}
+}
+
+func TestRejectedCommandIDPersistsAcrossRetries(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	tid := h.CreateThread("Rejected receipt").Thread.ID
+	activeRun := startTurn(h, tid, "first")
+	queued := h.Send(tid, "queued second", func(c *domain.MessageDispatchCommand) {
+		c.DispatchMode = domain.DispatchMode{Type: domain.DispatchQueueAfterActive}
+	})
+
+	cmdID := domain.NewCommandID()
+	_, err := h.Engine.Dispatch(ctx, domain.QueuedRunStartCommand{
+		BaseCommand: domain.BaseCommand{CommandID: cmdID, ThreadID: tid, Type: domain.CmdQueuedRunStart},
+		RunID:       *queued.RunID,
+	})
+	if !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("initial QueuedRunStart while active = %v, want ErrActiveRunInProgress", err)
+	}
+
+	_, err = h.Engine.Dispatch(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       activeRun,
+	})
+	check.NoError(t, err, "interrupt active")
+	h.WaitForRun(tid, activeRun)
+
+	_, retryErr := h.Engine.Dispatch(ctx, domain.QueuedRunStartCommand{
+		BaseCommand: domain.BaseCommand{CommandID: cmdID, ThreadID: tid, Type: domain.CmdQueuedRunStart},
+		RunID:       *queued.RunID,
+	})
+	if !errors.Is(retryErr, orchestrator.ErrCommandRejected) {
+		t.Fatalf("retry of rejected CommandID = %v, want persisted ErrCommandRejected", retryErr)
 	}
 }

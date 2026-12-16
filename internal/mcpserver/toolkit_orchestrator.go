@@ -780,7 +780,7 @@ func (b *toolkitBuilder) handleThreadSend(ctx context.Context, input threadSendI
 
 func sendOutcome(mode domain.DispatchModeType) string {
 	switch mode {
-	case domain.DispatchQueueAfterActive:
+	case domain.DispatchQueueAfterActive, domain.DispatchDeferStart:
 		return "queued"
 	case domain.DispatchSteerActive:
 		return "steered"

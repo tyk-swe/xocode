@@ -196,45 +196,50 @@ func (in *projectUpdateInput) UnmarshalJSON(raw []byte) error {
 }
 
 func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectUpdateInput) (domain.Project, error) {
-	p, err := b.project(ctx, input.ProjectID)
+	initial, err := b.project(ctx, input.ProjectID)
 	if err != nil {
 		return domain.Project{}, err
 	}
 	var changed []domain.ProjectScript
-	if input.Scripts != nil && !slices.Equal(*input.Scripts, p.Scripts) {
+	scriptsChanged := input.Scripts != nil && !slices.Equal(*input.Scripts, initial.Scripts)
+	if scriptsChanged {
 		changed = *input.Scripts
 	}
 	if err := b.validateProjectSettings(ctx, input.DefaultModelSelection, changed); err != nil {
 		return domain.Project{}, err
 	}
-	if input.Archived != nil && *input.Archived != (p.ArchivedAt != nil) {
-		p.ArchivedAt = nil
-		if *input.Archived {
-			p.ArchivedAt = new(time.Now().UTC())
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return domain.Project{}, fail(ErrCodeInvalidRequest, "title cannot be blank")
+	}
+	updated, err := b.backend.Engine.Projects.MutateProject(ctx, initial.ID, func(p *domain.Project) error {
+		if input.Archived != nil && *input.Archived != (p.ArchivedAt != nil) {
+			p.ArchivedAt = nil
+			if *input.Archived {
+				now := time.Now().UTC()
+				p.ArchivedAt = &now
+			}
 		}
-	}
-	if input.DefaultModelSelection != nil || input.clearModel {
-		p.DefaultModelSelection = input.DefaultModelSelection
-	}
-	if input.Title != nil {
-		p.Title = strings.TrimSpace(*input.Title)
-		if p.Title == "" {
-			return domain.Project{}, fail(ErrCodeInvalidRequest, "title cannot be blank")
+		if input.DefaultModelSelection != nil || input.clearModel {
+			p.DefaultModelSelection = input.DefaultModelSelection
 		}
-	}
-	if input.DefaultUseWorktree != nil {
-		p.DefaultUseWorktree = *input.DefaultUseWorktree
-	}
-	if input.DefaultStartFromOrigin != nil {
-		p.DefaultStartFromOrigin = input.DefaultStartFromOrigin
-	}
-	if input.Scripts != nil {
-		p.Scripts = *input.Scripts
-	}
-	if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
+		if input.Title != nil {
+			p.Title = strings.TrimSpace(*input.Title)
+		}
+		if input.DefaultUseWorktree != nil {
+			p.DefaultUseWorktree = *input.DefaultUseWorktree
+		}
+		if input.DefaultStartFromOrigin != nil {
+			p.DefaultStartFromOrigin = input.DefaultStartFromOrigin
+		}
+		if scriptsChanged {
+			p.Scripts = slices.Clone(*input.Scripts)
+		}
+		return nil
+	})
+	if err != nil {
 		return domain.Project{}, mapOrchestratorError(err)
 	}
-	return agentProject(p), nil
+	return agentProject(updated), nil
 }
 
 func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectDeleteInput) (map[string]any, error) {

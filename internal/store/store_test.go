@@ -903,3 +903,65 @@ func TestFavoriteModelsPersistAcrossReopen(t *testing.T) {
 		t.Fatalf("unstarring by another case should remove the favorite, got %+v, %v", got, err)
 	}
 }
+
+func TestProjectUpdateActiveDoesNotResurrectDeletedProject(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+
+	proj := domain.Project{
+		ID:            domain.NewProjectID(),
+		Title:         "alpha",
+		WorkspaceRoot: filepath.Join(t.TempDir(), "alpha"),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := s.Projects().Upsert(ctx, proj); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := s.Projects().SoftDelete(ctx, proj.ID, now.Add(time.Second)); err != nil {
+		t.Fatalf("SoftDelete: %v", err)
+	}
+	proj.Title = "resurrected"
+	proj.UpdatedAt = now.Add(2 * time.Second)
+	ok, err := s.Projects().UpdateActive(ctx, proj)
+	if err != nil || ok {
+		t.Fatalf("UpdateActive on deleted project = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, found, err := s.Projects().Get(ctx, proj.ID, false); err != nil || found {
+		t.Fatalf("deleted project became active again: found=%v err=%v", found, err)
+	}
+}
+
+func TestReconcileAfterProcessLossReportsRetiredRuntimeResponseRequests(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	reqID := domain.NewRuntimeRequestID()
+	decision := domain.ApprovalAccept
+
+	err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+		ID:          domain.NewEffectID(),
+		CommandID:   domain.NewCommandID(),
+		ThreadID:    tid,
+		AvailableAt: &now,
+		Request: domain.OutboxEffectRequest{
+			Type:      domain.EffectRuntimeRequestRespond,
+			RequestID: &reqID,
+			Decision:  &decision,
+		},
+	}})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	res, err := s.Outbox().ReconcileAfterProcessLoss(ctx, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ReconcileAfterProcessLoss: %v", err)
+	}
+	if !reflect.DeepEqual(res.RetiredRequests[tid], []domain.RuntimeRequestID{reqID}) {
+		t.Fatalf("RetiredRequests[%s] = %+v, want [%s]", tid, res.RetiredRequests[tid], reqID)
+	}
+}

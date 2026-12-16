@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -141,6 +142,8 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		active.Status != domain.RunStatusPreparing &&
 		active.Status != domain.RunStatusStarting &&
 		active.Status != domain.RunStatusWaiting &&
+		!interruptRequested(proj, active.ID) &&
+		!hasImplicitQueuedFromSameSender(proj, cmd) &&
 		p.HasRunningProviderTurn(proj, active) &&
 		caps.Turns.SupportsActiveSteering &&
 		!isSlashMaintenanceText(cmd.Text) {
@@ -149,6 +152,36 @@ func (p CommandPolicy) ResolveMessageDispatch(
 	}
 
 	return p.ensureQueuedMode(proj, cmd, caps)
+}
+
+func hasImplicitQueuedFromSameSender(proj *domain.ThreadProjection, cmd domain.MessageDispatchCommand) bool {
+	if proj == nil {
+		return false
+	}
+	sender := cmp.Or(cmd.CreatedBy, domain.ActorUser)
+	for _, run := range proj.Runs {
+		if !isQueued(run) || run.QueueHeld || run.ExplicitQueue || run.IsContinuation() {
+			continue
+		}
+		msg := findMessage(proj, run.UserMessageID)
+		if msg == nil {
+			continue
+		}
+		if cmp.Or(msg.CreatedBy, domain.ActorUser) != sender {
+			continue
+		}
+		if sameThreadPtr(msg.SenderThreadID, cmd.SenderThreadID) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameThreadPtr(a, b *domain.ThreadID) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func (CommandPolicy) ensureQueuedMode(

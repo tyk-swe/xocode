@@ -457,12 +457,13 @@ func (CommandPolicy) DecideThreadSettleSet(
 		}
 	}
 	wasSettled := proj.Thread.SettledAt != nil
-	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, nil, now)}
+	payload := ThreadSettledUpdatedPayload{Settled: cmd.Settled, SettledAt: optionalEventTime(cmd.Settled, proj.Thread.SettledAt, now)}
 	if err := b.emitAt("thread.settled", domain.EventThreadSettledUpdated, payload, nil, nil); err != nil {
 		return CommandDecision{}, err
 	}
 	if cmd.Settled && !wasSettled {
-		b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts})
+		settledAt := now
+		b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &settledAt})
 	}
 	return b.result(), nil
 }
