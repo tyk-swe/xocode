@@ -15,6 +15,7 @@ import (
 type InvocationScope struct {
 	scratch            *singleflight.Group
 	secrets            *secretRequests
+	outputs            *provider.ToolOutputCache
 	SessionID          domain.ProviderSessionID
 	ThreadID           domain.ThreadID
 	ProjectID          domain.ProjectID

@@ -3,9 +3,11 @@ package acp
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -134,7 +136,7 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 		DisplayName:  "My ACP",
 		Command:      os.Args[0],
 		Args:         []string{"-test.run=^TestHelperProcess$"},
-		Env:          map[string]string{"FOO": "bar"},
+		Env:          map[string]string{"FOO": "bar", "GO_WANT_ACP_HELPER": "1", "ACP_HELPER_SCENARIO": "standard"},
 		DefaultModel: "m1",
 		Models:       []string{"m1", "m2"},
 	})
@@ -144,10 +146,11 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 
 	probe := adapter.Probe(ctx)
 	if !probe.Installed || !probe.Available || probe.ExecutablePath == "" {
-		t.Fatalf("expected passive Probe available=true, got %+v", probe)
+		t.Fatalf("expected live Probe available=true, got %+v", probe)
 	}
-	if len(probe.Models) != 2 {
-		t.Fatalf("expected 2 configured models in probe, got %+v", probe.Models)
+	if !slices.ContainsFunc(probe.Models, func(m provider.ModelInfo) bool { return m.ID == "m1" }) ||
+		!slices.ContainsFunc(probe.Models, func(m provider.ModelInfo) bool { return m.ID == "m2" }) {
+		t.Fatalf("expected configured models m1 and m2 in probe, got %+v", probe.Models)
 	}
 	if probe.Capabilities.Checkpointing.ProviderCanRollbackConversation || probe.Capabilities.Threads.CanRollbackThread {
 		t.Fatalf("ACP must not claim rollback capability")
@@ -1007,12 +1010,16 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 	threadID := domain.NewThreadID()
 	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
 	sess, pt := providertest.OpenThread(t, ctx, fx, threadID, policy)
-	if err := sess.StartTurn(ctx, startInput(threadID, pt, "switch to auto")); err != nil {
+	switchIn := startInput(threadID, pt, "switch to auto")
+	switchIn.ModelSelection.Model = "acp-model-a"
+	if err := sess.StartTurn(ctx, switchIn); err != nil {
 		t.Fatal(err)
 	}
 	turnEvents(t, sess)
 	var refused *provider.AdapterError
-	if err := sess.StartTurn(ctx, startInput(threadID, pt, "which mode")); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+	checkIn := startInput(threadID, pt, "which mode")
+	checkIn.ModelSelection.Model = "acp-model-a"
+	if err := sess.StartTurn(ctx, checkIn); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
 		t.Fatalf("an fx that left the thread's mode during a session should refuse the next prompt, got %v", err)
 	}
 }
@@ -1418,5 +1425,708 @@ func TestACPForwardsHTTPServersOnlyWhenSupported(t *testing.T) {
 		if (scenario == "echo_http") != strings.Contains(got, "X-Project") || !strings.Contains(got, "mcp-bridge") {
 			t.Fatalf("%s got %s", scenario, got)
 		}
+	}
+}
+
+func makeTestWAV(pcmBytes int) []byte {
+	total := 44 + pcmBytes
+	buf := make([]byte, total)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(total-8))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 1)
+	binary.LittleEndian.PutUint32(buf[24:28], 16000)
+	binary.LittleEndian.PutUint32(buf[28:32], 32000)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(pcmBytes))
+	return buf
+}
+
+func TestACPEarlyArmedCancelPreventsPromptDispatch(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := spawnFakeACPClient(t, "standard", ClientOptions{})
+	sess := openClientSession(t, ctx, client, t.TempDir())
+
+	client.ArmPrompt(sess.SessionID)
+	cancelled, err := client.Cancel(ctx, sess.SessionID)
+	if err != nil || !cancelled {
+		t.Fatalf("expected armed Cancel to return (true, nil), got cancelled=%v err=%v", cancelled, err)
+	}
+
+	resp, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "slow_wait_cancel"}})
+	if err != nil {
+		t.Fatalf("Prompt after armed Cancel returned error: %v", err)
+	}
+	if resp == nil || resp.StopReason != StopReasonCancelled {
+		t.Fatalf("expected immediate StopReasonCancelled without dispatching prompt, got %+v", resp)
+	}
+}
+
+func TestACPCancelDuringPromptDispatchNeverOvertakesPrompt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	tr := NewTransport(inR, outW)
+	client := NewClient(tr, ClientOptions{})
+	client.Start()
+	defer func() {
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = client.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+	}()
+
+	firstWriteStarted := make(chan struct{})
+	releaseFirstWrite := make(chan struct{})
+	var methods []string
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		dec := json.NewDecoder(outR)
+		promptsSeen := 0
+		for {
+			var msg RPCMessage
+			if err := dec.Decode(&msg); err != nil {
+				return
+			}
+			methods = append(methods, msg.Method)
+			if msg.Method == MethodSessionPrompt {
+				promptsSeen++
+				if promptsSeen == 1 {
+					close(firstWriteStarted)
+					<-releaseFirstWrite
+				} else {
+					_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n"))
+					return
+				}
+			}
+			if msg.Method == MethodSessionCancel {
+				_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}` + "\n"))
+			}
+		}
+	}()
+
+	promptDone := make(chan *PromptResponse, 1)
+	go func() {
+		resp, _ := client.Prompt(ctx, "sess-1", []ContentBlock{{Type: "text", Text: "hello"}})
+		promptDone <- resp
+	}()
+
+	<-firstWriteStarted
+	close(releaseFirstWrite)
+	cancelled, err := client.Cancel(ctx, "sess-1")
+	if err != nil || !cancelled {
+		t.Fatalf("Cancel during active prompt: cancelled=%v err=%v", cancelled, err)
+	}
+	resp := <-promptDone
+	if resp == nil || resp.StopReason != StopReasonCancelled {
+		t.Fatalf("expected cancelled prompt response, got %+v", resp)
+	}
+	nextResp, err := client.Prompt(ctx, "sess-1", []ContentBlock{{Type: "text", Text: "after cancel"}})
+	if err != nil || nextResp == nil || nextResp.StopReason != StopReasonEndTurn {
+		t.Fatalf("next prompt after healthy cancel should succeed, got resp=%+v err=%v", nextResp, err)
+	}
+	<-readerDone
+	want := []string{MethodSessionPrompt, MethodSessionCancel, MethodSessionPrompt}
+	if !slices.Equal(methods, want) {
+		t.Fatalf("wire order = %v, want %v", methods, want)
+	}
+}
+
+func TestACPCancelAbortsBlockedPromptPipeWrite(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	tr := NewTransport(inR, outW)
+	client := NewClient(tr, ClientOptions{})
+	client.Start()
+	defer func() {
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = client.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+	}()
+
+	promptDone := make(chan struct {
+		resp *PromptResponse
+		err  error
+	}, 1)
+	go func() {
+		resp, err := client.Prompt(context.Background(), "sess-blocked", []ContentBlock{{Type: "text", Text: "blocked"}})
+		promptDone <- struct {
+			resp *PromptResponse
+			err  error
+		}{resp, err}
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		client.promptMu.Lock()
+		writing := client.promptWriting
+		client.promptMu.Unlock()
+		if writing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelCtx, cancelTimeout := context.WithTimeout(ctx, time.Second)
+	defer cancelTimeout()
+	cancelled, err := client.Cancel(cancelCtx, "sess-blocked")
+	if err != nil || !cancelled {
+		t.Fatalf("Cancel on blocked prompt write should abort promptly, got cancelled=%v err=%v", cancelled, err)
+	}
+	res := <-promptDone
+	if !errors.Is(res.err, provider.ErrSessionStopped) {
+		t.Fatalf("expected ErrSessionStopped after aborting blocked write, got resp=%+v err=%v", res.resp, res.err)
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected broken transport to be retired after aborting blocked write")
+	}
+	if _, nextErr := client.Prompt(ctx, "sess-blocked", []ContentBlock{{Type: "text", Text: "next"}}); !errors.Is(nextErr, provider.ErrSessionStopped) {
+		t.Fatalf("expected subsequent prompt on retired client to return ErrSessionStopped, got %v", nextErr)
+	}
+
+	inR2, inW2 := io.Pipe()
+	outR2, outW2 := io.Pipe()
+	client2 := NewClient(NewTransport(inR2, outW2), ClientOptions{})
+	client2.Start()
+	defer func() {
+		_ = inW2.Close()
+		_ = outR2.Close()
+		_ = client2.Close()
+		_ = inR2.Close()
+		_ = outW2.Close()
+	}()
+	promptDone2 := make(chan error, 1)
+	go func() {
+		_, err := client2.Prompt(context.Background(), "sess-short-cancel", []ContentBlock{{Type: "text", Text: "blocked"}})
+		promptDone2 <- err
+	}()
+	deadline2 := time.Now().Add(time.Second)
+	for time.Now().Before(deadline2) {
+		client2.promptMu.Lock()
+		writing := client2.promptWriting
+		client2.promptMu.Unlock()
+		if writing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	shortCtx, shortCancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer shortCancel()
+	if _, err := client2.Cancel(shortCtx, "sess-short-cancel"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected short-deadline Cancel on blocked write to return DeadlineExceeded, got %v", err)
+	}
+	select {
+	case err := <-promptDone2:
+		if !errors.Is(err, provider.ErrSessionStopped) {
+			t.Fatalf("expected Prompt to abort with ErrSessionStopped after short-deadline Cancel, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Prompt hung after short-deadline Cancel on blocked pipe write")
+	}
+	select {
+	case <-client2.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected broken transport to be retired after short-deadline Cancel")
+	}
+}
+
+func TestACPCancelRetiresTransportWhenCancelNotifyBlocksAfterPrompt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	tr := NewTransport(inR, outW)
+	client := NewClient(tr, ClientOptions{})
+	client.Start()
+	defer func() {
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = client.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+	}()
+
+	promptRead := make(chan struct{})
+	go func() {
+		dec := json.NewDecoder(outR)
+		var msg RPCMessage
+		if dec.Decode(&msg) == nil && msg.Method == MethodSessionPrompt {
+			close(promptRead)
+		}
+	}()
+
+	promptDone := make(chan error, 1)
+	go func() {
+		_, err := client.Prompt(context.Background(), "sess-stuck-cancel", []ContentBlock{{Type: "text", Text: "hello"}})
+		promptDone <- err
+	}()
+
+	<-promptRead
+	cancelCtx, cancelTimeout := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelTimeout()
+	cancelled, err := client.Cancel(cancelCtx, "sess-stuck-cancel")
+	if err != nil && !errors.Is(err, provider.ErrSessionStopped) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected Cancel error on blocked cancel notify: cancelled=%v err=%v", cancelled, err)
+	}
+	if err == nil && !cancelled {
+		t.Fatalf("expected Cancel to return cancelled=true or write-abort error, got cancelled=%v err=%v", cancelled, err)
+	}
+	select {
+	case promptErr := <-promptDone:
+		if !errors.Is(promptErr, provider.ErrSessionStopped) {
+			t.Fatalf("expected ErrSessionStopped after blocked cancel notify, got %v", promptErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prompt hung when cancel notify blocked after prompt dispatch")
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected broken transport to be retired after blocked cancel notify")
+	}
+}
+
+func TestACPCancelRetiresTransportWhenStdinClosesAfterPrompt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	tr := NewTransport(inR, outW)
+	client := NewClient(tr, ClientOptions{})
+	client.Start()
+	defer func() {
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = client.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+	}()
+
+	promptRead := make(chan struct{})
+	go func() {
+		dec := json.NewDecoder(outR)
+		var msg RPCMessage
+		if dec.Decode(&msg) == nil && msg.Method == MethodSessionPrompt {
+			_ = outR.Close()
+			close(promptRead)
+		}
+	}()
+
+	promptDone := make(chan error, 1)
+	go func() {
+		_, err := client.Prompt(context.Background(), "sess-closed-stdin", []ContentBlock{{Type: "text", Text: "hello"}})
+		promptDone <- err
+	}()
+
+	<-promptRead
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		client.promptMu.Lock()
+		active := client.promptActive
+		client.promptMu.Unlock()
+		if active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	_, err := client.Cancel(ctx, "sess-closed-stdin")
+	if err == nil {
+		t.Fatal("expected Cancel to return write error when stdin pipe is closed")
+	}
+	select {
+	case promptErr := <-promptDone:
+		if !errors.Is(promptErr, provider.ErrSessionStopped) {
+			t.Fatalf("expected ErrSessionStopped when cancel closes broken transport, got %v", promptErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prompt hung when cancel hit closed stdin pipe")
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected broken transport to be retired after closed-stdin cancel error")
+	}
+}
+
+func TestACPRejectsUnappliedModelSwitchAndUpdatesCapability(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	t.Run("method not found updates capability", func(t *testing.T) {
+		adapter := newTestACPAdapter(t, "model_switch_unsupported")
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+		in := startInput(threadID, pt, "hello")
+		in.ModelSelection = domain.ModelSelection{InstanceID: "acp-test", Model: "model-fast"}
+		err := sess.StartTurn(ctx, in)
+		var refused *provider.AdapterError
+		if !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+			t.Fatalf("expected RefusedBeforePrompt when ACP agent cannot switch away from model-default, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "model-default") || !strings.Contains(err.Error(), "model-fast") {
+			t.Fatalf("expected error to name active and requested models, got %v", err)
+		}
+		if sess.ProviderSession().Capabilities.Sessions.SupportsModelSwitchInSession {
+			t.Fatal("expected session SupportsModelSwitchInSession=false after switch rejection")
+		}
+		if adapter.Capabilities().Sessions.SupportsModelSwitchInSession {
+			t.Fatal("expected adapter SupportsModelSwitchInSession=false after switch rejection")
+		}
+	})
+
+	t.Run("unchanged config option response rejected", func(t *testing.T) {
+		adapter := newTestACPAdapter(t, "model_switch_noop")
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+		in := startInput(threadID, pt, "hello")
+		in.ModelSelection = domain.ModelSelection{InstanceID: "acp-test", Model: "acp-model-b"}
+		err := sess.StartTurn(ctx, in)
+		var refused *provider.AdapterError
+		if !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
+			t.Fatalf("expected RefusedBeforePrompt when config option response kept acp-model-a, got %v", err)
+		}
+	})
+
+	t.Run("generic model option cannot override explicit model selection", func(t *testing.T) {
+		adapter := newTestACPAdapter(t, "config_options")
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+		sessHandle, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+		sess := sessHandle.(*Session)
+
+		in := startInput(threadID, pt, "hello")
+		in.ModelSelection = domain.ModelSelection{
+			InstanceID: "acp-test",
+			Model:      "acp-model-a",
+			Options:    map[string]any{"model": "acp-model-b"},
+		}
+		if err := sess.StartTurn(ctx, in); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		turnEvents(t, sess)
+		if cur := sess.Client().CurrentModelID(); cur != "acp-model-a" {
+			t.Fatalf("generic option overrode explicit model: got %q, want acp-model-a", cur)
+		}
+	})
+}
+
+func TestACPInterleavedChunksPreserveEarlierText(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "interleaved_chunks")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "interleave"))
+	msgs := map[domain.MessageID]string{}
+	thoughts := map[domain.TurnItemID]string{}
+	for _, ev := range turnEvents(t, sess) {
+		if ev.Message != nil && ev.Message.Role == domain.MessageRoleAssistant {
+			msgs[ev.Message.ID] = ev.Message.Text
+		}
+		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemReasoning {
+			thoughts[ev.TurnItem.ID] = ev.TurnItem.Text
+		}
+	}
+	var msgTexts, thoughtTexts []string
+	for _, txt := range msgs {
+		msgTexts = append(msgTexts, txt)
+	}
+	for _, txt := range thoughts {
+		thoughtTexts = append(thoughtTexts, txt)
+	}
+	slices.Sort(msgTexts)
+	slices.Sort(thoughtTexts)
+	if !slices.Equal(msgTexts, []string{"firstthird", "second"}) {
+		t.Fatalf("interleaved assistant messages = %v, want [firstthird second]", msgTexts)
+	}
+	if !slices.Equal(thoughtTexts, []string{"think1think3", "think2"}) {
+		t.Fatalf("interleaved reasoning items = %v, want [think1think3 think2]", thoughtTexts)
+	}
+
+	var completedCount int
+	var got []string
+	c := provider.NewTextDeltaCoalescer(5*time.Millisecond, func(u provider.TextDeltaUpdate) {
+		if u.Completed {
+			completedCount++
+			got = append(got, u.Text)
+		}
+	})
+	defer c.Close()
+	c.Replace("turn-1", "msg-1", "text", "full text")
+	c.Complete("turn-1", "msg-1", "text", "", false)
+	c.FlushTurn("turn-1")
+	if completedCount != 1 || !slices.Equal(got, []string{"full text"}) {
+		t.Fatalf("Replace followed by Complete/FlushTurn emitted duplicate completions: count=%d texts=%v", completedCount, got)
+	}
+}
+
+func TestACPForeignSessionUpdatesFullMessageReplacementsAndLimitStopReasons(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		prompt string
+		want   StopReason
+	}{
+		{"run max_tokens", StopReasonMaxTokens},
+		{"run max_turn_requests", StopReasonMaxTurnRequests},
+	} {
+		t.Run(string(tc.want), func(t *testing.T) {
+			adapter := newTestACPAdapter(t, "full_updates_and_limits")
+			threadID := domain.NewThreadID()
+			policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+			sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+			providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, tc.prompt))
+			events := turnEvents(t, sess)
+
+			var (
+				assistantMsgs = map[domain.MessageID]string{}
+				thoughts      = map[domain.TurnItemID]string{}
+				sawForeign    bool
+				sawUserMsg    bool
+				openToolStat  domain.TurnItemStatus
+				termEv        *provider.ProviderEvent
+			)
+			for _, ev := range events {
+				if ev.Message != nil {
+					if strings.Contains(ev.Message.Text, "LEAKED") {
+						sawForeign = true
+					}
+					if ev.Message.Role == domain.MessageRoleAssistant {
+						assistantMsgs[ev.Message.ID] = ev.Message.Text
+					}
+					if ev.Message.Role == domain.MessageRoleUser && ev.Message.Text == "normalized prompt" {
+						sawUserMsg = true
+					}
+				}
+				if ev.TurnItem != nil {
+					if ev.TurnItem.Type == domain.TurnItemReasoning {
+						thoughts[ev.TurnItem.ID] = ev.TurnItem.Text
+					}
+					if ev.TurnItem.NativeItemRef != nil && ev.TurnItem.NativeItemRef.NativeID == "tc-open" {
+						openToolStat = ev.TurnItem.Status
+					}
+				}
+				if ev.Type == provider.EventTurnTerminal {
+					cp := ev
+					termEv = &cp
+				}
+			}
+
+			if sawForeign {
+				t.Fatal("foreign session update leaked into foreground turn")
+			}
+			if len(assistantMsgs) != 1 {
+				t.Fatalf("expected full-message replacement + trailing chunk to share 1 message ID, got %+v", assistantMsgs)
+			}
+			for _, txt := range assistantMsgs {
+				if txt != "final line 1\nfinal line 2 + suffix" {
+					t.Fatalf("expected replaced text plus trailing chunk, got %q", txt)
+				}
+			}
+			if len(thoughts) != 2 {
+				t.Fatalf("expected 2 distinct reasoning items for th1 and th2, got %+v", thoughts)
+			}
+			var gotTh1, gotTh2 bool
+			for _, txt := range thoughts {
+				if txt == "thought one final" {
+					gotTh1 = true
+				}
+				if txt == "thought two" {
+					gotTh2 = true
+				}
+			}
+			if !gotTh1 || !gotTh2 {
+				t.Fatalf("expected th1 updated in place and th2 preserved, got %+v", thoughts)
+			}
+			if !sawUserMsg {
+				t.Fatal("expected user_message replacement update")
+			}
+			if openToolStat != domain.TurnItemStatusFailed {
+				t.Fatalf("expected open tool settled as failed on %s, got %s", tc.want, openToolStat)
+			}
+			if termEv == nil || termEv.TerminalStatus != domain.RunStatusFailed || termEv.Failure == nil || termEv.Failure.Code != string(tc.want) {
+				t.Fatalf("expected failed terminal event with %s, got %+v", tc.want, termEv)
+			}
+		})
+	}
+}
+
+func TestACPMCPOutputBackfillMatchesExactArgsAndConsumesEntries(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "mcp_backfill")
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{Cwd: t.TempDir()}
+	outputs := provider.NewToolOutputCache()
+	outputs.Record("task_status", json.RawMessage(`{"taskId":"t1"}`), `{"status":"completed","id":"t1"}`)
+	outputs.Record("task_status", json.RawMessage(`{"taskId":"t2"}`), `{"status":"completed","id":"t2"}`)
+	outputs.Record("task_status", json.RawMessage(`{"taskId":"t3"}`), `{"status":"completed","id":"t3"}`)
+	outputs.Record("task_status", json.RawMessage(`{"id":9007199254740992}`), `{"exact":"9007199254740992"}`)
+
+	sess := providertest.OpenSession(t, ctx, adapter, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
+	pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      threadID,
+		RuntimePolicy: policy,
+		Tools:         &provider.ToolServer{Bridge: []string{"xocode", "mcp-bridge"}, Outputs: outputs},
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "run tools"))
+
+	got := map[string]string{}
+	for _, ev := range turnEvents(t, sess) {
+		if ev.TurnItem != nil && ev.TurnItem.NativeItemRef != nil {
+			got[ev.TurnItem.NativeItemRef.NativeID] = ev.TurnItem.Output
+		}
+	}
+	if got["tc-direct"] != "direct-t1-output" {
+		t.Fatalf("tc-direct output = %q, want direct-t1-output", got["tc-direct"])
+	}
+	if !strings.Contains(got["tc-backfill"], `"id":"t2"`) {
+		t.Fatalf("tc-backfill output = %q, want t2 cached output", got["tc-backfill"])
+	}
+	if got["tc-mismatch"] != "" {
+		t.Fatalf("tc-mismatch with non-matching args must not steal another call's output, got %q", got["tc-mismatch"])
+	}
+	if got["tc-bigint"] != "" {
+		t.Fatalf("adjacent large integer 9007199254740993 must not collide with 9007199254740992, got %q", got["tc-bigint"])
+	}
+	if _, stillCached := outputs.Take("task_status", map[string]any{"taskId": "t1"}); stillCached {
+		t.Fatal("ACP-supplied output should have consumed t1 from cache")
+	}
+
+	ambig := provider.NewToolOutputCache()
+	ambig.Record("task_status", json.RawMessage(`{"taskId":"dup"}`), `{"status":"running"}`)
+	ambig.Record("task_status", json.RawMessage(`{"taskId":"dup"}`), `{"status":"completed"}`)
+	if gotOut, ok := ambig.Take("task_status", map[string]any{"taskId": "dup"}); ok || gotOut != "" {
+		t.Fatalf("ambiguous duplicate args with distinct outputs must not backfill, got (%q, %v)", gotOut, ok)
+	}
+	if gotOut, ok := ambig.Take("task_status", map[string]any{"taskId": "dup"}); ok || gotOut != "" {
+		t.Fatalf("second ambiguous take must also skip, got (%q, %v)", gotOut, ok)
+	}
+	ambig.Record("task_status", json.RawMessage(`{"taskId":"dup"}`), `{"status":"fresh"}`)
+	if gotOut, ok := ambig.Take("task_status", map[string]any{"taskId": "dup"}); !ok || gotOut != `{"status":"fresh"}` {
+		t.Fatalf("subsequent unambiguous recording should succeed, got (%q, %v)", gotOut, ok)
+	}
+
+	disambig := provider.NewToolOutputCache()
+	disambig.Record("task_status", json.RawMessage(`{"taskId":"dup"}`), `{"status":"running"}`)
+	disambig.Record("task_status", json.RawMessage(`{"taskId":"dup"}`), `{"status":"completed"}`)
+	disambig.Consume("task_status", map[string]any{"taskId": "dup"}, `{"status":"running"}`)
+	if gotOut, ok := disambig.Take("task_status", map[string]any{"taskId": "dup"}); !ok || gotOut != `{"status":"completed"}` {
+		t.Fatalf("consuming observed running output should leave completed for backfill, got (%q, %v)", gotOut, ok)
+	}
+}
+
+func TestACPProbeFailsClosedOnBrokenBinaryAndAuthFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	broken := NewAdapter(Config{
+		InstanceID: "broken-acp",
+		Command:    os.Args[0],
+		Args:       []string{"-test.run=^TestHelperProcess$"},
+	})
+	if res := broken.Probe(ctx); !res.Installed || res.Available || res.Error == "" {
+		t.Fatalf("expected non-ACP binary to fail readiness probe, got %+v", res)
+	}
+
+	authNeeded := newFakeAgentAdapter("auth_required", domain.DriverACP, "", "")
+	if res := authNeeded.Probe(ctx); !res.Installed || res.Available || !strings.Contains(strings.ToLower(res.Detail), "auth") {
+		t.Fatalf("expected auth_required ACP probe to report Installed=true Available=false with auth detail, got %+v", res)
+	}
+}
+
+func TestACPSendsEligibleWAVAttachmentsAsAudioBlocks(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "echo_audio_prompt")
+	threadID := domain.NewThreadID()
+	dir := t.TempDir()
+	policy := provider.RuntimePolicy{Cwd: dir}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+	wavBytes := makeTestWAV(64)
+	wavPath := filepath.Join(dir, "clip.wav")
+	if err := os.WriteFile(wavPath, wavBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bogusWavPath := filepath.Join(dir, "not-audio.wav")
+	if err := os.WriteFile(bogusWavPath, []byte("plain text pretending to be wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	in := startInput(threadID, pt, "transcribe this")
+	in.Message.Attachments = []domain.ChatAttachment{
+		{ID: "a1", Kind: domain.AttachmentKindFile, Name: "clip.wav", Path: wavPath, MimeType: "audio/wave", Size: int64(len(wavBytes))},
+		{ID: "a2", Kind: domain.AttachmentKindFile, Name: "not-audio.wav", Path: bogusWavPath, MimeType: "text/plain", Size: 31},
+	}
+	providertest.StartTurn(t, ctx, sess, in)
+	reply := streamedReply(turnEvents(t, sess))
+
+	var sent []ContentBlock
+	if err := json.Unmarshal([]byte(reply), &sent); err != nil {
+		t.Fatalf("unmarshal echoed prompt blocks (%q): %v", reply, err)
+	}
+	var gotAudio *ContentBlock
+	for i := range sent {
+		if sent[i].Type == "audio" {
+			gotAudio = &sent[i]
+			break
+		}
+	}
+	if gotAudio == nil || gotAudio.MimeType != "audio/wav" || gotAudio.Data != base64.StdEncoding.EncodeToString(wavBytes) {
+		t.Fatalf("expected valid WAV sent as base64 audio/wav block, got %+v", sent)
+	}
+	if !strings.Contains(sent[0].Text, bogusWavPath) {
+		t.Fatalf("expected invalid WAV to remain a path note, got %q", sent[0].Text)
 	}
 }

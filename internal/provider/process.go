@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const defaultPipeDrainGrace = 250 * time.Millisecond
 
 type LineProcessConfig struct {
 	Name           string
@@ -25,6 +28,7 @@ type LineProcessConfig struct {
 	MaxLineBytes   int
 	StderrLimit    int
 	CloseGrace     time.Duration
+	DrainGrace     time.Duration
 	OnLine         func(trimmed []byte)
 	OnFinishBefore func(exitErr error)
 	OnFinishAfter  func(exitErr error)
@@ -97,6 +101,7 @@ type LineProcess struct {
 	doneCh     chan struct{}
 	exitErr    error
 	closed     atomic.Bool
+	exited     atomic.Bool
 }
 
 func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
@@ -117,28 +122,36 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s stdin pipe: %w", cfg.Name, err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("%s stdout pipe: %w", cfg.Name, err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("%s stderr pipe: %w", cfg.Name, err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	wait, err := StartTerminatedWithParent(cmd)
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 	if err != nil {
+		_ = stdin.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, binary, err)
 	}
 
 	p := &LineProcess{
 		cfg:        cfg,
 		cmd:        cmd,
-		stdout:     stdout,
-		stderr:     stderr,
+		stdout:     stdoutR,
+		stderr:     stderrR,
 		waitFn:     wait,
 		stderrTail: NewStderrRing(cfg.StderrLimit),
 		doneCh:     make(chan struct{}),
@@ -166,9 +179,25 @@ func (p *LineProcess) Start(ctx context.Context) {
 		defer wg.Done()
 		p.readLoop()
 	}()
+	readersDone := make(chan struct{})
 	go func() {
 		wg.Wait()
-		p.finish(p.waitFn())
+		close(readersDone)
+	}()
+
+	drainGrace := p.cfg.DrainGrace
+	if drainGrace <= 0 {
+		drainGrace = defaultPipeDrainGrace
+	}
+	go func() {
+		waitErr := p.waitFn()
+		if !WaitClosed(readersDone, drainGrace) {
+			p.exited.Store(true)
+		}
+		_ = p.stdout.Close()
+		_ = p.stderr.Close()
+		<-readersDone
+		p.finish(waitErr)
 	}()
 }
 
@@ -182,7 +211,7 @@ func (p *LineProcess) readLoop() {
 			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !p.closed.Load() {
+			if !errors.Is(err, io.EOF) && !p.closed.Load() && !p.exited.Load() {
 				p.readErrMu.Lock()
 				p.readErr = err
 				p.readErrMu.Unlock()

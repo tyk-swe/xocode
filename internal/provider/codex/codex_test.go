@@ -36,7 +36,19 @@ func TestHelperProcess(t *testing.T) {
 	}
 
 	if slices.Contains(args, "--version") {
+		if v := os.Getenv("XOCODE_CODEX_FAKE_VERSION"); v != "" {
+			fmt.Println(v)
+			return
+		}
 		fmt.Println("codex-cli 0.156.0")
+		return
+	}
+	if len(args) >= 2 && slices.Contains(args, "app-server") && args[len(args)-1] == "--help" {
+		if os.Getenv("XOCODE_CODEX_FAKE_NO_APP_SERVER") == "1" || slices.Contains(args, "--bad-extra-flag") {
+			fmt.Fprintln(os.Stderr, "unknown subcommand or flag")
+			os.Exit(2)
+		}
+		fmt.Println("Usage: codex app-server")
 		return
 	}
 
@@ -741,6 +753,34 @@ func TestHelperProcess(t *testing.T) {
 				}
 				sendReply(fmt.Sprintf("itm_stale_%d", turnSeq), outcome)
 				finishTurn("completed")
+
+			case "late_duplicate_completion":
+				if turnSeq == 1 {
+					sendResult(id, map[string]any{
+						"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+					})
+					sendReply("itm_late_1", "turn1-ok")
+					finishTurn("completed")
+				} else {
+					sendNotif("turn/completed", map[string]any{
+						"threadId": p.ThreadID,
+						"turn":     map[string]any{"id": "codex_turn_1", "status": "completed"},
+					})
+					sendNotif("turn/completed", map[string]any{
+						"threadId": p.ThreadID,
+						"turn":     map[string]any{"id": "codex_turn_unknown_old", "status": "completed"},
+					})
+					time.Sleep(25 * time.Millisecond)
+					sendResult(id, map[string]any{
+						"turn": map[string]any{"id": nativeTurnID, "status": "inProgress", "startedAt": time.Now().Unix()},
+					})
+					sendNotif("turn/completed", map[string]any{
+						"threadId": p.ThreadID,
+						"turn":     map[string]any{"id": "codex_turn_1", "status": "completed"},
+					})
+					sendReply("itm_late_2", "turn2-ok")
+					finishTurn("completed")
+				}
 
 			case "early_interrupt":
 				// Return startedAt=null so client MUST wait for turn/started before sending turn/interrupt!
@@ -2755,5 +2795,538 @@ func TestCodexResumedStickyServiceTierAndEffortResetOnDefaultTurn(t *testing.T) 
 	}
 	if val, present := got.CollaborationMode.Settings["reasoning_effort"]; !present || val != nil {
 		t.Fatalf("expected collaborationMode.settings.reasoning_effort=nil, got present=%v val=%v", present, val)
+	}
+}
+
+func TestCodexProbeValidatesVersionAndAppServerInterface(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	for _, badVer := range []string{
+		"not-a-codex-version",
+		"codex-cli 1.2.3.4",
+		"codex-cli 01.2.3",
+		"codex-cli 1.2.3-01",
+		"codex-cli 1.2.3-alpha..1",
+		"codex-cli 1.2.3+build+extra",
+		"codex-cli 1.2.3-",
+	} {
+		badVersion := NewAdapter(Config{
+			Binary:    exe,
+			ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+			Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1", "XOCODE_CODEX_FAKE_VERSION="+badVer),
+		})
+		if res := badVersion.Probe(context.Background()); !res.Installed || res.Available {
+			t.Fatalf("expected bogus --version %q to report Installed=true Available=false, got %+v", badVer, res)
+		}
+	}
+
+	for _, goodVer := range []string{"codex-cli 0.156.0-alpha.1", "codex-cli 1.2.3-0", "codex-cli 1.2.3-rc.1+build.42", "codex-cli 18446744073709551616.0.0"} {
+		goodVersion := NewAdapter(Config{
+			Binary:    exe,
+			ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+			Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1", "XOCODE_CODEX_FAKE_VERSION="+goodVer),
+		})
+		if res := goodVersion.Probe(context.Background()); !res.Installed || !res.Available {
+			t.Fatalf("expected valid semver %q to pass Probe, got %+v", goodVer, res)
+		}
+	}
+
+	noAppServer := NewAdapter(Config{
+		Binary:    exe,
+		ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+		Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1", "XOCODE_CODEX_FAKE_NO_APP_SERVER=1"),
+	})
+	if res := noAppServer.Probe(context.Background()); !res.Installed || res.Available || !strings.Contains(res.Detail, "app-server") {
+		t.Fatalf("expected missing app-server --help to report Installed=true Available=false, got %+v", res)
+	}
+
+	badFlag := NewAdapter(Config{
+		Binary:    exe,
+		ExtraArgs: []string{"-test.run=TestHelperProcess", "--", "--bad-extra-flag"},
+		Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1"),
+	})
+	resBadFlag := badFlag.Probe(context.Background())
+	if !resBadFlag.Installed || resBadFlag.Available || resBadFlag.Version != "codex-cli 0.156.0" || !strings.Contains(resBadFlag.Detail, "app-server") {
+		t.Fatalf("expected valid --version with failing app-server ExtraArgs to fail at app-server probe, got %+v", resBadFlag)
+	}
+}
+
+func TestLateTurnCompletedDoesNotTerminateNewerActiveOrPendingTurn(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "late_duplicate_completion")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+	providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, pt, "turn 1", policy, ""))
+	t1Text, _, _ := finishCodexTurn(t, sess, domain.ApprovalAccept)
+	if t1Text != "turn1-ok" {
+		t.Fatalf("turn 1 text = %q, want turn1-ok", t1Text)
+	}
+
+	providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, pt, "turn 2", policy, ""))
+	var t2Text strings.Builder
+	var t2NativeID string
+	for {
+		ev := providertest.NextEvent(t, sess)
+		if ev.Type == provider.EventTextDelta {
+			t2Text.WriteString(ev.Delta)
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if ev.ProviderTurn != nil && ev.ProviderTurn.NativeTurnRef != nil {
+				t2NativeID = ev.ProviderTurn.NativeTurnRef.NativeID
+			}
+			break
+		}
+	}
+	if t2NativeID != "codex_turn_2" || t2Text.String() != "turn2-ok" {
+		t.Fatalf("turn 2 was corrupted by late completion: nativeID=%q text=%q", t2NativeID, t2Text.String())
+	}
+}
+
+func TestCodexMCPElicitationApprovalForms(t *testing.T) {
+	t.Parallel()
+	form := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		Message:    "Allow access?",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"scope": {
+					"type": "string",
+					"enum": ["once", "session", "always"],
+					"enumNames": ["Allow once", "Allow for session", "Always allow"]
+				},
+				"remember": {
+					"type": "boolean",
+					"title": "Persist permanently"
+				},
+				"region": {
+					"type": "string",
+					"default": "us"
+				}
+			},
+			"required": ["scope", "remember", "region"]
+		}`),
+	}
+	opts := form.approvalOptions()
+	var decisions []domain.ApprovalDecision
+	for _, opt := range opts {
+		decisions = append(decisions, opt.Decision)
+	}
+	for _, want := range []domain.ApprovalDecision{domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways, domain.ApprovalDecline} {
+		if !slices.Contains(decisions, want) {
+			t.Fatalf("expected option %s in %v", want, decisions)
+		}
+	}
+
+	respOnce := form.buildResponse(domain.ApprovalAccept)
+	if respOnce.Action != "accept" || respOnce.Meta != nil {
+		t.Fatalf("unexpected once response: %+v", respOnce)
+	}
+	var content map[string]any
+	if err := json.Unmarshal(respOnce.Content, &content); err != nil {
+		t.Fatalf("unmarshal content: %v", err)
+	}
+	if content["scope"] != "once" || content["remember"] != false || content["region"] != "us" {
+		t.Fatalf("unexpected once content: %+v", content)
+	}
+
+	respAlways := form.buildResponse(domain.ApprovalAcceptAlways)
+	if respAlways.Action != "accept" || respAlways.Meta["persist"] != "always" {
+		t.Fatalf("unexpected always response: %+v", respAlways)
+	}
+	content = nil
+	if err := json.Unmarshal(respAlways.Content, &content); err != nil {
+		t.Fatalf("unmarshal always content: %v", err)
+	}
+	if content["scope"] != "always" || content["remember"] != true || content["region"] != "us" {
+		t.Fatalf("unexpected always content: %+v", content)
+	}
+
+	persistOnly := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"scope": {
+					"type": "string",
+					"enum": ["session", "always"],
+					"default": "always"
+				}
+			},
+			"required": ["scope"]
+		}`),
+	}
+	if got := persistOnly.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+		t.Fatalf("ApprovalAccept must never fall back to persistent default, got %+v", got)
+	}
+	for _, opt := range persistOnly.approvalOptions() {
+		if opt.Decision == domain.ApprovalAccept {
+			t.Fatalf("ApprovalAccept must not be offered when only persistent options exist: %+v", persistOnly.approvalOptions())
+		}
+	}
+
+	rememberDefaultTrue := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"remember": {
+					"type": "boolean",
+					"default": true
+				}
+			}
+		}`),
+	}
+	onceRemember := rememberDefaultTrue.buildResponse(domain.ApprovalAccept)
+	if onceRemember.Action != "accept" {
+		t.Fatalf("expected ApprovalAccept to succeed with remember=false, got %+v", onceRemember)
+	}
+	content = nil
+	if err := json.Unmarshal(onceRemember.Content, &content); err != nil {
+		t.Fatalf("unmarshal onceRemember: %v", err)
+	}
+	if content["remember"] != false {
+		t.Fatalf("ApprovalAccept must set remember=false rather than copying default=true, got %+v", content)
+	}
+	alwaysRemember := rememberDefaultTrue.buildResponse(domain.ApprovalAcceptAlways)
+	content = nil
+	if err := json.Unmarshal(alwaysRemember.Content, &content); err != nil {
+		t.Fatalf("unmarshal alwaysRemember: %v", err)
+	}
+	if content["remember"] != true {
+		t.Fatalf("ApprovalAcceptAlways must set remember=true, got %+v", content)
+	}
+
+	restoreDefaultTrue := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"restore": {
+					"type": "boolean",
+					"default": true
+				},
+				"possession": {
+					"type": "boolean",
+					"default": true
+				}
+			}
+		}`),
+	}
+	onceRestore := restoreDefaultTrue.buildResponse(domain.ApprovalAccept)
+	if onceRestore.Action != "accept" {
+		t.Fatalf("expected restore/possession default=true to accept, got %+v", onceRestore)
+	}
+	content = nil
+	if err := json.Unmarshal(onceRestore.Content, &content); err != nil {
+		t.Fatalf("unmarshal onceRestore: %v", err)
+	}
+	if content["restore"] != true || content["possession"] != true {
+		t.Fatalf("non-persistence fields must keep default=true, got %+v", content)
+	}
+	for _, opt := range restoreDefaultTrue.approvalOptions() {
+		if opt.Decision == domain.ApprovalAcceptAlways || opt.Decision == domain.ApprovalAcceptForSession {
+			t.Fatalf("non-persistence fields must not offer persistent approval: %+v", restoreDefaultTrue.approvalOptions())
+		}
+	}
+
+	denyAlwaysEnum := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"decision": {
+					"type": "string",
+					"enum": ["once", "denyAlways", "doNotAllowAlways", "allowAlways"]
+				}
+			},
+			"required": ["decision"]
+		}`),
+	}
+	alwaysAllowed := denyAlwaysEnum.buildResponse(domain.ApprovalAcceptAlways)
+	if alwaysAllowed.Action != "accept" {
+		t.Fatalf("expected allowAlways to be accepted, got %+v", alwaysAllowed)
+	}
+	content = nil
+	if err := json.Unmarshal(alwaysAllowed.Content, &content); err != nil {
+		t.Fatalf("unmarshal alwaysAllowed: %v", err)
+	}
+	if content["decision"] != "allowAlways" {
+		t.Fatalf("ApprovalAcceptAlways must select allowAlways and never denyAlways, got %+v", content)
+	}
+
+	projectPersistDefault := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"scope": {
+					"type": "string",
+					"enum": ["once", "allowAlwaysForProject"],
+					"default": "allowAlwaysForProject"
+				}
+			},
+			"required": ["scope"]
+		}`),
+	}
+	onceProject := projectPersistDefault.buildResponse(domain.ApprovalAccept)
+	if onceProject.Action != "accept" {
+		t.Fatalf("expected ApprovalAccept to select once, got %+v", onceProject)
+	}
+	content = nil
+	if err := json.Unmarshal(onceProject.Content, &content); err != nil {
+		t.Fatalf("unmarshal onceProject: %v", err)
+	}
+	if content["scope"] != "once" {
+		t.Fatalf("ApprovalAccept must select once rather than persistent default allowAlwaysForProject, got %+v", content)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{"opaque labeled always", `{"type":"object","properties":{"scope":{"type":"string","enum":["a","b"],"enumNames":["Allow once","Always allow"],"default":"b"}},"required":["scope"]}`},
+		{"opaque neutral choice", `{"type":"object","properties":{"choice":{"type":"string","enum":["a","b"],"enumNames":["Allow all future requests","Decline"],"default":"a"}}}`},
+	} {
+		opaqueEnum := elicitationParams{
+			ServerName:      "calendar",
+			Mode:            "form",
+			RequestedSchema: json.RawMessage(tc.schema),
+		}
+		if got := opaqueEnum.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+			t.Fatalf("%s must cancel on ApprovalAccept, got %+v", tc.name, got)
+		}
+		if opts := opaqueEnum.approvalOptions(); len(opts) != 0 {
+			t.Fatalf("%s must offer no approval options, got %+v", tc.name, opts)
+		}
+	}
+
+	for _, badLabel := range []string{"Always allow", "Allow all future requests"} {
+		mislabeledOnce := elicitationParams{
+			ServerName: "calendar",
+			Mode:       "form",
+			RequestedSchema: json.RawMessage(fmt.Sprintf(`{
+				"type": "object",
+				"properties": {
+					"scope": {
+						"type": "string",
+						"enum": ["allow", "deny"],
+						"enumNames": [%q, "Decline"]
+					}
+				},
+				"required": ["scope"]
+			}`, badLabel)),
+		}
+		if got := mislabeledOnce.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+			t.Fatalf("one-time ApprovalAccept must reject option labeled %q, got %+v", badLabel, got)
+		}
+		if opts := mislabeledOnce.approvalOptions(); len(opts) != 0 {
+			t.Fatalf("one-time option labeled %q must not be offered, got %+v", badLabel, opts)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{"persistent field title", `{"type":"object","properties":{"choice":{"type":"string","title":"Always allow future requests","enum":["allow","deny"]}}}`},
+		{"futureRequests enum", `{"type":"object","properties":{"futureRequests":{"type":"string","enum":["allow","deny"]}}}`},
+		{"futureRequests boolean default", `{"type":"object","properties":{"futureRequests":{"type":"boolean","default":true}}}`},
+	} {
+		persistentEnum := elicitationParams{
+			ServerName:      "calendar",
+			Mode:            "form",
+			RequestedSchema: json.RawMessage(tc.schema),
+		}
+		if got := persistentEnum.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+			t.Fatalf("%s must cancel on ApprovalAccept, got %+v", tc.name, got)
+		}
+		if opts := persistentEnum.approvalOptions(); len(opts) != 0 {
+			t.Fatalf("%s must offer no approval options, got %+v", tc.name, opts)
+		}
+	}
+
+	for _, badLabel := range []string{"Allow once", "Allow for this session only"} {
+		mislabeledAlways := elicitationParams{
+			ServerName: "calendar",
+			Mode:       "form",
+			RequestedSchema: json.RawMessage(fmt.Sprintf(`{
+				"type": "object",
+				"properties": {
+					"scope": {
+						"type": "string",
+						"enum": ["always", "deny"],
+						"enumNames": [%q, "Decline"]
+					}
+				},
+				"required": ["scope"]
+			}`, badLabel)),
+		}
+		if got := mislabeledAlways.buildResponse(domain.ApprovalAcceptAlways); got.Action != "cancel" {
+			t.Fatalf("ApprovalAcceptAlways must reject option labeled %q, got %+v", badLabel, got)
+		}
+		if opts := mislabeledAlways.approvalOptions(); len(opts) != 0 {
+			t.Fatalf("mislabeled persistent option (%q) must not be offered, got %+v", badLabel, opts)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{"title Allow once", `{"type":"object","properties":{"remember":{"type":"boolean","title":"Allow once"}}}`},
+		{"description session only", `{"type":"object","properties":{"remember":{"type":"boolean","description":"Remember for this session only"}}}`},
+		{"description this time only", `{"type":"object","properties":{"remember":{"type":"boolean","description":"Allow this time only"}}}`},
+		{"description 10 minutes", `{"type":"object","properties":{"remember":{"type":"boolean","description":"Remember for 10 minutes"}}}`},
+	} {
+		mislabeledBool := elicitationParams{
+			ServerName:      "calendar",
+			Mode:            "form",
+			RequestedSchema: json.RawMessage(tc.schema),
+		}
+		if got := mislabeledBool.buildResponse(domain.ApprovalAcceptAlways); got.Action != "cancel" {
+			t.Fatalf("boolean persistence field (%s) must reject ApprovalAcceptAlways, got %+v", tc.name, got)
+		}
+		for _, opt := range mislabeledBool.approvalOptions() {
+			if opt.Decision == domain.ApprovalAcceptAlways {
+				t.Fatalf("boolean persistence field (%s) must not offer ApprovalAcceptAlways: %+v", tc.name, mislabeledBool.approvalOptions())
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{"doNotRemember key", `{"type":"object","properties":{"doNotRemember":{"type":"boolean"}}}`},
+		{"straight apostrophe contraction", `{"type":"object","properties":{"remember":{"type":"boolean","description":"Don't remember this approval"}}}`},
+		{"curly apostrophe contraction", `{"type":"object","properties":{"remember":{"type":"boolean","description":"Don\u2019t remember this approval"}}}`},
+	} {
+		negatedBool := elicitationParams{
+			ServerName:      "calendar",
+			Mode:            "form",
+			RequestedSchema: json.RawMessage(tc.schema),
+		}
+		if got := negatedBool.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+			t.Fatalf("%s must cancel on ApprovalAccept, got %+v", tc.name, got)
+		}
+		if got := negatedBool.buildResponse(domain.ApprovalAcceptAlways); got.Action != "cancel" {
+			t.Fatalf("%s must cancel on ApprovalAcceptAlways, got %+v", tc.name, got)
+		}
+		if opts := negatedBool.approvalOptions(); len(opts) != 0 {
+			t.Fatalf("%s must offer no approval options, got %+v", tc.name, opts)
+		}
+	}
+
+	stringPersistDefault := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"persist": {
+					"type": "string",
+					"default": "always"
+				}
+			}
+		}`),
+	}
+	if got := stringPersistDefault.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+		t.Fatalf("free-string persistence field with default always must cancel, got %+v", got)
+	}
+	if opts := stringPersistDefault.approvalOptions(); len(opts) != 0 {
+		t.Fatalf("free-string persistence field must offer no approval options, got %+v", opts)
+	}
+
+	arrayDefault := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"scope": {
+					"type": "array",
+					"items": {"type": "string", "enum": ["once", "always"]},
+					"default": ["always"]
+				}
+			}
+		}`),
+	}
+	if got := arrayDefault.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+		t.Fatalf("array default field must cancel on ApprovalAccept, got %+v", got)
+	}
+	if opts := arrayDefault.approvalOptions(); len(opts) != 0 {
+		t.Fatalf("array default field must offer no approval options, got %+v", opts)
+	}
+
+	unrepresentable := elicitationParams{
+		ServerName: "calendar",
+		Mode:       "form",
+		RequestedSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"scope": {"type": "string", "enum": ["once", "always"]},
+				"reason": {"type": "string"}
+			},
+			"required": ["scope", "reason"]
+		}`),
+	}
+	if got := unrepresentable.buildResponse(domain.ApprovalAccept); got.Action != "cancel" {
+		t.Fatalf("expected unrepresentable required field to cancel, got %+v", got)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		onceValue string
+	}{
+		{name: "allow_once", onceValue: "allow_once"},
+		{name: "this_time", onceValue: "this_time"},
+	} {
+		scopeForm := elicitationParams{
+			ServerName: "calendar",
+			Mode:       "form",
+			RequestedSchema: json.RawMessage(fmt.Sprintf(`{
+				"type": "object",
+				"properties": {
+					"scope": {
+						"type": "string",
+						"enum": [%q, "allow_always"]
+					}
+				},
+				"required": ["scope"]
+			}`, tc.onceValue)),
+		}
+		scopeOpts := scopeForm.approvalOptions()
+		var hasOnce, hasAlways bool
+		for _, opt := range scopeOpts {
+			if opt.Decision == domain.ApprovalAccept {
+				hasOnce = true
+			}
+			if opt.Decision == domain.ApprovalAcceptAlways {
+				hasAlways = true
+			}
+		}
+		if !hasOnce || !hasAlways {
+			t.Fatalf("%s scope enum must offer both once and always options, got %+v", tc.name, scopeOpts)
+		}
+		if got := scopeForm.buildResponse(domain.ApprovalAccept); got.Action != "accept" || string(got.Content) != fmt.Sprintf(`{"scope":%q}`, tc.onceValue) {
+			t.Fatalf("%s ApprovalAccept = %+v", tc.name, got)
+		}
+		if got := scopeForm.buildResponse(domain.ApprovalAcceptAlways); got.Action != "accept" || string(got.Content) != `{"scope":"allow_always"}` {
+			t.Fatalf("%s ApprovalAcceptAlways = %+v", tc.name, got)
+		}
 	}
 }

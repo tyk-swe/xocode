@@ -240,10 +240,11 @@ const (
 )
 
 type ContextHandoffHistory struct {
-	Messages       []HistoricalMessage `json:"messages"`
-	Coverage       string              `json:"coverage"`
-	OmittedItems   int                 `json:"omittedItems"`
-	OmittedItemIDs []TurnItemID        `json:"omittedItemIds,omitempty"`
+	Messages        []HistoricalMessage `json:"messages"`
+	Coverage        string              `json:"coverage"`
+	OmittedItems    int                 `json:"omittedItems"`
+	OmittedItemIDs  []TurnItemID        `json:"omittedItemIds,omitempty"`
+	OmittedItemRefs []string            `json:"omittedItemRefs,omitempty"`
 }
 
 type ContextHandoffDelivery struct {

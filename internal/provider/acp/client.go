@@ -9,9 +9,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-const DefaultModelSentinel = "Default"
+const (
+	DefaultModelSentinel = "Default"
+	cancelWriteGrace     = 100 * time.Millisecond
+	cancelNotifyTimeout  = 500 * time.Millisecond
+)
 
 type PermissionHandler func(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError)
 type SessionUpdateHandler func(notif SessionNotification, update *SessionUpdateEnvelope)
@@ -29,18 +36,23 @@ type Client struct {
 	transport *Transport
 	opts      ClientOptions
 
-	mu                sync.RWMutex
-	initResp          *InitializeResponse
-	sessionID         string
-	modes             *SessionModeState
-	models            *SessionModelState
-	configOptions     []SessionConfigOption
-	availableCommands []AvailableCommand
+	mu                  sync.RWMutex
+	initResp            *InitializeResponse
+	sessionID           string
+	modes               *SessionModeState
+	models              *SessionModelState
+	configOptions       []SessionConfigOption
+	availableCommands   []AvailableCommand
+	modelSwitchRejected bool
 
 	promptMu          sync.Mutex
+	promptArmed       bool
+	promptWriting     bool
 	promptActive      bool
 	promptSessionID   string
 	cancelRequested   bool
+	writeCancel       context.CancelFunc
+	writeDone         chan struct{}
 	pendingPermCancel map[string]func()
 }
 
@@ -57,8 +69,9 @@ func NewClient(transport *Transport, opts ClientOptions) *Client {
 	return c
 }
 
-func (c *Client) Start()                { c.transport.Start() }
-func (c *Client) Done() <-chan struct{} { return c.transport.Done() }
+func (c *Client) Start()                  { c.transport.Start() }
+func (c *Client) Done() <-chan struct{}   { return c.transport.Done() }
+func (c *Client) TerminationError() error { return c.transport.TerminationError() }
 
 func (c *Client) Close() error {
 	c.cancelAllPendingPermissions()
@@ -143,6 +156,9 @@ func (c *Client) CanForkSession() bool {
 
 func (c *Client) recordSessionState(sessionID string, modes *SessionModeState, models *SessionModelState, opts []SessionConfigOption, overwrite bool) {
 	c.mu.Lock()
+	if sessionID != "" && sessionID != c.sessionID {
+		c.modelSwitchRejected = false
+	}
 	c.sessionID = sessionID
 	if overwrite || modes != nil {
 		c.modes = modes
@@ -222,13 +238,16 @@ func (c *Client) trySetCategoryConfigOption(ctx context.Context, sessionID strin
 	if opt == nil {
 		return false, false, nil
 	}
-	if !optionOffersValue(*opt, value) {
-		return true, false, nil
-	}
 	if opt.CurrentStringValue() == value {
 		return true, true, nil
 	}
+	if !optionOffersValue(*opt, value) {
+		return true, false, nil
+	}
 	if err := c.SetConfigOption(ctx, sessionID, opt.EffectiveID(), value); err != nil {
+		if isMethodNotFound(err) {
+			return true, false, nil
+		}
 		return true, false, err
 	}
 	return true, true, nil
@@ -282,18 +301,26 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) (bool,
 	c.mu.RUnlock()
 
 	if handled, applied, err := c.trySetCategoryConfigOption(ctx, sessionID, configOpt, modelID); handled {
+		if !applied && err == nil && configOpt != nil && optionOffersValue(*configOpt, modelID) {
+			c.mu.Lock()
+			c.modelSwitchRejected = true
+			c.mu.Unlock()
+		}
 		return applied, err
+	}
+	if models != nil && strings.EqualFold(strings.TrimSpace(models.CurrentModelID), modelID) {
+		return true, nil
 	}
 	if models == nil || !slices.ContainsFunc(models.AvailableModels, func(m ModelInfo) bool { return m.ModelID == modelID }) {
 		return false, nil
-	}
-	if models.CurrentModelID == modelID {
-		return true, nil
 	}
 
 	var resp SetSessionModelResponse
 	if err := c.transport.Call(ctx, MethodSessionSetModel, SetSessionModelRequest{SessionID: sessionID, ModelID: modelID}, &resp); err != nil {
 		if isMethodNotFound(err) {
+			c.mu.Lock()
+			c.modelSwitchRejected = true
+			c.mu.Unlock()
 			return false, nil
 		}
 		return false, fmt.Errorf("acp session/set_model: %w", err)
@@ -414,33 +441,96 @@ func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, o
 	return true, nil
 }
 
+func (c *Client) ArmPrompt(sessionID string) {
+	c.promptMu.Lock()
+	c.promptArmed = true
+	c.promptSessionID = sessionID
+	c.cancelRequested = false
+	c.promptMu.Unlock()
+}
+
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentBlock) (*PromptResponse, error) {
 	c.promptMu.Lock()
-	if c.promptActive {
+	if c.promptActive || c.promptWriting {
 		c.promptMu.Unlock()
 		return nil, errors.New("acp prompt already active on this session")
 	}
+	shouldCancelImmediately := c.cancelRequested
+	c.promptArmed = false
+	c.cancelRequested = false
+	if shouldCancelImmediately {
+		c.promptSessionID = ""
+		cancels := c.detachPendingPermissionsLocked()
+		c.promptMu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		return &PromptResponse{StopReason: StopReasonCancelled}, nil
+	}
+	writeCtx, writeCancel := context.WithCancel(ctx)
+	writeDone := make(chan struct{})
+	c.promptWriting = true
+	c.promptSessionID = sessionID
+	c.writeCancel = writeCancel
+	c.writeDone = writeDone
+	c.promptMu.Unlock()
+
+	call, err := c.transport.StartCall(writeCtx, MethodSessionPrompt, PromptRequest{SessionID: sessionID, Prompt: blocks})
+
+	c.promptMu.Lock()
+	writeCancel()
+	c.promptWriting = false
+	c.writeCancel = nil
+	c.writeDone = nil
+	cancelDuringWrite := c.cancelRequested
+	c.cancelRequested = false
+	if err != nil {
+		c.promptSessionID = ""
+		cancels := c.detachPendingPermissionsLocked()
+		c.promptMu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		if cancelDuringWrite {
+			_ = c.transport.Close()
+			close(writeDone)
+			return nil, provider.ErrSessionStopped
+		}
+		close(writeDone)
+		return nil, err
+	}
 	c.promptActive = true
 	c.promptSessionID = sessionID
-	shouldCancelImmediately := c.cancelRequested
-	c.cancelRequested = false
 	c.promptMu.Unlock()
 
 	defer func() {
 		c.promptMu.Lock()
 		c.promptActive = false
+		c.promptArmed = false
 		c.promptSessionID = ""
 		c.cancelRequested = false
+		cancels := c.detachPendingPermissionsLocked()
 		c.promptMu.Unlock()
-		c.cancelAllPendingPermissions()
+		for _, fn := range cancels {
+			fn()
+		}
 	}()
 
-	if shouldCancelImmediately {
-		return &PromptResponse{StopReason: StopReasonCancelled}, nil
+	if cancelDuringWrite {
+		c.cancelAllPendingPermissions()
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, cancelNotifyTimeout)
+		notifyErr := c.transport.Notify(notifyCtx, MethodSessionCancel, CancelNotification{SessionID: sessionID})
+		notifyCancel()
+		if notifyErr != nil {
+			_ = c.transport.Close()
+			close(writeDone)
+			return nil, provider.ErrSessionStopped
+		}
 	}
+	close(writeDone)
 
 	var resp PromptResponse
-	if err := c.transport.Call(ctx, MethodSessionPrompt, PromptRequest{SessionID: sessionID, Prompt: blocks}, &resp); err != nil {
+	if err := call.Wait(ctx, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -448,20 +538,103 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 
 func (c *Client) Cancel(ctx context.Context, sessionID string) (bool, error) {
 	c.promptMu.Lock()
-	active, activeSess := c.promptActive, c.promptSessionID
-	c.promptMu.Unlock()
+	if c.promptWriting {
+		c.cancelRequested = true
+		wc, wd := c.writeCancel, c.writeDone
+		cancels := c.detachPendingPermissionsLocked()
+		c.promptMu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		timer := time.NewTimer(cancelWriteGrace)
+		select {
+		case <-wd:
+			timer.Stop()
+			return true, nil
+		case <-ctx.Done():
+			timer.Stop()
+			if wc != nil {
+				wc()
+			}
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+		if wc != nil {
+			wc()
+		}
+		select {
+		case <-wd:
+			return true, nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	active, armed, activeSess := c.promptActive, c.promptArmed, c.promptSessionID
+	if !active && armed {
+		c.cancelRequested = true
+		cancels := c.detachPendingPermissionsLocked()
+		c.promptMu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		return true, nil
+	}
 	if !active {
+		c.promptMu.Unlock()
 		return false, nil
 	}
-	if sessionID == "" {
-		sessionID = activeSess
+	targetSess := cmp.Or(sessionID, activeSess)
+	cancels := c.detachPendingPermissionsLocked()
+	c.promptMu.Unlock()
+	for _, fn := range cancels {
+		fn()
 	}
-
-	c.cancelAllPendingPermissions()
-	if err := c.transport.Notify(ctx, MethodSessionCancel, CancelNotification{SessionID: sessionID}); err != nil {
+	notifyCtx, notifyCancel := context.WithTimeout(ctx, cancelNotifyTimeout)
+	err := c.transport.Notify(notifyCtx, MethodSessionCancel, CancelNotification{SessionID: targetSess})
+	notifyCancel()
+	if err != nil {
+		_ = c.transport.Close()
 		return false, fmt.Errorf("acp session/cancel: %w", err)
 	}
 	return true, nil
+}
+
+func (c *Client) ModelConfigOptionID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if opt := c.findConfigOptionByCategoryLocked("model"); opt != nil {
+		return strings.TrimSpace(opt.EffectiveID())
+	}
+	return ""
+}
+
+func (c *Client) CurrentModelID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if opt := c.findConfigOptionByCategoryLocked("model"); opt != nil {
+		if v := strings.TrimSpace(opt.CurrentStringValue()); v != "" {
+			return v
+		}
+	}
+	if c.models != nil {
+		return strings.TrimSpace(c.models.CurrentModelID)
+	}
+	return ""
+}
+
+func (c *Client) SupportsModelSwitching() (known bool, supported bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.modelSwitchRejected {
+		return true, false
+	}
+	if opt := c.findConfigOptionByCategoryLocked("model"); opt != nil {
+		return true, opt.Type == "select" && len(opt.SelectChoices()) > 1
+	}
+	if c.models != nil {
+		return true, len(c.models.AvailableModels) > 1
+	}
+	return false, false
 }
 
 func (c *Client) CurrentModes() *SessionModeState {
@@ -528,27 +701,34 @@ func (c *Client) handleIncomingNotification(method string, params json.RawMessag
 		return
 	}
 
-	switch update.SessionUpdate {
-	case "current_mode_update":
-		if modeID := strings.TrimSpace(update.CurrentModeID); modeID != "" {
-			c.mu.Lock()
-			if c.modes != nil {
-				cp := *c.modes
-				cp.CurrentModeID = modeID
-				c.modes = &cp
-			} else {
-				c.modes = &SessionModeState{CurrentModeID: modeID}
+	c.mu.RLock()
+	activeSessID := c.sessionID
+	c.mu.RUnlock()
+	foreignSession := notif.SessionID != "" && activeSessID != "" && notif.SessionID != activeSessID
+
+	if !foreignSession {
+		switch update.SessionUpdate {
+		case "current_mode_update":
+			if modeID := strings.TrimSpace(update.CurrentModeID); modeID != "" {
+				c.mu.Lock()
+				if c.modes != nil {
+					cp := *c.modes
+					cp.CurrentModeID = modeID
+					c.modes = &cp
+				} else {
+					c.modes = &SessionModeState{CurrentModeID: modeID}
+				}
+				c.mu.Unlock()
 			}
+		case "config_option_update":
+			c.mu.Lock()
+			c.configOptions = update.ConfigOptions
+			c.mu.Unlock()
+		case "available_commands_update":
+			c.mu.Lock()
+			c.availableCommands = update.AvailableCommands
 			c.mu.Unlock()
 		}
-	case "config_option_update":
-		c.mu.Lock()
-		c.configOptions = update.ConfigOptions
-		c.mu.Unlock()
-	case "available_commands_update":
-		c.mu.Lock()
-		c.availableCommands = update.AvailableCommands
-		c.mu.Unlock()
 	}
 
 	if c.opts.OnSessionUpdate != nil {
@@ -617,13 +797,21 @@ func (c *Client) handleTermination(err error) {
 	}
 }
 
-func (c *Client) cancelAllPendingPermissions() {
-	c.promptMu.Lock()
+func (c *Client) detachPendingPermissionsLocked() []func() {
+	if len(c.pendingPermCancel) == 0 {
+		return nil
+	}
 	cancels := make([]func(), 0, len(c.pendingPermCancel))
 	for k, fn := range c.pendingPermCancel {
 		cancels = append(cancels, fn)
 		delete(c.pendingPermCancel, k)
 	}
+	return cancels
+}
+
+func (c *Client) cancelAllPendingPermissions() {
+	c.promptMu.Lock()
+	cancels := c.detachPendingPermissionsLocked()
 	c.promptMu.Unlock()
 	for _, fn := range cancels {
 		fn()

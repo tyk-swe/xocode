@@ -348,9 +348,11 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		granted[i] = server.Name
 	}
 	token := rand.Text()
+	outputs := provider.NewToolOutputCache()
 	scope := InvocationScope{
 		scratch:            &s.scratch,
 		secrets:            &secretRequests{requests: make(map[string]*secretRequest)},
+		outputs:            outputs,
 		SessionID:          req.SessionID,
 		GrantedServers:     granted,
 		ThreadID:           req.ThreadID,
@@ -377,6 +379,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		ForgeAvailable:     forgeAvailable,
 		IsSubagent:         req.IsSubagent,
 		CustomInstructions: customInstructions,
+		Outputs:            outputs,
 	}, true
 }
 

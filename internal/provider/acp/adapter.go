@@ -46,6 +46,8 @@ type Adapter struct {
 	discoveredDefault string
 	hasDiscovered     bool
 	discoveredCaps    *AgentCapabilities
+	modelSwitchKnown  bool
+	canSwitchModels   bool
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -82,11 +84,12 @@ func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayN
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
 	caps := a.discoveredCaps
+	known, canSwitch := a.modelSwitchKnown, a.canSwitchModels
 	a.catalogMu.RUnlock()
 	if caps != nil {
-		return buildCapabilities(*caps, a.profile())
+		return buildCapabilities(*caps, a.profile(), known, canSwitch)
 	}
-	return buildCapabilities(AgentCapabilities{}, a.profile())
+	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch)
 }
 
 func (a *Adapter) profile() profile {
@@ -100,14 +103,22 @@ func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
 	a.catalogMu.Unlock()
 }
 
-func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCapabilities {
+func (a *Adapter) cacheModelSwitchSupport(known, supported bool) {
+	a.catalogMu.Lock()
+	a.modelSwitchKnown = true
+	a.canSwitchModels = known && supported
+	a.catalogMu.Unlock()
+}
+
+func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels bool) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
 	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
+	supportsModelSwitch := !modelSwitchKnown || canSwitchModels
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
-			SupportsModelSwitchInSession:        true,
+			SupportsModelSwitchInSession:        supportsModelSwitch,
 			SupportsProviderSwitchingViaHandoff: true,
 		},
 		Threads: domain.ThreadCapabilities{
@@ -172,6 +183,21 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile) domain.ProviderCa
 	}
 }
 
+func isACPAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeAuthRequired {
+		return true
+	}
+	if errors.Is(err, provider.ErrRequiresSignIn) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "authenticat") || strings.Contains(lower, "sign in") || strings.Contains(lower, "login") || strings.Contains(lower, "credentials")
+}
+
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	res := ProbeBinary(ctx, a.cfg.Command)
 	models, defModel := a.cachedModelsAndDefault()
@@ -180,7 +206,7 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 		Driver:         a.cfg.Driver,
 		DisplayName:    a.cfg.DisplayName,
 		Installed:      res.Available,
-		Available:      res.Available,
+		Available:      false,
 		ExecutablePath: res.ResolvedPath,
 		DefaultModel:   defModel,
 		Models:         models,
@@ -188,6 +214,29 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	}
 	if !res.Available {
 		out.Error = res.Reason
+		return out
+	}
+
+	probeCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
+	outcome, err := a.runLiveSessionProbe(probeCtx)
+	if outcome.initResp != nil && outcome.initResp.AgentInfo != nil {
+		out.Version = strings.TrimSpace(outcome.initResp.AgentInfo.Version)
+	}
+	out.Models, out.DefaultModel = a.cachedModelsAndDefault()
+	out.Capabilities = a.Capabilities()
+	if err != nil {
+		out.Error = err.Error()
+		if isACPAuthError(err) {
+			out.Detail = "ACP agent requires authentication"
+		} else {
+			out.Detail = "ACP agent failed readiness probe"
+		}
+		return out
+	}
+	out.Available = true
+	if out.Version != "" {
+		out.Detail = fmt.Sprintf("strict ACP stdio agent %s ready", out.Version)
 	} else {
 		out.Detail = "strict ACP stdio agent ready"
 	}
@@ -255,7 +304,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	agentCaps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(agentCaps)
-	negotiatedCaps := buildCapabilities(agentCaps, a.profile())
+	negotiatedCaps := buildCapabilities(agentCaps, a.profile(), false, false)
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -338,7 +387,12 @@ type turnState struct {
 	assistantMsgID       *domain.MessageID
 	assistantNativeMsgID string
 	msgOrdinals          map[domain.MessageID]int
+	msgByNativeID        map[string]domain.MessageID
+	userMsgByNativeID    map[string]domain.MessageID
 	reasoningItemID      *domain.TurnItemID
+	reasoningNativeID    string
+	reasoningByNativeID  map[string]domain.TurnItemID
+	reasoningOrdinals    map[domain.TurnItemID]int
 	reasoningOrdinal     int
 	planID               *domain.PlanID
 	planItemID           *domain.TurnItemID
@@ -348,9 +402,10 @@ type turnState struct {
 }
 
 type trackedTool struct {
-	itemID  domain.TurnItemID
-	ordinal int
-	state   *ToolCallState
+	itemID        domain.TurnItemID
+	ordinal       int
+	state         *ToolCallState
+	cacheConsumed bool
 }
 
 type pendingPermission struct {
@@ -409,7 +464,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.rememberTools(tools)
 	s.syncDiscoveredCatalog()
-	_ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
+	_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 	return s.newProviderThread(input.ThreadID, resp.SessionID, nil), nil
 }
 
@@ -453,7 +508,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 
 	if input.ModelSelection != nil {
-		_ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
+		_, _ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
 	}
 
 	pt := input.ProviderThread
@@ -502,7 +557,8 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	if err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection); err != nil {
+	resolvedModel, err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection)
+	if err != nil {
 		return &provider.AdapterError{
 			Driver:              s.driver,
 			Class:               domain.FailureClassProviderError,
@@ -527,13 +583,17 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	now := time.Now().UTC()
 	turnID := domain.NewProviderTurnID()
 	ts := &turnState{
-		scope:        provider.NewTurnScope(s.driver, input, turnID, now),
-		model:        input.ModelSelection.Model,
-		cancelFunc:   turnCancel,
-		settleDone:   make(chan struct{}),
-		msgOrdinals:  make(map[domain.MessageID]int),
-		tools:        make(map[string]*trackedTool),
-		openRequests: make(map[domain.RuntimeRequestID]openRequestRecord),
+		scope:               provider.NewTurnScope(s.driver, input, turnID, now),
+		model:               resolvedModel,
+		cancelFunc:          turnCancel,
+		settleDone:          make(chan struct{}),
+		msgOrdinals:         make(map[domain.MessageID]int),
+		msgByNativeID:       make(map[string]domain.MessageID),
+		userMsgByNativeID:   make(map[string]domain.MessageID),
+		reasoningByNativeID: make(map[string]domain.TurnItemID),
+		reasoningOrdinals:   make(map[domain.TurnItemID]int),
+		tools:               make(map[string]*trackedTool),
+		openRequests:        make(map[domain.RuntimeRequestID]openRequestRecord),
 	}
 
 	s.mu.Lock()
@@ -547,11 +607,12 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if skippedHTTP {
 		ts.nextOrdinal = 1
 	}
+	s.client.ArmPrompt(nativeID)
 	s.activeTurn, s.lastTurn = ts, ts
 	s.turnsByID[turnID] = ts
 	s.nativeSessionID = nativeID
 	s.session.Status = domain.ProviderSessionRunning
-	s.session.Model = input.ModelSelection.Model
+	s.session.Model = resolvedModel
 	s.session.UpdatedAt = now
 	sessSnap := s.session
 	s.mu.Unlock()
@@ -681,7 +742,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	s.rememberTools(tools)
 	s.syncDiscoveredCatalog()
 	if input.ModelSelection != nil {
-		_ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
+		_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
 	return s.newProviderThread(input.TargetThreadID, resp.SessionID, &domain.ProviderThreadForkOrigin{
 		ProviderThreadID: input.SourceProviderThread.ID,
@@ -732,9 +793,17 @@ func (s *Session) ensureOpen() error {
 }
 
 func (s *Session) syncDiscoveredCatalog() {
-	if s.adapter != nil && s.client != nil {
-		s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
+	if s.client == nil {
+		return
 	}
+	known, supported := s.client.SupportsModelSwitching()
+	if s.adapter != nil {
+		s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
+		s.adapter.cacheModelSwitchSupport(known, supported)
+	}
+	s.mu.Lock()
+	s.session.Capabilities.Sessions.SupportsModelSwitchInSession = known && supported
+	s.mu.Unlock()
 }
 
 func optionStringOrBool(opts map[string]any, keys ...string) string {
@@ -781,28 +850,57 @@ func (s *Session) currentOptionValue(id string) string {
 	return opts[i].CurrentStringValue()
 }
 
-func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) error {
-	if _, err := s.client.SetModel(ctx, nativeSessionID, sel.Model); err != nil {
-		return err
+func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) (string, error) {
+	requestedModel := strings.TrimSpace(sel.Model)
+	resolvedModel := s.client.CurrentModelID()
+	if requestedModel != "" && !strings.EqualFold(requestedModel, DefaultModelSentinel) {
+		applied, err := s.client.SetModel(ctx, nativeSessionID, requestedModel)
+		if err != nil {
+			return "", err
+		}
+		s.syncDiscoveredCatalog()
+		actualModel := s.client.CurrentModelID()
+		known, _ := s.client.SupportsModelSwitching()
+		if !applied {
+			if actualModel != "" && !strings.EqualFold(actualModel, requestedModel) {
+				return "", fmt.Errorf("agent is running model %q and did not switch to %q", actualModel, requestedModel)
+			}
+			if known {
+				return "", fmt.Errorf("model %q is not available on this ACP session", requestedModel)
+			}
+			resolvedModel = actualModel
+		} else {
+			if actualModel != "" && !strings.EqualFold(actualModel, requestedModel) {
+				return "", fmt.Errorf("agent kept model %q instead of switching to %q", actualModel, requestedModel)
+			}
+			resolvedModel = cmp.Or(actualModel, requestedModel)
+		}
 	}
 	if len(sel.Options) == 0 {
-		return nil
+		return resolvedModel, nil
 	}
 	if effort := optionStringOrBool(sel.Options, "effort", "reasoningEffort"); effort != "" {
 		if _, err := s.client.SetThoughtLevel(ctx, nativeSessionID, effort); err != nil {
-			return err
+			return "", err
 		}
 	}
 
+	modelOptID := s.client.ModelConfigOptionID()
 	for _, k := range slices.Sorted(maps.Keys(sel.Options)) {
-		if k == "effort" || k == "reasoningEffort" || strings.TrimSpace(k) == s.profile.modeOption {
+		trimmedKey := strings.TrimSpace(k)
+		if k == "effort" || k == "reasoningEffort" || trimmedKey == s.profile.modeOption || (modelOptID != "" && trimmedKey == modelOptID) {
 			continue
 		}
 		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	if requestedModel != "" && !strings.EqualFold(requestedModel, DefaultModelSentinel) {
+		if finalModel := s.client.CurrentModelID(); finalModel != "" && !strings.EqualFold(finalModel, requestedModel) {
+			return "", fmt.Errorf("agent switched to model %q instead of requested %q", finalModel, requestedModel)
+		}
+	}
+	return resolvedModel, nil
 }
 
 func (s *Session) setProviderThread(pt domain.ProviderThread, nativeID string) {
@@ -848,26 +946,49 @@ func (s *Session) buildThreadMetadata() map[string]any {
 func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
 	caps := s.client.AgentCapabilities()
 	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
-	images, notes := provider.SplitAttachments(input.Message.Attachments, func(attachment domain.ChatAttachment) bool {
-		return supportsImages && provider.IsImageAttachment(attachment)
-	})
+	supportsAudio := caps.PromptCapabilities != nil && caps.PromptCapabilities.Audio
 
-	blocks := make([]ContentBlock, 0, len(images)+1)
-	for _, image := range images {
-		data, err := provider.ReadAttachment(image)
-		if err != nil {
-			return nil, err
+	var mediaBlocks []ContentBlock
+	var notes []string
+	remainingAudio := int64(provider.MaxACPAudioBudgetBytes)
+	multipleAttachments := len(input.Message.Attachments) > 1
+
+	for _, attachment := range input.Message.Attachments {
+		if supportsImages && provider.IsImageAttachment(attachment) {
+			data, err := provider.ReadAttachment(attachment)
+			if err != nil {
+				return nil, err
+			}
+			mediaBlocks = append(mediaBlocks, ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: attachment.MimeType})
+			continue
 		}
-		blocks = append(blocks, ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: image.MimeType})
+		if supportsAudio && provider.IsWAVAttachmentCandidate(attachment) &&
+			(attachment.Size == 0 || (attachment.Size > 44 && attachment.Size <= remainingAudio)) {
+			data, err := provider.ReadAttachment(attachment)
+			if err == nil && int64(len(data)) <= remainingAudio && provider.IsValidWAVAudio(data) {
+				remainingAudio -= int64(len(data))
+				if multipleAttachments && attachment.Path != "" {
+					mediaBlocks = append(mediaBlocks, ContentBlock{Type: "text", Text: fmt.Sprintf("[Audio from %s]", attachment.Path)})
+				}
+				mediaBlocks = append(mediaBlocks, ContentBlock{
+					Type:     "audio",
+					Data:     base64.StdEncoding.EncodeToString(data),
+					MimeType: "audio/wav",
+				})
+				continue
+			}
+		}
+		notes = append(notes, provider.AttachmentNote(attachment))
 	}
+
 	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
 	if prompt := s.promptWithInstructions(input); prompt != "" {
 		textParts = append(textParts, prompt)
 	}
-	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(images) == 0 {
-		return slices.Insert(blocks, 0, ContentBlock{Type: "text", Text: combined}), nil
+	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(mediaBlocks) == 0 {
+		return slices.Insert(mediaBlocks, 0, ContentBlock{Type: "text", Text: combined}), nil
 	}
-	return blocks, nil
+	return mediaBlocks, nil
 }
 
 func (s *Session) promptWithInstructions(input provider.StartTurnInput) string {
@@ -893,6 +1014,13 @@ func (s *Session) promptWithInstructions(input provider.StartTurnInput) string {
 
 func (s *Session) handleSessionUpdate(notification SessionNotification, upd *SessionUpdateEnvelope) {
 	now := time.Now().UTC()
+
+	s.mu.Lock()
+	activeNativeID := s.nativeSessionID
+	s.mu.Unlock()
+	if notification.SessionID != "" && activeNativeID != "" && notification.SessionID != activeNativeID {
+		return
+	}
 
 	switch upd.SessionUpdate {
 	case "compaction_update":
@@ -922,6 +1050,7 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 
 	s.mu.Lock()
 	ts := s.activeTurn
+	tools := s.tools
 	s.mu.Unlock()
 	if ts == nil {
 		return
@@ -936,17 +1065,14 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 
 	switch upd.SessionUpdate {
 	case "agent_message_chunk", "agent_thought_chunk":
-		if upd.Content == nil {
-			ts.mu.Unlock()
-			return
-		}
-		delta := upd.Content.DisplayText()
+		delta := upd.DisplayText()
 		if delta == "" {
 			ts.mu.Unlock()
 			return
 		}
 		var itemKey, kind string
 		var prevMsgID *domain.MessageID
+		var prevReasoningID *domain.TurnItemID
 		if upd.SessionUpdate == "agent_message_chunk" {
 			if ts.assistantMsgID != nil && upd.MessageID != "" && ts.assistantNativeMsgID != "" && upd.MessageID != ts.assistantNativeMsgID {
 				prev := *ts.assistantMsgID
@@ -955,21 +1081,57 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 				ts.assistantNativeMsgID = ""
 			}
 			if ts.assistantMsgID == nil {
-				mid := domain.NewMessageID()
-				ts.assistantMsgID = &mid
-				ts.nextOrdinal++
-				ts.msgOrdinals[mid] = ts.nextOrdinal
-				ts.assistantNativeMsgID = upd.MessageID
+				if upd.MessageID != "" {
+					if existing, ok := ts.msgByNativeID[upd.MessageID]; ok {
+						id := existing
+						ts.assistantMsgID = &id
+						ts.assistantNativeMsgID = upd.MessageID
+					}
+				}
+				if ts.assistantMsgID == nil {
+					mid := domain.NewMessageID()
+					ts.assistantMsgID = &mid
+					ts.nextOrdinal++
+					ts.msgOrdinals[mid] = ts.nextOrdinal
+					ts.assistantNativeMsgID = upd.MessageID
+					if upd.MessageID != "" {
+						ts.msgByNativeID[upd.MessageID] = mid
+					}
+				}
 			} else if ts.assistantNativeMsgID == "" && upd.MessageID != "" {
 				ts.assistantNativeMsgID = upd.MessageID
+				ts.msgByNativeID[upd.MessageID] = *ts.assistantMsgID
 			}
 			itemKey, kind = string(*ts.assistantMsgID), "text"
 		} else {
+			if ts.reasoningItemID != nil && upd.MessageID != "" && ts.reasoningNativeID != "" && upd.MessageID != ts.reasoningNativeID {
+				prev := *ts.reasoningItemID
+				prevReasoningID = &prev
+				ts.reasoningItemID = nil
+				ts.reasoningNativeID = ""
+			}
 			if ts.reasoningItemID == nil {
-				iid := domain.NewTurnItemID()
-				ts.reasoningItemID = &iid
-				ts.nextOrdinal++
-				ts.reasoningOrdinal = ts.nextOrdinal
+				if upd.MessageID != "" {
+					if existing, ok := ts.reasoningByNativeID[upd.MessageID]; ok {
+						id := existing
+						ts.reasoningItemID = &id
+						ts.reasoningNativeID = upd.MessageID
+					}
+				}
+				if ts.reasoningItemID == nil {
+					iid := domain.NewTurnItemID()
+					ts.reasoningItemID = &iid
+					ts.nextOrdinal++
+					ts.reasoningOrdinal = ts.nextOrdinal
+					ts.reasoningOrdinals[iid] = ts.nextOrdinal
+					ts.reasoningNativeID = upd.MessageID
+					if upd.MessageID != "" {
+						ts.reasoningByNativeID[upd.MessageID] = iid
+					}
+				}
+			} else if ts.reasoningNativeID == "" && upd.MessageID != "" {
+				ts.reasoningNativeID = upd.MessageID
+				ts.reasoningByNativeID[upd.MessageID] = *ts.reasoningItemID
 			}
 			itemKey, kind = string(*ts.reasoningItemID), "reasoning"
 		}
@@ -977,7 +1139,113 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 		if prevMsgID != nil {
 			s.coalescer.Complete(turnID.String(), string(*prevMsgID), "text", "", false)
 		}
+		if prevReasoningID != nil {
+			s.coalescer.Complete(turnID.String(), string(*prevReasoningID), "reasoning", "", false)
+		}
 		s.coalescer.Append(turnID.String(), itemKey, kind, delta)
+
+	case "agent_message", "agent_thought", "user_message":
+		if len(upd.RawContent) == 0 && upd.Content == nil && len(upd.ContentBlocks) == 0 {
+			ts.mu.Unlock()
+			return
+		}
+		fullText := upd.DisplayText()
+		switch upd.SessionUpdate {
+		case "agent_message":
+			var mid domain.MessageID
+			if upd.MessageID != "" {
+				if existing, ok := ts.msgByNativeID[upd.MessageID]; ok {
+					mid = existing
+				}
+			}
+			if mid == "" && ts.assistantMsgID != nil && (upd.MessageID == "" || ts.assistantNativeMsgID == "" || ts.assistantNativeMsgID == upd.MessageID) {
+				mid = *ts.assistantMsgID
+			}
+			if mid == "" {
+				mid = domain.NewMessageID()
+				ts.nextOrdinal++
+				ts.msgOrdinals[mid] = ts.nextOrdinal
+			}
+			if upd.MessageID != "" {
+				ts.msgByNativeID[upd.MessageID] = mid
+			}
+			idCopy := mid
+			ts.assistantMsgID = &idCopy
+			ts.assistantNativeMsgID = upd.MessageID
+			ts.mu.Unlock()
+			s.coalescer.Replace(turnID.String(), string(mid), "text", fullText)
+
+		case "agent_thought":
+			var iid domain.TurnItemID
+			if upd.MessageID != "" {
+				if existing, ok := ts.reasoningByNativeID[upd.MessageID]; ok {
+					iid = existing
+				}
+			}
+			if iid == "" && ts.reasoningItemID != nil && (upd.MessageID == "" || ts.reasoningNativeID == "" || ts.reasoningNativeID == upd.MessageID) {
+				iid = *ts.reasoningItemID
+			}
+			if iid == "" {
+				iid = domain.NewTurnItemID()
+				ts.nextOrdinal++
+				ts.reasoningOrdinal = ts.nextOrdinal
+				ts.reasoningOrdinals[iid] = ts.nextOrdinal
+			}
+			if upd.MessageID != "" {
+				ts.reasoningByNativeID[upd.MessageID] = iid
+			}
+			idCopy := iid
+			ts.reasoningItemID = &idCopy
+			ts.reasoningNativeID = upd.MessageID
+			ts.mu.Unlock()
+			s.coalescer.Replace(turnID.String(), string(iid), "reasoning", fullText)
+
+		case "user_message":
+			var mid domain.MessageID
+			if upd.MessageID != "" {
+				if existing, ok := ts.userMsgByNativeID[upd.MessageID]; ok {
+					mid = existing
+				}
+			}
+			if mid == "" {
+				mid = domain.NewMessageID()
+				ts.nextOrdinal++
+				ts.msgOrdinals[mid] = ts.nextOrdinal
+			}
+			if upd.MessageID != "" {
+				ts.userMsgByNativeID[upd.MessageID] = mid
+			}
+			ord := ts.msgOrdinals[mid]
+			ts.mu.Unlock()
+			runID := ts.scope.RunID
+			nodeID := ts.scope.RootNodeID
+			evMsg := ts.scope.Event(provider.EventMessageUpdated)
+			evMsg.Timestamp = now
+			evMsg.Message = &domain.ConversationMessage{
+				ID:             mid,
+				ThreadID:       ts.scope.ThreadID,
+				RunID:          &runID,
+				NodeID:         &nodeID,
+				Role:           domain.MessageRoleUser,
+				Text:           fullText,
+				CreatedBy:      domain.ActorUser,
+				CreationSource: domain.CreationSourceProvider,
+				CreatedAt:      ts.scope.StartedAt,
+				UpdatedAt:      now,
+			}
+			s.emit(evMsg)
+			ti := ts.scope.TurnItem(domain.TurnItemID("usr_"+string(mid)), domain.TurnItemUserMessage, &nodeID, ord, domain.TurnItemStatusCompleted, now)
+			ti.NativeItemRef = ts.scope.StrongRef(upd.MessageID)
+			ti.MessageID = &mid
+			ti.Text = fullText
+			ti.CreatedBy = domain.ActorUser
+			ti.CreationSource = domain.CreationSourceProvider
+			ti.CompletedAt = &now
+			evItem := ts.scope.Event(provider.EventTurnItemUpdated)
+			evItem.TurnItem = &ti
+			evItem.Timestamp = now
+			s.emit(evItem)
+		}
 
 	case "tool_call", "tool_call_update", "tool_call_content_chunk":
 		if strings.TrimSpace(upd.ToolCallID) == "" {
@@ -1001,6 +1269,17 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 			prevOutput = tracked.state.Output
 		}
 		tracked.state = MergeToolCallUpdate(tracked.state, upd)
+		if tools != nil && tools.Outputs != nil && !tracked.cacheConsumed && IsTerminalToolStatus(tracked.state.Status) {
+			tracked.cacheConsumed = true
+			lookupName := cmp.Or(tracked.state.Name, tracked.state.Title)
+			if tracked.state.Output == "" && tracked.state.RawOutput == nil {
+				if cached, ok := tools.Outputs.Take(lookupName, tracked.state.RawInput); ok {
+					tracked.state.Output = BoundToolOutput(cached)
+				}
+			} else {
+				tools.Outputs.Consume(lookupName, tracked.state.RawInput, tracked.state.Output)
+			}
+		}
 		item := buildToolTurnItem(tracked, ts, now)
 		itemID := tracked.itemID
 		outputDelta := ""
@@ -1308,8 +1587,13 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	nodeID := ts.scope.RootNodeID
 
 	if upd.Kind == "reasoning" {
+		itemID := domain.TurnItemID(upd.ItemID)
 		ts.mu.Lock()
-		ord, termStatus := ts.reasoningOrdinal, ts.termStatus
+		ord := ts.reasoningOrdinals[itemID]
+		if ord == 0 {
+			ord = ts.reasoningOrdinal
+		}
+		termStatus := ts.termStatus
 		ts.mu.Unlock()
 		status := domain.TurnItemStatusRunning
 		if upd.Completed {
@@ -1322,7 +1606,7 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 				status = domain.TurnItemStatusCompleted
 			}
 		}
-		ts.scope.EmitCoalescedReasoning(s.emitter, upd, domain.TurnItemID(upd.ItemID), &nodeID, "", ord, status, nil, now)
+		ts.scope.EmitCoalescedReasoning(s.emitter, upd, itemID, &nodeID, "", ord, status, nil, now)
 		return
 	}
 
@@ -1405,6 +1689,9 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 		var exitErr *ProcessExitedError
 		if interrupted && (errors.Is(promptErr, context.Canceled) || errors.Is(promptErr, provider.ErrSessionStopped)) {
 			termStatus, turnStatus, toolSettleStatus, reason = domain.RunStatusCancelled, domain.ProviderTurnCancelled, domain.TurnItemStatusCancelled, "cancelled by user"
+			if errors.Is(promptErr, provider.ErrSessionStopped) || s.client.TerminationError() != nil {
+				threadDisposition = provider.ThreadDispositionBroken
+			}
 		} else if errors.Is(promptErr, provider.ErrSessionStopped) || (sessionClosed && errors.Is(promptErr, context.Canceled)) {
 			termStatus, turnStatus, toolSettleStatus = domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted
 			threadDisposition, reason = provider.ThreadDispositionBroken, "session stopped"
@@ -1424,6 +1711,20 @@ func (s *Session) settleTurn(ts *turnState, resp *PromptResponse, promptErr erro
 			Class:   domain.FailureClassProviderError,
 			Message: "ACP agent refused to continue the turn",
 			Code:    string(StopReasonRefusal),
+		}
+	case resp != nil && resp.StopReason == StopReasonMaxTokens:
+		termStatus, turnStatus, toolSettleStatus, reason = domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed, string(StopReasonMaxTokens)
+		failure = &domain.ProviderFailure{
+			Class:   domain.FailureClassProviderError,
+			Message: "ACP agent reached the maximum token limit for this turn",
+			Code:    string(StopReasonMaxTokens),
+		}
+	case resp != nil && resp.StopReason == StopReasonMaxTurnRequests:
+		termStatus, turnStatus, toolSettleStatus, reason = domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed, string(StopReasonMaxTurnRequests)
+		failure = &domain.ProviderFailure{
+			Class:   domain.FailureClassProviderError,
+			Message: "ACP agent reached the maximum turn request limit",
+			Code:    string(StopReasonMaxTurnRequests),
 		}
 	case resp != nil:
 		reason = string(resp.StopReason)

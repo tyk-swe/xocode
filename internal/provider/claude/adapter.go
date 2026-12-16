@@ -776,9 +776,26 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 	}
 	s.allowReadingOf(input.Message.Attachments)
 	if err := client.SendUserMessage(ctx, nativeSessionID, commandID, prompt); err != nil {
+		var settle *ResultMessage
 		s.mu.Lock()
 		delete(turn.commands, commandID)
+		if turn.deferredResult != nil {
+			hasUnstarted := false
+			for _, started := range turn.commands {
+				if !started {
+					hasUnstarted = true
+					break
+				}
+			}
+			if !hasUnstarted {
+				settle = turn.deferredResult
+				turn.deferredResult = nil
+			}
+		}
 		s.mu.Unlock()
+		if settle != nil {
+			s.handleResultMessage(settle)
+		}
 		return claudeErr(domain.FailureClassTransportError, false, err)
 	}
 	s.emit(turn.scope.SteerCompleted(input.Message.MessageID))
