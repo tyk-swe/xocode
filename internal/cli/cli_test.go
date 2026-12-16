@@ -3062,6 +3062,166 @@ func TestUnsupportedModeReportedBeforeWorktreeCreation(t *testing.T) {
 	}
 }
 
+func TestSecretRequestWaitPrintsAnswerCommandAndHandlesNullAnswersJSON(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+	owner := srv.App
+	project, _, err := owner.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "add project")
+	created, err := owner.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Secrets",
+		InitialMessage: "deploy",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	check.NoError(t, err, "create thread")
+	threadID := created.Thread.ID
+	_, err = owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusRunning
+	})
+	check.NoError(t, err, "wait for running turn")
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var stdout, stderr lockedBuffer
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- executeCLI(watchCtx, homeDir, adapters, &stdout, &stderr, "thread", "send", string(threadID), "follow-up", "--queue", "--wait")
+	}()
+
+	singleAnswered := make(chan orchestrator.SecretResponse, 1)
+	go func() {
+		_, resp, _ := owner.Engine().Runtime.RequestSecret(ctx, threadID, domain.SecretRequestSpec{
+			Label:  "API key",
+			Reason: "authenticate",
+		}, time.Minute)
+		singleAnswered <- resp
+	}()
+	pending, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+	})
+	check.NoError(t, err, "wait for single secret request")
+
+	printedCommand(t, ctx, &stderr, waitDone, "--answer 'value=<secret>'")
+	if strings.Contains(stderr.String(), "--decision accept") {
+		t.Fatalf("secret request must not suggest --decision accept:\n%s", stderr.String())
+	}
+	mustRunCLI(t, homeDir, adapters,
+		"thread", "answer", string(threadID), string(pending.RuntimeRequests[0].ID),
+		"--answers-json", "null", "--answer", "value=sec-null-json", "--json",
+	)
+	if resp := <-singleAnswered; resp.Status != orchestrator.SecretStatusSaved || resp.Value != "sec-null-json" {
+		t.Fatalf("unexpected secret response: %+v", resp)
+	}
+
+	multiAnswered := make(chan orchestrator.SecretResponse, 1)
+	go func() {
+		_, resp, _ := owner.Engine().Runtime.RequestSecret(ctx, threadID, domain.SecretRequestSpec{
+			Label: "Registry credentials",
+			Fields: []domain.SecretRequestField{
+				{Name: "username", Label: "Username"},
+				{Name: "password", Label: "Password"},
+			},
+		}, time.Minute)
+		multiAnswered <- resp
+	}()
+	pendingMulti, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 2 && p.RuntimeRequests[1].Status == domain.RuntimeRequestPending
+	})
+	check.NoError(t, err, "wait for multi-field secret request")
+
+	printedCommand(t, ctx, &stderr, waitDone, "--answer 'username=<value>' --answer 'password=<value>'")
+	if strings.Contains(stderr.String(), "--decision accept") {
+		t.Fatalf("multi-field secret request must not suggest --decision accept:\n%s", stderr.String())
+	}
+	mustRunCLI(t, homeDir, adapters,
+		"thread", "answer", string(threadID), string(pendingMulti.RuntimeRequests[1].ID),
+		"--answer", "username=alice", "--answer", "password=wonder", "--json",
+	)
+	if resp := <-multiAnswered; resp.Status != orchestrator.SecretStatusSaved || resp.Values["username"] != "alice" || resp.Values["password"] != "wonder" {
+		t.Fatalf("unexpected multi-field secret response: %+v", resp)
+	}
+	cancelWatch()
+	<-waitDone
+}
+
+func TestConcurrentConfigSetPreservesBothUpdates(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	serveTest(t, homeDir, app.WithDisableCheckpoints(true))
+
+	type update struct {
+		key   string
+		value string
+	}
+	updates := []update{
+		{key: "defaults.fast_mode", value: "true"},
+		{key: "defaults.use_worktree", value: "true"},
+		{key: "defaults.effort", value: "high"},
+	}
+	start := make(chan struct{})
+	errs := make(chan error, len(updates))
+	var wg sync.WaitGroup
+	for _, u := range updates {
+		wg.Go(func() {
+			<-start
+			_, _, err := runCLI(t, homeDir, nil, "config", "set", u.key, u.value)
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		check.NoError(t, err, "concurrent config set")
+	}
+
+	out := mustRunCLI(t, homeDir, nil, "config", "show", "--json")
+	var cfg config.Config
+	check.NoError(t, json.Unmarshal([]byte(out), &cfg), "decode config")
+	if !cfg.Defaults.FastMode || !cfg.Defaults.UseWorktree || cfg.Defaults.Effort != "high" {
+		t.Fatalf("concurrent config updates clobbered each other: %+v", cfg.Defaults)
+	}
+
+	if _, _, err := runCLI(t, homeDir, nil, "config", "init"); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected non-forced online config init to reject existing config, got %v", err)
+	}
+	out = mustRunCLI(t, homeDir, nil, "config", "show", "--json")
+	var afterInit config.Config
+	check.NoError(t, json.Unmarshal([]byte(out), &afterInit), "decode config after rejected init")
+	if !afterInit.Defaults.FastMode || !afterInit.Defaults.UseWorktree || afterInit.Defaults.Effort != "high" {
+		t.Fatalf("rejected config init overwrote existing config: %+v", afterInit.Defaults)
+	}
+
+	_, err := config.Update(homeDir, func(disk *config.Config) error {
+		disk.Defaults.FollowUpBehavior = config.FollowUpBehaviorQueue
+		return nil
+	})
+	check.NoError(t, err, "external disk edit while server is running")
+	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.effort", "low")
+	reloaded, err := config.LoadFromDir(homeDir)
+	check.NoError(t, err, "reload config from disk")
+	if reloaded.Defaults.FollowUpBehavior != config.FollowUpBehaviorQueue || reloaded.Defaults.Effort != "low" {
+		t.Fatalf("online config set clobbered out-of-band disk edit: %+v", reloaded.Defaults)
+	}
+
+	minimalHome := t.TempDir()
+	check.NoError(t, os.WriteFile(config.ConfigPath(minimalHome), []byte("[defaults]\neffort = \"medium\"\n"), 0o600), "write minimal config")
+	minimalSrv := serveTest(t, minimalHome, app.WithDisableCheckpoints(true))
+	runningEnvID := minimalSrv.App.Config().EnvironmentID
+	mustRunCLI(t, minimalHome, nil, "config", "set", "defaults.fast_mode", "true")
+	minimalLoaded, err := config.LoadFromDir(minimalHome)
+	check.NoError(t, err, "load minimal config after online set")
+	if !minimalLoaded.Defaults.FastMode || minimalLoaded.Defaults.Effort != "medium" || minimalLoaded.EnvironmentID != runningEnvID {
+		t.Fatalf("unexpected minimal config after online set: fast=%t effort=%q env=%q wantEnv=%q",
+			minimalLoaded.Defaults.FastMode, minimalLoaded.Defaults.Effort, minimalLoaded.EnvironmentID, runningEnvID)
+	}
+}
+
 func serveTest(t *testing.T, home string, opts ...app.Option) *server.Server {
 	t.Helper()
 	srv, err := server.Start(context.Background(), home, opts...)

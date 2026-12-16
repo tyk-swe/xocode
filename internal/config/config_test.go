@@ -1,10 +1,12 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -553,5 +555,42 @@ func TestConfigCloneIsolatesMutations(t *testing.T) {
 	origProv := orig.Providers["claude"]
 	if !origProv.IsEnabled() || origProv.Args[0] != "--verbose" || origProv.Models[0] != "m1" || origProv.Env["A"] != "1" {
 		t.Fatalf("Providers mutated: %+v", origProv)
+	}
+}
+
+func TestUpdateSerializesConcurrentOfflineConfigEdits(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			id := domain.ProviderInstanceID(fmt.Sprintf("acp-%d", i))
+			_, err := Update(dir, func(cfg *Config) error {
+				cfg.Providers[id] = ProviderInstanceConfig{
+					Driver:  domain.DriverACP,
+					Command: "echo",
+				}
+				return nil
+			})
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		check.NoError(t, err, "Update")
+	}
+	loaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+	for i := range workers {
+		id := domain.ProviderInstanceID(fmt.Sprintf("acp-%d", i))
+		if _, ok := loaded.Providers[id]; !ok {
+			t.Fatalf("missing provider %s after concurrent Update", id)
+		}
 	}
 }

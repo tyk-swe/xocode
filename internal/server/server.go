@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -19,9 +22,14 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
+
+const maxEventReplayWindow = 200
 
 type Server struct {
 	App    *app.App
@@ -72,7 +80,7 @@ func (s *Server) listen(ctx context.Context, path string, lock *flock.Flock) err
 	routes(mux, s.App, ctx)
 	mux.HandleFunc("POST /status", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); s.cancel() })
-	mux.HandleFunc("POST /events", events(s.App.TUIBackend()))
+	mux.HandleFunc("POST /events", events(s.App))
 	handler := http.StripPrefix(fmt.Sprintf("/v%d", rpc.Version), mux)
 	var active sync.WaitGroup
 	h := &http.Server{
@@ -140,8 +148,13 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 		result := rpc.Response[O]{Value: value}
 		if err != nil {
 			result.Error = err.Error()
-			if errors.Is(err, checkpoint.ErrCheckpointNotFound) {
+			switch {
+			case errors.Is(err, checkpoint.ErrCheckpointNotFound):
 				result.Code = "checkpoint_missing"
+			case errors.Is(err, config.ErrConfigConflict):
+				result.Code = "config_conflict"
+			case errors.Is(err, os.ErrExist):
+				result.Code = "already_exists"
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -151,32 +164,149 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 	})
 }
 
-func events(b tui.Backend) http.HandlerFunc {
+func events(a *app.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ch, unsubscribe, err := b.Subscribe(r.Context())
+		ctx := r.Context()
+		var since int64
+		if raw := r.URL.Query().Get("since"); raw != "" {
+			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+				since = parsed
+			}
+		}
+		var clientState int64
+		if raw := r.URL.Query().Get("state"); raw != "" {
+			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+				clientState = parsed
+			}
+		}
+		ch, unsubscribe, err := a.TUIBackend().Subscribe(ctx)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
 		defer unsubscribe()
+		stateVer := a.StateVersion()
+		latestSeq, seqErr := a.Store().Events().LatestSequence(ctx, "")
 		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set(rpc.StateVersionHeader, strconv.FormatInt(stateVer, 10))
+		w.WriteHeader(http.StatusOK)
 		enc := json.NewEncoder(w)
 		controller := http.NewResponseController(w)
 		var sequence uint64
-		write := func(event tui.Event) bool {
+		write := func(event tui.Event, durableSeq int64, frameState int64) bool {
 			sequence++
+			if durableSeq <= 0 {
+				durableSeq = event.DurableSequence
+			}
 			_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			return enc.Encode(rpc.Frame{Sequence: sequence, Event: event}) == nil && controller.Flush() == nil
+			return enc.Encode(rpc.Frame{Sequence: sequence, DurableSequence: durableSeq, StateVersion: frameState, Event: event}) == nil && controller.Flush() == nil
 		}
-		if !write(tui.Event{Type: tui.EventResync}) {
-			return
+		resync := func() bool {
+			return write(tui.Event{Type: tui.EventResync, DurableSequence: latestSeq}, latestSeq, stateVer)
+		}
+		stateMismatch := clientState > 0 && clientState != stateVer
+		switch {
+		case seqErr != nil || stateMismatch || since <= 0 || since > latestSeq || latestSeq-since > maxEventReplayWindow:
+			if !resync() {
+				return
+			}
+		case since == latestSeq:
+			if controller.Flush() != nil {
+				return
+			}
+		default:
+			replayed, ok := replayMissedEvents(ctx, a, since, latestSeq, func(event tui.Event, durableSeq int64) bool {
+				return write(event, durableSeq, 0)
+			})
+			if !ok {
+				return
+			}
+			if !replayed {
+				if !resync() {
+					return
+				}
+			}
 		}
 		for event := range ch {
-			if !write(event) {
+			if since > 0 && event.DurableSequence > 0 && event.DurableSequence <= latestSeq {
+				continue
+			}
+			if !write(event, event.DurableSequence, 0) {
 				return
 			}
 		}
 	}
+}
+
+func replayMissedEvents(
+	ctx context.Context,
+	a *app.App,
+	since int64,
+	latestSeq int64,
+	write func(tui.Event, int64) bool,
+) (replayed bool, ok bool) {
+	missed, err := a.Store().Events().Read(ctx, store.EventQuery{
+		AfterSequence:   since,
+		ThroughSequence: &latestSeq,
+		Limit:           maxEventReplayWindow + 1,
+	})
+	if err != nil || len(missed) > maxEventReplayWindow {
+		return false, true
+	}
+	type threadReplay struct {
+		threadID domain.ThreadID
+		deleted  bool
+		seq      int64
+	}
+	indexByThread := make(map[domain.ThreadID]int, len(missed))
+	ordered := make([]threadReplay, 0, len(missed))
+	for _, ev := range missed {
+		if ev.Event.ThreadID == "" {
+			return false, true
+		}
+		deleted := ev.Event.Type == domain.EventThreadDeleted
+		if idx, exists := indexByThread[ev.Event.ThreadID]; exists {
+			ordered[idx].deleted = deleted
+			ordered[idx].seq = ev.Sequence
+			continue
+		}
+		indexByThread[ev.Event.ThreadID] = len(ordered)
+		ordered = append(ordered, threadReplay{
+			threadID: ev.Event.ThreadID,
+			deleted:  deleted,
+			seq:      ev.Sequence,
+		})
+	}
+	slices.SortFunc(ordered, func(a, b threadReplay) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	for i, item := range ordered {
+		seq := item.seq
+		if i == len(ordered)-1 && latestSeq > seq {
+			seq = latestSeq
+		}
+		if item.deleted {
+			if !write(tui.Event{Type: tui.EventThreadDeleted, ThreadID: item.threadID, DurableSequence: seq}, seq) {
+				return false, false
+			}
+			continue
+		}
+		proj, found, err := a.GetThread(ctx, item.threadID)
+		if err != nil {
+			return false, true
+		}
+		if !found {
+			if !write(tui.Event{Type: tui.EventThreadDeleted, ThreadID: item.threadID, DurableSequence: seq}, seq) {
+				return false, false
+			}
+			continue
+		}
+		sh := domain.BuildThreadShell(proj)
+		if !write(tui.Event{Type: tui.EventThreadUpdated, ThreadID: item.threadID, Projection: &proj, Shell: &sh, DurableSequence: seq}, seq) {
+			return false, false
+		}
+	}
+	return true, true
 }
 
 func diffOptions(stat bool) []checkpoint.DiffOption {

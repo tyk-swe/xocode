@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -142,18 +141,11 @@ func newConfigInitCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			path := config.ConfigPath(homeDir)
-			if !forceFlag {
-				if _, err := os.Stat(path); err == nil {
-					return fmt.Errorf("config file %s already exists (use --force to overwrite)", path)
-				} else if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			}
-			cfg := config.DefaultConfig(homeDir)
-			if err := saveConfig(cmd, cfg); err != nil {
+			cfg, err := initConfig(cmd, homeDir, forceFlag)
+			if err != nil {
 				return err
 			}
+			path := config.ConfigPath(cfg.HomeDir)
 			return st.writeResult(cmd, map[string]any{
 				"configPath": path,
 				"defaults":   cfg.Defaults,
@@ -183,15 +175,11 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
-			if err != nil {
-				return err
-			}
 			key, value := strings.TrimSpace(args[0]), strings.TrimSpace(args[1])
-			if err := applyConfigSet(&cfg, key, value); err != nil {
-				return err
-			}
-			if err := saveConfig(cmd, cfg); err != nil {
+			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+				return applyConfigSet(cfg, key, value)
+			})
+			if err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)
@@ -362,22 +350,74 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path, providers.<id>.<field>)", key)
 }
 
-func saveConfig(cmd *cobra.Command, cfg config.Config) error {
-	c, err := client.Dial(cmd.Context(), cfg.HomeDir)
+func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {
+	c, err := client.Dial(cmd.Context(), homeDir)
 	if errors.Is(err, client.ErrStopped) {
-		return config.Save(cfg)
+		return config.Init(homeDir, force)
 	}
 	if err != nil {
-		return err
+		return config.Config{}, err
 	}
 	defer c.Close()
+	cfg := config.DefaultConfig(homeDir)
 	var data strings.Builder
 	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
-		return err
+		return config.Config{}, err
 	}
-	if _, err := rpc.SaveConfig.Invoke(cmd.Context(), c, data.String()); err != nil {
-		return err
+	if _, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+		Data:       data.String(),
+		CreateOnly: !force,
+	}); err != nil {
+		return config.Config{}, err
 	}
 	fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
-	return nil
+	return cfg, nil
+}
+
+const maxConfigUpdateRetries = 16
+
+func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) error) (config.Config, error) {
+	c, err := client.Dial(cmd.Context(), homeDir)
+	if errors.Is(err, client.ErrStopped) {
+		return config.Update(homeDir, fn)
+	}
+	if err != nil {
+		return config.Config{}, err
+	}
+	defer c.Close()
+
+	for range maxConfigUpdateRetries {
+		snap, err := rpc.ConfigForEdit.Invoke(cmd.Context(), c, rpc.Empty{})
+		if err != nil {
+			return config.Config{}, err
+		}
+		var cfg config.Config
+		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
+			return config.Config{}, err
+		}
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		cfg.HomeDir = homeDir
+		if err := fn(&cfg); err != nil {
+			return config.Config{}, err
+		}
+		var data strings.Builder
+		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+			return config.Config{}, err
+		}
+		_, err = rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+			Data:         data.String(),
+			ExpectedHash: snap.Hash,
+		})
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		if err != nil {
+			return config.Config{}, err
+		}
+		fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+		return cfg, nil
+	}
+	return config.Config{}, config.ErrConfigConflict
 }

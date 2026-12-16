@@ -81,19 +81,22 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
-			if err != nil {
-				return err
-			}
 			id := domain.ProviderInstanceID(agent.ID)
-			existing := cfg.Providers[id]
 			driver := config.ACPDriver(id)
-			if existing.Driver != "" && existing.Driver != domain.DriverACP && existing.Driver != driver {
-				return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
-			}
-			entry := registryProvider(existing, agent, driver, launch)
-			cfg.Providers[id] = entry
-			if err := saveConfig(cmd, cfg); err != nil {
+			var entry config.ProviderInstanceConfig
+			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+				if cfg.Providers == nil {
+					cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+				}
+				existing := cfg.Providers[id]
+				if existing.Driver != "" && existing.Driver != domain.DriverACP && existing.Driver != driver {
+					return fmt.Errorf("provider %q already exists with the %s driver", id, existing.Driver)
+				}
+				entry = registryProvider(existing, agent, driver, launch)
+				cfg.Providers[id] = entry
+				return nil
+			})
+			if err != nil {
 				return err
 			}
 

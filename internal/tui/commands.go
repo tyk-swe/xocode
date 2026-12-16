@@ -305,9 +305,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, "No active thread for diff")
 		}
 		if len(sc.Args) > 0 {
-			cp, ok := m.resolveCheckpointArg(sc.Args[0])
-			if !ok {
-				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
+			cp, err := m.resolveCheckpointArg(sc.Args[0])
+			if err != nil {
+				return m, m.setToast(toastError, err.Error())
 			}
 			return m.showDiff(diffSource{kind: diffTurn, checkpoint: cp.ID})
 		}
@@ -322,9 +322,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, "No checkpoints available to roll back")
 		}
 		if len(sc.Args) > 0 {
-			cp, ok := m.resolveCheckpointArg(sc.Args[0])
-			if !ok {
-				return m, m.setToast(toastError, fmt.Sprintf("Checkpoint %q not found", sc.Args[0]))
+			cp, err := m.resolveCheckpointArg(sc.Args[0])
+			if err != nil {
+				return m, m.setToast(toastError, err.Error())
 			}
 			return m.openRollback(cp)
 		}

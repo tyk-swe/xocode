@@ -66,11 +66,13 @@ type CommitResult struct {
 type EventSink struct {
 	store *store.Store
 
-	subMu     sync.RWMutex
-	closed    bool
-	nextSubID atomic.Uint64
-	byThread  map[domain.ThreadID]map[uint64]*Subscription
-	global    map[uint64]*Subscription
+	commitMu   sync.Mutex
+	subMu      sync.RWMutex
+	closed     bool
+	nextSubID  atomic.Uint64
+	projectSeq atomic.Int64
+	byThread   map[domain.ThreadID]map[uint64]*Subscription
+	global     map[uint64]*Subscription
 
 	wakeMu sync.RWMutex
 	onWake func()
@@ -171,6 +173,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 	}
 	effects := slices.Concat(input.Effects, deliveries)
 
+	s.commitMu.Lock()
 	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if input.Receipt != nil && input.Receipt.CommandID != "" {
 			existing, found, err := tx.Receipts().GetByCommandID(ctx, input.Receipt.CommandID)
@@ -228,9 +231,11 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		return nil
 	})
 	if err != nil {
+		s.commitMu.Unlock()
 		return CommitResult{}, err
 	}
 	if res.DuplicateReceipt {
+		s.commitMu.Unlock()
 		return res, nil
 	}
 
@@ -241,6 +246,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 		s.publish(res.StoredEvents, projByThread)
 	}
+	s.commitMu.Unlock()
 
 	if len(effects) > 0 {
 		s.wakeMu.RLock()
@@ -331,7 +337,12 @@ func (s *EventSink) effectSettled(threadID domain.ThreadID, commandID domain.Com
 	}
 }
 
+func (s *EventSink) ProjectVersion() int64 {
+	return s.projectSeq.Load()
+}
+
 func (s *EventSink) projectsChanged() {
+	s.projectSeq.Add(1)
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
 	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, nil)

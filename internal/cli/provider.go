@@ -362,11 +362,6 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
-			if err != nil {
-				return err
-			}
-
 			enabled := true
 			entry := config.ProviderInstanceConfig{
 				Driver:       domain.DriverACP,
@@ -379,12 +374,14 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				Models:       models,
 				Workdir:      strings.TrimSpace(workdirFlag),
 			}
-			if cfg.Providers == nil {
-				cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
-			}
-			cfg.Providers[id] = entry
-
-			if err := saveConfig(cmd, cfg); err != nil {
+			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+				if cfg.Providers == nil {
+					cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+				}
+				cfg.Providers[id] = entry
+				return nil
+			})
+			if err != nil {
 				return err
 			}
 
@@ -422,20 +419,19 @@ func newProviderRemoveCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
+			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+				if _, ok := cfg.ProviderForEdit(id); !ok {
+					return fmt.Errorf("provider %q is not configured", id)
+				}
+				_, saved := cfg.Providers[id]
+				if _, isBuiltIn := config.DefaultConfig(homeDir).Providers[id]; isBuiltIn || !saved {
+					return fmt.Errorf("cannot remove built-in provider %q (use `xocode provider disable %s` instead)", id, id)
+				}
+				delete(cfg.Providers, id)
+				reconcileDefaultProvider(cfg)
+				return nil
+			})
 			if err != nil {
-				return err
-			}
-			if _, ok := cfg.ProviderForEdit(id); !ok {
-				return fmt.Errorf("provider %q is not configured", id)
-			}
-			_, saved := cfg.Providers[id]
-			if _, isBuiltIn := config.DefaultConfig(homeDir).Providers[id]; isBuiltIn || !saved {
-				return fmt.Errorf("cannot remove built-in provider %q (use `xocode provider disable %s` instead)", id, id)
-			}
-			delete(cfg.Providers, id)
-			reconcileDefaultProvider(&cfg)
-			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)
@@ -466,19 +462,20 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, err := config.LoadFromDir(homeDir)
+			var updated config.ProviderInstanceConfig
+			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+				p, ok := cfg.ProviderForEdit(id)
+				if !ok {
+					return fmt.Errorf("provider %q is not configured", id)
+				}
+				enabled := enable
+				p.Enabled = &enabled
+				cfg.Providers[id] = p
+				reconcileDefaultProvider(cfg)
+				updated = p
+				return nil
+			})
 			if err != nil {
-				return err
-			}
-			p, ok := cfg.ProviderForEdit(id)
-			if !ok {
-				return fmt.Errorf("provider %q is not configured", id)
-			}
-			enabled := enable
-			p.Enabled = &enabled
-			cfg.Providers[id] = p
-			reconcileDefaultProvider(&cfg)
-			if err := saveConfig(cmd, cfg); err != nil {
 				return err
 			}
 			path := config.ConfigPath(cfg.HomeDir)
@@ -486,7 +483,7 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 				"id":         id,
 				"enabled":    enable,
 				"configPath": path,
-				"provider":   p,
+				"provider":   updated,
 			}, "%s provider %q in %s\n", verb, id, path)
 		},
 	}

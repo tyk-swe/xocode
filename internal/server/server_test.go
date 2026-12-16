@@ -2,9 +2,14 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -226,5 +232,238 @@ func TestConcurrentClientsShareOneProject(t *testing.T) {
 	}
 	if len(ids) != 1 || creations != 1 {
 		t.Fatalf("got %d projects and %d successful creations", len(ids), creations)
+	}
+}
+
+func TestProjectResolutionIgnoresServerWorkingDirectory(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	serverDir := t.TempDir()
+	serverSubdir := filepath.Join(serverDir, "backend")
+	titledDir := t.TempDir()
+	clientDir := t.TempDir()
+	clientSubdir := filepath.Join(clientDir, "localproj")
+	for _, dir := range []string{serverSubdir, clientSubdir} {
+		check.NoError(t, os.MkdirAll(dir, 0o755), "mkdir")
+	}
+
+	t.Chdir(serverDir)
+	srv, err := server.Start(ctx, home, app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start")
+	t.Cleanup(func() { check.NoError(t, srv.Close(), "close") })
+
+	serverLocal, _, err := srv.App.RegisterProject(ctx, serverSubdir, "server-local")
+	check.NoError(t, err, "register server-local")
+	titled, _, err := srv.App.RegisterProject(ctx, titledDir, "backend")
+	check.NoError(t, err, "register backend")
+	clientLocal, _, err := srv.App.RegisterProject(ctx, clientSubdir, "client-local")
+	check.NoError(t, err, "register client-local")
+	slashTitled, _, err := srv.App.RegisterProject(ctx, t.TempDir(), "team/backend")
+	check.NoError(t, err, "register team/backend")
+
+	directResolved, err := srv.App.ResolveProject(ctx, "backend")
+	check.NoError(t, err, "server resolve by title while cwd contains backend")
+	if directResolved.ID != titled.ID {
+		t.Fatalf("server ResolveProject(%q) matched cwd dir %s instead of titled %s", "backend", directResolved.ID, titled.ID)
+	}
+	if _, err := srv.App.ResolveProject(ctx, "~/backend"); err == nil {
+		t.Fatalf("server ResolveProject must not resolve unexpanded ~/ paths against server cwd")
+	}
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial")
+	defer c.Close()
+
+	resolvedURI, err := c.ResolveProject(ctx, "file://"+filepath.ToSlash(serverSubdir))
+	check.NoError(t, err, "resolve file:// URI")
+	if resolvedURI.ID != serverLocal.ID {
+		t.Fatalf("resolved file:// URI to %+v, want %s", resolvedURI, serverLocal.ID)
+	}
+
+	t.Chdir(clientDir)
+	resolved, err := c.ResolveProject(ctx, "backend")
+	check.NoError(t, err, "resolve by title from client cwd")
+	if resolved.ID != titled.ID {
+		t.Fatalf("resolved %q to %+v (serverLocal=%s), want titled project %s", "backend", resolved, serverLocal.ID, titled.ID)
+	}
+
+	resolvedSlashTitle, err := c.ResolveProject(ctx, "team/backend")
+	check.NoError(t, err, "resolve slash-containing title")
+	if resolvedSlashTitle.ID != slashTitled.ID {
+		t.Fatalf("resolved %q to %+v, want %s", "team/backend", resolvedSlashTitle, slashTitled.ID)
+	}
+
+	resolvedRel, err := c.ResolveProject(ctx, "./localproj")
+	check.NoError(t, err, "resolve explicit relative path")
+	if resolvedRel.ID != clientLocal.ID {
+		t.Fatalf("resolved ./localproj to %+v, want %s", resolvedRel, clientLocal.ID)
+	}
+}
+
+func TestStaleServerJSONProtocolMismatchTreatedAsStoppedUnlessLive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	home := t.TempDir()
+	check.NoError(t, os.MkdirAll(filepath.Dir(rpc.RunPath(home, "server.json")), 0o700), "mkdir run")
+
+	deadListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check.NoError(t, err, "listen dead")
+	deadPort := deadListener.Addr().(*net.TCPAddr).Port
+	check.NoError(t, deadListener.Close(), "close dead")
+
+	writeEndpoint := func(port int) {
+		raw, err := json.Marshal(rpc.Endpoint{
+			Version: rpc.Version + 99,
+			PID:     999999,
+			Port:    port,
+			Token:   "stale-token",
+		})
+		check.NoError(t, err, "marshal endpoint")
+		check.NoError(t, os.WriteFile(rpc.RunPath(home, "server.json"), raw, 0o600), "write server.json")
+	}
+
+	writeEndpoint(deadPort)
+	if _, err := client.Dial(ctx, home); !errors.Is(err, client.ErrStopped) {
+		t.Fatalf("expected ErrStopped for dead incompatible server.json, got %v", err)
+	}
+
+	liveListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check.NoError(t, err, "listen live")
+	defer liveListener.Close()
+	go func() {
+		for {
+			conn, err := liveListener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	writeEndpoint(liveListener.Addr().(*net.TCPAddr).Port)
+	_, err = client.Dial(ctx, home)
+	if err == nil || errors.Is(err, client.ErrStopped) || !strings.Contains(err.Error(), "incompatible xocode server protocol") {
+		t.Fatalf("expected incompatible protocol error for live listener, got %v", err)
+	}
+}
+
+func TestEventStreamSinceCursorResumesWithoutUnnecessaryResync(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	adapter := mock.New()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start")
+	defer srv.Close()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial")
+	defer c.Close()
+
+	proj, _, err := c.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "ensure project")
+	threadA, err := c.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Thread A",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+	})
+	check.NoError(t, err, "create thread A")
+	threadB, err := c.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Thread B",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+	})
+	check.NoError(t, err, "create thread B")
+
+	snap, err := c.LoadSnapshot(ctx)
+	check.NoError(t, err, "load snapshot")
+	if snap.SnapshotSequence <= 0 {
+		t.Fatalf("expected positive snapshot sequence, got %d", snap.SnapshotSequence)
+	}
+
+	atTip, unsubTip, err := c.SubscribeSince(ctx, snap.SnapshotSequence)
+	check.NoError(t, err, "subscribe at tip")
+	defer unsubTip()
+
+	_, err = c.Submit(ctx, domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(threadA.Thread.ID, domain.CmdThreadMetadataUpdate),
+		Title:       new("A v1"),
+	})
+	check.NoError(t, err, "rename A v1")
+	_, err = c.Submit(ctx, domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(threadB.Thread.ID, domain.CmdThreadMetadataUpdate),
+		Title:       new("B v1"),
+	})
+	check.NoError(t, err, "rename B v1")
+	_, err = c.Submit(ctx, domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(threadA.Thread.ID, domain.CmdThreadMetadataUpdate),
+		Title:       new("A v2"),
+	})
+	check.NoError(t, err, "rename A v2")
+
+	select {
+	case ev := <-atTip:
+		if ev.Type != tui.EventThreadUpdated || ev.ThreadID != threadA.Thread.ID {
+			t.Fatalf("expected live EventThreadUpdated without resync, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	unsubTip()
+
+	replayed, unsubReplay, err := c.SubscribeSince(ctx, snap.SnapshotSequence)
+	check.NoError(t, err, "subscribe behind tip")
+	defer unsubReplay()
+
+	var first, second tui.Event
+	select {
+	case first = <-replayed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case second = <-replayed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if first.Type != tui.EventThreadUpdated || first.ThreadID != threadB.Thread.ID {
+		t.Fatalf("expected interleaved replay to emit thread B first in ascending sequence order, got %+v", first)
+	}
+	if second.Type != tui.EventThreadUpdated || second.ThreadID != threadA.Thread.ID || second.Projection == nil || second.Projection.Thread.Title != "A v2" {
+		t.Fatalf("expected interleaved replay to emit thread A second with final state, got %+v", second)
+	}
+	if first.DurableSequence >= second.DurableSequence {
+		t.Fatalf("expected strictly ascending replay sequences, got %d then %d", first.DurableSequence, second.DurableSequence)
+	}
+	unsubReplay()
+
+	ahead, unsubAhead, err := c.SubscribeSince(ctx, snap.SnapshotSequence+1000)
+	check.NoError(t, err, "subscribe ahead of tip")
+	defer unsubAhead()
+
+	select {
+	case ev := <-ahead:
+		if ev.Type != tui.EventResync || ev.DurableSequence != second.DurableSequence {
+			t.Fatalf("expected EventResync resetting cursor to %d, got %+v", second.DurableSequence, ev)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	unsubAhead()
+
+	oldState := srv.App.StateVersion()
+	_, _, err = c.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "add second project")
+	if srv.App.StateVersion() == oldState {
+		t.Fatalf("expected StateVersion to advance after project creation")
+	}
+
+	staleStateBody, err := c.Request(ctx, fmt.Sprintf("events?since=%d&state=%d", second.DurableSequence, oldState), nil)
+	check.NoError(t, err, "request events with stale state version")
+	defer staleStateBody.Close()
+	var frame rpc.Frame
+	check.NoError(t, json.NewDecoder(staleStateBody).Decode(&frame), "decode stale state frame")
+	if frame.Event.Type != tui.EventResync {
+		t.Fatalf("expected EventResync when project/workflow state changed since %s, got %+v", strconv.FormatInt(oldState, 10), frame.Event)
 	}
 }

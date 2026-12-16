@@ -243,6 +243,8 @@ func (e *Engine) SubscribeProjections() *Subscription {
 	return e.sink.subscribe("", committedProjections)
 }
 
+func (e *Engine) ProjectVersion() int64 { return e.sink.ProjectVersion() }
+
 func (e *Engine) recordPersistenceFailure(err error) {
 	e.fail(fmt.Errorf("%w: %w", ErrPersistence, err))
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -164,9 +165,26 @@ type Runner struct {
 	sweepStop chan struct{}
 	sweepDone chan struct{}
 
-	subMu  sync.Mutex
-	nextID int
-	subs   map[int]chan Event
+	subMu    sync.Mutex
+	nextID   int
+	subs     map[int]*WorkflowSubscription
+	eventSeq atomic.Int64
+}
+
+type WorkflowSubscription struct {
+	ch      chan Event
+	dropped atomic.Uint64
+	close   func()
+}
+
+func (s *WorkflowSubscription) Events() <-chan Event { return s.ch }
+
+func (s *WorkflowSubscription) Dropped() uint64 { return s.dropped.Load() }
+
+func (s *WorkflowSubscription) Close() {
+	if s.close != nil {
+		s.close()
+	}
 }
 
 func NewRunner(st *store.Store, agentRunner AgentRunner, opts ...RunnerOption) *Runner {
@@ -176,7 +194,7 @@ func NewRunner(st *store.Store, agentRunner AgentRunner, opts ...RunnerOption) *
 		agentRunner: agentRunner,
 		now:         func() time.Time { return time.Now().UTC() },
 		active:      make(map[domain.WorkflowRunID]*activeRun),
-		subs:        make(map[int]chan Event),
+		subs:        make(map[int]*WorkflowSubscription),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -187,30 +205,39 @@ func NewRunner(st *store.Store, agentRunner AgentRunner, opts ...RunnerOption) *
 }
 
 func (r *Runner) Subscribe(buffer int) (<-chan Event, func()) {
+	sub := r.SubscribeTracked(buffer)
+	return sub.Events(), sub.Close
+}
+
+func (r *Runner) SubscribeTracked(buffer int) *WorkflowSubscription {
 	if buffer <= 0 {
 		buffer = 32
 	}
-	ch := make(chan Event, buffer)
+	sub := &WorkflowSubscription{ch: make(chan Event, buffer)}
 	r.subMu.Lock()
 	id := r.nextID
 	r.nextID++
-	r.subs[id] = ch
+	r.subs[id] = sub
 	r.subMu.Unlock()
 
 	var once sync.Once
-	return ch, func() {
+	sub.close = func() {
 		once.Do(func() {
 			r.subMu.Lock()
-			if c, ok := r.subs[id]; ok {
+			if s, ok := r.subs[id]; ok {
 				delete(r.subs, id)
-				close(c)
+				close(s.ch)
 			}
 			r.subMu.Unlock()
 		})
 	}
+	return sub
 }
 
+func (r *Runner) EventVersion() int64 { return r.eventSeq.Load() }
+
 func (r *Runner) emit(typ EventType, run domain.WorkflowRun, step *domain.WorkflowStep, ask *domain.WorkflowAsk) {
+	r.eventSeq.Add(1)
 	ev := Event{Type: typ, Run: run, Timestamp: r.now()}
 	if step != nil {
 		cp := *step
@@ -224,10 +251,11 @@ func (r *Runner) emit(typ EventType, run domain.WorkflowRun, step *domain.Workfl
 		r.onEvent(ev)
 	}
 	r.subMu.Lock()
-	for _, ch := range r.subs {
+	for _, sub := range r.subs {
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
+			sub.dropped.Add(1)
 		}
 	}
 	r.subMu.Unlock()

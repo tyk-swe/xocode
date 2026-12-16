@@ -218,4 +218,16 @@ const UICancelWorkflow Method[UICancelWorkflowInput, Empty] = "UICancelWorkflow"
 const UIAnswerWorkflowAsk Method[tui.AnswerWorkflowAskInput, Empty] = "UIAnswerWorkflowAsk"
 const UIResumeWorkflow Method[domain.WorkflowRunID, Empty] = "UIResumeWorkflow"
 
-const SaveConfig Method[string, Empty] = "SaveConfig"
+type ConfigEditSnapshot struct {
+	Data string
+	Hash string
+}
+
+type SaveConfigInput struct {
+	Data         string
+	ExpectedHash string
+	CreateOnly   bool `json:",omitempty"`
+}
+
+const ConfigForEdit Method[Empty, ConfigEditSnapshot] = "ConfigForEdit"
+const SaveConfig Method[SaveConfigInput, Empty] = "SaveConfig"

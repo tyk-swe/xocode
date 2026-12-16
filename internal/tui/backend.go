@@ -43,13 +43,14 @@ type WorkflowDefinition struct {
 }
 
 type Event struct {
-	Type       EventType
-	ThreadID   domain.ThreadID
-	Projection *domain.ThreadProjection
-	Shell      *domain.ThreadShell
-	Workflow   *WorkflowOverview
-	Message    string
-	Err        error
+	Type            EventType
+	DurableSequence int64
+	ThreadID        domain.ThreadID
+	Projection      *domain.ThreadProjection
+	Shell           *domain.ThreadShell
+	Workflow        *WorkflowOverview
+	Message         string
+	Err             error
 }
 
 type CreateThreadInput struct {

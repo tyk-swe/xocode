@@ -21,6 +21,7 @@ const tuiSubscribeBuffer = 128
 type TUIBackend struct {
 	app           *App
 	subscribeSize int
+	workflowSub   *workflow.WorkflowSubscription
 }
 
 var _ tui.Backend = (*TUIBackend)(nil)
@@ -209,7 +210,11 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	}
 	subCtx, cancel := context.WithCancel(ctx)
 	orchSub := b.app.engine.SubscribeProjections()
-	wfCh, wfUnsub := b.app.SubscribeWorkflows(64)
+	wfSub := b.workflowSub
+	if wfSub == nil {
+		wfSub = b.app.SubscribeWorkflowsTracked(64)
+	}
+	wfCh := wfSub.Events()
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
 		bufSize = tuiSubscribeBuffer
@@ -222,7 +227,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		once.Do(func() {
 			cancel()
 			orchSub.Close()
-			wfUnsub()
+			wfSub.Close()
 			<-done
 		})
 	}
@@ -245,6 +250,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 
 		orchCh := orchSub.Events()
 		var dropped uint64
+		var wfDropped uint64
 		for orchCh != nil || wfCh != nil || resyncPending {
 			var resyncCh chan<- tui.Event
 			if resyncPending {
@@ -270,6 +276,14 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 					wfCh = nil
 					continue
 				}
+				if total := wfSub.Dropped(); total != wfDropped {
+					wfDropped = total
+					resyncPending = true
+					continue
+				}
+				if resyncPending {
+					continue
+				}
 				overview := tui.WorkflowOverview{Run: wfEv.Run}
 				if detail, found, err := b.app.WorkflowRun(subCtx, wfEv.Run.ID); err == nil && found {
 					overview = tui.WorkflowOverview{Run: detail.Run, Steps: detail.Steps, Asks: detail.Asks}
@@ -284,17 +298,19 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 
 func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
 	if live.ProjectsChanged {
-		return tui.Event{Type: tui.EventResync}
+		return tui.Event{Type: tui.EventResync, DurableSequence: live.Event.Sequence}
 	}
 	if live.Event.Event.Type == domain.EventThreadDeleted {
 		return tui.Event{
-			Type:     tui.EventThreadDeleted,
-			ThreadID: live.ThreadID,
+			Type:            tui.EventThreadDeleted,
+			DurableSequence: live.Event.Sequence,
+			ThreadID:        live.ThreadID,
 		}
 	}
 	ev := tui.Event{
-		Type:     tui.EventThreadUpdated,
-		ThreadID: live.ThreadID,
+		DurableSequence: live.Event.Sequence,
+		Type:            tui.EventThreadUpdated,
+		ThreadID:        live.ThreadID,
 	}
 	if live.Projection != nil {
 		shell := domain.BuildThreadShell(*live.Projection)

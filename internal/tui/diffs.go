@@ -41,6 +41,7 @@ type diffScreen struct {
 	truncated bool
 	failure   string
 	revision  string
+	requestID uint64
 }
 
 const (
@@ -78,9 +79,10 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, nil
 	}
-	m.diff = &diffScreen{source: source, view: diffview.New(m.palette), revision: diffRevision(m.activeProj, source)}
+	requestID := m.nextRevision()
+	m.diff = &diffScreen{source: source, view: diffview.New(m.palette), revision: diffRevision(m.activeProj, source), requestID: requestID}
 	m.recalculateLayout()
-	return m, m.loadDiffCmd(source)
+	return m, m.loadDiffCmd(source, requestID)
 }
 
 func (m Model) closeDiff() Model {
@@ -89,11 +91,11 @@ func (m Model) closeDiff() Model {
 	return m
 }
 
-func (m Model) loadDiffCmd(source diffSource) tea.Cmd {
+func (m Model) loadDiffCmd(source diffSource, requestID uint64) tea.Cmd {
 	threadID, workdir, base, git := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch(), m.workspaceGit
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		result, err := fetchDiff(ctx, b, git, threadID, source, workdir, base)
-		return diffLoadedMsg{threadID: threadID, source: source, diff: result, err: err}
+		return diffLoadedMsg{threadID: threadID, source: source, requestID: requestID, diff: result, err: err}
 	})
 }
 
@@ -121,7 +123,7 @@ func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID 
 }
 
 func (m Model) applyDiff(msg diffLoadedMsg) Model {
-	if m.diff == nil || msg.threadID != m.activeThreadID || msg.source != m.diff.source {
+	if m.diff == nil || msg.threadID != m.activeThreadID || msg.source != m.diff.source || msg.requestID != m.diff.requestID {
 		return m
 	}
 	next := *m.diff
@@ -171,8 +173,9 @@ func (m Model) refreshDiff() (Model, tea.Cmd) {
 	}
 	next := *m.diff
 	next.revision = revision
+	next.requestID = m.nextRevision()
 	m.diff = &next
-	return m, m.loadDiffCmd(next.source)
+	return m, m.loadDiffCmd(next.source, next.requestID)
 }
 
 func (m Model) withDiffView(view diffview.View) Model {

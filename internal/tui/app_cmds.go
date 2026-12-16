@@ -102,10 +102,11 @@ type (
 		err     error
 	}
 	diffLoadedMsg struct {
-		threadID domain.ThreadID
-		source   diffSource
-		diff     *checkpoint.DiffResult
-		err      error
+		threadID  domain.ThreadID
+		source    diffSource
+		requestID uint64
+		diff      *checkpoint.DiffResult
+		err       error
 	}
 	commitsLoadedMsg struct {
 		threadID domain.ThreadID
@@ -225,6 +226,9 @@ func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {
 
 func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
 	revision, origin := m.nextRevision(), m.origin()
+	if !lost.hasOrigin {
+		lost.origin, lost.hasOrigin = origin, true
+	}
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.CreateThread(ctx, input)
 		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, err: err, lost: lost}
