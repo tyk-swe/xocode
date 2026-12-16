@@ -169,6 +169,62 @@ func (a *Adapter) cachedModelsAndDefault() ([]provider.ModelInfo, string) {
 	return merged, defModel
 }
 
+type liveProbeOutcome struct {
+	initResp *InitializeResponse
+	caps     AgentCapabilities
+}
+
+func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, error) {
+	cwd := strings.TrimSpace(a.cfg.Workdir)
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = wd
+		}
+	}
+
+	tr, err := SpawnTransport(ctx, ProcessSpec{
+		Command: a.cfg.Command,
+		Args:    a.cfg.Args,
+		Cwd:     cwd,
+		Env:     a.cfg.Env,
+	})
+	if err != nil {
+		return liveProbeOutcome{}, err
+	}
+
+	client := NewClient(tr, ClientOptions{
+		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
+	})
+	client.Start()
+	defer func() { _ = client.Close() }()
+
+	initResp, err := a.handshake(ctx, client)
+	if err != nil {
+		return liveProbeOutcome{}, err
+	}
+	caps := client.AgentCapabilities()
+	a.cacheDiscoveredCapabilities(caps)
+
+	resp, err := client.NewSession(ctx, cwd, nil)
+	if err != nil {
+		return liveProbeOutcome{initResp: initResp, caps: caps}, err
+	}
+
+	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels())
+	a.cacheModelSwitchSupport(client.SupportsModelSwitching())
+
+	if caps.SessionCapabilities != nil && resp.SessionID != "" {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		if caps.SessionCapabilities.Delete != nil {
+			_ = tr.Call(closeCtx, MethodSessionDelete, map[string]string{"sessionId": resp.SessionID}, nil)
+		} else if caps.SessionCapabilities.Close != nil {
+			_ = tr.Call(closeCtx, MethodSessionClose, map[string]string{"sessionId": resp.SessionID}, nil)
+		}
+		closeCancel()
+	}
+	return liveProbeOutcome{initResp: initResp, caps: caps}, nil
+}
+
 func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, error) {
 	discoverCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
@@ -178,49 +234,8 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		return provider.ModelCatalog{Models: models, DefaultModel: defModel, Source: "fallback"}
 	}
 
-	cwd := strings.TrimSpace(a.cfg.Workdir)
-	if cwd == "" {
-		if wd, err := os.Getwd(); err == nil {
-			cwd = wd
-		}
-	}
-
-	tr, err := SpawnTransport(discoverCtx, ProcessSpec{
-		Command: a.cfg.Command,
-		Args:    a.cfg.Args,
-		Cwd:     cwd,
-		Env:     a.cfg.Env,
-	})
-	if err != nil {
+	if _, err := a.runLiveSessionProbe(discoverCtx); err != nil {
 		return fallback(), nil
-	}
-
-	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
-	})
-	client.Start()
-	defer func() { _ = client.Close() }()
-
-	if _, err := a.handshake(discoverCtx, client); err != nil {
-		return fallback(), nil
-	}
-	a.cacheDiscoveredCapabilities(client.AgentCapabilities())
-	resp, err := client.NewSession(discoverCtx, cwd, nil)
-	if err != nil {
-		return fallback(), nil
-	}
-
-	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels())
-
-	caps := client.AgentCapabilities()
-	if caps.SessionCapabilities != nil && resp.SessionID != "" {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		if caps.SessionCapabilities.Delete != nil {
-			_ = tr.Call(closeCtx, MethodSessionDelete, map[string]string{"sessionId": resp.SessionID}, nil)
-		} else if caps.SessionCapabilities.Close != nil {
-			_ = tr.Call(closeCtx, MethodSessionClose, map[string]string{"sessionId": resp.SessionID}, nil)
-		}
-		closeCancel()
 	}
 
 	models, defModel := a.cachedModelsAndDefault()

@@ -1,9 +1,13 @@
 package acp
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 const (
@@ -564,7 +568,9 @@ type SessionNotification struct {
 
 type SessionUpdateEnvelope struct {
 	SessionUpdate string             `json:"sessionUpdate"`
-	Content       *ContentBlock      `json:"content,omitempty"`
+	Content       *ContentBlock      `json:"-"`
+	ContentBlocks []ContentBlock     `json:"-"`
+	RawContent    json.RawMessage    `json:"content,omitempty"`
 	MessageID     string             `json:"messageId,omitempty"`
 	ToolCallID    string             `json:"toolCallId,omitempty"`
 	Name          *string            `json:"name,omitempty"`
@@ -616,7 +622,7 @@ func ParseSessionUpdate(raw json.RawMessage) (*SessionUpdateEnvelope, error) {
 	switch disc.SessionUpdate {
 	case "tool_call", "tool_call_update":
 		var tc ToolCallUpdate
-		if err := json.Unmarshal(raw, &tc); err != nil {
+		if err := domain.UnmarshalWithNumbers(raw, &tc); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", disc.SessionUpdate, err)
 		}
 		env.ToolCallID, env.Name, env.Title, env.Kind, env.Status = tc.ToolCallID, tc.Name, tc.Title, tc.Kind, tc.Status
@@ -635,8 +641,53 @@ func ParseSessionUpdate(raw json.RawMessage) (*SessionUpdateEnvelope, error) {
 		if err := json.Unmarshal(raw, env); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", disc.SessionUpdate, err)
 		}
+		if err := decodeEnvelopeContent(env); err != nil {
+			return nil, fmt.Errorf("decode %s content: %w", disc.SessionUpdate, err)
+		}
 	}
 	return env, nil
+}
+
+func decodeEnvelopeContent(env *SessionUpdateEnvelope) error {
+	trimmed := bytes.TrimSpace(env.RawContent)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var blocks []ContentBlock
+		if err := json.Unmarshal(trimmed, &blocks); err != nil {
+			return err
+		}
+		env.ContentBlocks = blocks
+		if len(blocks) > 0 {
+			first := blocks[0]
+			env.Content = &first
+		}
+		return nil
+	}
+	var block ContentBlock
+	if err := json.Unmarshal(trimmed, &block); err != nil {
+		return err
+	}
+	env.Content = &block
+	env.ContentBlocks = []ContentBlock{block}
+	return nil
+}
+
+func (e *SessionUpdateEnvelope) DisplayText() string {
+	if len(e.ContentBlocks) > 0 {
+		parts := make([]string, 0, len(e.ContentBlocks))
+		for _, block := range e.ContentBlocks {
+			if txt := block.DisplayText(); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	if e.Content != nil {
+		return e.Content.DisplayText()
+	}
+	return ""
 }
 
 type PermissionOptionKind string

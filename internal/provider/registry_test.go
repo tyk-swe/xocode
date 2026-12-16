@@ -2,7 +2,9 @@ package provider_test
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -39,5 +41,41 @@ func TestRegistryRegisterListAndProbeAll(t *testing.T) {
 	reg.Unregister("alpha")
 	if _, ok := reg.Get("alpha"); ok {
 		t.Fatal("expected alpha to be unregistered")
+	}
+}
+
+func TestLineProcessExitsPromptlyWithInheritedPipes(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var lines []string
+	proc, err := provider.SpawnLineProcess(provider.LineProcessConfig{
+		Name:         "test-line-proc",
+		ExitLabel:    "test-line-proc",
+		WriteLabel:   "test",
+		Binary:       "/bin/sh",
+		Args:         []string{"-c", `(sleep 3 </dev/null &) ; printf 'hello\n' ; exit 0`},
+		MaxLineBytes: 64 * 1024,
+		StderrLimit:  4096,
+		DrainGrace:   100 * time.Millisecond,
+		OnLine:       func(trimmed []byte) { lines = append(lines, string(trimmed)) },
+	})
+	if err != nil {
+		t.Fatalf("SpawnLineProcess: %v", err)
+	}
+	proc.Start(ctx)
+
+	select {
+	case <-proc.Done():
+	case <-time.After(1500 * time.Millisecond):
+		_ = proc.Close()
+		t.Fatal("LineProcess hung waiting for EOF from grandchild holding inherited pipes")
+	}
+	if len(lines) != 1 || lines[0] != "hello" {
+		t.Fatalf("expected buffered stdout drained before exit, got %v (exitErr=%v)", lines, proc.CurrentExitError())
 	}
 }

@@ -392,3 +392,103 @@ func TestHandoffPreservesOriginalAndLatestRequestsAroundAnOversizeReply(t *testi
 		}
 	}
 }
+
+func TestChainedPortableHandoffsPreserveTruncationEvidence(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	tidA := domain.NewThreadID()
+	tidB := domain.NewThreadID()
+	tidC := domain.NewThreadID()
+	omittedItem := domain.NewTurnItemID()
+	wantRef := string(tidA) + "/" + string(omittedItem)
+
+	projA := &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tidA, Title: "Source A"},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tidA, Text: "Initial request"},
+			{ID: omittedItem, Type: domain.TurnItemAssistantMessage, ThreadID: tidA, Text: strings.Repeat("verbose step ", 800)},
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tidA, Text: "Latest request"},
+		},
+	}
+	first := BuildHandoffAt(projA, nil, 900, now)
+	if first.History == nil || first.History.Coverage != "truncated" || first.History.OmittedItems != 1 {
+		t.Fatalf("expected truncated first handoff with 1 omitted item, got %+v", first.History)
+	}
+
+	firstID := first.ID
+	projB := &domain.ThreadProjection{
+		Thread:          domain.AppThread{ID: tidB, Title: "Fork B"},
+		ContextHandoffs: []domain.ContextHandoff{*first},
+		ContextTransfers: []domain.ContextTransfer{{
+			ID:             domain.NewContextTransferID(),
+			Type:           domain.ContextTransferFork,
+			SourceThreadID: tidA,
+			TargetThreadID: tidB,
+			Status:         domain.ContextTransferResolvedPortable,
+			Resolution:     &domain.ContextTransferResolution{ContextHandoffID: &firstID},
+		}},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tidB, Text: "Follow up on B"},
+		},
+	}
+
+	second := BuildHandoffAt(projB, nil, 16000, now.Add(time.Minute))
+	if second.History == nil || second.History.Coverage != "truncated" || second.History.OmittedItems != 1 {
+		t.Fatalf("second handoff must preserve truncated coverage and count 1, got %+v", second.History)
+	}
+
+	secondID := second.ID
+	projC := &domain.ThreadProjection{
+		Thread:          domain.AppThread{ID: tidC, Title: "Fork C"},
+		ContextHandoffs: []domain.ContextHandoff{*second},
+		ContextTransfers: []domain.ContextTransfer{{
+			ID:             domain.NewContextTransferID(),
+			Type:           domain.ContextTransferFork,
+			SourceThreadID: tidB,
+			TargetThreadID: tidC,
+			Status:         domain.ContextTransferResolvedPortable,
+			Resolution:     &domain.ContextTransferResolution{ContextHandoffID: &secondID},
+		}},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemUserMessage, ThreadID: tidC, Text: "Follow up on C"},
+		},
+	}
+	third := BuildHandoffAt(projC, nil, 16000, now.Add(2*time.Minute))
+	if third.History == nil || third.History.Coverage != "truncated" || third.History.OmittedItems != 1 {
+		t.Fatalf("third-generation handoff must preserve truncated coverage and count 1, got %+v", third.History)
+	}
+	if !strings.Contains(third.SummaryText, wantRef) || strings.Contains(third.SummaryText, string(tidB)+"/"+string(omittedItem)) {
+		t.Fatalf("third-generation handoff must keep original thread ref %q, got:\n%s", wantRef, third.SummaryText)
+	}
+
+	dupID := domain.NewContextHandoffID()
+	dupHandoff := *second
+	dupHandoff.ID = dupID
+	tidD := domain.NewThreadID()
+	projDedup := &domain.ThreadProjection{
+		Thread:          domain.AppThread{ID: tidD, Title: "Dedup"},
+		ContextHandoffs: []domain.ContextHandoff{*second, dupHandoff},
+		ContextTransfers: []domain.ContextTransfer{
+			{
+				ID:             domain.NewContextTransferID(),
+				Type:           domain.ContextTransferFork,
+				SourceThreadID: tidB,
+				TargetThreadID: tidD,
+				Status:         domain.ContextTransferResolvedPortable,
+				Resolution:     &domain.ContextTransferResolution{ContextHandoffID: &secondID},
+			},
+			{
+				ID:             domain.NewContextTransferID(),
+				Type:           domain.ContextTransferMergeBack,
+				SourceThreadID: tidB,
+				TargetThreadID: tidD,
+				Status:         domain.ContextTransferResolvedPortable,
+				Resolution:     &domain.ContextTransferResolution{ContextHandoffID: &dupID},
+			},
+		},
+	}
+	deduped := BuildHandoffAt(projDedup, nil, 16000, now.Add(3*time.Minute))
+	if deduped.History == nil || deduped.History.OmittedItems != 1 {
+		t.Fatalf("duplicate inherited omitted item must not be double-counted, got %+v", deduped.History)
+	}
+}

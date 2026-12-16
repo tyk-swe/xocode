@@ -99,22 +99,51 @@ func addTypedTool[In, Out any](
 	call := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		in, err := decodeArguments[In](tool.Name, contract, req.Params.Arguments)
 		if err != nil {
-			return errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err)), nil
+			res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err))
+			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+			return res, nil
 		}
 		out, err := fn(ctx, in)
 		if err != nil {
-			return errorToolResult(err), nil
+			res := errorToolResult(err)
+			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+			return res, nil
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {
-			return errorToolResult(err), nil
+			res := errorToolResult(err)
+			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+			return res, nil
 		}
-		return &mcp.CallToolResult{
+		res := &mcp.CallToolResult{
 			Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
 			StructuredContent: json.RawMessage(encoded),
-		}, nil
+		}
+		recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+		return res, nil
 	}
 	b.tools = append(b.tools, registeredTool{Tool: &declared, enabled: enabled, call: call})
+}
+
+func recordToolResult(cache *provider.ToolOutputCache, toolName string, rawArgs json.RawMessage, res *mcp.CallToolResult) {
+	if cache == nil || res == nil {
+		return
+	}
+	var out string
+	for _, content := range res.Content {
+		if text, ok := content.(*mcp.TextContent); ok && text.Text != "" {
+			if out != "" {
+				out += "\n"
+			}
+			out += text.Text
+		}
+	}
+	if out == "" && res.StructuredContent != nil {
+		if encoded, err := json.Marshal(res.StructuredContent); err == nil {
+			out = string(encoded)
+		}
+	}
+	cache.Record(toolName, rawArgs, out)
 }
 
 func decodeArguments[In any](name string, contract toolContract, raw json.RawMessage) (In, error) {
@@ -260,16 +289,23 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 			Name:        ToolCallName,
 			Description: "Run a deferred xocode tool by name with its JSON arguments.",
 			Annotations: openWorldAnnotations(false, true),
-		}, func(ctx context.Context, _ *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
 			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
 			if idx < 0 || !b.tools[idx].enabled {
-				return errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name)), nil, nil
+				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
 			}
 			rawArgs, err := json.Marshal(in.Arguments)
 			if err != nil {
-				return errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err)), nil, nil
+				res := errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err))
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
 			}
 			res, err := b.tools[idx].call(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
+			if err == nil {
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+			}
 			return res, nil, err
 		})
 	}

@@ -154,8 +154,90 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSemverIdentChar(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-'
+}
+
+func isValidSemverIdent(s string, rejectNumericLeadingZero bool) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isSemverIdentChar(s[i]) {
+			return false
+		}
+	}
+	if rejectNumericLeadingZero && isDigitsOnly(s) && len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	return true
+}
+
+func isStrictSemverToken(token string) bool {
+	tok := strings.TrimPrefix(strings.TrimSpace(token), "v")
+	if tok == "" {
+		return false
+	}
+	coreAndPre := tok
+	if beforeBuild, build, hasBuild := strings.Cut(tok, "+"); hasBuild {
+		if build == "" || strings.Contains(build, "+") {
+			return false
+		}
+		for _, ident := range strings.Split(build, ".") {
+			if !isValidSemverIdent(ident, false) {
+				return false
+			}
+		}
+		coreAndPre = beforeBuild
+	}
+	core := coreAndPre
+	if beforePre, pre, hasPre := strings.Cut(coreAndPre, "-"); hasPre {
+		if pre == "" {
+			return false
+		}
+		for _, ident := range strings.Split(pre, ".") {
+			if !isValidSemverIdent(ident, true) {
+				return false
+			}
+		}
+		core = beforePre
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if !isDigitsOnly(part) || (len(part) > 1 && part[0] == '0') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasValidCodexSemver(version string) bool {
+	for _, field := range strings.Fields(version) {
+		cleaned := strings.Trim(field, "(),;[]")
+		if isStrictSemverToken(cleaned) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
-	return provider.ProbeCLI(ctx, provider.ProbeCLISpec{
+	res := provider.ProbeCLI(ctx, provider.ProbeCLISpec{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverCodex,
 		DisplayName:  a.cfg.DisplayName,
@@ -168,6 +250,23 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 		Curated:      CuratedModels(),
 		Capabilities: a.Capabilities(),
 	})
+	if !res.Available {
+		return res
+	}
+	if !hasValidCodexSemver(res.Version) {
+		res.Available = false
+		res.Detail = "Codex CLI version output is unrecognized"
+		res.Error = fmt.Sprintf("unrecognized codex --version output: %q", res.Version)
+		return res
+	}
+	helpArgs := append(buildAppServerArgs(a.cfg.Args, a.cfg.ExtraArgs), "--help")
+	if _, err := provider.ProbeCommandExact(ctx, res.ExecutablePath, helpArgs, a.cfg.Env); err != nil {
+		res.Available = false
+		res.Detail = "Codex CLI found but app-server interface is unavailable"
+		res.Error = err.Error()
+		return res
+	}
+	return res
 }
 
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
@@ -186,6 +285,8 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		activeByNative:    make(map[string]*activeTurnState),
 		activeByAppID:     make(map[domain.ProviderTurnID]*activeTurnState),
 		pendingByThread:   make(map[string]*activeTurnState),
+		settledNative:     make(map[string]struct{}),
+		earlyCompletions:  make(map[string]TurnCompletedNotification),
 		ownThreads:        make(map[string]struct{}),
 		toolThreads:       make(map[string]*provider.ToolServer),
 		threadModel:       make(map[string]string),
@@ -371,6 +472,10 @@ type Session struct {
 	activeByNative    map[string]*activeTurnState
 	activeByAppID     map[domain.ProviderTurnID]*activeTurnState
 	pendingByThread   map[string]*activeTurnState
+	settledNative     map[string]struct{}
+	settledOrder      []string
+	earlyCompletions  map[string]TurnCompletedNotification
+	earlyCompOrder    []string
 	ownThreads        map[string]struct{}
 	toolThreads       map[string]*provider.ToolServer
 	threadModel       map[string]string
@@ -627,10 +732,16 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	s.threadEffort[nativeThreadID] = effort
 	delete(s.pendingByThread, nativeThreadID)
 	settled := turn.settled.Load()
+	var buffered *TurnCompletedNotification
 	if nativeTurnID != "" {
 		turn.nativeTurnID = nativeTurnID
 		if !settled {
 			s.activeByNative[nativeTurnID] = turn
+			if early, ok := s.earlyCompletions[nativeTurnID]; ok {
+				delete(s.earlyCompletions, nativeTurnID)
+				cp := early
+				buffered = &cp
+			}
 		}
 	}
 	if res.Turn.StartedAt != nil {
@@ -645,6 +756,9 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	ev := turn.scope.Event(provider.EventTurnStarted)
 	ev.ProviderTurn = turn.scope.ProviderTurn(domain.ProviderTurnRunning, model, nil, nativeTurnID)
 	s.emit(ev)
+	if buffered != nil {
+		s.finishTurn(turn, buffered.Turn)
+	}
 	return nil
 }
 
@@ -1000,12 +1114,48 @@ func (s *Session) registerHandlers(c *Client) {
 	c.HandleServerRequest("mcpServer/elicitation/request", s.onElicitationRequest)
 }
 
+func (s *Session) recordSettledNativeLocked(nativeTurnID string) {
+	if nativeTurnID == "" {
+		return
+	}
+	if _, exists := s.settledNative[nativeTurnID]; exists {
+		return
+	}
+	const maxSettledNative = 1024
+	if len(s.settledOrder) >= maxSettledNative {
+		evict := s.settledOrder[0]
+		s.settledOrder = s.settledOrder[1:]
+		delete(s.settledNative, evict)
+	}
+	s.settledNative[nativeTurnID] = struct{}{}
+	s.settledOrder = append(s.settledOrder, nativeTurnID)
+}
+
+func (s *Session) bufferEarlyCompletionLocked(n TurnCompletedNotification) {
+	if n.Turn.ID == "" {
+		return
+	}
+	if _, exists := s.earlyCompletions[n.Turn.ID]; !exists {
+		const maxEarly = 128
+		if len(s.earlyCompOrder) >= maxEarly {
+			evict := s.earlyCompOrder[0]
+			s.earlyCompOrder = s.earlyCompOrder[1:]
+			delete(s.earlyCompletions, evict)
+		}
+		s.earlyCompOrder = append(s.earlyCompOrder, n.Turn.ID)
+	}
+	s.earlyCompletions[n.Turn.ID] = n
+}
+
 func (s *Session) findActiveTurn(threadID, nativeTurnID string) *activeTurnState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if nativeTurnID != "" {
 		if t, ok := s.activeByNative[nativeTurnID]; ok {
 			return t
+		}
+		if _, settled := s.settledNative[nativeTurnID]; settled {
+			return nil
 		}
 	}
 	if threadID != "" {
@@ -1017,7 +1167,9 @@ func (s *Session) findActiveTurn(threadID, nativeTurnID string) *activeTurnState
 			}
 			return t
 		}
-		return s.activeTurnForThreadLocked(threadID, false)
+		if nativeTurnID == "" {
+			return s.activeTurnForThreadLocked(threadID, false)
+		}
 	}
 	return nil
 }
@@ -1027,8 +1179,23 @@ func (s *Session) onTurnStarted(params json.RawMessage) {
 	if json.Unmarshal(params, &n) != nil || s.startAgentTurn(n.ThreadID, n.Turn.ID) {
 		return
 	}
-	if turn := s.findActiveTurn(n.ThreadID, n.Turn.ID); turn != nil {
-		s.markTurnStarted(turn, n.Turn.ID)
+	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
+	if turn == nil {
+		return
+	}
+	s.markTurnStarted(turn, n.Turn.ID)
+	var buffered *TurnCompletedNotification
+	if n.Turn.ID != "" {
+		s.mu.Lock()
+		if early, ok := s.earlyCompletions[n.Turn.ID]; ok {
+			delete(s.earlyCompletions, n.Turn.ID)
+			cp := early
+			buffered = &cp
+		}
+		s.mu.Unlock()
+	}
+	if buffered != nil {
+		s.finishTurn(turn, buffered.Turn)
 	}
 }
 
@@ -1037,21 +1204,38 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 	if json.Unmarshal(params, &n) != nil || s.endAgentTurn(n.ThreadID, n.Turn) {
 		return
 	}
-	turn := s.findActiveTurn(n.ThreadID, n.Turn.ID)
+	var turn *activeTurnState
+	s.mu.Lock()
+	if n.Turn.ID != "" {
+		if t, ok := s.activeByNative[n.Turn.ID]; ok {
+			turn = t
+		} else if _, settled := s.settledNative[n.Turn.ID]; !settled {
+			if s.pendingByThread[n.ThreadID] != nil {
+				s.bufferEarlyCompletionLocked(n)
+			}
+		}
+	} else if n.ThreadID != "" {
+		turn = s.activeTurnForThreadLocked(n.ThreadID, false)
+	}
+	s.mu.Unlock()
 	if turn == nil {
 		return
 	}
+	s.finishTurn(turn, n.Turn)
+}
 
+func (s *Session) finishTurn(turn *activeTurnState, completed TurnObject) {
 	s.mu.Lock()
 	if !turn.settled.CompareAndSwap(false, true) {
 		s.mu.Unlock()
 		return
 	}
-	if n.Turn.ID != "" {
-		turn.nativeTurnID = n.Turn.ID
+	if completed.ID != "" {
+		turn.nativeTurnID = completed.ID
 	}
 	nativeTurnID := turn.nativeTurnID
 	delete(s.activeByNative, nativeTurnID)
+	s.recordSettledNativeLocked(nativeTurnID)
 	delete(s.pendingByThread, turn.nativeThreadID)
 	snap, latestErr := s.rateLimitSnap, turn.latestError
 	if len(s.activeByNative) == 0 && len(s.pendingByThread) == 0 {
@@ -1073,11 +1257,11 @@ func (s *Session) onTurnCompleted(params json.RawMessage) {
 	var domFailure *domain.ProviderFailure
 
 	switch {
-	case n.Turn.Status == "interrupted" || (n.Turn.Status != "failed" && turn.interruptReq.Load()):
+	case completed.Status == "interrupted" || (completed.Status != "failed" && turn.interruptReq.Load()):
 		termStatus, turnStatus, toolStatus = domain.RunStatusInterrupted, domain.ProviderTurnInterrupted, domain.TurnItemStatusInterrupted
-	case n.Turn.Status == "failed":
+	case completed.Status == "failed":
 		termStatus, turnStatus, toolStatus = domain.RunStatusFailed, domain.ProviderTurnFailed, domain.TurnItemStatusFailed
-		errPayload := cmp.Or(n.Turn.Error, latestErr)
+		errPayload := cmp.Or(completed.Error, latestErr)
 		classified := ClassifyTurnError(errPayload, now, snap)
 		retryable := classified.Retryable
 		domFailure = &domain.ProviderFailure{

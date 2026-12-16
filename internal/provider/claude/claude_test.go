@@ -3111,3 +3111,85 @@ func TestACommandLeavesTheWaitListWhenItsProviderStopsReportingIt(t *testing.T) 
 		}
 	}
 }
+
+func TestFailedSteerWriteSettlesDeferredResult(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	adapter := newFakeClaudeAdapter(t, "stream_text")
+	sessHandle, err := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+		ThreadID:      domain.NewThreadID(),
+		RuntimePolicy: provider.RuntimePolicy{Cwd: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	sess := sessHandle.(*Session)
+	defer sess.Close(context.Background())
+
+	client, err := StartClient(context.Background(), LaunchOptions{
+		Binary:    adapter.cfg.Binary,
+		ExtraArgs: adapter.cfg.ExtraArgs,
+		CWD:       t.TempDir(),
+		Env:       adapter.cfg.Env,
+	}, ClientHooks{})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	defer client.Close()
+
+	turnID := domain.NewProviderTurnID()
+	pt := domain.ProviderThread{
+		ID:              domain.NewProviderThreadID(),
+		Driver:          domain.DriverClaude,
+		NativeThreadRef: &domain.ProviderRef{Driver: domain.DriverClaude, NativeID: "sess_defer", Strength: domain.NativeRefStrong},
+	}
+	input := makeTurnInput(sess.threadID, pt, "initial", provider.RuntimePolicy{}, "")
+	turn := &activeTurnState{
+		input:          input,
+		scope:          provider.NewTurnScope(domain.DriverClaude, input, turnID, now),
+		providerTurnID: turnID,
+		startedAt:      now,
+		turnStartedCh:  make(chan struct{}),
+		commands:       map[string]bool{"cmd_initial": true},
+		streamBlocks:   make(map[int]*activeStreamBlock),
+		openTools:      make(map[string]*activeToolState),
+		deferredResult: &ResultMessage{Subtype: "success", Result: "done"},
+	}
+
+	sess.mu.Lock()
+	sess.client = client
+	sess.nativeSessID = "sess_defer"
+	sess.reportsCommand = true
+	sess.activeTurn = turn
+	sess.turnsByID[turnID] = turn
+	sess.mu.Unlock()
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	steerErr := sess.SteerTurn(cancelledCtx, provider.SteerTurnInput{
+		ThreadID:       sess.threadID,
+		RunID:          input.RunID,
+		ProviderThread: pt,
+		ProviderTurnID: turnID,
+		Message:        provider.TurnMessage{MessageID: domain.NewMessageID(), Text: "steer"},
+	})
+	if steerErr == nil {
+		t.Fatal("expected SteerTurn error with cancelled context")
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sess.Events():
+			if ev.Type == provider.EventTurnTerminal {
+				if ev.TerminalStatus != domain.RunStatusCompleted {
+					t.Fatalf("expected deferred result settled as completed, got %s", ev.TerminalStatus)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for deferred result to settle after failed SteerTurn write")
+		}
+	}
+}

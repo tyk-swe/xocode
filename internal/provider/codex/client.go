@@ -55,18 +55,31 @@ type Client struct {
 	activeReqSlots chan struct{}
 }
 
+func buildAppServerArgs(baseArgs, extraArgs []string) []string {
+	if len(baseArgs) > 0 {
+		args := make([]string, 0, len(baseArgs)+len(extraArgs))
+		args = append(args, baseArgs...)
+		args = append(args, extraArgs...)
+		return args
+	}
+	if len(extraArgs) > 0 && strings.HasPrefix(extraArgs[0], "-test.") {
+		args := make([]string, 0, len(extraArgs)+1)
+		args = append(args, extraArgs...)
+		args = append(args, "app-server")
+		return args
+	}
+	args := make([]string, 0, 1+len(extraArgs))
+	args = append(args, "app-server")
+	args = append(args, extraArgs...)
+	return args
+}
+
 func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*Client, error) {
 	binary := strings.TrimSpace(opts.Binary)
 	if binary == "" {
 		binary = "codex"
 	}
-	baseArgs := opts.Args
-	if len(baseArgs) == 0 {
-		baseArgs = []string{"app-server"}
-	}
-	args := make([]string, 0, len(baseArgs)+len(opts.ExtraArgs))
-	args = append(args, baseArgs...)
-	args = append(args, opts.ExtraArgs...)
+	args := buildAppServerArgs(opts.Args, opts.ExtraArgs)
 
 	c := &Client{
 		pending:             make(map[string]pendingCall),

@@ -755,6 +755,7 @@ func runFakeACPAgent(scenario string) {
 						"loadSession": true,
 						"promptCapabilities": map[string]any{
 							"image":           true,
+							"audio":           scenario == "echo_audio_prompt",
 							"embeddedContext": true,
 						},
 						"mcpCapabilities": map[string]any{
@@ -807,6 +808,13 @@ func runFakeACPAgent(scenario string) {
 						},
 					},
 				}
+			} else if scenario == "model_switch_noop" {
+				res = map[string]any{
+					"sessionId": "sess-noop-1",
+					"configOptions": []map[string]any{
+						fakeModelOption("A", "B"),
+					},
+				}
 			} else if scenario == "config_options_bool_thinking" {
 				res = map[string]any{
 					"sessionId": "sess-bool-1",
@@ -856,6 +864,10 @@ func runFakeACPAgent(scenario string) {
 					_ = os.WriteFile(saved, []byte(value), 0o600)
 				}
 				sendResult(msg.ID, map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
+				continue
+			}
+			if scenario == "model_switch_noop" {
+				sendResult(msg.ID, map[string]any{"configOptions": []map[string]any{fakeModelOption("A", "B")}})
 				continue
 			}
 			valRaw, _ := json.Marshal(req.Value)
@@ -916,6 +928,10 @@ func runFakeACPAgent(scenario string) {
 				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32603, Message: "model is not available"}})
 				continue
 			}
+			if scenario == "model_switch_unsupported" && msg.Method == MethodSessionSetModel {
+				send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: NewRPCError(ErrCodeMethodNotFound, "session/set_model not supported")})
+				continue
+			}
 			sendResult(msg.ID, map[string]any{})
 
 		case MethodSessionPrompt:
@@ -960,7 +976,132 @@ func runFakeACPAgent(scenario string) {
 				if scenario == "echo_context" && text == "/compact" {
 					sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "compaction_update", "status": "completed"})
 				}
-				if scenario == "echo_prompt" || scenario == "echo_context" {
+				if scenario == "full_updates_and_limits" {
+					sendUpdate("sess-foreign", map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "m-foreign",
+						"content":       map[string]any{"type": "text", "text": "LEAKED"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "m1",
+						"content":       map[string]any{"type": "text", "text": "draft"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message",
+						"messageId":     "m1",
+						"content": []map[string]any{
+							{"type": "text", "text": "final line 1"},
+							{"type": "text", "text": "final line 2"},
+						},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "m1",
+						"content":       map[string]any{"type": "text", "text": " + suffix"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought",
+						"messageId":     "th1",
+						"content":       []map[string]any{{"type": "text", "text": "thought one draft"}},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought",
+						"messageId":     "th2",
+						"content":       []map[string]any{{"type": "text", "text": "thought two"}},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought",
+						"messageId":     "th1",
+						"content":       []map[string]any{{"type": "text", "text": "thought one final"}},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "user_message",
+						"messageId":     "u1",
+						"content":       []map[string]any{{"type": "text", "text": "normalized prompt"}},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-open",
+						"title":         "still running",
+						"kind":          "execute",
+						"status":        "in_progress",
+					})
+					stop := StopReasonMaxTokens
+					if strings.Contains(text, "max_turn_requests") {
+						stop = StopReasonMaxTurnRequests
+					}
+					sendResult(idCopy, PromptResponse{StopReason: stop})
+					return
+				}
+				if scenario == "interleaved_chunks" {
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "msg-a",
+						"content":       map[string]any{"type": "text", "text": "first"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "msg-b",
+						"content":       map[string]any{"type": "text", "text": "second"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"messageId":     "msg-a",
+						"content":       map[string]any{"type": "text", "text": "third"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"messageId":     "th-a",
+						"content":       map[string]any{"type": "text", "text": "think1"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"messageId":     "th-b",
+						"content":       map[string]any{"type": "text", "text": "think2"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"messageId":     "th-a",
+						"content":       map[string]any{"type": "text", "text": "think3"},
+					})
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
+					return
+				}
+				if scenario == "mcp_backfill" {
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-direct",
+						"name":          "mcp__xo-code__task_status",
+						"status":        "completed",
+						"rawInput":      map[string]any{"taskId": "t1"},
+						"rawOutput":     "direct-t1-output",
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-backfill",
+						"name":          "mcp__xo-code__task_status",
+						"status":        "completed",
+						"rawInput":      map[string]any{"taskId": "t2"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-mismatch",
+						"name":          "mcp__xo-code__task_status",
+						"status":        "completed",
+						"rawInput":      map[string]any{"taskId": "t-other"},
+					})
+					sendUpdate(req.SessionID, map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-bigint",
+						"name":          "mcp__xo-code__task_status",
+						"status":        "completed",
+						"rawInput":      json.RawMessage(`{"id":9007199254740993}`),
+					})
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
+					return
+				}
+				if scenario == "echo_prompt" || scenario == "echo_audio_prompt" || scenario == "echo_context" {
 					blocks, _ := json.Marshal(req.Prompt)
 					sendText(string(blocks))
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})

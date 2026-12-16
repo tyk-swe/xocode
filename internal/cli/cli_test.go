@@ -774,7 +774,7 @@ func TestLocalProviderRegistrationFollowsPathAndExplicitSettings(t *testing.T) {
 		}
 		return provider.ProbeResult{}
 	}
-	if p := probe(); p.Driver != domain.DriverACP || !p.Available || p.ExecutablePath != exe {
+	if p := probe(); p.Driver != domain.DriverACP || !p.Installed || p.ExecutablePath != exe {
 		t.Fatalf("the server did not register the installed agent, got %+v", p)
 	}
 	if _, err := os.Stat(config.ConfigPath(home)); !errors.Is(err, os.ErrNotExist) {
@@ -802,16 +802,19 @@ func TestLocalProviderRegistrationFollowsPathAndExplicitSettings(t *testing.T) {
 		t.Fatal("the disabled local agent was still available")
 	}
 	mustRunCLI(t, home, nil, "provider", "enable", "opencode")
-	if !probe().Available {
-		t.Fatal("the local agent was not available after re-enabling it")
+	if !probe().Installed {
+		t.Fatal("the local agent was not registered after re-enabling it")
 	}
 }
 
 func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
-	agent, err := os.Executable()
-	check.NoError(t, err)
+	agent := filepath.Join(t.TempDir(), "fake-acp-agent")
+	if runtime.GOOS == "windows" {
+		agent += ".exe"
+	}
+	check.NoError(t, os.WriteFile(agent, nil, 0o700))
 	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %[1]q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %[1]q\n\n[providers.pi]\ndriver = \"pi\"\ncommand = %[1]q\n", agent)
 	check.NoError(t, os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600))
 	mustRunCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key")
@@ -834,7 +837,7 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 		{"pi", []domain.RuntimeMode{domain.RuntimeModeFullAccess}, false},
 	} {
 		i := slices.IndexFunc(probes, func(p provider.ProbeResult) bool { return p.InstanceID == want.id })
-		if i < 0 || !probes[i].Available || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) || probes[i].Capabilities.Approvals.SupportsCommandApproval != want.approvals {
+		if i < 0 || !probes[i].Installed || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) || probes[i].Capabilities.Approvals.SupportsCommandApproval != want.approvals {
 			t.Fatalf("provider status should list %s with runtime modes %v and command approvals %v, got:\n%s", want.id, want.modes, want.approvals, out)
 		}
 	}
@@ -851,7 +854,7 @@ func TestProviderInstallAddsARegistryAgentAndKeepsYourSettingsWhenItUpdates(t *t
 		var buf bytes.Buffer
 		gz := gzip.NewWriter(&buf)
 		tw := tar.NewWriter(gz)
-		body := "#!/bin/sh\necho " + version + "\n"
+		body := "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"demo\",\"version\":\"" + version + "\"}}}\\n' ;;\n    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}\\n' ;;\n  esac\ndone\n"
 		check.NoError(t, tw.WriteHeader(&tar.Header{Name: "dist/agent", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}))
 		if _, err := tw.Write([]byte(body)); err != nil {
 			t.Fatal(err)

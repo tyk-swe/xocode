@@ -176,7 +176,23 @@ func ReadBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	}
 }
 
-func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
+func ProbeCommandExact(ctx context.Context, binary string, args, env []string) (string, error) {
+	bin := strings.TrimSpace(binary)
+	probeCtx, cancel := WithDefaultTimeout(ctx, probeDefaultTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(probeCtx, bin, args...)
+	if effectiveEnv := EnsureBaseEnv(env); len(effectiveEnv) > 0 {
+		cmd.Env = effectiveEnv
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%s %s failed: %w (%s)", bin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func ProbeCommand(ctx context.Context, binary string, extraArgs, probeArgs, env []string) (string, error) {
 	bin := strings.TrimSpace(binary)
 	probeCtx, cancel := WithDefaultTimeout(ctx, probeDefaultTimeout)
 	defer cancel()
@@ -189,29 +205,36 @@ func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []
 		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			return "", fmt.Errorf("%s --version failed: %w (%s)", bin, err, strings.TrimSpace(string(out)))
+			return "", fmt.Errorf("%s %s failed: %w (%s)", bin, strings.Join(probeArgs, " "), err, strings.TrimSpace(string(out)))
 		}
-		version := strings.TrimSpace(string(out))
-		if idx := strings.IndexByte(version, '\n'); idx >= 0 {
-			version = strings.TrimSpace(version[:idx])
-		}
-		return version, nil
+		return strings.TrimSpace(string(out)), nil
 	}
 
 	if len(extraArgs) == 0 {
-		return run([]string{"--version"})
+		return run(probeArgs)
 	}
-	args := make([]string, 0, len(extraArgs)+1)
+	args := make([]string, 0, len(extraArgs)+len(probeArgs))
 	args = append(args, extraArgs...)
-	args = append(args, "--version")
-	version, err := run(args)
+	args = append(args, probeArgs...)
+	out, err := run(args)
 	if err == nil || isTestHarnessArgs(extraArgs) {
-		return version, err
+		return out, err
 	}
-	if fallback, fallbackErr := run([]string{"--version"}); fallbackErr == nil {
+	if fallback, fallbackErr := run(probeArgs); fallbackErr == nil {
 		return fallback, nil
 	}
 	return "", err
+}
+
+func ProbeVersion(ctx context.Context, binary string, extraArgs []string, env []string) (string, error) {
+	out, err := ProbeCommand(ctx, binary, extraArgs, []string{"--version"}, env)
+	if err != nil {
+		return "", err
+	}
+	if idx := strings.IndexByte(out, '\n'); idx >= 0 {
+		out = strings.TrimSpace(out[:idx])
+	}
+	return out, nil
 }
 
 func isTestHarnessArgs(args []string) bool {

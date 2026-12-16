@@ -232,13 +232,20 @@ func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) 
 	return b, nil
 }
 
-func (t *Transport) Call(ctx context.Context, method string, params any, out any) error {
+type PendingCall struct {
+	transport *Transport
+	method    string
+	idKey     string
+	resCh     chan rpcResult
+}
+
+func (t *Transport) StartCall(ctx context.Context, method string, params any) (*PendingCall, error) {
 	if err := t.TerminationError(); err != nil {
-		return err
+		return nil, err
 	}
 	paramsRaw, err := marshalRPCParams("params", method, params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	id := t.nextID.Add(1)
@@ -249,7 +256,7 @@ func (t *Transport) Call(ctx context.Context, method string, params any, out any
 	t.pendingMu.Lock()
 	if err := t.TerminationError(); err != nil {
 		t.pendingMu.Unlock()
-		return err
+		return nil, err
 	}
 	t.pending[idKey] = resCh
 	t.pendingMu.Unlock()
@@ -261,30 +268,47 @@ func (t *Transport) Call(ctx context.Context, method string, params any, out any
 		Params:  paramsRaw,
 	}); err != nil {
 		t.removePending(idKey)
-		return err
+		return nil, err
 	}
 
+	return &PendingCall{
+		transport: t,
+		method:    method,
+		idKey:     idKey,
+		resCh:     resCh,
+	}, nil
+}
+
+func (p *PendingCall) Wait(ctx context.Context, out any) error {
 	select {
-	case res := <-resCh:
+	case res := <-p.resCh:
 		if res.err != nil {
 			return res.err
 		}
 		if out != nil && len(res.result) > 0 && string(res.result) != "null" {
 			if err := json.Unmarshal(res.result, out); err != nil {
-				return fmt.Errorf("unmarshal result for %s: %w", method, err)
+				return fmt.Errorf("unmarshal result for %s: %w", p.method, err)
 			}
 		}
 		return nil
 	case <-ctx.Done():
-		t.removePending(idKey)
+		p.transport.removePending(p.idKey)
 		return ctx.Err()
-	case <-t.done:
-		t.removePending(idKey)
-		if err := t.TerminationError(); err != nil {
+	case <-p.transport.done:
+		p.transport.removePending(p.idKey)
+		if err := p.transport.TerminationError(); err != nil {
 			return err
 		}
 		return io.EOF
 	}
+}
+
+func (t *Transport) Call(ctx context.Context, method string, params any, out any) error {
+	call, err := t.StartCall(ctx, method, params)
+	if err != nil {
+		return err
+	}
+	return call.Wait(ctx, out)
 }
 
 func (t *Transport) Notify(ctx context.Context, method string, params any) error {
