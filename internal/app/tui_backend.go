@@ -208,7 +208,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		ctx = context.Background()
 	}
 	subCtx, cancel := context.WithCancel(ctx)
-	orchSub := b.app.SubscribeAll()
+	orchSub := b.app.engine.SubscribeProjections()
 	wfCh, wfUnsub := b.app.SubscribeWorkflows(64)
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {

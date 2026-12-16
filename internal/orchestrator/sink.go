@@ -13,6 +13,14 @@ import (
 
 const defaultSubscriberBuffer = 256
 
+type subscriptionMode uint8
+
+const (
+	everyEvent subscriptionMode = iota
+	committedProjections
+	wakeOnly
+)
+
 type LiveEvent struct {
 	ProjectsChanged bool
 	Sequence        int64
@@ -24,6 +32,8 @@ type LiveEvent struct {
 type Subscription struct {
 	id        uint64
 	threadID  domain.ThreadID
+	mode      subscriptionMode
+	commandID domain.CommandID
 	ch        chan LiveEvent
 	dropped   atomic.Uint64
 	sink      *EventSink
@@ -80,14 +90,24 @@ func (s *EventSink) SetWakeCallback(fn func()) {
 	s.wakeMu.Unlock()
 }
 
-func (s *EventSink) Subscribe(threadID domain.ThreadID) *Subscription { return s.subscribe(threadID) }
+func (s *EventSink) Subscribe(threadID domain.ThreadID) *Subscription {
+	return s.subscribe(threadID, everyEvent)
+}
 
-func (s *EventSink) SubscribeAll() *Subscription { return s.subscribe("") }
+func (s *EventSink) SubscribeAll() *Subscription { return s.Subscribe("") }
 
-func (s *EventSink) subscribe(threadID domain.ThreadID) *Subscription {
+func (s *EventSink) subscribe(threadID domain.ThreadID, mode subscriptionMode) *Subscription {
+	return s.register(threadID, mode, "")
+}
+
+func (s *EventSink) register(threadID domain.ThreadID, mode subscriptionMode, commandID domain.CommandID) *Subscription {
 	id := s.nextSubID.Add(1)
-	ch := make(chan LiveEvent, defaultSubscriberBuffer)
-	sub := &Subscription{id: id, threadID: threadID, ch: ch, sink: s}
+	size := defaultSubscriberBuffer
+	if mode == wakeOnly {
+		size = 1
+	}
+	ch := make(chan LiveEvent, size)
+	sub := &Subscription{id: id, threadID: threadID, mode: mode, commandID: commandID, ch: ch, sink: s}
 
 	s.subMu.Lock()
 	if s.closed {
@@ -217,7 +237,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 	if len(res.StoredEvents) > 0 && s.hasSubscribersFor(res.StoredEvents) {
 		projByThread := make(map[domain.ThreadID]domain.ThreadProjection, len(input.Projections))
 		for _, p := range input.Projections {
-			projByThread[p.Thread.ID] = CloneProjection(p)
+			projByThread[p.Thread.ID] = p
 		}
 		s.publish(res.StoredEvents, projByThread)
 	}
@@ -254,22 +274,33 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 		return
 	}
 
-	for _, se := range stored {
-		proj, hasProj := projByThread[se.Event.ThreadID]
+	last := make(map[domain.ThreadID]int, len(projByThread))
+	for i, se := range stored {
+		last[se.Event.ThreadID] = i
+	}
+	for i, se := range stored {
+		id := se.Event.ThreadID
 		live := LiveEvent{
 			Sequence: se.Sequence,
-			ThreadID: se.Event.ThreadID,
+			ThreadID: id,
 			Event:    se,
 		}
-		sendLive(s.byThread[se.Event.ThreadID], live, proj, hasProj)
-		sendLive(s.global, live, proj, hasProj)
+		sendLive(s.byThread[id], live, last[id] == i, projByThread)
+		sendLive(s.global, live, last[id] == i, projByThread)
 	}
 }
 
-func sendLive(subs map[uint64]*Subscription, base LiveEvent, proj domain.ThreadProjection, hasProj bool) {
+func sendLive(subs map[uint64]*Subscription, base LiveEvent, last bool, projections map[domain.ThreadID]domain.ThreadProjection) {
 	for _, sub := range subs {
+		if sub.commandID != "" || !last && sub.mode != everyEvent {
+			continue
+		}
+		if sub.mode == wakeOnly {
+			sub.wake()
+			continue
+		}
 		live := base
-		if hasProj {
+		if proj, ok := projections[base.ThreadID]; ok {
 			cloned := CloneProjection(proj)
 			live.Projection = &cloned
 		}
@@ -281,8 +312,27 @@ func sendLive(subs map[uint64]*Subscription, base LiveEvent, proj domain.ThreadP
 	}
 }
 
+func (sub *Subscription) wake() {
+	select {
+	case sub.ch <- LiveEvent{}:
+	default:
+	}
+}
+
+func (s *EventSink) effectSettled(threadID domain.ThreadID, commandID domain.CommandID) {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	for _, subs := range []map[uint64]*Subscription{s.byThread[threadID], s.global} {
+		for _, sub := range subs {
+			if sub.mode == wakeOnly && (sub.commandID == "" || sub.commandID == commandID) {
+				sub.wake()
+			}
+		}
+	}
+}
+
 func (s *EventSink) projectsChanged() {
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
-	sendLive(s.global, LiveEvent{ProjectsChanged: true}, domain.ThreadProjection{}, false)
+	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, nil)
 }

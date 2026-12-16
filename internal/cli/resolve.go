@@ -54,10 +54,13 @@ func resolveThreadID(ctx context.Context, a *client.Client, raw string) (domain.
 	if q == "" {
 		return "", fmt.Errorf("%w: %s", orchestrator.ErrThreadNotFound, raw)
 	}
-	if proj, found, err := a.GetThread(ctx, domain.ThreadID(q)); err != nil {
+	id := domain.ThreadID(q)
+	exact, err := a.ListThreads(ctx, app.ThreadFilter{ThreadID: id, IncludeArchived: true, IncludeSubagents: true})
+	if err != nil {
 		return "", err
-	} else if found && proj.Thread.DeletedAt == nil {
-		return domain.ThreadID(q), nil
+	}
+	if len(exact) == 1 && exact[0].ID == id {
+		return id, nil
 	}
 	shells, err := a.ListThreads(ctx, app.ThreadFilter{
 		IncludeArchived:  true,

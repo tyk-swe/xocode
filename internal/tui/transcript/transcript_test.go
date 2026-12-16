@@ -176,6 +176,9 @@ func TestScrolledUpPositionHoldsWhileOutputArrives(t *testing.T) {
 	m, _ = m.Click(7)
 	assertShows(t, plain(m), []string{"reply number 24"}, []string{"Jump to latest"})
 
+	taller := m.LineUp(1).SetSize(60, 20)
+	assertShows(t, plain(taller), []string{"reply number 15", "reply number 24"}, []string{"Jump to latest"})
+
 	other := m.PageUp().Show("thr_other", build(replies(12)))
 	assertShows(t, plain(other), []string{"reply number 11"}, nil)
 }

@@ -272,11 +272,14 @@ func (m Model) queuedRuns() []queuedRun {
 	if m.activeProj == nil {
 		return nil
 	}
+	runs := m.activeProj.QueuedPrompts()
+	if len(runs) == 0 {
+		return nil
+	}
 	messages := make(map[domain.MessageID]string, len(m.activeProj.Messages))
 	for _, message := range m.activeProj.Messages {
 		messages[message.ID] = message.Text
 	}
-	runs := m.activeProj.QueuedPrompts()
 	queued := make([]queuedRun, len(runs))
 	for i, run := range runs {
 		queued[i] = queuedRun{id: run.ID, text: messages[run.UserMessageID], held: run.QueueHeld}

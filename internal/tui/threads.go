@@ -115,8 +115,34 @@ func (m Model) findThread(id domain.ThreadID) (domain.ThreadShell, bool) {
 	return domain.ThreadShell{}, false
 }
 
-func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
+func (m Model) unreadAfterSnapshot(threads []domain.ThreadShell) map[domain.ThreadID]bool {
+	previous := make(map[domain.ThreadID]time.Time, len(m.threads)+len(m.archivedThreads))
+	for _, list := range [][]domain.ThreadShell{m.threads, m.archivedThreads} {
+		for i := range list {
+			previous[list[i].ID] = list[i].UpdatedAt
+		}
+	}
+	unread := make(map[domain.ThreadID]bool, len(m.unread))
+	maps.Copy(unread, m.unread)
+	for i := range threads {
+		shell := &threads[i]
+		if last, known := previous[shell.ID]; known && shell.UpdatedAt.After(last) {
+			unread[shell.ID] = true
+		}
+	}
+	return unread
+}
+
+func (m Model) hasNewActivity(shell domain.ThreadShell) bool {
+	if shell.ID == m.activeThreadID || m.unread[shell.ID] {
+		return false
+	}
 	previous, known := m.findThread(shell.ID)
+	return !known || shell.UpdatedAt.After(previous.UpdatedAt)
+}
+
+func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
+	newActivity := markUnread && m.hasNewActivity(shell)
 	switch {
 	case shell.DeletedAt != nil:
 		m.removeThread(shell.ID)
@@ -128,7 +154,7 @@ func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 		m.archivedThreads = removeShellByID(m.archivedThreads, shell.ID)
 		m.threads = upsertShell(m.threads, shell)
 	}
-	if markUnread && shell.ID != m.activeThreadID && (!known || shell.UpdatedAt.After(previous.UpdatedAt)) {
+	if newActivity {
 		unread := maps.Clone(m.unread)
 		if unread == nil {
 			unread = map[domain.ThreadID]bool{}

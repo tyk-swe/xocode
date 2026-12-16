@@ -3,7 +3,7 @@ package transcript
 import (
 	"maps"
 	"reflect"
-	"slices"
+	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -30,17 +30,11 @@ type OpenMessage struct {
 func (OpenDiff) action()    {}
 func (OpenMessage) action() {}
 
-type cached struct {
-	block Block
-	width int
-	open  bool
-	drawing
-}
-
 type span struct {
 	start, end int
 	entry      Entry
-	expandable bool
+	open       bool
+	drawing
 }
 
 type Model struct {
@@ -48,10 +42,12 @@ type Model struct {
 	viewport viewport.Model
 	thread   domain.ThreadID
 	entries  []Entry
-	cache    map[string]cached
+	cache    map[string]int
 	toggled  map[string]bool
 	openAll  bool
 	spans    []span
+	rows     int
+	offset   int
 	width    int
 }
 
@@ -66,23 +62,24 @@ func (m Model) SetSize(width, height int) Model {
 	if width == m.width && height == m.viewport.Height() {
 		return m
 	}
-	stick := m.viewport.AtBottom()
+	stick := m.atBottom()
 	resized := width != m.width
 	m.width = width
 	m.viewport.SetWidth(width)
 	m.viewport.SetHeight(height)
 	if resized {
+		m.cache = nil
 		return m.layout(stick)
 	}
 	if stick {
-		m.viewport.GotoBottom()
+		return m.Bottom()
 	}
-	return m
+	return m.scrollTo(m.offset)
 }
 
 func (m Model) Show(thread domain.ThreadID, entries []Entry) Model {
 	switched := thread != m.thread
-	stick := switched || m.viewport.AtBottom()
+	stick := switched || m.atBottom()
 	if switched {
 		m.cache, m.toggled = nil, nil
 	}
@@ -94,7 +91,7 @@ func (m Model) Clear() Model { return m.Show("", nil) }
 
 func (m Model) ToggleAll() Model {
 	m.openAll, m.toggled = !m.openAll, nil
-	return m.layout(m.viewport.AtBottom())
+	return m.layout(m.atBottom())
 }
 
 func (m Model) open(key string) bool {
@@ -114,43 +111,45 @@ func compact(block Block, lines []string) bool {
 }
 
 func (m Model) layout(stick bool) Model {
-	cache := make(map[string]cached, len(m.entries))
-	spans := make([]span, 0, len(m.entries))
-	var lines []string
+	cache := make(map[string]int, len(m.entries))
+	spans := make([]span, len(m.entries))
+	rows := 0
 	previousCompact := false
 	for i, entry := range m.entries {
 		open := m.open(entry.Key)
-		drawn, ok := m.cache[entry.Key]
-		if !ok || drawn.width != m.width || drawn.open != open || !reflect.DeepEqual(drawn.block, entry.Block) {
-			drawn = cached{block: entry.Block, width: m.width, open: open, drawing: m.renderer.draw(entry.Block, m.width, open)}
+		var drawn drawing
+		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && reflect.DeepEqual(m.spans[prev].entry.Block, entry.Block) {
+			drawn = m.spans[prev].drawing
+		} else {
+			drawn = m.renderer.draw(entry.Block, m.width, open)
 		}
-		cache[entry.Key] = drawn
+		cache[entry.Key] = i
 		isCompact := compact(entry.Block, drawn.lines)
 		if i > 0 && !(previousCompact && isCompact) {
-			lines = append(lines, "")
+			rows++
 		}
-		spans = append(spans, span{start: len(lines), end: len(lines) + len(drawn.lines), entry: entry, expandable: drawn.expandable})
-		lines = append(lines, drawn.lines...)
+		spans[i] = span{start: rows, end: rows + len(drawn.lines), entry: entry, open: open, drawing: drawn}
+		rows += len(drawn.lines)
 		previousCompact = isCompact
 	}
-	offset := m.viewport.YOffset()
-	m.cache, m.spans = cache, spans
-	m.viewport.SetContentLines(lines)
+	m.cache, m.spans, m.rows = cache, spans, rows
 	if stick {
-		m.viewport.GotoBottom()
-	} else {
-		m.viewport.SetYOffset(offset)
+		return m.Bottom()
 	}
-	return m
+	return m.scrollTo(m.offset)
+}
+
+func (m Model) firstSpan(line int) int {
+	return sort.Search(len(m.spans), func(i int) bool { return m.spans[i].end > line })
 }
 
 func (m Model) Click(row int) (Model, Action) {
-	if row == m.viewport.Height()-1 && !m.viewport.AtBottom() {
+	if row == m.viewport.Height()-1 && !m.atBottom() {
 		return m.Bottom(), nil
 	}
-	line := m.viewport.YOffset() + row
-	i := slices.IndexFunc(m.spans, func(s span) bool { return line >= s.start && line < s.end })
-	if i < 0 {
+	line := m.offset + row
+	i := m.firstSpan(line)
+	if i == len(m.spans) || line < m.spans[i].start {
 		return m, nil
 	}
 	target := m.spans[i]
@@ -179,57 +178,50 @@ func (m Model) Click(row int) (Model, Action) {
 }
 
 func (m Model) Scroll(msg tea.Msg) (Model, tea.Cmd) {
+	if wheel, ok := msg.(tea.MouseWheelMsg); ok && !wheel.Mod.Contains(tea.ModShift) {
+		switch wheel.Button {
+		case tea.MouseWheelDown:
+			return m.LineDown(m.viewport.MouseWheelDelta), nil
+		case tea.MouseWheelUp:
+			return m.LineUp(m.viewport.MouseWheelDelta), nil
+		}
+	}
 	var cmd tea.Cmd
 	m.viewport, cmd = m.viewport.Update(msg)
 	return m, cmd
 }
 
-func (m Model) PageUp() Model {
-	m.viewport.PageUp()
+func (m Model) scrollTo(offset int) Model {
+	height := m.viewport.Height()
+	m.offset = max(0, min(offset, m.rows-height))
+	lines := make([]string, min(m.rows, height))
+	for _, block := range m.spans[m.firstSpan(m.offset):] {
+		if block.start >= m.offset+height {
+			break
+		}
+		start := max(block.start, m.offset)
+		copy(lines[start-m.offset:], block.lines[start-block.start:])
+	}
+	m.viewport.SetContentLines(lines)
 	return m
 }
 
-func (m Model) PageDown() Model {
-	m.viewport.PageDown()
-	return m
-}
-
-func (m Model) HalfPageUp() Model {
-	m.viewport.HalfPageUp()
-	return m
-}
-
-func (m Model) HalfPageDown() Model {
-	m.viewport.HalfPageDown()
-	return m
-}
-
-func (m Model) LineUp(n int) Model {
-	m.viewport.ScrollUp(n)
-	return m
-}
-
-func (m Model) LineDown(n int) Model {
-	m.viewport.ScrollDown(n)
-	return m
-}
-
-func (m Model) Top() Model {
-	m.viewport.GotoTop()
-	return m
-}
-
-func (m Model) Bottom() Model {
-	m.viewport.GotoBottom()
-	return m
-}
+func (m Model) atBottom() bool       { return m.offset+m.viewport.Height() >= m.rows }
+func (m Model) PageUp() Model        { return m.LineUp(m.viewport.Height()) }
+func (m Model) PageDown() Model      { return m.LineDown(m.viewport.Height()) }
+func (m Model) HalfPageUp() Model    { return m.LineUp(m.viewport.Height() / 2) }
+func (m Model) HalfPageDown() Model  { return m.LineDown(m.viewport.Height() / 2) }
+func (m Model) LineUp(n int) Model   { return m.scrollTo(m.offset - n) }
+func (m Model) LineDown(n int) Model { return m.scrollTo(m.offset + n) }
+func (m Model) Top() Model           { return m.scrollTo(0) }
+func (m Model) Bottom() Model        { return m.scrollTo(m.rows) }
 
 func (m Model) View(frame int) string {
 	if m.viewport.Height() == 0 {
 		return ""
 	}
 	view := strings.ReplaceAll(m.viewport.View(), ui.SpinnerSlot, ui.SpinnerFrame(frame))
-	if m.viewport.AtBottom() {
+	if m.atBottom() {
 		return view
 	}
 	rows := strings.Split(view, "\n")

@@ -4,14 +4,93 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
+
+func streamingApp(t testing.TB, adapter *mock.Adapter) (*App, domain.ProjectID) {
+	t.Helper()
+	a, err := Open(t.Context(), WithHomeDir(t.TempDir()), WithDisableCheckpoints(true), WithExtraAdapters(adapter))
+	check.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+	project, err := a.TUIBackend().AddProject(t.Context(), t.TempDir())
+	check.NoError(t, err, "AddProject")
+	return a, project.ID
+}
+
+func TestTUIBackendStreamsEachCommittedReplyOnce(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	adapter := mock.New()
+	a, project := streamingApp(t, adapter)
+	backend := a.TUIBackend()
+	thread, err := backend.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID: project, Title: "Streaming",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()},
+	})
+	check.NoError(t, err, "CreateThread")
+	updates, unsubscribe, err := backend.Subscribe(ctx)
+	check.NoError(t, err, "Subscribe")
+	defer unsubscribe()
+
+	id := domain.NewMessageID()
+	for _, delta := range []string{"first", " second"} {
+		check.NoError(t, a.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type: provider.EventTextDelta, ThreadID: thread.Thread.ID, MessageID: &id, Delta: delta,
+		}), "stream reply")
+	}
+	for _, want := range []string{"first", "first second"} {
+		select {
+		case event := <-updates:
+			p := event.Projection
+			if p == nil || len(p.Messages) != 1 || len(p.TurnItems) != 1 {
+				t.Fatalf("expected a reply and a transcript item in %s", event.Type)
+			}
+			if p.Messages[0].Text != want || p.TurnItems[0].Text != want {
+				t.Fatalf("want %q, got message %q and transcript %q", want, p.Messages[0].Text, p.TurnItems[0].Text)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+func BenchmarkStreamToolOutput(b *testing.B) {
+	chunks := slices.Repeat([]string{"building\n", "passed\n"}, 125)
+	tools := slices.Repeat([]mock.ToolCallScript{{
+		Type: domain.TurnItemFileRead, FileName: "app.go", OutputChunks: []string{strings.Repeat("package main\n", 64)},
+	}}, 32)
+	adapter := mock.New(mock.WithDefaultScript(mock.TurnScript{
+		ToolCalls:  append(tools, mock.ToolCallScript{Command: "make check", OutputChunks: chunks}),
+		TextDeltas: []string{"All checks passed."},
+	}))
+	a, project := streamingApp(b, adapter)
+	output := strings.Join(chunks, "")
+	b.ReportAllocs()
+	for b.Loop() {
+		thread, err := a.CreateThread(b.Context(), CreateThreadInput{
+			ProjectID: project, Title: "Build", InitialMessage: "Run checks",
+			ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		})
+		check.NoError(b, err, "CreateThread")
+		run, p, err := a.WaitForSentMessage(b.Context(), thread.Thread.ID, thread.Runs[0].UserMessageID)
+		check.NoError(b, err, "WaitForSentMessage")
+		if run.Status != domain.RunStatusCompleted || !slices.ContainsFunc(p.TurnItems, func(item domain.TurnItem) bool {
+			return item.Command == "make check" && item.Output == output
+		}) {
+			b.Fatal("missing completed run or tool output")
+		}
+	}
+}
 
 func TestTUIBackendSubscribeEmitsResyncOnOverflow(t *testing.T) {
 	t.Parallel()

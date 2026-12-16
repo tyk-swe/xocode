@@ -34,7 +34,7 @@ func (e *Engine) WaitThreadSettled(ctx context.Context, threadID domain.ThreadID
 }
 
 func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadID, messageID domain.MessageID) (domain.Run, domain.ThreadProjection, error) {
-	sub := e.Subscribe(threadID)
+	sub := e.sink.subscribe(threadID, wakeOnly)
 	defer sub.Close()
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()
@@ -97,6 +97,8 @@ func runOfMessage(proj domain.ThreadProjection, messageID domain.MessageID) (dom
 }
 
 func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.CommandID) error {
+	sub := e.sink.register("", wakeOnly, cmdID)
+	defer sub.Close()
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()
 	for {
@@ -117,6 +119,10 @@ func (e *Engine) WaitForCommandEffects(ctx context.Context, cmdID domain.Command
 		case <-e.health.Done():
 		case <-ctx.Done():
 			return ctx.Err()
+		case _, ok := <-sub.Events():
+			if !ok {
+				return ErrEngineClosed
+			}
 		case <-ticker.C:
 		}
 	}
@@ -131,7 +137,7 @@ func effectFailed(effect domain.OutboxEffect) bool {
 }
 
 func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID) error {
-	sub := e.SubscribeAll()
+	sub := e.sink.subscribe("", wakeOnly)
 	defer sub.Close()
 
 	poll := idlePollInterval
@@ -164,17 +170,6 @@ func (e *Engine) waitWhileWorking(ctx context.Context, threadID *domain.ThreadID
 		case _, ok := <-sub.Events():
 			if !ok {
 				return ErrEngineClosed
-			}
-		drain:
-			for {
-				select {
-				case _, more := <-sub.Events():
-					if !more {
-						return ErrEngineClosed
-					}
-				default:
-					break drain
-				}
 			}
 		case <-ticker.C:
 		}

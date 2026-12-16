@@ -773,9 +773,9 @@ func (e *Delegation) WaitForDelegatedTask(ctx context.Context, parentID domain.T
 		return false, fmt.Errorf("%w: delegated task %s not found", ErrCommandRejected, taskID)
 	}
 	childID := *parent.Subagents[idx].ChildThreadID
-	parentSub := e.sink.Subscribe(parentID)
+	parentSub := e.sink.subscribe(parentID, wakeOnly)
 	defer parentSub.Close()
-	childSub := e.sink.Subscribe(childID)
+	childSub := e.sink.subscribe(childID, wakeOnly)
 	defer childSub.Close()
 
 	timer := time.NewTimer(timeout)

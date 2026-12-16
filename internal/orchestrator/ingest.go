@@ -12,24 +12,30 @@ import (
 )
 
 func (e *Runtime) IngestProviderEvent(ctx context.Context, ev provider.ProviderEvent) error {
-	if ev.ThreadID == "" {
+	return e.ingestProviderEvents(ctx, []provider.ProviderEvent{ev})
+}
+
+func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.ProviderEvent) error {
+	threadID := events[0].ThreadID
+	if threadID == "" {
 		return nil
 	}
-	defer e.lockThread(ev.ThreadID)()
+	defer e.lockThread(threadID)()
 
-	proj, ok, err := e.store.Projections().Get(ctx, ev.ThreadID)
+	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
 
-	now := ev.Timestamp
-	if now.IsZero() {
-		now = e.now()
-	}
-	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: now, driver: ev.Driver}
-
-	if err := e.applyProviderEvent(change, ev); err != nil {
-		return err
+	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj}
+	for _, ev := range events {
+		change.now, change.driver = ev.Timestamp, ev.Driver
+		if change.now.IsZero() {
+			change.now = e.now()
+		}
+		if err := e.applyProviderEvent(change, ev); err != nil {
+			return err
+		}
 	}
 	if len(change.events) == 0 && len(change.effects) == 0 {
 		return nil

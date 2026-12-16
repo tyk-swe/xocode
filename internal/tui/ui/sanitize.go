@@ -23,11 +23,24 @@ func Sanitize(line string) string {
 }
 
 func SanitizeText(text string) string {
+	if isPlainText(text) {
+		return text
+	}
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for i, line := range lines {
 		lines[i] = Sanitize(line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func isPlainText(text string) bool {
+	for i := range len(text) {
+		c := text[i]
+		if c != '\n' && (c < ' ' || c >= 0x7f) {
+			return false
+		}
+	}
+	return true
 }
 
 func SpinnerFrame(frame int) string {

@@ -38,12 +38,16 @@ func (a *App) ListProjects(ctx context.Context) ([]domain.Project, error) {
 
 type ThreadFilter struct {
 	ProjectID        domain.ProjectID
+	ThreadID         domain.ThreadID
 	IncludeArchived  bool
 	IncludeSubagents bool
 }
 
 func (a *App) ListThreads(ctx context.Context, filter ThreadFilter) ([]domain.ThreadShell, error) {
-	return a.engine.Threads.ListThreadShells(ctx, store.ThreadListFilter{ProjectID: filter.ProjectID, IncludeArchived: filter.IncludeArchived, IncludeSubagents: filter.IncludeSubagents})
+	return a.engine.Threads.ListThreadShells(ctx, store.ThreadListFilter{
+		ProjectID: filter.ProjectID, ThreadID: filter.ThreadID,
+		IncludeArchived: filter.IncludeArchived, IncludeSubagents: filter.IncludeSubagents,
+	})
 }
 
 func (a *App) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {

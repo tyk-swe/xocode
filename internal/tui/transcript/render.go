@@ -45,7 +45,7 @@ func (r renderer) draw(block Block, width int, open bool) drawing {
 	case Thought:
 		return r.thought(block, width, open)
 	case Tool:
-		return r.expandable([]string{r.row(block.Call.State, block.Call.Icon, block.Call.Label, width)}, block.Call.Output, width, open)
+		return r.expandable([]string{r.row(block.Call.State, block.Call.Icon, block.Call.Label, width)}, ui.SanitizeText(block.Call.Output), width, open)
 	case Explored:
 		return r.explored(block, width, open)
 	case Edit:
@@ -237,8 +237,8 @@ func (r renderer) explored(group Explored, width int, open bool) drawing {
 	if open {
 		for _, call := range group.Calls {
 			lines = append(lines, "  "+r.row(call.State, call.Icon, call.Label, width-2))
-			if call.Output != "" {
-				lines = append(lines, prefixed(r.details(call.Output, width-2), "  ")...)
+			if output := ui.SanitizeText(call.Output); output != "" {
+				lines = append(lines, prefixed(r.details(output, width-2), "  ")...)
 			}
 		}
 	}
@@ -304,8 +304,9 @@ func (r renderer) shell(shell Shell, width int, open bool) drawing {
 	}
 	content := r.appendFilled(nil, command, text)
 	hidden := 0
-	if shell.Output != "" {
-		output := wrap(shell.Output, width-panelChrome)
+	body := ui.SanitizeText(shell.Output)
+	if body != "" {
+		output := wrap(body, width-panelChrome)
 		limit := shellPreviewRows
 		if open {
 			limit = maxOpenRows
@@ -320,7 +321,7 @@ func (r renderer) shell(shell Shell, width int, open bool) drawing {
 	if shell.ExitCode != 0 {
 		content = append(content, "", r.filled(fmt.Sprintf("exit %d", shell.ExitCode), r.fg(r.palette.Error)))
 	}
-	return drawing{lines: r.card(content, width), expandable: clipped || strings.Count(shell.Output, "\n") >= shellPreviewRows || hidden > 0}
+	return drawing{lines: r.card(content, width), expandable: clipped || strings.Count(body, "\n") >= shellPreviewRows || hidden > 0}
 }
 
 func (r renderer) todos(todos Todos, width int) []string {

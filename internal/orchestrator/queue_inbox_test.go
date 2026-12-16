@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -950,7 +951,11 @@ func TestRebuildThreadProjectionMatchesStoredProjection(t *testing.T) {
 
 	env := newOrchestratorTestEnv(t, true)
 	tid := env.createThread("Rebuild Parity", true).Thread.ID
-	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"part 1 ", "part 2"}})
+	chunks := make([]string, 100)
+	for i := range chunks {
+		chunks[i] = fmt.Sprintf("part %d ", i)
+	}
+	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: chunks})
 	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
 		Text:        "do work",
@@ -960,6 +965,20 @@ func TestRebuildThreadProjectionMatchesStoredProjection(t *testing.T) {
 	}
 	if _, err := env.engine.Runs.WaitForRun(ctx, tid, *sent.RunID); err != nil {
 		t.Fatalf("WaitForRun: %v", err)
+	}
+
+	events, err := env.engine.store.Events().Read(ctx, store.EventQuery{ThreadID: tid, EventType: domain.EventMessageUpdated})
+	check.NoError(t, err, "read message events")
+	var deltas []string
+	for _, event := range events {
+		update, err := decodePayload[MessageUpdatedPayload](event.Event)
+		check.NoError(t, err, "decode message")
+		if update.AppendDelta {
+			deltas = append(deltas, update.Message.Text)
+		}
+	}
+	if !slices.Equal(deltas, chunks) {
+		t.Fatalf("persisted reply chunks out of order or missing: %q", deltas)
 	}
 
 	stored, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
