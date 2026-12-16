@@ -16,6 +16,7 @@ import (
 const (
 	maxIngestAttempts = 3
 	ingestRetryDelay  = 50 * time.Millisecond
+	maxStreamBatch    = 64
 )
 
 type managedSession struct {
@@ -31,7 +32,7 @@ type managedSession struct {
 type SessionManager struct {
 	tools                    ToolGateway
 	engineContext            func() context.Context
-	ingestEvent              func(context.Context, provider.ProviderEvent) error
+	ingestEvents             func(context.Context, []provider.ProviderEvent) error
 	recordPersistenceFailure func(error)
 
 	mu           sync.RWMutex
@@ -48,7 +49,7 @@ func newSessionManager(engine *Engine, tools ToolGateway) *SessionManager {
 	return &SessionManager{
 		tools:                    tools,
 		engineContext:            engine.engineContext,
-		ingestEvent:              engine.Runtime.IngestProviderEvent,
+		ingestEvents:             engine.Runtime.ingestProviderEvents,
 		recordPersistenceFailure: engine.recordPersistenceFailure,
 		bySession:                make(map[domain.ProviderSessionID]*managedSession),
 		byThread:                 make(map[domain.ThreadID]*managedSession),
@@ -199,16 +200,30 @@ func (m *SessionManager) EnsureSession(
 func (m *SessionManager) pumpEvents(defaultThreadID domain.ThreadID, ms *managedSession) {
 	defer m.pumpWG.Done()
 	exited := false
-	for ev := range ms.handle.Events() {
+	events := ms.handle.Events()
+	var batch []provider.ProviderEvent
+	for ev := range events {
 		ev.ThreadID = cmp.Or(ev.ThreadID, defaultThreadID)
 		ev.ProviderSessionID = cmp.Or(ev.ProviderSessionID, ms.handle.SessionID())
-		if ev.Type != provider.EventSessionExited {
-			m.ingest(ev)
-			continue
+		stream := isStreamUpdate(ev.Type)
+		if len(batch) > 0 && (!stream || batch[0].ThreadID != ev.ThreadID) {
+			m.ingest(batch...)
+			batch = nil
 		}
-		exited = true
-		m.deliverExit(ms, ev)
-		m.markClosed(ms)
+		switch {
+		case stream:
+			batch = append(batch, ev)
+			if len(batch) == maxStreamBatch || len(events) == 0 {
+				m.ingest(batch...)
+				batch = nil
+			}
+		case ev.Type == provider.EventSessionExited:
+			exited = true
+			m.deliverExit(ms, ev)
+			m.markClosed(ms)
+		default:
+			m.ingest(ev)
+		}
 	}
 	if !exited {
 		m.deliverExit(ms, provider.ProviderEvent{
@@ -220,6 +235,16 @@ func (m *SessionManager) pumpEvents(defaultThreadID domain.ThreadID, ms *managed
 	}
 	m.markClosed(ms)
 	m.revokeTools(ms)
+}
+
+func isStreamUpdate(kind provider.ProviderEventType) bool {
+	switch kind {
+	case provider.EventTextDelta, provider.EventReasoningDelta, provider.EventCommandOutputDelta,
+		provider.EventMessageUpdated, provider.EventTurnItemUpdated:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *SessionManager) deliverExit(ms *managedSession, ev provider.ProviderEvent) {
@@ -241,14 +266,21 @@ func (m *SessionManager) deliverExit(ms *managedSession, ev provider.ProviderEve
 	}
 }
 
-func (m *SessionManager) ingest(ev provider.ProviderEvent) {
+func (m *SessionManager) ingest(events ...provider.ProviderEvent) {
 	ctx := m.engineContext()
 	for attempt := 1; ctx.Err() == nil; attempt++ {
-		err := m.ingestEvent(ctx, ev)
+		err := m.ingestEvents(ctx, events)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
+		if len(events) > 1 {
+			for _, ev := range events {
+				m.ingest(ev)
+			}
+			return
+		}
 		if attempt == maxIngestAttempts {
+			ev := events[0]
 			m.recordPersistenceFailure(fmt.Errorf("ingest %s for thread %s: %w", ev.Type, ev.ThreadID, err))
 			return
 		}

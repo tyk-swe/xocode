@@ -54,6 +54,7 @@ type EffectWorker struct {
 	now                         func() time.Time
 	handlers                    map[domain.OutboxEffectType]effectHandler
 	recordPersistenceFailure    func(error)
+	effectSettled               func(domain.ThreadID, domain.CommandID)
 	reportTerminalEffectFailure func(context.Context, domain.OutboxEffect, error) error
 	workerCount                 int
 	pollInterval                time.Duration
@@ -80,6 +81,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 	return &EffectWorker{
 		store: engine.store, now: engine.now, recordPersistenceFailure: engine.recordPersistenceFailure,
 		reportTerminalEffectFailure: engine.Runs.reportTerminalEffectFailure,
+		effectSettled:               engine.sink.effectSettled,
 		handlers: map[domain.OutboxEffectType]effectHandler{
 			domain.EffectProviderTurnRestart:         engine.Runs.handleProviderTurnRestart,
 			domain.EffectProviderTurnStart:           engine.Runs.handleProviderTurnStart,
@@ -251,6 +253,7 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 		persistCtx := context.WithoutCancel(ctx)
 		_, err := w.store.Outbox().Succeed(persistCtx, eff.ID, workerID, now)
 		w.notePersistence(ctx, eff, err)
+		w.effectSettled(eff.ThreadID, eff.CommandID)
 		w.Wake()
 		return true, nil
 	}
@@ -265,6 +268,7 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 	w.notePersistence(ctx, eff, w.reportTerminalEffectFailure(ctx, eff, execErr))
 	_, err = w.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
 	w.notePersistence(ctx, eff, err)
+	w.effectSettled(eff.ThreadID, eff.CommandID)
 	w.Wake()
 	return true, nil
 }

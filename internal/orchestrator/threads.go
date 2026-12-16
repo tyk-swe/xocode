@@ -47,7 +47,7 @@ func (e *Threads) WaitForCondition(
 	threadID domain.ThreadID,
 	pred func(domain.ThreadProjection) bool,
 ) (domain.ThreadProjection, error) {
-	sub := e.sink.Subscribe(threadID)
+	sub := e.sink.subscribe(threadID, committedProjections)
 	defer sub.Close()
 
 	checkPersisted := func() (domain.ThreadProjection, bool, error) {
@@ -417,7 +417,7 @@ func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (Th
 	if timeout > 45*time.Second {
 		timeout = 45 * time.Second
 	}
-	sub := e.sink.Subscribe(opts.ThreadID)
+	sub := e.sink.subscribe(opts.ThreadID, wakeOnly)
 	defer sub.Close()
 
 	timer := time.NewTimer(timeout)
