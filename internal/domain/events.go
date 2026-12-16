@@ -187,7 +187,8 @@ type OutboxEffectRequest struct {
 
 	ChildThreadID *ThreadID `json:"childThreadId,omitempty"`
 
-	WorktreePath string `json:"worktreePath,omitempty"`
+	WorktreePath string     `json:"worktreePath,omitempty"`
+	SettledAt    *time.Time `json:"settledAt,omitempty"`
 }
 
 type OutboxEffectStatus string

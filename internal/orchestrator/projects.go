@@ -1,12 +1,13 @@
 package orchestrator
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 
@@ -99,26 +100,78 @@ func (e *Projects) UpdateProject(ctx context.Context, project domain.Project) er
 	if project.ID == "" {
 		return errors.New("project id is required")
 	}
-	current, found, err := e.GetProject(ctx, project.ID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return ErrProjectNotFound
-	}
-	project.UpdatedAt = current.UpdatedAt
-	if reflect.DeepEqual(current, project) {
+	_, err := e.MutateProject(ctx, project.ID, func(current *domain.Project) error {
+		project.CreatedAt = current.CreatedAt
+		project.DeletedAt = nil
+		*current = project
 		return nil
+	})
+	return err
+}
+
+func (e *Projects) MutateProject(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	mutate func(*domain.Project) error,
+) (domain.Project, error) {
+	if projectID == "" {
+		return domain.Project{}, errors.New("project id is required")
 	}
-	project.UpdatedAt = e.now()
-	if !project.UpdatedAt.After(current.UpdatedAt) {
-		project.UpdatedAt = current.UpdatedAt.Add(time.Nanosecond)
+	var updated domain.Project
+	changed := false
+	err := e.store.WithTx(ctx, func(tx *store.Tx) error {
+		current, found, err := tx.Projects().Get(ctx, projectID, false)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrProjectNotFound
+		}
+		beforeJSON, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		var next domain.Project
+		if err := json.Unmarshal(beforeJSON, &next); err != nil {
+			return err
+		}
+		if err := mutate(&next); err != nil {
+			return err
+		}
+		next.ID = current.ID
+		next.CreatedAt = current.CreatedAt
+		next.DeletedAt = nil
+		next.UpdatedAt = current.UpdatedAt
+		afterJSON, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(beforeJSON, afterJSON) {
+			updated = current
+			return nil
+		}
+		next.UpdatedAt = e.now()
+		if !next.UpdatedAt.After(current.UpdatedAt) {
+			next.UpdatedAt = current.UpdatedAt.Add(time.Nanosecond)
+		}
+		ok, err := tx.Projects().UpdateActive(ctx, next)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrProjectNotFound
+		}
+		updated = next
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return domain.Project{}, err
 	}
-	if err := e.store.Projects().Upsert(ctx, project); err != nil {
-		return err
+	if changed {
+		e.sink.projectsChanged()
 	}
-	e.sink.projectsChanged()
-	return nil
+	return updated, nil
 }
 
 func (e *Projects) FindActiveByWorkspaceRoot(ctx context.Context, root string) (domain.Project, bool, error) {

@@ -51,6 +51,28 @@ func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
 	return nil
 }
 
+func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool, error) {
+	if p.ID == "" {
+		return false, fmt.Errorf("project store update active: empty project id")
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now().UTC()
+	}
+	p.DeletedAt = nil
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return false, fmt.Errorf("project store marshal: %w", err)
+	}
+	return execAffectedOne(
+		ctx, s.exec, fmt.Sprintf("project store update active (%s)", p.ID),
+		`UPDATE projects
+		SET title = ?, workspace_root = ?, payload_json = ?, updated_at = ?, archived_at = ?
+		WHERE project_id = ? AND deleted_at IS NULL`,
+		p.Title, p.WorkspaceRoot, string(raw),
+		formatTime(p.UpdatedAt), formatNullTime(p.ArchivedAt), string(p.ID),
+	)
+}
+
 func (s *ProjectStore) Get(
 	ctx context.Context,
 	id domain.ProjectID,
@@ -84,12 +106,24 @@ func (s *ProjectStore) List(ctx context.Context, includeDeleted bool) ([]domain.
 }
 
 func (s *ProjectStore) SoftDelete(ctx context.Context, id domain.ProjectID, deletedAt time.Time) error {
-	p, ok, err := s.Get(ctx, id, true)
+	p, ok, err := s.Get(ctx, id, false)
 	if err != nil || !ok {
 		return err
 	}
 	ts := deletedAt.UTC()
 	p.DeletedAt = &ts
 	p.UpdatedAt = ts
-	return s.Upsert(ctx, p)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("project store marshal: %w", err)
+	}
+	_, err = s.exec.ExecContext(
+		ctx,
+		`UPDATE projects SET payload_json = ?, updated_at = ?, deleted_at = ? WHERE project_id = ? AND deleted_at IS NULL`,
+		string(raw), formatTime(ts), formatTime(ts), string(id),
+	)
+	if err != nil {
+		return fmt.Errorf("project store soft delete (%s): %w", id, err)
+	}
+	return nil
 }

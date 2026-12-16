@@ -53,10 +53,11 @@ func (s *OutboxStore) closeStatements() {
 }
 
 type ProcessLossReconcileResult struct {
-	Cancelled    int
-	Requeued     int
-	CancelledIDs []domain.EffectID
-	RequeuedIDs  []domain.EffectID
+	Cancelled       int
+	Requeued        int
+	CancelledIDs    []domain.EffectID
+	RequeuedIDs     []domain.EffectID
+	RetiredRequests map[domain.ThreadID][]domain.RuntimeRequestID
 }
 
 const (
@@ -324,6 +325,12 @@ func (s *OutboxStore) reconcileAfterProcessLoss(
 	nowStr := formatTime(nowOrUTC(now))
 	var result ProcessLossReconcileResult
 
+	retiredReqs, err := s.listPendingRuntimeResponseRequests(ctx)
+	if err != nil {
+		return result, err
+	}
+	result.RetiredRequests = retiredReqs
+
 	cancelled, err := s.reconcileEffectTypes(
 		ctx,
 		"outbox reconcile cancel process-bound",
@@ -369,6 +376,49 @@ func (s *OutboxStore) reconcileAfterProcessLoss(
 	result.RequeuedIDs = requeued
 	result.Requeued = len(requeued)
 	return result, nil
+}
+
+func (s *OutboxStore) listPendingRuntimeResponseRequests(
+	ctx context.Context,
+) (map[domain.ThreadID][]domain.RuntimeRequestID, error) {
+	type pair struct {
+		threadID  domain.ThreadID
+		requestID domain.RuntimeRequestID
+	}
+	rows, err := queryRows(
+		ctx, s.exec, "outbox reconcile list runtime responses",
+		func(r rowScanner) (pair, error) {
+			var tid, raw string
+			if err := r.Scan(&tid, &raw); err != nil {
+				return pair{}, err
+			}
+			var req domain.OutboxEffectRequest
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return pair{}, err
+			}
+			if req.RequestID == nil {
+				return pair{}, nil
+			}
+			return pair{threadID: domain.ThreadID(tid), requestID: *req.RequestID}, nil
+		},
+		`SELECT thread_id, payload_json FROM outbox_effects
+		WHERE status IN ('pending', 'running') AND effect_type = ?`,
+		string(domain.EffectRuntimeRequestRespond),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make(map[domain.ThreadID][]domain.RuntimeRequestID)
+	for _, item := range rows {
+		if item.requestID == "" {
+			continue
+		}
+		out[item.threadID] = append(out[item.threadID], item.requestID)
+	}
+	return out, nil
 }
 
 func (s *OutboxStore) reconcileEffectTypes(

@@ -309,6 +309,13 @@ func (m *SessionManager) markClosed(ms *managedSession) {
 	m.mu.Unlock()
 }
 
+func (m *SessionManager) IsShared(threadID domain.ThreadID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms := m.byThread[threadID]
+	return ms != nil && !ms.closed && len(ms.refThreads) > 1
+}
+
 func (m *SessionManager) DetachThread(ctx context.Context, threadID domain.ThreadID) error {
 	var toClose provider.SessionHandle
 

@@ -37,21 +37,29 @@ func (a *App) SetIssueTracker(ctx context.Context, project domain.Project, track
 		return domain.Project{}, err
 	}
 	linked := domain.IssueTracker{Kind: tracker.Kind, Scope: tracker.Scope, Site: tracker.Site, Email: tracker.Email, TokenRef: ref}
-	next := project
-	next.IssueTracker = &linked
-	if err := a.engine.Projects.UpdateProject(ctx, next); err != nil {
+	var previous domain.Project
+	next, err := a.engine.Projects.MutateProject(ctx, project.ID, func(p *domain.Project) error {
+		previous = *p
+		p.IssueTracker = &linked
+		return nil
+	})
+	if err != nil {
 		return domain.Project{}, errors.Join(err, a.secrets.Delete(ref))
 	}
-	return next, a.forgetTrackerToken(project)
+	return next, a.forgetTrackerToken(previous)
 }
 
 func (a *App) ClearIssueTracker(ctx context.Context, project domain.Project) (domain.Project, error) {
-	next := project
-	next.IssueTracker = nil
-	if err := a.engine.Projects.UpdateProject(ctx, next); err != nil {
+	var previous domain.Project
+	next, err := a.engine.Projects.MutateProject(ctx, project.ID, func(p *domain.Project) error {
+		previous = *p
+		p.IssueTracker = nil
+		return nil
+	})
+	if err != nil {
 		return domain.Project{}, err
 	}
-	return next, a.forgetTrackerToken(project)
+	return next, a.forgetTrackerToken(previous)
 }
 
 func (a *App) RemoveProject(ctx context.Context, project domain.Project) error {

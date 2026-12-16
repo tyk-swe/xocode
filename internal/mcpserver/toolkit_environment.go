@@ -189,31 +189,38 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 		return nil, fail(ErrCodeInvalidRequest, err.Error())
 	}
 	if input.ProjectID != "" {
-		p, err := b.project(ctx, input.ProjectID)
+		initial, err := b.project(ctx, input.ProjectID)
 		if err != nil {
 			return nil, err
 		}
-		if p.MCPServerOverrides == nil {
-			p.MCPServerOverrides = make(map[string]domain.MCPServerProjectOverride)
-		}
-		if input.Server == nil {
-			delete(p.MCPServerOverrides, name)
-		} else {
-			previous := p.MCPServerOverrides[name]
-			transport, err := input.Server.transport(previous.Transport)
-			if err != nil {
-				return nil, err
+		var validationErr error
+		updated, err := b.backend.Engine.Projects.MutateProject(ctx, initial.ID, func(p *domain.Project) error {
+			overrides := make(map[string]domain.MCPServerProjectOverride, len(p.MCPServerOverrides)+1)
+			maps.Copy(overrides, p.MCPServerOverrides)
+			if input.Server == nil {
+				delete(overrides, name)
+			} else {
+				previous := overrides[name]
+				transport, err := input.Server.transport(previous.Transport)
+				if err != nil {
+					validationErr = err
+					return err
+				}
+				overrides[name] = domain.MCPServerProjectOverride{
+					Enabled:   input.Server.Enabled == nil || *input.Server.Enabled,
+					Transport: transport,
+				}
 			}
-			override := domain.MCPServerProjectOverride{
-				Enabled:   input.Server.Enabled == nil || *input.Server.Enabled,
-				Transport: transport,
-			}
-			p.MCPServerOverrides[name] = override
+			p.MCPServerOverrides = overrides
+			return nil
+		})
+		if validationErr != nil {
+			return nil, validationErr
 		}
-		if err := b.backend.Engine.Projects.UpdateProject(ctx, p); err != nil {
+		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
-		return b.projectServers(p), nil
+		return b.projectServers(updated), nil
 	}
 	cfg, err := b.updateConfig(func(cfg *config.Config) error {
 		next := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers)+1)

@@ -79,8 +79,8 @@ func ImportForCommand[T any](ctx context.Context, files Store, lookup func(conte
 	}
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_, mayApply, err := lookup(checkCtx, commandID)
-	if err != nil || mayApply {
+	receipt, found, err := lookup(checkCtx, commandID)
+	if err != nil || (found && receipt.Status != domain.ReceiptRejected) {
 		return result, errors.Join(failure, err)
 	}
 	return result, errors.Join(failure, files.Remove(domain.AttachmentIDsOf(attachments)...))

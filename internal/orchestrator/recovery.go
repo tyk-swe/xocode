@@ -49,7 +49,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 
 	for _, threadID := range threadIDs {
 		unlock := e.lockThread(threadID)
-		threadSummary, err := e.recoverThreadLocked(ctx, threadID)
+		threadSummary, err := e.recoverThreadLocked(ctx, threadID, reconcileRes.RetiredRequests[threadID])
 		unlock()
 		if err != nil {
 			return summary, err
@@ -65,7 +65,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	return summary, nil
 }
 
-func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.ThreadID) (RecoverySummary, error) {
+func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.ThreadID, retiredRequests []domain.RuntimeRequestID) (RecoverySummary, error) {
 	var summary RecoverySummary
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
@@ -141,6 +141,43 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 	summary.ClosedRequests = settled.requests
 	summary.SettledTurnItems = settled.turnItems
 	summary.SettledSubagents = settled.subagents
+
+	for _, reqID := range retiredRequests {
+		req := findByID(change.proj.RuntimeRequests, reqID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+		if req == nil || req.Status != domain.RuntimeRequestResolved {
+			continue
+		}
+		reason := "Answer delivery not confirmed. " + recoveryReason
+		updatedReq := *req
+		updatedReq.Status = domain.RuntimeRequestCancelled
+		updatedReq.Reason = reason
+		if err := change.emit(domain.EventRuntimeRequestUpdated, updatedReq, updatedReq.RunID, &updatedReq.NodeID); err != nil {
+			return summary, err
+		}
+		summary.ClosedRequests++
+		for _, item := range change.proj.TurnItems {
+			if item.RequestID == nil || *item.RequestID != reqID {
+				continue
+			}
+			item.Status = domain.TurnItemStatusFailed
+			item.Reason = reason
+			item.UpdatedAt = change.now
+			if err := change.emitItem(item); err != nil {
+				return summary, err
+			}
+			break
+		}
+		if req.RunID != nil {
+			if run := findRun(change.proj, *req.RunID); run != nil {
+				if err := change.emitItem(errorItem(change, *run, domain.ProviderFailure{
+					Class:   domain.FailureClassTransportError,
+					Message: reason,
+				})); err != nil {
+					return summary, err
+				}
+			}
+		}
+	}
 
 	if !hasPendingRollback {
 		if err := e.Checkpoints.abandonRollback(change, recoveryReason); err != nil {
