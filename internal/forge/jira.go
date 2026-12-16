@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -149,11 +150,16 @@ func jiraStateClause(state string) ([]string, error) {
 	}
 }
 
-func jiraTextClause(query string) []string {
-	if q := strings.TrimSpace(query); q != "" {
-		return []string{"text ~ " + jqlQuote(jiraTextSpecials.Replace(q))}
+func jiraTextClause(query string, includeKey bool) ([]string, bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, false
 	}
-	return nil
+	textClause := "text ~ " + jqlQuote(jiraTextSpecials.Replace(q))
+	if includeKey && trackerKeyPattern.MatchString(q) {
+		return []string{"(key = " + jqlQuote(strings.ToUpper(q)) + " OR " + textClause + ")"}, true
+	}
+	return []string{textClause}, false
 }
 
 func (c *jiraClient) ListIssues(ctx context.Context, _ string, state, query string, limit int) ([]IssueItem, error) {
@@ -161,16 +167,30 @@ func (c *jiraClient) ListIssues(ctx context.Context, _ string, state, query stri
 	if err != nil {
 		return nil, err
 	}
-	jql := strings.Join(slices.Concat([]string{"project = " + jqlQuote(c.project)}, byState, jiraTextClause(query)), " AND ") + " ORDER BY updated DESC"
-	var found struct {
-		Issues []jiraIssue `json:"issues"`
+	run := func(includeKey bool) ([]jiraIssue, bool, error) {
+		textClauses, usedKey := jiraTextClause(query, includeKey)
+		jql := strings.Join(slices.Concat([]string{"project = " + jqlQuote(c.project)}, byState, textClauses), " AND ") + " ORDER BY updated DESC"
+		var found struct {
+			Issues []jiraIssue `json:"issues"`
+		}
+		search := map[string]any{"jql": jql, "maxResults": limit, "fields": strings.Split(jiraIssueFields, ",")}
+		if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/search/jql", search, &found); err != nil {
+			return nil, usedKey, err
+		}
+		return found.Issues, usedKey, nil
 	}
-	search := map[string]any{"jql": jql, "maxResults": limit, "fields": strings.Split(jiraIssueFields, ",")}
-	if _, err := c.api.do(ctx, http.MethodPost, "/rest/api/3/search/jql", search, &found); err != nil {
+	issues, usedKey, err := run(true)
+	if err != nil && usedKey {
+		var httpErr *HTTPStatusError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusBadRequest {
+			issues, _, err = run(false)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	items := make([]IssueItem, len(found.Issues))
-	for i, issue := range found.Issues {
+	items := make([]IssueItem, len(issues))
+	for i, issue := range issues {
 		items[i] = c.item(issue)
 	}
 	return items, nil

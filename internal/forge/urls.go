@@ -44,10 +44,14 @@ func parsePullRequestURL(rawURL string) (PullRequestIdentity, Kind, error) {
 		repo := parts[:at]
 		if shape.kind == KindAzureDevOps {
 			gitAt := slices.Index(repo, "_git")
-			if gitAt < 1 || gitAt != len(repo)-2 {
+			if gitAt < 0 || gitAt != len(repo)-2 {
 				continue
 			}
-			repo = slices.Delete(slices.Clone(repo), gitAt, gitAt+1)
+			if gitAt == 0 && !strings.HasSuffix(strings.ToLower(u.Host), ".visualstudio.com") {
+				continue
+			}
+			prefix := strings.Join(repo[:gitAt], "/")
+			repo = strings.Split(azureRemoteRepo(u.Host, prefix, repo[gitAt+1]), "/")
 		}
 		if shape.kind == KindGitHub && len(repo) != 2 {
 			continue

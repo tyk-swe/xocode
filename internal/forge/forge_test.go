@@ -46,17 +46,30 @@ func TestParsePullRequestAndIssueURLs(t *testing.T) {
 
 func TestParseRemoteFindsTheHostAndRepository(t *testing.T) {
 	for raw, want := range map[string]Remote{
-		"git@gitlab.com:team/apps/web.git":                {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/apps/web", WebURL: "https://gitlab.com"},
-		"ssh://git@gitlab.com:2222/team/web.git":          {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/web", WebURL: "https://gitlab.com"},
-		"http://127.0.0.1:8929/team/web.git":              {Host: "127.0.0.1:8929", Repository: "team/web", WebURL: "http://127.0.0.1:8929"},
-		"https://ana@github.com/tyk-swe/xocode":           {Kind: KindGitHub, Host: "github.com", Repository: "tyk-swe/xocode", WebURL: "https://github.com"},
-		"git@ssh.dev.azure.com:v3/org/project/repo":       {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
-		"https://org@dev.azure.com/org/project/_git/repo": {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
-		"git@ssh.bitbucket.org:team/web.git":              {Kind: KindBitbucket, Host: "bitbucket.org", Repository: "team/web", WebURL: "https://bitbucket.org"},
+		"git@gitlab.com:team/apps/web.git":                     {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/apps/web", WebURL: "https://gitlab.com"},
+		"ssh://git@gitlab.com:2222/team/web.git":               {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/web", WebURL: "https://gitlab.com"},
+		"http://127.0.0.1:8929/team/web.git":                   {Host: "127.0.0.1:8929", Repository: "team/web", WebURL: "http://127.0.0.1:8929"},
+		"https://ana@github.com/tyk-swe/xocode":                {Kind: KindGitHub, Host: "github.com", Repository: "tyk-swe/xocode", WebURL: "https://github.com"},
+		"git@ssh.dev.azure.com:v3/org/project/repo":            {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
+		"https://org@dev.azure.com/org/project/_git/repo":      {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/project/repo", WebURL: "https://dev.azure.com"},
+		"https://dev.azure.com/org/_git/web":                   {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/web/web", WebURL: "https://dev.azure.com"},
+		"https://dev.azure.com/org/DefaultCollection/_git/web": {Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: "org/web/web", WebURL: "https://dev.azure.com"},
+		"https://org.visualstudio.com/_git/web":                {Kind: KindAzureDevOps, Host: "org.visualstudio.com", Repository: "web/web", WebURL: "https://org.visualstudio.com"},
+		"git@ssh.bitbucket.org:team/web.git":                   {Kind: KindBitbucket, Host: "bitbucket.org", Repository: "team/web", WebURL: "https://bitbucket.org"},
 	} {
 		got, err := ParseRemote(raw)
 		if err != nil || got != want {
 			t.Errorf("ParseRemote(%q) = %+v, %v, want %+v", raw, got, err, want)
+		}
+	}
+	for rawURL, wantRepo := range map[string]string{
+		"https://dev.azure.com/org/_git/web/pullrequest/7":                      "org/web/web",
+		"https://dev.azure.com/org/DefaultCollection/_git/web/pullrequest/7":    "org/web/web",
+		"https://org.visualstudio.com/_git/web/pullrequest/7":                   "web/web",
+		"https://org.visualstudio.com/DefaultCollection/_git/web/pullrequest/7": "web/web",
+	} {
+		if pr, err := ParsePullRequestURL(rawURL); err != nil || pr.Repository != wantRepo || pr.Number != 7 {
+			t.Fatalf("ParsePullRequestURL(%q) = %+v, %v; want repository %q", rawURL, pr, err, wantRepo)
 		}
 	}
 }
@@ -393,5 +406,73 @@ esac
 	checks, err := client.CILogs(t.Context(), cwd, target, "build", 10)
 	if err != nil || len(checks) != 1 || checks[0].Log == nil || !strings.Contains(*checks[0].Log, "failed in team/other") {
 		t.Errorf("wrong build log: %+v, %v", checks, err)
+	}
+}
+
+func TestGitHubCommentlessApprovalBindsCommitIDAndThreadsPaginateComments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "gh.log")
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+echo "ARGS:$*" >> "` + logFile + `"
+case "$1 $2" in
+  "pr view")
+    echo '{"number":7,"url":"https://github.com/team/app/pull/7","headRefOid":"abc123","state":"OPEN"}'
+    ;;
+  "api --method")
+    cat >> "` + logFile + `"
+    echo "" >> "` + logFile + `"
+    echo '{"id":99}'
+    ;;
+  "api graphql")
+    case "$*" in
+      *"cursor=c20"*)
+        echo '{"data":{"node":{"comments":{"nodes":[{"id":"c21","body":"reply 21","createdAt":"2026-05-01T10:21:00Z","updatedAt":"2026-05-01T10:21:00Z","author":{"login":"bob"}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}'
+        ;;
+      *)
+        echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"t1","path":"a.go","line":10,"isResolved":false,"isOutdated":false,"comments":{"nodes":[{"id":"c1","body":"first","createdAt":"2026-05-01T10:01:00Z","updatedAt":"2026-05-01T10:01:00Z","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":true,"endCursor":"c20"}}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}'
+        ;;
+    esac
+    ;;
+  *)
+    echo "unexpected gh args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	if _, err := client.ReviewPR(t.Context(), ReviewPRInput{
+		Cwd:             dir,
+		Target:          PullRequestIdentity{Host: "github.com", Repository: "team/app", Number: 7},
+		Verdict:         "approve",
+		ExpectedHeadSHA: "abc123",
+		Body:            "LGTM",
+	}); err != nil {
+		t.Fatalf("commentless ReviewPR with expectedHeadSha: %v", err)
+	}
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logged)
+	if !strings.Contains(logStr, "repos/team/app/pulls/7/reviews") || !strings.Contains(logStr, `"commit_id":"abc123"`) || !strings.Contains(logStr, `"event":"APPROVE"`) {
+		t.Fatalf("commentless approval lost commit_id binding, got:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "pr review") {
+		t.Fatalf("expected REST reviews API instead of gh pr review, got:\n%s", logStr)
+	}
+
+	res, err := client.ReadPR(t.Context(), dir, PullRequestIdentity{Host: "github.com", Repository: "team/app", Number: 7}, []string{"threads"})
+	if err != nil {
+		t.Fatalf("ReadPR threads: %v", err)
+	}
+	if len(res.ReviewThreads) != 1 || len(res.ReviewThreads[0].Comments) != 2 || res.ReviewThreads[0].MoreComments || res.ReviewThreads[0].Comments[1].ID != "c21" {
+		t.Fatalf("review thread comments did not paginate past page 1: %+v", res.ReviewThreads)
 	}
 }

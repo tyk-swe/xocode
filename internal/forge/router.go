@@ -22,13 +22,14 @@ type Router struct {
 	github      Client
 	http        *http.Client
 	credentials CredentialLookup
+	limiter     *rateLimiter
 
 	mu    sync.Mutex
 	kinds map[string]Kind
 }
 
 func NewRouter(github Client, httpClient *http.Client, credentials CredentialLookup) *Router {
-	return &Router{github: github, http: httpClient, credentials: credentials, kinds: map[string]Kind{}}
+	return &Router{github: github, http: httpClient, credentials: credentials, limiter: newRateLimiter(), kinds: map[string]Kind{}}
 }
 
 func (r *Router) detect(ctx context.Context, remote Remote) Remote {
@@ -164,13 +165,19 @@ func (r *Router) client(ctx context.Context, cwd string, remote Remote) (Client,
 	}
 	switch remote.Kind {
 	case KindBitbucket:
-		return newBitbucketClient(r.http, remote, cred), nil
+		return newBitbucketClientWithLimiter(r.http, remote, cred, r.limiter), nil
 	case KindForgejo:
-		return newForgejoClient(r.http, remote, cred), nil
+		c := newForgejoClient(r.http, remote, cred)
+		c.api.limiter = r.limiter
+		return c, nil
 	case KindAzureDevOps:
-		return newAzureClient(r.http, remote, cred), nil
+		c := newAzureClient(r.http, remote, cred)
+		c.api.limiter = r.limiter
+		return c, nil
 	default:
-		return newGitLabClient(r.http, remote, cred), nil
+		c := newGitLabClient(r.http, remote, cred)
+		c.api.limiter = r.limiter
+		return c, nil
 	}
 }
 

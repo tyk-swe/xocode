@@ -185,15 +185,23 @@ func checkFailed(c PullRequestCheck) bool {
 }
 
 func gitLabPages[T any](ctx context.Context, api restAPI, path string) ([]T, error) {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
 	var all []T
 	for page := "1"; page != ""; {
 		var batch []T
-		resp, err := api.do(ctx, http.MethodGet, path+"?per_page=100&page="+page, nil, &batch)
+		resp, err := api.do(ctx, http.MethodGet, path+sep+"per_page=100&page="+page, nil, &batch)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, batch...)
-		page = resp.header.Get("X-Next-Page")
+		next := strings.TrimSpace(resp.header.Get("X-Next-Page"))
+		if next == "" || next == page {
+			break
+		}
+		page = next
 	}
 	return all, nil
 }
@@ -216,8 +224,8 @@ func jobPath(job gitLabJob, action string) string {
 }
 
 func (g *gitLabClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
-	var mrs []gitLabMR
-	if _, err := g.api.do(ctx, http.MethodGet, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs); err != nil {
+	mrs, err := gitLabPages[gitLabMR](ctx, g.api, g.project()+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch))
+	if err != nil {
 		return nil, err
 	}
 	own := []int{}
@@ -524,13 +532,18 @@ func (g *gitLabClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 		return PullRequestIdentity{}, fmt.Errorf("GitLab has not computed this merge request's diff yet, retry shortly")
 	}
 	for _, c := range in.Comments {
+		oldPath := cmp.Or(strings.TrimSpace(c.OldPath), c.Path)
 		position := map[string]any{
 			"position_type": "text", "base_sha": mr.DiffRefs.BaseSHA, "start_sha": mr.DiffRefs.StartSHA, "head_sha": mr.DiffRefs.HeadSHA,
-			"new_path": c.Path, "old_path": c.Path,
+			"new_path": c.Path, "old_path": oldPath,
 		}
-		if strings.EqualFold(c.Side, "left") {
-			position["old_line"] = c.Line
-		} else {
+		switch {
+		case strings.EqualFold(c.Side, "left"):
+			position["old_line"] = cmp.Or(c.OldLine, c.Line)
+		case c.OldLine > 0:
+			position["old_line"] = c.OldLine
+			position["new_line"] = c.Line
+		default:
 			position["new_line"] = c.Line
 		}
 		if _, err := g.api.do(ctx, http.MethodPost, g.mrPath(mr.IID)+"/discussions", map[string]any{"body": c.Body, "position": position}, nil); err != nil {

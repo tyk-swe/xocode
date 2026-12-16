@@ -229,30 +229,43 @@ const (
 	PullRequestWatchUntilMerged PullRequestWatchUntil = "merged"
 )
 
+type PullRequestRemarkDigest struct {
+	ID        string `json:"id"`
+	Author    string `json:"author,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
 type ThreadLinkedPullRequest struct {
-	Host               string                 `json:"host"`
-	Repository         string                 `json:"repository"`
-	Number             int                    `json:"number"`
-	URL                string                 `json:"url"`
-	Source             string                 `json:"source,omitempty"`
-	State              *PullRequestState      `json:"state,omitempty"`
-	Title              string                 `json:"title,omitempty"`
-	HeadBranch         string                 `json:"headBranch,omitempty"`
-	BaseBranch         string                 `json:"baseBranch,omitempty"`
-	HeadSHA            string                 `json:"headSha,omitempty"`
-	LastChecks         PullRequestChecksState `json:"lastChecks,omitempty"`
-	LastMergeability   string                 `json:"lastMergeability,omitempty"`
-	LastCommentCount   int                    `json:"lastCommentCount,omitempty"`
-	LastReviewCount    int                    `json:"lastReviewCount,omitempty"`
-	LastReviewDecision string                 `json:"lastReviewDecision,omitempty"`
-	LastPolledAt       *time.Time             `json:"lastPolledAt,omitempty"`
-	ClosedAt           *time.Time             `json:"closedAt,omitempty"`
-	MergedAt           *time.Time             `json:"mergedAt,omitempty"`
-	IsDraft            *bool                  `json:"isDraft,omitempty"`
-	Watching           bool                   `json:"watching"`
-	WatchUntil         PullRequestWatchUntil  `json:"watchUntil,omitempty"`
-	WatchStartedAt     *time.Time             `json:"watchStartedAt,omitempty"`
-	UpdatedAt          time.Time              `json:"updatedAt"`
+	Host               string                    `json:"host"`
+	Repository         string                    `json:"repository"`
+	Number             int                       `json:"number"`
+	URL                string                    `json:"url"`
+	Source             string                    `json:"source,omitempty"`
+	State              *PullRequestState         `json:"state,omitempty"`
+	Title              string                    `json:"title,omitempty"`
+	HeadBranch         string                    `json:"headBranch,omitempty"`
+	BaseBranch         string                    `json:"baseBranch,omitempty"`
+	HeadSHA            string                    `json:"headSha,omitempty"`
+	LastChecks         PullRequestChecksState    `json:"lastChecks,omitempty"`
+	LastChecksPending  int                       `json:"lastChecksPending,omitempty"`
+	LastFailedChecks   []string                  `json:"lastFailedChecks,omitempty"`
+	LastMergeability   string                    `json:"lastMergeability,omitempty"`
+	LastCommentCount   int                       `json:"lastCommentCount,omitempty"`
+	LastReviewCount    int                       `json:"lastReviewCount,omitempty"`
+	LastReviewDecision string                    `json:"lastReviewDecision,omitempty"`
+	LastRemarks        []PullRequestRemarkDigest `json:"lastRemarks,omitempty"`
+	LastRemarksTracked bool                      `json:"lastRemarksTracked,omitempty"`
+	LastViewer         string                    `json:"lastViewer,omitempty"`
+	LastRateLimitedAt  *time.Time                `json:"lastRateLimitedAt,omitempty"`
+	WatchGeneration    int64                     `json:"watchGeneration,omitempty"`
+	LastPolledAt       *time.Time                `json:"lastPolledAt,omitempty"`
+	ClosedAt           *time.Time                `json:"closedAt,omitempty"`
+	MergedAt           *time.Time                `json:"mergedAt,omitempty"`
+	IsDraft            *bool                     `json:"isDraft,omitempty"`
+	Watching           bool                      `json:"watching"`
+	WatchUntil         PullRequestWatchUntil     `json:"watchUntil,omitempty"`
+	WatchStartedAt     *time.Time                `json:"watchStartedAt,omitempty"`
+	UpdatedAt          time.Time                 `json:"updatedAt"`
 }
 
 type PullRequestReviewGuideSection struct {

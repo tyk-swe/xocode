@@ -343,3 +343,56 @@ func TestJiraBodiesStayValidADFAndReadBackIntact(t *testing.T) {
 		}
 	}
 }
+
+func TestJiraListIssuesMatchesExactKeyAndFallsBackWhenKeyRejected(t *testing.T) {
+	t.Parallel()
+	var jqls []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			JQL string `json:"jql"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		jqls = append(jqls, body.JQL)
+		if strings.Contains(body.JQL, `key = "NOPE-99"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"errorMessages":["An issue with key 'NOPE-99' does not exist for field 'key'."]}`))
+			return
+		}
+		if strings.Contains(body.JQL, `key = "RATE-429"`) {
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"errorMessages":["Rate limit exceeded"]}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issues": []map[string]any{jiraIssueJSON("WEB-7", "In Progress", "indeterminate")},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newJiraForTest(t, &trackerFake{Server: srv}, "team", "WEB")
+	items, err := client.ListIssues(context.Background(), "", "open", "web-7", 10)
+	if err != nil || len(items) != 1 || items[0].Key != "WEB-7" {
+		t.Fatalf("ListIssues exact key = %+v, %v", items, err)
+	}
+	if len(jqls) != 1 || !strings.Contains(jqls[0], `(key = "WEB-7" OR text ~ "web\\-7")`) {
+		t.Fatalf("expected exact key OR clause in JQL, got %v", jqls)
+	}
+
+	items2, err := client.ListIssues(context.Background(), "", "open", "NOPE-99", 10)
+	if err != nil || len(items2) != 1 {
+		t.Fatalf("ListIssues fallback after key rejection = %+v, %v", items2, err)
+	}
+	if len(jqls) != 3 || !strings.Contains(jqls[1], `key = "NOPE-99"`) || strings.Contains(jqls[2], `key = `) {
+		t.Fatalf("expected fallback retry without key clause, got %v", jqls)
+	}
+
+	_, rlErr := client.ListIssues(context.Background(), "", "open", "RATE-429", 10)
+	var rl *RateLimitError
+	if !errors.As(rlErr, &rl) {
+		t.Fatalf("expected *RateLimitError on 429, got %v", rlErr)
+	}
+	if len(jqls) != 4 {
+		t.Fatalf("HTTP 429 must not trigger a fallback retry, got %d requests (%v)", len(jqls), jqls)
+	}
+}

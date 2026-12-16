@@ -417,3 +417,36 @@ func TestAzureDevOpsWorkItemsActAsIssues(t *testing.T) {
 		t.Errorf("a refused state change was still sent:\n%s", calls)
 	}
 }
+
+func TestAzureSetIssueStateOpenPreservesInProgressAndShortRemoteUsesProjectScope(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const project = "/org/web/_apis/wit"
+	ana := map[string]any{"displayName": "Ana", "uniqueName": "ana@example.com"}
+	agileStates := []map[string]any{
+		{"name": "New", "category": "Proposed"},
+		{"name": "Active", "category": "InProgress"},
+		{"name": "Closed", "category": "Completed"},
+	}
+	azure := newFakeAzure(t, map[string]any{
+		"GET " + project + "/workitemtypes":              []map[string]any{{"name": "Issue", "states": agileStates}},
+		"POST " + project + "/wiql":                      map[string]any{"workItems": []map[string]any{}},
+		"GET " + project + "/workitems/55":               azureWorkItemJSON(55, "Issue", "Active", ana),
+		"GET " + project + "/workitemtypes/Issue/states": agileStates,
+	})
+	remote, err := ParseRemote("https://dev.azure.com/org/_git/web")
+	if err != nil || remote.Repository != "org/web/web" {
+		t.Fatalf("ParseRemote shortened Azure URL = %+v, %v", remote, err)
+	}
+	client := azure.client(remote.Repository)
+	if _, err := client.ListIssues(ctx, "", "open", "", 10); err != nil {
+		t.Fatalf("ListIssues with expanded shortened Azure remote: %v", err)
+	}
+	item, err := client.SetIssueState(ctx, "", "55", "open")
+	if err != nil || item.State != "Active" {
+		t.Fatalf("SetIssueState open on Active work item = %+v, %v; want Active no-op", item, err)
+	}
+	if calls := strings.Join(azure.recorded(), "\n"); strings.Contains(calls, "PATCH ") {
+		t.Fatalf("SetIssueState open regressed an InProgress work item with a PATCH:\n%s", calls)
+	}
+}

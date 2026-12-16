@@ -124,11 +124,19 @@ type bitbucketComment struct {
 }
 
 func newBitbucketClient(httpClient *http.Client, repo Remote, cred Credential) *bitbucketClient {
+	return newBitbucketClientWithLimiter(httpClient, repo, cred, newRateLimiter())
+}
+
+func newBitbucketClientWithLimiter(httpClient *http.Client, repo Remote, cred Credential, limiter *rateLimiter) *bitbucketClient {
+	if limiter == nil {
+		limiter = newRateLimiter()
+	}
 	return &bitbucketClient{
 		api: restAPI{
-			http: httpClient,
-			base: bitbucketAPI,
-			kind: KindBitbucket,
+			http:    httpClient,
+			base:    bitbucketAPI,
+			kind:    KindBitbucket,
+			limiter: limiter,
 			authorize: func(r *http.Request) {
 				if cred.Secret != "" {
 					r.Header.Set("Authorization", "Bearer "+cred.Secret)

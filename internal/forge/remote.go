@@ -78,7 +78,10 @@ func ParseRemote(raw string) (Remote, error) {
 		return Remote{Kind: KindAzureDevOps, Host: "dev.azure.com", Repository: strings.Join(parts, "/"), WebURL: "https://dev.azure.com"}, nil
 	}
 	if prefix, repo, ok := strings.Cut(path, "/_git/"); ok {
-		return Remote{Kind: KindAzureDevOps, Host: host, Repository: prefix + "/" + repo, WebURL: scheme + "://" + host}, nil
+		return Remote{Kind: KindAzureDevOps, Host: host, Repository: azureRemoteRepo(host, prefix, repo), WebURL: scheme + "://" + host}, nil
+	}
+	if repo, ok := strings.CutPrefix(path, "_git/"); ok && strings.HasSuffix(strings.ToLower(host), ".visualstudio.com") && repo != "" && !strings.Contains(repo, "/") {
+		return Remote{Kind: KindAzureDevOps, Host: host, Repository: repo + "/" + repo, WebURL: scheme + "://" + host}, nil
 	}
 	if strings.Count(path, "/") < 1 {
 		return Remote{}, fmt.Errorf("remote %q has no owner/repository path", raw)
@@ -87,6 +90,29 @@ func ParseRemote(raw string) (Remote, error) {
 		return Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: path, WebURL: "https://" + bitbucketHost}, nil
 	}
 	return Remote{Kind: knownKind(host), Host: host, Repository: path, WebURL: scheme + "://" + host}, nil
+}
+
+func azureRemoteRepo(host, prefix, repo string) string {
+	trimmedPrefix := strings.Trim(prefix, "/")
+	trimmedRepo := strings.Trim(repo, "/")
+	if strings.EqualFold(host, "dev.azure.com") && trimmedRepo != "" && !strings.Contains(trimmedRepo, "/") {
+		parts := strings.Split(trimmedPrefix, "/")
+		if len(parts) == 2 && strings.EqualFold(parts[1], "DefaultCollection") {
+			return parts[0] + "/" + trimmedRepo + "/" + trimmedRepo
+		}
+		if len(parts) == 1 && parts[0] != "" {
+			return parts[0] + "/" + trimmedRepo + "/" + trimmedRepo
+		}
+	}
+	if strings.HasSuffix(strings.ToLower(host), ".visualstudio.com") && trimmedRepo != "" && !strings.Contains(trimmedRepo, "/") {
+		if trimmedPrefix == "" || strings.EqualFold(trimmedPrefix, "DefaultCollection") {
+			return trimmedRepo + "/" + trimmedRepo
+		}
+	}
+	if trimmedPrefix == "" {
+		return trimmedRepo
+	}
+	return trimmedPrefix + "/" + trimmedRepo
 }
 
 func splitRemote(raw string) (scheme, host, path string, err error) {

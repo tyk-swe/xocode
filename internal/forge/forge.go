@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -33,6 +34,7 @@ type PullRequestReadComment struct {
 	Author      string `json:"author,omitempty"`
 	Body        string `json:"body"`
 	CreatedAt   string `json:"createdAt"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
 	Kind        string `json:"kind,omitempty"`
 	Path        string `json:"path,omitempty"`
 	ReviewState string `json:"reviewState,omitempty"`
@@ -50,29 +52,31 @@ type PullRequestReviewThread struct {
 
 type PullRequestReadResult struct {
 	PullRequestIdentity
-	Title             string                    `json:"title"`
-	State             domain.PullRequestState   `json:"state"`
-	IsDraft           bool                      `json:"isDraft"`
-	Author            string                    `json:"author,omitempty"`
-	HeadBranch        string                    `json:"headBranch"`
-	BaseBranch        string                    `json:"baseBranch"`
-	HeadSHA           string                    `json:"headSha,omitempty"`
-	Mergeability      string                    `json:"mergeability"`
-	AutoMergeEnabled  *bool                     `json:"autoMergeEnabled,omitempty"`
-	ChecksPassed      int                       `json:"checksPassed"`
-	ChecksPending     int                       `json:"checksPending"`
-	ChecksFailed      []string                  `json:"checksFailed"`
-	UnresolvedThreads int                       `json:"unresolvedThreads"`
-	CommentCount      int                       `json:"commentCount,omitempty"`
-	ReviewCount       int                       `json:"reviewCount,omitempty"`
-	ReviewDecision    string                    `json:"reviewDecision,omitempty"`
-	ClosedAt          *time.Time                `json:"closedAt,omitempty"`
-	MergedAt          *time.Time                `json:"mergedAt,omitempty"`
-	Body              string                    `json:"body,omitempty"`
-	CheckRuns         []PullRequestCheck        `json:"checkRuns,omitempty"`
-	ReviewThreads     []PullRequestReviewThread `json:"reviewThreads,omitempty"`
-	Comments          []PullRequestReadComment  `json:"comments,omitempty"`
-	DiffPatch         string                    `json:"diffPatch,omitempty"`
+	Title             string                           `json:"title"`
+	State             domain.PullRequestState          `json:"state"`
+	IsDraft           bool                             `json:"isDraft"`
+	Author            string                           `json:"author,omitempty"`
+	HeadBranch        string                           `json:"headBranch"`
+	BaseBranch        string                           `json:"baseBranch"`
+	HeadSHA           string                           `json:"headSha,omitempty"`
+	Mergeability      string                           `json:"mergeability"`
+	AutoMergeEnabled  *bool                            `json:"autoMergeEnabled,omitempty"`
+	ChecksPassed      int                              `json:"checksPassed"`
+	ChecksPending     int                              `json:"checksPending"`
+	ChecksFailed      []string                         `json:"checksFailed"`
+	UnresolvedThreads int                              `json:"unresolvedThreads"`
+	CommentCount      int                              `json:"commentCount,omitempty"`
+	ReviewCount       int                              `json:"reviewCount,omitempty"`
+	ReviewDecision    string                           `json:"reviewDecision,omitempty"`
+	Viewer            string                           `json:"viewer,omitempty"`
+	Remarks           []domain.PullRequestRemarkDigest `json:"remarks,omitempty"`
+	ClosedAt          *time.Time                       `json:"closedAt,omitempty"`
+	MergedAt          *time.Time                       `json:"mergedAt,omitempty"`
+	Body              string                           `json:"body,omitempty"`
+	CheckRuns         []PullRequestCheck               `json:"checkRuns,omitempty"`
+	ReviewThreads     []PullRequestReviewThread        `json:"reviewThreads,omitempty"`
+	Comments          []PullRequestReadComment         `json:"comments,omitempty"`
+	DiffPatch         string                           `json:"diffPatch,omitempty"`
 }
 
 type PullRequestSummary struct {
@@ -130,9 +134,15 @@ func readPRBatch(ctx context.Context, cwd string, batch PullRequestBatch, client
 	slices.Sort(numbers)
 	results := []PullRequestReadResult{}
 	for _, number := range slices.Compact(numbers) {
-		if pr, err := client.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil); err == nil {
-			results = append(results, pr)
+		pr, err := client.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
+		if err != nil {
+			var rl *RateLimitError
+			if errors.As(err, &rl) {
+				return results, err
+			}
+			continue
 		}
+		results = append(results, pr)
 	}
 	return results, nil
 }
@@ -161,7 +171,9 @@ type UpdatePRInput struct {
 
 type ReviewLineComment struct {
 	Path      string `json:"path"`
+	OldPath   string `json:"oldPath,omitempty"`
 	Line      int    `json:"line"`
+	OldLine   int    `json:"oldLine,omitempty"`
 	StartLine int    `json:"startLine,omitempty"`
 	Side      string `json:"side,omitempty"`
 	Body      string `json:"body"`
