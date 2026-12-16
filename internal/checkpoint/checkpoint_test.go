@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1479,5 +1480,116 @@ func TestFetchingAWorktreeBaseUsesTheRemoteTipWithoutChangingTheProject(t *testi
 	}
 	if _, err := FetchWorktreeBase(t.Context(), project, "origin/missing"); err == nil {
 		t.Fatal("a missing remote branch should not fall back to local work")
+	}
+}
+
+func TestInspectWorkspaceGitReportsStagedOnlyChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	readme := filepath.Join(repo, "README.md")
+	original := readTestFile(t, readme)
+	writeTestFile(t, readme, original+"staged line\n")
+	runTestGit(t, repo, "add", "README.md")
+	writeTestFile(t, readme, original)
+
+	st, err := InspectWorkspaceGit(ctx, repo)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit: %v", err)
+	}
+	if st.UncommittedFiles != 1 || st.Additions != 1 {
+		t.Fatalf("expected 1 staged-only uncommitted file with 1 addition, got %+v", st)
+	}
+}
+
+func TestCaptureAndRestoreSubmoduleUncommittedEdits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	subRemote := initTestRepo(t)
+	parent := initTestRepo(t)
+	runTestGit(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subRemote, "sub")
+	runTestGit(t, parent, "commit", "-m", "add submodule")
+
+	subFile := filepath.Join(parent, "sub", "README.md")
+	writeTestFile(t, subFile, "submodule state 1\n")
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, parent, "sub-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	writeTestFile(t, subFile, "submodule state 2\n")
+	if _, err := store.CaptureTurn(ctx, parent, "sub-thread", 1); err != nil {
+		t.Fatalf("CaptureTurn: %v", err)
+	}
+	if err := store.RestoreRef(ctx, parent, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef: %v", err)
+	}
+	if got := readTestFile(t, subFile); got != "submodule state 1\n" {
+		t.Fatalf("submodule README.md = %q, want %q", got, "submodule state 1\n")
+	}
+}
+
+func TestRestoreRefPreservesSparseCheckoutExclusions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	writeTestFile(t, filepath.Join(repo, "in", "a.txt"), "in v1\n")
+	writeTestFile(t, filepath.Join(repo, "out", "b.txt"), "out v1\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "add in and out")
+
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, repo, "sparse-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	runTestGit(t, repo, "sparse-checkout", "set", "--cone", "in")
+	if _, err := os.Stat(filepath.Join(repo, "out", "b.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sparse checkout to exclude out/b.txt, stat err = %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "in", "a.txt"), "in v2\n")
+	if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "in", "a.txt")); got != "in v1\n" {
+		t.Fatalf("in/a.txt = %q, want in v1", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "out", "b.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sparse-excluded out/b.txt materialized on restore, stat err = %v", err)
+	}
+}
+
+func TestAuthoredPathsBetweenExcludesFetchedUpstreamCommits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := initTestRepo(t)
+	local := filepath.Join(t.TempDir(), "local")
+	runTestGit(t, remote, "clone", "--", remote, local)
+	runTestGit(t, local, "config", "user.email", "test@example.com")
+	runTestGit(t, local, "config", "user.name", "Test")
+
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, local, "upstream-thread")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	writeTestFile(t, filepath.Join(remote, "upstream1.txt"), "from remote 1\n")
+	writeTestFile(t, filepath.Join(remote, "upstream2.txt"), "from remote 2\n")
+	runTestGit(t, remote, "add", ".")
+	runTestGit(t, remote, "commit", "-m", "upstream update")
+
+	runTestGit(t, local, "pull", "--ff-only")
+	writeTestFile(t, filepath.Join(local, "agent.txt"), "agent edit\n")
+	cp1, err := store.CaptureTurn(ctx, local, "upstream-thread", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn: %v", err)
+	}
+
+	authored, filtered, err := store.AuthoredPathsBetween(ctx, local, cp0.Ref, cp1.Ref)
+	if err != nil || !filtered {
+		t.Fatalf("AuthoredPathsBetween = (%v, %v, %v), want filtered=true", authored, filtered, err)
+	}
+	if !slices.Equal(authored, []string{"agent.txt"}) {
+		t.Fatalf("authored = %v, want [agent.txt]", authored)
 	}
 }

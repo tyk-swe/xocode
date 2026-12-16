@@ -5419,3 +5419,90 @@ func TestRejectedCommandIDPersistsAcrossRetries(t *testing.T) {
 		t.Fatalf("retry of rejected CommandID = %v, want persisted ErrCommandRejected", retryErr)
 	}
 }
+
+func TestWorktreeHandoffInvalidatesOldCheckpoints(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1"}})
+	tid := h.CreateThread("Main checkout thread").Thread.ID
+	r1 := h.Send(tid, "first")
+	h.WaitForRun(tid, *r1.RunID)
+	before := h.WaitFor(tid, "checkpoints before handoff", func(p domain.ThreadProjection) bool {
+		return len(p.Checkpoints) >= 2
+	})
+
+	_, err := h.Engine.Workspaces.HandoffThreadToWorktree(ctx, orchestrator.WorktreeHandoffInput{
+		ThreadID: tid, Branch: "handoff-branch",
+	})
+	check.NoError(t, err, "HandoffThreadToWorktree")
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.NewBaseCommand(tid, domain.CmdCheckpointRollback),
+		CheckpointID: before.Checkpoints[0].ID,
+		RestoreFiles: true,
+	}); !errors.Is(err, orchestrator.ErrRollbackNotAllowed) {
+		t.Fatalf("rollback to pre-handoff checkpoint = %v, want ErrRollbackNotAllowed", err)
+	}
+}
+
+func TestDeleteThreadDoesNotRemoveWorktreeUsedAsAnotherProjectRoot(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	ctx := context.Background()
+
+	thread := h.CreateThread("Owned worktree", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+	})
+	wtPath := thread.Thread.WorktreePath
+	if wtPath == "" {
+		t.Fatal("expected owned worktree path")
+	}
+	secondProject, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         "Registered Worktree Project",
+		WorkspaceRoot: wtPath,
+	})
+	check.NoError(t, err, "AddProject on worktree path")
+	_ = secondProject
+
+	if _, err := h.Engine.Dispatch(ctx, domain.ThreadDeleteCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadDelete),
+	}); err != nil {
+		t.Fatalf("delete thread: %v", err)
+	}
+	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
+	if _, err := os.Stat(wtPath); err != nil {
+		t.Fatalf("worktree registered as another project was deleted: %v", err)
+	}
+}
+
+func TestSingleWorkerRollbackDoesNotDeadlockWithConcurrentTurnStart(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithEngineConfig(func(cfg *orchestrator.EngineConfig) {
+		cfg.WorkerCount = 1
+	}))
+	ctx := context.Background()
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"turn 1"}})
+	t1 := h.CreateThread("Rollback thread")
+	r1 := h.Send(t1.Thread.ID, "first")
+	h.WaitForRun(t1.Thread.ID, *r1.RunID)
+	proj := h.WaitFor(t1.Thread.ID, "checkpoints ready", func(p domain.ThreadProjection) bool {
+		return len(p.Checkpoints) >= 2
+	})
+	cp0 := proj.Checkpoints[0]
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"concurrent turn"}})
+	t2 := h.CreateThread("Concurrent overlapping thread")
+	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.NewBaseCommand(t1.Thread.ID, domain.CmdCheckpointRollback),
+		ScopeID:      cp0.ScopeID,
+		CheckpointID: cp0.ID,
+		RestoreFiles: true,
+	}, orchestrator.WithForceRollback(true)); err != nil {
+		t.Fatalf("RollbackToCheckpoint: %v", err)
+	}
+	r2 := h.Send(t2.Thread.ID, "second thread turn")
+	h.WaitForRun(t2.Thread.ID, *r2.RunID)
+	check.NoError(t, h.Engine.WaitIdle(ctx), "single-worker rollback and overlapping turn must complete without deadlock")
+}

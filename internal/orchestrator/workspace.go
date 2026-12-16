@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,10 +132,10 @@ func (e *Workspaces) RemoveUnreferencedAttachments(ctx context.Context, ids ...s
 }
 
 func (w *Workspaces) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	if err := w.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
+	if err := w.deleteThreadCheckpointRefs(ctx, eff.ThreadID); err != nil {
 		return err
 	}
-	if err := w.deleteThreadCheckpointRefs(ctx, eff.ThreadID); err != nil {
+	if err := w.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
 		return err
 	}
 	return w.store.TruncateWAL(ctx)
@@ -152,15 +153,31 @@ func (w *Workspaces) deleteThreadCheckpointRefs(ctx context.Context, threadID do
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{project.WorkspaceRoot, proj.Thread.WorktreePath} {
+	candidates := []string{project.WorkspaceRoot, proj.Thread.WorktreePath}
+	for _, sc := range proj.CheckpointScopes {
+		candidates = append(candidates, sc.Cwd)
+	}
+	seenRoots := make(map[string]struct{}, len(candidates))
+	for _, dir := range candidates {
 		if strings.TrimSpace(dir) == "" {
 			continue
 		}
-		if _, err := os.Stat(dir); err != nil {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		key := canonicalLeasePath(dir)
+		if root, err := checkpoint.RepoRoot(ctx, dir); err == nil && root != "" {
+			key = canonicalLeasePath(root)
+		}
+		if _, done := seenRoots[key]; done {
 			continue
 		}
-		if _, err := w.checkpoints.DeleteThreadRefs(ctx, dir, string(threadID)); err == nil {
-			break
+		seenRoots[key] = struct{}{}
+		if _, err := w.checkpoints.DeleteThreadRefs(ctx, dir, string(threadID)); err != nil &&
+			!errors.Is(err, checkpoint.ErrNotGitRepo) && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	return nil
@@ -256,7 +273,14 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 	if err != nil {
 		return err
 	}
+	projects, err := w.store.Projects().List(ctx, false)
+	if err != nil {
+		return err
+	}
 	keep := []string{project.WorkspaceRoot}
+	for _, p := range projects {
+		keep = append(keep, p.WorkspaceRoot)
+	}
 	for _, shell := range shells {
 		keep = append(keep, shell.WorktreePath)
 	}
@@ -265,7 +289,7 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 			return false
 		}
 		canonical, err := checkpoint.CanonicalizePath(other)
-		return err == nil && canonical == target
+		return err == nil && leasePathsOverlap(canonical, target)
 	})
 	if inUse {
 		return nil

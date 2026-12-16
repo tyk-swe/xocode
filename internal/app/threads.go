@@ -199,7 +199,12 @@ func (a *App) DiffThread(ctx context.Context, id domain.ThreadID, opts ...checkp
 }
 
 func (a *App) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restore, force bool) (domain.CommandReceipt, error) {
-	return a.engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdCheckpointRollback), ScopeID: scope, CheckpointID: cp, RestoreFiles: restore}, orchestrator.WithForceRollback(force))
+	return a.engine.Checkpoints.RollbackToCheckpoint(
+		ctx,
+		domain.CheckpointRollbackCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdCheckpointRollback), ScopeID: scope, CheckpointID: cp, RestoreFiles: restore},
+		orchestrator.WithRequireWorktree(true),
+		orchestrator.WithForceRollback(force),
+	)
 }
 
 type QueueEdit struct {

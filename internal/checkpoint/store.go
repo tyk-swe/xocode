@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -158,12 +159,24 @@ func (s *Store) CaptureTurn(ctx context.Context, repoDir, threadID string, ordin
 	})
 }
 
+func IsLinkedWorktree(ctx context.Context, repoDir string) (bool, error) {
+	dirs, err := resolveRepoDirs(ctx, repoDir, defaultCommandTimeout)
+	if err != nil {
+		return false, err
+	}
+	return dirs.isWorktree, nil
+}
+
 func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, error) {
 	ref, err := RefName(opts.ThreadID, opts.Ordinal)
 	if err != nil {
 		return nil, err
 	}
-	timeout := positiveDuration(opts.Timeout, s.captureTimeout())
+	defaultTimeout := s.captureTimeout()
+	if opts.Ordinal == 0 {
+		defaultTimeout = s.baselineTimeout()
+	}
+	timeout := positiveDuration(opts.Timeout, defaultTimeout)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -174,17 +187,50 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	if err != nil {
 		return nil, err
 	}
-	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
-
-	unlock := s.lockRepo(repoRoot)
+	unlock := s.lockRepo(dirs.repoRoot)
 	defer unlock()
 
+	return s.captureRepo(capCtx, dirs, opts, ref, timeout)
+}
+
+func (s *Store) captureRepo(capCtx context.Context, dirs repoDirs, opts CaptureOptions, ref string, timeout time.Duration) (*Checkpoint, error) {
+	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
 	if opts.SkipIfExists {
 		if existingOID, ok, err := resolveCommitRef(capCtx, repoRoot, ref, timeout); err != nil {
 			return nil, err
 		} else if ok {
 			return s.inspectCheckpointCommit(capCtx, workspaceDir, repoRoot, opts.ThreadID, opts.Ordinal, ref, existingOID, timeout)
 		}
+	}
+
+	submodules, err := listInitializedSubmodules(capCtx, repoRoot, timeout)
+	if err != nil {
+		return nil, err
+	}
+	parentExcludes := slices.Concat(opts.ExcludePaths, s.privateExcludes(repoRoot))
+	var capturedSubmodules []string
+	for _, relPath := range submodules {
+		childExcludes, skip := childExcludePaths(relPath, parentExcludes)
+		if skip {
+			continue
+		}
+		subDir := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+		subDirs, err := resolveRepoDirs(capCtx, subDir, timeout)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.captureRepo(capCtx, subDirs, CaptureOptions{
+			RepoDir:      subDir,
+			ThreadID:     opts.ThreadID,
+			Ordinal:      opts.Ordinal,
+			ParentRef:    opts.ParentRef,
+			ExcludePaths: childExcludes,
+			SkipIfExists: false,
+			Message:      opts.Message,
+		}, ref, timeout); err != nil {
+			return nil, fmt.Errorf("checkpoint capture submodule %q: %w", relPath, err)
+		}
+		capturedSubmodules = append(capturedSubmodules, relPath)
 	}
 
 	headOID, headExists, err := resolveHeadCommit(capCtx, repoRoot, timeout)
@@ -234,7 +280,14 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		return nil, errors.New("checkpoint: git write-tree returned empty tree oid")
 	}
 
-	msg := cmp.Or(opts.Message, fmt.Sprintf("xocode checkpoint ref=%s thread=%s ordinal=%d", ref, opts.ThreadID, opts.Ordinal))
+	defaultMsg := fmt.Sprintf("xocode checkpoint ref=%s thread=%s ordinal=%d", ref, opts.ThreadID, opts.Ordinal)
+	if headOID != "" {
+		defaultMsg += " head=" + headOID
+	}
+	msg := cmp.Or(opts.Message, defaultMsg)
+	for _, relPath := range capturedSubmodules {
+		msg += "\nsubmodule=" + relPath
+	}
 	commitArgs := []string{"commit-tree", treeOID}
 	if parentOID != "" {
 		commitArgs = append(commitArgs, "-p", parentOID)
@@ -272,6 +325,70 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 		WorkspaceDir: workspaceDir,
 		CapturedAt:   time.Now().UTC(),
 	}, nil
+}
+
+func listInitializedSubmodules(ctx context.Context, repoRoot string, timeout time.Duration) ([]string, error) {
+	gitmodules := filepath.Join(repoRoot, ".gitmodules")
+	if _, err := os.Stat(gitmodules); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	res, err := runGitArgs(ctx, repoRoot, "submodule.paths", timeout,
+		"config", "--file", gitmodules, "--get-regexp", "--null", `^submodule\..*\.path$`,
+	)
+	if err != nil {
+		if res != nil && res.exitCode == 1 {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var paths []string
+	for entry := range bytes.SplitSeq(res.stdout, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		_, val, ok := bytes.Cut(entry, []byte{'\n'})
+		if !ok {
+			continue
+		}
+		rel := strings.TrimSpace(string(val))
+		if rel == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(rel), ".git")); err == nil {
+			paths = append(paths, rel)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func childExcludePaths(submoduleRel string, parentExcludes []string) ([]string, bool) {
+	sub := strings.Trim(filepath.ToSlash(filepath.Clean(submoduleRel)), "/")
+	if sub == "" || sub == "." {
+		return nil, false
+	}
+	prefix := sub + "/"
+	var child []string
+	for _, raw := range parentExcludes {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		p := strings.Trim(filepath.ToSlash(filepath.Clean(trimmed)), "/")
+		if p == "" || p == "." {
+			continue
+		}
+		if p == sub || strings.HasPrefix(sub, p+"/") {
+			return nil, true
+		}
+		if rest, ok := strings.CutPrefix(p, prefix); ok && rest != "" {
+			child = append(child, rest)
+		}
+	}
+	return child, false
 }
 
 func (s *Store) inspectCheckpointCommit(
@@ -437,7 +554,23 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	unlock := s.lockRepo(dirs.repoRoot)
 	defer unlock()
 
-	refs, err := s.listRefsInDir(ctx, dirs.repoRoot, threadID, prefix)
+	return s.deleteRefsAfterRepo(ctx, dirs.repoRoot, threadID, prefix, keepOrdinal)
+}
+
+func (s *Store) deleteRefsAfterRepo(ctx context.Context, repoRoot, threadID, prefix string, keepOrdinal int) ([]string, error) {
+	timeout := s.commandTimeout()
+	submodules, err := listInitializedSubmodules(ctx, repoRoot, timeout)
+	if err != nil {
+		return nil, err
+	}
+	for _, relPath := range submodules {
+		subDir := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+		if _, err := s.deleteRefsAfterRepo(ctx, subDir, threadID, prefix, keepOrdinal); err != nil &&
+			!errors.Is(err, ErrNotGitRepo) && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	refs, err := s.listRefsInDir(ctx, repoRoot, threadID, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -458,10 +591,10 @@ func (s *Store) DeleteRefsAfter(ctx context.Context, repoDir, threadID string, k
 	}
 	if _, err := runGit(ctx, gitExecOptions{
 		op:      "delete-refs",
-		dir:     dirs.repoRoot,
+		dir:     repoRoot,
 		args:    []string{"update-ref", "--stdin"},
 		stdin:   stdin.Bytes(),
-		timeout: s.commandTimeout(),
+		timeout: timeout,
 	}); err != nil {
 		return nil, err
 	}
