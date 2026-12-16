@@ -7,8 +7,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -140,6 +143,7 @@ type SignalWorkflowInput struct {
 const SignalWorkflow Method[SignalWorkflowInput, domain.WorkflowRun] = "SignalWorkflow"
 
 type StartWorkflowInput struct {
+	Labels    workflow.Labels
 	ProjectID domain.ProjectID
 	Name      string
 	Inputs    map[string]any
@@ -231,3 +235,19 @@ type SaveConfigInput struct {
 
 const ConfigForEdit Method[Empty, ConfigEditSnapshot] = "ConfigForEdit"
 const SaveConfig Method[SaveConfigInput, Empty] = "SaveConfig"
+
+const ChangeInbox Method[domain.ThreadInboxInput, domain.CommandReceipt] = "ChangeInbox"
+
+const Search Method[orchestrator.SearchInput, orchestrator.SearchPage] = "Search"
+
+const Suggest Method[prompt.Suggestions, []prompt.Choice] = "Suggest"
+
+const PullRequest Method[forge.PRRequest, forge.PRResult] = "PullRequest"
+
+const Issue Method[forge.IssueRequest, forge.IssueResult] = "Issue"
+
+const Schedule Method[scheduler.Request, scheduler.Result] = "Schedule"
+
+const WorkflowStore Method[workflow.StoreRequest, []workflow.Entry] = "WorkflowStore"
+
+const WorkflowHooks Method[workflow.HookRequest, []workflow.Hook] = "WorkflowHooks"

@@ -128,7 +128,7 @@ func Build(source Source) []Entry {
 		case first.Type == domain.TurnItemTodoList && start != lastTodos:
 		default:
 			if block, ok := b.block(first); ok {
-				entries = append(entries, Entry{Key: string(first.ID), Block: block})
+				entries = append(entries, Entry{Key: string(first.ID), MessageID: first.MessageID, Block: block})
 			}
 		}
 		for i := start; i < end; i++ {
@@ -164,7 +164,7 @@ func messageItems(messages []domain.ConversationMessage, hidden func(*domain.Run
 		case domain.MessageRoleAssistant:
 			kind = domain.TurnItemAssistantMessage
 		}
-		items = append(items, &domain.TurnItem{ID: domain.TurnItemID(message.ID), Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted})
+		items = append(items, &domain.TurnItem{ID: domain.TurnItemID(message.ID), MessageID: &message.ID, Type: kind, RunID: message.RunID, Text: message.Text, Status: domain.TurnItemStatusCompleted})
 	}
 	return items
 }

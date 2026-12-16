@@ -9,6 +9,14 @@ const (
 	AppInterrupt     ID = "app.interrupt"
 	CommandsOpen     ID = "commands.open"
 	HelpOpen         ID = "help.open"
+	Scratch          ID = "scratch.open"
+	Snooze           ID = "snooze.open"
+	Unsnooze         ID = "unsnooze.open"
+	Search           ID = "search.open"
+	Quote            ID = "message.quote"
+	PRsOpen          ID = "prs.open"
+	IssuesOpen       ID = "issues.open"
+	SchedulesOpen    ID = "schedules.open"
 	ThreadNew        ID = "thread.new"
 	ThreadWorktree   ID = "thread.new_worktree"
 	ThreadRename     ID = "thread.rename"
@@ -120,6 +128,14 @@ func (c Command) Shortcut() string {
 }
 
 var commands = []Command{
+	{ID: Scratch, Category: CategoryThread, Title: "New scratch thread", Slash: "scratch", Args: "[title]"},
+	{ID: Snooze, Category: CategoryThread, Title: "Snooze thread", Slash: "snooze", Args: "[time or duration]"},
+	{ID: Unsnooze, Category: CategoryThread, Title: "Unsnooze thread", Slash: "unsnooze", Args: ""},
+	{ID: Search, Category: CategoryThread, Title: "Search conversations", Slash: "search", Args: "[query]"},
+	{ID: Quote, Category: CategoryThread, Title: "Quote reply or plan", Slash: "quote"},
+	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs"},
+	{ID: IssuesOpen, Category: CategoryView, Title: "Issues", Slash: "issues"},
+	{ID: SchedulesOpen, Category: CategoryView, Title: "Schedules", Slash: "schedules"},
 	{ID: ThreadNew, Category: CategoryThread, Title: "New thread", Leader: "n", Hint: "new", Slash: "new", Args: "[title]", Suggested: true},
 	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]"},
 	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
@@ -167,7 +183,7 @@ var commands = []Command{
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
 	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents"},
-	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list]"},
+	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]"},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},
 	{ID: ScrollPageDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a page", Keys: []string{"pgdown"}, Hidden: true},
 	{ID: ScrollHalfUp, Scope: Composer, Category: CategoryView, Title: "Scroll up half a page", Keys: []string{"ctrl+u"}, Hidden: true},

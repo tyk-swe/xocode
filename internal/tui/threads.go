@@ -107,6 +107,10 @@ func (m Model) findThread(id domain.ThreadID) (domain.ThreadShell, bool) {
 	if m.activeProj != nil && m.activeProj.Thread.ID == id {
 		return domain.BuildThreadShell(*m.activeProj), true
 	}
+	return m.listedShell(id)
+}
+
+func (m Model) listedShell(id domain.ThreadID) (domain.ThreadShell, bool) {
 	for _, list := range [][]domain.ThreadShell{m.threads, m.archivedThreads} {
 		if i := slices.IndexFunc(list, func(s domain.ThreadShell) bool { return s.ID == id }); i >= 0 {
 			return list[i], true
@@ -126,7 +130,11 @@ func (m Model) unreadAfterSnapshot(threads []domain.ThreadShell) map[domain.Thre
 	maps.Copy(unread, m.unread)
 	for i := range threads {
 		shell := &threads[i]
-		if last, known := previous[shell.ID]; known && shell.UpdatedAt.After(last) {
+		if shell.LastReadAt != nil && !shell.LastReadAt.Before(shell.UpdatedAt) {
+			delete(unread, shell.ID)
+			continue
+		}
+		if last, known := previous[shell.ID]; shell.ExplicitUnread || shell.ID != m.activeThreadID && (known && shell.UpdatedAt.After(last) || shell.HasUnseenFailure || shell.HasUnseenCompletion) {
 			unread[shell.ID] = true
 		}
 	}
@@ -143,6 +151,12 @@ func (m Model) hasNewActivity(shell domain.ThreadShell) bool {
 
 func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 	newActivity := markUnread && m.hasNewActivity(shell)
+	if m.search.input.Query != "" {
+		previous, found := m.listedShell(shell.ID)
+		if !found || (previous.ArchivedAt != nil) != (shell.ArchivedAt != nil) || previous.ProjectID != shell.ProjectID {
+			m.search.invalidated = true
+		}
+	}
 	switch {
 	case shell.DeletedAt != nil:
 		m.removeThread(shell.ID)
@@ -154,7 +168,11 @@ func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 		m.archivedThreads = removeShellByID(m.archivedThreads, shell.ID)
 		m.threads = upsertShell(m.threads, shell)
 	}
-	if newActivity {
+	if shell.LastReadAt != nil && !shell.LastReadAt.Before(shell.UpdatedAt) {
+		m.markSeen(shell.ID)
+		return
+	}
+	if newActivity || shell.ExplicitUnread {
 		unread := maps.Clone(m.unread)
 		if unread == nil {
 			unread = map[domain.ThreadID]bool{}
@@ -165,6 +183,7 @@ func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 }
 
 func (m *Model) removeThread(id domain.ThreadID) {
+	m.search.invalidated = m.search.input.Query != ""
 	m.threads = removeShellByID(m.threads, id)
 	m.archivedThreads = removeShellByID(m.archivedThreads, id)
 	m.markSeen(id)

@@ -397,5 +397,5 @@ func optionalString[S ~string](value S) *S {
 }
 
 func formatThreadLink(id domain.ThreadID) string {
-	return fmt.Sprintf("xocode://thread/%s", id)
+	return id.Link()
 }

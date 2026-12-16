@@ -24,6 +24,7 @@ func newWorkflowCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.AddCommand(
+		newWorkflowStoreCmd(st), newHooksCmd(st),
 		newWorkflowDefsCmd(st),
 		newWorkflowRunCmd(st),
 		newWorkflowListCmd(st),
@@ -129,6 +130,7 @@ func (s *rootState) writeWorkflowRunResult(
 }
 
 func newWorkflowRunCmd(st *rootState) *cobra.Command {
+	var labels workflow.Labels
 	var (
 		projectFlag string
 		inputPairs  []string
@@ -158,7 +160,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 				}
 
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.StartWorkflow(ctx, project.ID, args[0], inputs, dedupeKey)
+					return a.StartLabeledWorkflow(ctx, project.ID, args[0], inputs, dedupeKey, labels)
 				})
 				header := fmt.Sprintf("Workflow run %s (%s): %s", run.ID, run.WorkflowName, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, run.ID, runErr, true, header)
@@ -167,12 +169,15 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, path, or title (default: current directory)")
+	cmd.Flags().StringVar(&labels.Tag, "tag", "", "Workflow tag")
+	cmd.Flags().StringVar(&labels.Subject, "subject", "", "Workflow subject")
 	cmd.Flags().StringArrayVar(&inputPairs, "input", nil, "Workflow input in key=value format (repeatable)")
 	cmd.Flags().StringVar(&dedupeKey, "key", "", "Optional idempotency/deduplication key")
 	return cmd
 }
 
 func newWorkflowListCmd(st *rootState) *cobra.Command {
+	var labels workflow.Labels
 	var (
 		projectFlag string
 		statusFlag  string
@@ -192,6 +197,7 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				runs = slices.DeleteFunc(runs, func(r domain.WorkflowRun) bool { return !labels.Matches(r) })
 				return writeList(st, cmd, runs, "No workflow runs found.",
 					"RUN ID\tWORKFLOW\tSTATUS\tSTEP\tTITLE",
 					func(w io.Writer, r domain.WorkflowRun) {
@@ -203,6 +209,8 @@ func newWorkflowListCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID, path, or title")
+	cmd.Flags().StringVar(&labels.Tag, "tag", "", "Workflow tag")
+	cmd.Flags().StringVar(&labels.Subject, "subject", "", "Workflow subject")
 	cmd.Flags().StringVar(&statusFlag, "status", "", "Filter by run status ("+strings.Join(validWorkflowStatuses, ", ")+")")
 	return cmd
 }
@@ -266,6 +274,7 @@ func newWorkflowShowCmd(st *rootState) *cobra.Command {
 }
 
 func newWorkflowAsksCmd(st *rootState) *cobra.Command {
+	var kind string
 	var runFlag string
 
 	cmd := &cobra.Command{
@@ -278,6 +287,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				asks = slices.DeleteFunc(asks, func(ask domain.WorkflowAsk) bool { return kind != "" && ask.Kind != kind })
 				return writeList(st, cmd, asks, "No pending workflow asks.",
 					"ASK ID\tRUN ID\tSTEP\tCHOICES\tQUESTION",
 					func(w io.Writer, ask domain.WorkflowAsk) {
@@ -292,6 +302,7 @@ func newWorkflowAsksCmd(st *rootState) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&kind, "kind", "", "Filter questions by kind")
 	cmd.Flags().StringVar(&runFlag, "run", "", "Filter pending asks by workflow run ID")
 	return cmd
 }
@@ -532,4 +543,76 @@ func printPendingWorkflowAsks(out io.Writer, invocation string, runID domain.Wor
 				invocation, runID, ask.ID, shellQuote(ch.Value), reasonHint)
 		}
 	}
+}
+
+func newWorkflowStoreCmd(st *rootState) *cobra.Command {
+	group := &cobra.Command{Use: "store", Short: "Read and write the shared workflow store"}
+	for _, name := range []string{"list", "get", "set", "delete"} {
+		var prefix string
+		c := &cobra.Command{Use: name + " <key>", Short: "Workflow store " + name, Args: cobra.ExactArgs(1)}
+		switch name {
+		case "list":
+			c.Use, c.Args = "list [prefix]", cobra.MaximumNArgs(1)
+			c.Flags().StringVar(&prefix, "prefix", "", "Key prefix")
+		case "get":
+			c.Aliases = []string{"show", "inspect"}
+		case "set":
+			c.Use, c.Args = "set <key> <json-value>", cobra.ExactArgs(2)
+		}
+		c.RunE = func(cmd *cobra.Command, args []string) error {
+			in := workflow.StoreRequest{Action: name, Key: prefix}
+			if len(args) > 0 {
+				in.Key = args[0]
+			}
+			if name == "set" {
+				in.Value = json.RawMessage(args[1])
+				if !json.Valid(in.Value) {
+					return fmt.Errorf("expected a JSON value")
+				}
+			}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				entries, err := a.WorkflowStore(ctx, in)
+				if err != nil {
+					return err
+				}
+				if name == "delete" {
+					return st.writeResult(cmd, true, "Deleted %s\n", in.Key)
+				}
+				if name != "list" {
+					return st.writeResult(cmd, entries[0], "%s\n", entries[0].Value)
+				}
+				return writeList(st, cmd, entries, "No entries", "KEY\tVALUE", func(w io.Writer, e workflow.Entry) { fmt.Fprintf(w, "%s\t%s\n", e.Key, e.Value) })
+			})
+		}
+		group.AddCommand(c)
+	}
+	return group
+}
+
+func newHooksCmd(st *rootState) *cobra.Command {
+	var project string
+	var reveal bool
+	group := &cobra.Command{Use: "hooks", Short: "List workflow hooks, revealing private URLs only on request", Args: cobra.NoArgs}
+	group.PersistentFlags().StringVar(&project, "project", "", "Project ID, path or title")
+	group.PersistentFlags().BoolVar(&reveal, "reveal", false, "Include private hook URLs")
+	run := func(cmd *cobra.Command, args []string) error {
+		return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+			p, err := resolveProjectForFlag(ctx, a, project, false)
+			if err != nil {
+				return err
+			}
+			in := workflow.HookRequest{ProjectID: p.ID, Reveal: reveal}
+			if len(args) == 2 {
+				in.Reveal, in.Workflow, in.Name = true, args[0], args[1]
+			}
+			hooks, err := a.WorkflowHooks(ctx, in)
+			if err != nil {
+				return err
+			}
+			return writeList(st, cmd, hooks, "No hooks", "WORKFLOW\tHOOK", func(w io.Writer, h workflow.Hook) { fmt.Fprintf(w, "%s\t%s\t%s\n", h.Workflow, h.Name, h.URL) })
+		})
+	}
+	group.RunE = run
+	group.AddCommand(&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: run, Short: "List project hooks"}, &cobra.Command{Use: "reveal <workflow> <hook>", Args: cobra.ExactArgs(2), RunE: run, Short: "Reveal one private URL"})
+	return group
 }

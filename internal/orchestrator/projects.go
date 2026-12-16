@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ type Projects struct {
 }
 
 type AddProjectInput struct {
+	Scratch                bool
 	ID                     domain.ProjectID
 	Title                  string
 	WorkspaceRoot          string
@@ -44,6 +46,7 @@ func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domai
 
 	now := e.now()
 	proj := domain.Project{
+		Scratch:                input.Scratch,
 		ID:                     cmp.Or(input.ID, domain.NewProjectID()),
 		Title:                  cmp.Or(strings.TrimSpace(input.Title), filepath.Base(root)),
 		WorkspaceRoot:          root,
@@ -176,4 +179,20 @@ func (e *Projects) MutateProject(
 
 func (e *Projects) FindActiveByWorkspaceRoot(ctx context.Context, root string) (domain.Project, bool, error) {
 	return e.store.Projects().FindActiveByWorkspaceRoot(ctx, root)
+}
+
+func (e *Projects) Scratch(ctx context.Context, home, title string) (domain.Project, error) {
+	root := filepath.Join(cmp.Or(home, filepath.Dir(e.store.Path())), "scratch")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return domain.Project{}, err
+	}
+	dir, err := os.MkdirTemp(root, "thread-")
+	if err != nil {
+		return domain.Project{}, err
+	}
+	project, err := e.AddProject(ctx, AddProjectInput{Scratch: true, Title: cmp.Or(strings.TrimSpace(title), "Scratch"), WorkspaceRoot: dir})
+	if err != nil {
+		_ = os.Remove(dir)
+	}
+	return project, err
 }

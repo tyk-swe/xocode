@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -20,6 +21,7 @@ const (
 )
 
 type Model struct {
+	choices      []prompt.Choice
 	palette      ui.Palette
 	input        textarea.Model
 	root         string

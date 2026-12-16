@@ -85,7 +85,7 @@ func (m Model) homeBanner(width int) string {
 		return ""
 	}
 	warning := ui.Fg(m.palette.Warning)
-	if m.activeProjectID() == "" {
+	if m.activeProjectID() == "" && !m.draft.Scratch {
 		return ui.Truncate(warning.Render("△ No project registered · /project add or ctrl+o"), width)
 	}
 	active := m.activeProvider()
@@ -180,6 +180,9 @@ func (m Model) threadHeader(width int) string {
 }
 
 func (m Model) draftLocation(width int) string {
+	if m.draft.Scratch {
+		return ui.Truncate("Private scratch directory", width)
+	}
 	if !m.draft.UseWorktree {
 		return truncateStart(m.location(), width)
 	}

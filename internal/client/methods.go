@@ -8,9 +8,12 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -34,6 +37,7 @@ func (c *Client) Config(ctx context.Context) (config.Config, error) {
 func (c *Client) CreateThread(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
 	request := in
 	request.AttachmentPaths = absolutePaths(in.AttachmentPaths)
+	request.References.Projects = projectQueries(in.References.Projects)
 	return rpc.CreateThread.Invoke(ctx, c, request)
 }
 
@@ -150,6 +154,7 @@ func (c *Client) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, sco
 func (c *Client) SendPrompt(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
 	request := in
 	request.AttachmentPaths = absolutePaths(in.AttachmentPaths)
+	request.References.Projects = projectQueries(in.References.Projects)
 	return rpc.SendPrompt.Invoke(ctx, c, request)
 }
 
@@ -166,7 +171,10 @@ func (c *Client) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, val
 }
 
 func (c *Client) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string) (domain.WorkflowRun, error) {
-	return rpc.StartWorkflow.Invoke(ctx, c, rpc.StartWorkflowInput{ProjectID: projectID, Name: workflowName(name), Inputs: inputs, DedupeKey: dedupeKey})
+	return c.StartLabeledWorkflow(ctx, projectID, name, inputs, dedupeKey, workflow.Labels{})
+}
+func (c *Client) StartLabeledWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string, labels workflow.Labels) (domain.WorkflowRun, error) {
+	return rpc.StartWorkflow.Invoke(ctx, c, rpc.StartWorkflowInput{Labels: labels, ProjectID: projectID, Name: workflowName(name), Inputs: inputs, DedupeKey: dedupeKey})
 }
 
 func (c *Client) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
@@ -293,4 +301,36 @@ func (c *UI) AnswerWorkflowAsk(ctx context.Context, input tui.AnswerWorkflowAskI
 func (c *UI) ResumeWorkflow(ctx context.Context, runID domain.WorkflowRunID) error {
 	_, err := rpc.UIResumeWorkflow.Invoke(ctx, c, runID)
 	return err
+}
+
+func (c *Client) ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error) {
+	return rpc.ChangeInbox.Invoke(ctx, c, in)
+}
+
+func (c *Client) Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error) {
+	return rpc.Search.Invoke(ctx, c, in)
+}
+
+func (c *Client) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error) {
+	return rpc.Suggest.Invoke(ctx, c, in)
+}
+
+func (c *Client) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
+	return rpc.PullRequest.Invoke(ctx, c, in)
+}
+
+func (c *Client) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
+	return rpc.Issue.Invoke(ctx, c, in)
+}
+
+func (c *Client) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error) {
+	return rpc.Schedule.Invoke(ctx, c, in)
+}
+
+func (c *Client) WorkflowStore(ctx context.Context, in workflow.StoreRequest) ([]workflow.Entry, error) {
+	return rpc.WorkflowStore.Invoke(ctx, c, in)
+}
+
+func (c *Client) WorkflowHooks(ctx context.Context, in workflow.HookRequest) ([]workflow.Hook, error) {
+	return rpc.WorkflowHooks.Invoke(ctx, c, in)
 }

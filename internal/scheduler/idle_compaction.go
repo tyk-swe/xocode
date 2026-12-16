@@ -29,7 +29,7 @@ func (s *Scheduler) compactIdleThreads(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if shell.SnoozedUntil != nil && shell.SnoozedUntil.After(now) {
+		if shell.IsSnoozed(now) {
 			continue
 		}
 		if shell.PromptCacheExpiresAt == nil || !inCompactionWindow(*shell.PromptCacheExpiresAt, now) || !s.canCompact(shell.ProviderInstanceID) {

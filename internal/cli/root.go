@@ -298,6 +298,9 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
 
 	root.AddCommand(
+		newPRCmd(st),
+		newIssueCmd(st),
+		newScheduleCmd(st),
 		newServeCmd(st),
 		newServerCmd(st),
 		newProjectCmd(st),

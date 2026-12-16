@@ -7,6 +7,7 @@ import (
 )
 
 type Project struct {
+	Scratch                bool                                `json:"scratch,omitempty"`
 	ID                     ProjectID                           `json:"id"`
 	Title                  string                              `json:"title"`
 	WorkspaceRoot          string                              `json:"workspaceRoot"`
@@ -139,6 +140,7 @@ type AppThread struct {
 	BackgroundWaits        []BackgroundWaitTask      `json:"backgroundWaits,omitempty"`
 	LinkedPullRequests     []ThreadLinkedPullRequest `json:"linkedPullRequests,omitempty"`
 	LinkedIssues           []ThreadLinkedIssue       `json:"linkedIssues,omitempty"`
+	ExplicitUnread         bool                      `json:"explicitUnread,omitempty"`
 	LastReadAt             *time.Time                `json:"lastReadAt,omitempty"`
 	ArchivedAt             *time.Time                `json:"archivedAt,omitempty"`
 	DeletedAt              *time.Time                `json:"deletedAt,omitempty"`
@@ -991,3 +993,10 @@ type ProjectedTurnItem struct {
 	SourceItemID   TurnItemID `json:"sourceItemId"`
 	Item           TurnItem   `json:"item"`
 }
+
+type WorkspaceTarget struct {
+	ProjectID ProjectID
+	ThreadID  ThreadID
+}
+
+func (id ThreadID) Link() string { return "xocode://thread/" + string(id) }

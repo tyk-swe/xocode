@@ -296,10 +296,12 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		err = applyPayload(ev, func(p ThreadReadMarkedPayload) {
 			ts := resolveEventTime(p.ReadAt, ev.OccurredAt)
 			proj.Thread.LastReadAt = &ts
+			proj.Thread.ExplicitUnread = false
 		})
 
 	case domain.EventThreadUnreadMarked:
 		proj.Thread.LastReadAt = nil
+		proj.Thread.ExplicitUnread = true
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadPendingSettleUpdated:

@@ -159,7 +159,7 @@ xocode project remove <id-or-path>          (aliases: rm, delete)
 ### Threads
 
 ```text
-xocode thread start [prompt|-] [--project <id|path>] [--provider <id>] [--model <id>]
+xocode thread start [prompt|-] [--project <id|path> | --scratch] [--provider <id>] [--model <id>]
                                [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                                [--mode <runtime-mode>] [--interaction <default|plan>]
                                [--worktree] [--branch <name>] [--base <ref>]
@@ -171,6 +171,9 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all]
+xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived] [--limit <n>] [--offset <n>]
+xocode thread snooze <thread-id> --until <time-or-duration>
+xocode thread unsnooze|read|unread <thread-id>
 xocode thread show <thread-id>
 xocode thread rename <thread-id> <title>
 xocode thread move <thread-id> --project <id|path> [--directory <path>]
@@ -202,6 +205,34 @@ A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a 
 
 Moving a thread to a project rooted at the folder it already works in, for example a worktree that later became a project of its own, keeps its branch because its working directory does not change.
 
+Use `thread start --scratch` to give a thread its own private directory under `$XOCODE_HOME/scratch/`. Scratch projects stay out of project lists and pickers. They cannot use a worktree. Deleting the thread leaves its files on disk.
+
+Search matches titles, branches, linked PRs, projects and message text in that order. Use `--thread` for individual message IDs and excerpts, newest first. Pass the returned `next` offset to read another page. Search ignores case, deleted threads, rolled back messages, subagents and workflow steps. Include the double quotes in the query for an exact phrase, as in `xocode thread search '"release notes"'`.
+
+Snooze accepts an RFC3339 timestamp with a time zone or a duration such as `45m` or `2h30m`. A snooze expires automatically. Marking a thread unread persists until you open it or mark it read.
+
+### Prompt context and private feedback
+
+Both `thread start` and `thread send` accept these repeatable flags. Ordinary prompt text stays literal. Context becomes part of the message sent to the agent and appears in history.
+
+| Flag | Context |
+| --- | --- |
+| `--ref-file <path>` | An absolute path or a file relative to the target workspace. |
+| `--ref-thread <id-or-title>` | A stable link the agent can use to read history on demand. |
+| `--ref-project <id-or-path>` | The project name and workspace path. |
+| `--ref-model <provider/model>` | A model mention that leaves the active model unchanged. An unambiguous model name also works. |
+| `--ref-pr <number-or-url>` | A linked or repository pull request URL. |
+| `--skill <name>`, `--expand-skill <name>` | The local skill path or its instructions without frontmatter. Project skills take precedence over user skills. |
+| `--quote <text>` | A quoted excerpt. |
+| `--diff-comment <json>` | A private comment with the code at the specified lines. |
+
+```sh
+xocode thread send "$thread" "Review this change" --ref-file README.md \
+  --diff-comment '{"source":"uncommitted","file":"README.md","side":"new","start":4,"end":6,"comment":"Explain the new default"}'
+```
+
+Choose `old` for deleted lines and `new` for added lines. The range includes both ends. Omit `end` for a single line. Sources include `uncommitted`, `branch` with an optional `base`, `commit` with a `commit` SHA, `pr` with a `pr` URL or number as a string, `thread` for all turns and `turn` with a `checkpoint` ID. For a thread or turn diff in a new draft, include the source thread ID as `threadId`. Select lines present in the diff. Binary files and missing lines cannot be quoted.
+
 ### Checkpoints
 
 ```text
@@ -210,20 +241,77 @@ xocode checkpoint diff <thread-id> [--checkpoint <id|ordinal>] [--full] [--stat]
 xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files]
 ```
 
+### Schedules
+
+```text
+xocode schedule list [--project <id-or-path> | --thread <id>]
+xocode schedule show <id>
+xocode schedule create --prompt <text> [--title <title>] [--project <id-or-path> | --thread <id>]
+                       (--schedule <duration-or-time-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
+                       [--fresh-session] [--enabled=false] [--bind=false]
+xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value>] [--thread <id> | --bind=false] [--fresh-session=false]
+xocode schedule enable|disable|run|delete <id>
+```
+
+Use `--schedule 2h` for an interval, an RFC3339 timestamp for a single run, or `--at 09:00 --timezone Europe/Paris --weekdays 1,2,3,4,5` for weekday mornings. Sunday is 0. Timing flags also work on edits. The server must be running when a schedule fires. Webhook schedules are unavailable.
+
+A new task with `--thread` continues that thread unless you set `--bind=false`. Unbound tasks use worktrees in Git projects. `--fresh-session` starts with fresh provider context. The task keeps its permission ceiling when you edit it. Inspect the next occurrence and last result with `schedule show`.
+
+### Pull requests, checks and issues
+
+Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The default is the registered project for the current directory. Linked items and watches require a thread. PRs accept a number or URL. Issues accept a key or URL and use the project's configured tracker. All commands support `--json`.
+
+```text
+xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
+xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
+xocode pr diff <pr>
+xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
+xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
+xocode pr comment <pr> --body <text> [--review-thread <id>]
+xocode pr resolve|unresolve <pr> --review-thread <id>
+xocode pr review <pr> --verdict <approve|request_changes|comment> [--body <text>] [--head-sha <sha>] [--comment <json>]...
+xocode pr merge <pr> --head-sha <sha> [--method <method>] [--auto]
+xocode pr linked --thread <id>
+xocode pr link|unlink|unwatch <pr> --thread <id>
+xocode pr watch <pr> --thread <id> [--until checks|merged]
+xocode pr generate|guide <pr>
+xocode pr checks list <pr> [--cursor <n>]
+xocode pr checks logs <pr> [--check <name>] [--tail <lines>]
+xocode pr checks rerun <pr> [--check <name>]
+xocode issue search [query] [--state <state>] [--limit <n>] [--cursor <n>]
+xocode issue show <issue>
+xocode issue create --title <title> [--body <text>] [--label <name>] [--assignee <user>]
+xocode issue comment <issue> --body <text> [--internal]
+xocode issue transition <issue> --state <state>
+xocode issue linked --thread <id>
+xocode issue link|unlink <issue> --thread <id>
+```
+
+CLI writes run without a confirmation prompt. Use `pr show` to inspect the head SHA before approving, publishing inline comments or merging. Those operations require `--head-sha` and reject a stale commit. For a public review, pass a separate `--comment '{"path":"README.md","line":6,"startLine":4,"side":"RIGHT","body":"Explain the default"}'` for each excerpt. Use `LEFT` for the old side. For private agent feedback use `thread send --diff-comment`.
+
+`pr linked` includes derived stack order. `pr generate` starts a review guide, and `pr guide` reads it and reports whether the reviewed head changed. Use `nextCursor` to continue a search. If the host's result limit is reached, narrow the query. Some hosts support only a subset of actions.
+
 ### Durable Workflows
 
 ```text
+xocode workflow store list [--prefix <prefix>]
+xocode workflow store get|delete <key>
+xocode workflow store set <key> <json-value>
+xocode workflow hooks [list] [--project <id|path>] [--reveal]
+xocode workflow hooks reveal <workflow> <hook> [--project <id|path>]
 xocode workflow defs [--project <id|path>]
-xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>]
-xocode workflow list [--project <id|path>] [--status <status>]
+xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>] [--tag <tag>] [--subject <text>]
+xocode workflow list [--project <id|path>] [--status <status>] [--tag <tag>] [--subject <text>]
 xocode workflow show <run-id>
-xocode workflow asks [--run <run-id>]
+xocode workflow asks [--run <run-id>] [--kind <kind>]
 xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--text <text>] [--resume]
 xocode workflow signal (--run <run-id> --wait <step> | --workflow <name> --channel <channel>) --value <json> [--project <id|path>]
 xocode workflow withdraw <run-id> <ask-step> [--reason <text>]
 xocode workflow resume <run-id>
 xocode workflow cancel <run-id> [--reason <text>]
 ```
+
+The workflow store is shared across projects in one xocode home. Quote JSON values for the shell, as in `xocode workflow store set builds/latest '{"status":"ready"}'`. Hook listings show names. Reveal a private URL explicitly when you need it. It expires when the server stops.
 
 `workflow run` treats its argument as a file path only when it ends in `.yaml` or `.yml`. Anything else is looked up by name among the discovered workflows, so a file in the current directory can never stand in for a named workflow.
 
@@ -293,17 +381,28 @@ xocode version
 
 | Where | Keys |
 | --- | --- |
-| Threads | `Alt+P` pin, `Shift+Up` / `Shift+Down` move, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Alt+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
+| Search | Type to search conversations and thread names, `Ctrl+F` browse messages in a thread, `Enter` jump to a match, `Alt+O` filter to the current project, `Ctrl+L` include archived threads |
+| Threads | `Alt+U` mark unread, `Alt+R` mark read, `Alt+P` pin, `Shift+Up` / `Shift+Down` move, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Alt+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
 | Models | `Tab` / `Shift+Tab` switch provider, `Ctrl+F` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
 | Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
-| Workflows | `Ctrl+R` resume, `Alt+X` twice to cancel |
+| Composer references | `@` files, threads, projects and models, `#` pull requests, `$` skill paths, `:` editable skill instructions. Choose with the arrow keys and `Tab` or `Enter` |
+| Multiline dialogs | `Enter` newline, `Ctrl+S` continue, `Esc` cancel |
+| Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. Press `c` to comment, `e` to edit or remove comments. Close the diff to return private feedback to the composer |
+| PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
+| Workflows | `Ctrl+T` store, hooks, filters, signals and withdrawals, `Ctrl+R` resume, `Alt+X` twice to cancel |
 | Diff viewer | `j` / `k` scroll, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `d` source, `r` roll back a turn, `q` or `Esc` close |
 
 ### Composer Slash Commands
 
 | Slash Command | Description |
 | --- | --- |
+| `/scratch [title]` | Start a private scratch draft without a worktree |
+| `/search [query]` | Search thread metadata and conversation text |
+| `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze |
+| `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
+| `/schedules` | Inspect, create, edit, run or delete scheduled tasks |
+| `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
 | `/new [title]` | Start a new thread, optionally with a title |
 | `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
 | `/threads`, `/sessions` | Switch thread |
@@ -326,7 +425,7 @@ xocode version
 | `/checkpoints`, `/checkpoint`, `/timeline` | Show checkpoints |
 | `/undo [checkpoint-id\|ordinal]`, `/rollback` | Undo the last turn, or roll back to a checkpoint |
 | `/status` | View provider and workspace status |
-| `/workflows [resume\|list]`, `/workflow` | Open workflows or resume one |
+| `/workflows [resume\|list\|tools]`, `/workflow` | Open workflows or resume one |
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |
 | `/queue <message>` | Queue a follow-up after the running turn |

@@ -20,6 +20,8 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 )
 
 func newThreadCmd(st *rootState) *cobra.Command {
@@ -29,6 +31,11 @@ func newThreadCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.AddCommand(
+		newInboxCmd(st, "snooze", domain.CmdThreadSnoozeSet),
+		newInboxCmd(st, "unsnooze", domain.CmdThreadSnoozeSet),
+		newInboxCmd(st, "read", domain.CmdThreadReadMark),
+		newInboxCmd(st, "unread", domain.CmdThreadMarkUnread),
+		newSearchCmd(st),
 		newThreadStartCmd(st),
 		newThreadSendCmd(st),
 		newThreadListCmd(st),
@@ -93,6 +100,8 @@ func validateWaitOutputFlags(asJSON, waitFlag, outputOnly bool) error {
 }
 
 func newThreadStartCmd(st *rootState) *cobra.Command {
+	var refs prompt.References
+	var scratch bool
 	var (
 		projectFlag     string
 		providerFlag    string
@@ -135,13 +144,20 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if fromInput && prompt == "" && len(attachFlags) == 0 {
+			if fromInput && prompt == "" && len(attachFlags) == 0 && refs.Empty() {
 				return fmt.Errorf("prompt must not be empty without attachments")
 			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				project, err := resolveProjectForFlag(ctx, a, projectFlag, true)
-				if err != nil {
-					return err
+				var project domain.Project
+				if scratch && projectFlag != "" {
+					return fmt.Errorf("--scratch picks its own project")
+				}
+				if !scratch {
+					selected, err := resolveProjectForFlag(ctx, a, projectFlag, true)
+					if err != nil {
+						return err
+					}
+					project = selected
 				}
 
 				var worktree *bool
@@ -157,7 +173,8 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				if interactionMode != "" && !domain.ValidInteractionMode(interactionMode) {
 					return fmt.Errorf("invalid interaction mode %q", interactionMode)
 				}
-				proj, err := a.CreateThread(ctx, app.CreateThreadInput{
+				proj, err := a.CreateThread(ctx, app.CreateThreadInput{References: refs,
+					Scratch:   scratch,
 					ProjectID: project.ID, Title: titleFlag, ModelSelection: domain.ModelSelection{InstanceID: domain.ProviderInstanceID(strings.TrimSpace(providerFlag)), Model: modelFlag, Options: modelFlags(cmd, effort, fastFlag)},
 					RuntimeMode: runtimeMode, InteractionMode: interactionMode, Worktree: worktree, Branch: branch, BaseRef: baseBranch,
 					InitialMessage: prompt, AttachmentPaths: attachFlags, Source: domain.CreationSourceCLI,
@@ -206,6 +223,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVar(&scratch, "scratch", false, "Start in a private scratch directory")
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
@@ -221,6 +239,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the initial turn to finish (pass --wait=false to return immediately)")
 	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
+	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
 	return cmd
 }
@@ -274,6 +293,7 @@ func modelFlags(cmd *cobra.Command, effort string, fast bool) map[string]any {
 }
 
 func newThreadSendCmd(st *rootState) *cobra.Command {
+	var refs prompt.References
 	var (
 		modelFlag      string
 		effortFlag     string
@@ -304,7 +324,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if text == "" && len(attachFlags) == 0 {
+			if text == "" && len(attachFlags) == 0 && refs.Empty() {
 				return fmt.Errorf("message must not be empty without attachments")
 			}
 
@@ -327,7 +347,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				} else if queueFlag {
 					mode = domain.DispatchQueueAfterActive
 				}
-				res, err := a.SendPrompt(ctx, app.MessageInput{ThreadID: threadID, Text: text, AttachmentPaths: attachFlags, ModelSelection: modelSelOverride, DispatchMode: mode, Source: domain.CreationSourceCLI})
+				res, err := a.SendPrompt(ctx, app.MessageInput{References: refs, ThreadID: threadID, Text: text, AttachmentPaths: attachFlags, ModelSelection: modelSelOverride, DispatchMode: mode, Source: domain.CreationSourceCLI})
 				if err != nil {
 					return err
 				}
@@ -390,6 +410,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the resulting run to finish (pass --wait=false to return immediately)")
 	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
+	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	cmd.MarkFlagsMutuallyExclusive("steer", "queue")
 	return cmd
@@ -430,6 +451,12 @@ func formatThreadListBranch(s domain.ThreadShell) string {
 
 func formatThreadListStatus(s domain.ThreadShell) string {
 	status := string(s.Status)
+	if s.ExplicitUnread {
+		status += " (unread)"
+	}
+	if s.IsSnoozed(time.Now()) {
+		status += " (snoozed until " + s.SnoozedUntil.Format(time.RFC3339) + ")"
+	}
 	if s.PendingRuntimeRequest != nil {
 		kind := "approval"
 		if s.PendingRuntimeRequest.Kind == domain.RequestKindUserInput {
@@ -1354,4 +1381,79 @@ func latestAssistantMessage(proj domain.ThreadProjection, runID *domain.RunID) s
 		}
 	}
 	return ""
+}
+
+func newInboxCmd(st *rootState, name string, action domain.CommandType) *cobra.Command {
+	var until string
+	cmd := &cobra.Command{Use: name + " <id>", Short: "Mark a thread " + name, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		if name == "snooze" && until == "" {
+			return fmt.Errorf("provide --until with a time or duration")
+		}
+		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, id domain.ThreadID) error {
+			receipt, err := a.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
+			if err != nil {
+				return err
+			}
+			return st.writeResult(cmd, receipt, "Updated thread %s (%s)\n", id, name)
+		})
+	}}
+	if name == "snooze" {
+		cmd.Flags().StringVar(&until, "until", "", "Future RFC3339 time or duration (e.g. 2h)")
+	}
+	return cmd
+}
+
+func newSearchCmd(st *rootState) *cobra.Command {
+	var project, thread string
+	var opts orchestrator.SearchInput
+	c := &cobra.Command{Use: "search <query>", Short: "Search metadata and messages, or page through matching messages in one thread", Args: cobra.MinimumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return withResolved(cmd, st.withClient, project, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, pid domain.ProjectID) error {
+			in := opts
+			in.ProjectID, in.Query = pid, strings.Join(args, " ")
+			if thread != "" {
+				id, err := resolveThreadID(ctx, a, thread)
+				if err != nil {
+					return err
+				}
+				in.ThreadID = id
+			}
+			page, err := a.Search(ctx, in)
+			if err != nil {
+				return err
+			}
+			if st.asJSON {
+				return st.writeJSON(cmd, page)
+			}
+			if len(page.Matches) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "No matches")
+			}
+			for _, hit := range page.Matches {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s  %s  %s %s  %s\n", hit.ThreadID, hit.Title, hit.Source, hit.MessageID, truncateText(hit.Snippet, 240))
+			}
+			if page.Next != 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "More results with --offset %d\n", page.Next)
+			}
+			return nil
+		})
+	}}
+	f := c.Flags()
+	f.StringVar(&project, "project", "", "Filter by project")
+	f.StringVar(&thread, "thread", "", "Return individual messages from this thread")
+	f.BoolVar(&opts.IncludeArchived, "archived", false, "Include archived threads")
+	f.IntVar(&opts.Offset, "offset", 0, "Skip matching results")
+	f.IntVar(&opts.Limit, "limit", 20, "Results per page (1 to 100)")
+	return c
+}
+
+func contextFlags(c *cobra.Command, refs *prompt.References) {
+	f := c.Flags()
+	f.StringArrayVar(&refs.Files, "ref-file", nil, "Reference a workspace file (repeatable)")
+	f.StringArrayVar(&refs.Threads, "ref-thread", nil, "Reference a thread ID or title (repeatable)")
+	f.StringArrayVar(&refs.Projects, "ref-project", nil, "Reference a project (repeatable)")
+	f.StringArrayVar(&refs.Models, "ref-model", nil, "Mention a model by [provider/]model (repeatable)")
+	f.StringArrayVar(&refs.PRs, "ref-pr", nil, "Reference a pull request number or URL (repeatable)")
+	f.StringArrayVar(&refs.Skills, "skill", nil, "Reference a local skill (repeatable)")
+	f.StringArrayVar(&refs.Expand, "expand-skill", nil, "Insert a local skill's instructions (repeatable)")
+	f.StringArrayVar(&refs.Quotes, "quote", nil, "Quote text (repeatable)")
+	f.StringArrayVar(&refs.Comments, "diff-comment", nil, "Private JSON comment with source, file, side, start, end and comment (repeatable)")
 }

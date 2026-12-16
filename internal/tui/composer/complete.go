@@ -15,6 +15,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/sahilm/fuzzy"
 
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
@@ -36,6 +37,7 @@ const (
 )
 
 type popup struct {
+	choices  []prompt.Choice
 	kind     popupKind
 	commands []keymap.Command
 	files    []string
@@ -113,9 +115,20 @@ func (m Model) Complete() Model {
 		}
 		return m.SetValue(value)
 	case popupFiles:
-		file := m.popup.files[m.popup.cursor]
+		index := m.popup.cursor
+		if index < len(m.popup.choices) {
+			choice := m.popup.choices[index]
+			m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
+			if choice.Editable {
+				m.input.InsertString(choice.Text + " ")
+				return m.sync()
+			}
+			return m.Reference(choice.Label, choice.Text)
+		}
+		file := m.popup.files[index]
 		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
-		m.input.InsertString("@" + file + " ")
+		m = m.insertPaste(paste{label: "@" + file, text: "File " + filepath.Join(m.root, file)})
+		m.input.InsertString(" ")
 		return m.sync()
 	default:
 		return m
@@ -135,8 +148,19 @@ func (m Model) sync() Model {
 	if commands := matchCommands(value); len(commands) > 0 {
 		m.popup = popup{kind: popupCommands, commands: commands}
 	} else if token, ok := mentionToken(value[:cursor]); ok {
-		if files := matchFiles(m.files, token[1:]); len(files) > 0 {
-			m.popup = popup{kind: popupFiles, files: files, token: token}
+		var names []string
+		var choices []prompt.Choice
+		for _, choice := range m.choices {
+			if strings.HasPrefix(choice.Label, token[:1]) && strings.Contains(strings.ToLower(choice.Label[1:]), strings.ToLower(token[1:])) {
+				names = append(names, choice.Label)
+				choices = append(choices, choice)
+			}
+		}
+		if token[0] == '@' {
+			names = append(names, matchFiles(m.files, token[1:])...)
+		}
+		if len(names) > 0 {
+			m.popup = popup{kind: popupFiles, files: names, choices: choices, token: token}
 		}
 	}
 	if m.popup.kind == previous.kind && previous.cursor < m.popup.size() {
@@ -163,7 +187,7 @@ func mentionToken(before string) (string, bool) {
 		start = i + size
 	}
 	token := before[start:]
-	return token, strings.HasPrefix(token, "@")
+	return token, len(token) > 0 && strings.ContainsAny(token[:1], "@#$:")
 }
 
 func matchCommands(input string) []keymap.Command {
@@ -252,4 +276,25 @@ func scanGitFiles(root string, limit int) ([]string, bool) {
 	}
 	slices.Sort(files)
 	return files, true
+}
+
+func (m Model) Token() string {
+	if token, ok := mentionToken(m.input.Value()[:m.cursorOffset()]); ok {
+		if token[0] == '#' {
+			return token
+		}
+		return token[:1]
+	}
+	return ""
+}
+func (m Model) WithChoices(choices []prompt.Choice) Model { m.choices = choices; return m.sync() }
+
+func (m Model) Reference(label, text string) Model {
+	if offset := m.cursorOffset(); offset > 0 && !strings.HasSuffix(m.input.Value()[:offset], " ") {
+		m.input.InsertString(" ")
+		m = m.sync()
+	}
+	m = m.insertPaste(paste{label: uniqueLabel("["+label, m.pastes), text: text})
+	m.input.InsertString(" ")
+	return m.sync()
 }

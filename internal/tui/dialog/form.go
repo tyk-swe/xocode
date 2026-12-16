@@ -13,6 +13,7 @@ import (
 )
 
 type Field struct {
+	Choices     []string
 	Label       string
 	Value       string
 	Placeholder string
@@ -96,6 +97,11 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		case "enter":
 			values := f.values()
 			for i, field := range f.fields {
+				if len(field.Choices) > 0 && values[i] != "" && !slices.Contains(field.Choices, values[i]) {
+					next, cmd := f.focused(i)
+					next.validationError = field.Label + " must be " + strings.Join(field.Choices, " or ")
+					return next, cmd, Result[I]{}
+				}
 				if field.Required && values[i] == "" {
 					next, cmd := f.focused(i)
 					next.validationError = field.Label + " is required"

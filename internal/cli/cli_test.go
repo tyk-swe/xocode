@@ -33,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -3260,4 +3261,165 @@ func withTestServer(opts ...app.Option) cli.Option {
 		}
 		return c, func() { c.Close(); _ = srv.Close() }, nil
 	})
+}
+
+func TestThreadContextReachesProviderAndKeepsLiteralPrompt(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "workspace")
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"done"}}))
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	ctx := t.Context()
+	p, _, err := srv.App.EnsureProject(ctx, repo)
+	check.NoError(t, err, "register project")
+	for _, name := range []string{"sample", "disabled"} {
+		dir := filepath.Join(repo, ".agents", "skills", name)
+		check.NoError(t, os.MkdirAll(dir, 0700), "skill directory")
+		check.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: "+name+"\ndescription: private metadata\n---\nUse these instructions."), 0600), "skill")
+	}
+	_, err = srv.App.UpdateConfig(func(c *config.Config) error { c.DisabledSkills = []string{"disabled", "sample"}; return nil })
+	check.NoError(t, err, "disable skills")
+	_, err = srv.App.Engine().Projects.MutateProject(ctx, p.ID, func(p *domain.Project) error { p.DisabledSkillsOverride = map[string]bool{"sample": false}; return nil })
+	check.NoError(t, err, "project override")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, "app.txt"), []byte("replacement\n"), 0600), "make diff")
+	literal := "Explain @me #1 $HOME :sample"
+	start := mustRunCLI(t, home, nil, "thread", "start", "--provider", "mock", "--project", repo, "--title", "Reference test", "--json", literal, "--ref-file", "app.txt", "--ref-project", string(p.ID), "--skill", "sample", "--expand-skill", "sample", "--quote", "first\nsecond", "--quote", "last", "--diff-comment", `{"source":"uncommitted","file":"app.txt","side":"old","start":1,"comment":"keep this"}`)
+	var created struct{ Thread domain.AppThread }
+	check.NoError(t, json.Unmarshal([]byte(start), &created), "read thread")
+	id := string(created.Thread.ID)
+	calls := adapter.StartCalls()
+	if len(calls) != 1 {
+		t.Fatalf("got %d turns", len(calls))
+	}
+	text := calls[0].Message.Text
+	for _, want := range []string{literal, filepath.Join(repo, "app.txt"), p.WorkspaceRoot, "SKILL.md", "Use these instructions.", "> first\n> second", "> last", "version 0", "keep this"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Contains(text, "private metadata") {
+		t.Fatal("frontmatter reached provider")
+	}
+	if _, _, err := runCLI(t, home, nil, "thread", "send", id, "--skill", "disabled"); err == nil {
+		t.Fatal("disabled skill dispatched")
+	}
+	model := adapter.Probe(ctx).Models[1].ID
+	mustRunCLI(t, home, nil, "thread", "send", id, "--ref-thread", id, "--ref-model", "mock/"+model)
+	sent := adapter.StartCalls()
+	if len(sent) != 2 || !strings.Contains(sent[1].Message.Text, created.Thread.ID.Link()) || !strings.Contains(sent[1].Message.Text, "mock/"+model) || sent[1].ModelSelection.Model != calls[0].ModelSelection.Model {
+		t.Fatalf("incorrect reference dispatch %+v", sent)
+	}
+}
+
+func TestScheduleCLIAndSharedStoreSurviveRestart(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "work")
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"done"}}))
+	adapters := []provider.ProviderAdapter{adapter}
+	ctx := t.Context()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter))
+	check.NoError(t, err, "start server")
+	created, err := srv.App.CreateThread(ctx, app.CreateThreadInput{Scratch: true, ModelSelection: domain.ModelSelection{InstanceID: "mock"}, Title: "automation"})
+	check.NoError(t, err, "start thread")
+	id := string(created.Thread.ID)
+	var task domain.ScheduledTask
+	run := func(args ...string) string { return mustRunCLI(t, home, adapters, append(args, "--json")...) }
+	check.NoError(t, json.Unmarshal([]byte(run("schedule", "create", "--thread", id, "--prompt", "review docs", "--at", "10:00", "--timezone", "UTC", "--weekdays", "1,4", "--fresh-session")), &task), "schedule")
+	if task.BoundThreadID == nil || *task.BoundThreadID != created.Thread.ID || !task.FreshSession || !slices.Equal(task.Schedule.Weekdays, []int{1, 4}) || task.NextRunAt == nil {
+		t.Fatalf("scheduled task %+v", task)
+	}
+	key := string(task.ID)
+	run("schedule", "disable", key)
+	run("schedule", "edit", key, "--prompt", "review again", "--schedule", "2h")
+	run("workflow", "store", "set", "jobs/id", `{"id":9007199254740993,"values":[false,null]}`)
+	run("workflow", "store", "set", "other", "null")
+	run("project", "add", repo)
+	check.NoError(t, srv.Close(), "restart server")
+	restarted := serveTest(t, home, app.WithExtraAdapters(adapter))
+	var loaded domain.ScheduledTask
+	check.NoError(t, json.Unmarshal([]byte(run("schedule", "show", key)), &loaded), "reload schedule")
+	if loaded.Enabled || loaded.NextRunAt != nil || loaded.Schedule.EveryMs != (2*time.Hour).Milliseconds() || loaded.Prompt != "review again" || loaded.RuntimeMode != created.Thread.RuntimeMode {
+		t.Fatalf("after restart %+v", loaded)
+	}
+	run("schedule", "enable", key)
+	run("schedule", "run", key)
+	check.NoError(t, restarted.App.WaitThread(ctx, created.Thread.ID), "wait for accepted scheduled work")
+	if calls := adapter.StartCalls(); len(calls) != 1 || calls[0].ThreadID != created.Thread.ID || calls[0].Message.Text != loaded.Prompt {
+		t.Fatalf("unexpected dispatch %+v", calls)
+	}
+	run("schedule", "delete", key)
+	if _, _, err := runCLI(t, home, nil, "schedule", "show", key); err == nil {
+		t.Fatal("deleted schedule still visible")
+	}
+	var entries []workflow.Entry
+	check.NoError(t, json.Unmarshal([]byte(run("workflow", "store", "list", "--prefix", "jobs/")), &entries), "list values")
+	if len(entries) != 1 || !strings.Contains(string(entries[0].Value), "9007199254740993") {
+		t.Fatalf("lost JSON precision or prefix filter: %+v", entries)
+	}
+	run("workflow", "store", "delete", "jobs/id")
+	if _, _, err := runCLI(t, home, nil, "workflow", "store", "get", "jobs/id"); err == nil {
+		t.Fatal("deleted entry was still visible")
+	}
+}
+
+func TestPullRequestRoutingPaginationAndReviewedHead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	home, repo, bin := t.TempDir(), newCLIRepo(t, "pr"), t.TempDir()
+	url := "https://github.com/example/repo/pull/7"
+	execGit(t, repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+	review := filepath.Join(bin, "review")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REVIEW_FILE", review)
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+case "$1 $2" in
+"issue list") echo '[{"number":17,"title":"local issue","url":"https://github.com/example/repo/issues/17"}]' ;;
+"pr list") echo '[{"number":7},{"number":8}]' ;;
+"pr view") echo '{"number":7,"url":"https://github.com/example/repo/pull/7","headRefOid":"checked"}' ;;
+"api --method") cat > "$REVIEW_FILE" ;;
+*) echo "unexpected command $*" >&2; exit 1 ;;
+esac
+`), 0700), "install fake host CLI")
+	serveTest(t, home)
+	mustRunCLI(t, home, nil, "project", "add", repo)
+	run := func(args ...string) string {
+		return mustRunCLI(t, home, nil, append([]string{"pr", "--project", repo, "--json"}, args...)...)
+	}
+	issues := mustRunCLI(t, home, nil, "issue", "search", "--project", repo, "--json")
+	var items forge.IssueResult
+	check.NoError(t, json.Unmarshal([]byte(issues), &items), "read issues")
+	if len(items.Items) != 1 || items.Items[0].Title != "local issue" {
+		t.Fatalf("wrong issue route %s", issues)
+	}
+	if _, _, err := runCLI(t, home, nil, "issue", "comment", "17", "--project", repo, "--body", "private", "--internal"); err == nil || !strings.Contains(err.Error(), forge.ErrUnsupported.Error()) {
+		t.Fatalf("unsupported internal comment was not reported: %v", err)
+	}
+	var page forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(run("search", "--limit", "1")), &page), "decode PR page")
+	if len(page.Items) != 1 || page.Items[0].Number != 7 || page.Next == nil {
+		t.Fatalf("page one %+v", page)
+	}
+	var more forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(run("search", "--limit", "1", "--cursor", fmt.Sprint(*page.Next))), &more), "next page")
+	if len(more.Items) != 1 || more.Items[0].Number != 8 || more.Next != nil {
+		t.Fatalf("page two %+v", more)
+	}
+	if _, _, err := runCLI(t, home, nil, "pr", "update", url, "--project", repo, "--state", "close"); err == nil || !strings.Contains(err.Error(), "open or closed") {
+		t.Fatalf("invalid update state: %v", err)
+	}
+
+	for _, head := range []string{"", "stale"} {
+		if _, _, err := runCLI(t, home, nil, "pr", "review", url, "--project", repo, "--verdict", "approve", "--head-sha", head); err == nil {
+			t.Fatal("an unreviewed head was accepted")
+		}
+		if _, err := os.Stat(review); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("unexpected remote write")
+		}
+	}
+	run("review", url, "--head-sha", "checked", "--comment", `{"path":"app.txt","line":1,"body":"consider renaming"}`)
+	raw, err := os.ReadFile(review)
+	check.NoError(t, err, "read published payload")
+	if !strings.Contains(string(raw), "checked") || !strings.Contains(string(raw), "consider renaming") {
+		t.Fatalf("incomplete review %s", raw)
+	}
 }

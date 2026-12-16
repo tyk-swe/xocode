@@ -5,6 +5,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
@@ -38,10 +39,12 @@ func modelAction(key, label string, act func(Model) (Model, tea.Cmd)) dialog.Act
 }
 
 type listSource struct {
-	items func(Model) []dialog.Item[intent]
-	typed func(Model, string) []dialog.Item[intent]
-	note  func(Model) string
-	tabs  func(Model) ([]dialog.Tab, string)
+	search  bool
+	matches domain.ThreadID
+	items   func(Model) []dialog.Item[intent]
+	typed   func(Model, string) []dialog.Item[intent]
+	note    func(Model) string
+	tabs    func(Model) ([]dialog.Tab, string)
 }
 
 type listDialog struct {

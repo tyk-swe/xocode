@@ -1,11 +1,16 @@
 package tui
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/tui/composer"
+)
 
 type SlashCommand struct {
-	Name string
-	Args []string
-	Raw  string
+	draft composer.Draft
+	Name  string
+	Args  []string
+	Raw   string
 }
 
 func ParseSlashCommand(input string) (SlashCommand, bool) {

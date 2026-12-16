@@ -431,7 +431,7 @@ func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Proje
 		}
 	}
 
-	all, err := a.engine.Projects.ListProjects(ctx)
+	all, err := a.ListProjects(ctx)
 	if err != nil {
 		return domain.Project{}, err
 	}

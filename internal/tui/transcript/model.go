@@ -229,3 +229,12 @@ func (m Model) View(frame int) string {
 	rows[len(rows)-1] = strings.Repeat(" ", max(m.width-ansi.StringWidth(label), 0)/2) + label
 	return strings.Join(rows, "\n")
 }
+
+func (m Model) Jump(id domain.MessageID) Model {
+	for _, s := range m.spans {
+		if s.entry.MessageID != nil && *s.entry.MessageID == id {
+			return m.scrollTo(s.start)
+		}
+	}
+	return m
+}

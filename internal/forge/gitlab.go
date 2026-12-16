@@ -531,7 +531,7 @@ func (g *gitLabClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 	if len(in.Comments) > 0 && mr.DiffRefs == nil {
 		return PullRequestIdentity{}, fmt.Errorf("GitLab has not computed this merge request's diff yet, retry shortly")
 	}
-	for _, c := range in.Comments {
+	for i, c := range in.Comments {
 		oldPath := cmp.Or(strings.TrimSpace(c.OldPath), c.Path)
 		position := map[string]any{
 			"position_type": "text", "base_sha": mr.DiffRefs.BaseSHA, "start_sha": mr.DiffRefs.StartSHA, "head_sha": mr.DiffRefs.HeadSHA,
@@ -547,18 +547,18 @@ func (g *gitLabClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 			position["new_line"] = c.Line
 		}
 		if _, err := g.api.do(ctx, http.MethodPost, g.mrPath(mr.IID)+"/discussions", map[string]any{"body": c.Body, "position": position}, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(i, false, err)
 		}
 	}
 	if in.Body != "" {
 		if _, err := g.api.do(ctx, http.MethodPost, g.mrPath(mr.IID)+"/notes", map[string]string{"body": in.Body}, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), false, err)
 		}
 	}
 	switch in.Verdict {
 	case "approve":
 		if _, err := g.api.do(ctx, http.MethodPost, g.mrPath(mr.IID)+"/approve", map[string]string{"sha": mr.SHA}, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", err)
 		}
 	case "request_changes":
 		var out struct {
@@ -576,13 +576,13 @@ func (g *gitLabClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 			"query":     `mutation($path: ID!, $iid: String!) { mergeRequestRequestChanges(input: {projectPath: $path, iid: $iid}) { errors } }`,
 			"variables": map[string]string{"path": g.repo.Repository, "iid": strconv.Itoa(mr.IID)},
 		}, &out); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", err)
 		}
 		if len(out.Errors) > 0 {
-			return PullRequestIdentity{}, fmt.Errorf("request changes: %s", out.Errors[0].Message)
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", fmt.Errorf("request changes: %s", out.Errors[0].Message))
 		}
 		if errs := out.Data.MergeRequestRequestChanges.Errors; len(errs) > 0 {
-			return PullRequestIdentity{}, fmt.Errorf("request changes: %s", strings.Join(errs, "; "))
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", fmt.Errorf("request changes: %s", strings.Join(errs, "; ")))
 		}
 	}
 	return g.identity(mr), nil

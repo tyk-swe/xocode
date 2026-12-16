@@ -19,18 +19,21 @@ const (
 )
 
 type View struct {
-	palette    ui.Palette
-	files      []File
-	width      int
-	height     int
-	selected   int
-	listOffset int
-	offset     int
-	single     bool
-	listHidden bool
-	body       []string
-	fileStarts []int
-	hunkStarts []int
+	locations      map[int]location
+	anchor, cursor int
+	selecting      bool
+	palette        ui.Palette
+	files          []File
+	width          int
+	height         int
+	selected       int
+	listOffset     int
+	offset         int
+	single         bool
+	listHidden     bool
+	body           []string
+	fileStarts     []int
+	hunkStarts     []int
 }
 
 func New(palette ui.Palette) View {
@@ -62,10 +65,15 @@ func (v View) Totals() (files, added, removed int) {
 
 func (v View) Key(key string) (View, bool) {
 	switch key {
+	case "v":
+		if v.selecting {
+			return v.ClearSelection(), true
+		}
+		return v.selectRow(v.currentLine()), true
 	case "j", "down":
-		return v.Scroll(1), true
+		return v.moveCursor(1), true
 	case "k", "up":
-		return v.Scroll(-1), true
+		return v.moveCursor(-1), true
 	case "pgdown":
 		return v.Scroll(v.height), true
 	case "pgup":
@@ -98,6 +106,7 @@ func (v View) Key(key string) (View, bool) {
 }
 
 func (v View) Scroll(delta int) View {
+	v.cursor, v.selecting = -1, false
 	v.offset = v.clampOffset(v.offset + delta)
 	if !v.single {
 		for i, start := range v.fileStarts {
@@ -120,6 +129,9 @@ func (v View) ScrollList(delta int) View {
 }
 
 func (v View) Click(x, y int) View {
+	if x >= v.listColumns() && y >= 0 && y < v.height {
+		return v.selectRow(v.offset + y)
+	}
 	if x >= v.listColumns() || y < 0 || y >= v.height {
 		return v
 	}
@@ -137,6 +149,8 @@ func (v View) selectedPath() string {
 }
 
 func (v View) selectFile(i int) View {
+	v.cursor = -1
+	v.selecting = false
 	if len(v.files) == 0 {
 		return v
 	}
@@ -191,6 +205,9 @@ func (v View) bodyWidth() int {
 }
 
 func (v View) layout() View {
+	v.cursor = -1
+	v.selecting = false
+	v.locations = make(map[int]location)
 	var body []string
 	var fileStarts, hunkStarts []int
 	width := v.bodyWidth()
@@ -205,7 +222,7 @@ func (v View) layout() View {
 		start := len(body)
 		fileStarts = append(fileStarts, start)
 		body = append(body, v.fileHeader(file, width))
-		lines, hunks := Hunks(v.palette, file, width)
+		lines, hunks := renderHunks(v.palette, file, width, func(row int, line Line) { v.locations[start+1+row] = location{i, line} })
 		for _, hunk := range hunks {
 			hunkStarts = append(hunkStarts, start+1+hunk)
 		}
@@ -285,6 +302,12 @@ func (v View) Render() string {
 		line := ""
 		if i := v.offset + y; i < len(v.body) {
 			line = v.body[i]
+			if !v.selecting && i == v.cursor {
+				line = lipgloss.NewStyle().Underline(true).Foreground(v.palette.Text).Render(ansi.Strip(line))
+			}
+			if v.selecting && i >= min(v.anchor, v.cursor) && i <= max(v.anchor, v.cursor) {
+				line = lipgloss.NewStyle().Background(v.palette.Selected).Foreground(v.palette.Text).Render(ansi.Strip(line))
+			}
 		}
 		if v.listColumns() > 0 {
 			line = v.listRow(v.listStart()+y) + strings.Repeat(" ", listGap) + ansi.Truncate(line, width, "")

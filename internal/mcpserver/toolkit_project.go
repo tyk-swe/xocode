@@ -45,6 +45,7 @@ func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectLis
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
+	projects = slices.DeleteFunc(projects, func(p domain.Project) bool { return p.Scratch })
 	start, end, next := pageBounds(len(projects), input.Cursor, input.Limit)
 	page := make([]domain.Project, end-start)
 	for i, p := range projects[start:end] {
@@ -423,16 +424,8 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 	}
 	proj, err := withUploads(ctx, b, cmdID, input.messageUploads, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		if input.Scratch {
-			dir, err := os.MkdirTemp("", "xocode-scratch-*")
+			project, err := b.backend.Engine.Projects.Scratch(ctx, b.backend.homeDir(), input.Title)
 			if err != nil {
-				return domain.ThreadProjection{}, err
-			}
-			project, err := b.backend.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
-				Title:         cmp.Or(strings.TrimSpace(input.Title), "Scratch"),
-				WorkspaceRoot: dir,
-			})
-			if err != nil {
-				_ = os.Remove(dir)
 				return domain.ThreadProjection{}, err
 			}
 			createIn.ProjectID = project.ID

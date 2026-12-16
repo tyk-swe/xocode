@@ -182,3 +182,43 @@ func TestNavigationMovesBetweenFilesAndHunks(t *testing.T) {
 		t.Fatalf("ScrollList(1) must scroll file list to second.go, got %q", got)
 	}
 }
+
+func TestSelectionCapturesBothSidesOfRenamesAndRetainsCodeAcrossRefresh(t *testing.T) {
+	t.Parallel()
+	raw := "diff --git a/one.go b/two.go\nsimilarity index 60%\nrename from one.go\nrename to two.go\n--- a/one.go\n+++ b/two.go\n@@ -4,3 +4,3 @@\n-old\n-older\n+new\n+newer\n tail\n" + patch("three.go", "@@ -0,0 +1 @@\n+third\n")
+	v := view(t, checkpoint.DiffResult{Patch: raw}, 90, 18)
+	keyboard, _ := v.Key("j")
+	keyboard, _ = keyboard.Key("j")
+	keyboard, _ = keyboard.Key("v")
+	line, err := keyboard.Selection()
+	if err != nil || line.Side != "new" || line.Code != "new" {
+		t.Fatalf("keyboard selection %+v %v", line, err)
+	}
+	v, _ = v.Key("v")
+	v, _ = v.Key("j")
+	removed, err := v.Selection()
+	if err != nil || removed.Side != "old" || removed.File != "two.go" || removed.Previous != "one.go" || removed.Start != 4 || removed.End != 5 || removed.Code != "old\nolder" {
+		t.Fatalf("old side %+v %v", removed, err)
+	}
+	v = v.ClearSelection().Click(20, 4).Click(20, 5)
+	added, err := v.Selection()
+	if err != nil || added.Side != "new" || added.Code != "new\nnewer" {
+		t.Fatalf("new side %+v %v", added, err)
+	}
+	v = v.ClearSelection().Click(20, 10)
+	third, err := v.Selection()
+	if err != nil || third.File != "three.go" || third.Code != "third" {
+		t.Fatalf("second file %+v %v\n%s", third, err, ansi.Strip(v.Render()))
+	}
+	changed, _ := Files(checkpoint.DiffResult{Patch: patch("two.go", "@@ -4 +4 @@\n-old\n+changed\n")})
+	v = v.WithFiles(changed)
+	if _, err := v.Selection(); err == nil || !strings.Contains(added.Feedback("branch", "edit"), "newer") {
+		t.Fatal("selection was silently retargeted")
+	}
+	if _, err := Capture(changed, "two.go", "new", 4, 7); err == nil {
+		t.Fatal("accepted a missing line")
+	}
+	if _, err := Capture([]File{{Path: "binary", Binary: true}}, "binary", "old", 1, 1); err == nil {
+		t.Fatal("accepted a binary diff")
+	}
+}
