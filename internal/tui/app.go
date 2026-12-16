@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -78,6 +79,7 @@ type Model struct {
 	draftMode          bool
 	draft              draftState
 	editingQueuedRunID domain.RunID
+	threadDrafts       map[domain.ThreadID]composer.Draft
 	undo               *threadUndo
 	unread             map[domain.ThreadID]bool
 	showArchived       bool
@@ -280,7 +282,11 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadCreatedMsg:
 		if msg.err != nil {
-			m = m.recover(msg.lost)
+			lost := msg.lost
+			if !lost.hasOrigin {
+				lost.origin, lost.hasOrigin = msg.origin, true
+			}
+			m = m.recover(lost)
 			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
 		}
 		if msg.origin != m.origin() {
@@ -319,7 +325,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
-			m = m.recover(msg.lost)
+			lost := msg.lost
+			if lost.editingRun != "" && !m.canRestoreQueuedEdit(lost, msg.err) {
+				lost.draft = composer.Draft{}
+				lost.editingRun = ""
+			}
+			m = m.recover(lost)
 			return m, m.setToast(toastError, msg.err.Error())
 		}
 		var cmds []tea.Cmd
@@ -723,6 +734,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			}
 		}
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
+			origin := m.origin()
 			input := EditQueuedRunInput{
 				ThreadID:        m.activeThreadID,
 				RunID:           m.editingQueuedRunID,
@@ -733,7 +745,13 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			revision := m.nextRevision()
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 				proj, err := b.EditQueuedRun(ctx, input)
-				return threadMutatedMsg{projection: proj, revision: revision, notice: "Updated queued message", err: err, lost: restore{draft: draft}}
+				return threadMutatedMsg{
+					projection: proj,
+					revision:   revision,
+					notice:     "Updated queued message",
+					err:        err,
+					lost:       restore{draft: draft, origin: origin, hasOrigin: true, editingRun: input.RunID},
+				}
 			})
 		}
 		m.composer = m.composer.Record(draft)
@@ -770,6 +788,10 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 		m.composer = m.composer.StashDraft()
 	}
 	m.draftMode, m.activeThreadID = false, id
+	if saved, ok := m.threadDrafts[id]; ok && m.composer.Empty() {
+		m = m.withoutThreadDraft(id)
+		m = m.withComposer(m.composer.Restore(saved))
+	}
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()
@@ -873,6 +895,7 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 	if m.draftMode || m.activeThreadID == "" {
 		return m.submitDraftThread(draft)
 	}
+	origin := m.origin()
 	input := SendMessageInput{
 		ThreadID:        m.activeThreadID,
 		Text:            strings.TrimSpace(draft.Text()),
@@ -880,7 +903,7 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 		DispatchMode:    explicitMode,
 	}
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft}}
+		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true}}
 	})
 }
 
@@ -992,21 +1015,43 @@ func (m Model) activeCapabilities() *domain.ProviderCapabilities {
 	return nil
 }
 
-func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, bool) {
-	if m.activeProj == nil {
-		return domain.Checkpoint{}, false
+func (m Model) resolveCheckpointArg(arg string) (domain.Checkpoint, error) {
+	trimmed := strings.TrimSpace(arg)
+	if m.activeProj == nil || trimmed == "" {
+		return domain.Checkpoint{}, fmt.Errorf("Checkpoint %q not found", arg)
 	}
-	if ord, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(arg), "#")); err == nil {
+	if ord, err := strconv.Atoi(strings.TrimPrefix(trimmed, "#")); err == nil {
 		if i := slices.IndexFunc(m.activeProj.Checkpoints, func(cp domain.Checkpoint) bool { return cp.OrdinalWithinScope == ord }); i >= 0 {
-			return m.activeProj.Checkpoints[i], true
+			return m.activeProj.Checkpoints[i], nil
 		}
 	}
-	if i := slices.IndexFunc(m.activeProj.Checkpoints, func(cp domain.Checkpoint) bool {
-		return string(cp.ID) == arg || strings.HasPrefix(string(cp.ID), arg) || strings.HasPrefix(cp.CommitSHA, arg)
-	}); i >= 0 {
-		return m.activeProj.Checkpoints[i], true
+	for _, cp := range m.activeProj.Checkpoints {
+		if string(cp.ID) == trimmed || cp.CommitSHA == trimmed {
+			return cp, nil
+		}
 	}
-	return domain.Checkpoint{}, false
+	var matches []domain.Checkpoint
+	for _, cp := range m.activeProj.Checkpoints {
+		if strings.HasPrefix(string(cp.ID), trimmed) || strings.HasPrefix(cp.CommitSHA, trimmed) {
+			matches = append(matches, cp)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return domain.Checkpoint{}, fmt.Errorf("Checkpoint %q not found", arg)
+	case 1:
+		return matches[0], nil
+	default:
+		labels := make([]string, 0, len(matches))
+		for _, cp := range matches {
+			sha := cp.CommitSHA
+			if len(sha) > 8 {
+				sha = sha[:8]
+			}
+			labels = append(labels, fmt.Sprintf("#%d (%s)", cp.OrdinalWithinScope, cmp.Or(sha, string(cp.ID))))
+		}
+		return domain.Checkpoint{}, fmt.Errorf("Ambiguous checkpoint prefix %q matches %d checkpoints: %s", arg, len(matches), strings.Join(labels, ", "))
+	}
 }
 
 func extractUserPrompts(p *domain.ThreadProjection) []string {

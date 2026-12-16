@@ -2246,3 +2246,33 @@ steps:
 		t.Fatalf("AnswerAsk delayed across deadline by tx lock must fail with ErrAskNotPending, got %v", err)
 	}
 }
+
+func TestSubscribeTrackedCountsDroppedWorkflowEvents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, &fakeAgentRunner{})
+	sub := runner.SubscribeTracked(1)
+	defer sub.Close()
+
+	def, err := workflow.Parse([]byte(`
+name: burst
+steps:
+  - id: s1
+    type: shell
+    cmd: "echo 1"
+  - id: s2
+    type: shell
+    cmd: "echo 2"
+`), "")
+	check.NoError(t, err, "Parse")
+
+	run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+	check.NoError(t, err, "Start")
+	if run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run, got %s", run.Status)
+	}
+	if sub.Dropped() == 0 {
+		t.Fatalf("expected unread buffer-1 subscription to count dropped workflow events, got 0")
+	}
+}

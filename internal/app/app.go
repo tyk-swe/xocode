@@ -281,17 +281,87 @@ func (a *App) Config() config.Config {
 	return a.cfg.WithLocalProviders(a.discovered).Clone()
 }
 
+func (a *App) StoredConfigForEdit() (config.Config, string, error) {
+	a.cfgMu.RLock()
+	fallback := a.cfg.Clone()
+	a.cfgMu.RUnlock()
+
+	var current config.Config
+	var hash string
+	err := config.WithLock(fallback.HomeDir, func(dir string) error {
+		cfg, h, err := config.LoadEditable(dir, fallback)
+		if err != nil {
+			return err
+		}
+		current = cfg
+		hash = h
+		return nil
+	})
+	return current, hash, err
+}
+
+func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOnly bool) (config.Config, error) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	fallback := a.cfg.Clone()
+	if err := config.WithLock(fallback.HomeDir, func(dir string) error {
+		path := config.ConfigPath(dir)
+		if createOnly {
+			if _, err := os.Stat(path); err == nil {
+				return fmt.Errorf("%w: config file %s already exists (use --force to overwrite)", os.ErrExist, path)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if expectedHash != "" {
+			_, currentHash, err := config.LoadEditable(dir, fallback)
+			if err != nil {
+				return err
+			}
+			if currentHash != expectedHash {
+				return config.ErrConfigConflict
+			}
+		}
+		cfg.HomeDir = dir
+		return config.Save(cfg)
+	}); err != nil {
+		return config.Config{}, err
+	}
+	a.cfg = cfg.Clone()
+	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
+}
+
+func (a *App) SubscribeWorkflowsTracked(buffer int) *workflow.WorkflowSubscription {
+	return a.workflows.SubscribeTracked(buffer)
+}
+
+func (a *App) StateVersion() int64 {
+	return 1 + a.engine.ProjectVersion() + a.workflows.EventVersion()
+}
+
 func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
-	next := a.cfg.Clone()
-	if err := fn(&next); err != nil {
+	fallback := a.cfg.Clone()
+	var saved config.Config
+	if err := config.WithLock(fallback.HomeDir, func(dir string) error {
+		next, _, err := config.LoadEditable(dir, fallback)
+		if err != nil {
+			return err
+		}
+		if err := fn(&next); err != nil {
+			return err
+		}
+		next.HomeDir = dir
+		if err := config.Save(next); err != nil {
+			return err
+		}
+		saved = next
+		return nil
+	}); err != nil {
 		return config.Config{}, err
 	}
-	if err := config.Save(next); err != nil {
-		return config.Config{}, err
-	}
-	a.cfg = next.Clone()
+	a.cfg = saved.Clone()
 	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
 }
 
@@ -328,6 +398,10 @@ func (a *App) EnsureProject(ctx context.Context, dir string) (domain.Project, bo
 	return project, project.ID == id, err
 }
 
+func isExplicitWorkspacePath(raw string) bool {
+	return filepath.IsAbs(strings.TrimSpace(raw))
+}
+
 func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Project, error) {
 	q := strings.TrimSpace(idOrPath)
 	if q == "" {
@@ -340,18 +414,20 @@ func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Proje
 		return p, nil
 	}
 
-	var roots []string
-	if canon, err := canonicalizeWorkspacePath(ctx, q); err == nil {
-		roots = append(roots, canon)
-	}
-	if abs, err := filepath.Abs(q); err == nil {
-		roots = append(roots, filepath.Clean(abs))
-	}
-	for _, root := range roots {
-		if p, ok, err := a.engine.Projects.FindActiveByWorkspaceRoot(ctx, root); err != nil {
-			return domain.Project{}, err
-		} else if ok {
-			return p, nil
+	if isExplicitWorkspacePath(q) {
+		var roots []string
+		if canon, err := canonicalizeWorkspacePath(ctx, q); err == nil {
+			roots = append(roots, canon)
+		}
+		if abs, err := filepath.Abs(q); err == nil {
+			roots = append(roots, filepath.Clean(abs))
+		}
+		for _, root := range roots {
+			if p, ok, err := a.engine.Projects.FindActiveByWorkspaceRoot(ctx, root); err != nil {
+				return domain.Project{}, err
+			} else if ok {
+				return p, nil
+			}
 		}
 	}
 

@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,11 +59,24 @@ func (c *Client) connect(ctx context.Context) error {
 	if err := json.Unmarshal(data, &e); err != nil {
 		return err
 	}
-	if e.Version != rpc.Version {
-		return fmt.Errorf("incompatible xocode server protocol %d (client %d), stop the server with the matching version", e.Version, rpc.Version)
+	if e.Port <= 0 {
+		return ErrStopped
 	}
 	ping, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
+	if e.Version != rpc.Version {
+		dialer := net.Dialer{Timeout: 2 * time.Second}
+		conn, dialErr := dialer.DialContext(ping, "tcp4", fmt.Sprintf("127.0.0.1:%d", e.Port))
+		if dialErr != nil {
+			var op *net.OpError
+			if errors.As(dialErr, &op) && op.Op == "dial" {
+				return ErrStopped
+			}
+			return dialErr
+		}
+		_ = conn.Close()
+		return fmt.Errorf("incompatible xocode server protocol %d (client %d), stop the server with the matching version", e.Version, rpc.Version)
+	}
 	body, err := c.request(ping, e, "status", nil)
 	if err != nil {
 		var op *net.OpError
@@ -81,6 +96,12 @@ func (c *Client) Close() { c.http.CloseIdleConnections() }
 
 func (c *Client) PID() int { c.mu.RLock(); defer c.mu.RUnlock(); return c.endpoint.PID }
 
+func (c *Client) serverToken() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.endpoint.Token
+}
+
 func (c *Client) Request(ctx context.Context, path string, data []byte) (io.ReadCloser, error) {
 	c.mu.RLock()
 	e := c.endpoint
@@ -89,6 +110,14 @@ func (c *Client) Request(ctx context.Context, path string, data []byte) (io.Read
 }
 
 func (c *Client) request(ctx context.Context, e rpc.Endpoint, path string, data []byte) (io.ReadCloser, error) {
+	res, err := c.requestResponse(ctx, e, path, data)
+	if err != nil {
+		return nil, err
+	}
+	return res.Body, nil
+}
+
+func (c *Client) requestResponse(ctx context.Context, e rpc.Endpoint, path string, data []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL(path), bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -106,7 +135,24 @@ func (c *Client) request(ctx context.Context, e rpc.Endpoint, path string, data 
 		res.Body.Close()
 		return nil, fmt.Errorf("xocode server %s: %s", path, res.Status)
 	}
-	return res.Body, nil
+	return res, nil
+}
+
+func (c *Client) openEventStream(ctx context.Context, path string) (io.ReadCloser, int64, error) {
+	c.mu.RLock()
+	e := c.endpoint
+	c.mu.RUnlock()
+	res, err := c.requestResponse(ctx, e, path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	var stateVer int64
+	if raw := res.Header.Get(rpc.StateVersionHeader); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			stateVer = parsed
+		}
+	}
+	return res.Body, stateVer, nil
 }
 
 type Event = tui.Event
@@ -126,11 +172,38 @@ func (c *Client) TUIBackend(ctx context.Context) (*UI, error) {
 func (u *UI) DefaultConfig() config.Config { return u.cfg.Clone() }
 
 func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error) {
+	return c.SubscribeSince(ctx, 0)
+}
+
+func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Event, func(), error) {
 	watch, cancel := context.WithCancel(ctx)
-	body, err := c.Request(watch, "events", nil)
+	initialPath := "events"
+	if since > 0 {
+		initialPath = fmt.Sprintf("events?since=%d", since)
+	}
+	body, stateVer, err := c.openEventStream(watch, initialPath)
 	if err != nil {
 		cancel()
 		return nil, nil, err
+	}
+	token := c.serverToken()
+	cursor := since
+	if since == 0 {
+		stateVer = 0
+	}
+	updateCursor := func(ev tui.Event, seq int64, frameState int64) {
+		if ev.Type == tui.EventResync {
+			if seq >= 0 {
+				cursor = seq
+			}
+			if frameState > 0 {
+				stateVer = frameState
+			}
+			return
+		}
+		if seq > cursor {
+			cursor = seq
+		}
 	}
 	out := make(chan tui.Event, 16)
 	done := make(chan struct{})
@@ -138,7 +211,7 @@ func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error
 		defer close(done)
 		defer close(out)
 		for {
-			readEvents(watch, body, out)
+			readEvents(watch, body, out, updateCursor)
 			if watch.Err() != nil {
 				return
 			}
@@ -156,8 +229,24 @@ func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error
 				if c.connect(watch) != nil {
 					continue
 				}
-				next, err := c.Request(watch, "events", nil)
+				nextToken := c.serverToken()
+				reconnectPath := "events"
+				if nextToken == token && cursor > 0 {
+					if stateVer > 0 {
+						reconnectPath = fmt.Sprintf("events?since=%d&state=%d", cursor, stateVer)
+					} else {
+						reconnectPath = fmt.Sprintf("events?since=%d", cursor)
+					}
+				}
+				next, nextStateVer, err := c.openEventStream(watch, reconnectPath)
 				if err == nil {
+					if nextToken != token {
+						token = nextToken
+						cursor = 0
+						stateVer = 0
+					} else if stateVer == 0 && cursor > 0 {
+						stateVer = nextStateVer
+					}
 					body = next
 					break
 				}
@@ -167,7 +256,7 @@ func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error
 	return out, func() { cancel(); <-done }, nil
 }
 
-func readEvents(ctx context.Context, body io.ReadCloser, out chan<- tui.Event) {
+func readEvents(ctx context.Context, body io.ReadCloser, out chan<- tui.Event, onFrame func(tui.Event, int64, int64)) {
 	defer body.Close()
 	decoder := json.NewDecoder(body)
 	for expected := uint64(1); ; expected++ {
@@ -175,19 +264,44 @@ func readEvents(ctx context.Context, body io.ReadCloser, out chan<- tui.Event) {
 		if decoder.Decode(&frame) != nil || frame.Sequence != expected {
 			return
 		}
+		ev := frame.Event
+		if ev.DurableSequence == 0 && frame.DurableSequence > 0 {
+			ev.DurableSequence = frame.DurableSequence
+		}
+		if onFrame != nil {
+			onFrame(ev, frame.DurableSequence, frame.StateVersion)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case out <- frame.Event:
+		case out <- ev:
 		}
 	}
 }
 
 func absolute(path string) string {
-	if path == "" || filepath.IsAbs(path) || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "file://") {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
 		return path
 	}
-	if resolved, err := filepath.Abs(path); err == nil {
+	if strings.HasPrefix(trimmed, "file://") {
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme == "file" && (u.Host == "" || strings.EqualFold(u.Host, "localhost")) && u.Path != "" {
+			trimmed = filepath.FromSlash(u.Path)
+		}
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || (os.PathSeparator != '/' && strings.HasPrefix(trimmed, "~"+string(os.PathSeparator))) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if trimmed == "~" {
+				trimmed = home
+			} else {
+				trimmed = filepath.Join(home, trimmed[2:])
+			}
+		}
+	}
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed)
+	}
+	if resolved, err := filepath.Abs(trimmed); err == nil {
 		return resolved
 	}
 	return path
@@ -202,8 +316,19 @@ func absolutePaths(paths []string) []string {
 }
 
 func projectQuery(value string) string {
-	if fi, err := os.Stat(value); err == nil && fi.IsDir() {
-		return absolute(value)
+	trimmed := strings.TrimSpace(value)
+	explicitPath := filepath.IsAbs(trimmed) ||
+		trimmed == "." || trimmed == ".." || trimmed == "~" ||
+		strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") ||
+		strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "file://") ||
+		(os.PathSeparator != '/' && (strings.HasPrefix(trimmed, "."+string(os.PathSeparator)) ||
+			strings.HasPrefix(trimmed, ".."+string(os.PathSeparator)) ||
+			strings.HasPrefix(trimmed, "~"+string(os.PathSeparator))))
+	if explicitPath {
+		return absolute(trimmed)
+	}
+	if fi, err := os.Stat(trimmed); err == nil && fi.IsDir() {
+		return absolute(trimmed)
 	}
 	return value
 }

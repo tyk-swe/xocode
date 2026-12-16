@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,8 +16,11 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/gofrs/flock"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
 
 const (
 	EnvHomeDir        = "XOCODE_HOME"
@@ -479,6 +485,105 @@ func Save(cfg Config) (retErr error) {
 		}
 	}
 	return nil
+}
+
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func Hash(cfg Config) (string, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+		return "", err
+	}
+	return HashBytes(buf.Bytes()), nil
+}
+
+func LoadEditable(homeDir string, fallback Config) (Config, string, error) {
+	path := ConfigPath(homeDir)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		h, hashErr := Hash(fallback)
+		if hashErr != nil {
+			return Config{}, "", hashErr
+		}
+		return fallback.Clone(), "missing:" + h, nil
+	}
+	if err != nil {
+		return Config{}, "", err
+	}
+	cfg, err := LoadFromDir(homeDir)
+	if err != nil {
+		return Config{}, "", err
+	}
+	var rawMeta struct {
+		EnvironmentID domain.EnvironmentID `toml:"environment_id"`
+	}
+	if _, err := toml.Decode(string(raw), &rawMeta); err == nil && rawMeta.EnvironmentID == "" && fallback.EnvironmentID != "" {
+		cfg.EnvironmentID = fallback.EnvironmentID
+	}
+	return cfg, "file:" + HashBytes(raw), nil
+}
+
+func WithLock(homeDir string, fn func(resolvedHome string) error) error {
+	if homeDir == "" {
+		resolved, err := ResolveHomeDir()
+		if err != nil {
+			return err
+		}
+		homeDir = resolved
+	}
+	runDir := filepath.Join(homeDir, RunDirName)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return fmt.Errorf("create config lock dir %s: %w", runDir, err)
+	}
+	lock := flock.New(filepath.Join(runDir, "config.lock"))
+	if err := lock.Lock(); err != nil {
+		return fmt.Errorf("lock config: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	return fn(homeDir)
+}
+
+func Update(homeDir string, fn func(*Config) error) (Config, error) {
+	var saved Config
+	err := WithLock(homeDir, func(dir string) error {
+		cfg, err := LoadFromDir(dir)
+		if err != nil {
+			return err
+		}
+		if err := fn(&cfg); err != nil {
+			return err
+		}
+		if err := Save(cfg); err != nil {
+			return err
+		}
+		saved = cfg
+		return nil
+	})
+	return saved, err
+}
+
+func Init(homeDir string, force bool) (Config, error) {
+	var saved Config
+	err := WithLock(homeDir, func(dir string) error {
+		path := ConfigPath(dir)
+		if !force {
+			if _, err := os.Stat(path); err == nil {
+				return fmt.Errorf("%w: config file %s already exists (use --force to overwrite)", os.ErrExist, path)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		cfg := DefaultConfig(dir)
+		if err := Save(cfg); err != nil {
+			return err
+		}
+		saved = cfg
+		return nil
+	})
+	return saved, err
 }
 
 func (c Config) EffectiveDBPath() string {

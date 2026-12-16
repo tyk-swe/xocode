@@ -166,5 +166,5 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
-	return m, m.createThreadCmd(input, restore{draft: draft})
+	return m, m.createThreadCmd(input, restore{draft: draft, origin: m.origin(), hasOrigin: true})
 }

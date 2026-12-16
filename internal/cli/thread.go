@@ -1214,6 +1214,9 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 				if err := json.Unmarshal([]byte(answersJSON), &answers); err != nil {
 					return fmt.Errorf("parse --answers-json: %w", err)
 				}
+				if answers == nil {
+					answers = make(domain.UserInputAnswers)
+				}
 			}
 			parsedPairs, err := parseKeyValuePairs(answerPairs, "--answer")
 			if err != nil {

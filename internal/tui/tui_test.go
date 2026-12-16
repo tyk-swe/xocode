@@ -90,6 +90,7 @@ type fakeBackend struct {
 	failInteractionMode error
 	failSend            error
 	failCreate          error
+	failEditQueued      error
 	failSwitch          error
 	mutationOrder       []string
 	afterSnapshot       func()
@@ -1029,6 +1030,9 @@ func (f *fakeBackend) MoveThread(_ context.Context, threadID domain.ThreadID, di
 func (f *fakeBackend) EditQueuedRun(_ context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failEditQueued != nil {
+		return domain.ThreadProjection{}, f.failEditQueued
+	}
 	p, ok := f.threads[input.ThreadID]
 	if !ok {
 		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", input.ThreadID)
@@ -5065,4 +5069,124 @@ func TestNewDraftDoesNotPinADiscoveredModelAsAnOverride(t *testing.T) {
 	if selection.InstanceID != id || selection.Model != "" {
 		t.Fatalf("automatic model became an explicit choice, got %+v", selection)
 	}
+}
+
+func TestFailedSendDoesNotLeakDraftIntoAnotherThread(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.failSend = errors.New("provider offline")
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "draft for thr_1")
+	next, sendCmd := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+
+	m, loadCmd := m.selectThread("thr_2")
+	m = runCmd(t, m, loadCmd)
+	m = typeText(t, m, "active in thr_2")
+	m = runCmd(t, m, sendCmd)
+
+	if m.activeThreadID != "thr_2" {
+		t.Fatalf("expected active thread thr_2, got %s", m.activeThreadID)
+	}
+	if m.composer.Value() != "active in thr_2" {
+		t.Fatalf("failed thr_1 send leaked into thr_2 composer: %q", m.composer.Value())
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m, backCmd := m.selectThread("thr_1")
+	m = runCmd(t, m, backCmd)
+	if m.composer.Value() != "draft for thr_1" {
+		t.Fatalf("expected failed draft preserved for thr_1, got %q", m.composer.Value())
+	}
+}
+
+func TestFailedQueuedEditRestoresEditStateOrBlocksDuplicateSend(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
+		domain.Run{ID: "run_active", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+		domain.Run{ID: "run_q", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q"},
+	)
+	fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+		domain.ConversationMessage{ID: "msg_q", Role: domain.MessageRoleUser, Text: "queued prompt"},
+	)
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
+	if m.editingQueuedRunID != "run_q" || m.composer.Value() != "queued prompt" {
+		t.Fatalf("expected queued run loaded for editing, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
+	}
+	m = typeText(t, m, " v2")
+
+	fb.failEditQueued = errors.New("lost connection to xocode server during rpc/EditQueuedRun")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.editingQueuedRunID != "run_q" || m.composer.Value() != "queued prompt v2" {
+		t.Fatalf("expected transient edit failure to preserve editingQueuedRunID and draft, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
+	}
+
+	fb.failEditQueued = nil
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.editedQueuedRuns) != 1 || len(fb.sentMessages) != 0 {
+		t.Fatalf("expected retry to call EditQueuedRun instead of SendMessage, edited=%d sent=%d", len(fb.editedQueuedRuns), len(fb.sentMessages))
+	}
+
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
+	fb.failEditQueued = errors.New("run run_q has status running and is not queued")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.editingQueuedRunID != "" || m.composer.Value() != "" {
+		t.Fatalf("expected stale queued-edit failure to clear edit state and draft, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
+	}
+}
+
+func TestStaleDiffResponseDoesNotOverwriteNewerDiff(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	fb.diffs["chk_1"] = &checkpoint.DiffResult{
+		Files: []checkpoint.FileDiffStat{{Path: "old.go", Insertions: 1}},
+		Patch: onePatch("old.go", "@@ -0,0 +1 @@\n+old\n"),
+	}
+	m, oldCmd := m.showDiff(diffSource{kind: diffTurn, checkpoint: "chk_1"})
+	oldMsg := oldCmd()
+
+	fb.diffs["chk_1"] = &checkpoint.DiffResult{
+		Files: []checkpoint.FileDiffStat{{Path: "new.go", Insertions: 1}},
+		Patch: onePatch("new.go", "@@ -0,0 +1 @@\n+new\n"),
+	}
+	m, newCmd := m.showDiff(diffSource{kind: diffTurn, checkpoint: "chk_1"})
+	m = runCmd(t, m, newCmd)
+	next, _ := m.Update(oldMsg)
+	m = next.(Model)
+
+	assertScreen(t, m, []string{"new.go"}, []string{"old.go"})
+}
+
+func TestAmbiguousCheckpointPrefixShowsErrorInsteadOfPickingFirst(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Checkpoints = []domain.Checkpoint{
+		{ID: "chk_a", ThreadID: "thr_1", ScopeID: "scp_1", OrdinalWithinScope: 1, CommitSHA: "abc1111111", Status: domain.CheckpointStatusReady},
+		{ID: "chk_b", ThreadID: "thr_1", ScopeID: "scp_1", OrdinalWithinScope: 2, CommitSHA: "abc2222222", Status: domain.CheckpointStatusReady},
+	}
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/diff abc")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.diff != nil || len(fb.diffCheckpointHits) != 0 {
+		t.Fatalf("expected ambiguous /diff prefix not to open diff, diff=%v hits=%v", m.diff != nil, fb.diffCheckpointHits)
+	}
+	assertScreen(t, m, []string{"Ambiguous checkpoint prefix"}, nil)
+
+	m = typeText(t, m, "/undo abc")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) != 0 || len(fb.rollbackInputs) != 0 {
+		t.Fatalf("expected ambiguous /undo prefix not to open rollback dialog, dialogs=%d rollbacks=%v", len(m.dialogs), fb.rollbackInputs)
+	}
+	assertScreen(t, m, []string{"Ambiguous checkpoint prefix"}, nil)
 }

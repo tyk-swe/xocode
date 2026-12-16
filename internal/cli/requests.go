@@ -267,10 +267,35 @@ func describeRequest(invocation string, request domain.RuntimeRequest) string {
 	var b strings.Builder
 	target := fmt.Sprintf("%s %s", request.ThreadID, request.ID)
 	wanted := "approval"
-	if len(request.Questions) > 0 {
+	switch {
+	case request.SecretRequest != nil:
+		wanted = "a secret"
+	case len(request.Questions) > 0:
 		wanted = "an answer"
 	}
 	fmt.Fprintf(&b, "Waiting for %s on thread %s (request %s)\n", wanted, request.ThreadID, request.ID)
+	if request.SecretRequest != nil {
+		spec := request.SecretRequest
+		for _, detail := range []string{spec.Label, spec.Reason, spec.URL} {
+			if detail != "" {
+				fmt.Fprintf(&b, "  %s\n", strings.ReplaceAll(detail, "\n", "\n  "))
+			}
+		}
+		if len(spec.Fields) > 0 {
+			answers := make([]string, 0, len(spec.Fields))
+			for _, field := range spec.Fields {
+				label := cmp.Or(field.Label, field.Name)
+				fmt.Fprintf(&b, "  %s: %s\n", field.Name, label)
+				answers = append(answers, "--answer "+shellQuote(field.Name+"=<value>"))
+			}
+			fmt.Fprintf(&b, "  %s thread answer %s %s\n", invocation, target, strings.Join(answers, " "))
+		} else {
+			fmt.Fprintf(&b, "  %s thread answer %s --answer %s\n", invocation, target, shellQuote("value=<secret>"))
+		}
+		fmt.Fprintf(&b, "  %s thread approve %s --decision decline\n", invocation, target)
+		fmt.Fprintf(&b, "  %s thread approve %s --decision cancel\n", invocation, target)
+		return printable(b.String())
+	}
 	for _, detail := range []string{request.Prompt, request.Reason} {
 		if detail != "" {
 			fmt.Fprintf(&b, "  %s\n", strings.ReplaceAll(detail, "\n", "\n  "))

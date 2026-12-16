@@ -3,6 +3,7 @@ package tui
 import (
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -267,16 +268,75 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 }
 
 type restore struct {
-	draft composer.Draft
-	plan  string
+	draft      composer.Draft
+	plan       string
+	origin     viewOrigin
+	hasOrigin  bool
+	editingRun domain.RunID
+}
+
+func (m Model) withThreadDraft(threadID domain.ThreadID, draft composer.Draft) Model {
+	next := make(map[domain.ThreadID]composer.Draft, len(m.threadDrafts)+1)
+	for k, v := range m.threadDrafts {
+		next[k] = v
+	}
+	next[threadID] = draft
+	m.threadDrafts = next
+	return m
+}
+
+func (m Model) withoutThreadDraft(threadID domain.ThreadID) Model {
+	if _, ok := m.threadDrafts[threadID]; !ok {
+		return m
+	}
+	next := make(map[domain.ThreadID]composer.Draft, len(m.threadDrafts))
+	for k, v := range m.threadDrafts {
+		if k != threadID {
+			next[k] = v
+		}
+	}
+	m.threadDrafts = next
+	return m
+}
+
+func (m Model) canRestoreQueuedEdit(lost restore, err error) bool {
+	if lost.editingRun == "" {
+		return false
+	}
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "not queued") || strings.Contains(lower, "no longer queued") || strings.Contains(lower, "not found") {
+			return false
+		}
+	}
+	if m.activeProj == nil || (lost.hasOrigin && lost.origin.thread != "" && m.activeProj.Thread.ID != lost.origin.thread) {
+		return false
+	}
+	return slices.ContainsFunc(m.activeProj.Runs, func(r domain.Run) bool {
+		return r.ID == lost.editingRun && r.Status == domain.RunStatusQueued
+	})
 }
 
 func (m Model) recover(lost restore) Model {
 	if lost.plan != "" {
 		m = m.hidePlan(lost.plan, false)
 	}
-	if !lost.draft.Empty() && m.composer.Empty() {
+	if lost.draft.Empty() {
+		return m
+	}
+	if lost.hasOrigin && lost.origin != m.origin() {
+		if lost.origin.thread != "" && lost.editingRun == "" {
+			if _, exists := m.threadDrafts[lost.origin.thread]; !exists {
+				m = m.withThreadDraft(lost.origin.thread, lost.draft)
+			}
+		}
+		return m
+	}
+	if m.composer.Empty() {
 		m = m.withComposer(m.composer.Restore(lost.draft))
+		if lost.editingRun != "" {
+			m.editingQueuedRunID = lost.editingRun
+		}
 	}
 	return m
 }

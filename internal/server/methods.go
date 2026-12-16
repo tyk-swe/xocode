@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 
@@ -19,16 +20,26 @@ import (
 
 func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	backend := a.TUIBackend()
-	handle(mux, rpc.SaveConfig, func(ctx context.Context, data string) (rpc.Empty, error) {
+	handle(mux, rpc.ConfigForEdit, func(ctx context.Context, _ rpc.Empty) (rpc.ConfigEditSnapshot, error) {
+		cfg, hash, err := a.StoredConfigForEdit()
+		if err != nil {
+			return rpc.ConfigEditSnapshot{}, err
+		}
+		var buf bytes.Buffer
+		if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+			return rpc.ConfigEditSnapshot{}, err
+		}
+		return rpc.ConfigEditSnapshot{Data: buf.String(), Hash: hash}, nil
+	})
+	handle(mux, rpc.SaveConfig, func(ctx context.Context, in rpc.SaveConfigInput) (rpc.Empty, error) {
 		var cfg config.Config
-		if _, err := toml.Decode(data, &cfg); err != nil {
+		if _, err := toml.Decode(in.Data, &cfg); err != nil {
 			return rpc.Empty{}, err
 		}
-		_, err := a.UpdateConfig(func(next *config.Config) error {
-			cfg.HomeDir = next.HomeDir
-			*next = cfg
-			return nil
-		})
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		_, err := a.SaveConfigChecked(cfg, in.ExpectedHash, in.CreateOnly)
 		return rpc.Empty{}, err
 	})
 	handle(mux, rpc.AnswerWorkflowAsk, func(ctx context.Context, in rpc.AnswerWorkflowAskInput) (domain.WorkflowAsk, error) {

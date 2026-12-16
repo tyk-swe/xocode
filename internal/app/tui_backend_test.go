@@ -201,3 +201,64 @@ steps:
 		t.Fatalf("expected cancelled workflow run, got err=%v runs=%+v", err, runs)
 	}
 }
+
+func TestTUIBackendSubscribeEmitsResyncOnWorkflowDrop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	repo := t.TempDir()
+	wfDir := filepath.Join(repo, ".xocode", "workflows")
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	wfYAML := `version: 1
+name: burst
+steps:
+  - id: s1
+    type: shell
+    cmd: "echo 1"
+  - id: s2
+    type: shell
+    cmd: "echo 2"
+  - id: s3
+    type: shell
+    cmd: "echo 3"
+`
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "burst.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+	a, err := Open(ctx, WithHomeDir(home), WithDisableCheckpoints(true))
+	check.NoError(t, err, "Open")
+	defer func() { _ = a.Close(context.Background()) }()
+
+	wfSub := a.SubscribeWorkflowsTracked(1)
+	defer wfSub.Close()
+
+	backend := &TUIBackend{app: a, subscribeSize: 512, workflowSub: wfSub}
+	proj, err := backend.AddProject(ctx, repo)
+	check.NoError(t, err, "AddProject")
+
+	_, err = backend.StartWorkflow(ctx, proj.ID, "burst", nil)
+	check.NoError(t, err, "StartWorkflow")
+	if wfSub.Dropped() == 0 {
+		t.Fatal("expected blocked buffer-1 workflow subscription to drop events before consumption")
+	}
+
+	evCh, unsub, err := backend.Subscribe(ctx)
+	check.NoError(t, err, "Subscribe")
+	defer unsub()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev, ok := <-evCh:
+			if !ok {
+				t.Fatal("event channel closed before EventResync")
+			}
+			if ev.Type == tui.EventResync {
+				return
+			}
+		case <-deadline:
+			t.Fatal("expected EventResync after upstream workflow subscription overflow with non-full output channel")
+		}
+	}
+}

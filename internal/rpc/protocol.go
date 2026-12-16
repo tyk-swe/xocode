@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -14,7 +15,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
-const Version = 1
+const (
+	Version            = 2
+	StateVersionHeader = "X-Xocode-State-Version"
+)
 
 type Endpoint struct {
 	Port    int
@@ -30,8 +34,10 @@ func (e Endpoint) URL(path string) string {
 }
 
 type Frame struct {
-	Sequence uint64
-	Event    tui.Event
+	Sequence        uint64
+	DurableSequence int64 `json:",omitempty"`
+	StateVersion    int64 `json:",omitempty"`
+	Event           tui.Event
 }
 
 type Response[T any] struct {
@@ -69,8 +75,13 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 		return out.Value, err
 	}
 	if out.Error != "" {
-		if out.Code == "checkpoint_missing" {
+		switch out.Code {
+		case "checkpoint_missing":
 			return out.Value, fmt.Errorf("%w (%s)", checkpoint.ErrCheckpointNotFound, out.Error)
+		case "config_conflict":
+			return out.Value, fmt.Errorf("%w (%s)", config.ErrConfigConflict, out.Error)
+		case "already_exists":
+			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
 		}
 		return out.Value, errors.New(out.Error)
 	}
