@@ -6,8 +6,8 @@ description: Use when the user says "sol loop".
 # sol-loop
 
 This is a workflow for making your code changes more correct before (or
-sometimes after) filing a pull request. tl;dr - use OpenAI's GPT Sol to review
-your code in a loop.
+sometimes after) filing a pull request. tl;dr - use OpenAI's GPT-6.3 Astra
+(`gpt-6.3-astra` at `medium` reasoning effort) to review your code in a loop.
 
 Make the most minimal possible changes to appease the Sol reviewers. Be careful
 of scope creep and don't be scared to push back.
@@ -50,29 +50,31 @@ missing or pre-failing checks in the brief.
 
 ## 2. Start Sol
 
-In T3, call `orchestrator_capabilities`. Pick the latest Sol unless the user
-named a version. Do not hardcode an ID. Record provider, model, and effort
-only if exposed. Use `delegate_task` every round (`role: "review"`,
-`mode: "async"`). Save `taskId`. New `clientRequestId` per round.
-`childThreadId` is storage, not the next target. Do not use
+In T3, call `orchestrator_capabilities`. Pick `gpt-6.3-astra` at `medium`
+reasoning effort unless the user named another model or effort. Record
+provider, model, and effort only if exposed. Use `delegate_task` every round
+(`role: "review"`, `mode: "async"`). Save `taskId`. New `clientRequestId` per
+round. `childThreadId` is storage, not the next target. Do not use
 `t3_thread_send`, `create_threads`, or `t3_thread_launch` for review.
 
 If T3 tools are not listed, try one direct capability call. Outside T3, use
-a native Sol subagent and keep its ID. In Claude Code, use a custom subagent
-only if it is set up to run Sol.
+a native subagent running `gpt-6.3-astra` at `medium` effort and keep its ID.
+In Claude Code, use a custom subagent only if it is set up to run
+`gpt-6.3-astra`.
 
-If no direct route runs Sol, try fallbacks in order:
+If no direct route runs `gpt-6.3-astra`, try fallbacks in order:
 
 Fallback 1 (local Codex CLI): if `codex` is installed and authenticated locally,
-run a read-only non-interactive review at `high` reasoning effort by piping the
-round brief to:
+run a read-only non-interactive review with `gpt-6.3-astra` at `medium`
+reasoning effort by piping the round brief to:
 
-`codex exec -s read-only -c model_reasoning_effort="high" -`
+`codex exec -s read-only -m gpt-6.3-astra -c model_reasoning_effort="medium" -`
 
-Pass `-m <model>` only if the user named a Sol version. Record the model and
-effort (`high`) reported by `codex`. Local `codex exec` reviews the working
-tree directly, so do not commit or push during the loop. If `codex` is missing,
-unauthenticated, errors, or times out, fall through to Fallback 2.
+Override `-m <model>` or `model_reasoning_effort` only if the user named a
+different model or effort. Record the model and effort (`medium`) reported by
+`codex`. Local `codex exec` reviews the working tree directly, so do not
+commit or push during the loop. If `codex` is missing, unauthenticated,
+errors, or times out, fall through to Fallback 2.
 
 Fallback 2 (`@codex review` on GitHub via `chatgpt-codex-connector`):
 
@@ -140,7 +142,7 @@ resolve the thread after the reply posts.
 
 Start one only if budget remains and a blocker or should is open, behavior code
 changed, or approval does not cover the current behavior diff. Use a fresh
-`delegate_task` in T3, a fresh `codex exec -s read-only -c model_reasoning_effort="high" -`
+`delegate_task` in T3, a fresh `codex exec -s read-only -m gpt-6.3-astra -c model_reasoning_effort="medium" -`
 in Fallback 1, or follow up the saved native ID. Send the round 1 brief,
 the ledger (`fixed:` / `disagree:` / `declined:` + evidence), the same base
 diff, and the change since last round. Tell Sol: open ids and changed code only.
