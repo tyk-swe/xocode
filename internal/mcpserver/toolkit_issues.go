@@ -8,7 +8,6 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 func (b *toolkitBuilder) registerIssueTools() {
@@ -180,12 +179,7 @@ func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssue
 }
 
 func issueFromURL(input issueTargetInput) domain.ThreadLinkedIssue {
-	for _, parse := range []func(string) (string, string, string, error){forge.ParseTrackerIssueURL, forge.ParseIssueURL} {
-		if host, scope, key, err := parse(input.URL); err == nil {
-			return domain.ThreadLinkedIssue{Host: host, Scope: scope, Key: key, URL: input.URL}
-		}
-	}
-	return domain.ThreadLinkedIssue{Key: input.Key, URL: input.URL}
+	return forge.IssueLink(input.URL, input.Key)
 }
 
 func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, input issueTargetInput) (domain.ThreadLinkedIssue, error) {
@@ -239,22 +233,8 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return nil, err
 	}
-	var linked bool
-	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
-		links := tx.ThreadLinks()
-		current, err := links.ListIssues(ctx, tid)
-		if err != nil {
-			return err
-		}
-		linked = slices.ContainsFunc(current, func(link domain.ThreadLinkedIssue) bool {
-			return link.Host == issue.Host && link.Scope == issue.Scope && link.Key == issue.Key
-		})
-		if linked {
-			return nil
-		}
-		issue.Source = "agent"
-		return links.UpsertIssue(ctx, tid, issue)
-	})
+	issue.Source = "agent"
+	linked, err := forge.LinkIssue(ctx, b.backend.Store, tid, issue)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}

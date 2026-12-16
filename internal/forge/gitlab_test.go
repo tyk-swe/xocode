@@ -333,6 +333,10 @@ func TestGitLabOpenFromBranchPaginatesAndInlineReviewPreservesRenameAndContextLi
 		case r.Method == http.MethodPost && r.URL.EscapedPath() == projectPath+"/merge_requests/42/discussions":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["body"] == "reject" {
+				http.Error(w, "invalid line", http.StatusBadRequest)
+				return
+			}
 			discussions = append(discussions, body)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "d1"})
 		default:
@@ -368,6 +372,16 @@ func TestGitLabOpenFromBranchPaginatesAndInlineReviewPreservesRenameAndContextLi
 	pos, _ := discussions[0]["position"].(map[string]any)
 	if pos["old_path"] != "old.go" || pos["new_path"] != "new.go" || pos["old_line"] != float64(10) || pos["new_line"] != float64(14) {
 		t.Fatalf("unexpected GitLab diff position: %+v", pos)
+	}
+
+	_, partialErr := client.ReviewPR(t.Context(), ReviewPRInput{Target: PullRequestIdentity{Number: 42}, Verdict: "comment", ExpectedHeadSHA: fakeHeadSHA, Comments: []ReviewLineComment{
+		{Path: "new.go", Line: 5, Body: "first"},
+		{Path: "new.go", Line: 6, Body: "reject"},
+		{Path: "new.go", Line: 7, Body: "last"},
+	}})
+	var partial *PartialReviewError
+	if !errors.As(partialErr, &partial) || partial.PublishedComments != 1 || len(discussions) != 2 {
+		t.Fatalf("expected only the first new comment to be published, got %v, %v", partialErr, discussions)
 	}
 
 	var rlHits int

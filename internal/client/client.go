@@ -339,3 +339,11 @@ func workflowName(value string) string {
 	}
 	return value
 }
+
+func projectQueries(values []string) []string {
+	queries := make([]string, len(values))
+	for i, v := range values {
+		queries[i] = projectQuery(v)
+	}
+	return queries
+}

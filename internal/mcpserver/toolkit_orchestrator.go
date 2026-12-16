@@ -619,7 +619,7 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 		if input.Settled != nil && *input.Settled != settled {
 			continue
 		}
-		snoozed := sh.SnoozedUntil != nil && sh.SnoozedUntil.After(time.Now().UTC())
+		snoozed := sh.IsSnoozed(time.Now())
 		if input.Snoozed != nil && *input.Snoozed != snoozed {
 			continue
 		}

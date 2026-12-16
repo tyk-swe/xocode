@@ -27,7 +27,7 @@ func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if shell.SnoozedUntil != nil && shell.SnoozedUntil.After(now) {
+		if shell.IsSnoozed(now) {
 			continue
 		}
 		if shell.LastErrorClass != domain.FailureClassUsageLimit {

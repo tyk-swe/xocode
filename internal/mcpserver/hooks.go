@@ -146,3 +146,8 @@ func hookInput(r *http.Request, body []byte) map[string]any {
 	}
 	return map[string]any{"headers": headers, "query": r.URL.RawQuery, "body": string(body)}
 }
+
+func (s *Server) PublishHook(project domain.ProjectID, name, hook string) (string, bool) {
+	link, ok := s.hooks.publish(hookAddress{project: project, workflow: name, name: hook})
+	return link.URL, ok
+}

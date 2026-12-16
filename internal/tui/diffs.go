@@ -26,9 +26,13 @@ const (
 	diffUncommitted
 	diffBranch
 	diffCommit
+
+	diffPR
 )
 
 type diffSource struct {
+	pr, sha    string
+	public     bool
 	kind       diffKind
 	checkpoint domain.CheckpointID
 	commit     string
@@ -143,7 +147,7 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 }
 
 func diffRevision(projection *domain.ThreadProjection, source diffSource) string {
-	if projection == nil || source.kind == diffTurn || source.kind == diffCommit {
+	if projection == nil || source.kind == diffPR || source.kind == diffTurn || source.kind == diffCommit {
 		return ""
 	}
 	var latest domain.CheckpointID
@@ -188,9 +192,22 @@ func (m Model) withDiffView(view diffview.View) Model {
 func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch key {
+	case "c":
+		return m.commentSelection()
+	case "e":
+		return m.editFeedback()
+	case "P":
+		return m.publishReview()
 	case "esc", "q":
-		return m.closeDiff(), nil
+		if m.diff.view.Selecting() {
+			return m.withDiffView(m.diff.view.ClearSelection()), nil
+		}
+		return m.finishFeedback(), nil
+
 	case "d":
+		if m.diff.source.public {
+			return m, m.setToast(toastError, "Close the PR review to change source")
+		}
 		return m.openDiffSources()
 	case "r":
 		if cp, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
@@ -281,6 +298,8 @@ func (m Model) baseBranch() string {
 
 func (m Model) diffTitle(source diffSource) string {
 	switch source.kind {
+	case diffPR:
+		return "PR " + source.pr + " " + source.sha
 	case diffTurn:
 		if cp, ok := m.findCheckpoint(source.checkpoint); ok {
 			return fmt.Sprintf("Turn %d", cp.OrdinalWithinScope)
@@ -342,7 +361,10 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 }
 
 func (m Model) diffHints(width int) string {
-	hints := [][2]string{{"esc", "back"}, {"d", "source"}}
+	hints := [][2]string{{"esc", "back"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
+	if m.diff.source.public {
+		hints = append([][2]string{{"P", "publish review"}}, hints...)
+	}
 	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 		hints = append(hints, [2]string{"r", "roll back"})
 	}

@@ -23,6 +23,10 @@ type rowColors struct {
 }
 
 func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []int) {
+	return renderHunks(palette, file, width, nil)
+}
+
+func renderHunks(palette ui.Palette, file File, width int, mark func(int, Line)) (lines []string, starts []int) {
 	if len(file.Hunks) == 0 {
 		return []string{ui.Fg(palette.Muted).Render(ui.Truncate(emptyNote(file), width))}, nil
 	}
@@ -41,7 +45,11 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 		if !file.Snippet {
 			lines = append(lines, band.Render(ui.Truncate(" "+strings.TrimSpace(hunk.Header), width)))
 		}
-		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width)...)
+		lines = append(lines, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width, func(i int, line Line) {
+			if mark != nil {
+				mark(len(lines)+i, line)
+			}
+		})...)
 	}
 	if file.Truncated {
 		lines = append(lines, ui.Fg(palette.Muted).Render(ui.Truncate("Diff truncated", width)))
@@ -60,7 +68,7 @@ func emptyNote(file File) string {
 	}
 }
 
-func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int) []string {
+func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, mark func(int, Line)) []string {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
 	gutterWidth := 0
@@ -87,6 +95,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 			if gutterWidth > 0 {
 				margin = gutter.Render(fmt.Sprintf(" %*s ", numberWidth, number))
 			}
+			mark(len(rows), line)
 			rows = append(rows, margin+body.Foreground(colors.mark).Render(" "+sign+" ")+text+body.Render(padding))
 			number, sign = "", " "
 		}
@@ -100,7 +109,7 @@ func highlightSide(palette ui.Palette, language string, hunk Hunk, skipped Op) m
 	for i, line := range hunk.Lines {
 		if line.Op != skipped {
 			indexes = append(indexes, i)
-			source = append(source, line.Text)
+			source = append(source, ui.Sanitize(line.Text))
 		}
 	}
 	highlighted := palette.Highlight(strings.Join(source, "\n"), language)

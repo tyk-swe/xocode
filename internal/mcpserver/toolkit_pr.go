@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/provider"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
@@ -156,19 +154,7 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 }
 
 func (b *toolkitBuilder) linkPullRequest(ctx context.Context, tid domain.ThreadID, id forge.PullRequestIdentity) (bool, error) {
-	var already bool
-	err := b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
-		links := tx.ThreadLinks()
-		_, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
-		if err != nil || found {
-			already = found
-			return err
-		}
-		return links.UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{
-			Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: "agent",
-		})
-	})
-	return already, err
+	return forge.LinkPR(ctx, b.backend.Store, tid, id, "agent")
 }
 
 type linkPRsInput struct {
@@ -264,7 +250,7 @@ func (b *toolkitBuilder) handleListThreadPRs(ctx context.Context, input listThre
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	allChains := pullRequestChains(prs)
+	allChains := forge.Chains(prs)
 	out := make([]domain.ThreadLinkedPullRequest, 0, len(prs))
 	for _, pr := range prs {
 		state := domain.PullRequestStateOpen
@@ -286,7 +272,7 @@ func (b *toolkitBuilder) handleListThreadPRs(ctx context.Context, input listThre
 	for _, pr := range page {
 		pageKeys[prKey{host: pr.Host, repo: pr.Repository, number: pr.Number}] = struct{}{}
 	}
-	chains := make([]prChain, 0, len(allChains))
+	chains := make([]forge.Chain, 0, len(allChains))
 	for _, chain := range allChains {
 		intersects := false
 		for _, num := range chain.Numbers {
@@ -333,18 +319,7 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if pr.State != domain.PullRequestStateOpen {
 		return nil, fail(ErrCodeInvalidRequest, "only an open pull request can be watched")
 	}
-	var watch domain.ThreadLinkedPullRequest
-	var wasWatching bool
-	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
-		links := tx.ThreadLinks()
-		existing, _, err := links.GetPullRequest(ctx, tid, pr.Host, pr.Repository, pr.Number)
-		if err != nil {
-			return err
-		}
-		wasWatching = existing.Watching
-		watch = pr.Watch(existing, input.Until, time.Now().UTC())
-		return links.UpsertPullRequest(ctx, tid, watch)
-	})
+	watch, wasWatching, err := forge.WatchPR(ctx, b.backend.Store, tid, pr, input.Until)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -366,17 +341,7 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	if err != nil {
 		return nil, err
 	}
-	var wasWatching bool
-	err = b.backend.Store.WithTx(ctx, func(tx *store.Tx) error {
-		links := tx.ThreadLinks()
-		pr, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
-		if err != nil || !found {
-			return err
-		}
-		wasWatching = pr.Watching
-		pr.Watching, pr.WatchUntil, pr.WatchStartedAt = false, "", nil
-		return links.UpsertPullRequest(ctx, tid, pr)
-	})
+	wasWatching, err := forge.UnwatchPR(ctx, b.backend.Store, tid, id)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -669,51 +634,4 @@ func (b *toolkitBuilder) handleCIRerun(ctx context.Context, input ciRerunInput) 
 		return nil, forgeFailure(err)
 	}
 	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
-}
-
-type prChain struct {
-	Kind       string `json:"kind"`
-	Host       string `json:"host"`
-	Repository string `json:"repository"`
-	Numbers    []int  `json:"numbers"`
-}
-
-func pullRequestChains(prs []domain.ThreadLinkedPullRequest) []prChain {
-	type branch struct{ host, repo, ref string }
-	heads := make(map[branch]int)
-	for i, pr := range prs {
-		if pr.HeadBranch == "" {
-			continue
-		}
-		key := branch{pr.Host, pr.Repository, pr.HeadBranch}
-		if _, exists := heads[key]; exists {
-			heads[key] = -1
-		} else {
-			heads[key] = i
-		}
-	}
-	children := make(map[int][]int)
-	linked := make(map[int]bool)
-	for i, pr := range prs {
-		parent, ok := heads[branch{pr.Host, pr.Repository, pr.BaseBranch}]
-		if ok && parent >= 0 && parent != i {
-			children[parent] = append(children[parent], i)
-			linked[i] = true
-		}
-	}
-	chains := []prChain{}
-	for i, pr := range prs {
-		if linked[i] || len(children[i]) == 0 {
-			continue
-		}
-		chain := prChain{Kind: "derived", Host: pr.Host, Repository: pr.Repository}
-		order := []int{i}
-		for j := 0; j < len(order); j++ {
-			index := order[j]
-			chain.Numbers = append(chain.Numbers, prs[index].Number)
-			order = append(order, children[index]...)
-		}
-		chains = append(chains, chain)
-	}
-	return chains
 }

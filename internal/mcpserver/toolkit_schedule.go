@@ -6,10 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"strings"
 
-	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 )
@@ -79,69 +77,20 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 			InteractionMode: caller.Thread.InteractionMode,
 		}
 	}
-	if task.ID == "" || input.BindToCurrentThread != nil {
-		bind := caller.Thread.ProjectID == task.ProjectID
-		if input.BindToCurrentThread != nil {
-			bind = *input.BindToCurrentThread
-		}
-		if bind && caller.Thread.ProjectID != task.ProjectID {
-			return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "cannot bind a task from another project to this thread")
-		}
-		if bind {
-			task.BoundThreadID = &caller.Thread.ID
-			task.UseWorktree = false
-			task.StartFromOrigin = false
-			task.BaseBranch = ""
-		} else if task.BoundThreadID != nil {
-			task.BoundThreadID = nil
-			task.ThreadID = nil
-		}
+	project, err := b.project(ctx, string(task.ProjectID))
+	if err != nil {
+		return domain.ScheduledTask{}, err
 	}
-	if task.BoundThreadID == nil && (task.ID == "" || input.BindToCurrentThread != nil || (!task.UseWorktree && task.BaseBranch == "")) {
-		proj, err := b.project(ctx, string(task.ProjectID))
-		if err != nil {
-			return domain.ScheduledTask{}, err
-		}
-		baseRef, hasRemote, isGit, err := checkpoint.ResolveScheduledBaseBranch(ctx, proj.WorkspaceRoot)
-		if err != nil {
-			return domain.ScheduledTask{}, mapOrchestratorError(err)
-		}
-		upgradingWorktree := isGit && !task.UseWorktree
-		task.UseWorktree = isGit
-		task.StartFromOrigin = isGit && hasRemote
-		task.BaseBranch = baseRef
-		if upgradingWorktree {
-			task.ThreadID = nil
-		}
+	prepared, err := scheduler.Prepare(ctx, project, caller.Thread, task, scheduler.Edit{Title: input.Title, Prompt: input.Prompt, Schedule: input.Schedule, Enabled: input.Enabled, FreshSession: input.FreshSession, Bind: input.BindToCurrentThread})
+	if err != nil {
+		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, err.Error())
 	}
-	if p := strings.TrimSpace(input.Prompt); p != "" {
-		task.Prompt = p
-	}
-	if t := strings.TrimSpace(input.Title); t != "" {
-		task.Title = t
-	}
-	if input.Enabled != nil {
-		task.Enabled = *input.Enabled
-	}
-	if input.FreshSession != nil {
-		task.FreshSession = *input.FreshSession
-	}
-	if input.Schedule != nil {
-		task.Schedule = *input.Schedule
-	}
-	if task.Prompt == "" {
-		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, "prompt is required")
-	}
-	if task.Title == "" {
-		first, _, _ := strings.Cut(task.Prompt, "\n")
-		task.Title = fmt.Sprintf("%.80s", first)
-	}
-	saved, err := b.backend.Scheduler.SaveTaskForRequest(ctx, task, creationID)
+	saved, err := b.backend.Scheduler.SaveTaskForRequest(ctx, prepared, creationID)
 	if err != nil {
 		if errors.Is(err, scheduler.ErrTaskNotFound) {
 			return domain.ScheduledTask{}, failf(ErrCodeTaskNotFound, "scheduled task %q not found", input.ScheduledTaskID)
 		}
-		if task.Schedule.Type == domain.ScheduleTypeWebhook {
+		if prepared.Schedule.Type == domain.ScheduleTypeWebhook {
 			return domain.ScheduledTask{}, fail(ErrCodeCapabilityDenied, err.Error())
 		}
 		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, err.Error())

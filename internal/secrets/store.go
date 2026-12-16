@@ -351,36 +351,7 @@ func ResolveAgentTools(
 		})
 	}
 
-	disabledMap := make(map[string]bool, len(cfg.DisabledSkills))
-	for _, skill := range cfg.DisabledSkills {
-		if trimmed := strings.TrimSpace(skill); trimmed != "" {
-			disabledMap[trimmed] = true
-		}
-	}
-	if project != nil {
-		for skill, disabled := range project.DisabledSkillsOverride {
-			if disabled {
-				disabledMap[skill] = true
-			} else {
-				delete(disabledMap, skill)
-			}
-		}
-	}
-	if overrides != nil {
-		for skill, enabled := range overrides.Skills {
-			if enabled {
-				delete(disabledMap, skill)
-			} else {
-				disabledMap[skill] = true
-			}
-		}
-	}
-	disabledSkills := make([]string, 0, len(disabledMap))
-	for skill := range disabledMap {
-		disabledSkills = append(disabledSkills, skill)
-	}
-	slices.Sort(disabledSkills)
-
+	disabledSkills := DisabledSkills(cfg, project, overrides)
 	fingerprint := ""
 	if len(resolved) > 0 || len(disabledSkills) > 0 || len(resolutionErrors) > 0 {
 		errTexts := make([]string, len(resolutionErrors))
@@ -455,4 +426,38 @@ func materializeVars(ctx context.Context, serverName string, vars []domain.MCPSe
 		out[v.Name] = expanded
 	}
 	return out, nil
+}
+
+func DisabledSkills(cfg config.Config, project *domain.Project, overrides *domain.ThreadToolOverrides) []string {
+	disabledMap := make(map[string]bool, len(cfg.DisabledSkills))
+	for _, skill := range cfg.DisabledSkills {
+		if trimmed := strings.TrimSpace(skill); trimmed != "" {
+			disabledMap[trimmed] = true
+		}
+	}
+	if project != nil {
+		for skill, disabled := range project.DisabledSkillsOverride {
+			if disabled {
+				disabledMap[skill] = true
+			} else {
+				delete(disabledMap, skill)
+			}
+		}
+	}
+	if overrides != nil {
+		for skill, enabled := range overrides.Skills {
+			if enabled {
+				delete(disabledMap, skill)
+			} else {
+				disabledMap[skill] = true
+			}
+		}
+	}
+	disabledSkills := make([]string, 0, len(disabledMap))
+	for skill := range disabledMap {
+		disabledSkills = append(disabledSkills, skill)
+	}
+	slices.Sort(disabledSkills)
+
+	return disabledSkills
 }

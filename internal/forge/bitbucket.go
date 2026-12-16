@@ -592,19 +592,19 @@ func (b *bitbucketClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullR
 		return PullRequestIdentity{}, fmt.Errorf("PR head moved from %s to %s", in.ExpectedHeadSHA, pr.Source.Commit.Hash)
 	}
 	comments := b.prPath(pr.ID) + "/comments"
-	for _, c := range in.Comments {
+	for i, c := range in.Comments {
 		if _, err := b.api.do(ctx, http.MethodPost, comments, map[string]any{"content": map[string]string{"raw": c.Body}, "inline": bitbucketInline(c)}, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(i, false, err)
 		}
 	}
 	if in.Body != "" {
 		if _, err := b.api.do(ctx, http.MethodPost, comments, map[string]any{"content": map[string]string{"raw": in.Body}}, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), false, err)
 		}
 	}
 	if verdict, ok := map[string]string{"approve": "/approve", "request_changes": "/request-changes"}[in.Verdict]; ok {
 		if _, err := b.api.do(ctx, http.MethodPost, b.prPath(pr.ID)+verdict, nil, nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", err)
 		}
 	}
 	return b.identity(pr), nil

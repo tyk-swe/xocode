@@ -23,6 +23,7 @@ const (
 )
 
 type Line struct {
+	Old    int
 	Op     Op
 	Number int
 	Text   string
@@ -80,11 +81,11 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 		found, ok := patched[stat.Path]
 		files[i] = File{
 			Path:         stat.Path,
-			PreviousPath: stat.PreviousPath,
+			PreviousPath: cmp.Or(stat.PreviousPath, found.PreviousPath),
 			Status:       stat.Status,
 			Added:        stat.Insertions,
 			Removed:      stat.Deletions,
-			Binary:       stat.Binary,
+			Binary:       stat.Binary || found.Binary,
 			Truncated:    result.Truncated && (!ok || partialSingleFile),
 			Hunks:        found.Hunks,
 		}
@@ -220,10 +221,11 @@ func fromFragment(fragment *gitdiff.TextFragment) Hunk {
 	hunk := Hunk{Header: ui.Sanitize(fragment.Header()), Lines: make([]Line, len(fragment.Lines))}
 	before, after := int(fragment.OldPosition), int(fragment.NewPosition)
 	for i, source := range fragment.Lines {
-		line := Line{Number: after, Text: ui.Sanitize(strings.TrimRight(source.Line, "\r\n"))}
+		line := Line{Old: before, Number: after, Text: strings.TrimRight(source.Line, "\r\n")}
 		switch source.Op {
 		case gitdiff.OpAdd:
 			line.Op = Added
+			line.Old = 0
 			after++
 		case gitdiff.OpDelete:
 			line.Op, line.Number = Removed, before

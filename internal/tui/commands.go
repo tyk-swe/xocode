@@ -15,7 +15,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
-	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -27,7 +26,7 @@ const helpKeyColumn = 24
 
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
-	case keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
+	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
 		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.ThreadMergeBack:
@@ -47,8 +46,10 @@ func (m Model) enabled(id keymap.ID) bool {
 		return retriable
 	case keymap.InputAlternate:
 		return m.activeRunInProgress()
+	case keymap.ThreadWorktree:
+		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
-		return m.draftMode
+		return m.draftMode && !m.draft.Scratch
 	case keymap.SidebarToggle:
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SubagentsOpen:
@@ -151,7 +152,12 @@ var paneHelp = []struct {
 	rows  [][2]string
 }{
 	{title: "Composer and files", rows: [][2]string{
-		{"@file", "Mention a workspace file with fuzzy autocomplete"},
+		{"@", "Reference a file, thread, project or model"},
+		{"#, $, :", "PR, skill reference or editable skill instructions"},
+		{"ctrl+s", "Save a multiline comment, quote or prompt"},
+		{"ctrl+f in threads", "Browse matching messages"},
+		{"alt+u/r in threads", "Mark unread or read"},
+		{"ctrl+t in workflows", "Store, hooks, signals and filters"},
 		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
 		{"/project add [path]", "Register a local directory as a project"},
 	}},
@@ -160,6 +166,8 @@ var paneHelp = []struct {
 		{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
 		{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
+		{"v, j/k, c in diff", "Select lines and add feedback"},
+		{"e, P in diff", "Edit comments or publish a public PR review"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
 }
@@ -173,6 +181,25 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openCommands()
 	case keymap.HelpOpen:
 		return m.openHelp()
+	case keymap.Search:
+		return m.openSearch(sc.Raw)
+	case keymap.Scratch:
+		return m.scratchDraft(sc.Raw)
+	case keymap.Snooze:
+		if sc.Raw == "" {
+			return m.openSnooze()
+		}
+		return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, sc.Raw)
+	case keymap.Unsnooze:
+		return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, "")
+	case keymap.Quote:
+		return m.openQuotes()
+	case keymap.PRsOpen:
+		return m.openPRs()
+	case keymap.IssuesOpen:
+		return m.openIssues()
+	case keymap.SchedulesOpen:
+		return m.openSchedules()
 	case keymap.ThreadNew:
 		return m.newThread(sc.Raw)
 	case keymap.ThreadWorktree:
@@ -364,7 +391,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.CanSteer() {
 			return m, m.setToast(toastError, "Active provider does not support steering")
 		}
-		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchSteerActive)
+		return m.sendDraft(sc.draft, sc.Raw, domain.DispatchSteerActive)
 	case keymap.RunQueue:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread")
@@ -372,7 +399,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if sc.Raw == "" {
 			return m, m.setToast(toastError, "Usage: /queue <message>")
 		}
-		return m.dispatchUserMessage(composer.Plain(sc.Raw), domain.DispatchQueueAfterActive)
+		return m.sendDraft(sc.draft, sc.Raw, domain.DispatchQueueAfterActive)
 	case keymap.QueuePromote:
 		return m.promoteOldestQueuedRun()
 	case keymap.QueueEdit:

@@ -364,3 +364,14 @@ func TestRolledBackTurnsStayHiddenWithTheirMessagesPlansAndSubagents(t *testing.
 	assertShows(t, plain(show(projection(discarded), 80, 40)), []string{"Send a message"}, discardedText)
 	assertShows(t, plain(show(projection(kept, discarded), 80, 40)), []string{"prompt kept", "reply kept", "plan kept", "agent kept"}, discardedText)
 }
+
+func TestJumpToMatchingMessageByID(t *testing.T) {
+	t.Parallel()
+	var p domain.ThreadProjection
+	for i := range 20 {
+		p.Messages = append(p.Messages, domain.ConversationMessage{ID: domain.MessageID(fmt.Sprint(i)), Role: domain.MessageRoleAssistant, Text: fmt.Sprintf("answer %02d", i)})
+	}
+	end := show(p, 60, 6)
+	assertShows(t, plain(end), []string{"answer 19"}, []string{"answer 04"})
+	assertShows(t, plain(end.Jump("4")), []string{"answer 04"}, []string{"answer 19"})
+}

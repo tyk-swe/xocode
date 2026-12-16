@@ -146,10 +146,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err := b.assertCallerWorkflowPermissions(ctx, def); err != nil {
 			return nil, err
 		}
-		if tag := strings.TrimSpace(input.Tag); tag != "" && !slices.Contains(def.Tags, tag) {
-			def.Tags = append(def.Tags, tag)
-		}
-		def.Subject = cmp.Or(strings.TrimSpace(input.Subject), def.Subject)
+		def = workflow.Labels{Tag: strings.TrimSpace(input.Tag), Subject: strings.TrimSpace(input.Subject)}.Apply(def)
 		run, err := runner.Start(ctx, def, proj.ID, proj.WorkspaceRoot, input.Input, input.IdempotencyKey)
 		return map[string]any{"run": run}, err
 	default:
@@ -175,7 +172,7 @@ func (b *toolkitBuilder) listWorkflowRuns(ctx context.Context, input workflowInp
 		return nil, mapOrchestratorError(err)
 	}
 	filtered := slices.DeleteFunc(runs, func(run domain.WorkflowRun) bool {
-		return input.Tag != "" && !slices.Contains(run.Tags, input.Tag) || input.Subject != "" && run.Subject != input.Subject || input.Workflow != "" && input.Workflow != run.WorkflowName
+		return !(workflow.Labels{Tag: input.Tag, Subject: input.Subject}).Matches(run) || input.Workflow != "" && input.Workflow != run.WorkflowName
 	})
 	if input.Before != "" {
 		at := slices.IndexFunc(filtered, func(run domain.WorkflowRun) bool { return run.ID == input.Before })

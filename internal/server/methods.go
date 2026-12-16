@@ -14,12 +14,26 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	backend := a.TUIBackend()
+	handle(mux, rpc.WorkflowHooks, a.WorkflowHooks)
+	handle(mux, rpc.WorkflowStore, a.WorkflowStore)
+	handle(mux, rpc.Schedule, func(ctx context.Context, in scheduler.Request) (scheduler.Result, error) {
+		if in.Action == "run" {
+			return a.Schedule(lifetime, in)
+		}
+		return a.Schedule(ctx, in)
+	})
+	handle(mux, rpc.Issue, a.Issue)
+	handle(mux, rpc.PullRequest, a.PullRequest)
+	handle(mux, rpc.Suggest, a.Suggest)
+	handle(mux, rpc.Search, a.Search)
+	handle(mux, rpc.ChangeInbox, a.ChangeInbox)
 	handle(mux, rpc.ConfigForEdit, func(ctx context.Context, _ rpc.Empty) (rpc.ConfigEditSnapshot, error) {
 		cfg, hash, err := a.StoredConfigForEdit()
 		if err != nil {
@@ -140,7 +154,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
 	})
 	handle(mux, rpc.StartWorkflow, func(ctx context.Context, in rpc.StartWorkflowInput) (domain.WorkflowRun, error) {
-		return a.StartWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs, in.DedupeKey)
+		return a.StartLabeledWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs, in.DedupeKey, in.Labels)
 	})
 	handle(mux, rpc.Submit, func(ctx context.Context, in rpc.Command) (domain.CommandReceipt, error) {
 		return a.Submit(ctx, in.Command)

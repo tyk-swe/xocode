@@ -1,0 +1,299 @@
+package tui
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/diffview"
+)
+
+func (m Model) openPRs() (Model, tea.Cmd) {
+	target := m.target()
+	items := []dialog.Item[intent]{
+		option("Search repository pull requests", func(m Model) (Model, tea.Cmd) {
+			return m.hostSearch(func(opts forge.ListOptions) intent {
+				return func(m Model) (Model, tea.Cmd) {
+					return m.readPR(forge.PRRequest{Target: target, Action: "search", ListOptions: opts})
+				}
+			})
+		}),
+		option("Open by number or URL", func(m Model) (Model, tea.Cmd) {
+			return m.form("Open pull request", []dialog.Field{{Label: "Number or URL", Required: true}}, func(v []string) intent {
+				return func(m Model) (Model, tea.Cmd) {
+					return m.readPR(forge.PRRequest{Target: target, Action: "show", PR: v[0]})
+				}
+			})
+		}),
+		option("Create pull request", func(m Model) (Model, tea.Cmd) { return m.editPR(forge.PRRequest{Target: target, Action: "create"}) }),
+	}
+	if target.ThreadID != "" {
+		items = append(items, option("Linked pull requests and stacks", func(m Model) (Model, tea.Cmd) { return m.readPR(forge.PRRequest{Target: target, Action: "linked"}) }))
+	}
+	return m.menu("Pull requests", m.activeWorkspaceDir(), items)
+}
+
+func (m Model) hostSearch(next func(forge.ListOptions) intent) (Model, tea.Cmd) {
+	return m.form("Search", []dialog.Field{{Label: "Query"}, {Label: "State", Value: "open"}}, func(v []string) intent { return next(forge.ListOptions{Query: v[0], State: v[1]}) })
+}
+
+func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
+	return operation(m, "Pull requests", func(ctx context.Context, b Backend) (forge.PRResult, error) { return b.PullRequest(ctx, req) }, func(m Model, r forge.PRResult) (Model, tea.Cmd) {
+		if req.Action == "diff" {
+			if req.Verdict == "comment" && (r.PR.HeadSHA == "" || r.PR.HeadSHA != req.ExpectedHeadSHA) {
+				return m, m.setToast(toastError, "The reviewed head changed, reopen the PR")
+			}
+			src := diffSource{kind: diffPR, pr: r.PR.URL, sha: r.PR.HeadSHA, public: req.Verdict == "comment"}
+			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
+			m.recalculateLayout()
+			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}}), nil
+		}
+		var items []dialog.Item[intent]
+		if r.Next != nil {
+			next := req
+			next.Cursor = *r.Next
+			items = append(items, option("Next page", func(m Model) (Model, tea.Cmd) { return m.readPR(next) }))
+		}
+		if r.PR != nil && req.Action == "show" {
+			return m.prActions(req, *r.PR, items)
+		}
+		if req.Action == "search" || req.Action == "linked" {
+			add := func(url, title string, number int) {
+				item := option(fmt.Sprintf("#%d %s", number, title), func(m Model) (Model, tea.Cmd) {
+					return m.readPR(forge.PRRequest{Target: req.Target, Action: "show", PR: url})
+				})
+				item.Description = url
+				items = append(items, item)
+			}
+			for _, p := range r.Items {
+				add(p.URL, p.Title, p.Number)
+			}
+			for _, p := range r.Linked {
+				add(p.URL, p.Title, p.Number)
+			}
+			var note string
+			for _, chain := range r.Chains {
+				note += fmt.Sprintf("%s stack %v\n", chain.Repository, chain.Numbers)
+			}
+			if r.Truncated && r.Next == nil {
+				note += "Narrow the search to see more results"
+			}
+			return m.menu("Pull requests", note, items)
+		}
+		if req.Action == "checks" {
+			for _, check := range r.PR.CheckRuns {
+				item := option(check.Name, func(m Model) (Model, tea.Cmd) {
+					logs := req
+					logs.Action, logs.Check = "logs", check.Name
+					return m.readPR(logs)
+				})
+				item.Hint = cmp.Or(check.Conclusion, check.Status)
+				items = append(items, item)
+			}
+			return m.menu("Checks · select to read logs", req.PR, items)
+		}
+		if req.Action == "logs" {
+			var text strings.Builder
+			for _, log := range r.Logs {
+				fmt.Fprintln(&text, log.Name)
+				if log.Log != nil {
+					fmt.Fprintln(&text, *log.Log)
+				}
+				if log.Detail != nil {
+					fmt.Fprintln(&text, *log.Detail)
+				}
+				if log.Truncated {
+					fmt.Fprintln(&text, "Log truncated")
+				}
+			}
+			return m.details("Check logs", cmp.Or(text.String(), "No logs found")), nil
+		}
+		return m.details(req.Action+" "+req.PR, pretty(r)), nil
+	}, nil)
+}
+
+func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, items []dialog.Item[intent]) (Model, tea.Cmd) {
+	req := func(action string) forge.PRRequest {
+		return forge.PRRequest{Action: action, Target: base.Target, PR: pr.URL, ExpectedHeadSHA: pr.HeadSHA}
+	}
+	items = append(items, option("Details, comments and reviews", func(m Model) (Model, tea.Cmd) { return m.details(pr.Title, pr.Body+"\n\n"+pretty(pr)), nil }))
+	for _, action := range []string{"diff", "public review draft", "checks", "logs", "guide"} {
+		items = append(items, option(action, func(m Model) (Model, tea.Cmd) {
+			in := req(action)
+			if action == "public review draft" {
+				in.Action, in.Verdict = "diff", "comment"
+			}
+			return m.readPR(in)
+		}))
+	}
+	for _, action := range []string{"comment", "update", "review", "merge", "rerun", "generate", "link", "unlink", "watch", "unwatch"} {
+		items = append(items, option(action, func(m Model) (Model, tea.Cmd) {
+			in := req(action)
+			if action == "update" {
+				in.Title, in.Body = &pr.Title, &pr.Body
+			}
+			return m.editPR(in)
+		}))
+	}
+	for _, thread := range pr.ReviewThreads {
+		label := "resolve"
+		if thread.IsResolved {
+			label = "unresolve"
+		}
+		for _, action := range []string{"comment", label} {
+			in := req(action)
+			in.ReviewThread = thread.ID
+			item := option(action+" · "+thread.Path+" "+thread.ID, func(m Model) (Model, tea.Cmd) { return m.editPR(in) })
+			if len(thread.Comments) > 0 {
+				item.Description = oneLine(thread.Comments[0].Body)
+			}
+			items = append(items, item)
+		}
+	}
+	return m.menu(fmt.Sprintf("#%d %s", pr.Number, pr.Title), pr.URL+"\n"+pr.HeadSHA, items)
+}
+
+func textValue(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+
+func (m Model) editPR(req forge.PRRequest) (Model, tea.Cmd) {
+	body := func(in forge.PRRequest) (Model, tea.Cmd) {
+		return m.editBody(in.Action+" · "+cmp.Or(in.PR, m.activeWorkspaceDir()), textValue(in.Body), func(body string) intent {
+			return func(m Model) (Model, tea.Cmd) {
+				next := in
+				next.Body = &body
+				return m.confirmPR(next)
+			}
+		})
+	}
+	switch req.Action {
+	case "comment":
+		return body(req)
+	case "create", "update":
+		fields := []dialog.Field{{Label: "Title", Value: textValue(req.Title), Required: true}}
+		if req.Action == "create" {
+			fields = append(fields, dialog.Field{Label: "Head", Value: req.Head}, dialog.Field{Label: "Base", Value: req.Base}, dialog.Field{Label: "Draft (yes/no)", Value: yesNo(req.Draft), Choices: []string{"yes", "no"}})
+		} else {
+			fields = append(fields, dialog.Field{Label: "State", Value: req.State, Choices: []string{"open", "closed"}}, dialog.Field{Label: "Ready or draft", Value: readyLabel(req.Ready), Choices: []string{"ready", "draft"}}, dialog.Field{Label: "Request reviewers", Value: strings.Join(req.Reviewers, ",")}, dialog.Field{Label: "Remove labels", Value: strings.Join(req.RemoveLabels, ",")})
+		}
+		fields = append(fields, dialog.Field{Label: "Add labels", Value: strings.Join(req.Labels, ",")})
+		return m.form(req.Action+" pull request", fields, func(v []string) intent {
+			return func(m Model) (Model, tea.Cmd) {
+				next := req
+				next.Title = &v[0]
+				if req.Action == "create" {
+					next.Head, next.Base, next.Draft = v[1], v[2], v[3] == "yes"
+				} else {
+					next.State = v[1]
+					next.Ready = nil
+					if v[2] != "" {
+						next.Ready = new(v[2] == "ready")
+					}
+					next.Reviewers, next.RemoveLabels = csv(v[3]), csv(v[4])
+				}
+				next.Labels = csv(v[len(v)-1])
+				return body(next)
+			}
+		})
+	case "review":
+		var items []dialog.Item[intent]
+		for _, verdict := range []string{"comment", "approve", "request_changes"} {
+			next := req
+			next.Verdict = verdict
+			items = append(items, option(verdict, func(m Model) (Model, tea.Cmd) {
+				if verdict == "approve" {
+					return m.confirmPR(next)
+				}
+				return body(next)
+			}))
+		}
+		return m.menu("Review", req.PR, items)
+	case "merge", "watch", "rerun":
+		fields := []dialog.Field{{Label: "Check name (blank for all)", Value: req.Check}}
+		if req.Action == "merge" {
+			fields = []dialog.Field{{Label: "Method", Value: req.Method}, {Label: "Auto merge (yes/no)", Value: yesNo(req.Auto), Choices: []string{"yes", "no"}}}
+		}
+		if req.Action == "watch" {
+			fields = []dialog.Field{{Label: "Until (checks or merged)", Value: cmp.Or(string(req.Until), "checks"), Choices: []string{"checks", "merged"}}}
+		}
+		return m.form(req.Action+" "+req.PR, fields, func(v []string) intent {
+			return func(m Model) (Model, tea.Cmd) {
+				next := req
+				switch req.Action {
+				case "merge":
+					next.Method, next.Auto = v[0], v[1] == "yes"
+				case "watch":
+					if v[0] == "merged" {
+						next.Until = "merged"
+					} else {
+						next.Until = "checks"
+					}
+				default:
+					next.Check = v[0]
+				}
+				return m.confirmPR(next)
+			}
+		})
+	}
+	return m.confirmPR(req)
+}
+
+func csv(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
+	title := strings.TrimSpace(req.Action + " " + req.Verdict)
+	target := strings.TrimSpace(cmp.Or(req.PR, m.activeWorkspaceDir()) + " " + req.ExpectedHeadSHA + " " + req.ReviewThread)
+	if req.Action == "create" {
+		target += fmt.Sprintf("\n%s from %s into %s", textValue(req.Title), cmp.Or(req.Head, "current branch"), cmp.Or(req.Base, "default branch"))
+	}
+	if req.Action == "merge" || req.Action == "rerun" {
+		target += " " + cmp.Or(req.Method, req.Check)
+	}
+	if req.Target.ThreadID != "" {
+		target += "\n" + string(req.Target.ThreadID)
+	}
+	if len(req.Comments) > 0 {
+		title = "publish " + pluralize(len(req.Comments), "comment")
+	}
+	return m.confirm(title, target, func(m Model) (Model, tea.Cmd) {
+		return operation(m, title, func(ctx context.Context, b Backend) (forge.PRResult, error) { return b.PullRequest(ctx, req) }, func(m Model, r forge.PRResult) (Model, tea.Cmd) {
+			if len(req.Comments) > 0 {
+				m = m.withFeedback(nil).closeDiff()
+			}
+			return m.details(title, pretty(r)), nil
+		}, func(m Model, r forge.PRResult, err error) (Model, tea.Cmd) {
+			if len(req.Comments) > 0 {
+				m = m.withFeedback(m.feedback()[r.PublishedComments:])
+				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m, nil })
+			}
+			if r.PublishedBody {
+				vote := req
+				vote.Body = nil
+				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) })
+			}
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })
+		})
+	})
+}
+
+func readyLabel(ready *bool) string {
+	if ready == nil {
+		return ""
+	}
+	if *ready {
+		return "ready"
+	}
+	return "draft"
+}

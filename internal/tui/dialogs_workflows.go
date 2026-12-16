@@ -32,6 +32,9 @@ func (m Model) projectWorkflowDefs() []WorkflowDefinition {
 }
 
 func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
+	if len(args) > 0 && args[0] == "tools" {
+		return m.workflowTools()
+	}
 	if len(args) == 0 || !strings.EqualFold(args[0], "resume") {
 		return m.openWorkflows()
 	}
@@ -61,7 +64,7 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 		}
 		return m, m.cancelWorkflowCmd(workflow.Run.ID, "Cancelled from TUI")
 	})
-	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems}, resume, cancel)
+	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems, note: func(Model) string { return "ctrl+t · store, hooks, filters and signals" }}, resume, cancel, modelAction("ctrl+t", "tools", Model.workflowTools))
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
 	}
@@ -72,9 +75,13 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 	workflows, defs := m.projectWorkflows(), m.projectWorkflowDefs()
 	items := make([]dialog.Item[intent], 0, len(workflows)+len(defs))
 	for _, workflow := range workflows {
+		if !m.matchesWorkflow(workflow) {
+			continue
+		}
 		id := workflow.Run.ID
 		item := dialog.Item[intent]{
 			Key:      string(id),
+			Keywords: strings.Join(workflow.Run.Tags, " ") + " " + workflow.Run.Subject,
 			Category: "Runs",
 			Title:    oneLine(workflowName(workflow)),
 			Hint:     string(workflow.Run.Status),

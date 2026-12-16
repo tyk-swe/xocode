@@ -2,11 +2,17 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type EventType string
@@ -54,6 +60,7 @@ type Event struct {
 }
 
 type CreateThreadInput struct {
+	Scratch         bool
 	ProjectID       domain.ProjectID
 	Title           string
 	GenerateTitle   bool
@@ -135,7 +142,22 @@ func (checkpointGit) CommitDiff(ctx context.Context, workdir, sha string) (check
 	return checkpoint.CommitDiff(ctx, workdir, sha)
 }
 
+type WorkspaceOperations interface {
+	WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error)
+	SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value json.RawMessage) (domain.WorkflowRun, error)
+	FindWorkflowWait(ctx context.Context, id domain.ProjectID, address workflow.SignalAddress) (workflow.OpenWait, error)
+	WorkflowHooks(ctx context.Context, in workflow.HookRequest) ([]workflow.Hook, error)
+	WorkflowStore(ctx context.Context, in workflow.StoreRequest) ([]workflow.Entry, error)
+	Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error)
+	Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error)
+	PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error)
+	Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error)
+	Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error)
+	ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error)
+}
+
 type Backend interface {
+	WorkspaceOperations
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
 	AddProject(ctx context.Context, path string) (domain.Project, error)
 	GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)

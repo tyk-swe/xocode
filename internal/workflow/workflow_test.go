@@ -1906,7 +1906,9 @@ func TestWaitAndAskTimeoutSweepExpiresDeadlines(t *testing.T) {
 	ctx := t.Context()
 	st, _ := openTestStore(t)
 	workDir := t.TempDir()
-	runner := workflow.NewRunner(st, nil)
+	start := time.Now().UTC()
+	var elapsed atomic.Int64
+	runner := workflow.NewRunner(st, nil, workflow.WithClock(func() time.Time { return start.Add(time.Duration(elapsed.Load())) }))
 	projectID := domain.ProjectID("proj-test")
 
 	waitDef, err := workflow.Parse([]byte(`name: wait-timeout
@@ -1974,7 +1976,7 @@ steps:
 	expiredResumeRun, err := runner.Start(ctx, waitDef, projectID, workDir, nil, "")
 	check.NoError(t, err, "Start expiredResumeRun")
 
-	time.Sleep(60 * time.Millisecond)
+	elapsed.Add(int64(60 * time.Millisecond))
 
 	if _, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: waitRun.ID, Wait: "gate"}); !errors.Is(err, workflow.ErrNothingWaiting) {
 		t.Fatalf("expired wait must be rejected by FindOpenWait before sweep, got %v", err)
@@ -2038,7 +2040,7 @@ steps:
 
 	expiredAskResumeRun, err := runner.Start(ctx, askDef, projectID, workDir, nil, "")
 	check.NoError(t, err, "Start expiredAskResumeRun")
-	time.Sleep(60 * time.Millisecond)
+	elapsed.Add(int64(60 * time.Millisecond))
 	if resAsk, err := runner.Resume(ctx, expiredAskResumeRun.ID); !errors.Is(err, workflow.ErrStepFailed) || resAsk.Status != domain.WorkflowRunPaused {
 		t.Fatalf("resuming expired ask = (%s, %v), want (paused, ErrStepFailed)", resAsk.Status, err)
 	}
@@ -2236,6 +2238,7 @@ steps:
 		askErrCh <- err
 	}()
 	time.Sleep(60 * time.Millisecond)
+	elapsed.Add(int64(60 * time.Millisecond))
 	close(txRelease)
 	check.NoError(t, <-txDone, "holding tx")
 

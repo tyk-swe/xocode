@@ -489,3 +489,9 @@ type CommandReceipt struct {
 	Status         CommandReceiptStatus `json:"status"`
 	Error          string               `json:"error,omitempty"`
 }
+
+type ThreadInboxInput struct {
+	ThreadID ThreadID
+	Action   CommandType
+	Until    string
+}

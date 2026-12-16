@@ -20,12 +20,14 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type subState struct {
@@ -52,14 +54,24 @@ func (s *subState) channel() <-chan Event {
 }
 
 type Model struct {
-	backend        Backend
-	workspaceGit   WorkspaceGit
-	ctx            context.Context
-	palette        ui.Palette
-	sub            *subState
-	revisions      *atomic.Uint64
-	defaultConfig  config.Config
-	initialProject domain.ProjectID
+	suggestCancel   context.CancelFunc
+	workflowLabels  workflow.Labels
+	askKind         string
+	privateFeedback []feedback
+	reviews         map[reviewKey][]feedback
+	suggest         prompt.Suggestions
+	suggestRev      uint64
+	search          searchState
+	searchProject   bool
+	jump            domain.MessageID
+	backend         Backend
+	workspaceGit    WorkspaceGit
+	ctx             context.Context
+	palette         ui.Palette
+	sub             *subState
+	revisions       *atomic.Uint64
+	defaultConfig   config.Config
+	initialProject  domain.ProjectID
 
 	width             int
 	height            int
@@ -181,6 +193,12 @@ func programOptions(ctx context.Context, environ uv.Environ) []tea.ProgramOption
 }
 
 func (m Model) Close() {
+	if m.suggestCancel != nil {
+		m.suggestCancel()
+	}
+	if m.search.cancel != nil {
+		m.search.cancel()
+	}
 	if m.sub != nil {
 		m.sub.close()
 	}
@@ -221,12 +239,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	}
 	updated, prompt := updated.syncPrompt()
+	updated, search := updated.syncSearch()
+	updated, refs := updated.syncReferences()
 	updated, scan := updated.refreshDialogs().syncScanner()
-	return updated, tea.Batch(cmd, prompt, scan)
+	return updated, tea.Batch(cmd, prompt, scan, search, refs)
 }
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case operationResult:
+		return m.finishOperation(msg)
+	case suggestionsMsg:
+		if msg.revision != m.suggestRev {
+			return m, nil
+		}
+		if msg.err != nil {
+			return m, m.setToast(toastError, msg.err.Error())
+		}
+		return m.withComposer(m.composer.WithChoices(msg.choices)), nil
+	case searchResult:
+		return m.applySearch(msg)
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
 	case chordExpiredMsg:
@@ -484,11 +516,11 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
 		return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 	}
-	m.unread = m.unreadAfterSnapshot(msg.snapshot.Threads)
+	m.unread = m.unreadAfterSnapshot(slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads))
 	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
+	m.search.invalidated = m.search.input.Query != ""
 	var cmds []tea.Cmd
 	if m.activeThreadID != "" {
-		m.markSeen(m.activeThreadID)
 		cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
 	} else if !m.draftMode {
 		m.draftMode = true
@@ -535,7 +567,9 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 
 	m.upsertThread(domain.BuildThreadShell(proj), false)
-	m.markSeen(proj.Thread.ID)
+	if !proj.Thread.ExplicitUnread {
+		m.markSeen(proj.Thread.ID)
+	}
 	m = m.syncTranscript()
 	if threadChanged {
 		m.resetThreadViewState()
@@ -545,6 +579,10 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert}
 	m.recalculateLayout()
 
+	if m.jump != "" {
+		m.timeline = m.timeline.Jump(m.jump)
+		m.jump = ""
+	}
 	m, diffCmd := m.refreshDiff()
 	m, modifiedCmd := m.refreshModifiedFiles()
 	cmds = append(cmds, diffCmd, modifiedCmd)
@@ -730,6 +768,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		m = m.withComposer(m.composer.Reset())
 		if _, command := ParseSlashCommand(strings.TrimSpace(draft.Value())); command {
 			if sc, ok := ParseSlashCommand(text); ok {
+				sc.draft = draft
 				return m.executeSlashCommand(sc)
 			}
 		}
@@ -781,6 +820,10 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
+	if m.diff != nil {
+		m = m.finishFeedback()
+	}
+	m.jump = ""
 	if id != m.activeThreadID {
 		m.activeProj, m.diff, m.commits = nil, nil, nil
 		m.timeline = m.timeline.Clear()
@@ -801,11 +844,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 }
 
 func (m *Model) syncWorkspaceRoot() tea.Cmd {
-	dir := m.activeWorkspaceDir()
-	if dir == "" {
-		return nil
-	}
-	next, scan := m.composer.SetRoot(dir)
+	next, scan := m.composer.SetRoot(m.activeWorkspaceDir())
 	m.composer = next
 	return scan
 }
@@ -895,10 +934,14 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 	if m.draftMode || m.activeThreadID == "" {
 		return m.submitDraftThread(draft)
 	}
+	return m.sendDraft(draft, strings.TrimSpace(draft.Text()), explicitMode)
+}
+
+func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
 	origin := m.origin()
 	input := SendMessageInput{
 		ThreadID:        m.activeThreadID,
-		Text:            strings.TrimSpace(draft.Text()),
+		Text:            text,
 		AttachmentPaths: draft.Files(),
 		DispatchMode:    explicitMode,
 	}
@@ -935,6 +978,9 @@ func (m Model) activeThreadPlace() (domain.ProjectID, string) {
 }
 
 func (m Model) activeProjectID() domain.ProjectID {
+	if m.draftMode && m.draft.Scratch {
+		return ""
+	}
 	if projectID, _ := m.activeThreadPlace(); projectID != "" {
 		return projectID
 	}
@@ -944,8 +990,10 @@ func (m Model) activeProjectID() domain.ProjectID {
 	if m.initialProject != "" {
 		return m.initialProject
 	}
-	if len(m.projects) > 0 {
-		return m.projects[0].ID
+	for _, p := range m.projects {
+		if !p.Scratch {
+			return p.ID
+		}
 	}
 	return ""
 }

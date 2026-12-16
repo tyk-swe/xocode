@@ -1706,3 +1706,69 @@ func TestFailedCreateReleasesWorktreeForRetry(t *testing.T) {
 		t.Fatalf("replay lost committed checkout, %v", err)
 	}
 }
+
+func TestConversationSearchPagesVisibleMessagesAndHonorsArchive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+	thread := env.createThread("Café au lait", false).Thread
+	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Café au lait answer"}})
+	res, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{BaseCommand: domain.NewBaseCommand(thread.ID, domain.CmdMessageDispatch), Text: "CAFÉ AU LAIT question"})
+	check.NoError(t, err, "send")
+	_, err = env.engine.Runs.WaitForRun(ctx, thread.ID, *res.RunID)
+	check.NoError(t, err, "complete")
+	in := SearchInput{ThreadID: thread.ID, Query: `"café au lait"`, Limit: 1}
+	first, err := env.engine.Threads.Search(ctx, in)
+	check.NoError(t, err, "search first page")
+	if len(first.Matches) != 1 || first.Matches[0].MessageID == "" || !strings.Contains(first.Matches[0].Snippet, "answer") || first.Next == 0 {
+		t.Fatalf("first page %+v", first)
+	}
+	in.Offset = first.Next
+	second, err := env.engine.Threads.Search(ctx, in)
+	check.NoError(t, err, "search next page")
+	if len(second.Matches) != 1 || second.Matches[0].MessageID != res.MessageID || second.Next != 0 {
+		t.Fatalf("second page %+v", second)
+	}
+	env.dispatch(ctx, domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(thread.ID, domain.CmdThreadArchive)})
+	hidden, err := env.engine.Threads.Search(ctx, in)
+	check.NoError(t, err, "search archived")
+	if len(hidden.Matches) != 0 {
+		t.Fatal("archived messages appeared without opt-in")
+	}
+	in.IncludeArchived = true
+	visible, err := env.engine.Threads.Search(ctx, in)
+	check.NoError(t, err, "include archive")
+	if !reflect.DeepEqual(visible, second) {
+		t.Fatalf("lost the message after archive: %+v", visible)
+	}
+}
+
+func BenchmarkSearchLongHistory(b *testing.B) {
+	ctx := b.Context()
+	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "search.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	engine, err := NewEngine(EngineConfig{Store: st, Registry: provider.NewRegistry(), DisableCheckpoints: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close(ctx)
+	for i := range 10 {
+		p := domain.ThreadProjection{Thread: domain.AppThread{ID: domain.ThreadID(fmt.Sprint(i)), Title: "example", ProjectID: "project"}}
+		for j := range 1000 {
+			p.Messages = append(p.Messages, domain.ConversationMessage{ID: domain.MessageID(fmt.Sprint(j)), ThreadID: p.Thread.ID, Text: strings.Repeat("some long text with multibyte characters 界 ", 12)})
+		}
+		if err := st.Projections().Upsert(ctx, p, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		page, err := engine.Threads.Search(ctx, SearchInput{Query: "absent phrase"})
+		if err != nil || len(page.Matches) != 0 {
+			b.Fatal(err)
+		}
+	}
+}

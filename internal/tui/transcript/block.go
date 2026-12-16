@@ -16,8 +16,9 @@ const (
 )
 
 type Entry struct {
-	Key   string
-	Block Block
+	MessageID *domain.MessageID
+	Key       string
+	Block     Block
 }
 
 type Block interface{ block() }

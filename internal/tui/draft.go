@@ -15,6 +15,7 @@ import (
 const draftTitleLimit = 120
 
 type draftState struct {
+	Scratch         bool
 	ProjectID       domain.ProjectID
 	Title           string
 	ProviderID      domain.ProviderInstanceID
@@ -28,6 +29,9 @@ type draftState struct {
 }
 
 func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
+	if p := m.findProject(projectID); p != nil && p.Scratch {
+		return m.scratchDraft("")
+	}
 	scan := m.enterDraftMode()
 	m.resetDraftStateForProject(projectID)
 	m.recalculateLayout()
@@ -48,7 +52,18 @@ func (m Model) newThread(title string) (Model, tea.Cmd) {
 	return next, cmd
 }
 
+func (m Model) scratchWorkspace() bool {
+	if m.draftMode {
+		return m.draft.Scratch
+	}
+	p := m.findProject(m.activeProjectID())
+	return p != nil && p.Scratch
+}
+
 func (m Model) openWorktree() (Model, tea.Cmd) {
+	if m.scratchWorkspace() {
+		return m, m.setToast(toastError, "Scratch drafts cannot use worktrees")
+	}
 	var branch, base string
 	if m.draftMode {
 		branch, base = m.draft.Branch, m.draft.BaseRef
@@ -63,6 +78,9 @@ func (m Model) openWorktree() (Model, tea.Cmd) {
 }
 
 func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
+	if m.scratchWorkspace() {
+		return m, m.setToast(toastError, "Scratch drafts cannot use worktrees")
+	}
 	var cmd tea.Cmd
 	if !m.draftMode {
 		m, cmd = m.startDraft(m.activeProjectID())
@@ -73,6 +91,9 @@ func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
 }
 
 func (m *Model) enterDraftMode() tea.Cmd {
+	if m.diff != nil {
+		*m = m.finishFeedback()
+	}
 	preservedProjectID := m.activeProjectID()
 	m.resetThreadViewState()
 	m.toastText, m.editingQueuedRunID = "", ""
@@ -135,6 +156,9 @@ func (m *Model) syncDraftProviderDefaults() {
 }
 
 func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
+	if m.scratchWorkspace() {
+		return m, m.setToast(toastError, "Scratch drafts cannot use worktrees")
+	}
 	m.draft.UseWorktree = !m.draft.UseWorktree
 	m.recalculateLayout()
 	return m, nil
@@ -142,12 +166,13 @@ func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 
 func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
-	if projectID == "" {
+	if projectID == "" && !m.draft.Scratch {
 		m = m.recover(restore{draft: draft})
 		return m, m.setToast(toastError, "No project registered · run /project add [path] or press ctrl+o")
 	}
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{
+		Scratch:       m.draft.Scratch,
 		ProjectID:     projectID,
 		Title:         cmp.Or(m.draft.Title, choices.Title(text, draft.Files())),
 		GenerateTitle: m.draft.Title == "",
@@ -167,4 +192,12 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
 	return m, m.createThreadCmd(input, restore{draft: draft, origin: m.origin(), hasOrigin: true})
+}
+
+func (m Model) scratchDraft(title string) (Model, tea.Cmd) {
+	m.enterDraftMode()
+	m.resetDraftStateForProject("")
+	m.draft.Scratch, m.draft.UseWorktree, m.draft.Title = true, false, title
+	m.recalculateLayout()
+	return m, m.syncWorkspaceRoot()
 }

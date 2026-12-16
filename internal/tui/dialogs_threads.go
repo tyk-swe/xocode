@@ -38,7 +38,7 @@ var statusPillLabels = map[domain.ThreadStatusPill]string{
 }
 
 func (m Model) openThreads() (Model, tea.Cmd) {
-	return m.openList("Threads", dialog.Large, listSource{items: Model.threadItems}, m.threadActions()...)
+	return m.openSearch("")
 }
 
 func (m Model) openOpen() (Model, tea.Cmd) {
@@ -72,6 +72,13 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		return action
 	}
 	return []dialog.Action[intent]{
+		onThread("alt+u", "unread", false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
+			return m.changeInbox(id, domain.CmdThreadMarkUnread, "")
+		}),
+		onThread("alt+r", "read", false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
+			return m.changeInbox(id, domain.CmdThreadReadMark, "")
+		}),
+		onThread("ctrl+f", "matches", false, Model.openMatches),
 		toggle("alt+p", "pin", flagPinned),
 		move("shift+up", "move up", domain.ThreadMoveUp),
 		move("shift+down", "move down", domain.ThreadMoveDown),
@@ -84,6 +91,7 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		}),
 		toggle("ctrl+s", "settle", flagSettled),
 		toggle("alt+a", "archive", flagArchived),
+		modelAction("alt+o", "project", func(m Model) (Model, tea.Cmd) { m.searchProject = !m.searchProject; return m, nil }),
 		modelAction("ctrl+l", "archived", func(m Model) (Model, tea.Cmd) { m.showArchived = !m.showArchived; return m, nil }),
 		modelAction("ctrl+g", "group", func(m Model) (Model, tea.Cmd) { m.groupThreads = !m.groupThreads; return m, nil }),
 		modelAction("ctrl+z", "undo", Model.undoThreadChange),
@@ -224,6 +232,9 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 
 func (m Model) threadItem(thread domain.ThreadShell, category, detail string) dialog.Item[intent] {
 	parts := make([]string, 0, 3)
+	if thread.IsSnoozed(m.now()) {
+		parts = append(parts, "snoozed until "+thread.SnoozedUntil.Local().Format("Jan 2 15:04"))
+	}
 	if detail != "" {
 		parts = append(parts, detail)
 	}
@@ -311,6 +322,9 @@ func (m Model) openItems() []dialog.Item[intent] {
 		items = append(items, m.threadItem(thread, categoryThreads, m.projectTitle(thread.ProjectID)))
 	}
 	for _, project := range m.projects {
+		if project.Scratch {
+			continue
+		}
 		if project.ArchivedAt != nil || project.DeletedAt != nil {
 			continue
 		}
@@ -348,4 +362,19 @@ func (m Model) openItems() []dialog.Item[intent] {
 		Intent:   func(m Model) (Model, tea.Cmd) { return m.openAddProject() },
 	})
 	return items
+}
+
+func (m Model) changeInbox(id domain.ThreadID, action domain.CommandType, until string) (Model, tea.Cmd) {
+	return m, m.actionCmd("Thread updated", true, func(ctx context.Context, b Backend) error {
+		_, err := b.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
+		return err
+	})
+}
+
+func (m Model) openSnooze() (Model, tea.Cmd) {
+	id := m.activeThreadID
+	f, cmd := dialog.NewForm(m.palette, "Snooze thread", "snooze", []dialog.Field{{Label: "Until", Placeholder: "30m or RFC3339 timestamp", Required: true}}, func(v []string) intent {
+		return func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, v[0]) }
+	})
+	return m.pushDialog(f), cmd
 }

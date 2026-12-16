@@ -20,8 +20,8 @@ type SearchableThread struct {
 	PullRequests []domain.ThreadLinkedPullRequest
 }
 
-func (s *ThreadSearchStore) List(ctx context.Context, projectID domain.ProjectID) ([]SearchableThread, error) {
-	query, args := ThreadListFilter{ProjectID: projectID}.selectThreads(`
+func (s *ThreadSearchStore) List(ctx context.Context, filter ThreadListFilter) ([]SearchableThread, error) {
+	query, args := filter.selectThreads(`
 		thread_id, project_id, json_extract(shell_json, '$.title'), coalesce(json_extract(shell_json, '$.branch'), ''),
 		coalesce((SELECT title FROM projects WHERE project_id = thread_projections.project_id AND deleted_at IS NULL), ''),
 		(SELECT json_group_array(json(payload_json) ORDER BY updated_at DESC, number)

@@ -50,21 +50,22 @@ type Action[I any] struct {
 }
 
 type Select[I any] struct {
-	palette ui.Palette
-	title   string
-	width   int
-	note    string
-	base    []Item[I]
-	typed   func(query string) []Item[I]
-	items   []Item[I]
-	actions []Action[I]
-	tabs    []Tab
-	tab     string
-	armed   confirmation
-	input   textinput.Model
-	rows    []row
-	cursor  int
-	offset  int
+	prioritizeQuery bool
+	palette         ui.Palette
+	title           string
+	width           int
+	note            string
+	base            []Item[I]
+	typed           func(query string) []Item[I]
+	items           []Item[I]
+	actions         []Action[I]
+	tabs            []Tab
+	tab             string
+	armed           confirmation
+	input           textinput.Model
+	rows            []row
+	cursor          int
+	offset          int
 }
 
 type confirmation struct{ action, item string }
@@ -167,7 +168,11 @@ func (s Select[I]) rebuild() Select[I] {
 			for i := range extra {
 				indexes[i] = len(s.base) + i
 			}
-			rows = s.appendGroup(rows, extra[0].Category, indexes)
+			if s.prioritizeQuery {
+				rows = append(s.appendGroup(nil, extra[0].Category, indexes), rows...)
+			} else {
+				rows = s.appendGroup(rows, extra[0].Category, indexes)
+			}
 		}
 	}
 	s.rows = rows
@@ -530,4 +535,12 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)) +
 		muted.Foreground(s.palette.Warning).Render(star) + muted.Render(hint) + text.Render(strings.Repeat(" ", inset-1))
 	return " " + bar + body
+}
+
+func (s Select[I]) Query() string { return strings.TrimSpace(s.input.Value()) }
+func (s Select[I]) WithQuery(q string) Select[I] {
+	s.prioritizeQuery = true
+	s.input.SetValue(q)
+	s.input.CursorEnd()
+	return s.rebuild().reseat("")
 }

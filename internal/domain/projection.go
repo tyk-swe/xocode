@@ -106,6 +106,7 @@ type ThreadShell struct {
 	AutoSettleDisabled        bool                          `json:"autoSettleDisabled,omitempty"`
 	AutoSettleDisabledAt      *time.Time                    `json:"autoSettleDisabledAt,omitempty"`
 	SnoozedUntil              *time.Time                    `json:"snoozedUntil,omitempty"`
+	ExplicitUnread            bool                          `json:"explicitUnread,omitempty"`
 	LastReadAt                *time.Time                    `json:"lastReadAt,omitempty"`
 	ItemCount                 int                           `json:"itemCount"`
 	CheckpointCount           int                           `json:"checkpointCount"`
@@ -400,6 +401,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		AutoSettleDisabledAt:      p.Thread.AutoSettleDisabledAt,
 		SnoozedUntil:              p.Thread.SnoozedUntil,
 		LastReadAt:                p.Thread.LastReadAt,
+		ExplicitUnread:            p.Thread.ExplicitUnread,
 		ItemCount:                 len(p.TurnItems),
 		CheckpointCount:           len(p.Checkpoints),
 		SubagentCount:             len(p.Subagents),
@@ -524,4 +526,8 @@ type ShellSnapshot struct {
 	Projects         []Project     `json:"projects"`
 	Threads          []ThreadShell `json:"threads"`
 	ArchivedThreads  []ThreadShell `json:"archivedThreads,omitempty"`
+}
+
+func (s ThreadShell) IsSnoozed(now time.Time) bool {
+	return s.SnoozedUntil != nil && s.SnoozedUntil.After(now)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -28,6 +29,10 @@ func (a *App) WorkflowDefinitions(ctx context.Context, projectID domain.ProjectI
 }
 
 func (a *App) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string) (domain.WorkflowRun, error) {
+	return a.StartLabeledWorkflow(ctx, projectID, name, inputs, dedupeKey, workflow.Labels{})
+}
+
+func (a *App) StartLabeledWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string, labels workflow.Labels) (domain.WorkflowRun, error) {
 	project, ok, err := a.engine.Projects.GetProject(ctx, projectID)
 	if err != nil {
 		return domain.WorkflowRun{}, err
@@ -43,7 +48,7 @@ func (a *App) StartWorkflow(ctx context.Context, projectID domain.ProjectID, nam
 	if !found {
 		return domain.WorkflowRun{}, fmt.Errorf("workflow definition %q not found (searched %s/workflows and %s/.xocode/workflows)", name, home, project.WorkspaceRoot)
 	}
-	return a.workflows.Start(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+	return a.workflows.Start(ctx, labels.Apply(def), project.ID, project.WorkspaceRoot, inputs, dedupeKey)
 }
 
 func (a *App) ListWorkflowRuns(ctx context.Context, projectID domain.ProjectID, status domain.WorkflowRunStatus) ([]domain.WorkflowRun, error) {
@@ -116,4 +121,83 @@ func (a *App) WorkflowDetails(ctx context.Context, projectID domain.ProjectID) (
 		})
 	}
 	return overviews, nil
+}
+
+func (a *App) WorkflowHooks(ctx context.Context, in workflow.HookRequest) ([]workflow.Hook, error) {
+	if in.ProjectID == "" {
+		return nil, fmt.Errorf("choose a project")
+	}
+	defs, err := a.WorkflowDefinitions(ctx, in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	hooks := []workflow.Hook{}
+	for _, def := range defs {
+		for _, name := range def.Hooks {
+			if in.Workflow != "" && in.Workflow != def.Name || in.Name != "" && name != in.Name {
+				continue
+			}
+			hook := workflow.Hook{Workflow: def.Name, Name: name}
+			if in.Reveal {
+				url, ok := a.tools.PublishHook(in.ProjectID, def.Name, name)
+				if !ok {
+					return nil, fmt.Errorf("workflow hooks are unavailable")
+				}
+				hook.URL = url
+			}
+			hooks = append(hooks, hook)
+		}
+	}
+	if in.Reveal && len(hooks) == 0 {
+		return nil, fmt.Errorf("workflow hook not found")
+	}
+	return hooks, nil
+}
+
+func (a *App) WorkflowStore(ctx context.Context, in workflow.StoreRequest) ([]workflow.Entry, error) {
+	db := a.store.Workflows()
+	if in.Action != "list" && strings.TrimSpace(in.Key) == "" {
+		return nil, fmt.Errorf("key is required")
+	}
+	switch in.Action {
+	case "set":
+		if !json.Valid(in.Value) {
+			return nil, fmt.Errorf("supply a JSON value")
+		}
+		if err := db.SetKV(ctx, in.Key, in.Value); err != nil {
+			return nil, err
+		}
+		return []workflow.Entry{{Key: in.Key, Value: in.Value}}, nil
+	case "delete":
+		deleted, err := db.DeleteKV(ctx, in.Key)
+		if err != nil {
+			return nil, err
+		}
+		if !deleted {
+			return nil, fmt.Errorf("key %q not found", in.Key)
+		}
+		return []workflow.Entry{}, nil
+	case "list", "get":
+		values, err := db.ListKV(ctx, in.Key)
+		if err != nil {
+			return nil, err
+		}
+		result := []workflow.Entry{}
+		for _, v := range values {
+			if in.Action == "get" && v.Key != in.Key {
+				continue
+			}
+			data, err := json.Marshal(v.Value)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, workflow.Entry{Key: v.Key, Value: data})
+		}
+		if in.Action == "get" && len(result) == 0 {
+			return nil, fmt.Errorf("key %q not found", in.Key)
+		}
+		return result, nil
+	default:
+		return nil, fmt.Errorf("unknown workflow store action %q", in.Action)
+	}
 }

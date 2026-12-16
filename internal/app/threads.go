@@ -4,13 +4,16 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/store"
 )
@@ -32,7 +35,8 @@ func (a *App) RegisterProject(ctx context.Context, path, title string) (domain.P
 }
 
 func (a *App) ListProjects(ctx context.Context) ([]domain.Project, error) {
-	return a.engine.Projects.ListProjects(ctx)
+	projects, err := a.engine.Projects.ListProjects(ctx)
+	return slices.DeleteFunc(projects, func(p domain.Project) bool { return p.Scratch }), err
 }
 
 type ThreadFilter struct {
@@ -60,6 +64,8 @@ func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (
 }
 
 type CreateThreadInput struct {
+	References      prompt.References
+	Scratch         bool
 	ProjectID       domain.ProjectID
 	Title           string
 	GenerateTitle   bool
@@ -73,26 +79,41 @@ type CreateThreadInput struct {
 	Source          domain.CreationSource
 }
 
+func (a *App) creationProject(ctx context.Context, in CreateThreadInput) (domain.Project, bool, error) {
+	if !in.Scratch {
+		return a.engine.Projects.GetProject(ctx, in.ProjectID)
+	}
+	if in.ProjectID != "" || in.Branch != "" || in.BaseRef != "" || in.Worktree != nil && *in.Worktree {
+		return domain.Project{}, false, fmt.Errorf("scratch threads cannot specify a project or worktree")
+	}
+	p, err := a.engine.Projects.Scratch(ctx, a.Config().HomeDir, in.Title)
+	return p, err == nil, err
+}
+
 func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.ThreadProjection, error) {
-	project, ok, err := a.engine.Projects.GetProject(ctx, in.ProjectID)
+	project, ok, err := a.creationProject(ctx, in)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
 	if !ok {
 		return domain.ThreadProjection{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, in.ProjectID)
 	}
+	message, err := a.expand(ctx, domain.WorkspaceTarget{ProjectID: project.ID}, in.InitialMessage, in.References)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	selection, err := a.resolveSelection(ctx, &project, in.ModelSelection)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
 	defaults := a.Config().Defaults
-	worktree := choices.Worktree(defaults.UseWorktree, project.DefaultUseWorktree || in.Branch != "" || in.BaseRef != "", in.Worktree)
+	worktree := !project.Scratch && choices.Worktree(defaults.UseWorktree, project.DefaultUseWorktree || in.Branch != "" || in.BaseRef != "", in.Worktree)
 	title := strings.TrimSpace(in.Title)
 	id := domain.NewCommandID()
 	return Attaching(ctx, a, id, in.AttachmentPaths, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		var initial *domain.InitialMessageInput
-		if strings.TrimSpace(in.InitialMessage) != "" || len(files) > 0 {
-			initial = &domain.InitialMessageInput{Text: in.InitialMessage, Attachments: files}
+		if strings.TrimSpace(message) != "" || len(files) > 0 {
+			initial = &domain.InitialMessageInput{Text: message, Attachments: files}
 		}
 		return a.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID: id, ProjectID: project.ID, Title: cmp.Or(title, choices.Title(in.InitialMessage, in.AttachmentPaths)), GenerateTitle: title == "" || in.GenerateTitle,
@@ -103,6 +124,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 }
 
 type MessageInput struct {
+	References      prompt.References
 	ThreadID        domain.ThreadID
 	Text            string
 	AttachmentPaths []string
@@ -112,6 +134,10 @@ type MessageInput struct {
 }
 
 func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.SendMessageResult, error) {
+	text, err := a.expand(ctx, domain.WorkspaceTarget{ThreadID: in.ThreadID}, in.Text, in.References)
+	if err != nil {
+		return orchestrator.SendMessageResult{}, err
+	}
 	mode := in.DispatchMode
 	if mode == "" && a.Config().Defaults.FollowUpBehavior == config.FollowUpBehaviorQueue {
 		mode = domain.DispatchQueueAfterActive
@@ -125,7 +151,7 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 			}
 		}
 		return a.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: base, MessageID: domain.NewMessageID(), Text: in.Text, Attachments: files, ModelSelection: in.ModelSelection,
+			BaseCommand: base, MessageID: domain.NewMessageID(), Text: text, Attachments: files, ModelSelection: in.ModelSelection,
 			DispatchMode: delivery.DispatchMode, DeliveryIntent: delivery.DeliveryIntent, ExplicitQueue: delivery.ExplicitQueue,
 			CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
@@ -260,7 +286,7 @@ func (a *App) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error) {
 	if err != nil {
 		return domain.ShellSnapshot{}, err
 	}
-	projects, err := a.ListProjects(ctx)
+	projects, err := a.engine.Projects.ListProjects(ctx)
 	if err != nil {
 		return domain.ShellSnapshot{}, err
 	}
@@ -309,4 +335,32 @@ func (a *App) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorit
 		return nil, err
 	}
 	return a.store.Favorites().List(ctx)
+}
+
+func (a *App) ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error) {
+	switch in.Action {
+	case domain.CmdThreadReadMark:
+		return a.Submit(ctx, domain.ThreadReadMarkCommand{BaseCommand: domain.NewBaseCommand(in.ThreadID, in.Action)})
+	case domain.CmdThreadMarkUnread:
+		return a.engine.Threads.MarkThreadUnread(ctx, in.ThreadID)
+	case domain.CmdThreadSnoozeSet:
+		if in.Until == "" {
+			return a.engine.Threads.SnoozeThread(ctx, in.ThreadID, nil)
+		}
+		now := time.Now()
+		until, err := time.Parse(time.RFC3339, in.Until)
+		if d, e := time.ParseDuration(in.Until); e == nil {
+			until, err = now.Add(d).UTC(), nil
+		}
+		if err != nil || !until.After(now) {
+			return domain.CommandReceipt{}, fmt.Errorf("use a future RFC3339 timestamp or positive duration such as 30m")
+		}
+		return a.engine.Threads.SnoozeThread(ctx, in.ThreadID, &until)
+	default:
+		return domain.CommandReceipt{}, fmt.Errorf("unknown inbox action %q", in.Action)
+	}
+}
+
+func (a *App) Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error) {
+	return a.engine.Threads.Search(ctx, in)
 }

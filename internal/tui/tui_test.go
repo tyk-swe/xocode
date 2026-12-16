@@ -22,14 +22,24 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
 type fakeBackend struct {
+	published        int
+	scheduleRequests []scheduler.Request
+	prs              []forge.PRRequest
+	prErr            error
+	suggestions      []prompt.Choice
+	WorkspaceOperations
 	mu sync.Mutex
 
 	projects            []domain.Project
@@ -5189,4 +5199,228 @@ func TestAmbiguousCheckpointPrefixShowsErrorInsteadOfPickingFirst(t *testing.T) 
 		t.Fatalf("expected ambiguous /undo prefix not to open rollback dialog, dialogs=%d rollbacks=%v", len(m.dialogs), fb.rollbackInputs)
 	}
 	assertScreen(t, m, []string{"Ambiguous checkpoint prefix"}, nil)
+}
+
+func (f *fakeBackend) Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error) {
+	return orchestrator.SearchPage{}, nil
+}
+
+func (f *fakeBackend) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error) {
+	return f.suggestions, nil
+}
+
+func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
+	f.prs = append(f.prs, in)
+	if in.Action == "diff" {
+		pr := forge.PullRequestReadResult{PullRequestIdentity: forge.PullRequestIdentity{URL: in.PR}, HeadSHA: in.ExpectedHeadSHA, DiffPatch: onePatch("demo.txt", "@@ -1,2 +1,3 @@\n-old\n+new\n+extra\n context\n")}
+		return forge.PRResult{PR: &pr}, nil
+	}
+	return forge.PRResult{PublishedComments: f.published}, f.prErr
+}
+
+func TestInlineReviewStaysPrivateUntilConfirmationAndSurvivesFailure(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m = typeText(t, m, "Private instructions")
+	req := forge.PRRequest{Action: "diff", PR: "https://example.org/o/r/pull/2", Verdict: "comment", ExpectedHeadSHA: "reviewed", Target: m.target()}
+	m, open := m.readPR(req)
+	m = runCmd(t, m, open)
+	m = typeText(t, m, "vc")
+	m = typeText(t, m, "Please explain the removal")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.composer.Draft().Text() != "Private instructions" || len(fb.prs) != 1 {
+		t.Fatal("review was submitted or added to private prompt")
+	}
+	m, open = m.readPR(req)
+	m = runCmd(t, m, open)
+	m = typeText(t, m, "P")
+	assertScreen(t, m, []string{req.PR, req.ExpectedHeadSHA}, nil)
+	if len(fb.prs) != 2 {
+		t.Fatal("review published before confirmation")
+	}
+	fb.prErr = errors.New("review rejected")
+	m = sendKey(t, sendKey(t, m, press(tea.KeyDown)), press(tea.KeyEnter))
+	assertScreen(t, m, []string{"review rejected"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	fb.prErr = nil
+	m = typeText(t, m, "P")
+	m = sendKey(t, sendKey(t, m, press(tea.KeyDown)), press(tea.KeyEnter))
+	if len(fb.prs) != 4 {
+		t.Fatalf("expected two attempts, got %+v", fb.prs)
+	}
+	sent := fb.prs[3]
+	if sent.ExpectedHeadSHA != req.ExpectedHeadSHA || len(sent.Comments) != 1 || sent.Comments[0].Side != "LEFT" || sent.Comments[0].Body != "Please explain the removal" || !reflect.DeepEqual(fb.prs[2], sent) {
+		t.Fatalf("lost review draft %+v", sent)
+	}
+	if m.composer.Draft().Text() != "Private instructions" {
+		t.Fatal("publishing overwrote the agent draft")
+	}
+}
+
+func TestSkillReferenceAndQuoteSurviveStashingAndFailedSend(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.suggestions = []prompt.Choice{{Label: "$local", Text: "Skill $local (/work/SKILL.md)"}}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m = typeText(t, m, "Read $local")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = m.withComposer(m.composer.Reference("Quote", prompt.Quote("first\nsecond")))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	fb.failSend = errors.New("offline")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"[$local]", "[Quote]"}, []string{"SKILL.md"})
+	fb.failSend = nil
+	sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "Read Skill $local (/work/SKILL.md) > first\n> second" {
+		t.Fatalf("message lost context %+v", fb.sentMessages)
+	}
+}
+
+func TestSearchDiscardsObsoleteResultsAndKeepsExplicitUnread(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.ExplicitUnread = true
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m = drainMsg(t, m, m.loadSnapshotCmd()())
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"● Implement TUI"}, nil)
+	first, cmd := m.Update(typed('a'))
+	newer, _ := first.(Model).Update(typed('z'))
+	current := newer.(Model)
+	if cmd == nil {
+		t.Fatal("no search for typed query")
+	}
+	hit := func(revision uint64, title string) searchResult {
+		return searchResult{revision: revision, page: orchestrator.SearchPage{Matches: []orchestrator.ThreadSearchMatch{{ThreadID: "thr_2", Title: title, Snippet: "az match"}}}}
+	}
+	current = drainMsg(t, current, hit(current.search.revision, "latest result"))
+	current = drainMsg(t, current, hit(first.(Model).search.revision, "stale result"))
+	assertScreen(t, current, []string{"latest result"}, []string{"stale result"})
+	old := current.search.revision
+	archived := domain.BuildThreadShell(*fb.threads["thr_2"])
+	archived.ArchivedAt = new(time.Now())
+	current = drainMsg(t, current, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: archived.ID, Shell: &archived}})
+	current = drainMsg(t, current, hit(old, "archived match"))
+	assertScreen(t, current, []string{"No results found"}, []string{"latest result", "archived match"})
+}
+
+func TestExpiredSnoozeDisappearsWithoutClearingExplicitUnread(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	until := time.Now().UTC().Add(time.Hour)
+	fb.threads["thr_2"].Thread.SnoozedUntil = &until
+	fb.threads["thr_2"].Thread.ExplicitUnread = true
+	m := bootModel(t, fb, 132, 40)
+	defer m.Close()
+	m.now = func() time.Time { return until.Add(-time.Minute) }
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"snoozed until", "● Fix SQLite WAL lock"}, nil)
+	m.now = func() time.Time { return until }
+	m = drainMsg(t, m, m.loadSnapshotCmd()())
+	assertScreen(t, m, []string{"● Fix SQLite WAL lock"}, []string{"snoozed until"})
+}
+
+func TestExplicitFollowUpsKeepAttachmentsAndReferencesOnRetry(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, []byte("output"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]domain.DispatchModeType{"steer": domain.DispatchSteerActive, "queue": domain.DispatchQueueAfterActive} {
+		t.Run(name, func(t *testing.T) {
+			fb := newFakeBackend()
+			m := bootModel(t, fb, 120, 36)
+			defer m.Close()
+			m = typeText(t, m, "/"+name+" inspect ")
+			draft, err := m.composer.Reference("Quote", prompt.Quote("diagnostic")).AttachFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fb.failSend = errors.New("offline")
+			m = sendKey(t, m.withComposer(draft), press(tea.KeyEnter))
+			assertScreen(t, m, []string{"/" + name, "[Quote]", "[Attached log.txt]"}, nil)
+			fb.failSend = nil
+			sendKey(t, m, press(tea.KeyEnter))
+			if len(fb.sentMessages) != 1 {
+				t.Fatalf("retry sent %d messages", len(fb.sentMessages))
+			}
+			msg := fb.sentMessages[0]
+			if msg.DispatchMode != mode || !strings.HasPrefix(msg.Text, "inspect > diagnostic") || !slices.Equal(msg.AttachmentPaths, []string{path}) {
+				t.Fatalf("incomplete %s retry %+v", name, msg)
+			}
+		})
+	}
+}
+
+func TestReviewRetrySendsOnlyUnpublishedContextLines(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	req := forge.PRRequest{Action: "diff", PR: "https://example.org/o/r/pull/2", Verdict: "comment", ExpectedHeadSHA: "reviewed", Target: m.target()}
+	m, open := m.readPR(req)
+	m = runCmd(t, m, open)
+	m = typeText(t, m, "vcRemove")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = typeText(t, m, "jjjvcContext")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	submit := func(m Model) Model {
+		m = typeText(t, m, "P")
+		return sendKey(t, sendKey(t, m, press(tea.KeyDown)), press(tea.KeyEnter))
+	}
+	fb.published, fb.prErr = 1, errors.New("second comment rejected")
+	m = submit(m)
+	assertScreen(t, m, []string{"second comment rejected"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	fb.prErr = nil
+	submit(m)
+	if len(fb.prs) != 3 || len(fb.prs[1].Comments) != 2 || len(fb.prs[2].Comments) != 1 {
+		t.Fatalf("duplicate or lost comments %+v", fb.prs)
+	}
+	got := fb.prs[2].Comments[0]
+	if got.Line != 3 || got.OldLine != 2 || got.Body != "Context" {
+		t.Fatalf("lost unchanged line coordinates %+v", got)
+	}
+}
+
+func (f *fakeBackend) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error) {
+	f.scheduleRequests = append(f.scheduleRequests, in)
+	if len(f.scheduleRequests) == 1 {
+		return scheduler.Result{}, errors.New("invalid schedule")
+	}
+	return scheduler.Result{Task: &domain.ScheduledTask{Title: in.Title}}, nil
+}
+
+func TestFailedScheduleRestoresPromptAndOptions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m, cmd := m.scheduleForm(domain.ScheduledTask{Enabled: true})
+	m = runCmd(t, m, cmd)
+	m = typeText(t, m, "Recurring check")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "check branch")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = typeText(t, m, "report back")
+	submit := func(m Model) Model {
+		m = sendKey(t, m, press('s', tea.ModCtrl))
+		return sendKey(t, sendKey(t, m, press(tea.KeyDown)), press(tea.KeyEnter))
+	}
+	m = submit(m)
+	assertScreen(t, m, []string{"invalid schedule"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recurring check"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"check branch", "report back"}, nil)
+	submit(m)
+	if len(fb.scheduleRequests) != 2 || !reflect.DeepEqual(fb.scheduleRequests[0], fb.scheduleRequests[1]) || fb.scheduleRequests[1].Prompt != "check branch\nreport back" {
+		t.Fatalf("schedule draft lost on retry %+v", fb.scheduleRequests)
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 func TestClientsResyncAfterServerRestartWithoutReplayingTheTurn(t *testing.T) {
@@ -465,5 +466,90 @@ func TestEventStreamSinceCursorResumesWithoutUnnecessaryResync(t *testing.T) {
 	check.NoError(t, json.NewDecoder(staleStateBody).Decode(&frame), "decode stale state frame")
 	if frame.Event.Type != tui.EventResync {
 		t.Fatalf("expected EventResync when project/workflow state changed since %s, got %+v", strconv.FormatInt(oldState, 10), frame.Event)
+	}
+}
+
+func TestScratchInboxAndHookLifetimesAcrossClients(t *testing.T) {
+	t.Parallel()
+	ctx, home := t.Context(), t.TempDir()
+	start := func() *server.Server {
+		srv, err := server.Start(ctx, home, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+		check.NoError(t, err, "start")
+		return srv
+	}
+	connect := func() *client.Client {
+		c, err := client.Dial(ctx, home)
+		check.NoError(t, err, "dial")
+		t.Cleanup(c.Close)
+		return c
+	}
+	srv := start()
+	a, b := connect(), connect()
+	dirs := map[string]bool{}
+	var id domain.ThreadID
+	for range 2 {
+		p, err := a.CreateThread(ctx, app.CreateThreadInput{Scratch: true, Title: "draft", ModelSelection: domain.ModelSelection{InstanceID: "mock"}})
+		check.NoError(t, err, "create scratch")
+		id = p.Thread.ID
+		project, err := b.ResolveProject(ctx, string(p.Thread.ProjectID))
+		check.NoError(t, err, "scratch project")
+		dir := project.WorkspaceRoot
+		stat, err := os.Stat(dir)
+		check.NoError(t, err, "scratch root")
+		if dirs[dir] || !project.Scratch || filepath.Dir(dir) != filepath.Join(home, "scratch") || p.Thread.WorktreePath != "" || stat.Mode().Perm()&0077 != 0 {
+			t.Fatalf("scratch not private or isolated: %+v", project)
+		}
+		dirs[dir] = true
+	}
+	projects, err := b.ListProjects(ctx)
+	if err != nil || len(projects) != 0 {
+		t.Fatalf("scratch projects leaked: %+v %v", projects, err)
+	}
+	_, err = a.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: domain.CmdThreadMarkUnread})
+	check.NoError(t, err, "unread")
+	_, err = b.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: domain.CmdThreadSnoozeSet, Until: "15m"})
+	check.NoError(t, err, "snooze")
+	repo := t.TempDir()
+	defs := filepath.Join(repo, ".xocode", "workflows")
+	check.NoError(t, os.MkdirAll(defs, 0700), "create workflows")
+	check.NoError(t, os.WriteFile(filepath.Join(defs, "test.yaml"), []byte("name: test\nhooks: [ci]\nsteps:\n  - id: run\n    type: shell\n    cmd: echo test\n"), 0600), "write hook")
+	project, _, err := a.EnsureProject(ctx, repo)
+	check.NoError(t, err, "register")
+	hook := func(c *client.Client, reveal bool) string {
+		hooks, err := c.WorkflowHooks(ctx, workflow.HookRequest{ProjectID: project.ID, Reveal: reveal})
+		if err != nil || len(hooks) != 1 {
+			t.Fatalf("discover hooks %v %d", err, len(hooks))
+		}
+		return hooks[0].URL
+	}
+	private := hook(a, true)
+	if private == "" || hook(b, false) != "" || hook(b, true) != private {
+		t.Fatal("hook was exposed or did not survive reconnect")
+	}
+	check.NoError(t, srv.Close(), "stop")
+	restarted := start()
+	defer restarted.Close()
+	c := connect()
+	if hook(c, true) == private {
+		t.Fatal("hook URL survived restart")
+	}
+	proj, found, err := c.GetThread(ctx, id)
+	if err != nil || !found || !proj.Thread.ExplicitUnread || proj.Thread.SnoozedUntil == nil || !proj.Thread.SnoozedUntil.After(time.Now()) {
+		t.Fatalf("inbox state lost: %+v %v", proj.Thread, err)
+	}
+	_, err = c.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: domain.CmdThreadReadMark})
+	check.NoError(t, err, "mark read")
+	_, err = c.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: domain.CmdThreadSnoozeSet})
+	check.NoError(t, err, "unsnooze")
+	shells, err := connect().ListThreads(ctx, app.ThreadFilter{ThreadID: id})
+	if err != nil || len(shells) != 1 || shells[0].LastReadAt == nil || shells[0].ExplicitUnread || shells[0].SnoozedUntil != nil {
+		t.Fatalf("another client saw stale inbox %+v %v", shells, err)
+	}
+	_, err = c.DeleteThread(ctx, id, false)
+	check.NoError(t, err, "delete scratch")
+	for dir := range dirs {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("scratch workspace lost: %v", err)
+		}
 	}
 }

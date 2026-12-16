@@ -3302,9 +3302,9 @@ func TestThreadForkCannotInheritMoreAccessThanItsCaller(t *testing.T) {
 
 func TestConcurrentScratchLaunchRetriesRegisterOneFolder(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
-	t.Setenv("TEMP", tmp)
-	h, _ := serveHarness(t, t.TempDir())
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = func() config.Config { return config.Config{HomeDir: tmp} }
+	})
 	_, tools := runningThread(t, h, "Coordinator")
 	type outcome struct {
 		res *mcp.CallToolResult
@@ -3336,6 +3336,15 @@ func TestConcurrentScratchLaunchRetriesRegisterOneFolder(t *testing.T) {
 	projects, err := h.Engine.Projects.ListProjects(t.Context())
 	if err != nil || len(threads) != 1 || len(projects) != 2 {
 		t.Fatalf("concurrent retries created %d threads and %d scratch projects: %v", len(threads), len(projects)-1, err)
+	}
+	dirs, err := os.ReadDir(filepath.Join(tmp, "scratch"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("expected one private scratch directory, got %d: %v", len(dirs), err)
+	}
+	if !slices.ContainsFunc(projects, func(p domain.Project) bool {
+		return p.Scratch && p.WorkspaceRoot == filepath.Join(tmp, "scratch", dirs[0].Name())
+	}) {
+		t.Fatal("missing scratch project")
 	}
 }
 
@@ -3614,10 +3623,7 @@ func TestTaskStatusReportsTerminalRunStatusWhileWaitingForBackgroundWork(t *test
 	if started.ChildThreadID == nil {
 		t.Fatal("missing childThreadId")
 	}
-	h.WaitFor(*started.ChildThreadID, "child run completed", func(p domain.ThreadProjection) bool {
-		run, ok := p.LatestStartedRun()
-		return ok && run.Status == domain.RunStatusCompleted
-	})
+	waitForStatus(t, h, parent, started.TaskID, domain.SubagentStatusCompleted)
 
 	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
 		childProj, ok, err := tx.Projections().Get(ctx, *started.ChildThreadID)

@@ -832,19 +832,19 @@ func (c *azureClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullReque
 	if err != nil {
 		return PullRequestIdentity{}, err
 	}
-	for _, comment := range in.Comments {
+	for i, comment := range in.Comments {
 		if err := c.postThread(ctx, pr.PullRequestID, comment.Body, "active", azureLineContext(comment)); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(i, false, err)
 		}
 	}
 	if in.Body != "" {
 		if err := c.postThread(ctx, pr.PullRequestID, in.Body, "", nil); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), false, err)
 		}
 	}
 	if reviewer != "" {
 		if err := c.setVote(ctx, pr.PullRequestID, reviewer, vote); err != nil {
-			return PullRequestIdentity{}, err
+			return PullRequestIdentity{}, reviewFailure(len(in.Comments), in.Body != "", err)
 		}
 	}
 	return c.identity(pr.PullRequestID), nil

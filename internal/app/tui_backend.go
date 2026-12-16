@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,8 +11,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -49,6 +53,7 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 		worktree = &input.UseWorktree
 	}
 	return b.app.CreateThread(ctx, CreateThreadInput{
+		Scratch:   input.Scratch,
 		ProjectID: input.ProjectID, Title: input.Title, GenerateTitle: input.GenerateTitle, ModelSelection: input.ModelSelection,
 		RuntimeMode: input.RuntimeMode, InteractionMode: input.InteractionMode, Worktree: worktree, Branch: input.Branch, BaseRef: input.BaseRef,
 		InitialMessage: input.InitialMessage, AttachmentPaths: input.AttachmentPaths, Source: domain.CreationSourceTUI,
@@ -318,4 +323,48 @@ func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
 		ev.Shell = &shell
 	}
 	return ev
+}
+
+func (b *TUIBackend) ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error) {
+	return b.app.ChangeInbox(ctx, in)
+}
+
+func (b *TUIBackend) Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error) {
+	return b.app.Search(ctx, in)
+}
+
+func (b *TUIBackend) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error) {
+	return b.app.Suggest(ctx, in)
+}
+
+func (b *TUIBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
+	return b.app.PullRequest(ctx, in)
+}
+
+func (b *TUIBackend) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
+	return b.app.Issue(ctx, in)
+}
+
+func (b *TUIBackend) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error) {
+	return b.app.Schedule(ctx, in)
+}
+
+func (b *TUIBackend) WorkflowStore(ctx context.Context, in workflow.StoreRequest) ([]workflow.Entry, error) {
+	return b.app.WorkflowStore(ctx, in)
+}
+
+func (b *TUIBackend) WorkflowHooks(ctx context.Context, in workflow.HookRequest) ([]workflow.Hook, error) {
+	return b.app.WorkflowHooks(ctx, in)
+}
+
+func (b *TUIBackend) FindWorkflowWait(ctx context.Context, id domain.ProjectID, address workflow.SignalAddress) (workflow.OpenWait, error) {
+	return b.app.FindWorkflowWait(ctx, id, address)
+}
+
+func (b *TUIBackend) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value json.RawMessage) (domain.WorkflowRun, error) {
+	return b.app.SignalWorkflow(ctx, wait, value)
+}
+
+func (b *TUIBackend) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error) {
+	return b.app.WithdrawWorkflowAsk(ctx, wait, reason)
 }
