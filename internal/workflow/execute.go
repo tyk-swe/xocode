@@ -114,6 +114,22 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 			}
 		}
 
+		if hasExisting && spec.Type == StepTypeWait && existing.Status == domain.WorkflowStepWaiting {
+			now := s.runner.now()
+			if waitStepExpired(existing, now) {
+				return s.pauseOnStepFailure(existing, i, fmt.Errorf("step %q timed out waiting for %s", existing.Name, existing.Kind))
+			}
+			s.run.Status = domain.WorkflowRunWaiting
+			s.run.CurrentStep = i
+			s.run.Detail = fmt.Sprintf("waiting for a signal on %q", spec.ID)
+			s.run.UpdatedAt = now
+			if err := s.runner.workflows.UpsertRun(s.persistCtx, s.run); err != nil {
+				return s.run, err
+			}
+			s.runner.emit(EventRunPaused, s.run, &existing, nil)
+			return s.run, nil
+		}
+
 		if spec.When != "" {
 			shouldRun, whenErr := EvalWhen(spec.When, s.tmplCtx)
 			if whenErr != nil {
@@ -168,22 +184,92 @@ func (s *runState) cancelIfRequested(step *domain.WorkflowStep) error {
 }
 
 func (s *runState) resumeWaitingAsk(spec StepSpec, idx int, existing domain.WorkflowStep) (bool, int, bool, error) {
-	ask, found, err := s.lookupStepAsk(spec.ID, existing)
-	if err != nil || !found {
-		return false, idx + 1, false, err
-	}
-	switch ask.Status {
-	case domain.WorkflowAskPending:
+	var (
+		settledAsk  domain.WorkflowAsk
+		settledStep domain.WorkflowStep
+		foundAsk    bool
+		timedOut    bool
+		paused      bool
+		detail      string
+	)
+	if err := s.runner.store.WithTx(s.persistCtx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		steps, err := ws.ListSteps(s.persistCtx, s.run.ID)
+		if err != nil {
+			return err
+		}
+		if stepIdx := slices.IndexFunc(steps, func(st domain.WorkflowStep) bool {
+			return st.ID == existing.ID
+		}); stepIdx >= 0 {
+			existing = steps[stepIdx]
+		}
+		ask, ok, err := lookupStepAskTx(s.persistCtx, ws, s.run.ID, spec.ID, existing)
+		if err != nil || !ok {
+			return err
+		}
+		foundAsk = true
+		if ask.Status != domain.WorkflowAskPending {
+			settledAsk = ask
+			settledStep = existing
+			return nil
+		}
+		txNow := s.runner.now()
+		if existing.Status == domain.WorkflowStepWaiting && waitStepExpired(existing, txNow) {
+			detail = fmt.Sprintf("step %q timed out waiting for %s", existing.Name, existing.Kind)
+			ask.Status = domain.WorkflowAskCancelled
+			ask.Reason = detail
+			ask.AnsweredAt = &txNow
+			finishStep(&existing, domain.WorkflowStepFailed, detail, txNow)
+			s.run.Status = domain.WorkflowRunPaused
+			s.run.CurrentStep = idx
+			s.run.Detail = fmt.Sprintf("step %q failed: %s", existing.Name, detail)
+			s.run.UpdatedAt = txNow
+			if err := ws.UpsertAsk(s.persistCtx, ask); err != nil {
+				return err
+			}
+			if err := ws.UpsertStep(s.persistCtx, existing); err != nil {
+				return err
+			}
+			if err := ws.UpsertRun(s.persistCtx, s.run); err != nil {
+				return err
+			}
+			settledAsk = ask
+			settledStep = existing
+			timedOut = true
+			return nil
+		}
 		s.run.Status = domain.WorkflowRunPaused
 		s.run.CurrentStep = idx
 		s.run.Detail = fmt.Sprintf("waiting for ask %q", spec.ID)
-		s.run.UpdatedAt = s.runner.now()
-		if err := s.runner.workflows.UpsertRun(s.persistCtx, s.run); err != nil {
-			return true, 0, true, err
+		s.run.UpdatedAt = txNow
+		if err := ws.UpsertRun(s.persistCtx, s.run); err != nil {
+			return err
 		}
-		s.runner.emit(EventRunPaused, s.run, &existing, &ask)
+		settledAsk = ask
+		settledStep = existing
+		paused = true
+		return nil
+	}); err != nil {
+		return true, 0, true, err
+	}
+	if !foundAsk {
+		return false, idx + 1, false, nil
+	}
+	if timedOut {
+		s.runner.emit(EventAskCancelled, s.run, nil, &settledAsk)
+		s.runner.emit(EventStepFailed, s.run, &settledStep, nil)
+		s.runner.emit(EventRunPaused, s.run, &settledStep, nil)
+		return true, 0, true, fmt.Errorf("%w: step %q: %s", ErrStepFailed, settledStep.Name, detail)
+	}
+	if paused {
+		s.runner.emit(EventRunPaused, s.run, &settledStep, &settledAsk)
 		return true, 0, true, nil
+	}
+	return s.handleSettledAsk(spec, idx, settledStep, settledAsk)
+}
 
+func (s *runState) handleSettledAsk(spec StepSpec, idx int, existing domain.WorkflowStep, ask domain.WorkflowAsk) (bool, int, bool, error) {
+	switch ask.Status {
 	case domain.WorkflowAskCancelled:
 		if err := s.markRunCancelled(&existing, ask.Reason); err != nil {
 			return true, 0, true, err
@@ -191,23 +277,42 @@ func (s *runState) resumeWaitingAsk(spec StepSpec, idx int, existing domain.Work
 		return true, 0, true, ErrRunCancelled
 
 	case domain.WorkflowAskAnswered:
-		completeAskStep(&existing, ask.ID, ask.Choice, ask.Reason, s.runner.now())
-		if err := s.persistStep(spec.ID, existing); err != nil {
-			return true, 0, true, err
+		if existing.Status != domain.WorkflowStepCompleted {
+			completeAskStep(&existing, ask.ID, ask.Choice, ask.Reason, s.runner.now())
+			if err := s.persistStep(spec.ID, existing); err != nil {
+				return true, 0, true, err
+			}
+			s.runner.emit(EventStepCompleted, s.run, &existing, &ask)
+		} else {
+			s.stepsByName[spec.ID] = existing
+			s.tmplCtx.Steps[spec.ID] = stepToTemplateData(existing)
 		}
 		s.lastOutput = existing.Output
-		s.runner.emit(EventStepCompleted, s.run, &existing, &ask)
 		nextIdx, done, routeErr := s.applyAskRouting(spec, idx, ask.Choice)
 		return true, nextIdx, done, routeErr
+
+	case domain.WorkflowAskWithdrawn:
+		if existing.Status != domain.WorkflowStepCompleted {
+			completeAskStep(&existing, ask.ID, "", ask.Reason, s.runner.now())
+			if err := s.persistStep(spec.ID, existing); err != nil {
+				return true, 0, true, err
+			}
+			s.runner.emit(EventStepCompleted, s.run, &existing, &ask)
+		} else {
+			s.stepsByName[spec.ID] = existing
+			s.tmplCtx.Steps[spec.ID] = stepToTemplateData(existing)
+		}
+		s.lastOutput = existing.Output
+		return true, idx + 1, false, nil
 	}
 	return false, idx + 1, false, nil
 }
 
-func (s *runState) lookupStepAsk(stepID string, existing domain.WorkflowStep) (domain.WorkflowAsk, bool, error) {
+func lookupStepAskTx(ctx context.Context, ws *store.WorkflowStore, runID domain.WorkflowRunID, stepID string, existing domain.WorkflowStep) (domain.WorkflowAsk, bool, error) {
 	if askID := extractAskID(existing.Result); askID != "" {
-		return s.runner.workflows.GetAsk(s.persistCtx, askID)
+		return ws.GetAsk(ctx, askID)
 	}
-	pending, err := s.runner.workflows.ListPendingAsks(s.persistCtx, s.run.ID)
+	pending, err := ws.ListPendingAsks(ctx, runID)
 	if err != nil {
 		return domain.WorkflowAsk{}, false, err
 	}
@@ -397,6 +502,9 @@ func (s *runState) pauseForAsk(step domain.WorkflowStep, spec StepSpec, stepIdx 
 	step.Status = domain.WorkflowStepWaiting
 	step.Detail = cmp.Or(renderedTitle, renderedPrompt)
 	step.StartedAt = &now
+	step.EndedAt = nil
+	step.WaitOpenedAt = &now
+	step.WaitDeadline = stepWaitDeadline(spec, now)
 	step.UpdatedAt = now
 	step.Result = map[string]any{"askId": string(ask.ID), "title": renderedTitle, "prompt": renderedPrompt}
 
@@ -435,6 +543,9 @@ func (s *runState) pauseForWait(step domain.WorkflowStep, spec StepSpec, stepIdx
 	step.Status = domain.WorkflowStepWaiting
 	step.Detail = "waiting for a signal"
 	step.StartedAt = &now
+	step.EndedAt = nil
+	step.WaitOpenedAt = &now
+	step.WaitDeadline = stepWaitDeadline(spec, now)
 	step.UpdatedAt = now
 	step.Result = map[string]any{"channel": channel}
 
@@ -456,6 +567,18 @@ func (s *runState) pauseForWait(step domain.WorkflowStep, spec StepSpec, stepIdx
 
 	s.runner.emit(EventRunPaused, s.run, &step, nil)
 	return s.run, nil
+}
+
+func stepWaitDeadline(spec StepSpec, now time.Time) *time.Time {
+	if strings.TrimSpace(spec.Timeout) == "" {
+		return nil
+	}
+	dur, err := time.ParseDuration(strings.TrimSpace(spec.Timeout))
+	if err != nil || dur <= 0 {
+		return nil
+	}
+	deadline := now.Add(dur)
+	return &deadline
 }
 
 func (s *runState) pauseOnStepFailure(step domain.WorkflowStep, stepIdx int, stepErr error) (domain.WorkflowRun, error) {

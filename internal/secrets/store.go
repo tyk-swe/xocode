@@ -263,10 +263,27 @@ func (s *Store) SweepExpired(maxAge time.Duration) {
 	}
 }
 
+type MCPServerResolutionError struct {
+	Server    string
+	Variable  string
+	SecretRef domain.SecretRef
+	Err       error
+}
+
+func (e MCPServerResolutionError) Error() string {
+	if e.Variable != "" {
+		return fmt.Sprintf("MCP server %q variable %q: %v", e.Server, e.Variable, e.Err)
+	}
+	return fmt.Sprintf("MCP server %q: %v", e.Server, e.Err)
+}
+
+func (e MCPServerResolutionError) Unwrap() error { return e.Err }
+
 type ResolvedAgentTools struct {
 	Servers        []domain.ResolvedMCPServer
 	DisabledSkills []string
 	Fingerprint    string
+	Errors         []MCPServerResolutionError
 }
 
 func ResolveAgentTools(
@@ -309,16 +326,27 @@ func ResolveAgentTools(
 	slices.Sort(names)
 
 	resolved := make([]domain.ResolvedMCPServer, 0, len(names))
+	var resolutionErrors []MCPServerResolutionError
 	for _, name := range names {
 		srv := effectiveServers[name]
+		env, envErr := materializeVars(ctx, name, srv.Transport.Env, store)
+		if envErr != nil {
+			resolutionErrors = append(resolutionErrors, *envErr)
+			continue
+		}
+		headers, headerErr := materializeVars(ctx, name, srv.Transport.Headers, store)
+		if headerErr != nil {
+			resolutionErrors = append(resolutionErrors, *headerErr)
+			continue
+		}
 		resolved = append(resolved, domain.ResolvedMCPServer{
 			Name:    name,
 			Type:    srv.Transport.Type,
 			Command: srv.Transport.Command,
 			Args:    slices.Clone(srv.Transport.Args),
-			Env:     materializeVars(ctx, srv.Transport.Env, store),
+			Env:     env,
 			URL:     srv.Transport.URL,
-			Headers: materializeVars(ctx, srv.Transport.Headers, store),
+			Headers: headers,
 			OAuth:   srv.Transport.OAuth,
 		})
 	}
@@ -354,11 +382,16 @@ func ResolveAgentTools(
 	slices.Sort(disabledSkills)
 
 	fingerprint := ""
-	if len(resolved) > 0 || len(disabledSkills) > 0 {
+	if len(resolved) > 0 || len(disabledSkills) > 0 || len(resolutionErrors) > 0 {
+		errTexts := make([]string, len(resolutionErrors))
+		for i, resErr := range resolutionErrors {
+			errTexts[i] = resErr.Error()
+		}
 		raw, _ := json.Marshal(struct {
 			Servers        []domain.ResolvedMCPServer `json:"servers"`
 			DisabledSkills []string                   `json:"disabledSkills"`
-		}{Servers: resolved, DisabledSkills: disabledSkills})
+			Errors         []string                   `json:"errors,omitempty"`
+		}{Servers: resolved, DisabledSkills: disabledSkills, Errors: errTexts})
 		sum := sha256.Sum256(raw)
 		fingerprint = hex.EncodeToString(sum[:16])
 	}
@@ -367,20 +400,44 @@ func ResolveAgentTools(
 		Servers:        resolved,
 		DisabledSkills: disabledSkills,
 		Fingerprint:    fingerprint,
+		Errors:         resolutionErrors,
 	}
 }
 
-func materializeVars(ctx context.Context, vars []domain.MCPServerVariable, store *Store) map[string]string {
+func materializeVars(ctx context.Context, serverName string, vars []domain.MCPServerVariable, store *Store) (map[string]string, *MCPServerResolutionError) {
 	if len(vars) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]string, len(vars))
 	for _, v := range vars {
-		if v.SecretRef != "" && store != nil {
-			if val, ok, err := store.Get(ctx, v.SecretRef); err == nil && ok {
-				out[v.Name] = v.Prefix + val
-				continue
+		if v.SecretRef != "" {
+			if store == nil {
+				return nil, &MCPServerResolutionError{
+					Server:    serverName,
+					Variable:  v.Name,
+					SecretRef: v.SecretRef,
+					Err:       fmt.Errorf("secret store is unavailable for secret %q", v.SecretRef),
+				}
 			}
+			val, ok, err := store.Get(ctx, v.SecretRef)
+			if err != nil {
+				return nil, &MCPServerResolutionError{
+					Server:    serverName,
+					Variable:  v.Name,
+					SecretRef: v.SecretRef,
+					Err:       err,
+				}
+			}
+			if !ok {
+				return nil, &MCPServerResolutionError{
+					Server:    serverName,
+					Variable:  v.Name,
+					SecretRef: v.SecretRef,
+					Err:       fmt.Errorf("secret %q not found", v.SecretRef),
+				}
+			}
+			out[v.Name] = v.Prefix + val
+			continue
 		}
 		if v.ValueRedacted && v.Value == "" {
 			continue
@@ -397,5 +454,5 @@ func materializeVars(ctx context.Context, vars []domain.MCPServerVariable, store
 		})
 		out[v.Name] = expanded
 	}
-	return out
+	return out, nil
 }

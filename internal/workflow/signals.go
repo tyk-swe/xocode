@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -42,6 +44,10 @@ func (r *Runner) FindOpenWait(ctx context.Context, projectID domain.ProjectID, a
 	}
 }
 
+func waitStepExpired(st domain.WorkflowStep, now time.Time) bool {
+	return st.WaitDeadline != nil && !st.WaitDeadline.After(now)
+}
+
 func (r *Runner) findRunWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
 	run, ok, err := r.workflows.GetRun(ctx, addr.RunID)
 	if err != nil {
@@ -54,8 +60,9 @@ func (r *Runner) findRunWait(ctx context.Context, projectID domain.ProjectID, ad
 	if err != nil {
 		return OpenWait{}, err
 	}
+	now := r.now()
 	i := slices.IndexFunc(steps, func(st domain.WorkflowStep) bool {
-		return st.Name == addr.Wait && st.Status == domain.WorkflowStepWaiting
+		return st.Name == addr.Wait && st.Status == domain.WorkflowStepWaiting && !waitStepExpired(st, now)
 	})
 	if i < 0 {
 		return OpenWait{}, fmt.Errorf("%w on run %s wait %q", ErrNothingWaiting, run.ID, addr.Wait)
@@ -63,12 +70,24 @@ func (r *Runner) findRunWait(ctx context.Context, projectID domain.ProjectID, ad
 	return OpenWait{Run: run, Step: steps[i]}, nil
 }
 
+func waitStepOpenedAt(step domain.WorkflowStep) time.Time {
+	if step.WaitOpenedAt != nil {
+		return *step.WaitOpenedAt
+	}
+	if step.StartedAt != nil {
+		return *step.StartedAt
+	}
+	return step.UpdatedAt
+}
+
 func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
 	runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID, Status: domain.WorkflowRunWaiting})
 	if err != nil {
 		return OpenWait{}, err
 	}
-	for _, run := range slices.Backward(runs) {
+	now := r.now()
+	var candidates []OpenWait
+	for _, run := range runs {
 		if run.WorkflowName != addr.Workflow {
 			continue
 		}
@@ -76,14 +95,28 @@ func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID
 		if err != nil {
 			return OpenWait{}, err
 		}
-		i := slices.IndexFunc(steps, func(st domain.WorkflowStep) bool {
-			return st.Kind == domain.WorkflowStepWait && st.Status == domain.WorkflowStepWaiting && waitChannel(st) == addr.Channel
-		})
-		if i >= 0 {
-			return OpenWait{Run: run, Step: steps[i]}, nil
+		for _, st := range steps {
+			if st.Kind == domain.WorkflowStepWait && st.Status == domain.WorkflowStepWaiting && !waitStepExpired(st, now) && waitChannel(st) == addr.Channel {
+				candidates = append(candidates, OpenWait{Run: run, Step: st})
+			}
 		}
 	}
-	return OpenWait{}, fmt.Errorf("%w on workflow %s channel %q", ErrNothingWaiting, addr.Workflow, addr.Channel)
+	if len(candidates) == 0 {
+		return OpenWait{}, fmt.Errorf("%w on workflow %s channel %q", ErrNothingWaiting, addr.Workflow, addr.Channel)
+	}
+	slices.SortFunc(candidates, func(a, b OpenWait) int {
+		if c := waitStepOpenedAt(a.Step).Compare(waitStepOpenedAt(b.Step)); c != 0 {
+			return c
+		}
+		if c := a.Run.StartedAt.Compare(b.Run.StartedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Run.ID, b.Run.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Step.Ordinal, b.Step.Ordinal)
+	})
+	return candidates[0], nil
 }
 
 func (r *Runner) Signal(ctx context.Context, wait OpenWait, value any) (domain.WorkflowRun, error) {
@@ -141,12 +174,23 @@ func askAnswerFromSignal(value any) (AskAnswer, error) {
 	return answer, nil
 }
 
+func sameWaitAttempt(expected, current domain.WorkflowStep) bool {
+	if expected.Attempts != 0 && current.Attempts != expected.Attempts {
+		return false
+	}
+	if expected.WaitOpenedAt != nil {
+		if current.WaitOpenedAt == nil || !current.WaitOpenedAt.Equal(*expected.WaitOpenedAt) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Runner) completeWait(ctx context.Context, step domain.WorkflowStep, value any, signalID string) error {
 	output, err := signalOutput(value)
 	if err != nil {
 		return err
 	}
-	now := r.now()
 	return r.store.WithTx(ctx, func(tx *store.Tx) error {
 		ws := tx.Workflows()
 		run, ok, err := ws.GetRun(ctx, step.WorkflowRunID)
@@ -177,6 +221,13 @@ func (r *Runner) completeWait(ctx context.Context, step domain.WorkflowStep, val
 			return fmt.Errorf("%w on run %s wait %q", ErrNothingWaiting, step.WorkflowRunID, step.Name)
 		}
 		done := steps[i]
+		if !sameWaitAttempt(step, done) {
+			return fmt.Errorf("%w on run %s wait %q", ErrNothingWaiting, step.WorkflowRunID, step.Name)
+		}
+		now := r.now()
+		if waitStepExpired(done, now) {
+			return fmt.Errorf("%w: step %q timed out waiting for %s", ErrNothingWaiting, done.Name, done.Kind)
+		}
 		done.Output = output
 		done.SignalID = signalID
 		done.Result = map[string]any{"channel": waitChannel(step), "value": value}

@@ -242,6 +242,68 @@ func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 			t.Fatalf("RunNow during a dispatch of the same task: threads=%d err=%v", len(threads), runNowErr)
 		}
 	})
+
+	t.Run("unbound during dispatch", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+		boundThread := h.CreateThread("Bound thread").Thread
+		sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+		t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		sched.clock = func() time.Time { return t0 }
+		task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID:       h.Project.ID,
+			BoundThreadID:   &boundThread.ID,
+			Title:           "Unbind during dispatch",
+			Prompt:          "Check status",
+			Enabled:         true,
+			FreshSession:    true,
+			Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			ModelSelection:  boundThread.ModelSelection,
+			RuntimeMode:     boundThread.RuntimeMode,
+			InteractionMode: boundThread.InteractionMode,
+		})
+		if err != nil {
+			t.Fatalf("SaveTask: %v", err)
+		}
+		claimed, skipped, err := sched.claim(ctx, task.ID, isDue, true)
+		if err == nil {
+			t.Fatal("claim before due time should fail")
+		}
+		sched.clock = func() time.Time { return t0.Add(time.Minute) }
+		claimed, skipped, err = sched.claim(ctx, task.ID, isDue, true)
+		if err != nil || skipped {
+			t.Fatalf("claim due task: skipped=%v err=%v", skipped, err)
+		}
+		tid, rid, runErr := sched.dispatch(ctx, claimed)
+		if runErr != nil || tid == nil || *tid != boundThread.ID {
+			t.Fatalf("dispatch bound task: tid=%v rid=%v err=%v", tid, rid, runErr)
+		}
+		current, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.BoundThreadID = nil
+		current.ThreadID = nil
+		if _, err := sched.SaveTask(ctx, current); err != nil {
+			t.Fatalf("SaveTask unbind: %v", err)
+		}
+		settled, err := sched.settle(ctx, claimed, tid, rid, runErr)
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		if settled.ThreadID != nil {
+			t.Fatalf("settling a task unbound during dispatch must not restore ThreadID %s", *settled.ThreadID)
+		}
+		h.WaitFor(boundThread.ID, "bound run completed", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 1 && domain.IsRunTerminal(p.Runs[0].Status)
+		})
+		sched.clock = func() time.Time { return t0.Add(2 * time.Minute) }
+		sched.tick(ctx)
+		if threads := liveThreads(t, h); len(threads) != 2 {
+			t.Fatalf("unbound FreshSession task must create a new thread on next tick, got %d threads", len(threads))
+		}
+	})
 }
 
 func TestARunThatStartedIsSavedAfterTheCallerStopsWaiting(t *testing.T) {
@@ -683,5 +745,719 @@ func TestSaveTaskDoesNotResurrectDeletedTask(t *testing.T) {
 	}
 	if _, found, err := h.Store.ScheduledTasks().Get(ctx, saved.ID); err != nil || found {
 		t.Fatalf("deleted task must stay deleted, got found=%v err=%v", found, err)
+	}
+}
+
+func TestUsageLimitRecoveryResumesWhenFollowUpMessageIsHeld(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Held queue usage limit").Thread
+	resetAt := time.Now().UTC().Add(30 * time.Minute)
+	h.Mock.EnqueueScript(mock.TurnScript{
+		DelayPerStep: 80 * time.Millisecond,
+		FailWith: &domain.ProviderFailure{
+			Class:   domain.FailureClassUsageLimit,
+			Message: "usage limit reached",
+			ResetAt: &resetAt,
+		},
+	})
+	firstRunID := *h.Send(thread.ID, "Implement feature").RunID
+	h.Send(thread.ID, "Write tests next")
+	h.WaitFor(thread.ID, "first run failed and follow-up held", func(p domain.ThreadProjection) bool {
+		if len(p.Runs) < 2 {
+			return false
+		}
+		return p.Runs[0].ID == firstRunID && p.Runs[0].Status == domain.RunStatusFailed &&
+			p.Runs[1].Status == domain.RunStatusQueued && p.Runs[1].QueueHeld
+	})
+
+	h.Mock.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Prompt: "Continue after usage limit?"},
+		TextDeltas: []string{"finished feature"},
+	})
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"tests written"}})
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, WithUsageLimitRetry(true))
+	sched.clock = func() time.Time { return resetAt.Add(time.Minute) }
+	sched.tick(ctx)
+
+	asking := h.WaitFor(thread.ID, "continuation started ahead of held follow-up", func(p domain.ThreadProjection) bool {
+		return len(p.RuntimeRequests) == 1 && len(p.Runs) == 3
+	})
+	if asking.Runs[1].Status != domain.RunStatusQueued {
+		t.Fatalf("held follow-up must remain queued while continuation runs, got status=%s", asking.Runs[1].Status)
+	}
+	if calls := h.Mock.StartCalls(); len(calls) != 2 || calls[1].Message.Text != usageLimitContinuationPrompt {
+		t.Fatalf("expected continuation to start before held follow-up, got start calls=%+v", calls)
+	}
+
+	accept := domain.ApprovalAccept
+	if _, err := h.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: thread.ID, Type: domain.CmdRuntimeRequestRespond},
+		RequestID:   asking.RuntimeRequests[0].ID,
+		Decision:    &accept,
+	}); err != nil {
+		t.Fatalf("RespondRuntimeRequest: %v", err)
+	}
+
+	proj := h.WaitFor(thread.ID, "continuation and follow-up completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 3 && p.Runs[1].Status == domain.RunStatusCompleted && p.Runs[2].Status == domain.RunStatusCompleted
+	})
+	calls := h.Mock.StartCalls()
+	if len(calls) != 3 ||
+		calls[0].Message.Text != "Implement feature" ||
+		calls[1].Message.Text != usageLimitContinuationPrompt ||
+		calls[2].Message.Text != "Write tests next" {
+		t.Fatalf("unexpected execution order: starts=%+v runs=%+v", calls, proj.Runs)
+	}
+}
+
+func TestSnoozedThreadExcludedFromIdleCompactionAndUsageLimitRetry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	snoozedUntil := now.Add(time.Hour)
+	resetAt := now.Add(-time.Minute)
+	completedAt := now.Add(-10 * time.Minute)
+	expiresAt := now.Add(time.Minute)
+	ptID := domain.NewProviderThreadID()
+	runID := domain.RunID("run_snooze")
+
+	usageProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:           domain.NewThreadID(),
+			SnoozedUntil: &snoozedUntil,
+		},
+		Runs: []domain.Run{{
+			ID:          runID,
+			Ordinal:     1,
+			Status:      domain.RunStatusFailed,
+			StartedAt:   &completedAt,
+			CompletedAt: &completedAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:      domain.NewTurnItemID(),
+			Type:    domain.TurnItemError,
+			RunID:   &runID,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	}
+	if _, ok := usageLimitRetryDue(usageProj, now); ok {
+		t.Fatal("snoozed thread must not trigger usage-limit continuation")
+	}
+	usageProj.Thread.SnoozedUntil = nil
+	if _, ok := usageLimitRetryDue(usageProj, now); !ok {
+		t.Fatal("unsnoozed thread should trigger usage-limit continuation")
+	}
+
+	compactProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                     domain.NewThreadID(),
+			ProviderInstanceID:     "mock",
+			ActiveProviderThreadID: &ptID,
+			SnoozedUntil:           &snoozedUntil,
+		},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptID,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           idleCompactionMinTokens,
+				PromptCacheExpiresAt: &expiresAt,
+			},
+		}},
+		Runs: []domain.Run{{
+			ID:                 runID,
+			Ordinal:            1,
+			Status:             domain.RunStatusCompleted,
+			ProviderInstanceID: "mock",
+			ProviderThreadID:   &ptID,
+			StartedAt:          &completedAt,
+			CompletedAt:        &completedAt,
+		}},
+	}
+	if _, ok := idleCompactionDue(compactProj, now); ok {
+		t.Fatal("snoozed thread must not trigger idle compaction")
+	}
+	compactProj.Thread.SnoozedUntil = nil
+	if _, ok := idleCompactionDue(compactProj, now); !ok {
+		t.Fatal("unsnoozed thread should trigger idle compaction")
+	}
+}
+
+func TestRecurringScheduleDoesNotDuplicateQueuedPromptOnBusyThread(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Busy thread").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(thread.ID, "long active turn")
+	h.WaitFor(thread.ID, "active turn running", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && domain.IsRunActive(p.Runs[0].Status)
+	})
+
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return t0 }
+	task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		BoundThreadID:   &thread.ID,
+		Prompt:          "Check status",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  thread.ModelSelection,
+		RuntimeMode:     thread.RuntimeMode,
+		InteractionMode: thread.InteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	sched.clock = func() time.Time { return t0.Add(time.Minute) }
+	sched.tick(ctx)
+	sched.clock = func() time.Time { return t0.Add(2 * time.Minute) }
+	sched.tick(ctx)
+	sched.clock = func() time.Time { return t0.Add(3 * time.Minute) }
+	sched.tick(ctx)
+
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj.Runs) != 2 {
+		t.Fatalf("expected 1 active run + 1 queued scheduled run (no duplicates), got %d runs", len(proj.Runs))
+	}
+	stored, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.RunCount != 1 {
+		t.Fatalf("skipped overlapping ticks must not increment RunCount, got %d", stored.RunCount)
+	}
+
+	failSettleThread := h.CreateThread("Busy thread settle failure").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(failSettleThread.ID, "long active turn 2")
+	h.WaitFor(failSettleThread.ID, "second active turn running", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && domain.IsRunActive(p.Runs[0].Status)
+	})
+	sched.clock = func() time.Time { return t0 }
+	failSettleTask, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		BoundThreadID:   &failSettleThread.ID,
+		Prompt:          "Check status after settle failure",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  failSettleThread.ModelSelection,
+		RuntimeMode:     failSettleThread.RuntimeMode,
+		InteractionMode: failSettleThread.InteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask failSettleTask: %v", err)
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, `CREATE TRIGGER reject_recurring_settle BEFORE UPDATE ON scheduled_tasks
+		WHEN NEW.task_id = '`+string(failSettleTask.ID)+`' AND json_extract(NEW.payload_json, '$.lastRunStatus') <> 'running'
+		BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	sched.clock = func() time.Time { return t0.Add(time.Minute) }
+	sched.tick(ctx)
+	if _, err := h.Store.DB().ExecContext(ctx, `DROP TRIGGER reject_recurring_settle`); err != nil {
+		t.Fatal(err)
+	}
+	sched.clock = func() time.Time { return t0.Add(2 * time.Minute) }
+	sched.tick(ctx)
+	proj2, _, err := h.Engine.Threads.GetThreadProjection(ctx, failSettleThread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj2.Runs) != 2 {
+		t.Fatalf("recurring task after failed settlement must not duplicate queued run on next tick, got %d runs", len(proj2.Runs))
+	}
+}
+
+func TestSettleInterruptedRunsRestoresOneTimeTaskWhenDispatchNeverAccepted(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	dueAt := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	now := dueAt.Add(time.Minute)
+
+	unaccepted := domain.ScheduledTask{
+		ID:               domain.NewScheduledTaskID(),
+		ProjectID:        h.Project.ID,
+		Title:            "One-shot unaccepted",
+		Prompt:           "Send digest",
+		Enabled:          false,
+		Schedule:         domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		LastRunStatus:    domain.ScheduledTaskStatusRunning,
+		PendingCommandID: domain.NewCommandID(),
+		PriorNextRunAt:   &dueAt,
+		PriorEnabled:     true,
+		RunCount:         1,
+		CreatedAt:        dueAt,
+		UpdatedAt:        dueAt,
+	}
+	if err := h.Store.ScheduledTasks().Upsert(ctx, unaccepted); err != nil {
+		t.Fatal(err)
+	}
+
+	acceptedCmd := domain.NewCommandID()
+	acceptedThread := h.CreateThread("Accepted one-shot").Thread.ID
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.Receipts().InsertIfAbsent(ctx, domain.CommandReceipt{
+			CommandID:     acceptedCmd,
+			AggregateKind: domain.AggregateThread,
+			AggregateID:   string(acceptedThread),
+			CommandType:   domain.CmdMessageDispatch,
+			AcceptedAt:    dueAt,
+			Status:        domain.ReceiptAccepted,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	accepted := unaccepted
+	accepted.ID = domain.NewScheduledTaskID()
+	accepted.Title = "One-shot accepted"
+	accepted.PendingCommandID = acceptedCmd
+	if err := h.Store.ScheduledTasks().Upsert(ctx, accepted); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledManual := unaccepted
+	disabledManual.ID = domain.NewScheduledTaskID()
+	disabledManual.Title = "Disabled one-shot RunNow"
+	disabledManual.PendingCommandID = domain.NewCommandID()
+	disabledManual.PriorEnabled = false
+	disabledManual.PriorNextRunAt = nil
+	if err := h.Store.ScheduledTasks().Upsert(ctx, disabledManual); err != nil {
+		t.Fatal(err)
+	}
+
+	busyThread := h.CreateThread("Recurring busy").Thread
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	h.Send(busyThread.ID, "keep busy")
+	h.WaitFor(busyThread.ID, "active turn", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && domain.IsRunActive(p.Runs[0].Status)
+	})
+	recurringCmd := domain.NewCommandID()
+	recurringMsg := domain.NewMessageID()
+	sentRecurring, err := h.Engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand:  domain.BaseCommand{CommandID: recurringCmd, ThreadID: busyThread.ID, Type: domain.CmdMessageDispatch},
+		MessageID:    recurringMsg,
+		Text:         "recurring check",
+		DispatchMode: domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+	})
+	if err != nil || sentRecurring.RunID == nil {
+		t.Fatalf("seed recurring queued run: res=%+v err=%v", sentRecurring, err)
+	}
+	recurringInterrupted := domain.ScheduledTask{
+		ID:               domain.NewScheduledTaskID(),
+		ProjectID:        h.Project.ID,
+		BoundThreadID:    &busyThread.ID,
+		Title:            "Recurring accepted before crash",
+		Prompt:           "recurring check",
+		Enabled:          true,
+		Schedule:         domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:   busyThread.ModelSelection,
+		RuntimeMode:      busyThread.RuntimeMode,
+		InteractionMode:  busyThread.InteractionMode,
+		LastRunStatus:    domain.ScheduledTaskStatusRunning,
+		PendingCommandID: recurringCmd,
+		PendingMessageID: recurringMsg,
+		NextRunAt:        &dueAt,
+		RunCount:         1,
+		CreatedAt:        dueAt,
+		UpdatedAt:        dueAt,
+	}
+	if err := h.Store.ScheduledTasks().Upsert(ctx, recurringInterrupted); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		return SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), now)
+	}); err != nil {
+		t.Fatalf("SettleInterruptedRuns: %v", err)
+	}
+
+	gotUnaccepted, _, err := h.Store.ScheduledTasks().Get(ctx, unaccepted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotUnaccepted.Enabled || gotUnaccepted.NextRunAt == nil || !gotUnaccepted.NextRunAt.Equal(dueAt) ||
+		gotUnaccepted.LastRunStatus != domain.ScheduledTaskStatusIdle || gotUnaccepted.RunCount != 0 {
+		t.Fatalf("unaccepted one-time task should be restored, got %+v", gotUnaccepted)
+	}
+
+	gotDisabled, _, err := h.Store.ScheduledTasks().Get(ctx, disabledManual.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDisabled.Enabled || gotDisabled.NextRunAt != nil || gotDisabled.LastRunStatus != domain.ScheduledTaskStatusIdle {
+		t.Fatalf("disabled one-time task RunNow must stay disabled with nil NextRunAt, got %+v", gotDisabled)
+	}
+
+	gotAccepted, _, err := h.Store.ScheduledTasks().Get(ctx, accepted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAccepted.Enabled || gotAccepted.LastRunStatus != domain.ScheduledTaskStatusSucceeded ||
+		gotAccepted.ThreadID == nil || *gotAccepted.ThreadID != acceptedThread {
+		t.Fatalf("accepted one-time task should settle succeeded on %s, got %+v", acceptedThread, gotAccepted)
+	}
+
+	gotRecurring, _, err := h.Store.ScheduledTasks().Get(ctx, recurringInterrupted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRecurring.ActiveThreadID == nil || *gotRecurring.ActiveThreadID != busyThread.ID ||
+		gotRecurring.ActiveRunID == nil || *gotRecurring.ActiveRunID != *sentRecurring.RunID {
+		t.Fatalf("accepted recurring task must recover ActiveThreadID and ActiveRunID, got %+v", gotRecurring)
+	}
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	sched.clock = func() time.Time { return now }
+	sched.tick(ctx)
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, busyThread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj.Runs) != 2 {
+		t.Fatalf("recovered recurring task must not duplicate queued run on next tick, got %d runs", len(proj.Runs))
+	}
+
+	corruptThread := h.CreateThread("Corrupt projection").Thread.ID
+	corruptCmd := domain.NewCommandID()
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.Receipts().InsertIfAbsent(ctx, domain.CommandReceipt{
+			CommandID:     corruptCmd,
+			AggregateKind: domain.AggregateThread,
+			AggregateID:   string(corruptThread),
+			CommandType:   domain.CmdMessageDispatch,
+			AcceptedAt:    dueAt,
+			Status:        domain.ReceiptAccepted,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, "UPDATE thread_projections SET projection_json = ? WHERE thread_id = ?", "{broken", string(corruptThread)); err != nil {
+		t.Fatal(err)
+	}
+	corruptTask := recurringInterrupted
+	corruptTask.ID = domain.NewScheduledTaskID()
+	corruptTask.PendingCommandID = corruptCmd
+	corruptTask.PendingMessageID = domain.NewMessageID()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, corruptTask); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		return SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), now)
+	}); err == nil {
+		t.Fatal("SettleInterruptedRuns must return an error when projection lookup fails")
+	}
+	gotCorrupt, _, err := h.Store.ScheduledTasks().Get(ctx, corruptTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCorrupt.PendingCommandID != corruptCmd || gotCorrupt.PendingMessageID != corruptTask.PendingMessageID {
+		t.Fatalf("failed recovery must retain pending identifiers, got %+v", gotCorrupt)
+	}
+
+	rescheduledPending := unaccepted
+	rescheduledPending.ID = domain.NewScheduledTaskID()
+	rescheduledPending.Title = "Rescheduled while pending"
+	rescheduledPending.PendingCommandID = domain.NewCommandID()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, rescheduledPending); err != nil {
+		t.Fatal(err)
+	}
+	futureAt := now.Add(2 * time.Hour)
+	reschedSched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	reschedSched.clock = func() time.Time { return now }
+	rescheduledPending.Schedule = domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &futureAt}
+	rescheduledPending.Enabled = true
+	if _, err := reschedSched.SaveTask(ctx, rescheduledPending); err != nil {
+		t.Fatalf("SaveTask rescheduledPending: %v", err)
+	}
+	if _, err := h.Store.ScheduledTasks().Delete(ctx, corruptTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		return SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), now)
+	}); err != nil {
+		t.Fatalf("SettleInterruptedRuns rescheduled: %v", err)
+	}
+	gotRescheduled, _, err := h.Store.ScheduledTasks().Get(ctx, rescheduledPending.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotRescheduled.Enabled || gotRescheduled.NextRunAt == nil || !gotRescheduled.NextRunAt.Equal(futureAt) {
+		t.Fatalf("recovery must keep rescheduled future RunAt %v, got %+v", futureAt, gotRescheduled)
+	}
+
+	titleEditedPending := unaccepted
+	titleEditedPending.ID = domain.NewScheduledTaskID()
+	titleEditedPending.Title = "Original title"
+	titleEditedPending.PendingCommandID = domain.NewCommandID()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, titleEditedPending); err != nil {
+		t.Fatal(err)
+	}
+	titleEditedPending.Title = "Renamed during dispatch"
+	if _, err := reschedSched.SaveTask(ctx, titleEditedPending); err != nil {
+		t.Fatalf("SaveTask titleEditedPending: %v", err)
+	}
+
+	twoStepPending := unaccepted
+	twoStepPending.ID = domain.NewScheduledTaskID()
+	twoStepPending.Title = "Two-step rescheduled during dispatch"
+	twoStepPending.PendingCommandID = domain.NewCommandID()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, twoStepPending); err != nil {
+		t.Fatal(err)
+	}
+	futureAt2 := now.Add(3 * time.Hour)
+	twoStepPending.Schedule = domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &futureAt2}
+	twoStepPending.Enabled = false
+	twoStepDisabled, err := reschedSched.SaveTask(ctx, twoStepPending)
+	if err != nil {
+		t.Fatalf("SaveTask twoStep step1: %v", err)
+	}
+	twoStepDisabled.Enabled = true
+	if _, err := reschedSched.SaveTask(ctx, twoStepDisabled); err != nil {
+		t.Fatalf("SaveTask twoStep step2: %v", err)
+	}
+
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		return SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), now)
+	}); err != nil {
+		t.Fatalf("SettleInterruptedRuns metadata and two-step: %v", err)
+	}
+	gotTitleEdited, _, err := h.Store.ScheduledTasks().Get(ctx, titleEditedPending.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTitleEdited.Title != "Renamed during dispatch" || !gotTitleEdited.Enabled || gotTitleEdited.NextRunAt == nil || !gotTitleEdited.NextRunAt.Equal(dueAt) {
+		t.Fatalf("metadata-only edit during pending dispatch must preserve recovery state, got %+v", gotTitleEdited)
+	}
+	gotTwoStep, _, err := h.Store.ScheduledTasks().Get(ctx, twoStepPending.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotTwoStep.Enabled || gotTwoStep.NextRunAt == nil || !gotTwoStep.NextRunAt.Equal(futureAt2) {
+		t.Fatalf("two-step reschedule+enable during pending dispatch must recover enabled at %v, got %+v", futureAt2, gotTwoStep)
+	}
+
+	unboundAcceptedCmd := domain.NewCommandID()
+	unboundOldThread := h.CreateThread("Old bound thread").Thread.ID
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.Receipts().InsertIfAbsent(ctx, domain.CommandReceipt{
+			CommandID:     unboundAcceptedCmd,
+			AggregateKind: domain.AggregateThread,
+			AggregateID:   string(unboundOldThread),
+			CommandType:   domain.CmdMessageDispatch,
+			AcceptedAt:    dueAt,
+			Status:        domain.ReceiptAccepted,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unboundPending := domain.ScheduledTask{
+		ID:               domain.NewScheduledTaskID(),
+		ProjectID:        h.Project.ID,
+		BoundThreadID:    &unboundOldThread,
+		ThreadID:         &unboundOldThread,
+		Title:            "Unbound during accepted dispatch",
+		Prompt:           "Run unbound",
+		Enabled:          true,
+		FreshSession:     true,
+		Schedule:         domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		LastRunStatus:    domain.ScheduledTaskStatusRunning,
+		PendingCommandID: unboundAcceptedCmd,
+		NextRunAt:        &futureAt,
+		RunCount:         1,
+		CreatedAt:        dueAt,
+		UpdatedAt:        dueAt,
+	}
+	if err := h.Store.ScheduledTasks().Upsert(ctx, unboundPending); err != nil {
+		t.Fatal(err)
+	}
+	unboundPending.BoundThreadID = nil
+	unboundPending.ThreadID = nil
+	if _, err := reschedSched.SaveTask(ctx, unboundPending); err != nil {
+		t.Fatalf("SaveTask unbind during accepted dispatch: %v", err)
+	}
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		return SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), now)
+	}); err != nil {
+		t.Fatalf("SettleInterruptedRuns unbound accepted: %v", err)
+	}
+	gotUnboundAccepted, _, err := h.Store.ScheduledTasks().Get(ctx, unboundPending.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotUnboundAccepted.ThreadID != nil {
+		t.Fatalf("accepted-receipt recovery must not restore unbound ThreadID, got %v", *gotUnboundAccepted.ThreadID)
+	}
+}
+
+func TestFixedTimeScheduleGraceWindowMissesStaleOccurrence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	t0 := time.Date(2026, 5, 1, 8, 0, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return t0 }
+
+	task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		Title:           "Morning standup",
+		Prompt:          "Post standup",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeFixedTime, TimeOfDay: "09:00", TimeZone: "UTC"},
+		ModelSelection:  domain.ModelSelection{InstanceID: h.Mock.InstanceID()},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	sched.clock = func() time.Time { return time.Date(2026, 5, 1, 16, 0, 0, 0, time.UTC) }
+	sched.tick(ctx)
+
+	stored, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNext := time.Date(2026, 5, 2, 9, 0, 0, 0, time.UTC)
+	if stored.LastRunStatus != domain.ScheduledTaskStatusMissed || stored.RunCount != 0 || stored.NextRunAt == nil || !stored.NextRunAt.Equal(wantNext) {
+		t.Fatalf("stale fixed-time occurrence must be marked missed without running, got %+v", stored)
+	}
+	if threads := liveThreads(t, h); len(threads) != 0 {
+		t.Fatalf("missed fixed-time task must not create threads, got %d", len(threads))
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"standup posted"}})
+	sched.clock = func() time.Time { return time.Date(2026, 5, 2, 9, 5, 0, 0, time.UTC) }
+	sched.tick(ctx)
+	stored2, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored2.LastRunStatus != domain.ScheduledTaskStatusSucceeded || stored2.RunCount != 1 {
+		t.Fatalf("within-grace fixed-time occurrence should run normally, got %+v", stored2)
+	}
+}
+
+func TestIntervalScheduleAnchorsToPreviousSlotAndMetadataEditPreservesCadence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	t0 := time.Date(2026, 5, 1, 9, 50, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return t0 }
+
+	task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		Title:           "Periodic check",
+		Prompt:          "Check metrics",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: int64(10 * time.Minute / time.Millisecond)},
+		ModelSelection:  domain.ModelSelection{InstanceID: h.Mock.InstanceID()},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	wantFirstDue := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	if task.NextRunAt == nil || !task.NextRunAt.Equal(wantFirstDue) {
+		t.Fatalf("initial NextRunAt = %v, want %v", task.NextRunAt, wantFirstDue)
+	}
+
+	sched.clock = func() time.Time { return time.Date(2026, 5, 1, 9, 57, 0, 0, time.UTC) }
+	task.Title = "Renamed periodic check"
+	edited, err := sched.SaveTask(ctx, task)
+	if err != nil {
+		t.Fatalf("metadata edit SaveTask: %v", err)
+	}
+	if edited.NextRunAt == nil || !edited.NextRunAt.Equal(wantFirstDue) {
+		t.Fatalf("metadata-only edit reset NextRunAt to %v, want preserved %v", edited.NextRunAt, wantFirstDue)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"metrics ok"}})
+	sched.clock = func() time.Time { return time.Date(2026, 5, 1, 10, 3, 0, 0, time.UTC) }
+	sched.tick(ctx)
+	afterTick, _, err := h.Store.ScheduledTasks().Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAnchored := time.Date(2026, 5, 1, 10, 10, 0, 0, time.UTC)
+	if afterTick.NextRunAt == nil || !afterTick.NextRunAt.Equal(wantAnchored) {
+		t.Fatalf("interval drifted to %v, want anchored slot %v", afterTick.NextRunAt, wantAnchored)
+	}
+
+	staleSnapshot := edited
+	staleSnapshot.Title = "Edited from stale snapshot"
+	savedAfterRun, err := sched.SaveTask(ctx, staleSnapshot)
+	if err != nil {
+		t.Fatalf("SaveTask with stale snapshot: %v", err)
+	}
+	if savedAfterRun.RunCount != afterTick.RunCount ||
+		savedAfterRun.LastRunStatus != afterTick.LastRunStatus ||
+		savedAfterRun.ActiveThreadID == nil || afterTick.ActiveThreadID == nil || *savedAfterRun.ActiveThreadID != *afterTick.ActiveThreadID ||
+		savedAfterRun.ActiveRunID == nil || afterTick.ActiveRunID == nil || *savedAfterRun.ActiveRunID != *afterTick.ActiveRunID {
+		t.Fatalf("stale metadata edit clobbered runtime fields: got %+v, want runtime fields from %+v", savedAfterRun, afterTick)
+	}
+
+	runAt := time.Date(2026, 5, 1, 10, 20, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return time.Date(2026, 5, 1, 10, 15, 0, 0, time.UTC) }
+	oneShot, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		Title:           "One-time release",
+		Prompt:          "Publish once",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+		ModelSelection:  domain.ModelSelection{InstanceID: h.Mock.InstanceID()},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask oneShot: %v", err)
+	}
+	staleOneShot := oneShot
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"published"}})
+	sched.clock = func() time.Time { return runAt.Add(time.Second) }
+	sched.tick(ctx)
+
+	staleOneShot.Title = "One-time release (renamed)"
+	editedOneShot, err := sched.SaveTask(ctx, staleOneShot)
+	if err != nil {
+		t.Fatalf("SaveTask stale oneShot: %v", err)
+	}
+	if editedOneShot.Enabled || editedOneShot.NextRunAt != nil || editedOneShot.RunCount != 1 {
+		t.Fatalf("stale metadata edit re-enabled completed one-time task: %+v", editedOneShot)
+	}
+	threadsBefore := len(liveThreads(t, h))
+	sched.tick(ctx)
+	if threadsAfter := len(liveThreads(t, h)); threadsAfter != threadsBefore {
+		t.Fatalf("re-enabled completed one-time task dispatched again: threads %d -> %d", threadsBefore, threadsAfter)
+	}
+
+	futureRunAt := runAt.Add(2 * time.Hour)
+	rescheduledDisabled := editedOneShot
+	rescheduledDisabled.Schedule = domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &futureRunAt}
+	rescheduledDisabled.Enabled = false
+	step1, err := sched.SaveTask(ctx, rescheduledDisabled)
+	if err != nil {
+		t.Fatalf("SaveTask step1 reschedule disabled: %v", err)
+	}
+	if step1.Enabled || step1.NextRunAt != nil {
+		t.Fatalf("step1 disabled reschedule should remain disabled, got %+v", step1)
+	}
+	step1.Enabled = true
+	step2, err := sched.SaveTask(ctx, step1)
+	if err != nil {
+		t.Fatalf("SaveTask step2 explicit enable: %v", err)
+	}
+	if !step2.Enabled || step2.NextRunAt == nil || !step2.NextRunAt.Equal(futureRunAt) {
+		t.Fatalf("explicitly enabling a rescheduled one-time task must succeed with NextRunAt=%v, got %+v", futureRunAt, step2)
 	}
 }

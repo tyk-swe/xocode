@@ -105,6 +105,14 @@ func WithRetryDelay(d time.Duration) RunnerOption {
 	}
 }
 
+func WithClock(clock func() time.Time) RunnerOption {
+	return func(r *Runner) {
+		if clock != nil {
+			r.now = clock
+		}
+	}
+}
+
 type activeRun struct {
 	workflowName string
 	cancel       context.CancelFunc
@@ -150,9 +158,11 @@ type Runner struct {
 
 	startMu sync.Mutex
 
-	mu     sync.Mutex
-	closed bool
-	active map[domain.WorkflowRunID]*activeRun
+	mu        sync.Mutex
+	closed    bool
+	active    map[domain.WorkflowRunID]*activeRun
+	sweepStop chan struct{}
+	sweepDone chan struct{}
 
 	subMu  sync.Mutex
 	nextID int
@@ -526,7 +536,6 @@ func (r *Runner) settleAsk(
 	status domain.WorkflowAskStatus,
 	answer AskAnswer,
 ) (domain.WorkflowAsk, error) {
-	now := r.now().UTC()
 	var updatedRun domain.WorkflowRun
 	var updatedAsk domain.WorkflowAsk
 	var updatedStep *domain.WorkflowStep
@@ -565,6 +574,22 @@ func (r *Runner) settleAsk(
 			}
 		}
 
+		steps, err := ws.ListSteps(ctx, ask.WorkflowRunID)
+		if err != nil {
+			return err
+		}
+		stepIdx := -1
+		for i := range steps {
+			if steps[i].ID == ask.StepID || steps[i].Name == ask.StepName {
+				stepIdx = i
+				break
+			}
+		}
+		now := r.now().UTC()
+		if stepIdx >= 0 && waitStepExpired(steps[stepIdx], now) {
+			return fmt.Errorf("%w: ask %q timed out", ErrAskNotPending, ask.ID)
+		}
+
 		answeredAt := now
 		ask.Status = status
 		ask.Choice = answer.Choice
@@ -575,21 +600,14 @@ func (r *Runner) settleAsk(
 		}
 		updatedAsk = ask
 
-		steps, err := ws.ListSteps(ctx, ask.WorkflowRunID)
-		if err != nil {
-			return err
-		}
-		for _, st := range steps {
-			if st.ID != ask.StepID && st.Name != ask.StepName {
-				continue
-			}
+		if stepIdx >= 0 {
+			st := steps[stepIdx]
 			completeAskStep(&st, ask.ID, answer.Choice, answer.Reason, now)
 			if err := ws.UpsertStep(ctx, st); err != nil {
 				return err
 			}
 			cp := st
 			updatedStep = &cp
-			break
 		}
 
 		_, run.Detail = settledAskOutcome(ask)
@@ -823,15 +841,177 @@ func findByDedupeKeyTx(
 	return domain.WorkflowRun{}, false, nil
 }
 
+func (r *Runner) StartTimeoutSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	r.mu.Lock()
+	if r.closed || r.sweepStop != nil {
+		r.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	r.sweepStop = stopCh
+	r.sweepDone = doneCh
+	r.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				_ = r.SweepTimeouts(ctx)
+			}
+		}
+	}()
+}
+
+func (r *Runner) SweepTimeouts(ctx context.Context) error {
+	now := r.now()
+	for _, status := range []domain.WorkflowRunStatus{domain.WorkflowRunWaiting, domain.WorkflowRunPaused} {
+		runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{Status: status})
+		if err != nil {
+			return fmt.Errorf("workflow: list %s runs for timeout sweep: %w", status, err)
+		}
+		for _, run := range runs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := r.expireRunWaitingSteps(ctx, run.ID, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Runner) expireRunWaitingSteps(ctx context.Context, runID domain.WorkflowRunID, now time.Time) error {
+	steps, err := r.workflows.ListSteps(ctx, runID)
+	if err != nil {
+		return err
+	}
+	hasExpired := slices.ContainsFunc(steps, func(st domain.WorkflowStep) bool {
+		return st.Status == domain.WorkflowStepWaiting && st.WaitDeadline != nil && !st.WaitDeadline.After(now)
+	})
+	if !hasExpired {
+		return nil
+	}
+
+	r.startMu.Lock()
+	r.mu.Lock()
+	_, isActive := r.active[runID]
+	r.mu.Unlock()
+	if isActive {
+		r.startMu.Unlock()
+		return nil
+	}
+
+	var updatedRun domain.WorkflowRun
+	var expiredSteps []domain.WorkflowStep
+	var cancelledAsks []domain.WorkflowAsk
+	err = r.store.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		run, ok, err := ws.GetRun(ctx, runID)
+		if err != nil || !ok || domain.IsWorkflowRunTerminal(run.Status) || run.Status == domain.WorkflowRunRunning {
+			return err
+		}
+		curSteps, err := ws.ListSteps(ctx, runID)
+		if err != nil {
+			return err
+		}
+		for _, st := range curSteps {
+			if st.Status != domain.WorkflowStepWaiting || st.WaitDeadline == nil || st.WaitDeadline.After(now) {
+				continue
+			}
+			detail := fmt.Sprintf("step %q timed out waiting for %s", st.Name, st.Kind)
+			if st.Kind == domain.WorkflowStepAsk {
+				ask, found, err := lookupStepAskTx(ctx, ws, runID, st.Name, st)
+				if err != nil {
+					return err
+				}
+				if found && ask.Status != domain.WorkflowAskPending {
+					continue
+				}
+				asks, err := ws.ListPendingAsks(ctx, runID)
+				if err != nil {
+					return err
+				}
+				for _, ask := range asks {
+					if ask.StepID != st.ID {
+						continue
+					}
+					ask.Status = domain.WorkflowAskCancelled
+					ask.Reason = detail
+					ask.AnsweredAt = &now
+					if err := ws.UpsertAsk(ctx, ask); err != nil {
+						return err
+					}
+					cancelledAsks = append(cancelledAsks, ask)
+				}
+			}
+			finishStep(&st, domain.WorkflowStepFailed, detail, now)
+			if err := ws.UpsertStep(ctx, st); err != nil {
+				return err
+			}
+			expiredSteps = append(expiredSteps, st)
+		}
+		if len(expiredSteps) == 0 {
+			return nil
+		}
+		last := expiredSteps[len(expiredSteps)-1]
+		run.Status = domain.WorkflowRunPaused
+		run.Detail = fmt.Sprintf("step %q failed: %s", last.Name, last.Detail)
+		run.UpdatedAt = now
+		if err := ws.UpsertRun(ctx, run); err != nil {
+			return err
+		}
+		updatedRun = run
+		return nil
+	})
+	r.startMu.Unlock()
+	if err != nil || len(expiredSteps) == 0 {
+		return err
+	}
+	for i := range cancelledAsks {
+		r.emit(EventAskCancelled, updatedRun, nil, &cancelledAsks[i])
+	}
+	for i := range expiredSteps {
+		r.emit(EventStepFailed, updatedRun, &expiredSteps[i], nil)
+	}
+	r.emit(EventRunPaused, updatedRun, &expiredSteps[len(expiredSteps)-1], nil)
+	return nil
+}
+
 func (r *Runner) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
+	sweepStop := r.sweepStop
+	sweepDone := r.sweepDone
+	r.sweepStop = nil
+	r.sweepDone = nil
 	pending := make([]<-chan struct{}, 0, len(r.active))
 	for _, act := range r.active {
 		act.cancel()
 		pending = append(pending, act.done)
 	}
 	r.mu.Unlock()
+	if sweepStop != nil {
+		close(sweepStop)
+	}
+	if sweepDone != nil {
+		select {
+		case <-sweepDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	for _, done := range pending {
 		select {
 		case <-done:

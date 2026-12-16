@@ -108,6 +108,8 @@ type WorkflowStep struct {
 	Result        any                `json:"result,omitempty"`
 	ExitCode      *int               `json:"exitCode,omitempty"`
 	StartedAt     *time.Time         `json:"startedAt,omitempty"`
+	WaitOpenedAt  *time.Time         `json:"waitOpenedAt,omitempty"`
+	WaitDeadline  *time.Time         `json:"waitDeadline,omitempty"`
 	EndedAt       *time.Time         `json:"endedAt,omitempty"`
 	UpdatedAt     time.Time          `json:"updatedAt"`
 }

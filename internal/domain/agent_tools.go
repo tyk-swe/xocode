@@ -170,31 +170,40 @@ const (
 	ScheduledTaskStatusRunning   ScheduledTaskRunStatus = "running"
 	ScheduledTaskStatusSucceeded ScheduledTaskRunStatus = "succeeded"
 	ScheduledTaskStatusFailed    ScheduledTaskRunStatus = "failed"
+	ScheduledTaskStatusMissed    ScheduledTaskRunStatus = "missed"
 )
 
 type ScheduledTask struct {
-	ID              ScheduledTaskID        `json:"scheduledTaskId"`
-	ProjectID       ProjectID              `json:"projectId"`
-	BoundThreadID   *ThreadID              `json:"boundThreadId,omitempty"`
-	ThreadID        *ThreadID              `json:"threadId,omitempty"`
-	Title           string                 `json:"title"`
-	Prompt          string                 `json:"prompt,omitempty"`
-	Enabled         bool                   `json:"enabled"`
-	FreshSession    bool                   `json:"freshSession"`
-	UseWorktree     bool                   `json:"useWorktree,omitempty"`
-	StartFromOrigin bool                   `json:"startFromOrigin,omitempty"`
-	BaseBranch      string                 `json:"baseBranch,omitempty"`
-	Schedule        ScheduledTaskSchedule  `json:"schedule"`
-	ModelSelection  ModelSelection         `json:"modelSelection"`
-	RuntimeMode     RuntimeMode            `json:"runtimeMode"`
-	InteractionMode InteractionMode        `json:"interactionMode"`
-	NextRunAt       *time.Time             `json:"nextRunAt,omitempty"`
-	LastRunAt       *time.Time             `json:"lastRunAt,omitempty"`
-	LastRunStatus   ScheduledTaskRunStatus `json:"lastRunStatus"`
-	LastRunError    string                 `json:"lastRunError,omitempty"`
-	RunCount        int                    `json:"runCount"`
-	CreatedAt       time.Time              `json:"createdAt"`
-	UpdatedAt       time.Time              `json:"updatedAt"`
+	ID                   ScheduledTaskID        `json:"scheduledTaskId"`
+	ProjectID            ProjectID              `json:"projectId"`
+	BoundThreadID        *ThreadID              `json:"boundThreadId,omitempty"`
+	ThreadID             *ThreadID              `json:"threadId,omitempty"`
+	Title                string                 `json:"title"`
+	Prompt               string                 `json:"prompt,omitempty"`
+	Enabled              bool                   `json:"enabled"`
+	FreshSession         bool                   `json:"freshSession"`
+	UseWorktree          bool                   `json:"useWorktree,omitempty"`
+	StartFromOrigin      bool                   `json:"startFromOrigin,omitempty"`
+	BaseBranch           string                 `json:"baseBranch,omitempty"`
+	Schedule             ScheduledTaskSchedule  `json:"schedule"`
+	ModelSelection       ModelSelection         `json:"modelSelection"`
+	RuntimeMode          RuntimeMode            `json:"runtimeMode"`
+	InteractionMode      InteractionMode        `json:"interactionMode"`
+	NextRunAt            *time.Time             `json:"nextRunAt,omitempty"`
+	LastRunAt            *time.Time             `json:"lastRunAt,omitempty"`
+	LastRunStatus        ScheduledTaskRunStatus `json:"lastRunStatus"`
+	LastRunError         string                 `json:"lastRunError,omitempty"`
+	ActiveThreadID       *ThreadID              `json:"activeThreadId,omitempty"`
+	ActiveRunID          *RunID                 `json:"activeRunId,omitempty"`
+	ActiveCommandID      CommandID              `json:"activeCommandId,omitempty"`
+	PendingCommandID     CommandID              `json:"pendingCommandId,omitempty"`
+	PendingMessageID     MessageID              `json:"pendingMessageId,omitempty"`
+	PendingThreadCleared bool                   `json:"pendingThreadCleared,omitempty"`
+	PriorNextRunAt       *time.Time             `json:"priorNextRunAt,omitempty"`
+	PriorEnabled         bool                   `json:"priorEnabled,omitempty"`
+	RunCount             int                    `json:"runCount"`
+	CreatedAt            time.Time              `json:"createdAt"`
+	UpdatedAt            time.Time              `json:"updatedAt"`
 }
 
 type PullRequestState string

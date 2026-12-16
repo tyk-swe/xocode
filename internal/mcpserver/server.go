@@ -486,10 +486,25 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 
 	var resolved secrets.ResolvedAgentTools
 	var customInstructions string
+	var serverErrors map[string]string
 	if backend.Config != nil {
 		cfg := backend.Config()
 		customInstructions = cfg.CustomInstructions
 		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
+		if len(resolved.Errors) > 0 {
+			serverErrors = make(map[string]string, len(resolved.Errors))
+			diagLines := make([]string, 0, len(resolved.Errors))
+			for _, resErr := range resolved.Errors {
+				serverErrors[resErr.Server] = resErr.Error()
+				diagLines = append(diagLines, resErr.Error())
+			}
+			diag := "MCP server configuration error (excluded until fixed): " + strings.Join(diagLines, "; ")
+			if strings.TrimSpace(customInstructions) != "" {
+				customInstructions = strings.TrimSpace(customInstructions) + "\n\n" + diag
+			} else {
+				customInstructions = diag
+			}
+		}
 	}
 
 	granted := make([]string, len(resolved.Servers))
@@ -504,6 +519,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		outputs:            outputs,
 		SessionID:          req.SessionID,
 		GrantedServers:     granted,
+		ServerErrors:       serverErrors,
 		ThreadID:           req.ThreadID,
 		ProjectID:          req.ProjectID,
 		ProviderInstanceID: req.ProviderInstanceID,

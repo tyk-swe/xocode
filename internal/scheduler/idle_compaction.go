@@ -29,6 +29,9 @@ func (s *Scheduler) compactIdleThreads(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
+		if shell.SnoozedUntil != nil && shell.SnoozedUntil.After(now) {
+			continue
+		}
 		if shell.PromptCacheExpiresAt == nil || !inCompactionWindow(*shell.PromptCacheExpiresAt, now) || !s.canCompact(shell.ProviderInstanceID) {
 			continue
 		}
@@ -69,7 +72,9 @@ func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run,
 	thread := proj.Thread
 	run, ok := proj.LatestStartedRun()
 	if !ok || run.Status != domain.RunStatusCompleted || proj.CompactsContext(run) ||
-		thread.SettledAt != nil || thread.ArchivedAt != nil || thread.DeletedAt != nil || run.ProviderInstanceID != thread.ProviderInstanceID ||
+		thread.SettledAt != nil || thread.ArchivedAt != nil || thread.DeletedAt != nil ||
+		(thread.SnoozedUntil != nil && thread.SnoozedUntil.After(now)) ||
+		run.ProviderInstanceID != thread.ProviderInstanceID ||
 		run.ProviderThreadID == nil || thread.ActiveProviderThreadID == nil || *run.ProviderThreadID != *thread.ActiveProviderThreadID {
 		return domain.Run{}, false
 	}

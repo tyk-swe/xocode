@@ -132,3 +132,51 @@ func TestResolveAgentToolsLayeringAndSecretMaterialization(t *testing.T) {
 		t.Fatalf("expected non-empty fingerprint")
 	}
 }
+
+func TestResolveAgentToolsFailsClosedOnMissingOrBrokenSecret(t *testing.T) {
+	st, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	goodRef, err := st.Put(context.Background(), "good-secret")
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	cfg := config.Config{
+		MCPServers: map[string]domain.MCPServerConfig{
+			"broken": {
+				Enabled: true,
+				Transport: domain.MCPServerTransport{
+					Type: "http",
+					URL:  "https://broken.test/mcp",
+					Headers: []domain.MCPServerVariable{
+						{Name: "Authorization", Sensitive: true, SecretRef: "missing-ref", Prefix: "Bearer ", Value: "fallback-must-not-be-used"},
+					},
+				},
+			},
+			"healthy": {
+				Enabled: true,
+				Transport: domain.MCPServerTransport{
+					Type: "http",
+					URL:  "https://healthy.test/mcp",
+					Headers: []domain.MCPServerVariable{
+						{Name: "Authorization", Sensitive: true, SecretRef: goodRef, Prefix: "Bearer "},
+					},
+				},
+			},
+		},
+	}
+
+	resolved := ResolveAgentTools(context.Background(), cfg, nil, nil, st)
+	if len(resolved.Servers) != 1 || resolved.Servers[0].Name != "healthy" {
+		t.Fatalf("broken server must be excluded while healthy server remains, got %+v", resolved.Servers)
+	}
+	if len(resolved.Errors) != 1 || resolved.Errors[0].Server != "broken" || resolved.Errors[0].Variable != "Authorization" {
+		t.Fatalf("expected structured error for broken server Authorization, got %+v", resolved.Errors)
+	}
+
+	noStore := ResolveAgentTools(context.Background(), cfg, nil, nil, nil)
+	if len(noStore.Servers) != 0 || len(noStore.Errors) != 2 {
+		t.Fatalf("nil secret store must fail closed for all secret-backed servers, got servers=%+v errors=%+v", noStore.Servers, noStore.Errors)
+	}
+}
