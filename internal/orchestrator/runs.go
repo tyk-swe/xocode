@@ -218,6 +218,11 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 	var runID *domain.RunID
 	switch resolvedMode.Type {
 	case domain.DispatchStartImmediately:
+		if incoming.resumesUsageLimit && !change.proj.AwaitsWorktree() {
+			if err := releaseQueue(change); err != nil {
+				return SendMessageResult{}, err
+			}
+		}
 		createdRunID, err := p.startRun(change, change.cmdID, incoming)
 		if err != nil {
 			return SendMessageResult{}, err

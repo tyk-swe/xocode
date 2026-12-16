@@ -20,7 +20,7 @@ func (r *Runner) RecoverOnStartup(ctx context.Context) error {
 			return fmt.Errorf("workflow: pause interrupted run %s: %w", run.ID, err)
 		}
 	}
-	return nil
+	return r.SweepTimeouts(ctx)
 }
 
 func (r *Runner) pauseInterruptedRun(ctx context.Context, run domain.WorkflowRun) error {

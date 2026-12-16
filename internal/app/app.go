@@ -220,6 +220,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.settlement.sweepOnce(ctx)
 	a.settlement.Start(context.Background())
 	a.secrets.StartSweeper(context.Background(), 0)
+	a.workflows.StartTimeoutSweeper(context.Background(), 0)
 	a.scheduler.Start(context.Background())
 	a.prWatcher.Start(context.Background())
 	ready = true

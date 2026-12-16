@@ -2062,3 +2062,70 @@ func TestAppRollbackCheckpointRequiresForceInMainCheckout(t *testing.T) {
 	}
 	check.NoError(t, owner.Engine().WaitIdle(ctx), "WaitIdle after forced rollback")
 }
+
+func TestWorkflowAgentStepReturnsFinalAssistantMessageOnly(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+	adapter := mock.New()
+	owner := openTestApp(t, ctx,
+		app.WithHomeDir(t.TempDir()),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+		app.WithExtraAdapters(adapter),
+	)
+	project := ensureProject(t, ctx, owner, repoDir)
+	adapter.EnqueueScript(mock.TurnScript{
+		TextDeltas: []string{"Checking the repository"},
+	})
+	created, err := owner.TUIBackend().CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Multi-message run",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"},
+		InitialMessage: "review",
+	})
+	check.NoError(t, err, "CreateThread")
+	proj, err := owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusCompleted
+	})
+	check.NoError(t, err, "wait for completed run")
+	runID := proj.Runs[0].ID
+
+	secondMsgID := domain.NewMessageID()
+	secondItemID := domain.NewTurnItemID()
+	now := time.Now().UTC()
+	proj.Messages = append(proj.Messages, domain.ConversationMessage{
+		ID:        secondMsgID,
+		ThreadID:  proj.Thread.ID,
+		RunID:     &runID,
+		Role:      domain.MessageRoleAssistant,
+		Text:      "approved",
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+	proj.TurnItems = append(proj.TurnItems, domain.TurnItem{
+		ID:        secondItemID,
+		ThreadID:  proj.Thread.ID,
+		RunID:     &runID,
+		MessageID: &secondMsgID,
+		Type:      domain.TurnItemAssistantMessage,
+		Status:    domain.TurnItemStatusCompleted,
+		Text:      "approved",
+		UpdatedAt: now,
+	})
+	check.NoError(t, owner.Store().Projections().Upsert(ctx, proj, 999), "Upsert multi-message projection")
+
+	runner := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config())
+	adopted, ok, err := runner.AdoptAgentStep(ctx, workflow.AgentStepRequest{
+		RunID:     domain.NewWorkflowRunID(),
+		ThreadID:  proj.Thread.ID,
+		StepID:    "review",
+		ProjectID: project.ID,
+	})
+	check.NoError(t, err, "AdoptAgentStep")
+	if !ok || adopted.Output != "approved" {
+		t.Fatalf("workflow agent output = (%q, ok=%v), want final message only %q", adopted.Output, ok, "approved")
+	}
+}

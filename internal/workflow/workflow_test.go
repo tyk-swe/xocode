@@ -1756,3 +1756,493 @@ steps:
 		t.Fatalf("withdrawn question must no longer be open, got %v", err)
 	}
 }
+
+func TestWhenRejectsUnsupportedComparisonOperators(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{
+		"{{.Inputs.count}} > 10",
+		"{{.Inputs.count}} < 10",
+		"{{.Inputs.count}} >= 10",
+		"{{.Inputs.count}} <= 10",
+		"{{.Inputs.mode}} === prod",
+		"{{.Inputs.mode}} !== dev",
+	} {
+		raw := fmt.Sprintf("name: bad-when\ninputs:\n  count:\n    default: 1\n  mode:\n    default: dev\nsteps:\n  - id: run\n    type: shell\n    when: %q\n    cmd: echo hi\n", expr)
+		if _, err := workflow.Parse([]byte(raw), "bad.yaml"); err == nil {
+			t.Errorf("Parse(%q) succeeded, want unsupported operator error", expr)
+		}
+		if _, err := workflow.EvalWhen(expr, workflow.TemplateContext{Inputs: map[string]any{"count": 1, "mode": "dev"}}); err == nil {
+			t.Errorf("EvalWhen(%q) succeeded, want unsupported operator error", expr)
+		}
+	}
+
+	okYAML := `name: good-when
+inputs:
+  count:
+    type: number
+    default: 1
+  op:
+    default: ">"
+steps:
+  - id: template_gt
+    type: shell
+    when: "{{gt .Inputs.count 10}}"
+    cmd: echo hi
+  - id: quoted_gt
+    type: shell
+    when: "{{.Inputs.op}} == '>'"
+    cmd: echo hi
+`
+	def, err := workflow.Parse([]byte(okYAML), "good.yaml")
+	check.NoError(t, err, "Parse valid template and quoted >")
+	gotFalse, err := workflow.EvalWhen(def.Steps[0].When, workflow.TemplateContext{Inputs: map[string]any{"count": 1}})
+	check.NoError(t, err, "EvalWhen template_gt")
+	if gotFalse {
+		t.Fatal("expected {{gt .Inputs.count 10}} with count=1 to evaluate false")
+	}
+	gotTrue, err := workflow.EvalWhen(def.Steps[1].When, workflow.TemplateContext{Inputs: map[string]any{"op": ">"}})
+	check.NoError(t, err, "EvalWhen quoted_gt")
+	if !gotTrue {
+		t.Fatal("expected quoted '>' equality to evaluate true")
+	}
+}
+
+func TestAskChoiceRejectsUnknownYAMLField(t *testing.T) {
+	t.Parallel()
+	badYAML := `name: typo-choice
+steps:
+  - id: gate
+    type: ask
+    prompt: Approve?
+    choices:
+      - value: reject
+        requires_reason: true
+`
+	_, err := workflow.Parse([]byte(badYAML), "typo.yaml")
+	if err == nil || !strings.Contains(err.Error(), "requires_reason") {
+		t.Fatalf("Parse with misspelled requires_reason = %v, want unknown field error", err)
+	}
+}
+
+func TestChannelSignalWakesLongestWaitingStepNotEarliestStartedRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell syntax")
+	}
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	workDir := t.TempDir()
+	runner := workflow.NewRunner(st, nil)
+	projectID := domain.ProjectID("proj-test")
+	startedFile := filepath.Join(workDir, "started-a")
+	gateFile := filepath.Join(workDir, "release-a")
+
+	defA, err := workflow.Parse([]byte(fmt.Sprintf(`name: release
+concurrency: 2
+steps:
+  - id: prep
+    type: shell
+    cmd: "touch %s; while [ ! -f %s ]; do sleep 0.01; done"
+  - id: gate
+    type: wait
+    channel: deploy
+`, startedFile, gateFile)), "a.yaml")
+	check.NoError(t, err, "Parse defA")
+	defB, err := workflow.Parse([]byte(`name: release
+concurrency: 2
+steps:
+  - id: gate
+    type: wait
+    channel: deploy
+`), "b.yaml")
+	check.NoError(t, err, "Parse defB")
+
+	type startRes struct {
+		run domain.WorkflowRun
+		err error
+	}
+	runACh := make(chan startRes, 1)
+	go func() {
+		r, startErr := runner.Start(ctx, defA, projectID, workDir, nil, "")
+		runACh <- startRes{run: r, err: startErr}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, statErr := os.Stat(startedFile); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for runA prep step to start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	runB, err := runner.Start(ctx, defB, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start runB")
+	if runB.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected runB waiting immediately, got %s", runB.Status)
+	}
+	check.NoError(t, os.WriteFile(gateFile, []byte("go"), 0o600), "release runA gate")
+
+	resA := <-runACh
+	check.NoError(t, resA.err, "Start runA")
+	runA := resA.run
+	if runA.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected runA waiting, got %s", runA.Status)
+	}
+	if !runA.StartedAt.Before(runB.StartedAt) {
+		t.Fatalf("expected runA started before runB: A=%v B=%v", runA.StartedAt, runB.StartedAt)
+	}
+
+	wait, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{Workflow: "release", Channel: "deploy"})
+	check.NoError(t, err, "FindOpenWait")
+	if wait.Run.ID != runB.ID {
+		t.Fatalf("FindOpenWait woke run %s (started %v), want longest-waiting runB %s", wait.Run.ID, wait.Run.StartedAt, runB.ID)
+	}
+}
+
+func TestWaitAndAskTimeoutSweepExpiresDeadlines(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	workDir := t.TempDir()
+	runner := workflow.NewRunner(st, nil)
+	projectID := domain.ProjectID("proj-test")
+
+	waitDef, err := workflow.Parse([]byte(`name: wait-timeout
+concurrency: 4
+steps:
+  - id: gate
+    type: wait
+    channel: ready
+    timeout: 40ms
+`), "wait.yaml")
+	check.NoError(t, err, "Parse waitDef")
+	longWaitDef, err := workflow.Parse([]byte(`name: wait-timeout
+concurrency: 4
+steps:
+  - id: gate
+    type: wait
+    channel: ready
+    timeout: 5s
+`), "long-wait.yaml")
+	check.NoError(t, err, "Parse longWaitDef")
+	askDef, err := workflow.Parse([]byte(`name: ask-timeout
+concurrency: 2
+steps:
+  - id: approve
+    type: ask
+    prompt: Approve?
+    choices: [yes, no]
+    timeout: 40ms
+`), "ask.yaml")
+	check.NoError(t, err, "Parse askDef")
+
+	openRun, err := runner.Start(ctx, longWaitDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start openRun")
+	beforeResume, ok, err := runner.GetRun(ctx, openRun.ID)
+	check.NoError(t, err, "GetRun openRun before Resume")
+	if !ok || beforeResume.Steps[0].WaitOpenedAt == nil || beforeResume.Steps[0].WaitDeadline == nil {
+		t.Fatalf("open wait missing WaitOpenedAt/WaitDeadline: %+v", beforeResume.Steps)
+	}
+	resumedOpen, err := runner.Resume(ctx, openRun.ID)
+	check.NoError(t, err, "Resume open wait")
+	if resumedOpen.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("resuming non-expired wait = %s, want waiting", resumedOpen.Status)
+	}
+	afterResume, ok, err := runner.GetRun(ctx, openRun.ID)
+	check.NoError(t, err, "GetRun openRun after Resume")
+	if !ok || afterResume.Steps[0].Attempts != beforeResume.Steps[0].Attempts ||
+		!afterResume.Steps[0].WaitOpenedAt.Equal(*beforeResume.Steps[0].WaitOpenedAt) ||
+		!afterResume.Steps[0].WaitDeadline.Equal(*beforeResume.Steps[0].WaitDeadline) {
+		t.Fatalf("Resume must preserve wait attempts/openedAt/deadline: before=%+v after=%+v", beforeResume.Steps[0], afterResume.Steps[0])
+	}
+
+	waitRun, err := runner.Start(ctx, waitDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start waitRun")
+	cachedWait, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: waitRun.ID, Wait: "gate"})
+	check.NoError(t, err, "FindOpenWait before expiry")
+
+	askRun, err := runner.Start(ctx, askDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start askRun")
+	openAsks, err := runner.ListOpenAsks(ctx, askRun.ID)
+	check.NoError(t, err, "ListOpenAsks")
+	if len(openAsks) != 1 {
+		t.Fatalf("expected 1 open ask, got %d", len(openAsks))
+	}
+
+	expiredResumeRun, err := runner.Start(ctx, waitDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start expiredResumeRun")
+
+	time.Sleep(60 * time.Millisecond)
+
+	if _, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: waitRun.ID, Wait: "gate"}); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("expired wait must be rejected by FindOpenWait before sweep, got %v", err)
+	}
+	if _, err := runner.Signal(ctx, cachedWait, "late"); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("expired wait must reject Signal before sweep, got %v", err)
+	}
+	channelMatch, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{Workflow: "wait-timeout", Channel: "ready"})
+	check.NoError(t, err, "FindOpenWait channel skips expired waits")
+	if channelMatch.Run.ID != openRun.ID {
+		t.Fatalf("channel lookup returned %s, want non-expired %s", channelMatch.Run.ID, openRun.ID)
+	}
+	if _, err := runner.AnswerAsk(ctx, askRun.ID, openAsks[0].ID, workflow.AskAnswer{Choice: "yes"}); !errors.Is(err, workflow.ErrAskNotPending) {
+		t.Fatalf("expired ask must reject AnswerAsk before sweep, got %v", err)
+	}
+	if resumedExpired, err := runner.Resume(ctx, expiredResumeRun.ID); !errors.Is(err, workflow.ErrStepFailed) || resumedExpired.Status != domain.WorkflowRunPaused {
+		t.Fatalf("resuming expired wait = (%s, %v), want (paused, ErrStepFailed)", resumedExpired.Status, err)
+	}
+
+	check.NoError(t, runner.SweepTimeouts(ctx), "SweepTimeouts")
+
+	waitDetail, ok, err := runner.GetRun(ctx, waitRun.ID)
+	check.NoError(t, err, "GetRun waitRun")
+	if !ok || waitDetail.Run.Status != domain.WorkflowRunPaused || waitDetail.Steps[0].Status != domain.WorkflowStepFailed {
+		t.Fatalf("expired wait should fail step and pause run, got run=%s step=%s", waitDetail.Run.Status, waitDetail.Steps[0].Status)
+	}
+	if _, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: waitRun.ID, Wait: "gate"}); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("expired wait must no longer be open, got %v", err)
+	}
+
+	askDetail, ok, err := runner.GetRun(ctx, askRun.ID)
+	check.NoError(t, err, "GetRun askRun")
+	if !ok || askDetail.Run.Status != domain.WorkflowRunPaused || askDetail.Steps[0].Status != domain.WorkflowStepFailed || askDetail.Asks[0].Status != domain.WorkflowAskCancelled {
+		t.Fatalf("expired ask should cancel ask, fail step, and pause run, got run=%s step=%s ask=%s", askDetail.Run.Status, askDetail.Steps[0].Status, askDetail.Asks[0].Status)
+	}
+
+	reopened, err := runner.Resume(ctx, waitRun.ID)
+	check.NoError(t, err, "Resume swept waitRun")
+	if reopened.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected swept waitRun to reopen waiting, got %s", reopened.Status)
+	}
+	if _, err := runner.Signal(ctx, cachedWait, "stale-attempt"); !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("stale cached OpenWait from previous attempt must not satisfy reopened wait, got %v", err)
+	}
+	reopenedDetail, ok, err := runner.GetRun(ctx, waitRun.ID)
+	check.NoError(t, err, "GetRun reopened waitRun")
+	if !ok || reopenedDetail.Run.Status != domain.WorkflowRunWaiting || reopenedDetail.Steps[0].Status != domain.WorkflowStepWaiting || reopenedDetail.Steps[0].EndedAt != nil {
+		t.Fatalf("reopened wait must remain waiting with nil EndedAt, got run=%s step=%+v", reopenedDetail.Run.Status, reopenedDetail.Steps[0])
+	}
+
+	reopenedAskRun, err := runner.Resume(ctx, askRun.ID)
+	check.NoError(t, err, "Resume swept askRun")
+	if reopenedAskRun.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected swept askRun to reopen paused, got %s", reopenedAskRun.Status)
+	}
+	reopenedAskDetail, ok, err := runner.GetRun(ctx, askRun.ID)
+	check.NoError(t, err, "GetRun reopened askRun")
+	if !ok || reopenedAskDetail.Steps[0].Status != domain.WorkflowStepWaiting || reopenedAskDetail.Steps[0].EndedAt != nil {
+		t.Fatalf("reopened ask must have waiting status and nil EndedAt, got %+v", reopenedAskDetail.Steps[0])
+	}
+
+	expiredAskResumeRun, err := runner.Start(ctx, askDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start expiredAskResumeRun")
+	time.Sleep(60 * time.Millisecond)
+	if resAsk, err := runner.Resume(ctx, expiredAskResumeRun.ID); !errors.Is(err, workflow.ErrStepFailed) || resAsk.Status != domain.WorkflowRunPaused {
+		t.Fatalf("resuming expired ask = (%s, %v), want (paused, ErrStepFailed)", resAsk.Status, err)
+	}
+	expiredAskDetail, ok, err := runner.GetRun(ctx, expiredAskResumeRun.ID)
+	check.NoError(t, err, "GetRun expiredAskResumeRun")
+	if !ok || expiredAskDetail.Steps[0].Status != domain.WorkflowStepFailed || expiredAskDetail.Asks[0].Status != domain.WorkflowAskCancelled {
+		t.Fatalf("resuming expired ask must atomically cancel ask and fail step, got step=%s ask=%s", expiredAskDetail.Steps[0].Status, expiredAskDetail.Asks[0].Status)
+	}
+
+	raceAskDef, err := workflow.Parse([]byte(`name: ask-answer-expiry-race
+concurrency: 4
+steps:
+  - id: approve
+    type: ask
+    prompt: Approve?
+    choices: [yes, no]
+    timeout: 1m
+  - id: finish
+    type: shell
+    cmd: "printf '%s|%s' {{shellQuote .Steps.approve.Choice}} {{shellQuote .Steps.approve.Reason}}"
+`), "ask-race.yaml")
+	check.NoError(t, err, "Parse raceAskDef")
+
+	runConcurrentAskExpiryCase := func(t *testing.T, withdraw, expire bool) {
+		t.Helper()
+		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		settledAt := t0.Add(10 * time.Second)
+		var clockMu sync.Mutex
+		curTime := t0
+		var injected bool
+		var injectErr error
+		var onResume func()
+		var approveCompletedEvents atomic.Int32
+
+		raceRunner := workflow.NewRunner(
+			st,
+			nil,
+			workflow.WithClock(func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curTime
+			}),
+			workflow.WithOnEvent(func(ev workflow.Event) {
+				if ev.Type == workflow.EventStepCompleted && ev.Step != nil && ev.Step.Name == "approve" {
+					approveCompletedEvents.Add(1)
+				}
+				if ev.Type == workflow.EventRunResumed && onResume != nil {
+					fn := onResume
+					onResume = nil
+					fn()
+				}
+			}),
+		)
+
+		raceRun, err := raceRunner.Start(ctx, raceAskDef, projectID, workDir, nil, "")
+		check.NoError(t, err, "Start raceRun")
+		raceAsks, err := raceRunner.ListOpenAsks(ctx, raceRun.ID)
+		check.NoError(t, err, "ListOpenAsks raceRun")
+		if len(raceAsks) != 1 {
+			t.Fatalf("expected 1 open ask, got %d", len(raceAsks))
+		}
+		openWait, err := raceRunner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: raceRun.ID, Wait: "approve"})
+		check.NoError(t, err, "FindOpenWait raceRun")
+
+		onResume = func() {
+			clockMu.Lock()
+			curTime = settledAt
+			clockMu.Unlock()
+			if withdraw {
+				_, withdrawErr := raceRunner.Withdraw(ctx, openWait, "withdrawn-in-race")
+				if withdrawErr != nil && !errors.Is(withdrawErr, workflow.ErrRunAlreadyActive) {
+					injectErr = withdrawErr
+				}
+			} else {
+				_, injectErr = raceRunner.AnswerAsk(ctx, raceRun.ID, raceAsks[0].ID, workflow.AskAnswer{Choice: "yes", Reason: "approved-in-race"})
+			}
+			clockMu.Lock()
+			if expire {
+				curTime = t0.Add(2 * time.Minute)
+			} else {
+				curTime = t0.Add(20 * time.Second)
+			}
+			injected = true
+			clockMu.Unlock()
+		}
+
+		resumed, err := raceRunner.Resume(ctx, raceRun.ID)
+		check.NoError(t, err, "Resume during concurrent settlement")
+		if !injected || injectErr != nil {
+			t.Fatalf("expected deterministic injection to succeed: injected=%v err=%v", injected, injectErr)
+		}
+		if resumed.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("expected completed run after concurrent settlement (withdraw=%v expire=%v), got %s (%s)", withdraw, expire, resumed.Status, resumed.Detail)
+		}
+		got, ok, err := raceRunner.GetRun(ctx, raceRun.ID)
+		check.NoError(t, err, "GetRun raceRun")
+		if !ok || len(got.Asks) != 1 {
+			t.Fatalf("expected exactly 1 ask (never reopened), got ok=%v asks=%+v", ok, got.Asks)
+		}
+		if got.Steps[0].EndedAt == nil || !got.Steps[0].EndedAt.Equal(settledAt) {
+			t.Fatalf("step completion timestamp overwritten: got %v, want %v", got.Steps[0].EndedAt, settledAt)
+		}
+		if events := approveCompletedEvents.Load(); events != 1 {
+			t.Fatalf("expected exactly 1 EventStepCompleted for approve, got %d", events)
+		}
+		if withdraw {
+			if got.Asks[0].Status != domain.WorkflowAskWithdrawn || got.Steps[1].Output != "|withdrawn-in-race" {
+				t.Fatalf("withdrawn ask was overwritten or reopened: ask=%+v finish=%+v", got.Asks[0], got.Steps[1])
+			}
+			return
+		}
+		if got.Asks[0].Status != domain.WorkflowAskAnswered || got.Steps[1].Output != "yes|approved-in-race" {
+			t.Fatalf("accepted answer was overwritten by timeout cancellation: ask=%+v finish=%+v", got.Asks[0], got.Steps[1])
+		}
+	}
+	runConcurrentAskExpiryCase(t, false, false)
+	runConcurrentAskExpiryCase(t, false, true)
+	runConcurrentAskExpiryCase(t, true, false)
+	runConcurrentAskExpiryCase(t, true, true)
+
+	futureClockRunner := workflow.NewRunner(st, nil, workflow.WithClock(func() time.Time {
+		return time.Now().UTC().Add(10 * time.Minute)
+	}))
+
+	withdrawnStepWaitingRun, err := runner.Start(ctx, raceAskDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start withdrawnStepWaitingRun")
+	withdrawnAsks, err := runner.ListOpenAsks(ctx, withdrawnStepWaitingRun.ID)
+	check.NoError(t, err, "ListOpenAsks withdrawnStepWaitingRun")
+	withdrawnAsk := withdrawnAsks[0]
+	withdrawnAsk.Status = domain.WorkflowAskWithdrawn
+	withdrawnAsk.Reason = "withdrawn-before-step-update"
+	check.NoError(t, st.Workflows().UpsertAsk(ctx, withdrawnAsk), "UpsertAsk withdrawn")
+	check.NoError(t, futureClockRunner.SweepTimeouts(ctx), "SweepTimeouts before resuming withdrawn ask")
+	resumedWithdrawn, err := futureClockRunner.Resume(ctx, withdrawnStepWaitingRun.ID)
+	check.NoError(t, err, "Resume with settled withdrawn ask and waiting step")
+	if resumedWithdrawn.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run from resumeWaitingAsk withdrawn path, got %s", resumedWithdrawn.Status)
+	}
+	withdrawnDetail, ok, err := runner.GetRun(ctx, withdrawnStepWaitingRun.ID)
+	check.NoError(t, err, "GetRun withdrawnStepWaitingRun")
+	if !ok || len(withdrawnDetail.Asks) != 1 || withdrawnDetail.Steps[1].Output != "|withdrawn-before-step-update" {
+		t.Fatalf("resumeWaitingAsk reopened or mishandled withdrawn ask: asks=%+v steps=%+v", withdrawnDetail.Asks, withdrawnDetail.Steps)
+	}
+
+	answeredStepWaitingRun, err := runner.Start(ctx, raceAskDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start answeredStepWaitingRun")
+	answeredAsks, err := runner.ListOpenAsks(ctx, answeredStepWaitingRun.ID)
+	check.NoError(t, err, "ListOpenAsks answeredStepWaitingRun")
+	answeredAsk := answeredAsks[0]
+	answeredAsk.Status = domain.WorkflowAskAnswered
+	answeredAsk.Choice = "yes"
+	answeredAsk.Reason = "answered-before-step-update"
+	check.NoError(t, st.Workflows().UpsertAsk(ctx, answeredAsk), "UpsertAsk answered")
+	check.NoError(t, futureClockRunner.SweepTimeouts(ctx), "SweepTimeouts before resuming answered ask")
+	resumedAnswered, err := futureClockRunner.Resume(ctx, answeredStepWaitingRun.ID)
+	check.NoError(t, err, "Resume with settled answered ask and waiting step past deadline")
+	if resumedAnswered.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run from resumeWaitingAsk answered path past deadline, got %s", resumedAnswered.Status)
+	}
+	answeredDetail, ok, err := runner.GetRun(ctx, answeredStepWaitingRun.ID)
+	check.NoError(t, err, "GetRun answeredStepWaitingRun")
+	if !ok || len(answeredDetail.Asks) != 1 || answeredDetail.Asks[0].Status != domain.WorkflowAskAnswered || answeredDetail.Steps[1].Output != "yes|answered-before-step-update" {
+		t.Fatalf("resumeWaitingAsk overwrote or mishandled answered ask past deadline: asks=%+v steps=%+v", answeredDetail.Asks, answeredDetail.Steps)
+	}
+
+	txWaitRun, err := runner.Start(ctx, waitDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start txWaitRun")
+	txWait, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{RunID: txWaitRun.ID, Wait: "gate"})
+	check.NoError(t, err, "FindOpenWait txWaitRun")
+	txAskRun, err := runner.Start(ctx, askDef, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start txAskRun")
+	txAsks, err := runner.ListOpenAsks(ctx, txAskRun.ID)
+	check.NoError(t, err, "ListOpenAsks txAskRun")
+
+	txHeld := make(chan struct{})
+	txRelease := make(chan struct{})
+	txDone := make(chan error, 1)
+	go func() {
+		txDone <- st.WithTx(ctx, func(_ *store.Tx) error {
+			close(txHeld)
+			<-txRelease
+			return nil
+		})
+	}()
+	<-txHeld
+
+	sigErrCh := make(chan error, 1)
+	askErrCh := make(chan error, 1)
+	go func() {
+		_, err := runner.Signal(ctx, txWait, "late-after-tx-lock")
+		sigErrCh <- err
+	}()
+	go func() {
+		_, err := runner.AnswerAsk(ctx, txAskRun.ID, txAsks[0].ID, workflow.AskAnswer{Choice: "yes"})
+		askErrCh <- err
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(txRelease)
+	check.NoError(t, <-txDone, "holding tx")
+
+	if err := <-sigErrCh; !errors.Is(err, workflow.ErrNothingWaiting) {
+		t.Fatalf("Signal delayed across deadline by tx lock must fail with ErrNothingWaiting, got %v", err)
+	}
+	if err := <-askErrCh; !errors.Is(err, workflow.ErrAskNotPending) {
+		t.Fatalf("AnswerAsk delayed across deadline by tx lock must fail with ErrAskNotPending, got %v", err)
+	}
+}

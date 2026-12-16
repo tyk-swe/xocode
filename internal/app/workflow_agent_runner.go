@@ -201,34 +201,37 @@ func agentStepResult(proj *domain.ThreadProjection, run domain.Run) workflow.Age
 }
 
 func extractRunAssistantOutput(proj *domain.ThreadProjection, runID domain.RunID, run domain.Run) string {
-	var parts []string
+	msgByID := make(map[domain.MessageID]string, len(proj.Messages))
 	for _, msg := range proj.Messages {
-		if msg.Role != domain.MessageRoleAssistant {
-			continue
-		}
-		if msg.RunID == nil || *msg.RunID != runID {
+		if msg.Role != domain.MessageRoleAssistant || msg.RunID == nil || *msg.RunID != runID {
 			continue
 		}
 		if t := strings.TrimSpace(msg.Text); t != "" {
-			parts = append(parts, t)
+			msgByID[msg.ID] = t
 		}
 	}
-	if len(parts) > 0 {
-		return strings.Join(parts, "\n\n")
-	}
-	for _, item := range proj.TurnItems {
-		if item.Type != domain.TurnItemAssistantMessage {
+	for i := len(proj.TurnItems) - 1; i >= 0; i-- {
+		item := proj.TurnItems[i]
+		if item.Type != domain.TurnItemAssistantMessage || item.RunID == nil || *item.RunID != runID {
 			continue
 		}
-		if item.RunID == nil || *item.RunID != runID {
-			continue
+		if item.MessageID != nil {
+			if t := msgByID[*item.MessageID]; t != "" {
+				return t
+			}
 		}
 		if t := strings.TrimSpace(item.Text); t != "" {
-			parts = append(parts, t)
+			return t
 		}
 	}
-	if len(parts) > 0 {
-		return strings.Join(parts, "\n\n")
+	for i := len(proj.Messages) - 1; i >= 0; i-- {
+		msg := proj.Messages[i]
+		if msg.Role != domain.MessageRoleAssistant || msg.RunID == nil || *msg.RunID != runID {
+			continue
+		}
+		if t := strings.TrimSpace(msg.Text); t != "" {
+			return t
+		}
 	}
 	if run.Output != nil && run.Output.Value != nil {
 		return fmt.Sprint(run.Output.Value)

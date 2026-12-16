@@ -125,6 +125,17 @@ func (c *AskChoiceSpec) UnmarshalYAML(node *yaml.Node) error {
 		c.Value, c.Label = s, s
 		return nil
 	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("ask choice must be a string or mapping")
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		switch key {
+		case "value", "label", "description", "require_reason":
+		default:
+			return fmt.Errorf("unknown field %q in ask choice", key)
+		}
+	}
 	type rawChoice AskChoiceSpec
 	var raw rawChoice
 	if err := node.Decode(&raw); err != nil {
@@ -750,11 +761,19 @@ func splitWhenExpression(expr string) (lhs, op, rhs string, err error) {
 			quote = c
 			continue
 		}
+		if i+2 < len(expr) {
+			three := expr[i : i+3]
+			if three == "===" || three == "!==" {
+				return "", "", "", fmt.Errorf("unsupported operator %q in when expression; use == or !=", three)
+			}
+		}
 		if i+1 < len(expr) {
 			two := expr[i : i+2]
 			switch two {
 			case "&&", "||":
 				return "", "", "", fmt.Errorf("unsupported operator %q in when expression; use Go template and/or functions", two)
+			case "<=", ">=":
+				return "", "", "", fmt.Errorf("unsupported operator %q in when expression; use Go template lt/gt/le/ge functions", two)
 			case "==", "!=":
 				if opIdx >= 0 {
 					return "", "", "", errors.New("when expression supports at most one comparison operator")
@@ -762,7 +781,11 @@ func splitWhenExpression(expr string) (lhs, op, rhs string, err error) {
 				opIdx = i
 				op = two
 				i++
+				continue
 			}
+		}
+		if c == '<' || c == '>' {
+			return "", "", "", fmt.Errorf("unsupported operator %q in when expression; use Go template lt/gt/le/ge functions", string(c))
 		}
 	}
 	if opIdx < 0 {

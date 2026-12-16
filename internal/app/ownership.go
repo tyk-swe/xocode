@@ -91,7 +91,7 @@ func startEngine(
 
 func settleLeftovers(ctx context.Context, st *store.Store, workflows *workflow.Runner) error {
 	if err := st.WithTx(ctx, func(tx *store.Tx) error {
-		return scheduler.SettleInterruptedRuns(ctx, tx.ScheduledTasks(), time.Now().UTC())
+		return scheduler.SettleInterruptedRuns(ctx, tx.ScheduledTasks(), tx.Receipts(), tx.Projections(), time.Now().UTC())
 	}); err != nil {
 		return err
 	}

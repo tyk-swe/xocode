@@ -248,7 +248,11 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 }
 
 func (b *toolkitBuilder) serverSettings(servers map[string]domain.MCPServerConfig) map[string]any {
-	return map[string]any{"servers": redactMCPServers(servers), "granted": b.scope.GrantedServers}
+	out := map[string]any{"servers": redactMCPServers(servers), "granted": b.scope.GrantedServers}
+	if len(b.scope.ServerErrors) > 0 {
+		out["resolutionErrors"] = b.scope.ServerErrors
+	}
+	return out
 }
 
 func (b *toolkitBuilder) projectServers(p domain.Project) map[string]any {

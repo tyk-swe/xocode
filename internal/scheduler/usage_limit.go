@@ -27,7 +27,13 @@ func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if shell.Status != domain.ShellStatusFailed || shell.LastErrorClass != domain.FailureClassUsageLimit {
+		if shell.SnoozedUntil != nil && shell.SnoozedUntil.After(now) {
+			continue
+		}
+		if shell.LastErrorClass != domain.FailureClassUsageLimit {
+			continue
+		}
+		if shell.Status != domain.ShellStatusFailed && !(shell.Status == domain.ShellStatusQueued && shell.HeldQueuedRunCount > 0) {
 			continue
 		}
 		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
@@ -58,7 +64,9 @@ func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
 }
 
 func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
-	if proj.Thread.ArchivedAt != nil || proj.Thread.SettledAt != nil || hasPendingRuntimeRequest(proj) {
+	if proj.Thread.ArchivedAt != nil || proj.Thread.SettledAt != nil ||
+		(proj.Thread.SnoozedUntil != nil && proj.Thread.SnoozedUntil.After(now)) ||
+		hasPendingRuntimeRequest(proj) {
 		return domain.Run{}, false
 	}
 	run, ok := proj.LatestStartedRun()

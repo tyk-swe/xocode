@@ -2952,13 +2952,22 @@ func TestLaunchAndBatchRetriesReturnTheOriginalRunAndInheritTheSameOptions(t *te
 func TestMCPServerEditsPreserveStoredFieldsAndReportTheCurrentGrant(t *testing.T) {
 	t.Parallel()
 	cfg := &memoryConfig{}
+	secStore, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	storedRef, err := secStore.Put(t.Context(), "fixture-secret-value")
+	if err != nil {
+		t.Fatalf("secrets.Put: %v", err)
+	}
+	ref := string(storedRef)
 	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
 		b.Config = cfg.current
 		b.UpdateConfig = cfg.update
+		b.Secrets = secStore
 	})
 	_, tools := runningThread(t, h, "Settings", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(tools))
-	const ref = "fixture-saved-field"
 	update := func(spec any) map[string]any {
 		return map[string]any{"name": "docs", "projectId": h.Project.ID, "server": spec}
 	}
@@ -3001,7 +3010,7 @@ func TestMCPServerEditsPreserveStoredFieldsAndReportTheCurrentGrant(t *testing.T
 	}
 	project, ok, err := h.Store.Projects().Get(t.Context(), h.Project.ID, false)
 	tr := project.MCPServerOverrides["docs"].Transport
-	if err != nil || !ok || tr == nil || len(tr.Headers) != 2 || !slices.ContainsFunc(tr.Headers, func(v domain.MCPServerVariable) bool { return v.SecretRef == ref && v.Prefix == "example " }) {
+	if err != nil || !ok || tr == nil || len(tr.Headers) != 2 || !slices.ContainsFunc(tr.Headers, func(v domain.MCPServerVariable) bool { return v.SecretRef == storedRef && v.Prefix == "example " }) {
 		t.Fatalf("lost previously stored header or accepted a bad replacement: %v", err)
 	}
 	_, next := runningThread(t, h, "New grant")
@@ -3010,6 +3019,24 @@ func TestMCPServerEditsPreserveStoredFieldsAndReportTheCurrentGrant(t *testing.T
 	}
 	if text, failed := call(t, session, "xo_mcp_server_update", update(nil)); failed || len(read(session).Servers) != 0 {
 		t.Fatalf("could not remove the project override: %s", text)
+	}
+
+	if text, failed := call(t, session, "xo_mcp_server_update", update(map[string]any{
+		"url":     "https://broken.invalid/mcp",
+		"headers": map[string]any{"X-Missing": map[string]any{"secretRef": "missing-secret-ref"}},
+	})); failed {
+		t.Fatalf("configure missing-secret server: %s", text)
+	}
+	_, brokenGrant := runningThread(t, h, "Broken secret grant")
+	if !strings.Contains(brokenGrant.CustomInstructions, "docs") || !strings.Contains(brokenGrant.CustomInstructions, "X-Missing") {
+		t.Fatalf("expected diagnostic in CustomInstructions for broken MCP secret, got %q", brokenGrant.CustomInstructions)
+	}
+	brokenRead := reply[struct {
+		Granted          []string          `json:"granted"`
+		ResolutionErrors map[string]string `json:"resolutionErrors"`
+	}](t, agent(t, overHTTP(brokenGrant)), "xo_mcp_servers_read", map[string]any{"projectId": h.Project.ID})
+	if slices.Contains(brokenRead.Granted, "docs") || brokenRead.ResolutionErrors["docs"] == "" {
+		t.Fatalf("expected broken server excluded with resolutionErrors diagnostic, got %+v", brokenRead)
 	}
 }
 

@@ -27,6 +27,7 @@ type InvocationScope struct {
 	IssueTracker       bool
 	ExposureMode       string
 	GrantedServers     []string
+	ServerErrors       map[string]string
 }
 
 func clampPositiveInt(value, defaultVal, maxVal int) int {
